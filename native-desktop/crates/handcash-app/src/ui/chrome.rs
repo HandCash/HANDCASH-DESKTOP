@@ -441,11 +441,13 @@ pub fn WalletAccountMenu(
     mut nav_child: Signal<Option<NavChild>>,
     mut toast: Signal<Option<ToastNotice>>,
     mut open_menu: Signal<Option<&'static str>>,
+    #[props(default)] chart: Option<AeonMachineHandle<WalletAccountMenuMachine>>,
     #[props(default)] identity_label: Option<String>,
     #[props(default)] identity_copy: Option<String>,
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
-    let menu_chart = use_aeon_machine::<WalletAccountMenuMachine>();
+    let local_chart = use_aeon_machine::<WalletAccountMenuMachine>();
+    let menu_chart = chart.unwrap_or(local_chart);
     let menu_state = menu_chart.state();
     let menu_ctx = menu_chart.context();
     let is_busy = matches!(
@@ -464,7 +466,8 @@ pub fn WalletAccountMenu(
     };
 
     let accounts = services.list_vault_accounts();
-    let active_index = profile.account_index;
+    let signing_index = profile.account_index;
+    let active_index = menu_ctx.viewed_account_index.unwrap_or(signing_index);
     let current_acc = accounts.iter().find(|a| a.index == active_index);
     let current_ik = current_acc
         .map(|a| a.identity_key.as_str())
@@ -627,36 +630,12 @@ pub fn WalletAccountMenu(
                                                         if matches!(menu_chart.state(), WalletAccountMenuState::Closed) {
                                                             menu_chart.send(WalletAccountMenuEvent::Toggle);
                                                         }
-                                                        if !held_here {
-                                                            menu_chart.send(WalletAccountMenuEvent::Move { account_index: idx });
-                                                            let svc_move = Arc::clone(&svc_switch);
-                                                            spawn(async move {
-                                                                match crate::native_services::move_account_here(&svc_move, idx).await {
-                                                                    Ok(_) => match svc_move.switch_vault_account(idx) {
-                                                                        Ok(next_profile) => {
-                                                                            let next_snap = svc_move.read_snapshot();
-                                                                            let sats = next_snap.balance.displayed_sats;
-                                                                            snapshot.set(next_snap);
-                                                                            app_machine.send(AppEvent::AccountSwitched {
-                                                                                profile: session_to_wallet_profile(&next_profile),
-                                                                                balance_sats: sats,
-                                                                            });
-                                                                            svc_move.spawn_sync_identities_from_peers();
-                                                                            nav_child.set(None);
-                                                                            menu_chart.send(WalletAccountMenuEvent::Switched);
-                                                                            open_menu.set(None);
-                                                                        }
-                                                                        Err(e) => {
-                                                                            menu_chart.send(WalletAccountMenuEvent::Fail { error: e.clone() });
-                                                                            toast.set(Some(ToastNotice { title: "Move wallet".into(), body: Some(e), tone: "error" }));
-                                                                        }
-                                                                    },
-                                                                    Err(e) => {
-                                                                        menu_chart.send(WalletAccountMenuEvent::Fail { error: e.clone() });
-                                                                        toast.set(Some(ToastNotice { title: "Move wallet".into(), body: Some(e), tone: "error" }));
-                                                                    }
-                                                                }
+                                                        if !held_here || idx == signing_index {
+                                                            menu_chart.send(WalletAccountMenuEvent::View {
+                                                                account_index: if held_here { None } else { Some(idx) },
                                                             });
+                                                            nav_child.set(None);
+                                                            open_menu.set(None);
                                                             return;
                                                         }
                                                         menu_chart.send(WalletAccountMenuEvent::Choose { account_index: idx });

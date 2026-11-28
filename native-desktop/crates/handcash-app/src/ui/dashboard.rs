@@ -19,7 +19,8 @@ use crate::state::{
 use crate::theme::AppearancePreference;
 use crate::ui::chrome::{DockSpec, DockTrigger, WalletActionBarFooter, WalletActionBarNav};
 use crate::ui::{activity, apps, chrome, collectables, friends, panels, send, side};
-use aeon_dioxus::AeonMachineHandle;
+use aeon_dioxus::{use_aeon_machine, AeonMachineHandle};
+use handcash_machines::wallet_account_menu::WalletAccountMenuMachine;
 use aeon_ui::button;
 use dioxus::prelude::*;
 use handcash_machines::app::AppMachine;
@@ -42,6 +43,7 @@ pub fn Dashboard(
     mut fresh_mnemonic: Signal<Option<String>>,
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
+    let account_chart = use_aeon_machine::<WalletAccountMenuMachine>();
     let open_menu = use_signal(|| Option::<&'static str>::None);
     let active_coin = use_signal(MarketCoin::default);
     let mut dock_spec = use_signal(|| Option::<DockSpec>::None);
@@ -147,6 +149,39 @@ pub fn Dashboard(
     let selected_item_count = selected_collectables.read().len();
     let first_selected_item = selected_collectables.read().iter().next().cloned();
 
+    // A view never changes the active engine/session. Do not render active-account
+    // panels underneath another account's identity, or expose their spend controls.
+    if let Some(account) = account_chart.context().viewed_account_index
+        .and_then(|index| services.list_vault_accounts().into_iter().find(|a| a.index == index))
+    {
+        let cached = services.durable
+            .get(&format!("handcash.balance.lastTrusted:{}:{}", profile.chain, account.identity_key))
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .filter(|v| v["identityKey"].as_str() == Some(account.identity_key.as_str())
+                && v["chain"].as_str() == Some(profile.chain.as_str()))
+            .and_then(|v| v["sats"].as_u64());
+        let balance = cached.map(format_bsv).unwrap_or_else(|| "Balance unavailable".into());
+        return rsx! {
+            section { class: "dashboard", "data-aeon-scope": "dashboard", "data-aeon-state": "viewing",
+                div { class: "panel wallet-hero", "data-aeon-scope": "wallet-hero",
+                    div { class: "connected-panel-head wallet-hero-head",
+                        chrome::WalletAccountMenu {
+                            profile: profile.clone(), app_machine, snapshot, nav_section,
+                            nav_child, toast, open_menu, chart: account_chart,
+                        }
+                    }
+                    div { class: "wallet-hero-main",
+                        strong { "{account.name}" }
+                        p { class: "wallet-view-note", role: "status",
+                            "On another device · Read only"
+                        }
+                        div { class: "balance balance-primary", "{balance}" }
+                    }
+                }
+            }
+        };
+    }
+
     rsx! {
         section {
             class: "dashboard",
@@ -170,6 +205,7 @@ pub fn Dashboard(
 
                         div { class: "wallet-nav-actions-pill wallet-hero-identity-chrome",
                             chrome::WalletAccountMenu {
+                                chart: account_chart,
                                 profile: profile.clone(),
                                 app_machine,
                                 snapshot,

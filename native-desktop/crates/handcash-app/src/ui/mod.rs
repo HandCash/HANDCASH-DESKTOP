@@ -210,6 +210,7 @@ pub fn HandCashApp() -> Element {
                             button {
                                 r#type: "button",
                                 class: "status-pill status-pill-btn",
+                                "data-aeon-scope": "wallet-status",
                                 "data-aeon-no-drag": "",
                                 "data-aeon-state": status_view.state_attr,
                                 "data-tone": status_view.tone.as_str(),
@@ -265,6 +266,7 @@ pub fn HandCashApp() -> Element {
                         } else {
                             div {
                                 class: "status-pill",
+                                "data-aeon-scope": "wallet-status",
                                 "data-aeon-no-drag": "",
                                 "data-aeon-state": status_view.state_attr,
                                 "data-tone": status_view.tone.as_str(),

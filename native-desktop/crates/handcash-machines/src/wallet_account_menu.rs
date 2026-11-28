@@ -23,6 +23,8 @@ pub enum WalletAccountMenuState {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WalletAccountMenuContext {
     pub target_account_index: Option<u32>,
+    /// Display-only selection; never activates an account or requests a move.
+    pub viewed_account_index: Option<u32>,
     pub after_switch: AfterSwitch,
     pub move_phase: Option<AccountMovePhase>,
     pub error: Option<String>,
@@ -34,6 +36,7 @@ pub enum WalletAccountMenuEvent {
     Toggle,
     Close,
     Choose { account_index: u32 },
+    View { account_index: Option<u32> },
     EditProfile { account_index: u32, active: bool },
     Switched,
     Create,
@@ -119,6 +122,7 @@ impl HandCashChart for WalletAccountMenuMachine {
                     | WalletAccountMenuEvent::Close
                     | WalletAccountMenuEvent::Displaced { .. }
                     | WalletAccountMenuEvent::Choose { .. }
+                    | WalletAccountMenuEvent::View { .. }
                     | WalletAccountMenuEvent::EditProfile { .. }
                     | WalletAccountMenuEvent::Create
                     | WalletAccountMenuEvent::Move { .. }
@@ -169,7 +173,13 @@ impl HandCashChart for WalletAccountMenuMachine {
                 Self::settle_displacement(&mut ctx, &mut effects);
                 WalletAccountMenuState::Closed
             }
+            (WalletAccountMenuState::Open, WalletAccountMenuEvent::View { account_index }) => {
+                ctx.viewed_account_index = account_index;
+                ctx.error = None;
+                WalletAccountMenuState::Closed
+            }
             (WalletAccountMenuState::Open, WalletAccountMenuEvent::Choose { account_index }) => {
+                ctx.viewed_account_index = None;
                 ctx.target_account_index = Some(account_index);
                 ctx.after_switch = AfterSwitch::Stay;
                 ctx.error = None;
@@ -229,6 +239,7 @@ impl HandCashChart for WalletAccountMenuMachine {
                 WalletAccountMenuState::Switching
             }
             (WalletAccountMenuState::Switching, WalletAccountMenuEvent::Switched) => {
+                ctx.viewed_account_index = None;
                 let open_profile = ctx.after_switch == AfterSwitch::Profile;
                 ctx.target_account_index = None;
                 ctx.after_switch = AfterSwitch::Stay;
@@ -250,6 +261,7 @@ impl HandCashChart for WalletAccountMenuMachine {
                 WalletAccountMenuState::Creating
             }
             (WalletAccountMenuState::Creating, WalletAccountMenuEvent::Created) => {
+                ctx.viewed_account_index = None;
                 ctx.error = None;
                 Self::settle_displacement(&mut ctx, &mut effects);
                 WalletAccountMenuState::Closed
@@ -278,6 +290,44 @@ mod tests {
 
     fn count(actor: &EffectActor<WalletAccountMenuMachine>, eff: WalletAccountMenuEffect) -> usize {
         actor.effects().iter().filter(|&&e| e == eff).count()
+    }
+
+    #[test]
+    fn native_menu_selection_does_not_invoke_account_move() {
+        let menu = include_str!("../../handcash-app/src/ui/chrome.rs");
+        assert!(menu.contains("WalletAccountMenuEvent::View"));
+        assert!(!menu.contains("move_account_here"));
+        assert!(!menu.contains("WalletAccountMenuEvent::Move {"));
+        let dashboard = include_str!("../../handcash-app/src/ui/dashboard.rs");
+        assert!(dashboard.contains("Balance unavailable"));
+        assert!(dashboard.contains("On another device · Read only"));
+        let css = include_str!("../../../../src/styles/handcash.css");
+        assert!(css.contains("max-height: 34px;\n  align-self: center;\n  grid-template-rows: 1fr;"));
+    }
+
+    #[test]
+    fn viewing_never_switches_or_moves_and_can_return_to_active() {
+        let mut actor = start();
+        actor.send(WalletAccountMenuEvent::View { account_index: Some(2) });
+        assert_eq!(actor.state_attr(), "closed");
+        assert_eq!(actor.context().viewed_account_index, Some(2));
+        assert_eq!(actor.context().target_account_index, None);
+        assert!(actor.effects().is_empty());
+        actor.send(WalletAccountMenuEvent::Toggle);
+        assert_eq!(actor.context().viewed_account_index, Some(2));
+        actor.send(WalletAccountMenuEvent::View { account_index: None });
+        assert_eq!(actor.context().viewed_account_index, None);
+        assert_eq!(actor.context().target_account_index, None);
+    }
+
+    #[test]
+    fn choosing_local_account_clears_display_only_selection() {
+        let mut actor = start();
+        actor.send(WalletAccountMenuEvent::View { account_index: Some(2) });
+        actor.send(WalletAccountMenuEvent::Toggle);
+        actor.send(WalletAccountMenuEvent::Choose { account_index: 1 });
+        assert_eq!(actor.context().viewed_account_index, None);
+        assert_eq!(actor.state_attr(), "switching");
     }
 
     #[test]

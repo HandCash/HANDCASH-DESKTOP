@@ -497,6 +497,7 @@ html[data-aeon-mode='light'] .brand-logo-mark {
   flex-shrink: 1;
   justify-content: flex-start;
   align-items: center;
+  align-self: center;
 }
 
 /* Desktop titlebar has room: keep the sync chip on one line. Two-line wrapping
@@ -20317,9 +20318,11 @@ html:is(.platform-mobile, .layout-compact) .titlebar-end > .status-pill {
   width: max-content;
   min-width: 0;
   max-width: none;
-  height: 2rem;
-  min-height: 2rem;
-  max-height: 2rem;
+  height: 34px;
+  min-height: 34px;
+  max-height: 34px;
+  align-self: center;
+  grid-template-rows: 1fr;
   padding: 0 var(--hc-space-2);
   gap: var(--hc-space-2);
   border-radius: var(--hc-radius);
