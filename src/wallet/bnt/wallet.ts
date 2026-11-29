@@ -340,10 +340,11 @@ function displayTag(prefix: string, value: string | undefined): string[] {
 
 function rowTags(assetId: string, deploy: Pick<BntDeploy, 'fields'>, form: 'held' | 'authority' | 'deploy', amount: bigint): string[] {
   const { fields } = deploy
+  const isIpt = fields.mode === 'countersign'
   return stampBrc164Id([
-    BNT_TAG,
+    isIpt ? IPT_TAG : BNT_TAG,
     `${bntFilingOf(fields.kind, fields.mode)}:${assetId}`,
-    form === 'authority' ? 'bnt-authority' : `amt:${amount}`,
+    form === 'authority' ? (isIpt ? 'ipt-authority' : 'bnt-authority') : `amt:${amount}`,
     ...displayTag('sym', fields.sym),
     ...displayTag('name', fields.name),
     ...(fields.col ? [`collection:${fields.col}`] : []),
@@ -387,8 +388,11 @@ async function heldRows(active: ActiveWallet, basket: string, assetId?: string):
     limit: 10_000,
   })
   const rows: BntRow[] = []
+  const isIptBasket = basket === IPT_TOKEN_BASKET || basket === IPT_ITEM_BASKET
   for (const o of page.outputs ?? []) {
-    if (o.spendable === false || !(o.tags ?? []).includes(BNT_TAG) || !o.lockingScript) continue
+    const tags = o.tags ?? []
+    const hasClassTag = isIptBasket ? tags.includes(IPT_TAG) || tags.includes(BNT_TAG) : tags.includes(BNT_TAG)
+    if (o.spendable === false || !hasClassTag || !o.lockingScript) continue
     const read = readBnt(o.lockingScript)
     if (!read || read.form === 'mint') continue
     const [txid, voutRaw] = o.outpoint.replace('_', '.').split('.')

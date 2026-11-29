@@ -1,6 +1,6 @@
 import { Hash, PublicKey, Transaction, TransactionSignature, Utils, UnlockingScript } from '@bsv/sdk'
 import { inputScriptValid, sighashPreimage, sourceOutputOf, sourceTxidOf } from '../txInputs'
-import { BNT_HOLDER_SCOPE, BNT_ISSUER_SCOPE, bntIssuerUnlock, readBnt, sameRules } from './script'
+import { BNT_HOLDER_SCOPE, BNT_ISSUER_SCOPE, bntHeldLock, bntIssuerUnlock, bntOpenUnlock, readBnt, sameRules } from './script'
 import type { BntDeploy } from './validity'
 
 /** BRC-253 §§4–6: bounded, holder-signed acceptor-funded proposal.
@@ -86,6 +86,59 @@ export function validateIptProposal(
   }
   if (sent !== amount) throw new Error('IPT proposal does not conserve units')
   return { requestId, ef: [...ef], assetId: deploy.assetId, inputs, holders, amount }
+}
+
+/** BRC-253 §4 holder-side proposal builder for acceptor-funded transfers.
+ * Builds 1-satoshi held outputs under `deploy.rules`, signs each input with
+ * `ALL|ANYONECANPAY|FORKID` (`0xC1`) on isolated transaction snapshots, and
+ * validates the exact EF before returning. Does not reserve or broadcast.
+ */
+export async function buildIptProposal(args: {
+  deploy: BntDeploy
+  inputs: ReadonlyArray<{ tx: Transaction; vout: number }>
+  outputs: ReadonlyArray<{ holder: string; amount: bigint }>
+  signHolder: (tx: Transaction, vin: number, scope: number) => Promise<number[]>
+}): Promise<IptProposal> {
+  if (args.deploy.rules.mode !== 'countersign') throw new Error('Not an IPT deploy')
+  if (args.inputs.length === 0 || args.inputs.length > IPT_PROPOSAL_MAX_INPUTS ||
+      args.outputs.length === 0 || args.outputs.length > IPT_PROPOSAL_MAX_OUTPUTS) {
+    throw new Error('Invalid IPT proposal size')
+  }
+  const tx = new Transaction()
+  const accepted = new Map<string, { satoshis: number; lockingScript: string }>()
+  let totalIn = 0n
+  for (const item of args.inputs) {
+    const source = Number.isInteger(item.vout) && item.vout >= 0 ? item.tx.outputs[item.vout] : undefined
+    const outpoint = `${item.tx.id('hex')}.${item.vout}`
+    const parsed = source ? readBnt(source.lockingScript) : null
+    if (!source || source.satoshis !== 1 || accepted.has(outpoint) ||
+        !parsed || parsed.form !== 'held' || parsed.assetId !== args.deploy.assetId ||
+        !sameRules(parsed.clause, args.deploy.rules)) {
+      throw new Error('Invalid IPT proposal input')
+    }
+    accepted.set(outpoint, { satoshis: source.satoshis, lockingScript: source.lockingScript.toHex() })
+    totalIn += parsed.amount
+    tx.addInput({ sourceTransaction: item.tx, sourceOutputIndex: item.vout, unlockingScript: new UnlockingScript(), sequence: 0xffffffff })
+  }
+  let totalOut = 0n
+  for (const out of args.outputs) {
+    if (out.amount <= 0n) throw new Error('Invalid IPT output amount')
+    totalOut += out.amount
+    tx.addOutput({
+      satoshis: 1,
+      lockingScript: bntHeldLock({ assetId: args.deploy.assetId, amount: out.amount, clause: { ...args.deploy.rules, holder: out.holder } }),
+    })
+  }
+  if (totalOut !== totalIn) throw new Error('IPT proposal does not conserve units')
+  const unsignedEf = tx.toEF()
+  for (let vin = 0; vin < args.inputs.length; vin++) {
+    const sig = await args.signHolder(Transaction.fromEF(unsignedEf), vin, BNT_HOLDER_SCOPE)
+    if (!sig.length || sig[sig.length - 1] !== BNT_HOLDER_SCOPE) {
+      throw new Error('IPT holder must sign with ALL|ANYONECANPAY|FORKID')
+    }
+    tx.inputs[vin]!.unlockingScript = bntOpenUnlock(sig)
+  }
+  return validateIptProposal(tx.toEF(), args.deploy, accepted)
 }
 
 /** BRC-253 §6 singleton acceptor-funded signing. Call ONLY after policy,

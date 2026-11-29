@@ -280,7 +280,26 @@ describe('open BNT wallet', () => {
     expect(tx.outputs[1]!.lockingScript.toHex()).toBe(bntBeaconLock({
       mode: 'countersign', issuer: { m: 1, keys }, release: { kind: 'hash', rel: 'cd'.repeat(20) },
     }).toHex())
-    expect(owner.rows.find((row) => row.outpoint === `${issued.txid}.0`)?.basket).toBe('iptft')
+    const deployRow = owner.rows.find((row) => row.outpoint === `${issued.txid}.0`)!
+    expect(deployRow.basket).toBe('iptft')
+    expect(deployRow.tags).toEqual(expect.arrayContaining(['ipt', 'iptft:deploy', 'amt:5', 'sym:IPT']))
+    expect(deployRow.tags).not.toContain('bnt')
+  })
+
+  it('refuses spending a countersigned IPT output in signBntAction without signing (BRC-253 §§6, 8)', async () => {
+    const owner = makeInstall()
+    const recipient = makeInstall()
+    const issued = await as(owner, () => issueBntAsset({
+      kind: 'token', sym: 'IPT', supply: '5', max: '10', mode: 'countersign',
+      bcn: `${'ab'.repeat(32)}_0`, sil: 604_800, rel: 'cd'.repeat(20),
+    }))
+    const before = registered.length
+    await expect(as(owner, () => transferBntAsset({ assetId: issued.assetId, recipient: recipient.identityKey, amount: '1' })))
+      .rejects.toMatchObject({ reason: 'invalid-build' })
+    await expect(as(owner, () => mintBntAsset({ assetId: issued.assetId, amount: '1' })))
+      .rejects.toMatchObject({ reason: 'invalid-build' })
+    expect(registered).toHaveLength(before)
+    expect(owner.rows.find((row) => row.outpoint === `${issued.txid}.0`)?.spendable).toBe(true)
   })
 
   it('finds IPT mint authority only in the IPT basket during preflight', async () => {

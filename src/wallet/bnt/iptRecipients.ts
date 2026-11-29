@@ -20,6 +20,55 @@ function ciphertext(value: string): number[] {
   return bytes
 }
 
+export type IptRecipientDisclosure = {
+  vout: number
+  identityKey: string
+  derivationPrefix: string
+  derivationSuffix: string
+}
+
+/** BRC-253 §5 / BRC-69 / BRC-72. Reveal each output's specific holder linkage
+ * to the acceptor (`verifier`) so the acceptor can verify every output's owner.
+ */
+export async function revealIptRecipients(
+  wallet: Pick<WalletInterface, 'revealSpecificKeyLinkage'>,
+  verifier: string,
+  outputs: readonly IptRecipientDisclosure[],
+): Promise<IptRecipient[]> {
+  if (!KEY.test(verifier) || !Array.isArray(outputs) || outputs.length === 0) {
+    throw new Error('IPT recipients must name every output')
+  }
+  const seen = new Set<number>()
+  for (const entry of outputs) {
+    if (!entry || !Number.isInteger(entry.vout) || entry.vout < 0 || entry.vout >= outputs.length ||
+        seen.has(entry.vout) || !KEY.test(entry.identityKey) ||
+        typeof entry.derivationPrefix !== 'string' || typeof entry.derivationSuffix !== 'string' ||
+        !entry.derivationPrefix || !entry.derivationSuffix || entry.derivationPrefix.length > 64 ||
+        entry.derivationSuffix.length > 64 || /\s/.test(entry.derivationPrefix + entry.derivationSuffix)) {
+      throw new Error('Invalid IPT recipient')
+    }
+    seen.add(entry.vout)
+  }
+  const revealed: IptRecipient[] = []
+  for (const entry of outputs) {
+    const linkage = await wallet.revealSpecificKeyLinkage({
+      counterparty: entry.identityKey,
+      verifier,
+      protocolID: [2, 'ipt holder'],
+      keyID: `${entry.derivationPrefix} ${entry.derivationSuffix}`,
+    })
+    revealed.push({
+      vout: entry.vout,
+      identityKey: entry.identityKey,
+      derivationPrefix: entry.derivationPrefix,
+      derivationSuffix: entry.derivationSuffix,
+      encryptedLinkage: Utils.toBase64(linkage.encryptedLinkage),
+      encryptedLinkageProof: Utils.toBase64(linkage.encryptedLinkageProof),
+    })
+  }
+  return revealed
+}
+
 /** BRC-253 §5 / BRC-69 / BRC-72. The sender is authenticated by the enclosing
  * BRC-78 message. Each output, including change, must prove its named owner.
  * Uses wallet decryption, never exports the acceptor's private key.
