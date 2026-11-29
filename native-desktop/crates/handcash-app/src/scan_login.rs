@@ -1025,7 +1025,7 @@ mod tests {
         );
         assert_eq!(r_ok.status, 200);
 
-        // 5. send BRC-78 encrypted vault with approver holding account 0
+        // 5. Transfer seven accounts, including a non-contiguous index, through BRC-78.
         let vault_root = SecretKeyBytes::random();
         let vault_master_ik = vault_root.public_key_hex().unwrap().to_ascii_lowercase();
         let transfer_json = json!({
@@ -1037,7 +1037,12 @@ mod tests {
                 "version": 1,
                 "masterIdentityKey": vault_master_ik,
                 "activeIndex": 0,
-                "accounts": [{ "index": 0, "name": "Primary", "identityKey": vault_master_ik, "holding": { "kind": "here", "seq": 1 } }]
+                "accounts": ([0u32, 1, 2, 3, 4, 5, 8].iter().map(|index| json!({
+                    "index": index,
+                    "name": format!("Transferred wallet {index}"),
+                    "identityKey": "not-trusted-use-derived-key",
+                    "holding": { "kind": "here", "seq": 1 }
+                })).collect::<Vec<_>>())
             },
             "sentAt": now_ms(),
         });
@@ -1064,12 +1069,23 @@ mod tests {
         let sig = body.get("signature").and_then(Value::as_str).unwrap();
         assert_eq!(sig.len(), 128);
 
-        // Approver's account 0 must stay held elsewhere; this device holds account 1.
+        // Every transferred account remains view-only; only the fresh account is local.
         let active = svc.current_session_summary().unwrap();
-        assert_eq!(active.account_index, 1);
+        assert_eq!(active.account_index, 9);
         let accounts = svc.list_vault_accounts();
-        assert_eq!(accounts.len(), 2);
-        assert!(!accounts[0].held_here);
-        assert!(accounts[1].held_here);
+        assert_eq!(accounts.len(), 8);
+        for (account, index) in accounts.iter().zip([0u32, 1, 2, 3, 4, 5, 8, 9]) {
+            assert_eq!(account.index, index);
+            assert_eq!(account.held_here, index == 9);
+            if index != 9 {
+                assert_eq!(account.name, format!("Transferred wallet {index}"));
+            }
+            let master = VaultMaster::Brc42 { key_hex: vault_root.to_hex().to_string() };
+            assert_eq!(account.identity_key, master.account_private_key(index).unwrap().public_key_hex().unwrap());
+        }
+        // Protection/password changes and a later unlock must retain the full list.
+        svc.set_password_from_open("Strong-test-password-42!").unwrap();
+        svc.unlock_with_password("Strong-test-password-42!").unwrap();
+        assert_eq!(svc.list_vault_accounts(), accounts);
     }
 }

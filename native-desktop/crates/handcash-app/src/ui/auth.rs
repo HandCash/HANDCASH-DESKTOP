@@ -27,6 +27,48 @@ use handcash_primitives::keys::MnemonicScheme;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+#[cfg(test)]
+mod onboarding_completion_tests {
+    use super::*;
+    use handcash_machines::{app::AppState, EffectActor};
+
+    #[test]
+    fn scan_signin_and_recovery_finish_protection_from_onboarding_or_locked() {
+        for (has_vault, orphaned_toolbox) in [(false, false), (false, true), (true, false)] {
+            let pending = PendingOnboard {
+                profile: SessionSummary {
+                    handle: "synthetic".into(),
+                    chain: "main".into(),
+                    address: "synthetic-address".into(),
+                    identity_key: "synthetic-identity".into(),
+                    account_id: "acct-0".into(),
+                    account_index: 0,
+                    toolbox_db_name: "synthetic".into(),
+                    generation: 1,
+                    has_mnemonic: false,
+                    derivation: "brc157".into(),
+                },
+                balance_sats: 42,
+                wrap_password: "synthetic-only".into(),
+                mnemonic: None,
+                step: OnboardStep::Protect,
+            };
+            let mut actor = EffectActor::<AppMachine>::default();
+            actor.send(AppEvent::Bootstrapped {
+                has_vault,
+                version: "test".into(),
+                orphaned_toolbox,
+            });
+            actor.send(pending.completion_event());
+            assert_eq!(*actor.state(), AppState::Ready);
+            assert_eq!(actor.context().balance_sats, 42);
+            assert_eq!(actor.context().profile.as_ref().unwrap().handle, "synthetic");
+            assert!(!actor.context().recovery_only);
+            assert_eq!(actor.context().error, None);
+        }
+    }
+}
+
 const AUTH_ENTRY_TAGLINES: &[&str] = &[
     "Exchange directly with peers.",
     "Value that moves between people.",
@@ -48,7 +90,16 @@ struct PendingOnboard {
     wrap_password: String,
     mnemonic: Option<String>,
     step: OnboardStep,
-    is_create: bool,
+}
+
+impl PendingOnboard {
+    fn completion_event(&self) -> AppEvent {
+        // Sign-in and recovery also finish onboarding, where Unlocked is ignored.
+        AppEvent::Created {
+            profile: session_to_wallet_profile(&self.profile),
+            balance_sats: self.balance_sats,
+        }
+    }
 }
 
 const MESH_VIEW_W: f32 = 1200.0;
@@ -1020,21 +1071,8 @@ pub fn AuthFlow(
                                             Ok(()) => {
                                                 protect_pw.set(String::new());
                                                 protect_confirm.set(String::new());
-                                                let sum = p_protect.profile.clone();
-                                                let sats = p_protect.balance_sats;
-                                                let is_create = p_protect.is_create;
+                                                app_machine.send(p_protect.completion_event());
                                                 pending_onboard.set(None);
-                                                if is_create {
-                                                    app_machine.send(AppEvent::Created {
-                                                        profile: session_to_wallet_profile(&sum),
-                                                        balance_sats: sats,
-                                                    });
-                                                } else {
-                                                    app_machine.send(AppEvent::Unlocked {
-                                                        profile: session_to_wallet_profile(&sum),
-                                                        balance_sats: sats,
-                                                    });
-                                                }
                                             }
                                             Err(e) => {
                                                 protect_error.set(Some(e));
@@ -1051,7 +1089,12 @@ pub fn AuthFlow(
         }
     }
 
-    let mode = *auth_mode.read();
+    // Wiping returns the app to onboarding without remounting this form.
+    // An old unlock selection is only valid while a vault is locked.
+    let mode = match (*auth_mode.read(), is_locked) {
+        (AuthFormMode::Unlock, false) => AuthFormMode::Entry,
+        (mode, _) => mode,
+    };
 
     // ── OnboardEntryPanel (`src/components/OnboardEntryPanel.tsx`) ──
     if !is_locked && mode == AuthFormMode::Entry {
@@ -1119,6 +1162,8 @@ pub fn AuthFlow(
                 DeviceSignInPanel {
                     on_signed_in: move |(sum, wrap_pw): (SessionSummary, String)| {
                         unlock_chart.send(UnlockEvent::Success);
+                        svc_signed_in.spawn_sync_identities_from_peers();
+                        svc_signed_in.spawn_recompose_if_empty(false);
                         let snap = svc_signed_in.read_snapshot();
                         let sats = snap.balance.displayed_sats;
                         snapshot.set(snap);
@@ -1128,7 +1173,6 @@ pub fn AuthFlow(
                             wrap_password: wrap_pw,
                             mnemonic: None,
                             step: OnboardStep::Protect,
-                            is_create: false,
                         }));
                     },
                     on_other_ways: move |_| {
@@ -1244,6 +1288,7 @@ pub fn AuthFlow(
                                         balance_sats: sats,
                                     });
                                     svc_submit.spawn_sync_identities_from_peers();
+                                    svc_submit.spawn_recompose_if_empty(false);
                                 }
                                 Err(err) => {
                                     unlock_chart.send(UnlockEvent::Fail {
@@ -1274,7 +1319,6 @@ pub fn AuthFlow(
                                         wrap_password: wrap_pw,
                                         mnemonic: phrase,
                                         step: OnboardStep::KeysBackup,
-                                        is_create: true,
                                     }));
                                 }
                                 Err(err) => {
@@ -1302,6 +1346,8 @@ pub fn AuthFlow(
                                 Ok((sum, wrap_pw)) => {
                                     mnemonic_input.set(String::new());
                                     unlock_chart.send(UnlockEvent::Success);
+                                    svc_submit.spawn_sync_identities_from_peers();
+                                    svc_submit.spawn_recompose_if_empty(false);
                                     let snap = svc_submit.read_snapshot();
                                     let sats = snap.balance.displayed_sats;
                                     snapshot.set(snap);
@@ -1311,7 +1357,6 @@ pub fn AuthFlow(
                                         wrap_password: wrap_pw,
                                         mnemonic: None,
                                         step: OnboardStep::History,
-                                        is_create: false,
                                     }));
                                 }
                                 Err(err) => {
@@ -1333,6 +1378,8 @@ pub fn AuthFlow(
                                 Ok((sum, wrap_pw)) => {
                                     root_key_input.set(String::new());
                                     unlock_chart.send(UnlockEvent::Success);
+                                    svc_submit.spawn_sync_identities_from_peers();
+                                    svc_submit.spawn_recompose_if_empty(false);
                                     let snap = svc_submit.read_snapshot();
                                     let sats = snap.balance.displayed_sats;
                                     snapshot.set(snap);
@@ -1342,7 +1389,6 @@ pub fn AuthFlow(
                                         wrap_password: wrap_pw,
                                         mnemonic: None,
                                         step: OnboardStep::History,
-                                        is_create: false,
                                     }));
                                 }
                                 Err(err) => {
@@ -1368,6 +1414,8 @@ pub fn AuthFlow(
                                 Ok((sum, wrap_pw)) => {
                                     shares_input.set(String::new());
                                     unlock_chart.send(UnlockEvent::Success);
+                                    svc_submit.spawn_sync_identities_from_peers();
+                                    svc_submit.spawn_recompose_if_empty(false);
                                     let snap = svc_submit.read_snapshot();
                                     let sats = snap.balance.displayed_sats;
                                     snapshot.set(snap);
@@ -1377,7 +1425,6 @@ pub fn AuthFlow(
                                         wrap_password: wrap_pw,
                                         mnemonic: None,
                                         step: OnboardStep::History,
-                                        is_create: false,
                                     }));
                                 }
                                 Err(err) => {

@@ -693,6 +693,17 @@ mod tests {
     }
 
     #[test]
+    fn setup_radios_have_explicit_compact_geometry_and_selected_paint() {
+        let out = &*SCOPED_SHEETS;
+        let radio = out.split(".wallet-setup-option input[type='radio'] {").nth(1).unwrap()
+            .split('}').next().unwrap();
+        for declaration in ["width: 18px", "height: 18px", "padding: 0", "border-radius: 50%"] {
+            assert!(radio.contains(declaration), "missing {declaration}");
+        }
+        assert!(out.contains(".wallet-setup-option.is-selected input[type='radio']"));
+    }
+
+    #[test]
     fn shipped_sheets_have_no_html_selectors_left() {
         let out = &*SCOPED_SHEETS;
         let open = out.matches('{').count();

@@ -5041,7 +5041,12 @@ html:not(.platform-mobile):not(.layout-compact) .wallet-hero-identity-chrome .wa
 
 .wallet-account-dropdown {
   position: absolute;
-  top: calc(100% + 6px);
+  /* Separate percentage and spacing: native calc percentages use viewport width. */
+  top: 100%;
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
   /* Anchor to the chip's right edge; keep a usable menu width even when
      the trigger is only as wide as $handle + caret + copy. */
   left: auto;
@@ -5103,6 +5108,12 @@ html:not(.platform-mobile):not(.layout-compact) .wallet-hero-identity-chrome .wa
   gap: 4px;
   max-height: 240px;
   overflow: auto;
+}
+
+.wallet-account-list > li,
+.wallet-account-row {
+  width: 100%;
+  min-width: 0;
 }
 
 .wallet-account-option {
@@ -17484,8 +17495,33 @@ html[data-aeon-platform='linux'] [data-aeon-scroll='hover']::-webkit-scrollbar-t
   gap: 8px;
 }
 
-[data-aeon-scope='onboard-protect'] .wallet-setup-option input {
-  margin-top: 3px;
+/* Explicit radio geometry also works in native renderers without browser
+ * form-control painting; never inherit the text-input dimensions. */
+.wallet-setup-option input[type='radio'] {
+  appearance: none;
+  box-sizing: border-box;
+  width: 18px;
+  min-width: 18px;
+  max-width: 18px;
+  height: 18px;
+  min-height: 18px;
+  max-height: 18px;
+  padding: 0;
+  margin: 3px 0 0;
+  border: 2px solid var(--hc-muted);
+  border-radius: 50%;
+  background: var(--hc-bg);
+  cursor: pointer;
+}
+
+.wallet-setup-option.is-selected input[type='radio'] {
+  border-color: var(--hc-accent);
+  background: var(--hc-accent);
+}
+
+.wallet-setup-option input[type='radio']:focus-visible {
+  outline: 2px solid var(--hc-accent);
+  outline-offset: 3px;
 }
 
 /* Wide desktop uses the same inverted segmented selector as compact layouts,

@@ -8,12 +8,12 @@
 //! - Native app-browser window launcher
 
 use crate::messagebox::{build_messagebox_auth_headers, default_messagebox_base};
-use crate::state::{now_ms, AppServices, DEVICE_ID_STORAGE_KEY, HISTORY_BACKUP_PREFS_KEY, SUGGESTED_HISTORY_BACKUP_BASE_URL};
-use handcash_primitives::encoding::{decode_hex, encode_hex};
+use crate::state::{now_ms, AppServices, DEVICE_ID_STORAGE_KEY};
+use handcash_primitives::encoding::{decode_hex, encode_hex, sha256};
 use handcash_primitives::keys::{sign_ecdsa_compact, verify_ecdsa_der, SecretKeyBytes};
 use handcash_shell::log_privacy::LogScrubber;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::cell::Cell;
 use std::process::Command;
 use std::time::Duration;
@@ -254,19 +254,86 @@ pub fn check_history_upload_guard(
     EmptyGuardDecision::Allow
 }
 
+const BRC39_MEDIA: &str = "application/vnd.brc39.wallet";
+
 pub fn resolved_history_base_url(services: &AppServices) -> String {
-    services
-        .durable
-        .get(HISTORY_BACKUP_PREFS_KEY)
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| {
-            v.get("baseUrl")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| s.starts_with("https://") || s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost"))
-                .map(ToString::to_string)
-        })
-        .unwrap_or_else(|| SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string())
+    let prefs = services.load_history_backup_prefs();
+    let candidate = prefs.effective_base_url().trim();
+    if candidate.starts_with("https://")
+        || candidate.starts_with("http://127.0.0.1")
+        || candidate.starts_with("http://localhost")
+    {
+        candidate.trim_end_matches('/').to_string()
+    } else {
+        crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string()
+    }
+}
+
+/// Canonical BRC-39 object URL (`src/wallet/historyBackupPrefs.ts:historyBackupObjectUrl`).
+pub fn history_backup_object_url(base_url: &str, identity_key: &str) -> String {
+    format!(
+        "{}/v1/wallets/{}/wallet.brc39",
+        base_url.trim_end_matches('/'),
+        identity_key.trim()
+    )
+}
+
+fn url_path_and_query(url: &str) -> &str {
+    if let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) {
+        if let Some(pos) = rest.find('/') {
+            return &rest[pos..];
+        }
+    }
+    "/"
+}
+
+/// Build `HandCash-request-v1` signed request headers matching `src/wallet/identityRequestAuth.ts`.
+pub fn signed_identity_request_headers(
+    root: &SecretKeyBytes,
+    scope: &str,
+    method: &str,
+    url: &str,
+    content_type: &str,
+    body_bytes: &[u8],
+    timestamp_ms: i64,
+    exported_at: &str,
+    spendable_sats: &str,
+    action_count: &str,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let ik = root.public_key_hex().map_err(|e| e.to_string())?.to_ascii_lowercase();
+    let body_hash = encode_hex(&sha256(body_bytes));
+    let nonce = encode_hex(&SecretKeyBytes::random().as_bytes()[..16]);
+    let path_q = url_path_and_query(url);
+    let bound = json!([
+        ["content-type", content_type],
+        ["content-disposition", ""],
+        ["x-handcash-recipient", ""],
+        ["x-brc33-recipient", ""],
+        ["x-handcash-filename", ""],
+        ["x-brc33-filename", ""],
+        ["x-handcash-exported-at", exported_at],
+        ["x-handcash-spendable-sats", spendable_sats],
+        ["x-handcash-action-count", action_count],
+        ["if-match", ""],
+    ]);
+    let text = json!([
+        "HandCash-request-v1",
+        scope,
+        method.to_ascii_uppercase(),
+        path_q,
+        timestamp_ms,
+        nonce,
+        body_hash,
+        bound,
+    ])
+    .to_string();
+    let sig = sign_ecdsa_compact(root, text.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(vec![
+        ("X-HandCash-Identity", ik),
+        ("X-HandCash-Timestamp", timestamp_ms.to_string()),
+        ("X-HandCash-Nonce", nonce),
+        ("X-HandCash-Request-Signature", encode_hex(&sig)),
+    ])
 }
 
 pub async fn upload_brc39_cloud(
@@ -297,13 +364,18 @@ pub async fn upload_brc39_cloud(
         .map_err(|e| e.to_string())?;
     let local_outputs = if bal.displayed_sats > 0 { 1 } else { 0 };
     let base = resolved_history_base_url(services);
-    let url = format!("{}/v1/history/{identity_key}", base.trim_end_matches('/'));
+    let url = history_backup_object_url(&base, &identity_key);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())?;
-    // Probe remote existence for empty-local guard.
-    let remote_non_empty = match client.head(&url).send().await {
+    // Signed HEAD probe for empty-local guard.
+    let head_headers = signed_identity_request_headers(&root, "history", "HEAD", &url, "", &[], now_ms(), "", "", "")?;
+    let mut head_req = client.head(&url);
+    for (k, v) in head_headers {
+        head_req = head_req.header(k, v);
+    }
+    let remote_non_empty = match head_req.send().await {
         Ok(r) => r.status().is_success(),
         Err(_) => false,
     };
@@ -316,8 +388,29 @@ pub async fn upload_brc39_cloud(
         }
         EmptyGuardDecision::Allow => {}
     }
-    let headers = build_messagebox_auth_headers(&root, "PUT", "brc39-history", now_ms())?;
-    let mut req = client.put(&url).body(ciphertext_bytes.to_vec());
+    let ts = now_ms();
+    let exported_at = ts.to_string();
+    let sats_str = bal.spendable_sats.to_string();
+    let act_str = act.total.to_string();
+    let headers = signed_identity_request_headers(
+        &root,
+        "history",
+        "PUT",
+        &url,
+        BRC39_MEDIA,
+        ciphertext_bytes,
+        ts,
+        &exported_at,
+        &sats_str,
+        &act_str,
+    )?;
+    let mut req = client
+        .put(&url)
+        .header("Content-Type", BRC39_MEDIA)
+        .header("X-HandCash-Exported-At", &exported_at)
+        .header("X-HandCash-Spendable-Sats", &sats_str)
+        .header("X-HandCash-Action-Count", &act_str)
+        .body(ciphertext_bytes.to_vec());
     for (k, v) in headers {
         req = req.header(k, v);
     }
@@ -328,20 +421,22 @@ pub async fn upload_brc39_cloud(
     Ok(format!("Uploaded {} bytes to cloud backup", ciphertext_bytes.len()))
 }
 
-pub async fn download_brc39_cloud(services: &AppServices) -> Result<Vec<u8>, String> {
-    let (root, identity_key) = {
-        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
-        let active = guard.as_ref().ok_or("Wallet is locked.")?;
-        (active.deriver.root_key().clone(), active.summary.identity_key.clone())
-    };
+/// Download a BRC-39 cloud backup for a specific account key (read-only; never activates an engine).
+pub async fn download_brc39_cloud_for_key(
+    services: &AppServices,
+    root: &SecretKeyBytes,
+) -> Result<Vec<u8>, String> {
+    let identity_key = root.public_key_hex().map_err(|e| e.to_string())?.to_ascii_lowercase();
     let base = resolved_history_base_url(services);
-    let url = format!("{}/v1/history/{identity_key}", base.trim_end_matches('/'));
+    let url = history_backup_object_url(&base, &identity_key);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())?;
-    let headers = build_messagebox_auth_headers(&root, "GET", "brc39-history", now_ms())?;
-    let mut req = client.get(&url);
+    let headers = signed_identity_request_headers(&root, "history", "GET", &url, "", &[], now_ms(), "", "", "")?;
+    let mut req = client
+        .get(&url)
+        .header("Accept", format!("{BRC39_MEDIA}, application/octet-stream, */*"));
     for (k, v) in headers {
         req = req.header(k, v);
     }
@@ -352,13 +447,30 @@ pub async fn download_brc39_cloud(services: &AppServices) -> Result<Vec<u8>, Str
     resp.bytes().await.map(|b| b.to_vec()).map_err(|e| e.to_string())
 }
 
-/// Recompose wallet: history replica first, then chain ingest (`src/wallet/layers.ts`).
+pub async fn download_brc39_cloud(services: &AppServices) -> Result<Vec<u8>, String> {
+    let root = {
+        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+        let active = guard.as_ref().ok_or("Wallet is locked.")?;
+        active.deriver.root_key().clone()
+    };
+    download_brc39_cloud_for_key(services, &root).await
+}
+
+/// Recompose wallet: history replica first (download + decrypt + merge), then chain ingest (`src/wallet/layers.ts`).
+/// History failure does not skip chain ingest.
 pub async fn recompose_wallet(services: &AppServices) -> Result<String, String> {
     let history_note = match download_brc39_cloud(services).await {
-        Ok(bytes) => format!("cloud history ({} B)", bytes.len()),
-        Err(_) => "local history".to_string(),
+        Ok(bytes) => match services.restore_brc39_backup_bytes_async(&bytes, None).await {
+            Ok(msg) => {
+                services.notify_snapshot_changed();
+                format!("cloud history ({msg})")
+            }
+            Err(e) => format!("cloud history error: {e}"),
+        },
+        Err(e) => format!("local history ({e})"),
     };
     let chain_note = services.sync_now_async().await?;
+    services.notify_snapshot_changed();
     Ok(format!("Recomposed via {history_note}; {chain_note}"))
 }
 
@@ -520,6 +632,30 @@ pub async fn move_account_here(services: &AppServices, account_index: u32) -> Re
     if let Ok(raw) = serde_json::to_string(&holder) {
         let _ = services.durable.set(&holder_key, &raw, false);
     }
+    // Update local vault-accounts cache so `list_vault_accounts` immediately reflects `held_here = true`.
+    let master_ik = {
+        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|a| a.vault.record.identity_key.clone())
+    };
+    if let Some(master_ik) = master_ik {
+        let store_key = format!("{}{master_ik}", crate::state::VAULT_ACCOUNTS_PREFIX);
+        if let Some(raw) = services.durable.get(&store_key) {
+            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(arr) = v.get_mut("accounts").and_then(serde_json::Value::as_array_mut) {
+                    for item in arr.iter_mut() {
+                        if item.get("index").and_then(serde_json::Value::as_u64) == Some(account_index as u64) {
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.insert("holding".into(), json!({ "kind": "here" }));
+                            }
+                        }
+                    }
+                }
+                if let Ok(updated) = serde_json::to_string(&v) {
+                    let _ = services.durable.set(&store_key, &updated, false);
+                }
+            }
+        }
+    }
     Ok(format!("Moved account #{account_index} to this device"))
 }
 
@@ -576,5 +712,30 @@ mod tests {
         let mut tampered = rec.clone();
         tampered.holder_device_id = "dev-2".into();
         assert!(!verify_holder_record(&tampered));
+    }
+
+    #[test]
+    fn history_backup_url_and_signed_headers_match_brc_cloud_contract() {
+        assert_eq!(
+            crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL,
+            crate::health::PUBLIC_BRC_CLOUD_ORIGIN
+        );
+        let ik = "02abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let url = history_backup_object_url("https://brc-cloud.bcryderman.workers.dev/", ik);
+        assert_eq!(
+            url,
+            format!("https://brc-cloud.bcryderman.workers.dev/v1/wallets/{ik}/wallet.brc39")
+        );
+        assert_eq!(url_path_and_query(&url), format!("/v1/wallets/{ik}/wallet.brc39"));
+        let sk = SecretKeyBytes::random();
+        let headers = signed_identity_request_headers(&sk, "history", "GET", &url, "", &[], 1_700_000_000_000, "", "", "").unwrap();
+        assert_eq!(headers.len(), 4);
+        assert_eq!(headers[0].0, "X-HandCash-Identity");
+        assert_eq!(headers[0].1, sk.public_key_hex().unwrap().to_ascii_lowercase());
+        assert_eq!(headers[1], ("X-HandCash-Timestamp", "1700000000000".to_string()));
+        assert_eq!(headers[2].0, "X-HandCash-Nonce");
+        assert_eq!(headers[2].1.len(), 32);
+        assert_eq!(headers[3].0, "X-HandCash-Request-Signature");
+        assert_eq!(headers[3].1.len(), 128);
     }
 }

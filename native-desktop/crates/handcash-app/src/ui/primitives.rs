@@ -1191,7 +1191,13 @@ pub fn DeferredImage(
             }
         };
     };
+    #[cfg(feature = "aeon")]
+    return rsx! {
+        crate::ui::artwork::DeferredArtworkImage { src: img_src, alt, class, width, height, ready, skeleton_class }
+    };
+    #[cfg(not(feature = "aeon"))]
     let state = if ready { "ready" } else { "loading" };
+    #[cfg(not(feature = "aeon"))]
     rsx! {
         span {
             class: "deferred-image",

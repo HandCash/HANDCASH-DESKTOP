@@ -21,6 +21,7 @@ use crate::ui::primitives::{
     SignerFingerprint,
 };
 use crate::ui::EmptyState;
+use crate::ui::artwork::ArtworkImage;
 use aeon_dioxus::use_aeon_machine;
 use base64::Engine as _;
 use dioxus::prelude::*;
@@ -257,7 +258,7 @@ pub fn IssuerIdentityMark(view: IssuerView, #[props(default)] class: Option<Stri
             title: "{title}",
             if let Some(ref src) = view.image_url {
                 span { class: "identity-pill-lead",
-                    img { class: "identity-pill-image", src: "{src}", alt: "", width: 16, height: 16 }
+                    ArtworkImage { class: "identity-pill-image", src: src.clone(), width: 16, height: 16 }
                 }
             } else if let Some(ref id) = view.profile_id {
                 span { class: "identity-pill-lead",
@@ -312,7 +313,7 @@ fn CollectFacepile(faces: Vec<(String, Option<String>)>) -> Element {
             for (outpoint, image) in faces.into_iter().take(FACE_LIMIT) {
                 span { key: "{outpoint}", class: "collect-facepile-face",
                     if let Some(src) = image {
-                        img { src: "{src}", alt: "", width: 36, height: 36, decoding: "async" }
+                        ArtworkImage { src, width: 36, height: 36 }
                     } else {
                         span { class: "collectable-media-fallback", "aria-hidden": "true",
                             CollectablesIcon { size: 16 }
@@ -594,7 +595,7 @@ fn collect_grid_card(
                 },
                 div { class: "collectable-media",
                     if let Some(art_url) = art_url {
-                        img { class: "collectable-img", src: "{art_url}", alt: "{item.name}" }
+                        ArtworkImage { class: "collectable-img", src: art_url.clone(), alt: item.name.clone() }
                     } else {
                         span { class: "collectable-media-fallback", "aria-hidden": "true",
                             CollectablesIcon { size: 36 }
@@ -657,7 +658,7 @@ fn collect_list_row(
                 },
                 div { class: "collectable-media collectable-media-sm",
                     if let Some(art_url) = art_url {
-                        img { class: "collectable-img", src: "{art_url}", alt: "{item.name}" }
+                        ArtworkImage { class: "collectable-img", src: art_url.clone(), alt: item.name.clone() }
                     } else {
                         span { class: "collectable-media-fallback", "aria-hidden": "true",
                             CollectablesIcon { size: 22 }
@@ -943,13 +944,11 @@ pub fn InventoryPanel(
                                                             open_shelf.set(next);
                                                         },
                                                         if let Some(ref src) = shelf.avatar_url {
-                                                            img {
+                                                            ArtworkImage {
                                                                 class: "collect-issuer-icon",
-                                                                src: "{src}",
-                                                                alt: "",
+                                                                src: src.clone(),
                                                                 width: 40,
                                                                 height: 40,
-                                                                decoding: "async",
                                                             }
                                                         } else {
                                                             CollectFacepile { faces }
@@ -1304,7 +1303,7 @@ pub fn CollectableDetailsPanel(
             div { class: "collectable-details-hero",
                 div { class: "collectable-media collectable-media-md",
                     if let Some(ref art) = art_url {
-                        img { class: "collectable-img", src: "{art}", alt: "{item.name}" }
+                        ArtworkImage { class: "collectable-img", src: art.clone(), alt: item.name.clone() }
                     } else {
                         span { class: "collectable-media-fallback", "aria-hidden": "true",
                             CollectablesIcon { size: 40 }
@@ -1397,7 +1396,7 @@ fn preview_media(items: &[ItemCardRow], snap: &WalletSnapshot) -> Element {
         for item in items.iter().take(3) {
             div { class: "collectable-media collectable-media-sm", key: "{item.outpoint}",
                 if let Some(art) = snap.item_art.get(&item.outpoint) {
-                    img { class: "collectable-img", src: "{art}", alt: "{item.name}", width: 48, height: 48 }
+                    ArtworkImage { class: "collectable-img", src: art.clone(), alt: item.name.clone(), width: 48, height: 48 }
                 } else {
                     span { class: "collectable-media-fallback", "aria-hidden": "true",
                         CollectablesIcon { size: 22 }
@@ -1829,14 +1828,14 @@ pub fn BurnAssetPanel(
                                     span { class: "burn-batch-preview", "aria-hidden": "true",
                                         for item in items.iter().take(3) {
                                             if let Some(art) = snap.item_art.get(&item.outpoint) {
-                                                img { key: "{item.outpoint}", src: "{art}", alt: "", width: 40, height: 40 }
+                                                ArtworkImage { key: "{item.outpoint}", src: art.clone(), width: 40, height: 40 }
                                             } else {
                                                 CollectablesIcon { key: "{item.outpoint}", size: 20 }
                                             }
                                         }
                                     }
                                 } else if let Some(ref art) = first_art {
-                                    img { class: "burn-hero-image", src: "{art}", alt: "{first.name}", width: 48, height: 48 }
+                                    ArtworkImage { class: "burn-hero-image", src: art.clone(), alt: first.name.clone(), width: 48, height: 48 }
                                 } else {
                                     span { class: "burn-hero-model", "aria-hidden": "true",
                                         CollectablesIcon { size: 26 }
@@ -1912,6 +1911,112 @@ pub fn BurnAssetPanel(
 #[cfg(test)]
 mod burn_economics_ts_port_tests {
     use super::*;
+
+    #[cfg(feature = "aeon")]
+    fn native_collectables_layout() -> Element {
+        let nav_child = use_hook(|| Signal::new(None::<NavChild>));
+        let selected = use_hook(|| Signal::new(BTreeSet::<String>::new()));
+        let items: Vec<_> = (0..12).map(|i| ItemCardRow {
+            outpoint: format!("synthetic:{i}"),
+            origin_outpoint: format!("synthetic:{i}"),
+            basket: "1sat".into(),
+            authenticity_status: "unproven".into(),
+            authenticity_reason: None, verified_at_ms: None, issuer_key: None,
+            name: format!("Collectable {i}"), mime: "image/png".into(),
+            art_blob_hash: None, sort_key: i,
+        }).collect();
+        let css = &*crate::css_scope::SCOPED_SHEETS;
+        let theme = crate::theme::build_theme_override_css(&crate::theme::ResolvedTheme::dark_handcash());
+        let art = format!("data:image/svg+xml;base64,{}", base64::engine::general_purpose::STANDARD.encode(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"><rect width="128" height="128" fill="red"/></svg>"##));
+        rsx! {
+            style { "{css}" }
+            style { "{theme}" }
+            div { class: "hc-root", "data-hc": "", "data-aeon-mode": "dark",
+                div { class: "nav-section-body nav-section-with-scroll", "data-aeon-scope": "collectables", "data-aeon-state": "view", style: "width: 760px; height: 600px;",
+                    div { class: "nav-section-scroll-body",
+                    section { class: "collect-items-section",
+                    div { class: "collect-collections",
+                        for shelf in 0..6 {
+                            section { class: "collect-collection", key: "{shelf}",
+                                div { class: "collect-collection-head",
+                                    button { class: "collect-collection-trigger",
+                                        span { class: "collect-issuer-icon", "Art" }
+                                        span { class: "collect-collection-body", "Collection {shelf}" }
+                                        span { class: "collect-collection-indicator", "⌄" }
+                                    }
+                                }
+                                div { class: "collect-collection-body-content",
+                                    div { class: "collect-nested-collection",
+                                        h3 { class: "collect-section-title", "Pixel Foxes" }
+                                        ul { class: "collection-grid collectables-grid",
+                                            for item in items.iter().skip(shelf * 2).take(2) {
+                                                {collect_grid_card(item, Some(art.clone()), false, nav_child, selected)}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        }
+        }
+    }
+
+    #[cfg(feature = "aeon")]
+    #[test]
+    fn native_collectables_shelves_and_cards_have_content_height() {
+        use aeon_native::{layout::LayoutEngine, mutations::TreeMutationWriter, tree::AeonTree};
+        let mut dom = VirtualDom::new(native_collectables_layout);
+        let mut tree = AeonTree::new();
+        dom.rebuild(&mut TreeMutationWriter::new(&mut tree));
+        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+        let mut engine = LayoutEngine::new();
+        let start = std::time::Instant::now();
+        let layout = engine.compute(&tree.nodes, tree.root, 1120.0, 760.0, &tokens);
+        eprintln!("collectables native layout: {:?}", start.elapsed());
+        for node in tree.nodes.iter().flatten() {
+            let class = node.attr("class").unwrap_or("");
+            if class == "collect-collection" || class.contains("collection-grid-card") || class == "collectable-media" {
+                let rect = layout.get(node.id).unwrap().abs_rect;
+                assert!(rect.height >= 40.0, "collapsed {class}: {rect:?}");
+                if class.contains("collection-grid-card") {
+                    let mut parent = node.parent;
+                    while let Some(id) = parent {
+                        let ancestor = tree.get(id).unwrap();
+                        if ancestor.attr("class") == Some("collect-collection") {
+                            let shelf = layout.get(id).unwrap().abs_rect;
+                            assert!(rect.y >= shelf.y && rect.y + rect.height <= shelf.y + shelf.height + 1.0,
+                                "card clipped by shelf: card={rect:?}, shelf={shelf:?}");
+                        }
+                        parent = ancestor.parent;
+                    }
+                }
+                if class == "collectable-media" {
+                    assert!((rect.height - rect.width).abs() < 2.0, "media must be square: {rect:?}");
+                }
+            }
+        }
+        let mut cards: Vec<_> = tree.nodes.iter().flatten()
+            .filter(|n| n.attr("class").unwrap_or("").contains("collection-grid-card"))
+            .map(|n| layout.get(n.id).unwrap().abs_rect).collect();
+        assert_eq!(cards.len(), 12);
+        cards.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+        assert_eq!(cards[0].y, cards[1].y, "cards must share a grid row");
+        assert!(cards[1].x > cards[0].x, "grid must not collapse to one column");
+        let last = cards.last().unwrap();
+        assert!(last.y + last.height > 600.0, "content must overflow the viewport");
+
+        let mut session = aeon_native::AeonNativeSession::new(native_collectables_layout, 1120.0, 760.0);
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
+            assert!(session.dispatch_wheel(50.0, 300.0, 0.0, -10.0));
+        }
+        eprintln!("collectables 10 scroll frames: {:?}", start.elapsed());
+    }
 
     #[test]
     fn authenticity_display_requires_a_protocol_verdict() {

@@ -57,7 +57,7 @@ pub const BACKUP_FORMATS_SAVED_KEY: &str = "handcash.backup.formatsSaved.v1";
 pub const DEVICE_ID_STORAGE_KEY: &str = "handcash.brc100.deviceId.v1";
 pub const DEVICE_WALLETS_STORAGE_KEY: &str = "handcash.brc100.deviceWallets.v1";
 pub const SIGNIN_EMAIL_STORAGE_KEY: &str = "handcash.brc100.signinEmail.v1";
-pub const SUGGESTED_HISTORY_BACKUP_BASE_URL: &str = "https://cloud.handcash.io";
+pub const SUGGESTED_HISTORY_BACKUP_BASE_URL: &str = crate::health::PUBLIC_BRC_CLOUD_ORIGIN;
 pub const APPEARANCE_STORAGE_KEY: &str = "handcash.appearance";
 pub const FIAT_CURRENCY_STORAGE_KEY: &str = "handcash.brc100.fiatCurrency";
 pub const BSV_USD_STORAGE_KEY: &str = "handcash.brc100.bsvUsd";
@@ -717,7 +717,8 @@ pub fn fill_item_art_from_cache_with_meta(
         return;
     };
     for item in items {
-        if item_art.contains_key(&item.outpoint) {
+        // A fallback URL must not mask the locally derived inscription bytes.
+        if item_art.get(&item.outpoint).is_some_and(|src| src.starts_with("data:")) {
             continue;
         }
         let media_orig = item_meta
@@ -760,20 +761,31 @@ pub fn fill_item_art_remote(
     items: &[ItemCardRow],
     item_art: &mut HashMap<String, String>,
 ) {
+    fill_item_art_remote_with_meta(chain, items, &HashMap::new(), item_art);
+}
+
+fn fill_item_art_remote_with_meta(
+    chain: &str,
+    items: &[ItemCardRow],
+    item_meta: &HashMap<String, ItemDisplayMeta>,
+    item_art: &mut HashMap<String, String>,
+) {
     let base = if chain == "main" {
         "https://ordinals.gorillapool.io"
     } else {
         "https://testnet.ordinals.gorillapool.io"
     };
     for item in items {
-        if item_art.contains_key(&item.outpoint) {
+        if item_art.get(&item.outpoint).is_some_and(|src| !src.starts_with(&format!("{base}/content/"))) {
             continue;
         }
         let mime = item.mime.to_ascii_lowercase();
         if !(mime.starts_with("image/") || mime.is_empty() || mime == "application/octet-stream") {
             continue;
         }
-        let origin = origin_art_key(&item.origin_outpoint);
+        let origin = origin_art_key(item_meta.get(&item.outpoint)
+            .and_then(|meta| meta.media_origin.as_deref())
+            .unwrap_or(&item.origin_outpoint));
         let Some((txid, vout)) = origin.rsplit_once('_') else {
             continue;
         };
@@ -786,6 +798,229 @@ pub fn fill_item_art_remote(
         }
         item_art.insert(item.outpoint.clone(), format!("{base}/content/{origin}"));
     }
+}
+
+/// Parse a decrypted BRC-38 JSON document purely in memory into a read-only `WalletSnapshot`.
+/// Never touches SQLite or activates any signing engine.
+pub fn parse_brc38_readonly_snapshot(json: &str, chain: &str) -> Result<WalletSnapshot, String> {
+    let root: Value =
+        serde_json::from_str(json).map_err(|e| format!("Invalid BRC-38 JSON: {e}"))?;
+    let tables = root
+        .get("tables")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "BRC-38 document missing tables object".to_string())?;
+
+    let mut baskets: HashMap<i64, String> = HashMap::new();
+    if let Some(rows) = tables.get("outputBaskets").and_then(Value::as_array) {
+        for row in rows {
+            if let (Some(id), Some(name)) = (
+                row.get("basketId").and_then(Value::as_i64),
+                row.get("name").and_then(Value::as_str),
+            ) {
+                baskets.insert(id, name.to_string());
+            }
+        }
+    }
+
+    let mut proven_ids: HashSet<i64> = HashSet::new();
+    if let Some(rows) = tables.get("provenTxs").and_then(Value::as_array) {
+        for row in rows {
+            if let Some(pid) = row.get("provenTxId").and_then(Value::as_i64) {
+                proven_ids.insert(pid);
+            }
+        }
+    }
+
+    let mut txid_by_row_id: HashMap<i64, String> = HashMap::new();
+    let mut activity: Vec<ActivityRow> = Vec::new();
+    if let Some(rows) = tables.get("transactions").and_then(Value::as_array) {
+        for (idx, row) in rows.iter().enumerate() {
+            let row_id = row.get("transactionId").and_then(Value::as_i64).unwrap_or(0);
+            let Some(txid_raw) = row.get("txid").and_then(Value::as_str) else {
+                continue;
+            };
+            let txid = txid_raw.trim().to_ascii_lowercase();
+            if txid.is_empty() {
+                continue;
+            }
+            if row_id > 0 {
+                txid_by_row_id.insert(row_id, txid.clone());
+            }
+            let raw_status = row.get("status").and_then(Value::as_str).unwrap_or("unproven");
+            let proven = row
+                .get("provenTxId")
+                .and_then(Value::as_i64)
+                .is_some_and(|id| proven_ids.contains(&id));
+            let status = if proven || raw_status == "completed" {
+                "mined"
+            } else if raw_status == "failed" {
+                "abandoned"
+            } else {
+                "signed"
+            };
+            let is_outgoing = row.get("isOutgoing").and_then(Value::as_bool).unwrap_or(false);
+            let satoshis = row.get("satoshis").and_then(Value::as_i64).unwrap_or(0);
+            let title = row
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let sort_ts_ms = row
+                .get("created_at")
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
+                .unwrap_or(idx as i64);
+            activity.push(ActivityRow {
+                activity_id: format!("tx:{txid}"),
+                txid: Some(txid),
+                kind: "tx".into(),
+                direction: if is_outgoing { "out".into() } else { "in".into() },
+                satoshis,
+                status: status.into(),
+                title,
+                counterparty: None,
+                app_origin: None,
+                sort_ts_ms,
+            });
+        }
+    }
+    activity.sort_by_key(|a| std::cmp::Reverse(a.sort_ts_ms));
+    let activity_total = activity.len() as u64;
+    activity.truncate(100);
+
+    let mut spendable_sats: u64 = 0;
+    let mut spendable_utxo_count: u64 = 0;
+    let mut items: Vec<ItemCardRow> = Vec::new();
+    let mut item_art: HashMap<String, String> = HashMap::new();
+    let mut item_meta: HashMap<String, ItemDisplayMeta> = HashMap::new();
+
+    if let Some(rows) = tables.get("outputs").and_then(Value::as_array) {
+        for (idx, row) in rows.iter().enumerate() {
+            let spendable = row.get("spendable").and_then(Value::as_bool).unwrap_or(false)
+                || row.get("spendable").and_then(Value::as_i64) == Some(1);
+            let spent_by = row.get("spentBy").and_then(Value::as_i64);
+            if !spendable || spent_by.is_some() {
+                continue;
+            }
+            let tx_row_id = row.get("transactionId").and_then(Value::as_i64).unwrap_or(0);
+            let Some(txid) = row
+                .get("txid")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .or_else(|| txid_by_row_id.get(&tx_row_id).cloned())
+            else {
+                continue;
+            };
+            let vout = row.get("vout").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let sats = row.get("satoshis").and_then(Value::as_u64).unwrap_or(0);
+            let basket = row
+                .get("basketId")
+                .and_then(Value::as_i64)
+                .and_then(|id| baskets.get(&id).cloned())
+                .unwrap_or_else(|| "default".into());
+
+            if basket == "default" {
+                spendable_sats = spendable_sats.saturating_add(sats);
+                spendable_utxo_count += 1;
+            } else if matches!(basket.as_str(), "1sat" | "bntft" | "bntnft") {
+                let outpoint = format!("{txid}.{vout}");
+                let mut origin_outpoint = outpoint.clone();
+                let mut name = format!("{basket} #{}", idx + 1);
+                let mut mime = "application/octet-stream".to_string();
+                let mut issuer_key = None;
+
+                if let Some(script_b64) = row.get("lockingScript").and_then(Value::as_str) {
+                    if let Ok(script_bytes) = base64::engine::general_purpose::STANDARD.decode(script_b64.trim()) {
+                        let tape = issuer_metadata_from_script(&script_bytes);
+                        issuer_key = tape.issuer;
+                        if let Some(bap) = tape.bap_id {
+                            item_meta.entry(outpoint.clone()).or_default().bap_id = Some(bap);
+                        }
+                        if let Some(ord) = parse_ord_envelope(&script_bytes) {
+                            if !ord.content_type.is_empty() {
+                                mime = ord.content_type.clone();
+                            }
+                            if let Some(map_name) = ord
+                                .map_fields
+                                .get("name")
+                                .or_else(|| ord.map_fields.get("subTypeData.name"))
+                                .map(String::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                name = map_name.to_string();
+                            }
+                            let ct = ord.content_type.to_ascii_lowercase();
+                            if ct.starts_with("image/") && !ord.body.is_empty() && ord.body.len() <= 262_144 {
+                                let b64 = base64::engine::general_purpose::STANDARD.encode(&ord.body);
+                                item_art.insert(
+                                    outpoint.clone(),
+                                    format!("data:{};base64,{b64}", ord.content_type),
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if let Some(ci) = row.get("customInstructions").and_then(Value::as_str) {
+                    let ex = extract_issuer_from_custom_instructions(ci, &origin_outpoint);
+                    if let Some(po) = ex.provenance_origin {
+                        origin_outpoint = po;
+                    }
+                    if issuer_key.is_none() {
+                        issuer_key = ex.issuer_key;
+                    }
+                    if ex.bap_id.is_some() || ex.signer.is_some() || ex.issuer_attested {
+                        let entry = item_meta.entry(outpoint.clone()).or_default();
+                        if ex.bap_id.is_some() {
+                            entry.bap_id = ex.bap_id;
+                        }
+                        if ex.signer.is_some() {
+                            entry.signer = ex.signer;
+                        }
+                        if ex.issuer_attested {
+                            entry.issuer_attested = true;
+                        }
+                    }
+                }
+
+                items.push(ItemCardRow {
+                    outpoint,
+                    origin_outpoint,
+                    basket,
+                    authenticity_status: "unproven".into(),
+                    authenticity_reason: None,
+                    verified_at_ms: None,
+                    issuer_key,
+                    name,
+                    mime,
+                    art_blob_hash: None,
+                    sort_key: idx as i64,
+                });
+            }
+        }
+    }
+
+    let items_total = items.len() as u64;
+    fill_item_art_remote(chain, &items, &mut item_art);
+
+    Ok(WalletSnapshot {
+        balance: BalanceSummary {
+            spendable_sats,
+            pending_change_sats: 0,
+            displayed_sats: spendable_sats,
+            spendable_utxo_count,
+            item_count: items_total,
+        },
+        items,
+        items_total,
+        item_art,
+        item_meta,
+        held_coins: HeldCoins::default(),
+        activity,
+        activity_total,
+        ..Default::default()
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -839,6 +1074,11 @@ pub struct AppServices {
     item_art_inflight: Mutex<HashSet<String>>,
     /// Origins already queried against GorillaPool `/api/txos/outpoints` this session.
     meta_backfill_asked: Mutex<HashSet<String>>,
+    /// Read-only in-memory cloud BRC-39 snapshots for viewed elsewhere-held accounts (`account_id -> WalletSnapshot`).
+    /// Never activates a signing engine, never mutates holding, never writes signing SQLite.
+    viewed_cloud_snapshots: Mutex<HashMap<String, WalletSnapshot>>,
+    /// Elsewhere-held account IDs currently fetching their read-only cloud BRC-39 snapshot.
+    viewed_cloud_inflight: Mutex<HashSet<String>>,
     /// Epoch ms of the last automatic peer identity sync attempt (30 s cooldown).
     last_peer_identity_sync_ms: std::sync::atomic::AtomicI64,
     patch_tx: watch::Sender<u64>,
@@ -910,6 +1150,8 @@ impl AppServices {
             item_art_mem: Mutex::new(HashMap::new()),
             item_art_inflight: Mutex::new(HashSet::new()),
             meta_backfill_asked: Mutex::new(HashSet::new()),
+            viewed_cloud_snapshots: Mutex::new(HashMap::new()),
+            viewed_cloud_inflight: Mutex::new(HashSet::new()),
             last_peer_identity_sync_ms: std::sync::atomic::AtomicI64::new(0),
             patch_tx,
             theme_tx,
@@ -2449,165 +2691,7 @@ impl AppServices {
 
         // 1. Prefer the existing Wallet Toolbox SQLite WAL database (`toolbox-sqlite/`) so
         //    existing desktop wallet balances, 1sat items, and activity load 1:1 immediately.
-        let mut loaded_from_toolbox = false;
-        if let Ok(Some(tb)) = self.toolbox.open_if_exists(&summary.toolbox_db_name) {
-            if let Ok((bal, mut items, items_total, activity, activity_total)) =
-                tb.read_wallet_snapshot(2000, 100)
-            {
-                // Decode 1Sat inscription artwork, MAP metadata, and BRC-247/Sigma issuer attribution.
-                let mut item_art = HashMap::new();
-                let mut item_meta: HashMap<String, ItemDisplayMeta> = HashMap::new();
-                let ci_map = tb.read_item_custom_instructions(2000);
-                for item in &mut items {
-                    if let Some(ref existing_iss) = item.issuer_key {
-                        item.issuer_key = normalize_issuer_identity_key(existing_iss);
-                    }
-                    if let Some(ref hash) = item.art_blob_hash {
-                        if let Some(script_bytes) = tb.read_cold_blob(hash) {
-                            let tape = issuer_metadata_from_script(&script_bytes);
-                            if item.issuer_key.is_none() {
-                                item.issuer_key = tape.issuer;
-                            }
-                            if let Some(bap) = tape.bap_id {
-                                let entry = item_meta.entry(item.outpoint.clone()).or_default();
-                                if entry.bap_id.is_none() {
-                                    entry.bap_id = Some(bap);
-                                }
-                            }
-                            if let Some(ord) = parse_ord_envelope(&script_bytes) {
-                                if !ord.content_type.is_empty()
-                                    && item.mime == "application/octet-stream"
-                                {
-                                    item.mime = ord.content_type.clone();
-                                }
-                                if item.name.starts_with(&format!("{} #", item.basket)) {
-                                    if let Some(map_name) = ord
-                                        .map_fields
-                                        .get("name")
-                                        .or_else(|| ord.map_fields.get("subTypeData.name"))
-                                        .map(String::as_str)
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                    {
-                                        item.name = map_name.to_string();
-                                    }
-                                }
-                                let map_app = ord
-                                    .map_fields
-                                    .get("app")
-                                    .map(String::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(ToString::to_string);
-                                let map_col = ord
-                                    .map_fields
-                                    .get("subTypeData.collectionId")
-                                    .or_else(|| ord.map_fields.get("collectionId"))
-                                    .map(String::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(ToString::to_string);
-                                if map_app.is_some() || map_col.is_some() {
-                                    let entry = item_meta.entry(item.outpoint.clone()).or_default();
-                                    entry.app = map_app;
-                                    entry.collection_id = map_col;
-                                }
-                                let ct = ord.content_type.to_ascii_lowercase();
-                                if ct.starts_with("image/")
-                                    && !ord.body.is_empty()
-                                    && ord.body.len() <= 262_144
-                                {
-                                    let b64 =
-                                        base64::engine::general_purpose::STANDARD.encode(&ord.body);
-                                    item_art.insert(
-                                        item.outpoint.clone(),
-                                        format!("data:{};base64,{b64}", ord.content_type),
-                                    );
-                                }
-                            }
-                        }
-                    }
-
-                    // Extract issuer key / Sigma verification from custom_instructions (incl. BRC-150 provenance BEEF).
-                    if let Some(ci_json) = ci_map.get(&item.outpoint) {
-                        let ex = extract_issuer_from_custom_instructions(ci_json, &item.origin_outpoint);
-                        if let Some(po) = ex.provenance_origin {
-                            if item.origin_outpoint == item.outpoint {
-                                item.origin_outpoint = po;
-                            }
-                        }
-                        if let Some(iss) = ex.issuer_key {
-                            item.issuer_key = Some(iss);
-                        }
-                        if ex.bap_id.is_some() || ex.signer.is_some() || ex.issuer_attested {
-                            let entry = item_meta.entry(item.outpoint.clone()).or_default();
-                            if ex.bap_id.is_some() {
-                                entry.bap_id = ex.bap_id;
-                            }
-                            if ex.signer.is_some() {
-                                entry.signer = ex.signer;
-                            }
-                            if ex.issuer_attested {
-                                entry.issuer_attested = true;
-                            }
-                        }
-                    }
-
-                    // Verify Sigma / extract origin MAP issuer from local raw_tx or input_beef when not yet attested.
-                    let already_attested = item_meta
-                        .get(&item.outpoint)
-                        .is_some_and(|m| m.issuer_attested);
-                    if !already_attested {
-                        let mut from_chain = None;
-                        if let Some((orig_txid, orig_vout)) = parse_outpoint(&item.origin_outpoint) {
-                            if let Some(raw_tx) = tb.read_raw_tx_by_txid(&orig_txid) {
-                                if let Ok(tx) = Transaction::from_bytes(&raw_tx) {
-                                    from_chain = Some(extract_issuer_from_tx(&tx, orig_vout));
-                                }
-                            }
-                            if from_chain
-                                .as_ref()
-                                .is_none_or(|e| e.issuer_key.is_none() && e.signer.is_none())
-                            {
-                                if let Some((tip_txid, _)) = parse_outpoint(&item.outpoint) {
-                                    if let Some(beef_bytes) = tb.read_input_beef_by_txid(&tip_txid) {
-                                        from_chain = extract_issuer_from_beef(
-                                            &beef_bytes,
-                                            &item.origin_outpoint,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(ex) = from_chain {
-                            if ex.issuer_key.is_some() {
-                                item.issuer_key = ex.issuer_key;
-                            }
-                            if ex.bap_id.is_some() || ex.signer.is_some() || ex.issuer_attested {
-                                let entry = item_meta.entry(item.outpoint.clone()).or_default();
-                                if ex.bap_id.is_some() {
-                                    entry.bap_id = ex.bap_id;
-                                }
-                                if ex.signer.is_some() {
-                                    entry.signer = ex.signer;
-                                }
-                                if ex.issuer_attested {
-                                    entry.issuer_attested = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                snap.balance = bal.into();
-                snap.items = items;
-                snap.items_total = items_total;
-                snap.item_art = item_art;
-                snap.item_meta = item_meta;
-                snap.activity = activity;
-                snap.activity_total = activity_total;
-                loaded_from_toolbox = true;
-            }
-        }
+        let loaded_from_toolbox = self.populate_snapshot_from_toolbox(&summary, &mut snap);
 
         // 2. Fallback to the pure-Rust engine-accounts store when toolbox DB isn't present.
         if !loaded_from_toolbox {
@@ -2705,6 +2789,8 @@ impl AppServices {
             );
         }
 
+        fill_item_art_remote_with_meta(&summary.chain, &snap.items, &snap.item_meta, &mut snap.item_art);
+
         // 2d. Other-coin balances (read-only) from the shared TS coin-wallet records.
         let coin_units = |coin: &str| {
             let key = format!(
@@ -2754,6 +2840,324 @@ impl AppServices {
             }
         }
         snap
+    }
+
+    /// Read-only projection of a vault sub-account's local toolbox SQLite DB.
+    /// Never activates the signing engine or mutates the active session.
+    fn populate_snapshot_from_toolbox(&self, summary: &SessionSummary, snap: &mut WalletSnapshot) -> bool {
+        let Ok(Some(tb)) = self.toolbox.open_if_exists(&summary.toolbox_db_name) else {
+            return false;
+        };
+        let Ok((bal, mut items, items_total, activity, activity_total)) =
+            tb.read_wallet_snapshot(2000, 100)
+        else {
+            return false;
+        };
+        // Decode 1Sat inscription artwork, MAP metadata, and BRC-247/Sigma issuer attribution.
+        let mut item_art = HashMap::new();
+        let mut item_meta: HashMap<String, ItemDisplayMeta> = HashMap::new();
+        let ci_map = tb.read_item_custom_instructions(2000);
+        for item in &mut items {
+            if let Some(ref existing_iss) = item.issuer_key {
+                item.issuer_key = normalize_issuer_identity_key(existing_iss);
+            }
+            if let Some(ref hash) = item.art_blob_hash {
+                if let Some(script_bytes) = tb.read_cold_blob(hash) {
+                    let tape = issuer_metadata_from_script(&script_bytes);
+                    if item.issuer_key.is_none() {
+                        item.issuer_key = tape.issuer;
+                    }
+                    if let Some(bap) = tape.bap_id {
+                        let entry = item_meta.entry(item.outpoint.clone()).or_default();
+                        if entry.bap_id.is_none() {
+                            entry.bap_id = Some(bap);
+                        }
+                    }
+                    if let Some(ord) = parse_ord_envelope(&script_bytes) {
+                        if !ord.content_type.is_empty()
+                            && item.mime == "application/octet-stream"
+                        {
+                            item.mime = ord.content_type.clone();
+                        }
+                        if item.name.starts_with(&format!("{} #", item.basket)) {
+                            if let Some(map_name) = ord
+                                .map_fields
+                                .get("name")
+                                .or_else(|| ord.map_fields.get("subTypeData.name"))
+                                .map(String::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                item.name = map_name.to_string();
+                            }
+                        }
+                        let map_app = ord
+                            .map_fields
+                            .get("app")
+                            .map(String::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let map_col = ord
+                            .map_fields
+                            .get("subTypeData.collectionId")
+                            .or_else(|| ord.map_fields.get("collectionId"))
+                            .map(String::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        if map_app.is_some() || map_col.is_some() {
+                            let entry = item_meta.entry(item.outpoint.clone()).or_default();
+                            entry.app = map_app;
+                            entry.collection_id = map_col;
+                        }
+                        let ct = ord.content_type.to_ascii_lowercase();
+                        if ct.starts_with("image/")
+                            && !ord.body.is_empty()
+                            && ord.body.len() <= 262_144
+                        {
+                            let b64 =
+                                base64::engine::general_purpose::STANDARD.encode(&ord.body);
+                            item_art.insert(
+                                item.outpoint.clone(),
+                                format!("data:{};base64,{b64}", ord.content_type),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Extract issuer key / Sigma verification from custom_instructions (incl. BRC-150 provenance BEEF).
+            if let Some(ci_json) = ci_map.get(&item.outpoint) {
+                let ex = extract_issuer_from_custom_instructions(ci_json, &item.origin_outpoint);
+                if let Some(po) = ex.provenance_origin {
+                    if item.origin_outpoint == item.outpoint {
+                        item.origin_outpoint = po;
+                    }
+                }
+                if let Some(iss) = ex.issuer_key {
+                    item.issuer_key = Some(iss);
+                }
+                if ex.bap_id.is_some() || ex.signer.is_some() || ex.issuer_attested {
+                    let entry = item_meta.entry(item.outpoint.clone()).or_default();
+                    if ex.bap_id.is_some() {
+                        entry.bap_id = ex.bap_id;
+                    }
+                    if ex.signer.is_some() {
+                        entry.signer = ex.signer;
+                    }
+                    if ex.issuer_attested {
+                        entry.issuer_attested = true;
+                    }
+                }
+            }
+
+            // Verify Sigma / extract origin MAP issuer from local raw_tx or input_beef when not yet attested.
+            let already_attested = item_meta
+                .get(&item.outpoint)
+                .is_some_and(|m| m.issuer_attested);
+            if !already_attested {
+                let mut from_chain = None;
+                if let Some((orig_txid, orig_vout)) = parse_outpoint(&item.origin_outpoint) {
+                    if let Some(raw_tx) = tb.read_raw_tx_by_txid(&orig_txid) {
+                        if let Ok(tx) = Transaction::from_bytes(&raw_tx) {
+                            from_chain = Some(extract_issuer_from_tx(&tx, orig_vout));
+                        }
+                    }
+                    if from_chain
+                        .as_ref()
+                        .is_none_or(|e| e.issuer_key.is_none() && e.signer.is_none())
+                    {
+                        if let Some((tip_txid, _)) = parse_outpoint(&item.outpoint) {
+                            if let Some(beef_bytes) = tb.read_input_beef_by_txid(&tip_txid) {
+                                from_chain = extract_issuer_from_beef(
+                                    &beef_bytes,
+                                    &item.origin_outpoint,
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(ex) = from_chain {
+                    if ex.issuer_key.is_some() {
+                        item.issuer_key = ex.issuer_key;
+                    }
+                    if ex.bap_id.is_some() || ex.signer.is_some() || ex.issuer_attested {
+                        let entry = item_meta.entry(item.outpoint.clone()).or_default();
+                        if ex.bap_id.is_some() {
+                            entry.bap_id = ex.bap_id;
+                        }
+                        if ex.signer.is_some() {
+                            entry.signer = ex.signer;
+                        }
+                        if ex.issuer_attested {
+                            entry.issuer_attested = true;
+                        }
+                    }
+                }
+            }
+        }
+        snap.balance = bal.into();
+        snap.items = items;
+        snap.items_total = items_total;
+        snap.item_art = item_art;
+        snap.item_meta = item_meta;
+        snap.activity = activity;
+        snap.activity_total = activity_total;
+        true
+    }
+
+    /// Build a read-only `SessionSummary` for viewing an elsewhere-held vault sub-account.
+    /// Never switches the active session, never activates the signing engine, and never writes
+    /// `activeIndex` to durable storage.
+    pub fn view_account_summary(&self, target_index: u32) -> Option<SessionSummary> {
+        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let active = guard.as_ref()?;
+        let chain = active.vault.record.chain.clone();
+        let handle = active.vault.record.handle.clone();
+        let testnet = chain != "main";
+        let acc_key = active.vault.master.account_private_key(target_index).ok()?;
+        let active_ik = acc_key.public_key_hex().ok()?;
+        let address = if target_index == 0 {
+            active.vault.record.address.clone()
+        } else {
+            acc_key.p2pkh_address(testnet).ok()?
+        };
+        let account_id = format!("{chain}:{active_ik}");
+        let toolbox_db_name = self.resolve_toolbox_db_name(&chain, &handle, target_index);
+        Some(SessionSummary {
+            handle,
+            chain,
+            address,
+            identity_key: active_ik,
+            account_id,
+            account_index: target_index,
+            toolbox_db_name,
+            generation: 0,
+            has_mnemonic: active.vault.mnemonic.is_some(),
+            derivation: active.summary.derivation.clone(),
+        })
+    }
+
+    /// Read-only `WalletSnapshot` for a viewed (elsewhere-held) account.
+    /// Uses only local read-only caches/SQLite for that identity; never activates or queries
+    /// the signing engine. Returns `(snapshot, balance_known)` so absent caches render `—`
+    /// instead of an invented zero.
+    pub fn read_viewed_account_snapshot(
+        &self,
+        summary: &SessionSummary,
+        base: &WalletSnapshot,
+    ) -> (WalletSnapshot, bool) {
+        let mut snap = WalletSnapshot {
+            bridge_online: base.bridge_online,
+            bridge_http_url: base.bridge_http_url.clone(),
+            bridge_https_url: base.bridge_https_url.clone(),
+            engine_phase: base.engine_phase,
+            engine_generation: base.engine_generation,
+            ..Default::default()
+        };
+        let mut balance_known = self.populate_snapshot_from_toolbox(summary, &mut snap);
+        if !balance_known {
+            if let Ok(cache) = self.viewed_cloud_snapshots.lock() {
+                if let Some(cloud) = cache.get(&summary.account_id) {
+                    snap.balance = cloud.balance.clone();
+                    snap.items = cloud.items.clone();
+                    snap.items_total = cloud.items_total;
+                    snap.item_art = cloud.item_art.clone();
+                    snap.item_meta = cloud.item_meta.clone();
+                    snap.activity = cloud.activity.clone();
+                    snap.activity_total = cloud.activity_total;
+                    balance_known = true;
+                }
+            }
+        }
+
+        self.apply_proven_collectables(&summary.chain, &mut snap.items);
+        self.apply_collectables_list_cache(summary, &mut snap.items, &mut snap.item_meta);
+        if let Some(raw) = self.durable.get(INSCRIPTION_RESOLUTION_KEY) {
+            apply_inscription_resolutions(&raw, &mut snap.items, &mut snap.item_meta);
+        }
+        if let Ok(mem) = self.item_art_mem.lock() {
+            for item in &snap.items {
+                if snap.item_art.contains_key(&item.outpoint) {
+                    continue;
+                }
+                let media_orig = snap
+                    .item_meta
+                    .get(&item.outpoint)
+                    .and_then(|m| m.media_origin.as_deref())
+                    .unwrap_or("");
+                let hit = [media_orig, item.origin_outpoint.as_str(), item.outpoint.as_str()]
+                    .into_iter()
+                    .filter(|o| !o.trim().is_empty())
+                    .find_map(|o| mem.get(&origin_art_key(o)).and_then(|v| v.as_ref()));
+                if let Some(uri) = hit {
+                    snap.item_art.insert(item.outpoint.clone(), uri.clone());
+                }
+            }
+        }
+        if let Some(raw) = self.durable.get(ITEM_ART_CACHE_KEY) {
+            fill_item_art_from_cache_with_meta(
+                &raw,
+                &snap.items,
+                &snap.item_meta,
+                &mut snap.item_art,
+            );
+        }
+        fill_item_art_remote_with_meta(&summary.chain, &snap.items, &snap.item_meta, &mut snap.item_art);
+
+        let coin_units = |coin: &str| {
+            let key = format!(
+                "handcash.{coin}.v1:wallet:{}:{}:{}",
+                summary.chain, summary.account_index, summary.identity_key
+            );
+            self.durable
+                .get(&key)
+                .map(|raw| coin_spendable_units(&raw))
+                .unwrap_or(0)
+        };
+        snap.held_coins = HeldCoins {
+            ltc: coin_units("ltc"),
+            bch: coin_units("bch"),
+            btc: coin_units("btc"),
+            doge: coin_units("doge"),
+        };
+
+        self.merge_durable_app_activity(summary, &mut snap.activity);
+        snap.activity_total = snap.activity_total.max(snap.activity.len() as u64);
+
+        if !balance_known {
+            let cache_key = format!(
+                "handcash.balance.lastTrusted:{}:{}",
+                summary.chain, summary.identity_key
+            );
+            if let Some(raw) = self.durable.get(&cache_key) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    let ik_ok = v
+                        .get("identityKey")
+                        .and_then(Value::as_str)
+                        .is_none_or(|ik| ik == summary.identity_key);
+                    let chain_ok = v
+                        .get("chain")
+                        .and_then(Value::as_str)
+                        .is_none_or(|c| c == summary.chain);
+                    if ik_ok && chain_ok {
+                        if let Some(sats) = v
+                            .get("sats")
+                            .or_else(|| v.get("displayedSatoshis"))
+                            .or_else(|| v.get("spendableSatoshis"))
+                            .or_else(|| v.get("satoshis"))
+                            .and_then(Value::as_u64)
+                        {
+                            snap.balance.displayed_sats = sats;
+                            snap.balance.spendable_sats = sats;
+                            balance_known = true;
+                        }
+                    }
+                }
+            }
+        }
+        (snap, balance_known)
     }
 
     /// Prefetch missing collectable artwork in bounded parallel batches, storing results in
@@ -3797,6 +4201,162 @@ impl AppServices {
 
     /// Decrypt and merge a `.brc39` (or plain `.json` BRC-38) backup into the active account's SQLite WAL store.
     /// Merge-only: never drops existing outputs or downgrades proven BRC-150 items.
+    pub fn notify_snapshot_changed(&self) {
+        let next = self.patch_tx.borrow().wrapping_add(1);
+        let _ = self.patch_tx.send(next);
+    }
+
+    /// Async variant of `restore_brc39_backup_bytes` safe to call inside the tokio runtime.
+    pub async fn restore_brc39_backup_bytes_async(
+        &self,
+        bytes: &[u8],
+        legacy_password: Option<&str>,
+    ) -> Result<String, String> {
+        if bytes.is_empty() {
+            return Err("Backup file is empty.".into());
+        }
+        let trimmed_str = std::str::from_utf8(bytes).ok().map(str::trim);
+        if let Some(s) = trimmed_str.filter(|s| s.starts_with('{')) {
+            let summary = self
+                .current_session_summary()
+                .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+            let stats = self
+                .engine
+                .import_brc38(&summary.account_id, summary.generation, s.to_string())
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(format!(
+                "Imported {} UTXOs, {} items, {} transactions.",
+                stats.utxos, stats.items, stats.transactions
+            ));
+        }
+        if bytes.len() < 64 {
+            return Err("File is too small to be a BRC-39 backup.".into());
+        }
+        let root_key = self
+            .current_root_key_hex()
+            .ok_or_else(|| "Unlock the wallet first.".to_string())?;
+        let secret = history_crypto_secret(&root_key)?;
+        let decrypted_json = match self
+            .engine
+            .decrypt_brc39_async(bytes.to_vec(), secret)
+            .await
+        {
+            Ok(j) => j,
+            Err(root_err) => {
+                let Some(pw) = legacy_password.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err(root_err.to_string());
+                };
+                self.engine
+                    .decrypt_brc39_async(bytes.to_vec(), pw.to_string())
+                    .await
+                    .map_err(|_| root_err.to_string())?
+            }
+        };
+        let summary = self
+            .current_session_summary()
+            .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+        let stats = self
+            .engine
+            .import_brc38(&summary.account_id, summary.generation, decrypted_json)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(format!(
+            "Imported {} UTXOs, {} items, {} transactions.",
+            stats.utxos, stats.items, stats.transactions
+        ))
+    }
+
+    /// Background recompose for the active locally-held account: pulls cloud BRC-39 history and
+    /// syncs from chain when local state is empty (or `force_cloud` is true).
+    pub fn spawn_recompose_if_empty(self: &Arc<Self>, force_cloud: bool) {
+        let snap = self.read_snapshot();
+        let looks_empty = snap.balance.displayed_sats == 0
+            && snap.items.is_empty()
+            && snap.activity.is_empty();
+        if !force_cloud && !looks_empty {
+            return;
+        }
+        let svc = Arc::clone(self);
+        self.engine.runtime_handle().spawn(async move {
+            match crate::native_services::recompose_wallet(&svc).await {
+                Ok(msg) => {
+                    svc.host_log.append("info", "recompose", &msg);
+                }
+                Err(err) => {
+                    svc.host_log.append("warn", "recompose", &err);
+                }
+            }
+        });
+    }
+
+    /// Fetch an elsewhere-held account's cloud BRC-39 backup in memory for read-only viewing.
+    /// Never activates a signing engine, never mutates holding, never writes signing SQLite.
+    pub fn spawn_fetch_viewed_account_cloud_snapshot(
+        self: &Arc<Self>,
+        target_index: u32,
+        force: bool,
+    ) {
+        let Some((acc_key, account_id, chain)) = ({ (|| {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard.as_ref()?;
+            let chain = active.vault.record.chain.clone();
+            let acc_key = active.vault.master.account_private_key(target_index).ok()?;
+            let ik = acc_key.public_key_hex().ok()?.to_ascii_lowercase();
+            Some((acc_key, format!("{chain}:{ik}"), chain))
+        })() }) else {
+            return;
+        };
+        if !force {
+            if let Ok(cache) = self.viewed_cloud_snapshots.lock() {
+                if cache.contains_key(&account_id) {
+                    return;
+                }
+            }
+        }
+        if let Ok(mut inflight) = self.viewed_cloud_inflight.lock() {
+            if !inflight.insert(account_id.clone()) {
+                return;
+            }
+        }
+        let svc = Arc::clone(self);
+        self.engine.runtime_handle().spawn(async move {
+            let res: Result<WalletSnapshot, String> = async {
+                let bytes = crate::native_services::download_brc39_cloud_for_key(&svc, &acc_key).await?;
+                let root_hex = handcash_primitives::encoding::encode_hex(acc_key.as_bytes());
+                let secret = history_crypto_secret(&root_hex)?;
+                let json = svc
+                    .engine
+                    .decrypt_brc39_async(bytes, secret)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                parse_brc38_readonly_snapshot(&json, &chain)
+            }
+            .await;
+            if let Ok(mut inflight) = svc.viewed_cloud_inflight.lock() {
+                inflight.remove(&account_id);
+            }
+            match res {
+                Ok(snap) => {
+                    if !snap.items.is_empty() {
+                        svc.prefetch_missing_item_art(&chain, &snap);
+                    }
+                    if let Ok(mut cache) = svc.viewed_cloud_snapshots.lock() {
+                        cache.insert(account_id, snap);
+                    }
+                    svc.notify_snapshot_changed();
+                }
+                Err(err) => {
+                    svc.host_log.append(
+                        "info",
+                        "viewed-cloud",
+                        &format!("read-only cloud view for a{target_index}: {err}"),
+                    );
+                }
+            }
+        });
+    }
+
     pub fn restore_brc39_backup_bytes(
         &self,
         bytes: &[u8],
@@ -6260,6 +6820,10 @@ mod tests {
         })
         .to_string();
         let mut art = HashMap::new();
+        fill_item_art_remote("main", &items, &mut art);
+        assert!(art.get(&tip).unwrap().starts_with("https://"));
+        fill_item_art_remote_with_meta("main", &items, &meta, &mut art);
+        assert_eq!(art.get(&tip).unwrap(), &format!("https://ordinals.gorillapool.io/content/{tx_media}_0"));
         fill_item_art_from_cache_with_meta(&art_raw, &items, &meta, &mut art);
         assert_eq!(
             art.get(&tip).map(String::as_str),
@@ -6388,5 +6952,41 @@ mod tests {
         assert_eq!(m.app.as_deref(), Some("SigmaSkins"));
         assert_eq!(m.signer.as_deref(), Some("1G8N1C9Rp3DkQScR1FvNfFtXjVDtmo5244"));
         assert_eq!(m.bap_id.as_deref(), Some("32fY3nAdH2qLMogchEUGTYDap6XR"));
+    }
+
+    #[test]
+    fn parse_brc38_readonly_snapshot_projects_balance_items_and_activity() {
+        let tx1 = "a".repeat(64);
+        let tx2 = "b".repeat(64);
+        let doc = serde_json::json!({
+            "tables": {
+                "outputBaskets": [
+                    { "basketId": 1, "name": "default" },
+                    { "basketId": 2, "name": "1sat" }
+                ],
+                "provenTxs": [
+                    { "provenTxId": 10, "txid": tx1 }
+                ],
+                "transactions": [
+                    { "transactionId": 1, "txid": tx1, "provenTxId": 10, "isOutgoing": false, "satoshis": 125000, "description": "Phone receive", "created_at": 1700000001000i64 },
+                    { "transactionId": 2, "txid": tx2, "status": "completed", "isOutgoing": true, "satoshis": -25000, "description": "Coffee", "created_at": 1700000002000i64 }
+                ],
+                "outputs": [
+                    { "transactionId": 1, "vout": 0, "basketId": 1, "satoshis": 100000, "spendable": true },
+                    { "transactionId": 1, "vout": 1, "basketId": 1, "satoshis": 25000, "spendable": true, "spentBy": 2 },
+                    { "transactionId": 2, "vout": 0, "basketId": 2, "satoshis": 1, "spendable": true }
+                ]
+            }
+        })
+        .to_string();
+        let snap = parse_brc38_readonly_snapshot(&doc, "main").unwrap();
+        assert_eq!(snap.balance.displayed_sats, 100_000);
+        assert_eq!(snap.balance.spendable_sats, 100_000);
+        assert_eq!(snap.balance.spendable_utxo_count, 1);
+        assert_eq!(snap.balance.item_count, 1);
+        assert_eq!(snap.items.len(), 1);
+        assert_eq!(snap.items[0].outpoint, format!("{tx2}.0"));
+        assert_eq!(snap.activity.len(), 2);
+        assert_eq!(snap.activity[0].title, "Coffee");
     }
 }

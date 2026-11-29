@@ -74,6 +74,76 @@ fn parse_bytes(body: &Value, field: &str) -> Option<Vec<u8>> {
 
 pub fn handle_brc100_request(
     services: &AppServices,
+    http_method: &str,
+    path: &str,
+    headers: &HashMap<String, String>,
+    body_str: &str,
+) -> BridgeReply {
+    let endpoint = path.split('?').next().unwrap_or(path).trim_matches('/');
+    if matches!(endpoint, "getVersion" | "getNetwork" | "getHeight" | "getHeaderForHeight") {
+        return dispatch_brc100_request(services, http_method, path, headers, body_str);
+    }
+    let origin = match request_origin(headers) {
+        Some(origin) => origin,
+        None => return err_reply(403, "INVALID_ORIGIN", "A valid caller origin is required."),
+    };
+    let Some(owner) = services.current_session_summary() else {
+        if endpoint == "isAuthenticated" {
+            return json_reply(200, json!({ "authenticated": false }));
+        }
+        return err_reply(401, "WALLET_LOCKED", "Unlock HandCash first.");
+    };
+    // Consent is deliberately session-only and account/generation scoped.
+    let grant = format!("{:p}:{}:{}:{}:{}", services, owner.identity_key, owner.account_id, owner.generation, origin);
+    let connected = connection_grants().lock().unwrap_or_else(|e| e.into_inner()).contains(&grant);
+    if endpoint == "isAuthenticated" {
+        return json_reply(200, json!({ "authenticated": connected }));
+    }
+    if !connected {
+        if !request_consent(&origin, "waitForAuthentication", false) {
+            return err_reply(403, "PERMISSION_DENIED", "Connection was not approved.");
+        }
+        connection_grants().lock().unwrap_or_else(|e| e.into_inner()).insert(grant);
+    }
+    if sensitive_method(endpoint) && !request_consent(&origin, endpoint, true) {
+        return err_reply(403, "PERMISSION_DENIED", "Action was not approved.");
+    }
+    // Never apply a late approval to another account or a newly unlocked session.
+    if !services.current_session_summary().is_some_and(|now|
+        now.identity_key == owner.identity_key && now.account_id == owner.account_id && now.generation == owner.generation)
+    {
+        return err_reply(403, "SESSION_CHANGED", "Wallet session changed during approval.");
+    }
+    dispatch_brc100_request(services, http_method, path, headers, body_str)
+}
+
+fn request_origin(headers: &HashMap<String, String>) -> Option<String> {
+    let header = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v);
+    // An invalid browser Origin must never fall back to a claimed originator.
+    let raw = header("origin").or_else(|| header("originator"))?;
+    let url = reqwest::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none()
+        || !url.username().is_empty() || url.password().is_some()
+        || url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
+fn sensitive_method(method: &str) -> bool {
+    // Only explicitly connected reads are silent. New methods fail closed.
+    !matches!(method, "waitForAuthentication" | "getPublicKey" | "getBalance"
+        | "listActions" | "verifyHmac" | "verifySignature" | "listCertificates"
+        | "discoverByIdentityKey" | "discoverByAttributes")
+}
+
+fn connection_grants() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static GRANTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    GRANTS.get_or_init(Default::default)
+}
+
+fn dispatch_brc100_request(
+    services: &AppServices,
     _http_method: &str,
     path: &str,
     _headers: &HashMap<String, String>,
@@ -740,18 +810,152 @@ pub fn current_pending_permission() -> Option<PendingPermissionModal> {
         .clone()
 }
 
+fn permission_updates() -> &'static tokio::sync::watch::Sender<u64> {
+    static UPDATES: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+    UPDATES.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
+
+pub fn subscribe_permissions() -> tokio::sync::watch::Receiver<u64> {
+    permission_updates().subscribe()
+}
+
+type Decision = Option<(u64, std::sync::mpsc::Sender<bool>)>;
+fn pending_decision() -> &'static std::sync::Mutex<Decision> {
+    static DECISION: std::sync::OnceLock<std::sync::Mutex<Decision>> = std::sync::OnceLock::new();
+    DECISION.get_or_init(Default::default)
+}
+
+pub fn resolve_pending_permission(id: u64, approved: bool) -> bool {
+    let mut decision = pending_decision().lock().unwrap_or_else(|e| e.into_inner());
+    if !decision.as_ref().is_some_and(|(pending_id, _)| *pending_id == id) {
+        return false;
+    }
+    let (_, tx) = decision.take().unwrap();
+    set_pending_permission(None);
+    tx.send(approved).is_ok()
+}
+
 pub fn set_pending_permission(modal: Option<PendingPermissionModal>) {
     *PENDING_PERMISSION
         .get_or_init(|| std::sync::Mutex::new(None))
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = modal;
+    permission_updates().send_modify(|revision| *revision += 1);
+}
+
+fn request_consent(origin: &str, method: &str, action: bool) -> bool {
+    use crate::ui::permissions::PendingPromptView;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let mut pending = pending_decision().lock().unwrap_or_else(|e| e.into_inner());
+        // Concurrent callers must never replace another request's prompt.
+        if pending.is_some() { return false; }
+        *pending = Some((id, tx));
+        let view = PendingPromptView {
+            id, kind: if action { "action" } else { "connect" }.into(),
+            origin: origin.into(), app_name: origin.into(), method: method.into(),
+            title: if action { format!("Approve {method}") } else { "Connect app".into() },
+            summary: if action { format!("{origin} requests {method}. Approve only if you initiated this request.") }
+                else { format!("{origin} wants to connect to this wallet.") },
+            details: vec![], grant_duration: "session".into(),
+            amount_primary: None, amount_secondary: None, item_outpoint: None,
+            token_id: None, item_name: None, item_image_url: None, preview_kind: None,
+            monthly_cap: None, signing_required: false,
+        };
+        set_pending_permission(Some(if action { PendingPermissionModal::Action(view) }
+            else { PendingPermissionModal::Connect(view) }));
+    }
+    let approved = rx.recv_timeout(std::time::Duration::from_secs(120)).unwrap_or(false);
+    // A timed-out request cannot be approved by a later click.
+    resolve_pending_permission(id, false);
+    approved
 }
 
 #[cfg(test)]
 mod brc100_extended_tests {
     use super::*;
+    // These are dispatch/engine tests, not HTTP authorization tests.
+    use super::dispatch_brc100_request as handle_brc100_request;
+
+    #[test]
+    fn caller_origin_and_sensitive_methods_fail_closed() {
+        let mut headers = HashMap::new();
+        assert_eq!(request_origin(&headers), None);
+        headers.insert("originator".into(), "https://claimed.example".into());
+        headers.insert("Origin".into(), "https://caller.example:444".into());
+        assert_eq!(request_origin(&headers).as_deref(), Some("https://caller.example:444"));
+        headers.insert("Origin".into(), "null".into());
+        assert_eq!(request_origin(&headers), None);
+        for method in ["createSignature", "encrypt", "decrypt", "createHmac", "listOutputs",
+            "createAction", "signAction", "internalizeAction", "newSensitiveMethod"] {
+            assert!(sensitive_method(method), "{method}");
+        }
+        assert!(!sensitive_method("verifySignature"));
+    }
+
+    #[test]
+    fn consent_requires_matching_id_and_each_action_gets_a_new_decision() {
+        let request = std::thread::spawn(|| request_consent("https://test.example", "encrypt", true));
+        let view = loop {
+            if let Some(PendingPermissionModal::Action(view)) = current_pending_permission() { break view; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(!resolve_pending_permission(view.id + 1, true));
+        assert!(!request_consent("https://other.example", "decrypt", true));
+        assert!(resolve_pending_permission(view.id, false));
+        assert!(!request.join().unwrap());
+        assert!(!resolve_pending_permission(view.id, true));
+        let request = std::thread::spawn(|| request_consent("https://test.example", "encrypt", true));
+        let next = loop {
+            if let Some(PendingPermissionModal::Action(view)) = current_pending_permission() { break view; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_ne!(view.id, next.id);
+        assert!(resolve_pending_permission(next.id, true));
+        assert!(request.join().unwrap());
+    }
     use crate::native_services::with_native_signing_for_test;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn http_requests_wait_for_connect_then_action_and_reject_late_session_consent() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-consent-{nanos}"));
+        let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        svc.create_vault("caller", "password1234", "main").unwrap();
+        let headers = HashMap::from([("origin".into(), "https://app.example".into())]);
+        let invalid = super::handle_brc100_request(&svc, "POST", "/getPublicKey", &HashMap::new(), "{}");
+        assert_eq!(invalid.status, 403);
+        let worker_svc = Arc::clone(&svc);
+        let worker = std::thread::spawn(move || super::handle_brc100_request(
+            &worker_svc, "POST", "/createSignature", &headers,
+            r#"{"protocolID":[1,"demo"],"keyID":"test","data":[1,2,3]}"#));
+        let wait_for = |action: bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match current_pending_permission() {
+                    Some(PendingPermissionModal::Connect(view)) if !action => break view.id,
+                    Some(PendingPermissionModal::Action(view)) if action => break view.id,
+                    _ => {}
+                }
+                assert!(std::time::Instant::now() < deadline, "approval prompt not published");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let connect = wait_for(false);
+        assert!(resolve_pending_permission(connect, true));
+        let action = wait_for(true);
+        // An approval after lock must not use the captured signing key.
+        svc.lock();
+        assert!(resolve_pending_permission(action, true));
+        let reply = worker.join().unwrap();
+        assert_eq!(reply.status, 403);
+        assert!(reply.body.contains("SESSION_CHANGED"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn certificates_linkage_relinquish_and_actions_work_end_to_end() {

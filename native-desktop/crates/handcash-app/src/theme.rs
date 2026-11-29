@@ -962,7 +962,8 @@ html, body {{
 }}
 .wallet-account-dropdown {{
   position: absolute;
-  top: calc(100% + 6px);
+  top: 100%;
+  margin-top: 6px;
   right: 0;
   left: auto;
   z-index: 100;
@@ -1484,6 +1485,7 @@ html, body {{
 }}
 [data-aeon-scope="collectables"] .collection-grid.collectables-grid,
 .collectables-grid {{
+  width: 100%;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
   justify-content: start;
@@ -1597,11 +1599,26 @@ html, body {{
   text-transform: uppercase;
   color: var(--hc-muted);
 }}
-.collect-items-section {{
-  display: grid;
+/* These are vertical content stacks, not constrained grid tracks: nested
+   aspect-ratio cards must contribute their full height to every open shelf. */
+.collect-items-section,
+.collect-collections {{
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  flex-shrink: 0;
   gap: 8px;
 }}
+.collect-collections,
+.collect-collection-body-content,
+.collectables-grid,
+.collectables-list {{
+  flex-shrink: 0;
+}}
 .collect-collection {{
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
   border: var(--hc-border-w) solid var(--hc-border);
   border-radius: var(--hc-radius);
   background: var(--hc-surface-2, var(--hc-surface));
@@ -1715,7 +1732,16 @@ html, body {{
 .collect-collection-trigger[aria-expanded='true'] .collect-collection-indicator {{
   transform: rotate(180deg);
 }}
+.collect-collection-body-content,
+.collect-nested-collection {{
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  min-width: 0;
+  flex-shrink: 0;
+}}
 .collect-collection-body-content {{
+  width: 100%;
   padding: 0 10px 10px;
 }}
 .collection-grid-host {{

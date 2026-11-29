@@ -1,11 +1,9 @@
 // Copyright HandCash. Licensed under the Apache License, Version 2.0.
-//! Side-by-side entrypoint for `handcash-aeon`: the same `HandCashApp` component tree
-//! as `handcash-native`, rendered by aeon-native (Taffy + Parley + Vello, no Blitz/Stylo).
-//!
-//! Blitz (`handcash-native`) remains the default, packaged renderer. This binary is
-//! opt-in for parity work: `cargo run -p handcash-app --features aeon --bin handcash-aeon`.
-//! The workspace development patch supplies the CSS-capable upstream candidate.
-//! Parser success is not screen parity; Blitz stays default until native review passes.
+//! Linux development and packaging entrypoint: the shared `HandCashApp` component
+//! and service tree rendered by aeon-native (Taffy + Parley + Vello, no Blitz/Stylo).
+//! Scripts explicitly select `--no-default-features --features aeon` so Cargo's
+//! legacy Blitz default cannot silently select the renderer. Screen parity remains
+//! a separate verification gate; this entrypoint does not imply parity.
 
 use dioxus::prelude::VirtualDom;
 use handcash_app::{AppServices, HandCashApp};

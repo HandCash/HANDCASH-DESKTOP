@@ -42,12 +42,12 @@ pub fn FungibleTokenFace(
         span { class: "{cls}", "data-aeon-state": "{state}", style: "{style}",
             if let Some(url) = icon_url {
                 if is_local {
-                    img {
-                        class: "fungible-avatar-image",
-                        src: "{url}",
-                        alt: "{sym}",
-                        width: "{size}",
-                        height: "{size}",
+                    crate::ui::artwork::ArtworkImage {
+                        class: "fungible-avatar-image".to_string(),
+                        src: url,
+                        alt: sym.clone(),
+                        width: size,
+                        height: size,
                     }
                 } else {
                     DeferredImage {

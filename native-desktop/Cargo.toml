@@ -71,9 +71,9 @@ http = { version = "1", optional = true }
 webkit2gtk = { version = "=2.0.1", features = ["v2_38"], optional = true }
 gtk = { version = "0.18", optional = true }
 
-# Pinned aeon-native CSS parity revision from upstream aeon-ui.
+# Pinned aeon-native CSS parity and scroll-only layout revision from upstream aeon-ui.
 [patch.crates-io]
-aeon-native = { git = "https://github.com/genericcpu/aeon-ui", rev = "420b7fa977075ae70efa7e3fb32d88413d2df61a" }
+aeon-native = { git = "https://github.com/genericcpu/aeon-ui", rev = "7f685ee1e00b9ce50eade215f08959aae978730e" }
 
 [profile.release]
 lto = true

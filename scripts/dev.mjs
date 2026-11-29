@@ -19,6 +19,16 @@ import { freeDevPort } from './free-dev-port.mjs'
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 
+// The Rust Linux UI does not use Vite or a webview. Keep its normal dev entry
+// on the same aeon-native path as dev:native-desktop and package:linux.
+if (process.platform === 'linux') {
+  const { spawnSync } = await import('node:child_process')
+  const result = spawnSync(process.execPath, [path.join(root, 'scripts/dev-native-desktop.mjs')], {
+    cwd: root, stdio: 'inherit', env: process.env,
+  })
+  process.exit(result.status ?? 1)
+}
+
 await freeDevPort()
 
 const hostScript =

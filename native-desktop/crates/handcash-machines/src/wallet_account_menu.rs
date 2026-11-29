@@ -299,8 +299,10 @@ mod tests {
         assert!(!menu.contains("move_account_here"));
         assert!(!menu.contains("WalletAccountMenuEvent::Move {"));
         let dashboard = include_str!("../../handcash-app/src/ui/dashboard.rs");
-        assert!(dashboard.contains("Balance unavailable"));
-        assert!(dashboard.contains("On another device · Read only"));
+        assert!(dashboard.contains("view_account_summary"));
+        assert!(dashboard.contains("read_viewed_account_snapshot"));
+        assert!(dashboard.contains("start_spend_from_view"));
+        assert!(!dashboard.contains("On another device · Read only"));
         let css = include_str!("../../../../src/styles/handcash.css");
         assert!(css.contains("max-height: 34px;\n  align-self: center;\n  grid-template-rows: 1fr;"));
     }

@@ -195,8 +195,9 @@ mod tests {
     #[test]
     fn brc100_direct_handler_enforces_lock_and_reserved_keys_and_signs() {
         let dir = temp_dir("brc100");
-        let svc = AppServices::open_in(dir.clone(), false).unwrap();
-        let headers = HashMap::new();
+        let svc = std::sync::Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        let mut headers = HashMap::new();
+        headers.insert("origin".to_string(), "https://demo.example".to_string());
 
         // Locked state
         let locked =
@@ -216,24 +217,49 @@ mod tests {
             .create_vault("bob_test", "password1234", "main")
             .unwrap();
 
+        // Unapproved origin is not yet authenticated
+        let unapproved =
+            brc100_native::handle_brc100_request(&svc, "POST", "/isAuthenticated", &headers, "{}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&unapproved.body).unwrap()["authenticated"],
+            false
+        );
+
+        let call_with_approval = |path: &'static str, body: String, expect_action: bool| {
+            let svc_bg = std::sync::Arc::clone(&svc);
+            let h_bg = headers.clone();
+            let worker = std::thread::spawn(move || {
+                brc100_native::handle_brc100_request(&svc_bg, "POST", path, &h_bg, &body)
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if let Some(modal) = brc100_native::current_pending_permission() {
+                    let (is_action, id) = match modal {
+                        brc100_native::PendingPermissionModal::Connect(v) => (false, v.id),
+                        brc100_native::PendingPermissionModal::Action(v) => (true, v.id),
+                    };
+                    assert_eq!(is_action, expect_action);
+                    assert!(brc100_native::resolve_pending_permission(id, true));
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "permission prompt not published for {path}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            worker.join().unwrap()
+        };
+
+        let id_key = call_with_approval("/getPublicKey", json!({ "identityKey": true }).to_string(), false);
+        assert_eq!(id_key.status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&id_key.body).unwrap()["publicKey"],
+            summary.identity_key
+        );
+
         let authed =
             brc100_native::handle_brc100_request(&svc, "POST", "/isAuthenticated", &headers, "{}");
         assert_eq!(
             serde_json::from_str::<Value>(&authed.body).unwrap()["authenticated"],
             true
-        );
-
-        let id_key = brc100_native::handle_brc100_request(
-            &svc,
-            "POST",
-            "/getPublicKey",
-            &headers,
-            &json!({ "identityKey": true }).to_string(),
-        );
-        assert_eq!(id_key.status, 200);
-        assert_eq!(
-            serde_json::from_str::<Value>(&id_key.body).unwrap()["publicKey"],
-            summary.identity_key
         );
 
         // Reserved key protocol must be refused (403)
@@ -246,19 +272,17 @@ mod tests {
         );
         assert_eq!(reserved.status, 403);
 
-        // Sign + verify round-trip
-        let sign_res = brc100_native::handle_brc100_request(
-            &svc,
-            "POST",
+        // Sign + verify round-trip (sensitive signing requires explicit action consent)
+        let sign_res = call_with_approval(
             "/createSignature",
-            &headers,
-            &json!({
+            json!({
                 "protocolID": [1, "handcash demo"],
                 "keyID": "k1",
                 "counterparty": "self",
                 "data": [1, 2, 3, 4],
             })
             .to_string(),
+            true,
         );
         assert_eq!(sign_res.status, 200);
         let sig = serde_json::from_str::<Value>(&sign_res.body).unwrap()["signature"].clone();

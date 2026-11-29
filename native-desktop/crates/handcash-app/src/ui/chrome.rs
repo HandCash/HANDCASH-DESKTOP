@@ -631,6 +631,9 @@ pub fn WalletAccountMenu(
                                                             menu_chart.send(WalletAccountMenuEvent::Toggle);
                                                         }
                                                         if !held_here || idx == signing_index {
+                                                            if !held_here {
+                                                                svc_switch.spawn_fetch_viewed_account_cloud_snapshot(idx, false);
+                                                            }
                                                             menu_chart.send(WalletAccountMenuEvent::View {
                                                                 account_index: if held_here { None } else { Some(idx) },
                                                             });
@@ -649,6 +652,7 @@ pub fn WalletAccountMenu(
                                                                     balance_sats: sats,
                                                                 });
                                                                 svc_switch.spawn_sync_identities_from_peers();
+                                                                svc_switch.spawn_recompose_if_empty(false);
                                                                 nav_child.set(None);
                                                                 menu_chart.send(WalletAccountMenuEvent::Switched);
                                                                 open_menu.set(None);

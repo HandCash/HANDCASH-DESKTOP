@@ -5,6 +5,10 @@ alwaysApply: true
 
 # Ship: main + local installs while devving, tags for releases
 
+## Before committing / pushing
+
+Inspect the whole repository—not just the current subfolder or your own chat's edits—and sweep in all completed work across the repo so finished changes do not get left behind. Exclude only clearly incomplete or in-progress WIP (such as active edits from another running chat).
+
 ## While devving (default)
 
 Commit to `master` and push. No tag, no CI release. Then install locally:

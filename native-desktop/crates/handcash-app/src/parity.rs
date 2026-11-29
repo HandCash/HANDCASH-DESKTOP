@@ -461,6 +461,31 @@ mod tests {
         dioxus_ssr::render(&dom)
     }
 
+    fn post_wipe_auth() -> Element {
+        let services = use_context::<std::sync::Arc<crate::state::AppServices>>();
+        let auth_mode = use_signal(|| crate::machines::AuthFormMode::Unlock);
+        let app_machine = aeon_dioxus::use_aeon_machine::<handcash_machines::app::AppMachine>();
+        let snapshot = use_signal(|| services.read_snapshot());
+        let fiat_code = use_signal(|| crate::machines::FiatCode::Usd);
+        let fresh_mnemonic = use_signal(|| None::<String>);
+        let toast = use_signal(|| None::<crate::machines::ToastNotice>);
+        rsx! {
+            crate::ui::auth::AuthFlow {
+                is_locked: false,
+                auth_mode, app_machine, snapshot, fiat_code, fresh_mnemonic, toast,
+            }
+        }
+    }
+
+    #[test]
+    fn post_wipe_stale_unlock_mode_shows_onboarding_not_password_form() {
+        let html = render(post_wipe_auth);
+        assert!(html.contains("onboard-entry"), "wiped wallet must show onboarding: {html}");
+        assert!(html.contains("Sign in"));
+        assert!(html.contains("Create new wallet"));
+        assert!(!html.contains("type=\"password\""));
+    }
+
     fn assert_parity(path: &str, app: fn() -> Element) {
         let actual = normalize_html(&render(app));
         let expected = normalize_html(&fixture(path));
@@ -722,6 +747,92 @@ mod tests {
                 identity_label: Some("$alice".to_string()),
                 identity_copy: Some("$alice".to_string()),
             }
+        }
+    }
+
+    #[cfg(feature = "aeon")]
+    fn wallet_account_menu_open_native() -> Element {
+        let services = use_context::<std::sync::Arc<crate::state::AppServices>>();
+        let profile = services.current_session_summary().unwrap();
+        let app_machine = aeon_dioxus::use_aeon_machine::<handcash_machines::app::AppMachine>();
+        let snapshot = use_signal(crate::state::WalletSnapshot::default);
+        let nav_section = use_signal(|| crate::machines::NavSection::Activity);
+        let nav_child = use_signal(|| Option::<crate::machines::NavChild>::None);
+        let toast = use_signal(|| Option::<crate::machines::ToastNotice>::None);
+        let open_menu = use_signal(|| Some("account"));
+        let css = &*crate::css_scope::SCOPED_SHEETS;
+        let theme = crate::theme::build_theme_override_css(&crate::theme::ResolvedTheme::dark_handcash());
+        rsx! {
+            style { "{css}" }
+            style { "{theme}" }
+            div { class: "hc-root", "data-hc": "", "data-aeon-mode": "dark",
+                div { class: "dashboard",
+                    div { class: "dashboard-main",
+                        div { class: "panel wallet-hero", "data-menu-open": "true",
+                            div { class: "connected-panel-head wallet-hero-head",
+                                div { class: "wallet-nav-actions-pill wallet-hero-identity-chrome",
+                                    crate::ui::chrome::WalletAccountMenu {
+                                        profile, app_machine, snapshot, nav_section,
+                                        nav_child, toast, open_menu,
+                                    }
+                                }
+                            }
+                            div { class: "wallet-hero-main", "Balance" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "aeon")]
+    #[test]
+    fn native_open_account_menu_has_visible_reachable_rows() {
+        use aeon_native::{layout::LayoutEngine, mutations::TreeMutationWriter, tree::AeonTree};
+        let dir = std::env::temp_dir().join(format!("hc-switcher-layout-{}", std::process::id()));
+        let services = crate::state::AppServices::open_in(dir, false).unwrap();
+        services.create_vault("test", "Strong-test-password-42!", "main").unwrap();
+        for _ in 0..5 {
+            services.create_vault_account().unwrap();
+        }
+        let mut dom = VirtualDom::new(wallet_account_menu_open_native);
+        dom.provide_root_context(services);
+        let mut tree = AeonTree::new();
+        dom.rebuild(&mut TreeMutationWriter::new(&mut tree));
+        let mut engine = LayoutEngine::new();
+        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+        let layout = engine.compute(&tree.nodes, tree.root, 1120.0, 760.0, &tokens);
+        let options: Vec<_> = tree.nodes.iter().flatten()
+            .filter(|n| n.attr("role") == Some("option")).map(|n| n.id).collect();
+        assert_eq!(options.len(), 6);
+        let dropdown = tree.nodes.iter().flatten()
+            .find(|n| n.attr("id") == Some("wallet-account-dropdown")).unwrap();
+        let rect = layout.get(dropdown.id).unwrap().abs_rect;
+        assert!(rect.width >= 290.0 && rect.height > 100.0, "dropdown: {rect:?}");
+        assert!(rect.x >= 0.0 && rect.x + rect.width <= 1120.0, "dropdown outside viewport: {rect:?}");
+        assert!(rect.y >= 0.0 && rect.y + rect.height <= 760.0, "dropdown outside viewport: {rect:?}");
+        let list = tree.nodes.iter().flatten()
+            .find(|n| n.attr("class") == Some("wallet-account-list")).unwrap().id;
+        let list_rect = layout.get(list).unwrap().abs_rect;
+        let last = layout.get(*options.last().unwrap()).unwrap().abs_rect;
+        let max_scroll = (last.y + last.height - list_rect.y - list_rect.height).max(0.0);
+        assert!(max_scroll > 0.0, "six accounts should exercise the scroll viewport");
+        for option in options {
+            let initial = layout.get(option).unwrap().abs_rect;
+            tree.nodes[list.0].as_mut().unwrap().scroll.scroll_y =
+                (initial.y - list_rect.y).max(0.0).min(max_scroll);
+            let scrolled = engine.compute(&tree.nodes, tree.root, 1120.0, 760.0, &tokens);
+            let row = scrolled.get(option).unwrap().abs_rect;
+            assert!(row.height >= 48.0, "collapsed account row: {row:?}");
+            // The trailing profile-edit button shares the full-width row.
+            assert!(row.width >= list_rect.width - 48.0, "narrow account option: {row:?}");
+            let hit = aeon_native::hit_test(&tree.nodes, &scrolled, tree.root,
+                row.x + row.width / 2.0, row.y + row.height / 2.0);
+            let mut target = hit;
+            while target.is_some() && target != Some(option) {
+                target = tree.get(target.unwrap()).and_then(|node| node.parent);
+            }
+            assert_eq!(target, Some(option), "account row not reachable at {row:?}; hit={hit:?}");
         }
     }
 

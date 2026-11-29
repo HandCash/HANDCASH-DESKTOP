@@ -9,8 +9,8 @@ use crate::icons::{
     SwapIcon,
 };
 use crate::machines::{
-    DisplayCurrency, FiatCode, MarketCoin, NavChild, NavSection, PaymentFilters,
-    ToastNotice,
+    session_to_wallet_profile, DisplayCurrency, FiatCode, MarketCoin, NavChild, NavSection,
+    PaymentFilters, ToastNotice,
 };
 use crate::state::{
     copy_to_clipboard, format_bsv, format_coin, format_fiat_value, AppServices, FxRates,
@@ -20,11 +20,14 @@ use crate::theme::AppearancePreference;
 use crate::ui::chrome::{DockSpec, DockTrigger, WalletActionBarFooter, WalletActionBarNav};
 use crate::ui::{activity, apps, chrome, collectables, friends, panels, send, side};
 use aeon_dioxus::{use_aeon_machine, AeonMachineHandle};
-use handcash_machines::wallet_account_menu::WalletAccountMenuMachine;
 use aeon_ui::button;
 use dioxus::prelude::*;
-use handcash_machines::app::AppMachine;
+use handcash_machines::app::{AppEvent, AppMachine};
+use handcash_machines::wallet_account_menu::{
+    WalletAccountMenuEvent, WalletAccountMenuMachine, WalletAccountMenuState,
+};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// 1:1 port of `src/components/Dashboard.tsx`.
@@ -52,9 +55,23 @@ pub fn Dashboard(
     let mut activity_filters_open = use_signal(|| false);
     let activity_filters = use_signal(PaymentFilters::default);
     let mut selected_collectables = use_signal(BTreeSet::<String>::new);
+    let taking_viewed = use_hook(|| Arc::new(AtomicBool::new(false)));
     let svc_brc150 = Arc::clone(&services);
 
     let snap = snapshot.read().clone();
+    let viewed_index = account_chart.context().viewed_account_index;
+    let viewed_profile = viewed_index.and_then(|idx| services.view_account_summary(idx));
+    let is_viewing = viewed_profile.is_some();
+    let display_profile = viewed_profile.unwrap_or_else(|| profile.clone());
+    let (display_snap, balance_known) = if is_viewing {
+        let (vs, known) = services.read_viewed_account_snapshot(&display_profile, &snap);
+        if !known {
+            services.spawn_fetch_viewed_account_cloud_snapshot(display_profile.account_index, false);
+        }
+        (vs, known)
+    } else {
+        (snap.clone(), true)
+    };
     let cur = *currency.read();
     let selected_coin = *active_coin.read();
     let active_child = nav_child.read().clone();
@@ -89,20 +106,27 @@ pub fn Dashboard(
         None
     };
 
-    let bsv_text = format_bsv(snap.balance.displayed_sats);
-    let bsv_num = bsv_text.trim_end_matches(" BSV");
+    let bsv_text = format_bsv(display_snap.balance.displayed_sats);
+    let bsv_num = if balance_known {
+        bsv_text.trim_end_matches(" BSV")
+    } else {
+        "—"
+    };
     let cur_fiat = *fiat_code.read();
     let fx = fx_rates.read().clone();
     let zero_fiat_label = format_fiat_value(0.0, cur_fiat);
     // TS `formatUsdFromSats`: "—" until a rate for the chosen currency is known.
-    let bsv_fiat_label = fx
-        .format_sats(snap.balance.displayed_sats, cur_fiat)
-        .unwrap_or_else(|| "—".to_string());
+    let bsv_fiat_label = if balance_known {
+        fx.format_sats(display_snap.balance.displayed_sats, cur_fiat)
+            .unwrap_or_else(|| "—".to_string())
+    } else {
+        "—".to_string()
+    };
     // Portfolio total for the chrome pill (TS `usdLabel`). Other coins have no local
     // price feed, so any non-BSV holding leaves the total unknown ("—"), as TS does
     // when a held coin is unpriced.
     let holds_other_coins = {
-        let h = snap.held_coins;
+        let h = display_snap.held_coins;
         [h.ltc, h.bch, h.btc, h.doge].iter().any(|&u| u > 0)
     };
     let portfolio_fiat_label = if holds_other_coins {
@@ -110,7 +134,7 @@ pub fn Dashboard(
     } else {
         bsv_fiat_label.clone()
     };
-    let held_units = snap.held_coins.units(selected_coin).unwrap_or(0);
+    let held_units = display_snap.held_coins.units(selected_coin).unwrap_or(0);
     let active_coin_amount = if selected_coin == MarketCoin::Bsv {
         bsv_num.to_string()
     } else {
@@ -149,38 +173,13 @@ pub fn Dashboard(
     let selected_item_count = selected_collectables.read().len();
     let first_selected_item = selected_collectables.read().iter().next().cloned();
 
-    // A view never changes the active engine/session. Do not render active-account
-    // panels underneath another account's identity, or expose their spend controls.
-    if let Some(account) = account_chart.context().viewed_account_index
-        .and_then(|index| services.list_vault_accounts().into_iter().find(|a| a.index == index))
-    {
-        let cached = services.durable
-            .get(&format!("handcash.balance.lastTrusted:{}:{}", profile.chain, account.identity_key))
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .filter(|v| v["identityKey"].as_str() == Some(account.identity_key.as_str())
-                && v["chain"].as_str() == Some(profile.chain.as_str()))
-            .and_then(|v| v["sats"].as_u64());
-        let balance = cached.map(format_bsv).unwrap_or_else(|| "Balance unavailable".into());
-        return rsx! {
-            section { class: "dashboard", "data-aeon-scope": "dashboard", "data-aeon-state": "viewing",
-                div { class: "panel wallet-hero", "data-aeon-scope": "wallet-hero",
-                    div { class: "connected-panel-head wallet-hero-head",
-                        chrome::WalletAccountMenu {
-                            profile: profile.clone(), app_machine, snapshot, nav_section,
-                            nav_child, toast, open_menu, chart: account_chart,
-                        }
-                    }
-                    div { class: "wallet-hero-main",
-                        strong { "{account.name}" }
-                        p { class: "wallet-view-note", role: "status",
-                            "On another device · Read only"
-                        }
-                        div { class: "balance balance-primary", "{balance}" }
-                    }
-                }
-            }
-        };
-    }
+    let is_taking_viewed = taking_viewed.load(Ordering::Relaxed);
+    let svc_send = Arc::clone(&services);
+    let svc_swap = Arc::clone(&services);
+    let svc_send_col = Arc::clone(&services);
+    let tv_send = Arc::clone(&taking_viewed);
+    let tv_swap = Arc::clone(&taking_viewed);
+    let tv_send_col = Arc::clone(&taking_viewed);
 
     rsx! {
         section {
@@ -262,18 +261,44 @@ pub fn Dashboard(
                             button::Root {
                                 variant: button::ButtonVariant::Ghost,
                                 class: "btn btn-ghost btn-icon",
+                                disabled: is_taking_viewed,
                                 aria_pressed: matches!(active_child, Some(NavChild::Send(_))),
                                 "data-aeon-state": if matches!(active_child, Some(NavChild::Send(_))) { "selected" } else { "idle" },
-                                onclick: move |_| nav_child.set(Some(NavChild::Send(None))),
+                                onclick: move |_| {
+                                    start_spend_from_view(
+                                        viewed_index,
+                                        NavChild::Send(None),
+                                        Arc::clone(&svc_send),
+                                        snapshot,
+                                        app_machine,
+                                        account_chart,
+                                        nav_child,
+                                        toast,
+                                        Arc::clone(&tv_send),
+                                    );
+                                },
                                 SendIcon { size: 22 }
                                 span { class: "wallet-action-label", "Send" }
                             }
                             button::Root {
                                 variant: button::ButtonVariant::Ghost,
                                 class: "btn btn-ghost btn-icon wallet-action--swap",
+                                disabled: is_taking_viewed,
                                 aria_pressed: active_child == Some(NavChild::Swap),
                                 "data-aeon-state": if active_child == Some(NavChild::Swap) { "selected" } else { "idle" },
-                                onclick: move |_| nav_child.set(Some(NavChild::Swap)),
+                                onclick: move |_| {
+                                    start_spend_from_view(
+                                        viewed_index,
+                                        NavChild::Swap,
+                                        Arc::clone(&svc_swap),
+                                        snapshot,
+                                        app_machine,
+                                        account_chart,
+                                        nav_child,
+                                        toast,
+                                        Arc::clone(&tv_swap),
+                                    );
+                                },
                                 SwapIcon { size: 22 }
                                 span { class: "wallet-action-label", "Swap" }
                             }
@@ -471,7 +496,17 @@ pub fn Dashboard(
                                                             aria_label: "{send_title}",
                                                             title: "{send_title}",
                                                             onclick: move |_| {
-                                                                nav_child.set(Some(NavChild::SendCollectables(send_all.clone())));
+                                                                start_spend_from_view(
+                                                                    viewed_index,
+                                                                    NavChild::SendCollectables(send_all.clone()),
+                                                                    Arc::clone(&svc_send_col),
+                                                                    snapshot,
+                                                                    app_machine,
+                                                                    account_chart,
+                                                                    nav_child,
+                                                                    toast,
+                                                                    Arc::clone(&tv_send_col),
+                                                                );
                                                             },
                                                             SendIcon { size: 16 }
                                                             span { class: "wallet-nav-action-badge", "{selected_item_count}" }
@@ -541,18 +576,20 @@ pub fn Dashboard(
                                     div { class: "nav-child-body",
                                         match child {
                                             NavChild::Send(initial_recipient) => rsx! {
-                                                send::SendPanel {
-                                                    snap: snap.clone(),
-                                                    initial_recipient,
-                                                    nav_child,
-                                                    dock_spec,
-                                                    dock_trigger,
-                                                    toast,
+                                                if !is_viewing {
+                                                    send::SendPanel {
+                                                        snap: display_snap.clone(),
+                                                        initial_recipient,
+                                                        nav_child,
+                                                        dock_spec,
+                                                        dock_trigger,
+                                                        toast,
+                                                    }
                                                 }
                                             },
                                             NavChild::Receive => rsx! {
                                                 panels::ReceivePanel {
-                                                    profile: profile.clone(),
+                                                    profile: display_profile.clone(),
                                                     toast,
                                                 }
                                             },
@@ -567,8 +604,8 @@ pub fn Dashboard(
                                             NavChild::PaymentDetails(entry_id) => rsx! {
                                                 activity::PaymentDetailsPanel {
                                                     entry_id,
-                                                    chain: profile.chain.clone(),
-                                                    snap: snap.clone(),
+                                                    chain: display_profile.chain.clone(),
+                                                    snap: display_snap.clone(),
                                                     currency: cur,
                                                     fiat_code: cur_fiat,
                                                     fx_rates: fx.clone(),
@@ -578,8 +615,8 @@ pub fn Dashboard(
                                             NavChild::CollectableDetails(outpoint) => rsx! {
                                                 collectables::CollectableDetailsPanel {
                                                     outpoint,
-                                                    chain: profile.chain.clone(),
-                                                    snap: snap.clone(),
+                                                    chain: display_profile.chain.clone(),
+                                                    snap: display_snap.clone(),
                                                     nav_child,
                                                     dock_spec,
                                                     dock_trigger,
@@ -587,25 +624,12 @@ pub fn Dashboard(
                                                 }
                                             },
                                             NavChild::SendCollectable(outpoint) => rsx! {
-                                                collectables::SendCollectablePanel {
-                                                    key: "{outpoint}",
-                                                    outpoints: vec![outpoint],
-                                                    chain: profile.chain.clone(),
-                                                    snap: snap.clone(),
-                                                    nav_child,
-                                                    dock_spec,
-                                                    dock_trigger,
-                                                    toast,
-                                                }
-                                            },
-                                            NavChild::SendCollectables(outpoints) => {
-                                                let panel_key = outpoints.join(",");
-                                                rsx! {
+                                                if !is_viewing {
                                                     collectables::SendCollectablePanel {
-                                                        key: "{panel_key}",
-                                                        outpoints,
-                                                        chain: profile.chain.clone(),
-                                                        snap: snap.clone(),
+                                                        key: "{outpoint}",
+                                                        outpoints: vec![outpoint],
+                                                        chain: display_profile.chain.clone(),
+                                                        snap: display_snap.clone(),
                                                         nav_child,
                                                         dock_spec,
                                                         dock_trigger,
@@ -613,30 +637,51 @@ pub fn Dashboard(
                                                     }
                                                 }
                                             },
+                                            NavChild::SendCollectables(outpoints) => {
+                                                let panel_key = outpoints.join(",");
+                                                rsx! {
+                                                    if !is_viewing {
+                                                        collectables::SendCollectablePanel {
+                                                            key: "{panel_key}",
+                                                            outpoints,
+                                                            chain: display_profile.chain.clone(),
+                                                            snap: display_snap.clone(),
+                                                            nav_child,
+                                                            dock_spec,
+                                                            dock_trigger,
+                                                            toast,
+                                                        }
+                                                    }
+                                                }
+                                            },
                                             NavChild::BurnAsset(outpoint) => rsx! {
-                                                collectables::BurnAssetPanel {
-                                                    key: "{outpoint}",
-                                                    outpoints: vec![outpoint],
-                                                    chain: profile.chain.clone(),
-                                                    snap: snap.clone(),
-                                                    nav_child,
-                                                    dock_spec,
-                                                    dock_trigger,
-                                                    toast,
+                                                if !is_viewing {
+                                                    collectables::BurnAssetPanel {
+                                                        key: "{outpoint}",
+                                                        outpoints: vec![outpoint],
+                                                        chain: display_profile.chain.clone(),
+                                                        snap: display_snap.clone(),
+                                                        nav_child,
+                                                        dock_spec,
+                                                        dock_trigger,
+                                                        toast,
+                                                    }
                                                 }
                                             },
                                             NavChild::BurnCollectables(outpoints) => {
                                                 let panel_key = outpoints.join(",");
                                                 rsx! {
-                                                    collectables::BurnAssetPanel {
-                                                        key: "{panel_key}",
-                                                        outpoints,
-                                                        chain: profile.chain.clone(),
-                                                        snap: snap.clone(),
-                                                        nav_child,
-                                                        dock_spec,
-                                                        dock_trigger,
-                                                        toast,
+                                                    if !is_viewing {
+                                                        collectables::BurnAssetPanel {
+                                                            key: "{panel_key}",
+                                                            outpoints,
+                                                            chain: display_profile.chain.clone(),
+                                                            snap: display_snap.clone(),
+                                                            nav_child,
+                                                            dock_spec,
+                                                            dock_trigger,
+                                                            toast,
+                                                        }
                                                     }
                                                 }
                                             },
@@ -693,8 +738,8 @@ pub fn Dashboard(
                                             NavChild::Setting(sub) => rsx! {
                                                 panels::SettingSubpagePanel {
                                                     subpage: sub,
-                                                    profile: profile.clone(),
-                                                    snap: snap.clone(),
+                                                    profile: display_profile.clone(),
+                                                    snap: display_snap.clone(),
                                                     snapshot,
                                                     app_machine,
                                                     nav_child,
@@ -710,7 +755,7 @@ pub fn Dashboard(
                                         match active_section {
                                             NavSection::Activity => rsx! {
                                                 activity::ActivityFeed {
-                                                    snap: snap.clone(),
+                                                    snap: display_snap.clone(),
                                                     title: "Activity",
                                                     embedded: true,
                                                     show_view_all: false,
@@ -726,15 +771,15 @@ pub fn Dashboard(
                                             },
                                             NavSection::Apps => rsx! {
                                                 apps::ConnectedAppsPanel {
-                                                    snap: snap.clone(),
+                                                    snap: display_snap.clone(),
                                                     view: collection_view,
                                                     nav_child,
                                                 }
                                             },
                                             NavSection::Collectables => rsx! {
                                                 collectables::InventoryPanel {
-                                                    chain: profile.chain.clone(),
-                                                    snap: snap.clone(),
+                                                    chain: display_profile.chain.clone(),
+                                                    snap: display_snap.clone(),
                                                     view: collection_view,
                                                     nav_child,
                                                     selected_outpoints_ext: Some(selected_collectables),
@@ -744,20 +789,20 @@ pub fn Dashboard(
                                             },
                                             NavSection::Friends => rsx! {
                                                 friends::FriendsPanel {
-                                                    chain: profile.chain.clone(),
+                                                    chain: display_profile.chain.clone(),
                                                     view: collection_view,
                                                     nav_child,
                                                 }
                                             },
                                             NavSection::Identity => rsx! {
                                                 panels::IdentityPanel {
-                                                    profile: profile.clone(),
+                                                    profile: display_profile.clone(),
                                                     toast,
                                                 }
                                             },
                                             NavSection::Settings => rsx! {
                                                 panels::SettingsPanel {
-                                                    snap: snap.clone(),
+                                                    snap: display_snap.clone(),
                                                     appearance,
                                                     nav_child,
                                                     fiat_code,
@@ -819,8 +864,8 @@ pub fn Dashboard(
                 div { class: "compact-only-ticker",
                     side::WhatIsBsvPanel {
                         active_coin,
-                        bsv_sats: snap.balance.displayed_sats,
-                        held: snap.held_coins,
+                        bsv_sats: display_snap.balance.displayed_sats,
+                        held: display_snap.held_coins,
                         fiat_code: cur_fiat,
                         fx_rates: fx.clone(),
                         toast,
@@ -831,7 +876,7 @@ pub fn Dashboard(
 
             // ── Right Side Column (`src/components/DashboardSideColumn.tsx`) ──
             side::DashboardSideColumn {
-                snap,
+                snap: display_snap,
                 active_coin,
                 currency: cur,
                 fiat_code: cur_fiat,
@@ -842,4 +887,67 @@ pub fn Dashboard(
             }
         }
     }
+}
+
+/// Move an elsewhere-held viewed account quietly before opening a spend flow.
+/// Fails closed: if move or switch fails, the active signing session stays untouched
+/// and the spend panel does not open.
+#[allow(clippy::too_many_arguments)]
+fn start_spend_from_view(
+    viewed_index: Option<u32>,
+    target: NavChild,
+    services: Arc<AppServices>,
+    mut snapshot: Signal<WalletSnapshot>,
+    app_machine: AeonMachineHandle<AppMachine>,
+    account_chart: AeonMachineHandle<WalletAccountMenuMachine>,
+    mut nav_child: Signal<Option<NavChild>>,
+    mut toast: Signal<Option<ToastNotice>>,
+    taking_viewed: Arc<AtomicBool>,
+) {
+    let Some(idx) = viewed_index else {
+        nav_child.set(Some(target));
+        return;
+    };
+    if taking_viewed.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    spawn(async move {
+        match crate::native_services::move_account_here(&services, idx).await {
+            Ok(_) => match services.switch_vault_account(idx) {
+                Ok(next_profile) => {
+                    let _ = crate::native_services::recompose_wallet(&services).await;
+                    let next_snap = services.read_snapshot();
+                    let sats = next_snap.balance.displayed_sats;
+                    snapshot.set(next_snap);
+                    app_machine.send(AppEvent::AccountSwitched {
+                        profile: session_to_wallet_profile(&next_profile),
+                        balance_sats: sats,
+                    });
+                    if matches!(account_chart.state(), WalletAccountMenuState::Closed) {
+                        account_chart.send(WalletAccountMenuEvent::Toggle);
+                    }
+                    account_chart.send(WalletAccountMenuEvent::View {
+                        account_index: None,
+                    });
+                    services.spawn_sync_identities_from_peers();
+                    nav_child.set(Some(target));
+                }
+                Err(e) => {
+                    toast.set(Some(ToastNotice {
+                        title: "Move wallet".into(),
+                        body: Some(e),
+                        tone: "error",
+                    }));
+                }
+            },
+            Err(e) => {
+                toast.set(Some(ToastNotice {
+                    title: "Move wallet".into(),
+                    body: Some(e),
+                    tone: "error",
+                }));
+            }
+        }
+        taking_viewed.store(false, Ordering::SeqCst);
+    });
 }

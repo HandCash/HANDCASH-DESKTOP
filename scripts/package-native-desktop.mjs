@@ -74,8 +74,8 @@ if (!useDioxusNative && process.env.HANDCASH_SKIP_RENDERER !== '1') {
 // Keep artifacts in-tree (Cursor sandboxes otherwise redirect CARGO_TARGET_DIR).
 const cargoTargetDir = path.join(crate, 'target')
 if (useDioxusNative) {
-  console.log('==> cargo build --release -p handcash-app --bin handcash-native (pure Rust Dioxus Native, zero WebKitGTK)')
-  run('cargo', ['build', '--release', '-p', 'handcash-app', '--bin', 'handcash-native'], {
+  console.log('==> cargo build --release -p handcash-app --no-default-features --features aeon --bin handcash-aeon (aeon-native)')
+  run('cargo', ['build', '--release', '-p', 'handcash-app', '--no-default-features', '--features', 'aeon', '--bin', 'handcash-aeon'], {
     cwd: crate,
     env: { ...process.env, CARGO_TARGET_DIR: cargoTargetDir },
   })
@@ -88,7 +88,7 @@ if (useDioxusNative) {
 }
 
 const binName = useDioxusNative
-  ? 'handcash-native'
+  ? 'handcash-aeon'
   : target === 'win'
     ? 'handcash-shell.exe'
     : 'handcash-shell'

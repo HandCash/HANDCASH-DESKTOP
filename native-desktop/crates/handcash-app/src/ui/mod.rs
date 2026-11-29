@@ -3,6 +3,7 @@
 //! `src/components/*`, `src/styles/handcash.css`, `src/styles/layout-compact.css`).
 
 pub mod activity;
+pub mod artwork;
 pub mod app_browser;
 pub mod apps;
 pub mod auth;
@@ -57,11 +58,24 @@ pub fn HandCashApp() -> Element {
         };
         if s.is_some() {
             services.spawn_sync_identities_from_peers();
+            services.spawn_recompose_if_empty(false);
         }
         s
     });
 
     let mut snapshot = use_signal(|| services.read_snapshot());
+    {
+        let svc_perm = Arc::clone(&services);
+        use_future(move || {
+            let svc = Arc::clone(&svc_perm);
+            async move {
+                let mut updates = crate::brc100_native::subscribe_permissions();
+                while updates.changed().await.is_ok() {
+                    snapshot.set(svc.read_snapshot());
+                }
+            }
+        });
+    }
     let app_machine = use_aeon_machine::<AppMachine>();
     use_hook(|| {
         let snap = snapshot.peek().clone();
@@ -426,33 +440,33 @@ pub fn HandCashApp() -> Element {
                     rsx! {
                         if let Some(modal) = pending_perm {
                             match modal {
-                                crate::brc100_native::PendingPermissionModal::Connect(view) => rsx! {
+                                crate::brc100_native::PendingPermissionModal::Connect(view) => {
+                                    let request_id = view.id;
+                                    rsx! {
                                     permissions::ConnectPermissionDialog {
                                         pending: Some(view),
                                         on_allow: Some(Callback::new(move |_| {
-                                            crate::brc100_native::set_pending_permission(None);
-                                            true
+                                            crate::brc100_native::resolve_pending_permission(request_id, true)
                                         })),
                                         on_deny: Some(Callback::new(move |_| {
-                                            crate::brc100_native::set_pending_permission(None);
-                                            true
+                                            crate::brc100_native::resolve_pending_permission(request_id, false)
                                         })),
                                     }
-                                },
-                                crate::brc100_native::PendingPermissionModal::Action(view) => rsx! {
+                                }},
+                                crate::brc100_native::PendingPermissionModal::Action(view) => {
+                                    let request_id = view.id;
+                                    rsx! {
                                     permissions::ActionPermissionDialog {
                                         pending: Some(view),
                                         signing_gated: !signing_enabled,
                                         on_allow: Some(Callback::new(move |_| {
-                                            crate::brc100_native::set_pending_permission(None);
-                                            true
+                                            crate::brc100_native::resolve_pending_permission(request_id, true)
                                         })),
                                         on_deny: Some(Callback::new(move |_| {
-                                            crate::brc100_native::set_pending_permission(None);
-                                            true
+                                            crate::brc100_native::resolve_pending_permission(request_id, false)
                                         })),
                                     }
-                                },
+                                }},
                             }
                         }
                         platform_extras::UpdatePrompt {

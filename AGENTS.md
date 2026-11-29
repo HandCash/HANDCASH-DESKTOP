@@ -3,6 +3,10 @@
 **Audience:** Cursor, Claude Code, Copilot, and other coding agents.  
 **Product:** Official HandCash Desktop wallet (BETA) — self-custodial BRC-100 bridge + Aeon UI.
 
+## Desktop renderer direction
+
+Linux development and packaging use `handcash-aeon` (`--no-default-features --features aeon`), with the shared `HandCashApp` and wallet services in this tree. Do not route new fixes into separate Alpha source or silently reinstall Blitz. The legacy Cargo default is retained only for compatibility checks; it is not the Linux shipping selector. Preserve existing wallet-data folders; changing renderer does not authorize merging or moving profiles. Screen parity still requires verification.
+
 ## Three parts
 
 `src/` is **`@handcash/wallet-ui`** (shared with Mobile). Electron is the Desktop shell only — never fork wallet panels into `HANDCASH-MOBILE`. See workspace `docs/handcash-three-parts.md`.
@@ -60,6 +64,10 @@
 - Change migrate APIs without updating `items-market` `src/lib/brc100/*` and docs (legacy `/migrate` site — not BRC-MARKET).
 - Open `items-market` for storefront work. Live market is `handcash-market/` (`HandCash/BRC-MARKET`); wallet list/buy/settle is `src/wallet/market*`.
 - Treat missing cloud BRC-39 as “out of sync” with the chain, or treat Refresh as device history sync.
+
+## Pushing
+
+When pushing (and committing to push), inspect the whole repository—not just the current subfolder or your own chat's edits—and sweep in all completed work across the repo so finished changes do not get left behind, excluding only clearly incomplete or in-progress WIP (such as active edits from another running chat). See `.cursor/rules/version-on-push.mdc`.
 
 ## Commands
 

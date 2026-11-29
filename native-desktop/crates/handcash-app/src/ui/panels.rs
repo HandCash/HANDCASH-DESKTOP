@@ -3333,6 +3333,12 @@ fn HistoryBackupPanel(
     let svc_download = Arc::clone(&services);
     let svc_import = Arc::clone(&services);
     let svc_confirm = Arc::clone(&services);
+    let svc_cloud_restore = Arc::clone(&services);
+    let svc_cloud_upload = Arc::clone(&services);
+    let cloud_busy = use_hook(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let busy_restore = Arc::clone(&cloud_busy);
+    let busy_upload = Arc::clone(&cloud_busy);
+    let is_cloud_busy = cloud_busy.load(std::sync::atomic::Ordering::SeqCst);
 
     rsx! {
         div {
@@ -3388,6 +3394,98 @@ fn HistoryBackupPanel(
                         },
                         DownloadIcon { size: 16 }
                         button::Label { "Download a backup" }
+                    }
+                    button::Root {
+                        variant: button::ButtonVariant::Ghost,
+                        class: "btn btn-ghost",
+                        disabled: is_cloud_busy,
+                        onclick: move |_| {
+                            if busy_restore.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                return;
+                            }
+                            let next = *rev.read() + 1;
+                            rev.set(next);
+                            let svc = Arc::clone(&svc_cloud_restore);
+                            let busy = Arc::clone(&busy_restore);
+                            spawn(async move {
+                                let svc_bg = Arc::clone(&svc);
+                                let res = svc
+                                    .engine
+                                    .runtime_handle()
+                                    .spawn(async move {
+                                        let bytes = crate::native_services::download_brc39_cloud(&svc_bg).await?;
+                                        svc_bg.restore_brc39_backup_bytes_async(&bytes, None).await
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| Err(format!("Cloud restore task failed: {e}")));
+                                match res {
+                                    Ok(msg) => {
+                                        snapshot.set(svc.read_snapshot());
+                                        toast.set(Some(ToastNotice {
+                                            title: "Cloud history merged".into(),
+                                            body: Some(msg),
+                                            tone: "success",
+                                        }));
+                                    }
+                                    Err(e) => toast.set(Some(ToastNotice {
+                                        title: "Cloud restore failed".into(),
+                                        body: Some(e),
+                                        tone: "error",
+                                    })),
+                                }
+                                busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                                let next = *rev.read() + 1;
+                                rev.set(next);
+                            });
+                        },
+                        button::Label {
+                            if is_cloud_busy { "Syncing…" } else { "Restore from cloud" }
+                        }
+                    }
+                    button::Root {
+                        variant: button::ButtonVariant::Ghost,
+                        class: "btn btn-ghost",
+                        disabled: is_cloud_busy,
+                        onclick: move |_| {
+                            if busy_upload.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                return;
+                            }
+                            let next = *rev.read() + 1;
+                            rev.set(next);
+                            let svc = Arc::clone(&svc_cloud_upload);
+                            let busy = Arc::clone(&busy_upload);
+                            spawn(async move {
+                                let svc_bg = Arc::clone(&svc);
+                                let res = svc
+                                    .engine
+                                    .runtime_handle()
+                                    .spawn(async move {
+                                        let bytes = svc_bg.create_brc39_backup_bytes()?;
+                                        crate::native_services::upload_brc39_cloud(&svc_bg, &bytes, true, false).await
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| Err(format!("Cloud upload task failed: {e}")));
+                                match res {
+                                    Ok(msg) => {
+                                        svc.mark_history_backup_confirmed();
+                                        toast.set(Some(ToastNotice {
+                                            title: "Cloud backup uploaded".into(),
+                                            body: Some(msg),
+                                            tone: "success",
+                                        }));
+                                    }
+                                    Err(e) => toast.set(Some(ToastNotice {
+                                        title: "Cloud upload failed".into(),
+                                        body: Some(e),
+                                        tone: "error",
+                                    })),
+                                }
+                                busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                                let next = *rev.read() + 1;
+                                rev.set(next);
+                            });
+                        },
+                        button::Label { "Upload to cloud" }
                     }
                     button::Root {
                         variant: button::ButtonVariant::Ghost,

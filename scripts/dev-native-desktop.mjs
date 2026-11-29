@@ -76,6 +76,24 @@ if (process.platform !== 'win32' && process.platform !== 'linux') {
   process.exit(1)
 }
 
+// Linux development uses the same component/service tree and renderer as packaging.
+// Always let Cargo check freshness; never launch a stale side-by-side binary.
+if (process.platform === 'linux') {
+  await run('cargo', [
+    'run', '--manifest-path', path.join(crate, 'Cargo.toml'),
+    '-p', 'handcash-app', '--no-default-features', '--features', 'aeon',
+    '--bin', 'handcash-aeon',
+  ], {
+    cwd: crate,
+    env: {
+      ...process.env,
+      CARGO_TARGET_DIR: path.join(crate, 'target'),
+      HANDCASH_APP_VERSION: JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version,
+    },
+  })
+  process.exit(0)
+}
+
 await waitTcp(5173)
 
 const binName = process.platform === 'win32' ? 'handcash-shell.exe' : 'handcash-shell'
