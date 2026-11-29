@@ -460,21 +460,39 @@ pub struct ResolvedIssuerDisplay {
     pub issuer_attested: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Eq)]
 pub struct WalletSnapshot {
     pub balance: BalanceSummary,
-    pub items: Vec<ItemCardRow>,
+    pub items: Arc<Vec<ItemCardRow>>,
     pub items_total: u64,
-    pub item_art: HashMap<String, String>,
-    pub item_meta: HashMap<String, ItemDisplayMeta>,
+    pub item_art: Arc<HashMap<String, String>>,
+    pub item_meta: Arc<HashMap<String, ItemDisplayMeta>>,
     pub held_coins: HeldCoins,
-    pub activity: Vec<ActivityRow>,
+    pub activity: Arc<Vec<ActivityRow>>,
     pub activity_total: u64,
     pub bridge_online: bool,
     pub bridge_http_url: String,
     pub bridge_https_url: String,
     pub engine_phase: u64,
     pub engine_generation: u64,
+}
+
+impl PartialEq for WalletSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.balance == other.balance
+            && self.items_total == other.items_total
+            && self.held_coins == other.held_coins
+            && self.activity_total == other.activity_total
+            && self.bridge_online == other.bridge_online
+            && self.bridge_http_url == other.bridge_http_url
+            && self.bridge_https_url == other.bridge_https_url
+            && self.engine_phase == other.engine_phase
+            && self.engine_generation == other.engine_generation
+            && (Arc::ptr_eq(&self.items, &other.items) || self.items == other.items)
+            && (Arc::ptr_eq(&self.item_art, &other.item_art) || self.item_art == other.item_art)
+            && (Arc::ptr_eq(&self.item_meta, &other.item_meta) || self.item_meta == other.item_meta)
+            && (Arc::ptr_eq(&self.activity, &other.activity) || self.activity == other.activity)
+    }
 }
 
 /// Spendable base units held per non-BSV coin, read from the shared TS
@@ -1121,12 +1139,12 @@ pub fn parse_brc38_readonly_snapshot(json: &str, chain: &str) -> Result<WalletSn
             spendable_utxo_count,
             item_count: items_total,
         },
-        items,
+        items: Arc::new(items),
         items_total,
-        item_art,
-        item_meta,
+        item_art: Arc::new(item_art),
+        item_meta: Arc::new(item_meta),
         held_coins: HeldCoins::default(),
-        activity,
+        activity: Arc::new(activity),
         activity_total,
         ..Default::default()
     })
@@ -1193,6 +1211,8 @@ pub struct AppServices {
     item_art_mem: Mutex<HashMap<String, Option<String>>>,
     /// In-memory session cache of immutable per-outpoint toolbox hydration (`(outpoint, art_blob_hash)`).
     toolbox_item_cache: Mutex<HashMap<(String, Option<String>), CachedToolboxItem>>,
+    /// In-memory session cache of engine-store art blobs (`art_blob_hash -> Option<data_uri>`).
+    engine_blob_art_cache: Mutex<HashMap<String, Option<String>>>,
     /// Origins currently being fetched in the background so we never storm indexers.
     item_art_inflight: Mutex<HashSet<String>>,
     /// Origins already queried against GorillaPool `/api/txos/outpoints` this session.
@@ -1298,6 +1318,7 @@ impl AppServices {
             session: Mutex::new(None),
             item_art_mem: Mutex::new(HashMap::new()),
             toolbox_item_cache: Mutex::new(HashMap::new()),
+            engine_blob_art_cache: Mutex::new(HashMap::new()),
             item_art_inflight: Mutex::new(HashSet::new()),
             meta_backfill_asked: Mutex::new(HashSet::new()),
             viewed_cloud_snapshots: Mutex::new(HashMap::new()),
@@ -3027,61 +3048,80 @@ impl AppServices {
                 None,
                 100,
             )) {
-                snap.items = items.items;
+                snap.items = Arc::new(items.items);
                 snap.items_total = items.total;
             }
             // Item art for the engine-store path: resolve each card's art blob and keep only
-            // bounded `image/*` inscriptions, the same rules as the toolbox path above.
+            // bounded `image/*` inscriptions, cached in memory by immutable `art_blob_hash`.
             let mut item_art = HashMap::new();
-            for item in &snap.items {
+            for item in snap.items.iter() {
                 let Some(ref hash) = item.art_blob_hash else {
                     continue;
                 };
-                let Ok(Some(script_bytes)) = rt.block_on(self.engine.read_blob(
-                    &summary.account_id,
-                    summary.generation,
-                    hash.clone(),
-                )) else {
-                    continue;
-                };
-                let Some(ord) = parse_ord_envelope(&script_bytes) else {
-                    continue;
-                };
-                let ct = ord.content_type.to_ascii_lowercase();
-                if ct.starts_with("image/") && !ord.body.is_empty() && ord.body.len() <= 262_144 {
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&ord.body);
-                    item_art.insert(
-                        item.outpoint.clone(),
-                        format!("data:{};base64,{b64}", ord.content_type),
-                    );
+                if let Ok(cache) = self.engine_blob_art_cache.lock() {
+                    if let Some(cached) = cache.get(hash) {
+                        if let Some(uri) = cached {
+                            item_art.insert(item.outpoint.clone(), uri.clone());
+                        }
+                        continue;
+                    }
+                }
+                let resolved = rt
+                    .block_on(self.engine.read_blob(
+                        &summary.account_id,
+                        summary.generation,
+                        hash.clone(),
+                    ))
+                    .ok()
+                    .flatten()
+                    .and_then(|script_bytes| parse_ord_envelope(&script_bytes))
+                    .and_then(|ord| {
+                        let ct = ord.content_type.to_ascii_lowercase();
+                        if ct.starts_with("image/") && !ord.body.is_empty() && ord.body.len() <= 262_144 {
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(&ord.body);
+                            Some(format!("data:{};base64,{b64}", ord.content_type))
+                        } else {
+                            None
+                        }
+                    });
+                if let Ok(mut cache) = self.engine_blob_art_cache.lock() {
+                    cache.insert(hash.clone(), resolved.clone());
+                }
+                if let Some(uri) = resolved {
+                    item_art.insert(item.outpoint.clone(), uri);
                 }
             }
-            snap.item_art = item_art;
+            snap.item_art = Arc::new(item_art);
             if let Ok(activity) = rt.block_on(self.engine.read_activity_page(
                 &summary.account_id,
                 summary.generation,
                 None,
                 100,
             )) {
-                snap.activity = activity.rows;
+                snap.activity = Arc::new(activity.rows);
                 snap.activity_total = activity.total;
             }
         }
 
         // 2b. Upgrade item authenticity & verified origins from local BRC-150 proven cache,
         //     shared TS collectables list cache, and inscription resolution cache BEFORE art lookup.
-        self.apply_proven_collectables(&summary.chain, &mut snap.items);
-        self.apply_collectables_list_cache(&summary, &mut snap.items, &mut snap.item_meta);
-        if let Some(raw) = self.durable.get(INSCRIPTION_RESOLUTION_KEY) {
-            apply_inscription_resolutions(&raw, &mut snap.items, &mut snap.item_meta);
+        {
+            let items_mut = Arc::make_mut(&mut snap.items);
+            let meta_mut = Arc::make_mut(&mut snap.item_meta);
+            self.apply_proven_collectables(&summary.chain, items_mut);
+            self.apply_collectables_list_cache(&summary, items_mut, meta_mut);
+            if let Some(raw) = self.durable.get(INSCRIPTION_RESOLUTION_KEY) {
+                apply_inscription_resolutions(&raw, items_mut, meta_mut);
+            }
         }
 
         // 2c. Fill collectable art from instant local caches (session memory, then durable
         //     `handcash.itemArt.v1`). Missing image origins are prefetched in a bounded
         //     background batch rather than stalling Blitz on 100 uncached HTTPS <img> loads.
         if let Ok(mem) = self.item_art_mem.lock() {
-            for item in &snap.items {
-                if snap.item_art.contains_key(&item.outpoint) {
+            let art_map = Arc::make_mut(&mut snap.item_art);
+            for item in snap.items.iter() {
+                if art_map.contains_key(&item.outpoint) {
                     continue;
                 }
                 let media_orig = snap
@@ -3094,7 +3134,7 @@ impl AppServices {
                     .filter(|o| !o.trim().is_empty())
                     .find_map(|o| mem.get(&origin_art_key(o)).and_then(|v| v.as_ref()));
                 if let Some(uri) = hit {
-                    snap.item_art.insert(item.outpoint.clone(), uri.clone());
+                    art_map.insert(item.outpoint.clone(), uri.clone());
                 }
             }
         }
@@ -3103,11 +3143,11 @@ impl AppServices {
                 &raw,
                 &snap.items,
                 &snap.item_meta,
-                &mut snap.item_art,
+                Arc::make_mut(&mut snap.item_art),
             );
         }
 
-        fill_item_art_remote_with_meta(&summary.chain, &snap.items, &snap.item_meta, &mut snap.item_art);
+        fill_item_art_remote_with_meta(&summary.chain, &snap.items, &snap.item_meta, Arc::make_mut(&mut snap.item_art));
 
         // 2d. Other-coin balances (read-only) from the shared TS coin-wallet records.
         snap.held_coins = self.read_held_coins(&summary);
@@ -3115,7 +3155,7 @@ impl AppServices {
         // 3. Proven collectables already applied in step 2b before art lookup.
 
         // 4. Merge rich appActivity entries from durable store (`handcash.brc100.appActivity:*`).
-        self.merge_durable_app_activity(&summary, &mut snap.activity);
+        self.merge_durable_app_activity(&summary, Arc::make_mut(&mut snap.activity));
         snap.activity_total = snap.activity_total.max(snap.activity.len() as u64);
 
         // 5. Hydrate displayed balance from account-scoped `lastTrusted` durable cache ONLY when
@@ -3412,11 +3452,11 @@ impl AppServices {
             }
         }
         snap.balance = bal.into();
-        snap.items = items;
+        snap.items = Arc::new(items);
         snap.items_total = items_total;
-        snap.item_art = item_art;
-        snap.item_meta = item_meta;
-        snap.activity = activity;
+        snap.item_art = Arc::new(item_art);
+        snap.item_meta = Arc::new(item_meta);
+        snap.activity = Arc::new(activity);
         snap.activity_total = activity_total;
         true
     }
@@ -3486,14 +3526,19 @@ impl AppServices {
             }
         }
 
-        self.apply_proven_collectables(&summary.chain, &mut snap.items);
-        self.apply_collectables_list_cache(summary, &mut snap.items, &mut snap.item_meta);
-        if let Some(raw) = self.durable.get(INSCRIPTION_RESOLUTION_KEY) {
-            apply_inscription_resolutions(&raw, &mut snap.items, &mut snap.item_meta);
+        {
+            let items_mut = Arc::make_mut(&mut snap.items);
+            let meta_mut = Arc::make_mut(&mut snap.item_meta);
+            self.apply_proven_collectables(&summary.chain, items_mut);
+            self.apply_collectables_list_cache(summary, items_mut, meta_mut);
+            if let Some(raw) = self.durable.get(INSCRIPTION_RESOLUTION_KEY) {
+                apply_inscription_resolutions(&raw, items_mut, meta_mut);
+            }
         }
         if let Ok(mem) = self.item_art_mem.lock() {
-            for item in &snap.items {
-                if snap.item_art.contains_key(&item.outpoint) {
+            let art_map = Arc::make_mut(&mut snap.item_art);
+            for item in snap.items.iter() {
+                if art_map.contains_key(&item.outpoint) {
                     continue;
                 }
                 let media_orig = snap
@@ -3506,7 +3551,7 @@ impl AppServices {
                     .filter(|o| !o.trim().is_empty())
                     .find_map(|o| mem.get(&origin_art_key(o)).and_then(|v| v.as_ref()));
                 if let Some(uri) = hit {
-                    snap.item_art.insert(item.outpoint.clone(), uri.clone());
+                    art_map.insert(item.outpoint.clone(), uri.clone());
                 }
             }
         }
@@ -3515,14 +3560,14 @@ impl AppServices {
                 &raw,
                 &snap.items,
                 &snap.item_meta,
-                &mut snap.item_art,
+                Arc::make_mut(&mut snap.item_art),
             );
         }
-        fill_item_art_remote_with_meta(&summary.chain, &snap.items, &snap.item_meta, &mut snap.item_art);
+        fill_item_art_remote_with_meta(&summary.chain, &snap.items, &snap.item_meta, Arc::make_mut(&mut snap.item_art));
 
         snap.held_coins = self.read_held_coins(summary);
 
-        self.merge_durable_app_activity(summary, &mut snap.activity);
+        self.merge_durable_app_activity(summary, Arc::make_mut(&mut snap.activity));
         snap.activity_total = snap.activity_total.max(snap.activity.len() as u64);
 
         if !balance_known {
@@ -3566,7 +3611,7 @@ impl AppServices {
         let mut seen: HashSet<String> = HashSet::new();
         let mem_guard = self.item_art_mem.lock().ok();
         let mut inflight_guard = self.item_art_inflight.lock().ok();
-        for item in &snap.items {
+        for item in snap.items.iter() {
             if snap.item_art.contains_key(&item.outpoint) {
                 continue;
             }
@@ -3930,7 +3975,7 @@ impl AppServices {
         let Ok(mut asked) = self.meta_backfill_asked.lock() else {
             return;
         };
-        for item in &snap.items {
+        for item in snap.items.iter() {
             let meta = snap.item_meta.get(&item.outpoint);
             let has_attribution = item.issuer_key.is_some()
                 || meta.is_some_and(|m| m.signer.is_some() || m.app.is_some());

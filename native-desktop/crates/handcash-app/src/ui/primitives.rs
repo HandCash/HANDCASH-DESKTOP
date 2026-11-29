@@ -394,8 +394,11 @@ pub fn TextOverflowCarousel(
         offset_px.set(0.0);
     }
 
-    // Estimate one track cycle in pixels (uppercase ~8.5px/char + 24px gap) and tick at 20fps
-    // only while overflowing; drops to 0Hz when the label fits (e.g. "Synced").
+    // On aeon-native, mutating an inline `style` attribute every 50ms invalidates the
+    // full CSS selector cache and triggers a full-tree relayout at 20Hz (stalling the
+    // UI whenever the status pill shows >6 chars like "Syncing" or "Bridge off").
+    // Stay 0Hz on aeon until compositor-only transforms exist; keep the marquee on Blitz.
+    #[cfg(not(feature = "aeon"))]
     use_future(move || async move {
         loop {
             let cur = active_label.read().clone();
@@ -417,6 +420,8 @@ pub fn TextOverflowCarousel(
             }
         }
     });
+
+    let overflows = if cfg!(feature = "aeon") { false } else { overflows };
 
     let state_attr = if !overflows {
         "fit"

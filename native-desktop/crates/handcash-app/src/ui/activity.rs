@@ -364,7 +364,7 @@ pub fn ActivityFeed(
 
     let origins: Vec<String> = {
         let mut set = BTreeSet::new();
-        for row in &snap.activity {
+        for row in snap.activity.iter() {
             set.insert(row.app_origin.clone().unwrap_or_else(|| "wallet".into()));
         }
         set.into_iter().collect()

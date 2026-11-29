@@ -315,17 +315,28 @@ pub(crate) fn facepile_width_px(face_count: usize) -> usize {
     }
 }
 
+/// Arc-shared facepile entries so Dioxus props diff is O(1) pointer equality
+/// instead of cloning and memcmp'ing 120+ base64 data URIs on every shelf toggle.
+#[derive(Clone, Debug)]
+struct FacepileList(Arc<Vec<(String, Option<String>)>>);
+
+impl PartialEq for FacepileList {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
 /// 1:1 port of `src/components/CollectFacepile.tsx`.
 #[component]
-fn CollectFacepile(faces: Vec<(String, Option<String>)>) -> Element {
-    let limited: Vec<(String, Option<String>)> = faces.into_iter().take(FACE_LIMIT).collect();
+fn CollectFacepile(faces: FacepileList) -> Element {
+    let limited = &faces.0[..faces.0.len().min(FACE_LIMIT)];
     let deck_w = facepile_width_px(limited.len());
     let deck_style = format!(
         "width: {deck_w}px; min-width: {deck_w}px; max-width: {deck_w}px; height: 40px;"
     );
     rsx! {
         span { class: "collect-facepile", style: "{deck_style}", "aria-hidden": "true",
-            for (idx, (outpoint, image)) in limited.into_iter().enumerate() {
+            for (idx, (outpoint, image)) in limited.iter().enumerate() {
                 {
                     let face_style = if idx == 0 {
                         format!("margin-left: 0px; z-index: {};", FACE_LIMIT - idx)
@@ -335,7 +346,7 @@ fn CollectFacepile(faces: Vec<(String, Option<String>)>) -> Element {
                     rsx! {
                         span { key: "{outpoint}", class: "collect-facepile-face", style: "{face_style}",
                             if let Some(src) = image {
-                                ArtworkImage { src, width: 36, height: 36 }
+                                ArtworkImage { src: src.clone(), width: 36, height: 36 }
                             } else {
                                 span { class: "collectable-media-fallback", "aria-hidden": "true",
                                     CollectablesIcon { size: 16 }
@@ -399,11 +410,12 @@ fn set_outpoint_selected(mut selected: Signal<BTreeSet<String>>, outpoint: &str,
 }
 
 /// One shelf per issuer identity (verified issuer profile -> signer -> app -> collection -> unverified key).
-struct IdentityShelf<'a> {
+/// Stores `usize` indices into `snap.items` so the grouped model can be memoized across UI renders.
+struct IdentityShelf {
     key: String,
-    collections: Vec<NestedCollection<'a>>,
-    loose: Vec<&'a ItemCardRow>,
-    faces: Vec<(String, Option<String>)>,
+    collections: Vec<(String, String, Vec<usize>)>,
+    loose: Vec<usize>,
+    faces: FacepileList,
     fingerprint_id: Option<String>,
     avatar_url: Option<String>,
     label: String,
@@ -411,11 +423,12 @@ struct IdentityShelf<'a> {
     trust_state: &'static str,
     /// Hover title on the shelf name.
     title: String,
-    items: Vec<&'a ItemCardRow>,
+    items: Vec<usize>,
+    quantity_label: String,
 }
 
 /// Adapt cached display metadata only; this does not read custody rows or proofs.
-/// Uses a compact art fingerprint instead of cloning full base64 data URLs for every item.
+/// Uses an O(1) sampled art fingerprint instead of hashing or cloning full base64 data URLs.
 fn read_item(item: &ItemCardRow, snap: &WalletSnapshot) -> handcash_engine::collectables::Item {
     use handcash_engine::collectables::{Item, Trait};
     use std::hash::{Hash, Hasher};
@@ -424,8 +437,17 @@ fn read_item(item: &ItemCardRow, snap: &WalletSnapshot) -> handcash_engine::coll
         .item_art
         .get(&item.outpoint)
         .map(|art| {
+            let b = art.as_bytes();
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            art.hash(&mut h);
+            b.len().hash(&mut h);
+            if b.len() <= 256 {
+                b.hash(&mut h);
+            } else {
+                b[..64].hash(&mut h);
+                let mid = b.len() / 2;
+                b[mid - 32..mid + 32].hash(&mut h);
+                b[b.len() - 64..].hash(&mut h);
+            }
             format!("art:{:016x}", h.finish())
         })
         .unwrap_or_default();
@@ -475,19 +497,20 @@ fn read_item(item: &ItemCardRow, snap: &WalletSnapshot) -> handcash_engine::coll
 
 /// Identity resolution supplies display outcomes; the read model owns shelf
 /// identity and prevents claims from sharing an attested publisher's shelf.
-fn group_by_identity<'a>(
-    items: &[&'a ItemCardRow],
+fn group_by_identity(
+    indices: &[usize],
     snap: &WalletSnapshot,
     services: &AppServices,
     chain: &str,
-) -> (Vec<IdentityShelf<'a>>, Vec<&'a ItemCardRow>) {
+) -> (Vec<IdentityShelf>, Vec<usize>) {
     use handcash_engine::collectables::{self, Attribution};
     let mut resolved = BTreeMap::new();
     let mut issuer_cache: std::collections::HashMap<(String, Option<String>, bool), crate::state::ResolvedIssuerDisplay> =
         std::collections::HashMap::new();
-    let projected: Vec<_> = items
+    let projected: Vec<_> = indices
         .iter()
-        .map(|item| {
+        .map(|&idx| {
+            let item = &snap.items[idx];
             let mut view = read_item(item, snap);
             if let Some(key) = collectables::normalize_issuer(&view.issuer) {
                 let bap_opt = non_empty(Some(&view.bap_id)).map(ToString::to_string);
@@ -531,13 +554,31 @@ fn group_by_identity<'a>(
         })
         .collect();
     let model = collectables::group(&projected, &[]);
-    let by_outpoint: BTreeMap<_, _> = items.iter().map(|i| (i.outpoint.as_str(), *i)).collect();
+    let by_outpoint: BTreeMap<_, _> = indices
+        .iter()
+        .map(|&idx| (snap.items[idx].outpoint.as_str(), idx))
+        .collect();
     let shelves = model
         .issuers
         .into_iter()
         .map(|s| {
             let issuer = s.issuer;
             let r = resolved.get(&issuer.key);
+            let shelf_items: Vec<usize> = s
+                .items
+                .iter()
+                .filter_map(|op| by_outpoint.get(op.as_str()).copied())
+                .collect();
+            let proven_count = shelf_items
+                .iter()
+                .filter(|&&idx| authenticity_display(&snap.items[idx].authenticity_status).1 == "brc150")
+                .count();
+            let quantity_label = handcash_engine::collectables::quantity_label(
+                shelf_items.len(),
+                proven_count,
+                0,
+                0,
+            );
             IdentityShelf {
                 collections: s
                     .collections
@@ -558,11 +599,13 @@ fn group_by_identity<'a>(
                     .iter()
                     .filter_map(|op| by_outpoint.get(op.as_str()).copied())
                     .collect(),
-                faces: s
-                    .faces
-                    .iter()
-                    .map(|f| (f.outpoint.clone(), snap.item_art.get(&f.outpoint).cloned()))
-                    .collect(),
+                faces: FacepileList(Arc::new(
+                    s.faces
+                        .iter()
+                        .take(FACE_LIMIT)
+                        .map(|f| (f.outpoint.clone(), snap.item_art.get(&f.outpoint).cloned()))
+                        .collect(),
+                )),
                 fingerprint_id: issuer
                     .profile_id
                     .clone()
@@ -577,11 +620,8 @@ fn group_by_identity<'a>(
                 label: issuer.label.clone(),
                 trust_state: r.map(|r| r.state).unwrap_or("claim"),
                 title: issuer.label,
-                items: s
-                    .items
-                    .iter()
-                    .filter_map(|op| by_outpoint.get(op.as_str()).copied())
-                    .collect(),
+                items: shelf_items,
+                quantity_label,
                 key: issuer.key,
             }
         })
@@ -592,21 +632,6 @@ fn group_by_identity<'a>(
         .filter_map(|op| by_outpoint.get(op.as_str()).copied())
         .collect();
     (shelves, loose)
-}
-
-/// A nested collection: id, display name, and its items.
-type NestedCollection<'a> = (String, String, Vec<&'a ItemCardRow>);
-
-fn shelf_quantity_label(items: &[&ItemCardRow]) -> String {
-    handcash_engine::collectables::quantity_label(
-        items.len(),
-        items
-            .iter()
-            .filter(|i| authenticity_display(&i.authenticity_status).1 == "brc150")
-            .count(),
-        0,
-        0,
-    )
 }
 
 fn collect_grid_card(
@@ -736,6 +761,7 @@ fn collect_list_row(
 }
 
 const ITEMS_PAGE_SIZE: usize = 24;
+const SHELVES_PAGE_SIZE: usize = 30;
 
 fn section_visible_count(limits: &BTreeMap<String, usize>, section_key: &str, total: usize) -> usize {
     limits
@@ -748,7 +774,7 @@ fn section_visible_count(limits: &BTreeMap<String, usize>, section_key: &str, to
 /// The grid or list of items inside one shelf section (or the "No issuer" section).
 fn collect_items_list(
     section_key: &str,
-    items: &[&ItemCardRow],
+    item_indices: &[usize],
     snap: &WalletSnapshot,
     grid: bool,
     selected_set: &BTreeSet<String>,
@@ -756,15 +782,16 @@ fn collect_items_list(
     selected_outpoints: Signal<BTreeSet<String>>,
     mut shelf_view: Signal<(Option<String>, BTreeMap<String, usize>)>,
 ) -> Element {
-    let shown = section_visible_count(&shelf_view.read().1, section_key, items.len());
-    let remaining = items.len().saturating_sub(shown);
+    let shown = section_visible_count(&shelf_view.read().1, section_key, item_indices.len());
+    let remaining = item_indices.len().saturating_sub(shown);
     let next_limit = shown.saturating_add(ITEMS_PAGE_SIZE);
     let more_key = section_key.to_string();
     let list_el = if grid {
         rsx! {
             ul { class: "collection-grid collectables-grid",
-                for item in items.iter().take(shown).copied() {
-                    { collect_grid_card(
+                for &idx in item_indices.iter().take(shown) {
+                    { let item = &snap.items[idx];
+                      collect_grid_card(
                         item,
                         snap.item_art.get(&item.outpoint).cloned(),
                         selected_set.contains(&item.outpoint),
@@ -777,8 +804,9 @@ fn collect_items_list(
     } else {
         rsx! {
             ul { class: "connected-app-list collectables-list",
-                for item in items.iter().take(shown).copied() {
-                    { collect_list_row(
+                for &idx in item_indices.iter().take(shown) {
+                    { let item = &snap.items[idx];
+                      collect_list_row(
                         item,
                         snap.item_art.get(&item.outpoint).cloned(),
                         selected_set.contains(&item.outpoint),
@@ -831,6 +859,15 @@ pub fn InventoryPanel(
     let mut shelf_view = use_signal(|| (Option::<String>::None, BTreeMap::<String, usize>::new()));
     let last_prefetch_key =
         use_hook(|| std::cell::RefCell::new((String::new(), 0usize)));
+    type GroupCacheKey = (usize, usize, usize, String, String);
+    let group_cache = use_hook(|| {
+        std::rc::Rc::new(std::cell::RefCell::new(Option::<(
+            GroupCacheKey,
+            bool,
+            Vec<IdentityShelf>,
+            Vec<usize>,
+        )>::None))
+    });
     let mut last_seq = use_signal(|| dock_trigger.map(|t| t.read().seq).unwrap_or_default());
 
     // Trigger bounded background prefetch only when the item list changes, never on
@@ -937,15 +974,42 @@ pub fn InventoryPanel(
     let grid = cur_view == CollectionView::Grid;
     let open_key = shelf_view.read().0.clone();
 
-    let filtered: Vec<&ItemCardRow> = if searching {
-        snap.items
-            .iter()
-            .filter(|item| item_matches(item, &snap, &q))
-            .collect()
-    } else {
-        snap.items.iter().collect()
-    };
-    let (shelves, ungrouped) = group_by_identity(&filtered, &snap, &services, &chain);
+    let cache_key: GroupCacheKey = (
+        Arc::as_ptr(&snap.items) as usize,
+        Arc::as_ptr(&snap.item_meta) as usize,
+        Arc::as_ptr(&snap.item_art) as usize,
+        chain.clone(),
+        q.clone(),
+    );
+    {
+        let mut cache = group_cache.borrow_mut();
+        if cache.as_ref().is_none_or(|(k, _, _, _)| *k != cache_key) {
+            let filtered: Vec<usize> = if searching {
+                snap.items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| item_matches(item, &snap, &q))
+                    .map(|(idx, _)| idx)
+                    .collect()
+            } else {
+                (0..snap.items.len()).collect()
+            };
+            let filtered_empty = filtered.is_empty();
+            let (shelves, ungrouped) = group_by_identity(&filtered, &snap, &services, &chain);
+            *cache = Some((cache_key, filtered_empty, shelves, ungrouped));
+        }
+    }
+    let cache_ref = group_cache.borrow();
+    let (_, filtered_empty, shelves, ungrouped) = cache_ref.as_ref().unwrap();
+    let shelves_shown = shelf_view
+        .read()
+        .1
+        .get("__shelves__")
+        .copied()
+        .unwrap_or(SHELVES_PAGE_SIZE)
+        .min(shelves.len());
+    let shelves_remaining = shelves.len().saturating_sub(shelves_shown);
+    let next_shelves_limit = shelves_shown.saturating_add(SHELVES_PAGE_SIZE);
 
     rsx! {
         div {
@@ -1000,7 +1064,7 @@ pub fn InventoryPanel(
                 }
             } else {
                 div { class: "nav-section-scroll-body",
-                    if filtered.is_empty() {
+                    if *filtered_empty {
                         div { class: "friends-empty",
                             strong { "No collectables found" }
                             span { "Try another name, trait, origin, or id." }
@@ -1008,20 +1072,20 @@ pub fn InventoryPanel(
                     } else {
                         section { class: "collect-items-section", aria_label: "Issuers and items",
                             div { class: "collect-collections",
-                                for shelf in shelves.iter() {
+                                for shelf in shelves.iter().take(shelves_shown) {
                                     {
                                         let open = open_key.as_deref() == Some(shelf.key.as_str());
                                         let shelf_selected = shelf
                                             .items
                                             .iter()
-                                            .filter(|item| selected_set.contains(&item.outpoint))
+                                            .filter(|&&idx| selected_set.contains(&snap.items[idx].outpoint))
                                             .count();
                                         let all_selected = !shelf.items.is_empty() && shelf_selected == shelf.items.len();
                                         let some_selected = shelf_selected > 0 && !all_selected;
                                         let shelf_outpoints: Vec<String> = shelf
                                             .items
                                             .iter()
-                                            .map(|i| i.outpoint.clone())
+                                            .map(|&idx| snap.items[idx].outpoint.clone())
                                             .collect();
                                         let toggle_key = shelf.key.clone();
                                         let faces = shelf.faces.clone();
@@ -1081,7 +1145,7 @@ pub fn InventoryPanel(
                                                                         }
                                                                     }
                                                                 }
-                                                                "{shelf_quantity_label(&shelf.items)}"
+                                                                "{shelf.quantity_label}"
                                                                 if shelf_selected > 0 {
                                                                     " · {shelf_selected} selected"
                                                                 }
@@ -1134,6 +1198,20 @@ pub fn InventoryPanel(
                                                 }
                                             }
                                         }
+                                    }
+                                }
+                            }
+                            if shelves_remaining > 0 {
+                                div { class: "collect-load-more",
+                                    button {
+                                        r#type: "button",
+                                        class: "btn btn-ghost collect-load-more-btn",
+                                        onclick: move |_| {
+                                            let mut next = shelf_view.peek().clone();
+                                            next.1.insert("__shelves__".to_string(), next_shelves_limit);
+                                            shelf_view.set(next);
+                                        },
+                                        "Show more issuers ({shelves_remaining} remaining)"
                                     }
                                 }
                             }
@@ -2258,7 +2336,7 @@ mod burn_economics_ts_port_tests {
                                         section { class: "collect-collection", key: "{count}",
                                             div { class: "collect-collection-head",
                                                 button { class: "collect-collection-trigger",
-                                                    CollectFacepile { faces }
+                                                    CollectFacepile { faces: FacepileList(Arc::new(faces)) }
                                                     span { class: "collect-collection-body",
                                                         strong { class: "collect-collection-name",
                                                             span { class: "collect-collection-name-text", "Folder With {count} Items" }

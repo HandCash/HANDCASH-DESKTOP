@@ -44,7 +44,7 @@ mod loader {
 
     /// O(1) UI-thread-safe cache key: hashes length plus head/middle/tail samples
     /// instead of running SHA-256 over 200KB+ base64 data URIs on every render.
-    fn fast_key(src: &str, max_dim: u32) -> CacheKey {
+    pub fn cache_key(src: &str, max_dim: u32) -> CacheKey {
         let b = src.as_bytes();
         let len = b.len();
         let mut h: u64 = 0xcbf29ce484222325;
@@ -83,6 +83,7 @@ mod loader {
         })
     }
 
+    #[cfg(test)]
     pub fn decode(bytes: &[u8]) -> Option<ImagePixels> {
         decode_capped(bytes, 512)
     }
@@ -133,7 +134,7 @@ mod loader {
     }
 
     pub fn get_cached(src: &str, max_dim: u32) -> Option<ImagePixels> {
-        let key = fast_key(src, max_dim);
+        let key = cache_key(src, max_dim);
         let mut state = cache().lock().ok()?;
         let entry = state.entries.get_mut(&key)?;
         entry.0 = TICK.fetch_add(1, Ordering::Relaxed);
@@ -150,7 +151,7 @@ mod loader {
         if let Some(pixels) = get_cached(&src, max_dim) {
             return Some(pixels);
         }
-        let key = fast_key(&src, max_dim);
+        let key = cache_key(&src, max_dim);
         static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
         let _slot = SLOTS.acquire().await.ok()?;
         let bytes = if src.starts_with("data:image/") {
@@ -226,21 +227,29 @@ pub fn ArtworkImage(
     #[cfg(feature = "aeon")]
     {
         let max_dim = loader::target_max_dim(width, height);
+        let key = loader::cache_key(&src, max_dim);
         let cached = loader::get_cached(&src, max_dim);
-        let result = use_resource(use_reactive((&src, &max_dim), |(src, max_dim)| async move {
-            if let Some(pixels) = loader::get_cached(&src, max_dim) {
-                return (src, Some(pixels));
+        let src_for_load = if cached.is_some() { None } else { Some(src.clone()) };
+        let result = use_resource(use_reactive((&key,), move |(key,)| {
+            let src_opt = src_for_load.clone();
+            async move {
+                let Some(src) = src_opt else {
+                    return (key, None);
+                };
+                if let Some(pixels) = loader::get_cached(&src, key.2) {
+                    return (key, Some(pixels));
+                }
+                let pixels = loader::runtime()
+                    .spawn(loader::load_capped(src, key.2))
+                    .await
+                    .ok()
+                    .flatten();
+                (key, pixels)
             }
-            let pixels = loader::runtime()
-                .spawn(loader::load_capped(src.clone(), max_dim))
-                .await
-                .ok()
-                .flatten();
-            (src, pixels)
         }));
         // A recycled card must never paint the previous source while a new one loads.
         let resolved = result.read();
-        let current = resolved.as_ref().filter(|(source, _)| source == &src);
+        let current = resolved.as_ref().filter(|(k, _)| *k == key);
         let pixels = cached.or_else(|| current.and_then(|(_, pixels)| pixels.clone()));
         let state = if pixels.is_some() { "ready" } else if current.is_some() { "unavailable" } else { "loading" };
         return rsx! {
@@ -272,13 +281,30 @@ pub fn DeferredArtworkImage(
 ) -> Element {
     #[cfg(feature = "aeon")]
     {
-        let result = use_resource(use_reactive((&src,), |(src,)| async move {
-            let pixels = loader::runtime().spawn(loader::load(src.clone())).await.ok().flatten();
-            (src, pixels)
+        let max_dim = loader::target_max_dim(width, height);
+        let key = loader::cache_key(&src, max_dim);
+        let cached = loader::get_cached(&src, max_dim);
+        let src_for_load = if cached.is_some() { None } else { Some(src.clone()) };
+        let result = use_resource(use_reactive((&key,), move |(key,)| {
+            let src_opt = src_for_load.clone();
+            async move {
+                let Some(src) = src_opt else {
+                    return (key, None);
+                };
+                if let Some(pixels) = loader::get_cached(&src, key.2) {
+                    return (key, Some(pixels));
+                }
+                let pixels = loader::runtime()
+                    .spawn(loader::load_capped(src, key.2))
+                    .await
+                    .ok()
+                    .flatten();
+                (key, pixels)
+            }
         }));
         let resolved = result.read();
-        let current = resolved.as_ref().filter(|(source, _)| source == &src);
-        let pixels = current.and_then(|(_, pixels)| pixels.clone());
+        let current = resolved.as_ref().filter(|(k, _)| *k == key);
+        let pixels = cached.or_else(|| current.and_then(|(_, pixels)| pixels.clone()));
         let is_ready = ready || pixels.is_some();
         let state = if is_ready { "ready" } else if current.is_some() { "error" } else { "loading" };
         return rsx! {

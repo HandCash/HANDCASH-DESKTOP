@@ -64,18 +64,6 @@ pub fn HandCashApp() -> Element {
     });
 
     let mut snapshot = use_signal(|| services.read_snapshot());
-    {
-        let svc_perm = Arc::clone(&services);
-        use_future(move || {
-            let svc = Arc::clone(&svc_perm);
-            async move {
-                let mut updates = crate::brc100_native::subscribe_permissions();
-                while updates.changed().await.is_ok() {
-                    snapshot.set(svc.read_snapshot());
-                }
-            }
-        });
-    }
     let app_machine = use_aeon_machine::<AppMachine>();
     use_hook(|| {
         let snap = snapshot.peek().clone();
@@ -268,7 +256,16 @@ pub fn HandCashApp() -> Element {
                                             .unwrap_or_else(|e| Err(format!("Sync task failed: {e}")));
                                         match res {
                                             Ok(msg) => {
-                                                let next = svc_sync.read_snapshot();
+                                                let svc_snap = Arc::clone(&svc_sync);
+                                                let Ok(next) = svc_sync
+                                                    .engine
+                                                    .runtime_handle()
+                                                    .spawn_blocking(move || svc_snap.read_snapshot())
+                                                    .await
+                                                else {
+                                                    wallet_status.send(WalletStatusEvent::RefreshDone);
+                                                    return;
+                                                };
                                                 let sats = next.balance.displayed_sats;
                                                 let online = next.bridge_online;
                                                 snapshot.set(next);
@@ -480,45 +477,8 @@ pub fn HandCashApp() -> Element {
                     let upd = services.updater.status();
                     let upd_phase = upd.get("phase").and_then(|v| v.as_str()).unwrap_or("idle").to_string();
                     let upd_ver = upd.get("availableVersion").and_then(|v| v.as_str()).map(ToString::to_string);
-                    // Subscribe HandCashApp to snapshot updates so subscribe_permissions() re-renders modals.
-                    let _ = snapshot.read();
-                    let pending_perm = crate::brc100_native::current_pending_permission();
-                    let signing_enabled = crate::native_services::is_native_signing_enabled();
                     rsx! {
-                        if let Some(modal) = pending_perm {
-                            match modal {
-                                crate::brc100_native::PendingPermissionModal::Connect(view) => {
-                                    let request_id = view.id;
-                                    rsx! {
-                                    permissions::ConnectPermissionDialog {
-                                        pending: Some(view),
-                                        on_duration_change: Some(EventHandler::new(move |dur| {
-                                            crate::brc100_native::set_pending_grant_duration(request_id, dur);
-                                        })),
-                                        on_allow: Some(Callback::new(move |_| {
-                                            crate::brc100_native::resolve_pending_permission(request_id, true)
-                                        })),
-                                        on_deny: Some(Callback::new(move |_| {
-                                            crate::brc100_native::resolve_pending_permission(request_id, false)
-                                        })),
-                                    }
-                                }},
-                                crate::brc100_native::PendingPermissionModal::Action(view) => {
-                                    let request_id = view.id;
-                                    rsx! {
-                                    permissions::ActionPermissionDialog {
-                                        pending: Some(view),
-                                        signing_gated: !signing_enabled,
-                                        on_allow: Some(Callback::new(move |_| {
-                                            crate::brc100_native::resolve_pending_permission(request_id, true)
-                                        })),
-                                        on_deny: Some(Callback::new(move |_| {
-                                            crate::brc100_native::resolve_pending_permission(request_id, false)
-                                        })),
-                                    }
-                                }},
-                            }
-                        }
+                        permissions::PermissionModalHost {}
                         platform_extras::UpdatePrompt {
                             phase: upd_phase,
                             available_version: upd_ver,

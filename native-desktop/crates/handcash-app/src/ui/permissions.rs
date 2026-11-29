@@ -935,6 +935,60 @@ pub fn ActionPermissionDialog(
     }
 }
 
+/// Isolated permission modal host so BRC-100 approval prompts never re-render `HandCashApp` root.
+#[component]
+pub fn PermissionModalHost() -> Element {
+    let mut perm_rev = use_signal(|| 0u64);
+    use_future(move || async move {
+        let mut updates = crate::brc100_native::subscribe_permissions();
+        while updates.changed().await.is_ok() {
+            let next = perm_rev.peek().wrapping_add(1);
+            perm_rev.set(next);
+        }
+    });
+    let _ = perm_rev.read();
+    let pending_perm = crate::brc100_native::current_pending_permission();
+    let signing_enabled = crate::native_services::is_native_signing_enabled();
+    rsx! {
+        if let Some(modal) = pending_perm {
+            match modal {
+                crate::brc100_native::PendingPermissionModal::Connect(view) => {
+                    let request_id = view.id;
+                    rsx! {
+                        ConnectPermissionDialog {
+                            pending: Some(view),
+                            on_duration_change: Some(EventHandler::new(move |dur| {
+                                crate::brc100_native::set_pending_grant_duration(request_id, dur);
+                            })),
+                            on_allow: Some(Callback::new(move |_| {
+                                crate::brc100_native::resolve_pending_permission(request_id, true)
+                            })),
+                            on_deny: Some(Callback::new(move |_| {
+                                crate::brc100_native::resolve_pending_permission(request_id, false)
+                            })),
+                        }
+                    }
+                }
+                crate::brc100_native::PendingPermissionModal::Action(view) => {
+                    let request_id = view.id;
+                    rsx! {
+                        ActionPermissionDialog {
+                            pending: Some(view),
+                            signing_gated: !signing_enabled,
+                            on_allow: Some(Callback::new(move |_| {
+                                crate::brc100_native::resolve_pending_permission(request_id, true)
+                            })),
+                            on_deny: Some(Callback::new(move |_| {
+                                crate::brc100_native::resolve_pending_permission(request_id, false)
+                            })),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
