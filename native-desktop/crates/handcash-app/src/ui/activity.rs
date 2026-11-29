@@ -598,12 +598,14 @@ pub fn PaymentDetailsPanel(
     rsx! {
         div {
             class: "nav-child-panel payment-details",
+            style: "display:flex;flex-direction:column;align-items:stretch;min-width:0;overflow:auto;",
             "data-aeon-scope": "payment-details",
             "data-aeon-state": if failed { "failed" } else { "{row.status}" },
 
             div { class: "payment-details-hero",
                 HistoryIconCluster { row: row.clone() }
                 div { class: "payment-details-copy",
+                    style: "display:flex;flex-direction:column;flex:1;min-width:0;gap:2px;",
                     div { class: "payment-details-title-row",
                         strong { class: "payment-details-title", "{row.title}" }
                         if let Some(ref url) = explorer_url {
@@ -633,6 +635,7 @@ pub fn PaymentDetailsPanel(
             }
 
             div { class: "payment-details-amount",
+                style: "display:flex;flex-direction:column;gap:4px;flex-shrink:0;",
                 strong { "{primary}" }
                 span { class: "payment-details-secondary", "{secondary}" }
             }

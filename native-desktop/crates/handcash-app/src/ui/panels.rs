@@ -733,7 +733,8 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
 
     let details = services.load_identity_details(&profile);
     let cards = services.build_identity_cards(&profile);
-    let qr_svg = render_qr_svg(&profile.identity_key);
+    let qr_src = crate::scan_login::render_qr_svg_data_uri(&profile.identity_key);
+    let qr_pixels = crate::scan_login::render_qr_image_attr(&profile.identity_key, 112);
     let claimed_handle =
         services.claimed_handle_for(&profile.chain, profile.account_index, &profile.identity_key);
     let handle_state = if claimed_handle.is_some() {
@@ -755,13 +756,20 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
 
                 section { class: "identity-card", aria_label: "Wallet identity",
                     div { class: "identity-hero",
+                        style: "display:flex;flex-direction:row;align-items:stretch;gap:12px;width:100%;min-width:0;",
                         div { class: "identity-qr",
                             div { class: "identity-qr-frame",
-                                div { dangerous_inner_html: "{qr_svg}" }
+                                img {
+                                    src: "{qr_src}", "aeon-image": qr_pixels,
+                                    width: "112", height: "112",
+                                    style: "width:112px;height:112px;flex-shrink:0;",
+                                    alt: "Identity QR",
+                                }
                             }
                         }
                         section {
                             class: "handle-ipt",
+                            style: "display:flex;flex-direction:column;justify-content:center;flex:1;min-width:0;",
                             "data-aeon-scope": "handle-ipt",
                             "data-aeon-state": "{handle_state}",
                             aria_label: "Handle",
