@@ -8,8 +8,9 @@ use handcash_bitcoin::beef::Beef;
 use handcash_bitcoin::issuer::{
     compute_issuer_trust_state, extract_issuer_from_beef, extract_issuer_from_custom_instructions,
     extract_issuer_from_tx, issuer_metadata_from_script, normalize_bap_id,
-    normalize_issuer_identity_key, parse_outpoint, verify_issuer_identity_package,
-    verify_verified_issuer_list, VerifiedBapIdentity, VerifiedIssuerEntry,
+    normalize_issuer_identity_key, parse_outpoint, verify_and_decrypt_profile_certificate,
+    verify_issuer_identity_package, verify_verified_issuer_list, VerifiedBapIdentity,
+    VerifiedIssuerEntry,
 };
 use handcash_bitcoin::ord::parse_ord_envelope;
 use handcash_bitcoin::recover::{find_recoverable_outputs, parse_recover_txid, RecoverableOutput};
@@ -177,13 +178,22 @@ pub const VAULT_ACCOUNTS_PREFIX: &str = "handcash.vault-accounts.v1:";
 pub const TOOLBOX_DB_POINTER_V1_PREFIX: &str = "handcash.toolboxDatabasePointer.v1:";
 pub const TOOLBOX_DB_POINTER_LEGACY_PREFIX: &str = "handcash.toolbox.dbPointer.";
 
-/// Cached & live BSV/fiat exchange rates (compatible 1:1 with `src/wallet/fx.ts`).
+/// Cached & live BSV/fiat exchange rates plus other-coin USD prices (compatible with `fx.ts` and `bsvMarket.ts`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FxRates {
     pub per_bsv: HashMap<String, f64>,
     pub usd_per_bsv: f64,
     pub fetched_at_ms: i64,
+    /// Last known USD price per 1 whole coin for non-BSV coins (`ltc`, `bch`, `btc`, `doge`, `arc-usd`).
+    pub coin_usd_prices: HashMap<String, f64>,
 }
+
+const COIN_MARKET_CACHE_KEYS: [(&str, &str); 4] = [
+    ("ltc", "handcash.brc100.ltcMarket"),
+    ("bch", "handcash.brc100.bchMarket"),
+    ("btc", "handcash.brc100.btcMarket"),
+    ("doge", "handcash.brc100.dogeMarket"),
+];
 
 impl FxRates {
     pub fn from_json_str(raw: &str) -> Option<Self> {
@@ -202,12 +212,43 @@ impl FxRates {
             .filter(|x| x.is_finite() && *x > 0.0)
             .or_else(|| per_bsv.get("usd").copied())?;
         per_bsv.entry("usd".into()).or_insert(usd);
+        let mut coin_usd_prices = HashMap::new();
+        if let Some(obj) = v.get("coinUsdPrices").and_then(Value::as_object) {
+            for (k, val) in obj {
+                if let Some(n) = val.as_f64().filter(|x| x.is_finite() && *x > 0.0) {
+                    coin_usd_prices.insert(k.to_ascii_lowercase(), n);
+                }
+            }
+        }
+        coin_usd_prices.entry("arc-usd".into()).or_insert(1.0);
         let fetched_at_ms = v.get("fetchedAt").and_then(Value::as_i64).unwrap_or(0);
         Some(Self {
             per_bsv,
             usd_per_bsv: usd,
             fetched_at_ms,
+            coin_usd_prices,
         })
+    }
+
+    /// Hydrate non-BSV coin USD prices from TS durable market caches (`handcash.brc100.*Market`).
+    pub fn hydrate_coin_prices_from_durable(&mut self, durable: &DurableStore) {
+        self.coin_usd_prices.entry("arc-usd".into()).or_insert(1.0);
+        for (coin, key) in COIN_MARKET_CACHE_KEYS {
+            if self.coin_usd_prices.contains_key(coin) {
+                continue;
+            }
+            if let Some(raw) = durable.get(key) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(price) = v
+                        .get("priceUsd")
+                        .and_then(Value::as_f64)
+                        .filter(|x| x.is_finite() && *x > 0.0)
+                    {
+                        self.coin_usd_prices.insert(coin.to_string(), price);
+                    }
+                }
+            }
+        }
     }
 
     pub fn to_json_string(&self) -> String {
@@ -215,6 +256,7 @@ impl FxRates {
             "perBsv": self.per_bsv,
             "usdPerBsv": self.usd_per_bsv,
             "fetchedAt": self.fetched_at_ms,
+            "coinUsdPrices": self.coin_usd_prices,
         })
         .to_string()
     }
@@ -229,6 +271,54 @@ impl FxRates {
             return Some(self.usd_per_bsv);
         }
         None
+    }
+
+    /// Last known USD price of 1 whole coin (`arc-usd` is pegged at $1.00).
+    pub fn coin_price_usd(&self, coin: MarketCoin) -> Option<f64> {
+        match coin {
+            MarketCoin::Bsv => self.rate_for(FiatCode::Usd),
+            MarketCoin::ArcUsd => Some(1.0),
+            _ => self
+                .coin_usd_prices
+                .get(coin.as_str())
+                .copied()
+                .filter(|x| x.is_finite() && *x > 0.0),
+        }
+    }
+
+    /// Fiat conversion multiplier relative to USD (`1.0` for USD).
+    pub fn fiat_per_usd(&self, code: FiatCode) -> Option<f64> {
+        if code == FiatCode::Usd {
+            return Some(1.0);
+        }
+        let usd = self.rate_for(FiatCode::Usd)?;
+        let fiat = self.rate_for(code)?;
+        Some(fiat / usd)
+    }
+
+    /// Fiat value of `units` of `coin` in `code`; `None` if unpriced.
+    pub fn coin_fiat_value(&self, coin: MarketCoin, units: u64, code: FiatCode) -> Option<f64> {
+        if coin == MarketCoin::Bsv {
+            let rate = self.rate_for(code)?;
+            return Some((units as f64 / 100_000_000.0) * rate);
+        }
+        let usd_price = self.coin_price_usd(coin)?;
+        let mult = self.fiat_per_usd(code)?;
+        let scale = 10f64.powi(coin.decimals() as i32);
+        Some((units as f64 / scale) * usd_price * mult)
+    }
+
+    pub fn format_coin_fiat(&self, coin: MarketCoin, units: u64, code: FiatCode) -> Option<String> {
+        Some(format_fiat_value(self.coin_fiat_value(coin, units, code)?, code))
+    }
+
+    pub fn format_coin_price(&self, coin: MarketCoin, code: FiatCode) -> Option<String> {
+        if coin == MarketCoin::Bsv {
+            return self.format_price(code);
+        }
+        let usd_price = self.coin_price_usd(coin)?;
+        let mult = self.fiat_per_usd(code)?;
+        Some(format_fiat_value(usd_price * mult, code))
     }
 
     pub fn format_sats(&self, sats: u64, code: FiatCode) -> Option<String> {
@@ -387,26 +477,45 @@ pub struct WalletSnapshot {
     pub engine_generation: u64,
 }
 
-/// Spendable base units (8 decimals) held per non-BSV coin, read from the shared TS
-/// coin-wallet durable records (`handcash.{coin}.v1:wallet:…`). Read-only display.
+/// Spendable base units held per non-BSV coin, read from the shared TS
+/// coin-wallet durable records (`handcash.{coin}.v1:wallet:…` and `handcash.arcUsd.v1:wallet:…`).
+/// UTXO coins are 8 decimals; `arc_usd` is 6-decimal USDC atoms. Read-only display.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeldCoins {
     pub ltc: u64,
     pub bch: u64,
     pub btc: u64,
     pub doge: u64,
+    pub arc_usd: u64,
 }
 
 impl HeldCoins {
-    /// Units for a non-BSV coin; `None` for BSV and coins without a local wallet.
+    /// Units for a non-BSV coin; `None` for BSV.
     pub fn units(&self, coin: MarketCoin) -> Option<u64> {
         match coin {
             MarketCoin::Ltc => Some(self.ltc),
             MarketCoin::Bch => Some(self.bch),
             MarketCoin::Btc => Some(self.btc),
             MarketCoin::Doge => Some(self.doge),
-            MarketCoin::Bsv | MarketCoin::ArcUsd => None,
+            MarketCoin::ArcUsd => Some(self.arc_usd),
+            MarketCoin::Bsv => None,
         }
+    }
+
+    pub fn any_held(&self) -> bool {
+        self.ltc > 0 || self.bch > 0 || self.btc > 0 || self.doge > 0 || self.arc_usd > 0
+    }
+}
+
+/// Parse spendable 6-decimal atoms from a serialized TS `ArcUsdStore` (`{"spendable":"..."}`).
+pub fn arc_usd_spendable_atoms(raw: &str) -> u64 {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return 0;
+    };
+    match v.get("spendable") {
+        Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+        Some(n) => n.as_u64().unwrap_or(0),
+        None => 0,
     }
 }
 
@@ -1089,24 +1198,49 @@ pub struct AppServices {
 
 impl AppServices {
     pub fn open_default() -> Result<Arc<Self>, String> {
+        Self::open_default_with_progress(|_, _, _| {})
+    }
+
+    pub fn open_default_with_progress(
+        mut on_phase: impl FnMut(&'static str, u8, u8),
+    ) -> Result<Arc<Self>, String> {
+        let t0 = std::time::Instant::now();
+        on_phase("Opening wallet storage…", 1, 3);
         let user_data_dir = paths::user_data_dir();
         let durable = DurableStore::open_default()?;
-        let svc = Self::open_with(user_data_dir, durable, false)?;
+        let svc = Self::open_with_progress(user_data_dir, durable, false, &mut on_phase)?;
+        on_phase("Starting local bridge…", 3, 3);
         svc.start_theme_watcher();
+        svc.host_log.append(
+            "info",
+            "startup",
+            &format!("services ready in {}ms", t0.elapsed().as_millis()),
+        );
         Ok(svc)
     }
 
     pub fn open_in(dir: PathBuf, testnet: bool) -> Result<Arc<Self>, String> {
-        let durable = DurableStore::open(dir.join("durable"))?;
-        Self::open_with(dir, durable, testnet)
+        Self::open_in_with_progress(dir, testnet, |_, _, _| {})
     }
 
-    fn open_with(
+    pub fn open_in_with_progress(
+        dir: PathBuf,
+        testnet: bool,
+        mut on_phase: impl FnMut(&'static str, u8, u8),
+    ) -> Result<Arc<Self>, String> {
+        on_phase("Opening wallet storage…", 1, 3);
+        let durable = DurableStore::open(dir.join("durable"))?;
+        Self::open_with_progress(dir, durable, testnet, &mut on_phase)
+    }
+
+    fn open_with_progress(
         user_data_dir: PathBuf,
         durable: Arc<DurableStore>,
         testnet: bool,
+        on_phase: &mut impl FnMut(&'static str, u8, u8),
     ) -> Result<Arc<Self>, String> {
         let host_log = HostLog::open(user_data_dir.join("logs"));
+        on_phase("Starting wallet engine…", 2, 3);
         let engine = WalletEngine::open(&user_data_dir, testnet).map_err(|e| e.to_string())?;
         let toolbox = ToolboxDbManager::new(&user_data_dir);
         let brc100 = Brc100Bridge::new(user_data_dir.clone(), Arc::clone(&host_log));
@@ -1122,11 +1256,12 @@ impl AppServices {
         let updater = ReleaseUpdater::new(Arc::clone(&durable), APP_VERSION, platform);
         let (patch_tx, _) = watch::channel(0u64);
         let (theme_tx, _) = watch::channel(read_resolved_theme());
-        let initial_fx = durable
+        let mut initial_fx = durable
             .get(BSV_USD_STORAGE_KEY)
             .as_deref()
             .and_then(FxRates::from_json_str)
             .unwrap_or_default();
+        initial_fx.hydrate_coin_prices_from_durable(&durable);
         let (fx_tx, _) = watch::channel(initial_fx);
         let (health_tx, _) = watch::channel(crate::health::DependencyHealthSnapshot::default());
         {
@@ -1219,8 +1354,11 @@ impl AppServices {
             .collect::<Vec<_>>()
             .join(",");
         let mut per_bsv: HashMap<String, f64> = HashMap::new();
+        let prev = self.current_fx_rates();
+        let mut coin_usd_prices = prev.coin_usd_prices.clone();
+        coin_usd_prices.entry("arc-usd".into()).or_insert(1.0);
         let cg_url = format!(
-            "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin-cash-sv&vs_currencies={vs}"
+            "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin-cash-sv,litecoin,bitcoin-cash,bitcoin,dogecoin&vs_currencies={vs}"
         );
         if let Ok(resp) = client.get(&cg_url).send().await {
             if resp.status().is_success() {
@@ -1230,6 +1368,21 @@ impl AppServices {
                             if let Some(n) = val.as_f64().filter(|x| x.is_finite() && *x > 0.0) {
                                 per_bsv.insert(k.to_ascii_lowercase(), n);
                             }
+                        }
+                    }
+                    for (gecko_id, coin_key) in [
+                        ("litecoin", "ltc"),
+                        ("bitcoin-cash", "bch"),
+                        ("bitcoin", "btc"),
+                        ("dogecoin", "doge"),
+                    ] {
+                        if let Some(usd_px) = v
+                            .get(gecko_id)
+                            .and_then(|o| o.get("usd"))
+                            .and_then(Value::as_f64)
+                            .filter(|x| x.is_finite() && *x > 0.0)
+                        {
+                            coin_usd_prices.insert(coin_key.to_string(), usd_px);
                         }
                     }
                 }
@@ -1262,7 +1415,6 @@ impl AppServices {
             return;
         };
         // Preserve any previously known cross-rates rescaled to the new USD rate (matches `fx.ts`).
-        let prev = self.current_fx_rates();
         if prev.usd_per_bsv > 0.0 {
             for code in FiatCode::ALL {
                 let k = code.as_str();
@@ -1275,11 +1427,13 @@ impl AppServices {
                 }
             }
         }
-        let next = FxRates {
+        let mut next = FxRates {
             per_bsv,
             usd_per_bsv: usd,
             fetched_at_ms: now_ms(),
+            coin_usd_prices,
         };
+        next.hydrate_coin_prices_from_durable(&self.durable);
         let _ = self
             .durable
             .set(BSV_USD_STORAGE_KEY, &next.to_json_string(), false);
@@ -1852,6 +2006,11 @@ impl AppServices {
         };
         active.deriver = deriver;
         active.summary = summary.clone();
+        drop(guard);
+        if let Ok(mut asked) = self.meta_backfill_asked.lock() {
+            asked.clear();
+        }
+        self.notify_snapshot_changed();
         self.host_log.append(
             "info",
             "native-app",
@@ -2018,6 +2177,66 @@ impl AppServices {
     pub fn load_vault_record(&self) -> Option<VaultRecord> {
         let raw = self.durable.get(VAULT_STORAGE_KEY)?;
         serde_json::from_str(&raw).ok()
+    }
+
+    /// Non-None when a vault file exists on disk but cannot be unsealed or parsed.
+    /// Startup must fail closed rather than treating the device as having no wallet.
+    pub fn vault_open_error(&self) -> Option<String> {
+        if let Some(err) = self.durable.vault_open_error() {
+            return Some(err);
+        }
+        if !self.durable.has_vault_file() {
+            return None;
+        }
+        match self.durable.get(VAULT_STORAGE_KEY) {
+            Some(raw) => {
+                if serde_json::from_str::<VaultRecord>(&raw).is_err() {
+                    Some(
+                        "Existing wallet vault data is unreadable. Refusing to overwrite keys."
+                            .to_string(),
+                    )
+                } else {
+                    None
+                }
+            }
+            None => self.durable.vault_open_error().or_else(|| {
+                Some(
+                    "Existing wallet vault could not be opened. Refusing to overwrite keys."
+                        .to_string(),
+                )
+            }),
+        }
+    }
+
+    /// True when local wallet databases/archives or legacy Electron durable-prefs.json
+    /// exist in `user_data_dir` without an openable vault. Mirrors TS `hasOrphanedToolboxWallet`.
+    pub fn has_orphaned_wallet_data(&self) -> bool {
+        if self.load_vault_record().is_some() {
+            return false;
+        }
+        if self.user_data_dir.join("durable-prefs.json").is_file() {
+            return true;
+        }
+        let has_files_with_ext = |dir: PathBuf, exts: &[&str]| -> bool {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return false;
+            };
+            entries.flatten().any(|e| {
+                let p = e.path();
+                if !p.is_file() {
+                    return false;
+                }
+                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                exts.is_empty() && !name.ends_with(".tmp")
+                    || exts.iter().any(|ext| name.ends_with(ext))
+            })
+        };
+        has_files_with_ext(self.user_data_dir.join("toolbox-sqlite"), &[".sqlite3"])
+            || has_files_with_ext(
+                self.user_data_dir.join("engine-accounts"),
+                &[".sqlite3", ".db"],
+            )
+            || has_files_with_ext(self.user_data_dir.join("brc39-archive"), &[])
     }
 
     /// Mirrors `src/wallet/deviceLockPrefs.ts` (`getDeviceLockMode`).
@@ -2367,9 +2586,21 @@ impl AppServices {
         password: &str,
         chain: &str,
     ) -> Result<(SessionSummary, Option<String>), String> {
+        if self.durable.has_vault_file() {
+            return Err(
+                "An existing wallet vault is already present on this device. Unlock or recover it instead of creating a new wallet."
+                    .into(),
+            );
+        }
+        if self.has_orphaned_wallet_data() {
+            return Err(
+                "Existing wallet data was found on this device without unlock keys. Recover your wallet instead of creating a new one."
+                    .into(),
+            );
+        }
         let unlocked = create_new_vault(handle, password, chain).map_err(|e| e.to_string())?;
         let json = serde_json::to_string(&unlocked.record).map_err(|e| e.to_string())?;
-        if !self.durable.set(VAULT_STORAGE_KEY, &json, true) {
+        if !self.durable.set(VAULT_STORAGE_KEY, &json, false) {
             return Err("Failed to save encrypted vault to durable store.".into());
         }
         let phrase = unlocked.mnemonic.clone();
@@ -2654,6 +2885,24 @@ impl AppServices {
             *guard = None;
         }
         self.engine.lock();
+        if let Ok(mut viewed) = self.viewed_cloud_snapshots.lock() {
+            viewed.clear();
+        }
+        if let Ok(mut inflight) = self.viewed_cloud_inflight.lock() {
+            inflight.clear();
+        }
+        if let Ok(mut art) = self.item_art_mem.lock() {
+            art.clear();
+        }
+        if let Ok(mut art_in) = self.item_art_inflight.lock() {
+            art_in.clear();
+        }
+        if let Ok(mut asked) = self.meta_backfill_asked.lock() {
+            asked.clear();
+        }
+        self.last_peer_identity_sync_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.notify_snapshot_changed();
     }
 
     pub fn read_snapshot(&self) -> WalletSnapshot {
@@ -2689,12 +2938,23 @@ impl AppServices {
             return snap;
         };
 
-        // 1. Prefer the existing Wallet Toolbox SQLite WAL database (`toolbox-sqlite/`) so
-        //    existing desktop wallet balances, 1sat items, and activity load 1:1 immediately.
-        let loaded_from_toolbox = self.populate_snapshot_from_toolbox(&summary, &mut snap);
+        // 1. Prefer the live pure-Rust AccountStore (`engine-accounts/`) whenever it has any
+        //    persisted wallet state (including spent UTXOs or transactions), so spends, BRC-39
+        //    restores, and chain sync reconciliations immediately unpopulate stale state.
+        //    Fall back to read-only ToolboxDb (`toolbox-sqlite/`) only while AccountStore is
+        //    still empty, keeping legacy TS Beta databases untouched.
+        let engine_has_state = self
+            .engine
+            .has_wallet_state(&summary.account_id, summary.generation)
+            .unwrap_or(false);
+        let loaded_from_toolbox = if engine_has_state {
+            false
+        } else {
+            self.populate_snapshot_from_toolbox(&summary, &mut snap)
+        };
 
-        // 2. Fallback to the pure-Rust engine-accounts store when toolbox DB isn't present.
-        if !loaded_from_toolbox {
+        // 2. Read from AccountStore when it owns live state or when no legacy ToolboxDb exists.
+        if engine_has_state || !loaded_from_toolbox {
             let rt = self.engine.runtime_handle();
             if let Ok(bal) = rt.block_on(
                 self.engine
@@ -2792,22 +3052,7 @@ impl AppServices {
         fill_item_art_remote_with_meta(&summary.chain, &snap.items, &snap.item_meta, &mut snap.item_art);
 
         // 2d. Other-coin balances (read-only) from the shared TS coin-wallet records.
-        let coin_units = |coin: &str| {
-            let key = format!(
-                "handcash.{coin}.v1:wallet:{}:{}:{}",
-                summary.chain, summary.account_index, summary.identity_key
-            );
-            self.durable
-                .get(&key)
-                .map(|raw| coin_spendable_units(&raw))
-                .unwrap_or(0)
-        };
-        snap.held_coins = HeldCoins {
-            ltc: coin_units("ltc"),
-            bch: coin_units("bch"),
-            btc: coin_units("btc"),
-            doge: coin_units("doge"),
-        };
+        snap.held_coins = self.read_held_coins(&summary);
 
         // 3. Proven collectables already applied in step 2b before art lookup.
 
@@ -2815,31 +3060,93 @@ impl AppServices {
         self.merge_durable_app_activity(&summary, &mut snap.activity);
         snap.activity_total = snap.activity_total.max(snap.activity.len() as u64);
 
-        // 5. If still zeroed, hydrate displayed balance from lastTrusted durable cache.
-        if snap.balance.displayed_sats == 0 {
+        // 5. Hydrate displayed balance from account-scoped `lastTrusted` durable cache ONLY when
+        //    local wallet storage has no authoritative state yet (never resurrect a stale balance
+        //    over an authoritative 0 balance after spends or empty refreshes, and never leak
+        //    unscoped legacy balances into sub-accounts).
+        let has_authoritative_local_state = engine_has_state || loaded_from_toolbox;
+        if !has_authoritative_local_state && snap.balance.displayed_sats == 0 {
             let cache_key = format!(
                 "handcash.balance.lastTrusted:{}:{}",
                 summary.chain, summary.identity_key
             );
-            if let Some(raw) = self
-                .durable
-                .get(&cache_key)
-                .or_else(|| self.durable.get("handcash.balance.lastTrusted"))
-            {
+            let raw = self.durable.get(&cache_key).or_else(|| {
+                if summary.account_index == 0 {
+                    self.durable.get("handcash.balance.lastTrusted")
+                } else {
+                    None
+                }
+            });
+            if let Some(raw) = raw {
                 if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(sats) = v
-                        .get("displayedSatoshis")
-                        .or_else(|| v.get("spendableSatoshis"))
-                        .or_else(|| v.get("satoshis"))
-                        .and_then(Value::as_u64)
-                    {
-                        snap.balance.displayed_sats = sats;
-                        snap.balance.spendable_sats = sats;
+                    let ik_ok = v
+                        .get("identityKey")
+                        .and_then(Value::as_str)
+                        .is_none_or(|ik| ik.eq_ignore_ascii_case(&summary.identity_key));
+                    let chain_ok = v
+                        .get("chain")
+                        .and_then(Value::as_str)
+                        .is_none_or(|c| c.eq_ignore_ascii_case(&summary.chain));
+                    if ik_ok && chain_ok {
+                        if let Some(sats) = v
+                            .get("displayedSatoshis")
+                            .or_else(|| v.get("spendableSatoshis"))
+                            .or_else(|| v.get("satoshis"))
+                            .and_then(Value::as_u64)
+                        {
+                            snap.balance.displayed_sats = sats;
+                            snap.balance.spendable_sats = sats;
+                        }
                     }
                 }
             }
         }
         snap
+    }
+
+    /// Read-only projection of held non-BSV coin balances (LTC with `wltc` fallback,
+    /// BCH, BTC, DOGE, and 6-decimal Arc USDC) from shared TS durable records.
+    pub fn read_held_coins(&self, summary: &SessionSummary) -> HeldCoins {
+        let ik_exact = summary.identity_key.trim();
+        let ik_lower = ik_exact.to_ascii_lowercase();
+        let get_scoped = |base: &str| -> Option<String> {
+            let k1 = format!(
+                "{base}:wallet:{}:{}:{ik_exact}",
+                summary.chain, summary.account_index
+            );
+            if let Some(v) = self.durable.get(&k1) {
+                return Some(v);
+            }
+            if ik_lower != ik_exact {
+                let k2 = format!(
+                    "{base}:wallet:{}:{}:{ik_lower}",
+                    summary.chain, summary.account_index
+                );
+                if let Some(v) = self.durable.get(&k2) {
+                    return Some(v);
+                }
+            }
+            None
+        };
+        let coin_units = |base: &str| -> u64 {
+            get_scoped(base)
+                .map(|raw| coin_spendable_units(&raw))
+                .unwrap_or(0)
+        };
+        let ltc = get_scoped("handcash.ltc.v1")
+            .or_else(|| get_scoped("handcash.wltc.v1"))
+            .map(|raw| coin_spendable_units(&raw))
+            .unwrap_or(0);
+        let arc_usd = get_scoped("handcash.arcUsd.v1")
+            .map(|raw| arc_usd_spendable_atoms(&raw))
+            .unwrap_or(0);
+        HeldCoins {
+            ltc,
+            bch: coin_units("handcash.bch.v1"),
+            btc: coin_units("handcash.btc.v1"),
+            doge: coin_units("handcash.doge.v1"),
+            arc_usd,
+        }
     }
 
     /// Read-only projection of a vault sub-account's local toolbox SQLite DB.
@@ -3106,22 +3413,7 @@ impl AppServices {
         }
         fill_item_art_remote_with_meta(&summary.chain, &snap.items, &snap.item_meta, &mut snap.item_art);
 
-        let coin_units = |coin: &str| {
-            let key = format!(
-                "handcash.{coin}.v1:wallet:{}:{}:{}",
-                summary.chain, summary.account_index, summary.identity_key
-            );
-            self.durable
-                .get(&key)
-                .map(|raw| coin_spendable_units(&raw))
-                .unwrap_or(0)
-        };
-        snap.held_coins = HeldCoins {
-            ltc: coin_units("ltc"),
-            bch: coin_units("bch"),
-            btc: coin_units("btc"),
-            doge: coin_units("doge"),
-        };
+        snap.held_coins = self.read_held_coins(summary);
 
         self.merge_durable_app_activity(summary, &mut snap.activity);
         snap.activity_total = snap.activity_total.max(snap.activity.len() as u64);
@@ -3786,10 +4078,13 @@ impl AppServices {
             "{APP_ACTIVITY_STORAGE_KEY}:{}:{}",
             summary.chain, summary.identity_key
         );
-        let raw = self
-            .durable
-            .get(&scoped)
-            .or_else(|| self.durable.get(APP_ACTIVITY_STORAGE_KEY));
+        let raw = self.durable.get(&scoped).or_else(|| {
+            if summary.account_index == 0 {
+                self.durable.get(APP_ACTIVITY_STORAGE_KEY)
+            } else {
+                None
+            }
+        });
         let Some(raw) = raw else {
             rows.sort_by_key(|r| std::cmp::Reverse(r.sort_ts_ms));
             return;
@@ -3929,10 +4224,77 @@ impl AppServices {
         ))
     }
 
+    /// Non-destructively seed the active account's `AccountStore` from a read-only legacy
+    /// `ToolboxDb` if `AccountStore` has no wallet state yet. Never modifies `toolbox-sqlite/`.
+    pub async fn seed_engine_from_toolbox_if_empty(&self, summary: &SessionSummary) -> Result<bool, String> {
+        if self
+            .engine
+            .has_wallet_state(&summary.account_id, summary.generation)
+            .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        let Ok(Some(tb)) = self.toolbox.open_if_exists(&summary.toolbox_db_name) else {
+            return Ok(false);
+        };
+        let tb_json = export_brc38_from_toolbox(&tb, now_ms())?;
+        self.engine
+            .import_brc38(&summary.account_id, summary.generation, tb_json)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    /// Persist the authoritative displayed balance for `summary` (including `0` when emptied)
+    /// so stale cached values are never resurrected.
+    fn persist_last_trusted_balance(&self, summary: &SessionSummary, sats: u64) {
+        let cache_key = format!(
+            "handcash.balance.lastTrusted:{}:{}",
+            summary.chain, summary.identity_key
+        );
+        let payload = serde_json::json!({
+            "chain": summary.chain,
+            "identityKey": summary.identity_key,
+            "displayedSatoshis": sats,
+            "spendableSatoshis": sats,
+            "updatedAt": now_ms(),
+        })
+        .to_string();
+        let _ = self.durable.set(&cache_key, &payload, false);
+    }
+
+    /// Reconcile confirmed-spent outpoints directly in local wallet storage (`handcash-storage`)
+    /// without requiring any device bridge. Updates cached balance and notifies UI subscribers.
+    pub fn reconcile_spent_outpoints(
+        &self,
+        spent: &[(String, Option<String>)],
+    ) -> Result<usize, String> {
+        let summary = self
+            .current_session_summary()
+            .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+        let updated = self
+            .engine
+            .reconcile_spent_outpoints(&summary.account_id, summary.generation, spent)
+            .map_err(|e| e.to_string())?;
+        if let Ok(bal) = self
+            .engine
+            .runtime_handle()
+            .block_on(self.engine.read_balance(&summary.account_id, summary.generation))
+        {
+            self.persist_last_trusted_balance(&summary, bal.displayed_sats);
+        }
+        self.notify_snapshot_changed();
+        Ok(updated)
+    }
+
+    /// Sync chain headers, broadcast outbox, SPV proofs, spent-UTXO status, and BRC-150
+    /// provenance directly against local wallet storage (`handcash-storage`).
+    /// Does NOT require the local BRC-100 / device bridge to be online.
     pub async fn sync_now_async(&self) -> Result<String, String> {
         let summary = self
             .current_session_summary()
             .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+        let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
         let tip = self
             .engine
             .sync_headers(&summary.account_id, summary.generation)
@@ -3943,13 +4305,26 @@ impl AppServices {
             .run_proof_poll(&summary.account_id, summary.generation)
             .await
             .map_err(|e| e.to_string())?;
+        let spent_reconciled = self
+            .engine
+            .probe_and_reconcile_spent_utxos(&summary.account_id, summary.generation, 32)
+            .await
+            .unwrap_or(0);
         let proven = self
             .engine
             .run_brc150_pass(&summary.account_id, summary.generation, 10)
             .await
             .map_err(|e| e.to_string())?;
+        if let Ok(bal) = self
+            .engine
+            .read_balance(&summary.account_id, summary.generation)
+            .await
+        {
+            self.persist_last_trusted_balance(&summary, bal.displayed_sats);
+        }
+        self.notify_snapshot_changed();
         Ok(format!(
-            "Sync complete: tip={}, proofs_settled={}, brc150_proven={proven}",
+            "Sync complete: tip={}, proofs_settled={}, spent_reconciled={spent_reconciled}, brc150_proven={proven}",
             tip.map(|h| h.to_string())
                 .unwrap_or_else(|| "offline".into()),
             lane2.proofs_settled
@@ -3986,6 +4361,135 @@ impl AppServices {
         };
         let fee = estimate_p2pkh_fee(1, &[out], 100);
         Ok((satoshis + fee, fee))
+    }
+
+    /// Resolve a send recipient (P2PKH address, `peerpay:` URI, 66-hex identity key, or `$handle`)
+    /// into its BSV output locking script and normalized counterparty label.
+    pub fn resolve_send_recipient(
+        &self,
+        raw: &str,
+        deriver: &KeyDeriver,
+    ) -> Result<(Vec<u8>, Option<String>), String> {
+        let kind = crate::machines::classify_recipient(raw)
+            .ok_or_else(|| "Enter a valid BSV address, peerpay: URI, $handle, or wallet key.".to_string())?;
+        let derive_peer_script = |peer_ik: &str| -> Result<Vec<u8>, String> {
+            let nonce = sha256(format!("handcash-peerpay:{peer_ik}:{}", now_ms()).as_bytes());
+            let prefix = base64::engine::general_purpose::STANDARD.encode(&nonce[..12]);
+            let suffix = base64::engine::general_purpose::STANDARD.encode(&nonce[12..24]);
+            let key_id = format!("{prefix} {suffix}");
+            let pk = deriver
+                .derive_public_key(
+                    handcash_engine::send::BRC29_PROTOCOL,
+                    &key_id,
+                    handcash_primitives::keys::Counterparty::PublicKeyHex(peer_ik.to_string()),
+                    false,
+                )
+                .map_err(|e| format!("Could not derive recipient key: {e}"))?;
+            Ok(handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey(&pk))
+        };
+        match kind {
+            crate::machines::RecipientKind::P2pkhAddress(addr) => {
+                let script = address_to_locking_script(&addr)
+                    .map_err(|_| "Invalid BSV P2PKH address.".to_string())?;
+                Ok((script, Some(addr)))
+            }
+            crate::machines::RecipientKind::PeerPay { identity_key }
+            | crate::machines::RecipientKind::IdentityKey(identity_key) => {
+                let script = derive_peer_script(&identity_key)?;
+                Ok((script, Some(identity_key)))
+            }
+            crate::machines::RecipientKind::Handle(handle) => {
+                let needle = handle.trim_start_matches('$').to_ascii_lowercase();
+                let friends = self.list_friends();
+                let found = friends.into_iter().find(|f| {
+                    f.handle
+                        .as_deref()
+                        .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
+                        .is_some_and(|h| h == needle)
+                        || f.label.trim().trim_start_matches('$').to_ascii_lowercase() == needle
+                });
+                let Some(friend) = found else {
+                    return Err(format!(
+                        "Handle ${needle} is not in your contacts yet — add them or send to a BSV address or peerpay: URI."
+                    ));
+                };
+                let script = derive_peer_script(&friend.identity_key)?;
+                Ok((script, Some(format!("${needle}"))))
+            }
+        }
+    }
+
+    /// Execute a native BSV send through `WalletEngine::send_bsv` and `Broadcaster::post_beef`.
+    /// Mainnet sends remain gated until a live testnet send txid is verified.
+    pub async fn send_bsv_async(
+        &self,
+        recipient: &str,
+        satoshis: u64,
+        memo: &str,
+    ) -> Result<String, String> {
+        if satoshis == 0 {
+            return Err("Amount must be greater than 0 satoshis.".into());
+        }
+        let (summary, account_id, generation, chain, deriver) = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard.as_ref().ok_or_else(|| "Unlock your wallet first.".to_string())?;
+            (
+                active.summary.clone(),
+                active.summary.account_id.clone(),
+                active.summary.generation,
+                active.summary.chain.clone(),
+                active.deriver.clone(),
+            )
+        };
+        let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
+        if chain != "test"
+            && std::env::var("HANDCASH_ALLOW_MAINNET_NATIVE_SEND").as_deref() != Ok("1")
+        {
+            return Err(
+                "Mainnet native BSV send is gated until a testnet send txid is verified. Switch to testnet to test broadcast."
+                    .into(),
+            );
+        }
+        let (locking_script, counterparty) = self.resolve_send_recipient(recipient, &deriver)?;
+        let description = if memo.trim().is_empty() {
+            format!("Send {} sats", satoshis)
+        } else {
+            memo.trim().to_string()
+        };
+        let res = self
+            .engine
+            .send_bsv(
+                handcash_engine::SendBsvRequest {
+                    account_id,
+                    generation,
+                    outputs: vec![handcash_engine::SendOutputSpec {
+                        locking_script,
+                        satoshis,
+                    }],
+                    description,
+                    counterparty,
+                    app_origin: None,
+                    sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
+                    broadcast: true,
+                },
+                &deriver,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Ok(bal) = self
+            .engine
+            .read_balance(&summary.account_id, summary.generation)
+            .await
+        {
+            self.persist_last_trusted_balance(&summary, bal.displayed_sats);
+        }
+        self.notify_snapshot_changed();
+        match res.broadcast_verdict {
+            Some(handcash_net::BroadcastVerdict::ProvenRejected { reason, .. }) => {
+                Err(format!("Broadcast rejected by miner: {reason}"))
+            }
+            _ => Ok(res.txid),
+        }
     }
 
     // ── BRC-140 Key Slices & Backup Formats (`src/wallet/brc140Backup.ts`, `brc140IssuedSet.ts`) ──
@@ -4267,27 +4771,38 @@ impl AppServices {
         ))
     }
 
-    /// Background recompose for the active locally-held account: pulls cloud BRC-39 history and
-    /// syncs from chain when local state is empty (or `force_cloud` is true).
+    /// Background sync/recompose for the active locally-held account: pulls cloud BRC-39 history
+    /// when local state is empty (or `force_cloud` is true), and ALWAYS runs chain sync directly
+    /// against local wallet storage (`handcash-storage`) even when no device bridge is present.
     pub fn spawn_recompose_if_empty(self: &Arc<Self>, force_cloud: bool) {
         let snap = self.read_snapshot();
         let looks_empty = snap.balance.displayed_sats == 0
             && snap.items.is_empty()
             && snap.activity.is_empty();
-        if !force_cloud && !looks_empty {
-            return;
-        }
         let svc = Arc::clone(self);
-        self.engine.runtime_handle().spawn(async move {
-            match crate::native_services::recompose_wallet(&svc).await {
-                Ok(msg) => {
-                    svc.host_log.append("info", "recompose", &msg);
+        if force_cloud || looks_empty {
+            self.engine.runtime_handle().spawn(async move {
+                match crate::native_services::recompose_wallet(&svc).await {
+                    Ok(msg) => {
+                        svc.host_log.append("info", "recompose", &msg);
+                    }
+                    Err(err) => {
+                        svc.host_log.append("warn", "recompose", &err);
+                    }
                 }
-                Err(err) => {
-                    svc.host_log.append("warn", "recompose", &err);
+            });
+        } else {
+            self.engine.runtime_handle().spawn(async move {
+                match svc.sync_now_async().await {
+                    Ok(msg) => {
+                        svc.host_log.append("info", "sync", &msg);
+                    }
+                    Err(err) => {
+                        svc.host_log.append("warn", "sync", &err);
+                    }
                 }
-            }
-        });
+            });
+        }
     }
 
     /// Fetch an elsewhere-held account's cloud BRC-39 backup in memory for read-only viewing.
@@ -5995,34 +6510,80 @@ impl AppServices {
     ) -> Result<String, String> {
         let view = self.list_public_identities_view(profile);
         let owner_ik = profile.identity_key.trim().to_ascii_lowercase();
-        let store_key =
-            Self::public_identities_store_key(&profile.chain, profile.account_index, &owner_ik);
-        let raw_store = self
-            .durable
-            .get(&store_key)
-            .and_then(|r| serde_json::from_str::<Value>(&r).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
+        let trimmed_ik = profile.identity_key.trim();
+        let raw_store = [
+            format!(
+                "handcash.publicIdentities.v1:wallet:{}:{}:{trimmed_ik}",
+                profile.chain, profile.account_index
+            ),
+            Self::public_identities_store_key(&profile.chain, profile.account_index, &owner_ik),
+        ]
+        .iter()
+        .find_map(|k| {
+            self.durable
+                .get(k)
+                .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        })
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "version": 2,
+                "owner": owner_ik,
+                "selected": owner_ik,
+                "identities": [{ "identityKey": owner_ik, "signer": "wallet" }],
+            })
+        });
+        let selected = raw_store
+            .get("selected")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| owner_ik.clone());
+        let presented = raw_store
+            .get("presented")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let identities = raw_store
+            .get("identities")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_else(|| {
+                vec![serde_json::json!({ "identityKey": owner_ik, "signer": "wallet" })]
+            });
+        let mut packages = serde_json::Map::new();
         let mut profiles = serde_json::Map::new();
         for row in &view.rows {
-            let ek = format!(
-                "handcash.identityProfiles.v1:{}:{}",
-                profile.chain, row.identity_key
-            );
+            let ik_lower = row.identity_key.trim().to_ascii_lowercase();
+            let ek = format!("handcash.identityProfiles.v1:{}:{ik_lower}", profile.chain);
             if let Some(p_raw) = self.durable.get(&ek) {
                 if let Ok(pv) = serde_json::from_str::<Value>(&p_raw) {
-                    profiles.insert(row.identity_key.clone(), pv);
+                    // Export canonical TS `IdentityProfileRecord` (`{ certificate, image? }`)
+                    // when stored in wrapper form, so TS `restorePublicIdentityBackup` accepts it.
+                    let exported = pv.get("record").cloned().unwrap_or(pv);
+                    profiles.insert(ik_lower.clone(), exported);
+                }
+            }
+            if row.bap_published && !row.bap_id.is_empty() {
+                let pk = format!("handcash.issuerIdentities.v1:{}:{}", profile.chain, row.bap_id);
+                if let Some(b_raw) = self.durable.get(&pk) {
+                    if let Ok(bv) = serde_json::from_str::<Value>(&b_raw) {
+                        packages.insert(row.bap_id.clone(), bv);
+                    }
                 }
             }
         }
-        let doc = serde_json::json!({
-            "kind": "handcash-public-identities-backup",
-            "version": 2,
-            "owner": owner_ik,
-            "chain": profile.chain,
-            "store": raw_store,
-            "profiles": Value::Object(profiles),
-        });
-        serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
+        let mut doc = serde_json::Map::new();
+        doc.insert("kind".into(), Value::String("handcash-public-identities-backup".into()));
+        doc.insert("version".into(), serde_json::json!(2));
+        doc.insert("owner".into(), Value::String(owner_ik));
+        doc.insert("selected".into(), Value::String(selected));
+        if let Some(p) = presented {
+            doc.insert("presented".into(), Value::String(p));
+        }
+        doc.insert("identities".into(), Value::Array(identities));
+        doc.insert("packages".into(), Value::Object(packages));
+        doc.insert("profiles".into(), Value::Object(profiles));
+        serde_json::to_string_pretty(&Value::Object(doc)).map_err(|e| e.to_string())
     }
 
     pub fn restore_public_identities_backup_json(
@@ -6039,24 +6600,223 @@ impl AppServices {
             return Err("Not a HandCash public identities backup file.".into());
         }
         let owner_ik = profile.identity_key.trim().to_ascii_lowercase();
-        if let Some(store_val) = v.get("store").filter(|s| s.is_object()) {
-            let store_key =
-                Self::public_identities_store_key(&profile.chain, profile.account_index, &owner_ik);
-            if let Ok(s_json) = serde_json::to_string(store_val) {
-                let _ = self.durable.set(&store_key, &s_json, false);
+        // Accept both canonical TS flat store (`owner`/`identities`/`selected` at top level)
+        // and legacy Rust nested `store` object.
+        let store_src = v.get("store").filter(|s| s.is_object()).unwrap_or(&v);
+        if let Some(backup_owner) = store_src
+            .get("owner")
+            .or_else(|| v.get("owner"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            if backup_owner != owner_ik {
+                return Err("This public identity backup belongs to a different wallet account.".into());
             }
         }
+
+        // Merge identities into existing store without deleting existing imported keys.
+        let store_key =
+            Self::public_identities_store_key(&profile.chain, profile.account_index, &owner_ik);
+        let mut existing = self
+            .durable
+            .get(&store_key)
+            .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "version": 2,
+                    "owner": owner_ik,
+                    "selected": owner_ik,
+                    "identities": [{ "identityKey": owner_ik, "signer": "wallet" }],
+                })
+            });
+        let mut merged_rows: Vec<Value> = existing
+            .get("identities")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(incoming_rows) = store_src.get("identities").and_then(Value::as_array) {
+            for row in incoming_rows {
+                let Some(row_ik) = row
+                    .get("identityKey")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if let Some(pos) = merged_rows.iter().position(|r| {
+                    r.get("identityKey")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| k.eq_ignore_ascii_case(&row_ik))
+                }) {
+                    // Keep existing imported custody; fill missing `published` BAP id if present.
+                    let existing_is_imported =
+                        merged_rows[pos].get("signer").and_then(Value::as_str) == Some("imported");
+                    if !existing_is_imported {
+                        merged_rows[pos] = row.clone();
+                    } else if merged_rows[pos].get("published").is_none() {
+                        if let Some(pub_id) = row.get("published").cloned() {
+                            if let Some(obj) = merged_rows[pos].as_object_mut() {
+                                obj.insert("published".into(), pub_id);
+                            }
+                        }
+                    }
+                } else {
+                    merged_rows.push(row.clone());
+                }
+            }
+        }
+        if let Some(obj) = existing.as_object_mut() {
+            obj.insert("version".into(), serde_json::json!(2));
+            obj.insert("owner".into(), Value::String(owner_ik.clone()));
+            obj.insert("identities".into(), Value::Array(merged_rows));
+            if obj.get("presented").is_none() {
+                if let Some(p) = store_src.get("presented").and_then(Value::as_str) {
+                    obj.insert("presented".into(), Value::String(p.trim().to_ascii_lowercase()));
+                }
+            }
+            if obj.get("selected").is_none() {
+                let sel = store_src
+                    .get("selected")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| owner_ik.clone());
+                obj.insert("selected".into(), Value::String(sel));
+            }
+        }
+        if let Ok(s_json) = serde_json::to_string(&existing) {
+            let _ = self.durable.set(&store_key, &s_json, false);
+        }
+
+        let now = now_ms();
         let mut restored_count = 0usize;
+        let mut pinned_keys: Vec<String> = Vec::new();
         if let Some(profs) = v.get("profiles").and_then(Value::as_object) {
             for (ik, pv) in profs {
-                let ek = format!(
-                    "handcash.identityProfiles.v1:{}:{}",
-                    profile.chain,
-                    ik.to_ascii_lowercase()
-                );
-                if let Ok(p_json) = serde_json::to_string(pv) {
-                    let _ = self.durable.set(&ek, &p_json, false);
-                    restored_count += 1;
+                let ik_lower = ik.trim().to_ascii_lowercase();
+                if ik_lower.is_empty() {
+                    continue;
+                }
+                let ek = format!("handcash.identityProfiles.v1:{}:{ik_lower}", profile.chain);
+                // Support both TS `IdentityProfileRecord` (`{ certificate, image? }`)
+                // and legacy Rust stored wrapper (`{ record, name, description, issuedAt }`).
+                let cert_and_img = pv
+                    .get("certificate")
+                    .map(|c| (c, pv.get("image")))
+                    .or_else(|| {
+                        pv.get("record")
+                            .and_then(|r| r.get("certificate").map(|c| (c, r.get("image"))))
+                    });
+                let stored_val = if let Some((cert, img_opt)) = cert_and_img {
+                    let imgs: Vec<Value> = img_opt.into_iter().cloned().collect();
+                    if let Some(verified) =
+                        verify_and_decrypt_profile_certificate(&ik_lower, cert, &imgs)
+                    {
+                        let mut record = serde_json::Map::new();
+                        record.insert("certificate".into(), cert.clone());
+                        if let Some(img) = img_opt {
+                            record.insert("image".into(), img.clone());
+                        }
+                        Some(serde_json::json!({
+                            "record": Value::Object(record),
+                            "name": verified.name,
+                            "description": verified.description,
+                            "issuedAt": verified.issued_at,
+                        }))
+                    } else {
+                        None
+                    }
+                } else if pv
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    Some(pv.clone())
+                } else {
+                    None
+                };
+                if let Some(val) = stored_val {
+                    if let Ok(p_json) = serde_json::to_string(&val) {
+                        if self.durable.set(&ek, &p_json, false) {
+                            pinned_keys.push(ik_lower);
+                            restored_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if !pinned_keys.is_empty() {
+            let idx_key = format!("handcash.identityProfiles.v1:{}", profile.chain);
+            let mut idx_val = self
+                .durable
+                .get(&idx_key)
+                .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+                .unwrap_or_else(|| serde_json::json!({ "version": 1, "entries": [] }));
+            if let Some(entries) = idx_val.get_mut("entries").and_then(Value::as_array_mut) {
+                for ik in &pinned_keys {
+                    if let Some(existing_entry) = entries.iter_mut().find(|e| {
+                        e.get("identityKey")
+                            .and_then(Value::as_str)
+                            .is_some_and(|k| k.eq_ignore_ascii_case(ik))
+                    }) {
+                        if let Some(obj) = existing_entry.as_object_mut() {
+                            obj.insert("storedAt".into(), serde_json::json!(now));
+                            obj.insert("pinned".into(), Value::Bool(true));
+                        }
+                    } else {
+                        entries.push(serde_json::json!({
+                            "identityKey": ik,
+                            "storedAt": now,
+                            "pinned": true,
+                        }));
+                    }
+                }
+            }
+            if let Ok(idx_json) = serde_json::to_string(&idx_val) {
+                let _ = self.durable.set(&idx_key, &idx_json, false);
+            }
+        }
+
+        // Restore verified BAP issuer packages (`packages: { [bapId]: IssuerIdentityPackage }`).
+        if let Some(pkgs) = v.get("packages").and_then(Value::as_object) {
+            let mut pinned_baps: Vec<String> = Vec::new();
+            for (_key, pkg_val) in pkgs {
+                if let Some(verified) = verify_issuer_identity_package(pkg_val) {
+                    let pk = format!(
+                        "handcash.issuerIdentities.v1:{}:{}",
+                        profile.chain, verified.bap_id
+                    );
+                    if let Ok(pkg_json) = serde_json::to_string(pkg_val) {
+                        if self.durable.set(&pk, &pkg_json, false) {
+                            pinned_baps.push(verified.bap_id);
+                        }
+                    }
+                }
+            }
+            if !pinned_baps.is_empty() {
+                let bap_idx_key = format!("handcash.issuerIdentities.v1:{}", profile.chain);
+                let mut bap_idx = self
+                    .durable
+                    .get(&bap_idx_key)
+                    .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+                    .unwrap_or_else(|| serde_json::json!({ "version": 1, "entries": [] }));
+                if let Some(entries) = bap_idx.get_mut("entries").and_then(Value::as_array_mut) {
+                    for bid in &pinned_baps {
+                        if !entries.iter().any(|e| {
+                            e.get("bapId").and_then(Value::as_str) == Some(bid.as_str())
+                        }) {
+                            entries.push(serde_json::json!({
+                                "bapId": bid,
+                                "storedAt": now,
+                                "pinned": true,
+                            }));
+                        }
+                    }
+                }
+                if let Ok(json) = serde_json::to_string(&bap_idx) {
+                    let _ = self.durable.set(&bap_idx_key, &json, false);
                 }
             }
         }
@@ -6988,5 +7748,117 @@ mod tests {
         assert_eq!(snap.items[0].outpoint, format!("{tx2}.0"));
         assert_eq!(snap.activity.len(), 2);
         assert_eq!(snap.activity[0].title, "Coffee");
+    }
+
+    #[test]
+    fn other_crypto_held_coins_and_market_cache_prices_load_consistently() {
+        let tmp = std::env::temp_dir().join(format!("hc-other-coins-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let svc = AppServices::open_in(tmp.clone(), false).expect("open services");
+        let (summary, _) = svc
+            .create_vault("alice", "TestPass123!", "main")
+            .expect("create vault");
+        let ik = summary.identity_key.clone();
+        // Write legacy wltc record (no ltc record yet) + bch + arcUsd (6 decimals)
+        let wltc_key = format!("handcash.wltc.v1:wallet:main:0:{ik}");
+        svc.durable.set(
+            &wltc_key,
+            r#"{"coins":{"tx1:0":{"litoshi":"50000000","source":"received","proven":true}},"payments":{}}"# ,
+            false,
+        );
+        let arc_key = format!("handcash.arcUsd.v1:wallet:main:0:{ik}");
+        svc.durable.set(&arc_key, r#"{"spendable":"12500000","updatedAt":1700000000000}"#, false);
+        let held = svc.read_held_coins(&summary);
+        assert_eq!(held.ltc, 50_000_000);
+        assert_eq!(held.arc_usd, 12_500_000);
+        assert_eq!(held.units(MarketCoin::ArcUsd), Some(12_500_000));
+        assert!(held.any_held());
+        assert_eq!(format_coin(held.arc_usd, MarketCoin::ArcUsd.decimals()), "12.5");
+
+        // Hydrate TS market cache prices into FxRates
+        svc.durable.set("handcash.brc100.ltcMarket", r#"{"priceUsd":80.0}"#, false);
+        let mut fx = FxRates {
+            per_bsv: HashMap::from([("usd".into(), 50.0)]),
+            usd_per_bsv: 50.0,
+            fetched_at_ms: 1,
+            coin_usd_prices: HashMap::new(),
+        };
+        fx.hydrate_coin_prices_from_durable(&svc.durable);
+        assert_eq!(fx.coin_price_usd(MarketCoin::Ltc), Some(80.0));
+        assert_eq!(fx.coin_price_usd(MarketCoin::ArcUsd), Some(1.0));
+        assert_eq!(fx.format_coin_fiat(MarketCoin::Ltc, 50_000_000, FiatCode::Usd).as_deref(), Some("$40.00"));
+        assert_eq!(fx.format_coin_fiat(MarketCoin::ArcUsd, 12_500_000, FiatCode::Usd).as_deref(), Some("$12.50"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn public_identities_backup_roundtrips_canonical_ts_format_and_pins_profile() {
+        let tmp = std::env::temp_dir().join(format!("hc-prof-backup-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let svc = AppServices::open_in(tmp.clone(), false).expect("open services");
+        let (summary, _) = svc
+            .create_vault("alice", "TestPass123!", "main")
+            .expect("create vault");
+        svc.save_public_identity_profile(&summary, &summary.identity_key, "Alice Studio", "Verified bio", None)
+            .expect("save profile");
+        let exported = svc.export_public_identities_backup_json(&summary).expect("export");
+        let parsed: Value = serde_json::from_str(&exported).expect("valid json");
+        assert_eq!(parsed.get("kind").and_then(Value::as_str), Some("handcash-public-identities-backup"));
+        assert!(parsed.get("identities").and_then(Value::as_array).is_some(), "flat TS store format");
+        assert!(parsed.get("store").is_none(), "must not nest store");
+        let ik_lower = summary.identity_key.to_ascii_lowercase();
+        let prof_rec = parsed.get("profiles").and_then(|p| p.get(&ik_lower)).expect("profile record");
+        assert!(prof_rec.get("certificate").is_some(), "exports TS IdentityProfileRecord");
+
+        // Wipe local profile entry and index, then restore from TS-format backup.
+        let ek = format!("handcash.identityProfiles.v1:main:{ik_lower}");
+        let idx = "handcash.identityProfiles.v1:main";
+        svc.durable.remove(&ek);
+        svc.durable.remove(idx);
+        assert!(svc.identity_profile_for("main", &ik_lower).is_none());
+
+        let msg = svc.restore_public_identities_backup_json(&summary, &exported).expect("restore");
+        assert!(msg.contains("1"), "{msg}");
+        let restored = svc.identity_profile_for("main", &ik_lower).expect("profile restored");
+        assert_eq!(restored.name, "Alice Studio");
+        assert_eq!(restored.description, "Verified bio");
+        let idx_raw = svc.durable.get(idx).expect("index updated");
+        assert!(idx_raw.contains(&ik_lower));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_send_recipient_supports_p2pkh_peerpay_and_friend_handles() {
+        let tmp = std::env::temp_dir().join(format!("hc-send-rec-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let svc = AppServices::open_in(tmp.clone(), true).expect("open services");
+        let (summary, _) = svc
+            .create_vault("alice", "TestPass123!", "test")
+            .expect("create vault");
+        let deriver = {
+            let g = svc.session.lock().unwrap();
+            g.as_ref().unwrap().deriver.clone()
+        };
+        let peer_ik = summary.identity_key.clone();
+        // 1. P2PKH address
+        let (s1, cp1) = svc
+            .resolve_send_recipient("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", &deriver)
+            .unwrap();
+        assert_eq!(s1.len(), 25);
+        assert_eq!(cp1.as_deref(), Some("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"));
+        // 2. PeerPay URI
+        let (s2, cp2) = svc
+            .resolve_send_recipient(&format!("peerpay:{peer_ik}"), &deriver)
+            .unwrap();
+        assert_eq!(s2.len(), 25);
+        assert_eq!(cp2.as_deref(), Some(peer_ik.as_str()));
+        // 3. Unresolved handle returns truthful error
+        assert!(svc.resolve_send_recipient("$nobody", &deriver).is_err());
+        // 4. Resolved friend handle derives BRC-29 P2PKH script
+        svc.add_friend(&peer_ik, Some("bob")).unwrap();
+        let (s3, cp3) = svc.resolve_send_recipient("$bob", &deriver).unwrap();
+        assert_eq!(s3.len(), 25);
+        assert_eq!(cp3.as_deref(), Some("$bob"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

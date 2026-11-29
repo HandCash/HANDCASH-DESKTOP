@@ -699,6 +699,13 @@ pub fn WalletAccountMenu(
                                                                         profile: session_to_wallet_profile(&next_profile),
                                                                         balance_sats: sats,
                                                                     });
+                                                                    if menu_chart.context().viewed_account_index.is_some() {
+                                                                        if matches!(menu_chart.state(), WalletAccountMenuState::Closed) {
+                                                                            menu_chart.send(WalletAccountMenuEvent::Toggle);
+                                                                        }
+                                                                        menu_chart.send(WalletAccountMenuEvent::View { account_index: None });
+                                                                    }
+                                                                    svc_edit.spawn_recompose_if_empty(false);
                                                                 }
                                                             }
                                                             nav_section.set(NavSection::Identity);
@@ -772,6 +779,9 @@ pub fn TickerCoinSelector(
     bsv_sats: u64,
     bsv_fiat_label: String,
     zero_fiat_label: String,
+    #[props(default)] held: crate::state::HeldCoins,
+    #[props(default)] fiat_code: FiatCode,
+    #[props(default)] fx_rates: crate::state::FxRates,
     mut open_menu: Signal<Option<&'static str>>,
 ) -> Element {
     let open = *open_menu.read() == Some("coin");
@@ -824,12 +834,20 @@ pub fn TickerCoinSelector(
                                 let amt_str = if coin == MarketCoin::Bsv {
                                     bsv_amount.clone()
                                 } else {
-                                    "0".to_string()
+                                    let units = held.units(coin).unwrap_or(0);
+                                    crate::state::format_coin(units, coin.decimals())
                                 };
                                 let fiat_str = if coin == MarketCoin::Bsv {
                                     bsv_fiat_label.clone()
                                 } else {
-                                    zero_fiat_label.clone()
+                                    let units = held.units(coin).unwrap_or(0);
+                                    if units > 0 {
+                                        fx_rates
+                                            .format_coin_fiat(coin, units, fiat_code)
+                                            .unwrap_or_else(|| "—".to_string())
+                                    } else {
+                                        zero_fiat_label.clone()
+                                    }
                                 };
                                 rsx! {
                                     li { key: "{coin.as_str()}",

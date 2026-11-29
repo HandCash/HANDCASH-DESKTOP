@@ -16,6 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 const VAULT_KEY: &str = "handcash.brc100.vault.v1";
+const VAULT_BACKUP_KEY: &str = "handcash.brc100.vault.backup.v1";
+const VAULT_HISTORY_PREFIX: &str = "handcash.brc100.vault.history.";
+const MAX_VAULT_HISTORY: usize = 10;
 const VAULT_PREFIX: &str = "handcash.brc100.vault";
 const VAULT_SEAL_STATUS_KEY: &str = "handcash.brc100.vaultSealStatus";
 const HASHED_PREFIX: &str = "h-";
@@ -31,10 +34,22 @@ pub struct DurableStore {
 
 impl DurableStore {
     pub fn open_default() -> Result<Arc<Self>, String> {
+        if let Ok(raw) = std::env::var("HANDCASH_USER_DATA") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let dir = PathBuf::from(trimmed).join("thin-shell").join("durable");
+                return Self::open(dir);
+            }
+        }
         let dirs = ProjectDirs::from("io", "handcash", "HandCashDesktopNative")
             .ok_or_else(|| "could not resolve user data dir".to_string())?;
         let dir = dirs.config_dir().join("thin-shell").join("durable");
         Self::open(dir)
+    }
+
+    /// True when a vault file already exists on disk (even if sealed or unreadable).
+    pub fn has_vault_file(&self) -> bool {
+        self.file_path(VAULT_KEY).exists()
     }
 
     pub fn open(dir: PathBuf) -> Result<Arc<Self>, String> {
@@ -97,13 +112,40 @@ impl DurableStore {
             return false;
         }
         if value.is_empty() {
+            // Never allow an empty write to silently delete the vault file.
+            if key == VAULT_KEY {
+                return false;
+            }
             return self.remove(key);
         }
         if key == VAULT_KEY {
-            if let Some(previous) = self.get(key) {
-                if previous != value && !vault_replace_allowed(&previous, value, allow_vault_identity_replace)
-                {
-                    return false;
+            if let Some(existing_raw) = self.read_file(key) {
+                match self.get(key) {
+                    Some(previous) => {
+                        if previous != value {
+                            if !vault_replace_allowed(
+                                &previous,
+                                value,
+                                allow_vault_identity_replace,
+                            ) {
+                                return false;
+                            }
+                            if !self.archive_vault(&previous) {
+                                return false;
+                            }
+                        }
+                    }
+                    None => {
+                        // Existing vault file on disk could not be unsealed or parsed.
+                        // Fail closed unless explicit recovery replacement was requested.
+                        if !allow_vault_identity_replace {
+                            eprintln!("[DurableStore] refused to overwrite unreadable existing vault");
+                            return false;
+                        }
+                        if !self.archive_vault(&existing_raw) {
+                            return false;
+                        }
+                    }
                 }
             }
         } else if !key.starts_with(VAULT_PREFIX) {
@@ -194,10 +236,44 @@ impl DurableStore {
         }
     }
 
+    fn archive_vault(&self, previous: &str) -> bool {
+        let sealed = self.seal_if_vault(VAULT_BACKUP_KEY, previous);
+        if !self.put(VAULT_BACKUP_KEY, &sealed, Some(previous)) {
+            return false;
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let history_key = format!("{VAULT_HISTORY_PREFIX}{stamp}");
+        let history_sealed = self.seal_if_vault(&history_key, previous);
+        if !self.put(&history_key, &history_sealed, Some(previous)) {
+            return false;
+        }
+        let mut history: Vec<String> = self
+            .keys()
+            .into_iter()
+            .filter(|k| k.starts_with(VAULT_HISTORY_PREFIX))
+            .collect();
+        history.sort();
+        while history.len() > MAX_VAULT_HISTORY {
+            let oldest = history.remove(0);
+            let _ = self.remove(&oldest);
+        }
+        true
+    }
+
     fn open_if_vault(&self, key: &str, raw: &str) -> Result<String, String> {
         if seal::is_sealed(raw) {
-            let _ = key;
-            seal::unseal(raw)
+            let plain = seal::unseal(raw)?;
+            if key == VAULT_KEY && serde_json::from_str::<Value>(&plain).is_err() {
+                return Err("Existing wallet vault data is unreadable. Refusing to overwrite keys.".into());
+            }
+            Ok(plain)
+        } else if key.starts_with(VAULT_PREFIX) && raw.starts_with("sealed:") {
+            Err("Wallet vault is sealed with an incompatible format (legacy Electron safeStorage) and cannot be opened here. Your existing vault file has been preserved.".into())
+        } else if key == VAULT_KEY && serde_json::from_str::<Value>(raw).is_err() {
+            Err("Existing wallet vault data is unreadable. Refusing to overwrite keys.".into())
         } else {
             Ok(raw.to_string())
         }
@@ -265,13 +341,13 @@ fn is_plain_name(key: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
 }
 
-/// Same identity may update (fingerprint, password rewrap); only a new identity needs allow.
+/// Same identity may update (fingerprint, password rewrap); only a new or missing identity needs allow.
 fn vault_replace_allowed(previous: &str, next: &str, allow: bool) -> bool {
     let (Some(before), Some(after)) = (identity_key(previous), identity_key(next)) else {
         eprintln!("[DurableStore] vault guard parse failed — refusing write");
         return false;
     };
-    if before.is_empty() || after.is_empty() || before == after {
+    if !before.is_empty() && before == after {
         return true;
     }
     if !allow {
@@ -554,6 +630,63 @@ mod tests {
         );
         assert!(store.set(VAULT_KEY, b, true), "recovery may replace identity");
         assert_eq!(store.get(VAULT_KEY).as_deref(), Some(b));
+        // Previous vault must be archived before replacement.
+        assert_eq!(store.get(VAULT_BACKUP_KEY).as_deref(), Some(a2));
+        assert!(store
+            .keys()
+            .iter()
+            .any(|k| k.starts_with(VAULT_HISTORY_PREFIX)));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_sealed_and_corrupt_vaults_fail_closed_and_cannot_be_overwritten() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        for (label, raw) in [
+            ("electron-v1", "sealed:v1:dGVzdC1lbGVjdHJvbi1zYWZlc3RvcmFnZQ=="),
+            ("electron-fallback", "sealed:fallback:v1:dGVzdC1mYWxsYmFjaw=="),
+            ("corrupt-json", "{not-valid-json"),
+        ] {
+            let dir = std::env::temp_dir().join(format!("hc-durable-legacy-{label}-{stamp}"));
+            fs::create_dir_all(&dir).unwrap();
+            let vault_path = dir.join(VAULT_KEY);
+            fs::write(&vault_path, raw).unwrap();
+
+            let store = DurableStore::open(dir.clone()).expect("open");
+            assert!(store.has_vault_file());
+            assert_eq!(store.get(VAULT_KEY), None, "{label} must not decode");
+            assert!(store.vault_open_error().is_some(), "{label} must set vault_open_error");
+
+            // Normal writes and empty writes must fail closed and leave bytes untouched.
+            let replacement = r#"{"identityKey":"03new","ciphertext":"x"}"#;
+            assert!(!store.set(VAULT_KEY, replacement, false), "{label} must block overwrite");
+            assert!(!store.set(VAULT_KEY, "", false), "{label} must block empty delete");
+            assert_eq!(fs::read_to_string(&vault_path).unwrap(), raw);
+
+            // Explicit recovery replace archives the raw previous bytes before replacing.
+            assert!(store.set(VAULT_KEY, replacement, true));
+            assert_eq!(store.get(VAULT_KEY).as_deref(), Some(replacement));
+            assert_eq!(fs::read_to_string(dir.join(VAULT_BACKUP_KEY)).unwrap(), raw);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn empty_identity_key_vault_refuses_silent_overwrite() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-durable-empty-ik-{stamp}"));
+        let store = DurableStore::open(dir.clone()).expect("open");
+        let legacy_no_ik = r#"{"version":1,"ciphertext":"old"}"#;
+        let next = r#"{"identityKey":"03new","ciphertext":"new"}"#;
+        assert!(store.set(VAULT_KEY, legacy_no_ik, false));
+        assert!(!store.set(VAULT_KEY, next, false));
+        assert_eq!(store.get(VAULT_KEY).as_deref(), Some(legacy_no_ik));
         let _ = fs::remove_dir_all(dir);
     }
 }

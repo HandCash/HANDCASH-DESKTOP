@@ -141,7 +141,7 @@ pub fn SendPanel(
             )
             .disabled(parsed_sats.is_none() || over_held),
         },
-        SendState::Confirming | SendState::Handoff => DockSpec {
+        SendState::Confirming => DockSpec {
             aria_label: "Confirm transaction",
             secondary: Some(DockActionSpec::new(
                 "cancel",
@@ -152,6 +152,21 @@ pub fn SendPanel(
             primary: DockActionSpec::new(
                 "confirm",
                 "Confirm",
+                ActionTone::Primary,
+                ActionIcon::Check,
+            ),
+        },
+        SendState::Handoff => DockSpec {
+            aria_label: "Confirm transaction",
+            secondary: Some(DockActionSpec::new(
+                "cancel",
+                "Cancel",
+                ActionTone::Danger,
+                ActionIcon::Close,
+            )),
+            primary: DockActionSpec::new(
+                "confirm",
+                "Sending…",
                 ActionTone::Primary,
                 ActionIcon::Check,
             )
@@ -226,7 +241,41 @@ pub fn SendPanel(
                     }
                 }
                 "confirm" => {
-                    // Gated until native ARC broadcast + crypto review (Phase 9).
+                    let ctx = send_chart.peek_snapshot().context;
+                    let cur_u = *unit.read();
+                    let Some(sats) = parse_amount_to_sats(&ctx.amount, cur_u) else {
+                        send_chart.send(SendEvent::Fail {
+                            error: "Invalid send amount.".into(),
+                        });
+                        return;
+                    };
+                    send_chart.send(SendEvent::Confirm);
+                    let svc = Arc::clone(&svc_review);
+                    let to = ctx.to.clone();
+                    let memo = ctx.friend_label.clone().unwrap_or_default();
+                    spawn(async move {
+                        let svc_bg = Arc::clone(&svc);
+                        let res = svc
+                            .engine
+                            .runtime_handle()
+                            .spawn(async move { svc_bg.send_bsv_async(&to, sats, &memo).await })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("Send task failed: {e}")));
+                        match res {
+                            Ok(txid) => {
+                                toast.set(Some(ToastNotice {
+                                    title: "Sent BSV".into(),
+                                    body: Some(format!("txid: {txid}")),
+                                    tone: "success",
+                                }));
+                                dock_spec.set(None);
+                                nav_child.set(None);
+                            }
+                            Err(error) => {
+                                send_chart.send(SendEvent::Fail { error });
+                            }
+                        }
+                    });
                 }
                 _ => {}
             }

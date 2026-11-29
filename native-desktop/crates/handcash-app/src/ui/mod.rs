@@ -83,10 +83,15 @@ pub fn HandCashApp() -> Element {
         app_machine.send(AppEvent::Bridge {
             online: snap.bridge_online,
         });
+        if let Some(err) = services.vault_open_error() {
+            app_machine.send(AppEvent::Fail { error: err });
+            return;
+        }
+        let orphaned_toolbox = !has_vault && services.has_orphaned_wallet_data();
         app_machine.send(AppEvent::Bootstrapped {
             has_vault,
             version: env!("CARGO_PKG_VERSION").to_string(),
-            orphaned_toolbox: false,
+            orphaned_toolbox,
         });
         if let Some(ref s) = initial_session {
             app_machine.send(AppEvent::Unlocked {
@@ -235,6 +240,12 @@ pub fn HandCashApp() -> Element {
                                     if !wallet_status.peek_snapshot().context.refreshing {
                                         return;
                                     }
+                                    wallet_status.send(WalletStatusEvent::SyncHealth {
+                                        health: handcash_machines::wallet_status::SyncHealth {
+                                            phase: handcash_machines::wallet_status::SyncHealthPhase::Syncing,
+                                            ..Default::default()
+                                        },
+                                    });
                                     let svc_sync = Arc::clone(&svc_sync);
                                     spawn(async move {
                                         let svc_bg = Arc::clone(&svc_sync);
@@ -253,6 +264,12 @@ pub fn HandCashApp() -> Element {
                                                 app_machine.send(AppEvent::Bridge { online });
                                                 app_machine.send(AppEvent::Refreshed { balance_sats: sats });
                                                 wallet_status.send(WalletStatusEvent::Bridge { online });
+                                                wallet_status.send(WalletStatusEvent::SyncHealth {
+                                                    health: handcash_machines::wallet_status::SyncHealth {
+                                                        phase: handcash_machines::wallet_status::SyncHealthPhase::Ok,
+                                                        ..Default::default()
+                                                    },
+                                                });
                                                 toast.set(Some(ToastNotice {
                                                     title: "Synced".into(),
                                                     body: Some(msg),
@@ -260,6 +277,12 @@ pub fn HandCashApp() -> Element {
                                                 }));
                                             }
                                             Err(e) => {
+                                                wallet_status.send(WalletStatusEvent::SyncHealth {
+                                                    health: handcash_machines::wallet_status::SyncHealth {
+                                                        phase: handcash_machines::wallet_status::SyncHealthPhase::Error,
+                                                        ..Default::default()
+                                                    },
+                                                });
                                                 toast.set(Some(ToastNotice {
                                                     title: "Refresh failed".into(),
                                                     body: Some(e),
@@ -313,6 +336,8 @@ pub fn HandCashApp() -> Element {
                                     title: "Lock wallet",
                                     onclick: move |_| {
                                         svc_lock.lock();
+                                        snapshot.set(svc_lock.read_snapshot());
+                                        toast.set(None);
                                         fresh_mnemonic.set(None);
                                         nav_child.set(None);
                                         nav_section.set(NavSection::Activity);
@@ -351,13 +376,22 @@ pub fn HandCashApp() -> Element {
                                     button::Root {
                                         variant: button::ButtonVariant::Solid,
                                         class: "btn btn-primary auth-submit",
-                                        onclick: move |_| {
-                                            app_machine.send(AppEvent::ClearError);
-                                            app_machine.send(AppEvent::Bootstrapped {
-                                                has_vault: existing_vault.read().is_some(),
-                                                version: env!("CARGO_PKG_VERSION").to_string(),
-                                                orphaned_toolbox: false,
-                                            });
+                                        onclick: {
+                                            let svc_retry = Arc::clone(&services);
+                                            move |_| {
+                                                if let Some(err) = svc_retry.vault_open_error() {
+                                                    app_machine.send(AppEvent::Fail { error: err });
+                                                    return;
+                                                }
+                                                let has_vault = svc_retry.load_vault_record().is_some();
+                                                let orphaned_toolbox = !has_vault && svc_retry.has_orphaned_wallet_data();
+                                                app_machine.send(AppEvent::ClearError);
+                                                app_machine.send(AppEvent::Bootstrapped {
+                                                    has_vault,
+                                                    version: env!("CARGO_PKG_VERSION").to_string(),
+                                                    orphaned_toolbox,
+                                                });
+                                            }
                                         },
                                         button::Label { "Retry" }
                                     }

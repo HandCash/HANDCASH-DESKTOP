@@ -34,11 +34,13 @@ enum KeychainSeal {
     }
 
     /// Unseal or pass through. Throws if the value is sealed but cannot open.
+    /// Never creates or overwrites a Keychain key while unsealing.
     static func unseal(_ value: String) throws -> String {
         guard value.hasPrefix(sealedPrefix) else { return value }
-        guard let key = try? loadOrCreateKey() else {
+        guard let keyData = try loadKeyData() else {
             throw SealError.keystoreUnavailable
         }
+        let key = SymmetricKey(data: keyData)
         let b64 = String(value.dropFirst(sealedPrefix.count))
         guard let combined = Data(base64Encoded: b64) else {
             throw SealError.corrupt

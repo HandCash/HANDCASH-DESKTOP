@@ -15,6 +15,7 @@ pub mod engine;
 pub mod layers;
 pub mod projector;
 pub mod scheduler;
+pub mod send;
 pub mod spend_pipeline;
 
 pub use background::{BackgroundHandle, BackgroundStats, Lane2SyncSummary};
@@ -23,6 +24,7 @@ pub use engine::{
 };
 pub use projector::{DirtySlices, EngineViewPatch, ViewProjector};
 pub use scheduler::{Lane, WorkScheduler};
+pub use send::{CoinSelection, SendBsvRequest, SendBsvResult, SendOutputSpec};
 pub use spend_pipeline::{
     DraftPlan, HydratedPlan, SignedTx, SpendInput, SpendPipelineError, VerifiedPlan,
 };

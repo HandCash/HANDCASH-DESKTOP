@@ -47,14 +47,15 @@ pub fn Dashboard(
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
     let account_chart = use_aeon_machine::<WalletAccountMenuMachine>();
-    let open_menu = use_signal(|| Option::<&'static str>::None);
+    let mut open_menu = use_signal(|| Option::<&'static str>::None);
     let active_coin = use_signal(MarketCoin::default);
     let mut dock_spec = use_signal(|| Option::<DockSpec>::None);
     let dock_trigger = use_signal(DockTrigger::default);
     let collection_view = use_signal(|| services.load_collection_view());
     let mut activity_filters_open = use_signal(|| false);
-    let activity_filters = use_signal(PaymentFilters::default);
+    let mut activity_filters = use_signal(PaymentFilters::default);
     let mut selected_collectables = use_signal(BTreeSet::<String>::new);
+    let last_display_account = use_hook(|| std::cell::RefCell::new(profile.account_id.clone()));
     let taking_viewed = use_hook(|| Arc::new(AtomicBool::new(false)));
     let svc_brc150 = Arc::clone(&services);
 
@@ -63,6 +64,26 @@ pub fn Dashboard(
     let viewed_profile = viewed_index.and_then(|idx| services.view_account_summary(idx));
     let is_viewing = viewed_profile.is_some();
     let display_profile = viewed_profile.unwrap_or_else(|| profile.clone());
+
+    // Clear ephemeral per-account UI selections/filters whenever the displayed account changes.
+    if *last_display_account.borrow() != display_profile.account_id {
+        *last_display_account.borrow_mut() = display_profile.account_id.clone();
+        if !selected_collectables.peek().is_empty() {
+            selected_collectables.set(BTreeSet::new());
+        }
+        if dock_spec.peek().is_some() {
+            dock_spec.set(None);
+        }
+        if *activity_filters_open.peek() {
+            activity_filters_open.set(false);
+        }
+        if activity_filters.peek().active_count() > 0 {
+            activity_filters.set(PaymentFilters::default());
+        }
+        if open_menu.peek().is_some() {
+            open_menu.set(None);
+        }
+    }
     let (display_snap, balance_known) = if is_viewing {
         let (vs, known) = services.read_viewed_account_snapshot(&display_profile, &snap);
         if !known {
@@ -122,15 +143,25 @@ pub fn Dashboard(
     } else {
         "—".to_string()
     };
-    // Portfolio total for the chrome pill (TS `usdLabel`). Other coins have no local
-    // price feed, so any non-BSV holding leaves the total unknown ("—"), as TS does
-    // when a held coin is unpriced.
-    let holds_other_coins = {
-        let h = display_snap.held_coins;
-        [h.ltc, h.bch, h.btc, h.doge].iter().any(|&u| u > 0)
-    };
-    let portfolio_fiat_label = if holds_other_coins {
+    // Portfolio total for the chrome pill (TS `usdLabel`): sum BSV + all held
+    // non-BSV coins when every held coin has a known price; otherwise "—".
+    let holds_other_coins = display_snap.held_coins.any_held();
+    let portfolio_fiat_label = if !balance_known {
         "—".to_string()
+    } else if holds_other_coins {
+        let mut total_fiat = fx.coin_fiat_value(MarketCoin::Bsv, display_snap.balance.displayed_sats, cur_fiat);
+        for coin in [MarketCoin::Ltc, MarketCoin::Bch, MarketCoin::Btc, MarketCoin::Doge, MarketCoin::ArcUsd] {
+            let units = display_snap.held_coins.units(coin).unwrap_or(0);
+            if units > 0 {
+                match (total_fiat, fx.coin_fiat_value(coin, units, cur_fiat)) {
+                    (Some(sum), Some(v)) => total_fiat = Some(sum + v),
+                    _ => total_fiat = None,
+                }
+            }
+        }
+        total_fiat
+            .map(|v| format_fiat_value(v, cur_fiat))
+            .unwrap_or_else(|| "—".to_string())
     } else {
         bsv_fiat_label.clone()
     };
@@ -138,14 +169,13 @@ pub fn Dashboard(
     let active_coin_amount = if selected_coin == MarketCoin::Bsv {
         bsv_num.to_string()
     } else {
-        format_coin(held_units, 8)
+        format_coin(held_units, selected_coin.decimals())
     };
-    // There is no local price feed for other coins, so a non-zero holding gets no
-    // fiat figure (TS omits it) rather than a misleading $0.
     let active_fiat_label = if selected_coin == MarketCoin::Bsv {
         bsv_fiat_label.clone()
     } else if held_units > 0 {
-        "—".to_string()
+        fx.format_coin_fiat(selected_coin, held_units, cur_fiat)
+            .unwrap_or_else(|| "—".to_string())
     } else {
         zero_fiat_label.clone()
     };

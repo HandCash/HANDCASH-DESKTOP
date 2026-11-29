@@ -102,24 +102,25 @@ pub struct BeefVerifyResult {
     pub error: Option<String>,
 }
 
-struct ActiveRuntime {
-    account_id: String,
-    generation: u64,
-    store: Arc<AccountStore>,
-    holding: Arc<Mutex<HoldingFreshness>>,
-    background: BackgroundHandle,
+pub(crate) struct ActiveRuntime {
+    pub(crate) account_id: String,
+    pub(crate) generation: u64,
+    pub(crate) store: Arc<AccountStore>,
+    pub(crate) holding: Arc<Mutex<HoldingFreshness>>,
+    #[allow(dead_code)]
+    pub(crate) background: BackgroundHandle,
 }
 
 /// Authoritative Rust wallet engine shared across Desktop hosts and future Mobile FFI.
 pub struct WalletEngine {
     accounts_dir: PathBuf,
-    active: Mutex<Option<ActiveRuntime>>,
+    pub(crate) active: Mutex<Option<ActiveRuntime>>,
     generation_seq: Mutex<u64>,
     scheduler: WorkScheduler,
-    fetcher: ChainFetcher,
+    pub(crate) fetcher: ChainFetcher,
     headers: HeaderFetcher,
-    broadcaster: Broadcaster,
-    projector: ViewProjector,
+    pub(crate) broadcaster: Broadcaster,
+    pub(crate) projector: ViewProjector,
     request_guard: Mutex<RequestGuard>,
     rt: tokio::runtime::Runtime,
 }
@@ -635,6 +636,115 @@ impl WalletEngine {
     ) -> Result<u64, EngineError> {
         let ctx = self.fenced_context(account_id, generation)?;
         Ok(run_brc150_pass(&ctx, max_items.clamp(1, 10)).await)
+    }
+
+    /// True when the active account's SQLite WAL store has any persisted wallet rows
+    /// (including spent UTXOs or historical transactions).
+    pub fn has_wallet_state(&self, account_id: &str, generation: u64) -> Result<bool, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        Ok(store.has_wallet_state()?)
+    }
+
+    /// Mark confirmed-spent outpoints as `spent` in local wallet storage and push a view patch
+    /// so UI balances and item lists immediately unpopulate spent outputs.
+    pub fn reconcile_spent_outpoints(
+        &self,
+        account_id: &str,
+        generation: u64,
+        spent: &[(String, Option<String>)],
+    ) -> Result<usize, EngineError> {
+        let ctx = self.fenced_context(account_id, generation)?;
+        let now = now_ms();
+        let mut updated = 0usize;
+        for (outpoint, spent_by) in spent {
+            if ctx
+                .store
+                .mark_outpoint_spent(outpoint, spent_by.as_deref(), now)?
+            {
+                updated += 1;
+            }
+        }
+        if updated > 0 {
+            let bal = ctx.store.balance_summary().ok();
+            ctx.projector.mark_dirty(
+                account_id,
+                generation,
+                DirtySlices {
+                    balance: true,
+                    items: true,
+                    activity: false,
+                    sync: true,
+                },
+                bal,
+            );
+        }
+        Ok(updated)
+    }
+
+    /// Probe active local UTXOs against chain spent status (Bitails on mainnet) and mark
+    /// confirmed-spent outputs directly in local storage. Fails closed on unknown/network errors.
+    pub async fn probe_and_reconcile_spent_utxos(
+        &self,
+        account_id: &str,
+        generation: u64,
+        max_outpoints: usize,
+    ) -> Result<usize, EngineError> {
+        let ctx = self.fenced_context(account_id, generation)?;
+        if ctx.fetcher.is_testnet() {
+            return Ok(0);
+        }
+        let outpoints = ctx.store.list_active_outpoints()?;
+        if outpoints.is_empty() {
+            return Ok(0);
+        }
+        let mut confirmed_spent: Vec<(String, Option<String>)> = Vec::new();
+        let client = ctx.fetcher.client().clone();
+        let limiter = ctx.fetcher.limiter().clone();
+        for (outpoint, txid, vout) in outpoints.into_iter().take(max_outpoints.clamp(1, 64)) {
+            let Ok(_permit) = limiter
+                .acquire("api.bitails.io", std::time::Duration::from_secs(3))
+                .await
+            else {
+                break;
+            };
+            let url = format!("https://api.bitails.io/tx/{txid}/output/{vout}/status");
+            let Ok(resp) = client
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(5))
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if resp.status().as_u16() == 429 {
+                limiter.note_rate_limited("api.bitails.io", None).await;
+                break;
+            }
+            if !resp.status().is_success() {
+                continue;
+            }
+            limiter.note_success("api.bitails.io").await;
+            let Ok(body) = resp.json::<Value>().await else {
+                continue;
+            };
+            let status_str = body.get("status").and_then(Value::as_str);
+            let spent_flag = body.get("spent").and_then(Value::as_bool);
+            if handcash_net::chain_probe::classify_bitails_utxo_status(status_str, spent_flag)
+                == handcash_net::chain_probe::OutpointSpentStatus::Spent
+            {
+                let spent_by = body
+                    .get("spendingTxid")
+                    .or_else(|| body.get("spentTxid"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                confirmed_spent.push((outpoint, spent_by));
+            }
+        }
+        if confirmed_spent.is_empty() {
+            return Ok(0);
+        }
+        self.reconcile_spent_outpoints(account_id, generation, &confirmed_spent)
     }
 
     /// Phase 2: Seal pending append-only facts into one immutable, tamper-evident segment.

@@ -16,10 +16,12 @@ pub mod native_wallet_ops;
 pub mod p2p_chat_calls;
 pub mod parity;
 pub mod scan_login;
+pub mod startup;
 pub mod state;
 pub mod theme;
 pub mod ui;
 
+pub use startup::{HandCashBootstrapApp, StartupHandle, StartupPhase};
 pub use state::{AppServices, SessionSummary, WalletSnapshot, APP_VERSION};
 pub use ui::HandCashApp;
 
@@ -309,6 +311,53 @@ mod tests {
         );
 
         svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bootstrap_renders_aeon_loading_screen_real_phases_ready_and_error() {
+        // 1. Loading phase renders before AppServices exist.
+        let (_tx, rx) = tokio::sync::watch::channel(StartupPhase::Loading {
+            label: "Opening wallet storage…",
+            step: 1,
+            total: 3,
+        });
+        let mut dom_loading = VirtualDom::new(HandCashBootstrapApp);
+        dom_loading.provide_root_context(StartupHandle { rx });
+        dom_loading.rebuild_in_place();
+        let html_loading = dioxus_ssr::render(&dom_loading);
+        assert!(html_loading.contains("data-aeon-scope=\"startup-loading\""));
+        assert!(html_loading.contains("Opening wallet storage…"));
+        assert!(html_loading.contains("role=\"progressbar\""));
+
+        // 2. open_in_with_progress emits real ordered phases.
+        let dir = temp_dir("bootstrap");
+        let mut phases: Vec<(&'static str, u8, u8)> = Vec::new();
+        let svc = AppServices::open_in_with_progress(dir.clone(), false, |label, step, total| {
+            phases.push((label, step, total));
+        })
+        .unwrap();
+        assert_eq!(phases.len(), 2);
+        assert_eq!(phases[0].1, 1);
+        assert_eq!(phases[1].1, 2);
+
+        // 3. Ready phase hands off to HandCashApp.
+        let (_tx_r, rx_r) = tokio::sync::watch::channel(StartupPhase::Ready(Arc::clone(&svc)));
+        let mut dom_ready = VirtualDom::new(HandCashBootstrapApp);
+        dom_ready.provide_root_context(StartupHandle { rx: rx_r });
+        dom_ready.rebuild_in_place();
+        let html_ready = dioxus_ssr::render(&dom_ready);
+        assert!(html_ready.contains("data-aeon-scope=\"auth-shell\""));
+
+        // 4. Failed phase renders explicit startup error.
+        let (_tx_e, rx_e) = tokio::sync::watch::channel(StartupPhase::Failed("disk full".into()));
+        let mut dom_err = VirtualDom::new(HandCashBootstrapApp);
+        dom_err.provide_root_context(StartupHandle { rx: rx_e });
+        dom_err.rebuild_in_place();
+        let html_err = dioxus_ssr::render(&dom_err);
+        assert!(html_err.contains("startup-error"));
+        assert!(html_err.contains("disk full"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

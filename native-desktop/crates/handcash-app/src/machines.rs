@@ -455,6 +455,13 @@ impl MarketCoin {
         self.sym()
     }
 
+    pub const fn decimals(self) -> u32 {
+        match self {
+            Self::ArcUsd => 6,
+            _ => 8,
+        }
+    }
+
     pub const fn about_title(self) -> &'static str {
         match self {
             Self::Bsv => "What is BSV?",

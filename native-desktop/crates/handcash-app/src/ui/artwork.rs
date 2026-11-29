@@ -43,8 +43,20 @@ mod loader {
         limits.max_image_height = Some(2048);
         limits.max_alloc = Some(32 * 1024 * 1024);
         reader.limits(limits);
-        let rgba = reader.decode().ok()?.into_rgba8();
+        let mut img = reader.decode().ok()?;
+        // Cap decoded raster artwork to 512px on the longest side (matching SVG
+        // rasterization) so high-res cards do not thrash the 32 MB cache or GPU.
+        const MAX_DIM: u32 = 512;
+        if img.width() > MAX_DIM || img.height() > MAX_DIM {
+            img = img.resize(MAX_DIM, MAX_DIM, image::imageops::FilterType::Triangle);
+        }
+        let rgba = img.into_rgba8();
         ImagePixels::rgba8(rgba.width(), rgba.height(), rgba.into_raw()).ok()
+    }
+    pub fn get_cached(src: &str) -> Option<ImagePixels> {
+        use sha2::{Digest, Sha256};
+        let key = hex::encode(Sha256::digest(src.as_bytes()));
+        CACHE.lock().ok()?.iter().find(|(k, _)| k == &key).map(|(_, p)| p.clone())
     }
     pub async fn load(src: String) -> Option<ImagePixels> {
         use sha2::{Digest, Sha256};
@@ -72,12 +84,18 @@ mod loader {
             bytes
         };
         let pixels = tokio::task::spawn_blocking(move || decode(&bytes)).await.ok()??;
-        let mut cache = CACHE.lock().ok()?;
-        let size = |p: &ImagePixels| p.width() as usize * p.height() as usize * 4;
-        while cache.iter().map(|(_, p)| size(p)).sum::<usize>() + size(&pixels) > CACHE_BYTES {
-            cache.pop_front()?;
+        if let Ok(mut cache) = CACHE.lock() {
+            let size = |p: &ImagePixels| p.width() as usize * p.height() as usize * 4;
+            let px_size = size(&pixels);
+            if px_size <= CACHE_BYTES {
+                while cache.iter().map(|(_, p)| size(p)).sum::<usize>() + px_size > CACHE_BYTES {
+                    if cache.pop_front().is_none() {
+                        break;
+                    }
+                }
+                cache.push_back((key, pixels.clone()));
+            }
         }
-        cache.push_back((key, pixels.clone()));
         Some(pixels)
     }
 }
@@ -93,14 +111,18 @@ pub fn ArtworkImage(
 ) -> Element {
     #[cfg(feature = "aeon")]
     {
+        let cached = loader::get_cached(&src);
         let result = use_resource(use_reactive((&src,), |(src,)| async move {
+            if let Some(pixels) = loader::get_cached(&src) {
+                return (src, Some(pixels));
+            }
             let pixels = loader::runtime().spawn(loader::load(src.clone())).await.ok().flatten();
             (src, pixels)
         }));
         // A recycled card must never paint the previous source while a new one loads.
         let resolved = result.read();
         let current = resolved.as_ref().filter(|(source, _)| source == &src);
-        let pixels = current.and_then(|(_, pixels)| pixels.clone());
+        let pixels = cached.or_else(|| current.and_then(|(_, pixels)| pixels.clone()));
         let state = if pixels.is_some() { "ready" } else if current.is_some() { "unavailable" } else { "loading" };
         return rsx! {
             img {
@@ -204,6 +226,11 @@ mod tests {
         let uri = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(encoded.into_inner()));
         let p = loader::runtime().block_on(loader::load(uri)).unwrap();
         assert_eq!((p.width(), p.height()), (2, 3));
+        let mut big = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(1024, 512, image::Rgba([0, 255, 0, 255])))
+            .write_to(&mut big, image::ImageFormat::Png).unwrap();
+        let resized = loader::decode(&big.into_inner()).unwrap();
+        assert_eq!((resized.width(), resized.height()), (512, 256));
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="12"><rect width="24" height="12" fill="red"/></svg>"##;
         let vector = loader::decode(svg).unwrap();
         assert_eq!((vector.width(), vector.height()), (24, 12));

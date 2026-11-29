@@ -6,9 +6,9 @@
 //! a separate verification gate; this entrypoint does not imply parity.
 
 use dioxus::prelude::VirtualDom;
-use handcash_app::{AppServices, HandCashApp};
+use handcash_app::{AppServices, HandCashBootstrapApp, StartupHandle, StartupPhase};
 use std::io::Write;
-use std::sync::Arc;
+use std::time::Instant;
 
 fn install_crash_log() {
     let default_hook = std::panic::take_hook();
@@ -33,11 +33,39 @@ fn install_crash_log() {
 
 fn main() {
     install_crash_log();
-    let services = AppServices::open_default().expect("initialize HandCash services");
-    services.start_bridge();
+    let t0 = Instant::now();
+    let (tx, rx) = tokio::sync::watch::channel(StartupPhase::Loading {
+        label: "Starting HandCash…",
+        step: 0,
+        total: 3,
+    });
 
-    let dom = VirtualDom::new(HandCashApp);
-    dom.provide_root_context(Arc::clone(&services));
+    std::thread::Builder::new()
+        .name("handcash-bootstrap".into())
+        .spawn(move || {
+            let res = AppServices::open_default_with_progress(|label, step, total| {
+                eprintln!(
+                    "[startup] phase {step}/{total}: {label} ({}ms)",
+                    t0.elapsed().as_millis()
+                );
+                let _ = tx.send(StartupPhase::Loading { label, step, total });
+            });
+            match res {
+                Ok(services) => {
+                    services.start_bridge();
+                    eprintln!("[startup] ready ({}ms)", t0.elapsed().as_millis());
+                    let _ = tx.send(StartupPhase::Ready(services));
+                }
+                Err(err) => {
+                    eprintln!("[startup] failed ({}ms): {err}", t0.elapsed().as_millis());
+                    let _ = tx.send(StartupPhase::Failed(err));
+                }
+            }
+        })
+        .expect("spawn HandCash bootstrap thread");
+
+    let dom = VirtualDom::new(HandCashBootstrapApp);
+    dom.provide_root_context(StartupHandle { rx });
 
     aeon_native::run_virtual_dom(
         dom,

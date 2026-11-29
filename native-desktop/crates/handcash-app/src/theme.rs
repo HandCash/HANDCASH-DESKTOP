@@ -1209,15 +1209,54 @@ html, body {{
   text-overflow: ellipsis;
 }}
 /* Collectables / Items page toolbar, issuer groups, selection boxes & details showcase */
-.collectables-toolbar {{
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-bottom: 10px;
-  flex-shrink: 0;
-}}
 .collectables-search-field {{
   margin-bottom: 0;
+  min-width: 0;
+  flex: 1 1 180px;
+}}
+.collectables-search-suggestions {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}}
+.collectables-search-suggestions > button {{
+  appearance: none;
+  border: 1px solid var(--hc-border);
+  border-radius: 999px;
+  background: var(--hc-surface-2);
+  color: var(--hc-text);
+  padding: 3px 10px;
+  font-family: var(--hc-font);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}}
+.collectables-search-suggestions > button:hover {{
+  border-color: var(--hc-accent);
+}}
+.collect-load-more {{
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 0 4px;
+  flex-shrink: 0;
+}}
+.middle-ellipsis {{
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}}
+.middle-ellipsis-head {{
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}}
+.middle-ellipsis-tail {{
+  flex: none;
+  white-space: nowrap;
 }}
 .collectables-filter-pills {{
   display: flex;
@@ -1523,6 +1562,11 @@ html, body {{
   display: flex;
   justify-content: center;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }}
 .collectables-grid .collectable-card .collect-select {{
   position: relative;

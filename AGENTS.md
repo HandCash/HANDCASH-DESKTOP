@@ -69,6 +69,8 @@ Linux development and packaging use `handcash-aeon` (`--no-default-features --fe
 
 When pushing (and committing to push), inspect the whole repository—not just the current subfolder or your own chat's edits—and sweep in all completed work across the repo so finished changes do not get left behind, excluding only clearly incomplete or in-progress WIP (such as active edits from another running chat). See `.cursor/rules/version-on-push.mdc`.
 
+For Rust work in HandCash Desktop, always install locally and push over the `rust` branch — do not push Rust work to `master`/`main`.
+
 ## Commands
 
 ```bash

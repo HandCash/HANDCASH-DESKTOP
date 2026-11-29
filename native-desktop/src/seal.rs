@@ -16,7 +16,7 @@ const ACCOUNT: &str = "vault-aes-key-v1";
 static TEST_KEY: Mutex<Option<[u8; 32]>> = Mutex::new(None);
 
 pub fn is_available() -> bool {
-    master_key().is_ok()
+    load_or_create_key().is_ok()
 }
 
 pub fn is_sealed(value: &str) -> bool {
@@ -24,7 +24,7 @@ pub fn is_sealed(value: &str) -> bool {
 }
 
 pub fn seal(plain: &str) -> Result<String, String> {
-    let key = master_key()?;
+    let key = load_or_create_key()?;
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
     let mut nonce_bytes = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
@@ -42,7 +42,9 @@ pub fn unseal(value: &str) -> Result<String, String> {
     if !is_sealed(value) {
         return Ok(value.to_string());
     }
-    let key = master_key()?;
+    // Never create or overwrite the OS keyring entry while attempting to unseal an existing vault.
+    let key = load_existing_key()?
+        .ok_or_else(|| "Wallet vault seal key is missing from OS keychain.".to_string())?;
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
     let raw = B64
         .decode(&value.as_bytes()[SEALED_PREFIX.len()..])
@@ -58,10 +60,12 @@ pub fn unseal(value: &str) -> Result<String, String> {
     String::from_utf8(pt).map_err(|_| "vault utf8 decode failed".into())
 }
 
-fn master_key() -> Result<[u8; 32], String> {
+/// Read an existing key from the OS keyring without ever creating or overwriting it.
+/// Returns `Ok(None)` strictly on `keyring::Error::NoEntry`; all other errors fail closed.
+fn load_existing_key() -> Result<Option<[u8; 32]>, String> {
     if let Ok(guard) = TEST_KEY.lock() {
         if let Some(k) = *guard {
-            return Ok(k);
+            return Ok(Some(k));
         }
     }
     let entry = Entry::new(SERVICE, ACCOUNT).map_err(|e| e.to_string())?;
@@ -73,17 +77,24 @@ fn master_key() -> Result<[u8; 32], String> {
             }
             let mut out = [0u8; 32];
             out.copy_from_slice(&bytes);
-            Ok(out)
+            Ok(Some(out))
         }
-        Err(_) => {
-            let mut key = [0u8; 32];
-            rand::thread_rng().fill_bytes(&mut key);
-            entry
-                .set_password(&B64.encode(key))
-                .map_err(|e| format!("OS credential store unavailable: {e}"))?;
-            Ok(key)
-        }
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(format!("OS credential store unavailable: {e}")),
     }
+}
+
+fn load_or_create_key() -> Result<[u8; 32], String> {
+    if let Some(existing) = load_existing_key()? {
+        return Ok(existing);
+    }
+    let entry = Entry::new(SERVICE, ACCOUNT).map_err(|e| e.to_string())?;
+    let mut key = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut key);
+    entry
+        .set_password(&B64.encode(key))
+        .map_err(|e| format!("OS credential store unavailable: {e}"))?;
+    Ok(key)
 }
 
 #[cfg(test)]

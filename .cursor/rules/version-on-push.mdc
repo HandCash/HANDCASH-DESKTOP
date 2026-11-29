@@ -18,6 +18,10 @@ Commit to `master` and push. No tag, no CI release. Then install locally:
 
 `scripts/require-version-bump.mjs` and `.githooks/pre-push` enforce `package.json` version > latest remote `v*` tag, so bump `package.json` + `src/version.ts` + `docs/releases/X.Y.Z.md` on each push.
 
+## Rust work (HandCash Desktop)
+
+For Rust work in HandCash Desktop, always install locally and push over the `rust` branch (`git push origin rust`). Do not push Rust work to `master`/`main`.
+
 ## Public release (only when the user names one)
 
 ```bash

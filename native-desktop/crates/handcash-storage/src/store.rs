@@ -376,6 +376,113 @@ impl AccountStore {
         })
     }
 
+    /// List spendable funding UTXOs (`is_change = 1`, `state = 'spendable'`),
+    /// ordered largest-first for deterministic coin selection.
+    pub fn list_spendable_funding_utxos(&self) -> Result<Vec<UtxoRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT outpoint, txid, vout, satoshis, basket, state, is_change,
+                        derivation_json, script_blob_hash, spent_by_txid
+                 FROM utxos
+                 WHERE is_change = 1 AND state = 'spendable' AND satoshis > 0
+                 ORDER BY satoshis DESC, outpoint ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let state_str: String = r.get(5)?;
+                let is_change_i: i64 = r.get(6)?;
+                Ok(UtxoRecord {
+                    outpoint: r.get(0)?,
+                    txid: r.get(1)?,
+                    vout: r.get::<_, i64>(2)? as u32,
+                    satoshis: r.get::<_, i64>(3)?.max(0) as u64,
+                    basket: r.get(4)?,
+                    state: UtxoState::parse(&state_str).unwrap_or(UtxoState::Spendable),
+                    is_change: is_change_i != 0,
+                    derivation_json: r.get(7)?,
+                    script_blob_hash: r.get(8)?,
+                    spent_by_txid: r.get(9)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// True when this account store has any persisted wallet rows (including spent UTXOs
+    /// or historical transactions). Used to distinguish an authoritative zero balance from an
+    /// uninitialized store.
+    pub fn has_wallet_state(&self) -> Result<bool, StorageError> {
+        self.with_reader(|conn| {
+            let has_utxos: i64 =
+                conn.query_row("SELECT EXISTS(SELECT 1 FROM utxos LIMIT 1)", [], |r| r.get(0))?;
+            if has_utxos != 0 {
+                return Ok(true);
+            }
+            let has_txs: i64 = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM transactions LIMIT 1)",
+                [],
+                |r| r.get(0),
+            )?;
+            if has_txs != 0 {
+                return Ok(true);
+            }
+            let has_act: i64 = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM activity_view LIMIT 1)",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(has_act != 0)
+        })
+    }
+
+    /// List all currently active (spendable / unconfirmed_change) outpoints so chain sync
+    /// can probe and reconcile externally spent outputs directly against local storage.
+    pub fn list_active_outpoints(&self) -> Result<Vec<(String, String, u32)>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT outpoint, txid, vout
+                 FROM utxos
+                 WHERE state IN ('spendable', 'unconfirmed_change')
+                 ORDER BY updated_at_ms ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u32))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Mark an active/reserved outpoint as `spent` (e.g. when chain reconciliation confirms
+    /// it was spent externally). Immediately removes it from spendable balance and item views.
+    pub fn mark_outpoint_spent(
+        &self,
+        outpoint: &str,
+        spent_by_txid: Option<&str>,
+        now_ms: i64,
+    ) -> Result<bool, StorageError> {
+        self.with_writer(|conn| {
+            let updated = conn.execute(
+                "UPDATE utxos
+                 SET state = 'spent',
+                     spent_by_txid = COALESCE(spent_by_txid, ?1),
+                     lock_owner = NULL,
+                     lock_expires_at_ms = NULL,
+                     updated_at_ms = ?2
+                 WHERE outpoint = ?3
+                   AND state != 'spent'",
+                params![spent_by_txid, now_ms, outpoint],
+            )?;
+            Ok(updated > 0)
+        })
+    }
+
     /// Instant indexed balance breakdown (<1 ms; never scans scripts or blobs).
     pub fn balance_summary(&self) -> Result<BalanceBreakdown, StorageError> {
         self.with_reader(|conn| {

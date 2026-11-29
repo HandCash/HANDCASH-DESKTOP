@@ -171,13 +171,9 @@ pub fn WhatIsBsvPanel(
         .rate_for(fiat_code)
         .map(|r| r / bsv_usd.max(0.01))
         .unwrap_or(1.0);
-    let price_label = if current_coin == MarketCoin::Bsv {
-        fx_rates
-            .format_price(fiat_code)
-            .unwrap_or_else(|| format_fiat_value(coin_usd * fiat_mult, fiat_code))
-    } else {
-        format_fiat_value(coin_usd * fiat_mult, fiat_code)
-    };
+    let price_label = fx_rates
+        .format_coin_price(current_coin, fiat_code)
+        .unwrap_or_else(|| format_fiat_value(coin_usd * fiat_mult, fiat_code));
 
     let bsv_text = format_bsv(bsv_sats);
     let bsv_amount = bsv_text.trim_end_matches(" BSV").to_string();
@@ -223,10 +219,15 @@ pub fn WhatIsBsvPanel(
                                 let held_desc = if coin == MarketCoin::Bsv {
                                     format!("{} {} · {}", bsv_amount, coin.code(), bsv_fiat_held)
                                 } else {
-                                    // No local price feed for other coins: show the held
-                                    // amount only (TS `heldIn` omits fiat without a price).
                                     match held.units(coin).filter(|u| *u > 0) {
-                                        Some(u) => format!("{} {}", format_coin_short(u, 8), coin.code()),
+                                        Some(u) => {
+                                            let amt = format_coin_short(u, coin.decimals());
+                                            if let Some(fiat) = fx_rates.format_coin_fiat(coin, u, fiat_code) {
+                                                format!("{} {} · {}", amt, coin.code(), fiat)
+                                            } else {
+                                                format!("{} {}", amt, coin.code())
+                                            }
+                                        }
                                         None => coin.code().to_string(),
                                     }
                                 };

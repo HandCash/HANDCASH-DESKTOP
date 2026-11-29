@@ -11,7 +11,10 @@ if [[ -e "$DESKTOP" ]]; then
   echo "Refusing to overwrite existing candidate launcher: $DESKTOP" >&2
   exit 1
 fi
-BIN="$ROOT/native-desktop/target/debug/handcash-aeon"
+BIN="$ROOT/native-desktop/target/release/handcash-aeon"
+if [[ ! -x "$BIN" ]]; then
+  BIN="$ROOT/native-desktop/target/debug/handcash-aeon"
+fi
 [[ -x "$BIN" ]] || { echo "Build handcash-aeon first" >&2; exit 1; }
 mkdir -m 700 "$DEST"
 install -m 755 "$BIN" "$DEST/handcash-aeon"

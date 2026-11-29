@@ -1099,13 +1099,19 @@ pub fn AuthFlow(
     // ── OnboardEntryPanel (`src/components/OnboardEntryPanel.tsx`) ──
     if !is_locked && mode == AuthFormMode::Entry {
         let tagline = AUTH_ENTRY_TAGLINES[0];
+        let app_ctx = app_machine.context();
+        let recovery_only = app_ctx.recovery_only;
+        let recovery_notice = if recovery_only { app_ctx.error.clone() } else { None };
         return rsx! {
             section {
                 class: "auth-screen",
                 "data-aeon-scope": "auth",
-                "data-aeon-state": "onboard-entry",
+                "data-aeon-state": if recovery_only { "recovery-only" } else { "onboard-entry" },
                 div { class: "auth-entry-brand", "data-aeon-part": "entry-brand",
                     BrandLogo { size: 48, show_wordmark: true }
+                }
+                if let Some(ref notice) = recovery_notice {
+                    p { class: "error auth-error", "{notice}" }
                 }
                 div { class: "auth-entry-actions", "data-aeon-part": "entry-actions",
                     button::Root {
@@ -1118,15 +1124,17 @@ pub fn AuthFlow(
                         },
                         button::Label { "Sign in" }
                     }
-                    button::Root {
-                        variant: button::ButtonVariant::Ghost,
-                        class: "btn btn-ghost auth-entry-secondary",
-                        "data-aeon-part": "create",
-                        onclick: move |_| {
-                            error_msg.set(None);
-                            auth_mode.set(AuthFormMode::Create);
-                        },
-                        button::Label { "Create new wallet" }
+                    if !recovery_only {
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost auth-entry-secondary",
+                            "data-aeon-part": "create",
+                            onclick: move |_| {
+                                error_msg.set(None);
+                                auth_mode.set(AuthFormMode::Create);
+                            },
+                            button::Label { "Create new wallet" }
+                        }
                     }
                 }
                 p { class: "auth-alt",

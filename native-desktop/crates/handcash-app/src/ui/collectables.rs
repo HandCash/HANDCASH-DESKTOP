@@ -391,18 +391,25 @@ struct IdentityShelf<'a> {
 }
 
 /// Adapt cached display metadata only; this does not read custody rows or proofs.
+/// Uses a compact art fingerprint instead of cloning full base64 data URLs for every item.
 fn read_item(item: &ItemCardRow, snap: &WalletSnapshot) -> handcash_engine::collectables::Item {
     use handcash_engine::collectables::{Item, Trait};
+    use std::hash::{Hash, Hasher};
     let meta = snap.item_meta.get(&item.outpoint);
+    let image_key = snap
+        .item_art
+        .get(&item.outpoint)
+        .map(|art| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            art.hash(&mut h);
+            format!("art:{:016x}", h.finish())
+        })
+        .unwrap_or_default();
     Item {
         outpoint: item.outpoint.clone(),
         origin: item.origin_outpoint.clone(),
         name: item.name.clone(),
-        image_url: snap
-            .item_art
-            .get(&item.outpoint)
-            .cloned()
-            .unwrap_or_default(),
+        image_url: image_key,
         issuer: item.issuer_key.clone().unwrap_or_default(),
         issuer_attested: meta.is_some_and(|m| m.issuer_attested),
         bap_id: meta.and_then(|m| m.bap_id.clone()).unwrap_or_default(),
@@ -521,7 +528,7 @@ fn group_by_identity<'a>(
                 faces: s
                     .faces
                     .iter()
-                    .map(|f| (f.outpoint.clone(), Some(f.image_url.clone())))
+                    .map(|f| (f.outpoint.clone(), snap.item_art.get(&f.outpoint).cloned()))
                     .collect(),
                 fingerprint_id: issuer
                     .profile_id
@@ -609,6 +616,13 @@ fn collect_grid_card(
                 span { class: "collection-grid-host", "aria-hidden": "true", "\u{a0}" }
             }
             div { class: "collectable-card-actions",
+                CollectSelect {
+                    class: "collect-select--inline",
+                    checked: is_selected,
+                    disabled: false,
+                    label: if is_selected { format!("Deselect {}", item.name) } else { format!("Select {}", item.name) },
+                    on_change: move |on: bool| set_outpoint_selected(selected_outpoints, &outpoint_select, on),
+                }
                 button {
                     r#type: "button",
                     class: "collectable-send-btn",
@@ -618,14 +632,6 @@ fn collect_grid_card(
                         nav_child.set(Some(NavChild::SendCollectable(outpoint_send.clone())));
                     },
                     SendIcon { size: 14 }
-                    span { class: "collectable-send-label", "Send" }
-                }
-                CollectSelect {
-                    class: "collect-select--inline",
-                    checked: is_selected,
-                    disabled: false,
-                    label: if is_selected { format!("Deselect {}", item.name) } else { format!("Select {}", item.name) },
-                    on_change: move |on: bool| set_outpoint_selected(selected_outpoints, &outpoint_select, on),
                 }
             }
         }
@@ -696,19 +702,35 @@ fn collect_list_row(
     }
 }
 
+const ITEMS_PAGE_SIZE: usize = 48;
+
+fn section_visible_count(limits: &BTreeMap<String, usize>, section_key: &str, total: usize) -> usize {
+    limits
+        .get(section_key)
+        .copied()
+        .unwrap_or(ITEMS_PAGE_SIZE)
+        .min(total)
+}
+
 /// The grid or list of items inside one shelf section (or the "No issuer" section).
 fn collect_items_list(
+    section_key: &str,
     items: &[&ItemCardRow],
     snap: &WalletSnapshot,
     grid: bool,
     selected_set: &BTreeSet<String>,
     nav_child: Signal<Option<NavChild>>,
     selected_outpoints: Signal<BTreeSet<String>>,
+    mut shelf_view: Signal<(Option<String>, BTreeMap<String, usize>)>,
 ) -> Element {
-    if grid {
+    let shown = section_visible_count(&shelf_view.read().1, section_key, items.len());
+    let remaining = items.len().saturating_sub(shown);
+    let next_limit = shown.saturating_add(ITEMS_PAGE_SIZE);
+    let more_key = section_key.to_string();
+    let list_el = if grid {
         rsx! {
             ul { class: "collection-grid collectables-grid",
-                for item in items.iter().copied() {
+                for item in items.iter().take(shown).copied() {
                     { collect_grid_card(
                         item,
                         snap.item_art.get(&item.outpoint).cloned(),
@@ -722,7 +744,7 @@ fn collect_items_list(
     } else {
         rsx! {
             ul { class: "connected-app-list collectables-list",
-                for item in items.iter().copied() {
+                for item in items.iter().take(shown).copied() {
                     { collect_list_row(
                         item,
                         snap.item_art.get(&item.outpoint).cloned(),
@@ -730,6 +752,23 @@ fn collect_items_list(
                         nav_child,
                         selected_outpoints,
                     ) }
+                }
+            }
+        }
+    };
+    rsx! {
+        {list_el}
+        if remaining > 0 {
+            div { class: "collect-load-more",
+                button {
+                    r#type: "button",
+                    class: "btn btn-ghost collect-load-more-btn",
+                    onclick: move |_| {
+                        let mut next = shelf_view.peek().clone();
+                        next.1.insert(more_key.clone(), next_limit);
+                        shelf_view.set(next);
+                    },
+                    "Show more ({remaining} remaining)"
                 }
             }
         }
@@ -756,22 +795,38 @@ pub fn InventoryPanel(
     let mut query = use_signal(String::new);
     let local_selected = use_signal(BTreeSet::<String>::new);
     let mut selected_outpoints = selected_outpoints_ext.unwrap_or(local_selected);
-    let mut open_shelf = use_signal(|| Option::<String>::None);
+    let mut shelf_view = use_signal(|| (Option::<String>::None, BTreeMap::<String, usize>::new()));
+    let last_prefetch_key =
+        use_hook(|| std::cell::RefCell::new((String::new(), 0usize, 0usize)));
     let mut last_seq = use_signal(|| dock_trigger.map(|t| t.read().seq).unwrap_or_default());
 
-    // Trigger bounded background prefetch for any items missing cached local data: art,
-    // origin/signer metadata from GorillaPool (TS `originSigners.ts`), and rate-limited peer sync.
-    if !snap.items.is_empty() {
+    // Trigger bounded background prefetch only when the snapshot changes, never on
+    // every keystroke, shelf toggle, or checkbox click.
+    let prefetch_key = (chain.clone(), snap.items.len(), snap.item_art.len());
+    if !snap.items.is_empty() && *last_prefetch_key.borrow() != prefetch_key {
+        *last_prefetch_key.borrow_mut() = prefetch_key;
         services.prefetch_missing_item_art(&chain, &snap);
         services.backfill_missing_inscription_metadata(&chain, &snap);
         services.maybe_sync_missing_identities_from_peers(&chain, &snap);
     }
 
-    // Reconcile against the held display snapshot, never against search results.
-    let held: Vec<_> = snap.items.iter().map(|i| read_item(i, &snap)).collect();
-    let kept = handcash_engine::collectables::reconcile(&selected_outpoints.peek(), &held);
-    if *selected_outpoints.peek() != kept {
-        selected_outpoints.set(kept);
+    // Reconcile against held outpoints directly without cloning item metadata.
+    {
+        let current_selected = selected_outpoints.peek();
+        if !current_selected.is_empty() {
+            let held_outpoints: std::collections::HashSet<&str> =
+                snap.items.iter().map(|i| i.outpoint.as_str()).collect();
+            let kept: BTreeSet<String> = current_selected
+                .iter()
+                .filter(|op| held_outpoints.contains(op.as_str()))
+                .cloned()
+                .collect();
+            let changed = *current_selected != kept;
+            drop(current_selected);
+            if changed {
+                selected_outpoints.set(kept);
+            }
+        }
     }
 
     let selected_set = selected_outpoints.read().clone();
@@ -831,19 +886,32 @@ pub fn InventoryPanel(
     });
 
     let q = query.read().clone();
-    let mut terms: Vec<String> = q.split(',').map(str::trim).map(ToString::to_string).collect();
+    let searching = !q.trim().is_empty();
+    let mut terms: Vec<String> = if searching {
+        q.split(',').map(str::trim).map(ToString::to_string).collect()
+    } else {
+        Vec::new()
+    };
     let draft = terms.pop().unwrap_or_default();
     terms.retain(|term| !term.is_empty());
-    let suggestions = handcash_engine::collectables::suggestions(&draft, &terms, &held, 6);
+    let suggestions = if searching {
+        let held: Vec<_> = snap.items.iter().map(|i| read_item(i, &snap)).collect();
+        handcash_engine::collectables::suggestions(&draft, &terms, &held, 6)
+    } else {
+        Vec::new()
+    };
     let cur_view = *view.read();
     let grid = cur_view == CollectionView::Grid;
-    let open_key = open_shelf.read().clone();
+    let open_key = shelf_view.read().0.clone();
 
-    let filtered: Vec<&ItemCardRow> = snap
-        .items
-        .iter()
-        .filter(|item| item_matches(item, &snap, &q))
-        .collect();
+    let filtered: Vec<&ItemCardRow> = if searching {
+        snap.items
+            .iter()
+            .filter(|item| item_matches(item, &snap, &q))
+            .collect()
+    } else {
+        snap.items.iter().collect()
+    };
     let (shelves, ungrouped) = group_by_identity(&filtered, &snap, &services, &chain);
 
     rsx! {
@@ -915,11 +983,13 @@ pub fn InventoryPanel(
                                             .iter()
                                             .filter(|item| selected_set.contains(&item.outpoint))
                                             .count();
-                                        let shelf_items: Vec<_> = shelf.items.iter().map(|i| read_item(i, &snap)).collect();
-                                        let selectable = handcash_engine::collectables::selectable(&shelf_items, &BTreeSet::new());
-                                        let selection = handcash_engine::collectables::selection_state(&selected_set, &selectable);
-                                        let all_selected = selection == "all";
-                                        let some_selected = selection == "some";
+                                        let all_selected = !shelf.items.is_empty() && shelf_selected == shelf.items.len();
+                                        let some_selected = shelf_selected > 0 && !all_selected;
+                                        let shelf_outpoints: Vec<String> = shelf
+                                            .items
+                                            .iter()
+                                            .map(|i| i.outpoint.clone())
+                                            .collect();
                                         let toggle_key = shelf.key.clone();
                                         let faces = shelf.faces.clone();
                                         let collections = &shelf.collections;
@@ -936,12 +1006,13 @@ pub fn InventoryPanel(
                                                         class: "collect-collection-trigger",
                                                         "aria-expanded": "{open}",
                                                         onclick: move |_| {
-                                                            let next = if open_shelf.peek().as_deref() == Some(toggle_key.as_str()) {
+                                                            let mut next = shelf_view.peek().clone();
+                                                            next.0 = if next.0.as_deref() == Some(toggle_key.as_str()) {
                                                                 None
                                                             } else {
                                                                 Some(toggle_key.clone())
                                                             };
-                                                            open_shelf.set(next);
+                                                            shelf_view.set(next);
                                                         },
                                                         if let Some(ref src) = shelf.avatar_url {
                                                             ArtworkImage {
@@ -994,10 +1065,19 @@ pub fn InventoryPanel(
                                                         disabled: shelf.items.is_empty(),
                                                         label: if all_selected { format!("Deselect {}", shelf.label) } else { format!("Select {}", shelf.label) },
                                                         on_change: move |_on: bool| {
-                                                            let current = selected_outpoints.peek().clone();
-                                                            let items: Vec<_> = shelf_items.iter().collect();
-                                                            let select = handcash_engine::collectables::selection_state(&current, &items) != "all";
-                                                            selected_outpoints.set(handcash_engine::collectables::toggle(&current, &items, select));
+                                                            let mut next = selected_outpoints.peek().clone();
+                                                            let all_now = !shelf_outpoints.is_empty()
+                                                                && shelf_outpoints.iter().all(|op| next.contains(op));
+                                                            if all_now {
+                                                                for op in &shelf_outpoints {
+                                                                    next.remove(op);
+                                                                }
+                                                            } else {
+                                                                for op in &shelf_outpoints {
+                                                                    next.insert(op.clone());
+                                                                }
+                                                            }
+                                                            selected_outpoints.set(next);
                                                         },
                                                     }
                                                 }
@@ -1006,7 +1086,7 @@ pub fn InventoryPanel(
                                                         for (cid, label, members) in collections.iter() {
                                                             section { class: "collect-nested-collection", key: "{cid}",
                                                                 h4 { class: "collect-section-title collect-nested-title", "{label}" }
-                                                                {collect_items_list(members, &snap, grid, &selected_set, nav_child, selected_outpoints)}
+                                                                {collect_items_list(cid, members, &snap, grid, &selected_set, nav_child, selected_outpoints, shelf_view)}
                                                             }
                                                         }
                                                         if !uncollected.is_empty() {
@@ -1014,7 +1094,7 @@ pub fn InventoryPanel(
                                                                 if !collections.is_empty() {
                                                                     h4 { class: "collect-section-title collect-nested-title", "Uncollected" }
                                                                 }
-                                                                {collect_items_list(uncollected, &snap, grid, &selected_set, nav_child, selected_outpoints)}
+                                                                {collect_items_list(&format!("{}|uncollected", shelf.key), uncollected, &snap, grid, &selected_set, nav_child, selected_outpoints, shelf_view)}
                                                             }
                                                         }
                                                     }
@@ -1028,7 +1108,7 @@ pub fn InventoryPanel(
                                 if !shelves.is_empty() {
                                     h3 { class: "collect-section-title", "No issuer" }
                                 }
-                                {collect_items_list(&ungrouped, &snap, grid, &selected_set, nav_child, selected_outpoints)}
+                                {collect_items_list("ungrouped", &ungrouped, &snap, grid, &selected_set, nav_child, selected_outpoints, shelf_view)}
                             }
                         }
                     }
@@ -1922,7 +2002,11 @@ mod burn_economics_ts_port_tests {
             basket: "1sat".into(),
             authenticity_status: "unproven".into(),
             authenticity_reason: None, verified_at_ms: None, issuer_key: None,
-            name: format!("Collectable {i}"), mime: "image/png".into(),
+            name: if i % 2 == 0 {
+                format!("Very Long Collectable Series Name That Must Not Overflow Card #{i}")
+            } else {
+                format!("Collectable {i}")
+            }, mime: "image/png".into(),
             art_blob_hash: None, sort_key: i,
         }).collect();
         let css = &*crate::css_scope::SCOPED_SHEETS;
@@ -2016,6 +2100,87 @@ mod burn_economics_ts_port_tests {
             assert!(session.dispatch_wheel(50.0, 300.0, 0.0, -10.0));
         }
         eprintln!("collectables 10 scroll frames: {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn section_pagination_caps_large_collections() {
+        let mut limits = BTreeMap::new();
+        assert_eq!(section_visible_count(&limits, "shelf:a", 500), ITEMS_PAGE_SIZE);
+        assert_eq!(section_visible_count(&limits, "shelf:a", 12), 12);
+        limits.insert("shelf:a".to_string(), ITEMS_PAGE_SIZE * 2);
+        assert_eq!(section_visible_count(&limits, "shelf:a", 500), ITEMS_PAGE_SIZE * 2);
+    }
+
+    #[cfg(feature = "aeon")]
+    #[test]
+    fn native_collectables_cards_and_actions_do_not_overlap() {
+        use aeon_native::{layout::LayoutEngine, mutations::TreeMutationWriter, tree::AeonTree};
+        let mut dom = VirtualDom::new(native_collectables_layout);
+        let mut tree = AeonTree::new();
+        dom.rebuild(&mut TreeMutationWriter::new(&mut tree));
+        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+        let mut engine = LayoutEngine::new();
+        let layout = engine.compute(&tree.nodes, tree.root, 1120.0, 760.0, &tokens);
+
+        for node in tree.nodes.iter().flatten() {
+            let class = node.attr("class").unwrap_or("");
+            assert!(!class.contains("collectable-send-label"), "grid send button must not render unclipped text label");
+            if class.contains("collection-grid-card") {
+                let card = layout.get(node.id).unwrap().abs_rect;
+                let mut select_rect = None;
+                let mut send_rect = None;
+                for other in tree.nodes.iter().flatten() {
+                    let mut p = other.parent;
+                    let mut inside = false;
+                    while let Some(id) = p {
+                        if id == node.id {
+                            inside = true;
+                            break;
+                        }
+                        p = tree.get(id).and_then(|n| n.parent);
+                    }
+                    if !inside {
+                        continue;
+                    }
+                    let oc = other.attr("class").unwrap_or("");
+                    let Some(rect) = layout.get(other.id).map(|l| l.abs_rect) else {
+                        continue;
+                    };
+                    if oc.contains("collection-grid-name") {
+                        assert!(
+                            rect.x >= card.x - 1.0 && rect.x + rect.width <= card.x + card.width + 1.0,
+                            "card name overflows card: name={rect:?}, card={card:?}"
+                        );
+                    }
+                    if oc.contains("collect-select--inline") {
+                        select_rect = Some(rect);
+                    }
+                    if oc.contains("collectable-send-btn") {
+                        send_rect = Some(rect);
+                    }
+                }
+                let sel = select_rect.expect("card must have select box");
+                let snd = send_rect.expect("card must have send button");
+                assert!(
+                    sel.x + sel.width <= snd.x + 0.5,
+                    "card select and send buttons overlap: select={sel:?}, send={snd:?}"
+                );
+            }
+        }
+
+        let mut cards: Vec<_> = tree.nodes.iter().flatten()
+            .filter(|n| n.attr("class").unwrap_or("").contains("collection-grid-card"))
+            .map(|n| layout.get(n.id).unwrap().abs_rect)
+            .collect();
+        cards.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+        for pair in cards.windows(2) {
+            if (pair[0].y - pair[1].y).abs() < 1.0 {
+                assert!(
+                    pair[0].x + pair[0].width <= pair[1].x + 0.5,
+                    "adjacent grid cards overlap: left={:?}, right={:?}", pair[0], pair[1]
+                );
+            }
+        }
     }
 
     #[test]
