@@ -93,13 +93,12 @@ describe('HandCash Recovery section', () => {
     expect(text(render())).toMatch(/24-word recovery phrase This wallet has no phrase/)
   })
 
-  it('omits unavailable recovery methods and promotional copy, but keeps their code', () => {
+  it('omits unavailable recovery methods and promotional copy', () => {
     const html = render()
     expect(html).not.toContain('recovery-enclave')
     expect(text(html)).not.toContain('coming.')
     expect(html).not.toMatch(/recovery-google|recovery-email|Continue with Google|Google/)
     const source = fs.readFileSync(path.join(__dirname, 'HandCashRecoveryPanel.tsx'), 'utf8')
     expect(source).not.toContain('GoogleEmailRecoveryMethods')
-    expect(fs.existsSync(path.join(__dirname, 'GoogleEmailRecoveryMethods.tsx'))).toBe(true)
   })
 })

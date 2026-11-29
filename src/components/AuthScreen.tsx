@@ -72,24 +72,21 @@ import { OnboardProtectPanel } from './OnboardProtectPanel'
 import { OnboardAcceptPanel } from './OnboardAcceptPanel'
 import { OnboardFiatPanel } from './OnboardFiatPanel'
 import { HistoryRecoveryPanel } from './HistoryRecoveryPanel'
-import { GoogleLoginPanel, type GoogleRecoveredVault } from './GoogleLoginPanel'
 import { DeviceSignInPanel, type ApprovedVault } from './DeviceSignInPanel'
 import { OnboardEntryPanel } from './OnboardEntryPanel'
 import {
   EXISTING_WALLET_MODE,
   OTHER_SIGNIN_MODE,
   RESTORE_METHODS,
-  formModeAfterGoogle,
   initialFormMode,
   isRestoreMethod,
   type FormMode,
 } from './auth/authModes'
 import { armCloudMigrationIntent, cancelCloudMigrationIntent } from '../wallet/cloudMigrationIntent'
 import { toastError } from '../wallet/toast'
-import { setEmailRecoveryEnrollment } from '../wallet/brc250/store'
+import { setLegacyGoogleEnrollment } from '../wallet/legacyGoogleRecovery'
 import { setSigninEmail } from '../wallet/deviceSignin'
 import {
-  writeVaultAccounts,
   type VaultAccountStore,
 } from '../wallet/vaultAccounts'
 import { markMasterKeyBackupConfirmed } from '../wallet/backupStatus'
@@ -749,34 +746,20 @@ export function AuthScreen({
   }
 
   /**
-   * Install a vault master that arrived whole: from a signed-in device that
-   * approved this one (sign-in), or from Google recovery (hidden).
+   * Install a vault master that arrived whole from a signed-in device that
+   * approved this one (sign-in).
    */
   const installReceivedVault = async (
-    recovered:
-      | GoogleRecoveredVault
-      | (ApprovedVault & { recoveryKind: 'approved-device' }),
+    recovered: ApprovedVault & { recoveryKind: 'approved-device' },
   ) => {
-    const joined = recovered.recoveryKind === 'approved-device'
-    send(
-      joined
-        ? {
-            type: 'START',
-            factor: 'approved',
-            progress: {
-              title: 'Signing in',
-              lede: 'Installing the wallet your other device approved.',
-            },
-          }
-        : {
-            type: 'START',
-            factor: 'restore',
-            progress: {
-              title: 'Restoring your vault',
-              lede: 'Installing the approved vault and its recovery settings.',
-            },
-          },
-    )
+    send({
+      type: 'START',
+      factor: 'approved',
+      progress: {
+        title: 'Signing in',
+        lede: 'Installing the wallet your other device approved.',
+      },
+    })
     try {
       const wrapPassword = generateWrapSecret()
       setOpenUnlockSecret(wrapPassword)
@@ -786,30 +769,22 @@ export function AuthScreen({
         chain,
         password: wrapPassword,
       })
-      if (recovered.enrollment) setEmailRecoveryEnrollment(recovered.enrollment)
+      if (recovered.enrollment) setLegacyGoogleEnrollment(recovered.enrollment)
       if ('signinEmail' in recovered && recovered.signinEmail) setSigninEmail(recovered.signinEmail)
       const accounts = recovered.accounts as VaultAccountStore | undefined
-      if (joined) {
-        installApproverAccounts(unlocked.master, accounts)
-      } else if (
-        accounts?.version === 1 &&
-        typeof accounts.masterIdentityKey === 'string' &&
-        Array.isArray(accounts.accounts)
-      ) {
-        writeVaultAccounts(accounts)
-      }
+      installApproverAccounts(unlocked.master, accounts)
       await finishCreated(
         unlocked,
         wrapPassword,
-        joined ? 'joined' : 'restore',
-        joined ? 'keep' : 'replace',
+        'joined',
+        'keep',
       )
       if ('acknowledge' in recovered) await recovered.acknowledge()
     } catch (restoreError) {
       if ('fail' in recovered) recovered.fail()
       const message =
         errorText(restoreError)
-      console.warn(`[sign-in] install failed (${joined ? 'joined' : 'restore'}): ${message}`)
+      console.warn(`[sign-in] install failed (joined): ${message}`)
       send({ type: 'FAIL', error: message })
       onFail(message)
     }
@@ -923,18 +898,6 @@ export function AuthScreen({
           onOtherWays={() => setFormMode(OTHER_SIGNIN_MODE)}
           onRecovery={() => setFormMode('phrase')}
           onCancel={() => setFormMode(initialFormMode({ mode, recoveryOnly }))}
-        />
-      </section>
-    )
-  }
-
-  // Nothing opens Google recovery while it is hidden; the panel stays for its return.
-  if (formMode === 'google' && !preparing) {
-    return (
-      <section className="auth-screen" data-aeon-scope="auth" data-aeon-state="google">
-        <GoogleLoginPanel
-          onRecovered={(recovered) => void installReceivedVault(recovered)}
-          onCancel={() => setFormMode(formModeAfterGoogle({ mode, recoveryOnly }))}
         />
       </section>
     )

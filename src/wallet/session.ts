@@ -309,9 +309,6 @@ export function clearActiveWallet(): void {
   void import('./rustEngineBridge').then(({ lockRustEngine }) => lockRustEngine())
   void import('./vaultAccountHolding').then(({ stopHoldingWatch }) => stopHoldingWatch())
   void import('./accountMove').then(({ stopHoldingService }) => stopHoldingService())
-  void import('./brc250/deviceService').then(({ stopBrc250DeviceService }) =>
-    stopBrc250DeviceService(true),
-  )
   void import('./deviceSignin/service').then(({ stopDeviceSigninService }) =>
     stopDeviceSigninService(true),
   )
@@ -534,9 +531,6 @@ async function selectWallet(wallet: ActiveWallet, preloadActivity = true): Promi
   )
   // A newly selected account was not served before now: its first spend checks it.
   void import('./accountMove').then(({ startHoldingService }) => startHoldingService())
-  void import('./brc250/deviceService').then(({ startBrc250DeviceService }) =>
-    startBrc250DeviceService(),
-  )
   void import('./deviceSignin/service').then(({ startDeviceSigninService }) =>
     startDeviceSigninService(),
   )

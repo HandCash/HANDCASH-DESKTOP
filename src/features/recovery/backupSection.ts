@@ -2,7 +2,11 @@ import type { AddedDevice } from '../../wallet/addedDevices'
 import type { BackupFormat } from '../../wallet/backupFormats'
 import { BRC140_DEFAULT_THRESHOLD, BRC140_DEFAULT_TOTAL } from '../../wallet/brc140Backup'
 import type { SigninDevice } from '../../wallet/deviceSignin/api'
-import type { RecoveryMethodStatus } from './recoveryMethods'
+
+export type RecoveryMethodStatus = {
+  text: string
+  tone: 'ok' | 'warn' | 'muted'
+}
 
 export type DeviceRemoval = { kind: 'relay'; deviceId: string } | { kind: 'added'; id: string }
 
