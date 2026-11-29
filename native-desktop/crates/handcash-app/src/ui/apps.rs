@@ -571,6 +571,8 @@ pub fn AppDetailsPanel(
 
     let title = app_title(&app);
     let incoming_allowed = app.accept_incoming_funds.unwrap_or(false);
+    let incoming_origin = app.origin.clone();
+    let svc_incoming = Arc::clone(&services);
     let launch_label = format!("Launch {title}");
     let launch_origin = app.origin.clone();
     let revoke_origin = app.origin.clone();
@@ -618,6 +620,20 @@ pub fn AppDetailsPanel(
                             r#type: "button",
                             class: "permission-chip",
                             title: "Receive funds sent to this wallet without prompting each time.",
+                            onclick: move |_| {
+                                match svc_incoming.set_connected_app_accept_incoming(&incoming_origin, false) {
+                                    Ok(()) => toast.set(Some(ToastNotice {
+                                        title: "Receive approval required".into(),
+                                        body: None,
+                                        tone: "success",
+                                    })),
+                                    Err(e) => toast.set(Some(ToastNotice {
+                                        title: "Update failed".into(),
+                                        body: Some(e),
+                                        tone: "error",
+                                    })),
+                                }
+                            },
                             ScopeIcon { scope_id: "receive".to_string(), size: 13 }
                             "Receive automatically"
                         }

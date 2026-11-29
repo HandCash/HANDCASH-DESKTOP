@@ -1860,11 +1860,49 @@ impl AppServices {
         list
     }
 
+    pub fn save_connected_app(&self, record: ConnectedAppRecord) -> Result<(), String> {
+        let scoped = self.connected_apps_storage_key();
+        let mut list = self.list_connected_apps();
+        let norm = crate::brc100_native::normalize_origin_host(&record.origin);
+        list.retain(|a| crate::brc100_native::normalize_origin_host(&a.origin) != norm);
+        list.insert(0, record);
+        let json = serde_json::to_string(&list).map_err(|e| e.to_string())?;
+        if !self.durable.set(&scoped, &json, false) {
+            return Err("Failed to save connected apps.".into());
+        }
+        self.notify_snapshot_changed();
+        Ok(())
+    }
+
+    pub fn set_connected_app_accept_incoming(&self, origin: &str, enabled: bool) -> Result<(), String> {
+        let scoped = self.connected_apps_storage_key();
+        let mut list = self.list_connected_apps();
+        let norm = crate::brc100_native::normalize_origin_host(origin);
+        let mut updated = false;
+        for app in list.iter_mut() {
+            if crate::brc100_native::normalize_origin_host(&app.origin) == norm {
+                app.accept_incoming_funds = Some(enabled);
+                updated = true;
+            }
+        }
+        if !updated {
+            return Err("App not found.".into());
+        }
+        let json = serde_json::to_string(&list).map_err(|e| e.to_string())?;
+        if !self.durable.set(&scoped, &json, false) {
+            return Err("Failed to save connected apps.".into());
+        }
+        self.notify_snapshot_changed();
+        Ok(())
+    }
+
     pub fn revoke_connected_app(&self, origin: &str) -> Result<(), String> {
         let scoped = self.connected_apps_storage_key();
         let mut list = self.list_connected_apps();
+        let norm = crate::brc100_native::normalize_origin_host(origin);
         let before = list.len();
-        list.retain(|a| a.origin != origin);
+        list.retain(|a| crate::brc100_native::normalize_origin_host(&a.origin) != norm);
+        crate::brc100_native::revoke_session_grant(origin);
         if list.len() == before {
             return Err("App not found.".into());
         }
@@ -1872,6 +1910,7 @@ impl AppServices {
         if !self.durable.set(&scoped, &json, false) {
             return Err("Failed to save connected apps.".into());
         }
+        self.notify_snapshot_changed();
         Ok(())
     }
 
@@ -2902,6 +2941,7 @@ impl AppServices {
         }
         self.last_peer_identity_sync_ms
             .store(0, std::sync::atomic::Ordering::Relaxed);
+        crate::brc100_native::cancel_all_pending_permissions();
         self.notify_snapshot_changed();
     }
 

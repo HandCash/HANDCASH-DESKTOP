@@ -1705,7 +1705,9 @@ html, body {{
   display: flex;
   align-items: center;
   flex-shrink: 0;
+  box-sizing: border-box;
   padding: 2px;
+  overflow: hidden;
 }}
 .collect-facepile-face {{
   position: relative;
@@ -1898,6 +1900,63 @@ html, body {{
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}}
+.app-shell {{
+  position: relative;
+}}
+[data-aeon-scope="connect-permission"][data-aeon-state="pending"],
+[data-aeon-scope="action-permission"][data-aeon-state="pending"],
+[data-aeon-scope="action-permission"][data-aeon-state="review-pending"] {{
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 1100;
+}}
+.permission-backdrop {{
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 1100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  box-sizing: border-box;
+  background: rgba(0, 0, 0, 0.82);
+}}
+.permission-modal {{
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 460px;
+  max-width: 100%;
+  max-height: 680px;
+  padding: 20px;
+  border-radius: var(--hc-radius);
+  background: var(--hc-surface-raised);
+  border: 1px solid color-mix(in srgb, var(--hc-accent) 35%, var(--hc-border));
+  color: var(--hc-text);
+  overflow-y: auto;
+}}
+.permission-request-panel--column {{
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}}
+.permission-request-actions {{
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 8px;
 }}
 {shell_gradients}
 "#,

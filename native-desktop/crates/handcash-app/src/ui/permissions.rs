@@ -689,6 +689,7 @@ pub fn PermissionRequestPanel(
     pending: PendingPromptView,
     #[props(default = "nav".to_string())] placement: String,
     #[props(default = true)] signing_gated: bool,
+    #[props(default)] on_duration_change: Option<EventHandler<String>>,
     #[props(default)] on_allow: Option<Callback<Option<AutoPayChoice>, bool>>,
     #[props(default)] on_deny: Option<Callback<(), bool>>,
 ) -> Element {
@@ -785,7 +786,12 @@ pub fn PermissionRequestPanel(
                 GrantDurationPicker {
                     pending_id: pending.id,
                     grant_duration: duration.read().clone(),
-                    on_change: move |next| duration.set(next),
+                    on_change: move |next: String| {
+                        duration.set(next.clone());
+                        if let Some(cb) = on_duration_change {
+                            cb.call(next);
+                        }
+                    },
                 }
                 AutoPayControls {
                     app_name: pending.app_name.clone(),
@@ -860,6 +866,7 @@ pub fn PermissionRequestPanel(
 #[component]
 pub fn ConnectPermissionDialog(
     #[props(default)] pending: Option<PendingPromptView>,
+    #[props(default)] on_duration_change: Option<EventHandler<String>>,
     #[props(default)] on_allow: Option<Callback<Option<AutoPayChoice>, bool>>,
     #[props(default)] on_deny: Option<Callback<(), bool>>,
 ) -> Element {
@@ -877,6 +884,7 @@ pub fn ConnectPermissionDialog(
                             pending: p,
                             placement: "inline".to_string(),
                             signing_gated: false,
+                            on_duration_change,
                             on_allow,
                             on_deny,
                         }

@@ -305,18 +305,42 @@ fn AssetIssuers(views: Vec<IssuerView>) -> Element {
 
 const FACE_LIMIT: usize = 4;
 
+/// Exact width (px) for `n` overlapped 36px faces (20px overlap = 16px step + 4px padding).
+pub(crate) fn facepile_width_px(face_count: usize) -> usize {
+    let n = face_count.min(FACE_LIMIT);
+    if n == 0 {
+        0
+    } else {
+        36 + (n - 1) * 16 + 4
+    }
+}
+
 /// 1:1 port of `src/components/CollectFacepile.tsx`.
 #[component]
 fn CollectFacepile(faces: Vec<(String, Option<String>)>) -> Element {
+    let limited: Vec<(String, Option<String>)> = faces.into_iter().take(FACE_LIMIT).collect();
+    let deck_w = facepile_width_px(limited.len());
+    let deck_style = format!(
+        "width: {deck_w}px; min-width: {deck_w}px; max-width: {deck_w}px; height: 40px;"
+    );
     rsx! {
-        span { class: "collect-facepile", "aria-hidden": "true",
-            for (outpoint, image) in faces.into_iter().take(FACE_LIMIT) {
-                span { key: "{outpoint}", class: "collect-facepile-face",
-                    if let Some(src) = image {
-                        ArtworkImage { src, width: 36, height: 36 }
+        span { class: "collect-facepile", style: "{deck_style}", "aria-hidden": "true",
+            for (idx, (outpoint, image)) in limited.into_iter().enumerate() {
+                {
+                    let face_style = if idx == 0 {
+                        format!("margin-left: 0px; z-index: {};", FACE_LIMIT - idx)
                     } else {
-                        span { class: "collectable-media-fallback", "aria-hidden": "true",
-                            CollectablesIcon { size: 16 }
+                        format!("margin-left: -20px; z-index: {};", FACE_LIMIT - idx)
+                    };
+                    rsx! {
+                        span { key: "{outpoint}", class: "collect-facepile-face", style: "{face_style}",
+                            if let Some(src) = image {
+                                ArtworkImage { src, width: 36, height: 36 }
+                            } else {
+                                span { class: "collectable-media-fallback", "aria-hidden": "true",
+                                    CollectablesIcon { size: 16 }
+                                }
+                            }
                         }
                     }
                 }
@@ -2181,6 +2205,135 @@ mod burn_economics_ts_port_tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "aeon")]
+    #[test]
+    fn native_facepiles_do_not_overlap_folder_text_and_permission_modal_is_visible() {
+        use aeon_native::{layout::LayoutEngine, mutations::TreeMutationWriter, tree::AeonTree};
+        fn facepile_and_modal_scene() -> Element {
+            let css = &*crate::css_scope::SCOPED_SHEETS;
+            let theme = crate::theme::build_theme_override_css(&crate::theme::ResolvedTheme::dark_handcash());
+            let modal = crate::ui::permissions::PendingPromptView {
+                id: 1,
+                kind: "connect".into(),
+                origin: "https://market.handcash.io".into(),
+                app_name: "market.handcash.io".into(),
+                method: "waitForAuthentication".into(),
+                title: "Connect to market.handcash.io".into(),
+                summary: "market.handcash.io wants to connect to this wallet.".into(),
+                details: vec![],
+                grant_duration: "month".into(),
+                amount_primary: None,
+                amount_secondary: None,
+                item_outpoint: None,
+                token_id: None,
+                item_name: None,
+                item_image_url: None,
+                preview_kind: None,
+                monthly_cap: None,
+                signing_required: false,
+            };
+            rsx! {
+                style { "{css}" }
+                style { "{theme}" }
+                div { class: "hc-root", "data-hc": "", "data-aeon-mode": "dark",
+                    div { class: "app-shell", style: "width: 1120px; height: 760px;",
+                        div { class: "collect-collections", style: "width: 720px;",
+                            for count in 1..=4usize {
+                                {
+                                    let faces: Vec<(String, Option<String>)> = (0..count)
+                                        .map(|i| (format!("out:{count}:{i}"), None))
+                                        .collect();
+                                    rsx! {
+                                        section { class: "collect-collection", key: "{count}",
+                                            div { class: "collect-collection-head",
+                                                button { class: "collect-collection-trigger",
+                                                    CollectFacepile { faces }
+                                                    span { class: "collect-collection-body",
+                                                        strong { class: "collect-collection-name",
+                                                            span { class: "collect-collection-name-text", "Folder With {count} Items" }
+                                                        }
+                                                        span { class: "collect-collection-meta", "{count} items" }
+                                                    }
+                                                    span { class: "collect-collection-indicator", "⌄" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        crate::ui::permissions::ConnectPermissionDialog { pending: Some(modal) }
+                    }
+                }
+            }
+        }
+
+        let mut dom = VirtualDom::new(facepile_and_modal_scene);
+        let mut tree = AeonTree::new();
+        dom.rebuild(&mut TreeMutationWriter::new(&mut tree));
+        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+        let mut engine = LayoutEngine::new();
+        let layout = engine.compute(&tree.nodes, tree.root, 1120.0, 760.0, &tokens);
+
+        let triggers: Vec<_> = tree.nodes.iter().flatten()
+            .filter(|n| n.attr("class") == Some("collect-collection-trigger"))
+            .collect();
+        assert_eq!(triggers.len(), 4);
+        for trigger in triggers {
+            let mut facepile_rect = None;
+            let mut body_rect = None;
+            let mut face_rects = Vec::new();
+            for other in tree.nodes.iter().flatten() {
+                let mut p = other.parent;
+                let mut inside = false;
+                while let Some(id) = p {
+                    if id == trigger.id {
+                        inside = true;
+                        break;
+                    }
+                    p = tree.get(id).and_then(|n| n.parent);
+                }
+                if !inside { continue; }
+                let cls = other.attr("class").unwrap_or("");
+                let Some(rect) = layout.get(other.id).map(|l| l.abs_rect) else { continue; };
+                if cls == "collect-facepile" {
+                    facepile_rect = Some(rect);
+                } else if cls == "collect-facepile-face" {
+                    face_rects.push(rect);
+                } else if cls == "collect-collection-body" {
+                    body_rect = Some(rect);
+                }
+            }
+            let fp = facepile_rect.expect("trigger must contain facepile");
+            let body = body_rect.expect("trigger must contain folder body");
+            assert!(!face_rects.is_empty(), "facepile must contain faces");
+            assert!(
+                fp.x + fp.width <= body.x + 0.5,
+                "facepile overlaps folder text: facepile={fp:?}, body={body:?}"
+            );
+            for fr in face_rects {
+                assert!(
+                    fr.x + fr.width <= body.x + 0.5,
+                    "facepile face overlaps folder text: face={fr:?}, body={body:?}"
+                );
+            }
+        }
+
+        // Verify permission backdrop + modal are visible inside the 1120x760 viewport.
+        let backdrop = tree.nodes.iter().flatten()
+            .find(|n| n.attr("class").unwrap_or("").contains("permission-backdrop"))
+            .and_then(|n| layout.get(n.id).map(|l| l.abs_rect))
+            .expect("permission backdrop must render");
+        let modal_rect = tree.nodes.iter().flatten()
+            .find(|n| n.attr("class").unwrap_or("").contains("permission-modal"))
+            .and_then(|n| layout.get(n.id).map(|l| l.abs_rect))
+            .expect("permission modal must render");
+        assert!(backdrop.width >= 1100.0 && backdrop.height >= 700.0, "backdrop must cover viewport: {backdrop:?}");
+        assert!(modal_rect.width >= 300.0 && modal_rect.height >= 150.0, "modal must have visible size: {modal_rect:?}");
+        assert!(modal_rect.x >= 0.0 && modal_rect.y >= 0.0 && modal_rect.y + modal_rect.height <= 760.5,
+            "modal must sit inside viewport: {modal_rect:?}");
     }
 
     #[test]

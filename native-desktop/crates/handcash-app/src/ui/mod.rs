@@ -469,6 +469,8 @@ pub fn HandCashApp() -> Element {
                     let upd = services.updater.status();
                     let upd_phase = upd.get("phase").and_then(|v| v.as_str()).unwrap_or("idle").to_string();
                     let upd_ver = upd.get("availableVersion").and_then(|v| v.as_str()).map(ToString::to_string);
+                    // Subscribe HandCashApp to snapshot updates so subscribe_permissions() re-renders modals.
+                    let _ = snapshot.read();
                     let pending_perm = crate::brc100_native::current_pending_permission();
                     let signing_enabled = crate::native_services::is_native_signing_enabled();
                     rsx! {
@@ -479,6 +481,9 @@ pub fn HandCashApp() -> Element {
                                     rsx! {
                                     permissions::ConnectPermissionDialog {
                                         pending: Some(view),
+                                        on_duration_change: Some(EventHandler::new(move |dur| {
+                                            crate::brc100_native::set_pending_grant_duration(request_id, dur);
+                                        })),
                                         on_allow: Some(Callback::new(move |_| {
                                             crate::brc100_native::resolve_pending_permission(request_id, true)
                                         })),

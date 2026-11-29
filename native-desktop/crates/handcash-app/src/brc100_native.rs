@@ -80,7 +80,7 @@ pub fn handle_brc100_request(
     body_str: &str,
 ) -> BridgeReply {
     let endpoint = path.split('?').next().unwrap_or(path).trim_matches('/');
-    if matches!(endpoint, "getVersion" | "getNetwork" | "getHeight" | "getHeaderForHeight") {
+    if matches!(endpoint, "getVersion" | "getNetwork" | "getHeight" | "getHeaderForHeight" | "health") {
         return dispatch_brc100_request(services, http_method, path, headers, body_str);
     }
     let origin = match request_origin(headers) {
@@ -93,41 +93,183 @@ pub fn handle_brc100_request(
         }
         return err_reply(401, "WALLET_LOCKED", "Unlock HandCash first.");
     };
-    // Consent is deliberately session-only and account/generation scoped.
-    let grant = format!("{:p}:{}:{}:{}:{}", services, owner.identity_key, owner.account_id, owner.generation, origin);
-    let connected = connection_grants().lock().unwrap_or_else(|e| e.into_inner()).contains(&grant);
+    let origin_host = normalize_origin_host(&origin);
+    let session_grant_key = format!(
+        "{:p}:{}:{}:{}:{}",
+        services, owner.identity_key, owner.account_id, owner.generation, origin_host
+    );
+    let persisted_app = services
+        .list_connected_apps()
+        .into_iter()
+        .find(|a| normalize_origin_host(&a.origin) == origin_host);
+    let connected = persisted_app.is_some()
+        || connection_grants()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&session_grant_key);
     if endpoint == "isAuthenticated" {
         return json_reply(200, json!({ "authenticated": connected }));
     }
+    let body_val: Value = if body_str.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(body_str).unwrap_or_else(|_| json!({}))
+    };
     if !connected {
-        if !request_consent(&origin, "waitForAuthentication", false) {
+        let outcome = request_consent(services, &origin, "waitForAuthentication", &body_val, false);
+        if !outcome.approved {
             return err_reply(403, "PERMISSION_DENIED", "Connection was not approved.");
         }
-        connection_grants().lock().unwrap_or_else(|e| e.into_inner()).insert(grant);
+        // Never persist or grant a late approval onto a different account/session.
+        if !services.current_session_summary().is_some_and(|now| {
+            now.identity_key == owner.identity_key
+                && now.account_id == owner.account_id
+                && now.generation == owner.generation
+        }) {
+            return err_reply(403, "SESSION_CHANGED", "Wallet session changed during approval.");
+        }
+        let duration = outcome.grant_duration.as_deref().unwrap_or("month");
+        if duration == "session" {
+            connection_grants()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(session_grant_key);
+        } else {
+            let now = crate::state::now_ms();
+            let record = crate::state::ConnectedAppRecord {
+                origin: origin.clone(),
+                name: app_display_name(&origin),
+                connected_at: now,
+                accept_incoming_funds: Some(true),
+                expires_at: grant_expiry_ms(duration, now),
+            };
+            let _ = services.save_connected_app(record);
+            connection_grants()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(session_grant_key);
+        }
     }
-    if sensitive_method(endpoint) && !request_consent(&origin, endpoint, true) {
-        return err_reply(403, "PERMISSION_DENIED", "Action was not approved.");
+    let auto_accept_receive = endpoint == "internalizeAction"
+        && services
+            .list_connected_apps()
+            .into_iter()
+            .find(|a| normalize_origin_host(&a.origin) == origin_host)
+            .and_then(|a| a.accept_incoming_funds)
+            .unwrap_or(true);
+    if sensitive_method(endpoint) && !auto_accept_receive {
+        let outcome = request_consent(services, &origin, endpoint, &body_val, true);
+        if !outcome.approved {
+            return err_reply(403, "PERMISSION_DENIED", "Action was not approved.");
+        }
     }
     // Never apply a late approval to another account or a newly unlocked session.
-    if !services.current_session_summary().is_some_and(|now|
-        now.identity_key == owner.identity_key && now.account_id == owner.account_id && now.generation == owner.generation)
-    {
+    if !services.current_session_summary().is_some_and(|now| {
+        now.identity_key == owner.identity_key
+            && now.account_id == owner.account_id
+            && now.generation == owner.generation
+    }) {
         return err_reply(403, "SESSION_CHANGED", "Wallet session changed during approval.");
     }
     dispatch_brc100_request(services, http_method, path, headers, body_str)
 }
 
+/// Normalize an origin URL or bare host to a lowercase host[:port] key (1:1 with `normalizeAppHost`).
+pub fn normalize_origin_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(url) = reqwest::Url::parse(trimmed) {
+        if let Some(host) = url.host_str() {
+            let h = host.to_ascii_lowercase();
+            return match url.port() {
+                Some(p) => format!("{h}:{p}"),
+                None => h,
+            };
+        }
+    }
+    trimmed
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+}
+
+fn app_display_name(origin: &str) -> String {
+    let host = normalize_origin_host(origin);
+    host.strip_prefix("www.").unwrap_or(&host).to_string()
+}
+
+fn plaintext_host_allowed(hostname: &str) -> bool {
+    let host = hostname.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") || host == "::1" || host.ends_with(".local") {
+        return true;
+    }
+    let parts: Vec<u8> = host.split('.').filter_map(|p| p.parse::<u8>().ok()).collect();
+    if parts.len() != 4 {
+        return false;
+    }
+    let (a, b) = (parts[0], parts[1]);
+    a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b)) || (a == 169 && b == 254)
+}
+
+fn grant_expiry_ms(duration: &str, now_ms: i64) -> Option<i64> {
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    match duration {
+        "day" | "1d" => Some(now_ms.saturating_add(DAY_MS)),
+        "week" | "7d" => Some(now_ms.saturating_add(7 * DAY_MS)),
+        "month" | "30d" => Some(now_ms.saturating_add(30 * DAY_MS)),
+        "forever" | "open" => None,
+        _ => Some(now_ms.saturating_add(30 * DAY_MS)),
+    }
+}
+
+/// 1:1 with `resolveBridgeCaller` in `src/wallet/bridgeOrigin.ts`.
 fn request_origin(headers: &HashMap<String, String>) -> Option<String> {
-    let header = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v);
-    // An invalid browser Origin must never fall back to a claimed originator.
-    let raw = header("origin").or_else(|| header("originator"))?;
-    let url = reqwest::Url::parse(raw).ok()?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none()
-        || !url.username().is_empty() || url.password().is_some()
-        || url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+    };
+    // Browser Origin wins over self-declared Originator; an invalid Origin never falls back.
+    if let Some(raw_origin) = header("origin") {
+        if raw_origin.eq_ignore_ascii_case("null") {
+            return None;
+        }
+        let url = reqwest::Url::parse(raw_origin).ok()?;
+        let host = url.host_str()?;
+        if !url.username().is_empty() || url.password().is_some()
+            || url.path() != "/" || url.query().is_some() || url.fragment().is_some()
+        {
+            return None;
+        }
+        return match url.scheme() {
+            "https" => Some(url.origin().ascii_serialization()),
+            "http" if plaintext_host_allowed(host) => Some(url.origin().ascii_serialization()),
+            "chrome-extension" | "moz-extension" | "safari-web-extension" => {
+                Some(format!("{}://{host}", url.scheme()))
+            }
+            _ => None,
+        };
+    }
+    let raw_originator = header("originator")?;
+    let candidate = if raw_originator.contains("://") {
+        raw_originator.to_string()
+    } else {
+        format!("https://{raw_originator}")
+    };
+    let url = reqwest::Url::parse(&candidate).ok()?;
+    let host = url.host_str()?;
+    if !url.username().is_empty() || url.password().is_some() {
         return None;
     }
-    Some(url.origin().ascii_serialization())
+    match url.scheme() {
+        "https" => Some(url.origin().ascii_serialization()),
+        "http" if plaintext_host_allowed(host) => Some(url.origin().ascii_serialization()),
+        _ => None,
+    }
 }
 
 fn sensitive_method(method: &str) -> bool {
@@ -140,6 +282,17 @@ fn sensitive_method(method: &str) -> bool {
 fn connection_grants() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
     static GRANTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
     GRANTS.get_or_init(Default::default)
+}
+
+/// Immediately clear any in-memory session grant for `origin` when disconnected.
+pub fn revoke_session_grant(origin: &str) {
+    let needle = format!(":{} ", normalize_origin_host(origin));
+    let suffix = format!(":{}", normalize_origin_host(origin));
+    let _ = needle;
+    connection_grants()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|k| !k.ends_with(&suffix));
 }
 
 fn dispatch_brc100_request(
@@ -165,6 +318,9 @@ fn dispatch_brc100_request(
     };
 
     match endpoint.as_str() {
+        "health" => {
+            return json_reply(200, json!({ "ok": true, "version": APP_VERSION }));
+        }
         "getVersion" => {
             return json_reply(200, json!({ "version": APP_VERSION }));
         }
@@ -819,20 +975,89 @@ pub fn subscribe_permissions() -> tokio::sync::watch::Receiver<u64> {
     permission_updates().subscribe()
 }
 
-type Decision = Option<(u64, std::sync::mpsc::Sender<bool>)>;
-fn pending_decision() -> &'static std::sync::Mutex<Decision> {
-    static DECISION: std::sync::OnceLock<std::sync::Mutex<Decision>> = std::sync::OnceLock::new();
-    DECISION.get_or_init(Default::default)
+#[derive(Clone, Debug)]
+struct ConsentOutcome {
+    approved: bool,
+    grant_duration: Option<String>,
+}
+
+struct QueuedPrompt {
+    id: u64,
+    origin_host: String,
+    is_action: bool,
+    modal: PendingPermissionModal,
+    waiters: Vec<std::sync::mpsc::Sender<ConsentOutcome>>,
+}
+
+#[derive(Default)]
+struct PermissionQueueState {
+    current: Option<QueuedPrompt>,
+    queue: std::collections::VecDeque<QueuedPrompt>,
+}
+
+fn permission_queue() -> &'static std::sync::Mutex<PermissionQueueState> {
+    static QUEUE: std::sync::OnceLock<std::sync::Mutex<PermissionQueueState>> =
+        std::sync::OnceLock::new();
+    QUEUE.get_or_init(Default::default)
+}
+
+fn pump_permission_queue_locked(state: &mut PermissionQueueState) {
+    if state.current.is_none() {
+        state.current = state.queue.pop_front();
+    }
+    let modal = state.current.as_ref().map(|q| q.modal.clone());
+    set_pending_permission(modal);
+}
+
+pub fn set_pending_grant_duration(id: u64, duration: String) {
+    let mut state = permission_queue().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cur) = state.current.as_mut() {
+        if cur.id == id {
+            if let PendingPermissionModal::Connect(ref mut view) = cur.modal {
+                view.grant_duration = duration;
+                let updated = Some(cur.modal.clone());
+                set_pending_permission(updated);
+            }
+        }
+    }
 }
 
 pub fn resolve_pending_permission(id: u64, approved: bool) -> bool {
-    let mut decision = pending_decision().lock().unwrap_or_else(|e| e.into_inner());
-    if !decision.as_ref().is_some_and(|(pending_id, _)| *pending_id == id) {
+    let mut state = permission_queue().lock().unwrap_or_else(|e| e.into_inner());
+    if !state.current.as_ref().is_some_and(|cur| cur.id == id) {
         return false;
     }
-    let (_, tx) = decision.take().unwrap();
+    let cur = state.current.take().unwrap();
+    let grant_duration = match &cur.modal {
+        PendingPermissionModal::Connect(v) => Some(v.grant_duration.clone()),
+        PendingPermissionModal::Action(_) => None,
+    };
+    let outcome = ConsentOutcome { approved, grant_duration };
+    let mut delivered = false;
+    for tx in cur.waiters {
+        if tx.send(outcome.clone()).is_ok() {
+            delivered = true;
+        }
+    }
+    pump_permission_queue_locked(&mut state);
+    delivered
+}
+
+pub fn cancel_all_pending_permissions() {
+    let mut state = permission_queue().lock().unwrap_or_else(|e| e.into_inner());
+    let denied = ConsentOutcome { approved: false, grant_duration: None };
+    if let Some(cur) = state.current.take() {
+        for tx in cur.waiters {
+            let _ = tx.send(denied.clone());
+        }
+    }
+    while let Some(item) = state.queue.pop_front() {
+        for tx in item.waiters {
+            let _ = tx.send(denied.clone());
+        }
+    }
     set_pending_permission(None);
-    tx.send(approved).is_ok()
+    connection_grants().lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 pub fn set_pending_permission(modal: Option<PendingPermissionModal>) {
@@ -843,35 +1068,211 @@ pub fn set_pending_permission(modal: Option<PendingPermissionModal>) {
     permission_updates().send_modify(|revision| *revision += 1);
 }
 
-fn request_consent(origin: &str, method: &str, action: bool) -> bool {
+fn build_prompt_view(
+    id: u64,
+    origin: &str,
+    method: &str,
+    body: &Value,
+    action: bool,
+) -> crate::ui::permissions::PendingPromptView {
     use crate::ui::permissions::PendingPromptView;
+    let app_name = app_display_name(origin);
+    if !action {
+        return PendingPromptView {
+            id,
+            kind: "connect".into(),
+            origin: origin.into(),
+            app_name: app_name.clone(),
+            method: method.into(),
+            title: format!("Connect to {app_name}"),
+            summary: format!("{app_name} wants to connect to this wallet."),
+            details: vec![],
+            grant_duration: "month".into(),
+            amount_primary: None,
+            amount_secondary: None,
+            item_outpoint: None,
+            token_id: None,
+            item_name: None,
+            item_image_url: None,
+            preview_kind: None,
+            monthly_cap: None,
+            signing_required: false,
+        };
+    }
+    let desc = body
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let basket = body.get("basket").and_then(Value::as_str);
+    let proto_name = body
+        .get("protocolID")
+        .and_then(Value::as_array)
+        .and_then(|a| a.get(1))
+        .and_then(Value::as_str);
+    let total_sats: u64 = body
+        .get("outputs")
+        .and_then(Value::as_array)
+        .map(|outs| {
+            outs.iter()
+                .filter_map(|o| o.get("satoshis").and_then(Value::as_u64))
+                .sum()
+        })
+        .unwrap_or(0);
+    let no_send = body
+        .get("options")
+        .and_then(|o| o.get("noSend"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let sign_and_process = body
+        .get("options")
+        .and_then(|o| o.get("signAndProcess"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let signing_required = match method {
+        "createAction" => !no_send && sign_and_process,
+        "signAction" => true,
+        _ => false,
+    };
+    let title = match method {
+        "createAction" => if total_sats > 0 { "Pay app" } else { "Create transaction" }.into(),
+        "signAction" => "Sign transaction".into(),
+        "internalizeAction" => "Accept incoming funds".into(),
+        "createSignature" | "createHmac" => "Sign data".into(),
+        "encrypt" => "Encrypt data".into(),
+        "decrypt" => "Decrypt data".into(),
+        "listOutputs" => match basket {
+            Some("1sat") => "View collectables".into(),
+            Some("tokens") | Some("bnt") => "View tokens".into(),
+            _ => "View outputs".into(),
+        },
+        "relinquishOutput" => "Release output".into(),
+        "acquireCertificate" => "Acquire certificate".into(),
+        "proveCertificate" => "Prove certificate".into(),
+        "relinquishCertificate" => "Release certificate".into(),
+        "revealCounterpartyKeyLinkage" | "revealSpecificKeyLinkage" => "Reveal key linkage".into(),
+        _ => format!("Approve {method}"),
+    };
+    let summary = desc
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("{app_name} requests {method}. Approve only if you initiated this request."));
+    let mut details = Vec::new();
+    if let Some(p) = proto_name {
+        details.push(format!("Protocol: {p}"));
+    }
+    if let Some(b) = basket {
+        details.push(format!("Basket: {b}"));
+    }
+    if let Some(outs) = body.get("outputs").and_then(Value::as_array) {
+        if !outs.is_empty() {
+            details.push(format!("Outputs: {}", outs.len()));
+        }
+    }
+    let amount_primary = if total_sats > 0 {
+        Some(format!("{total_sats} sats"))
+    } else {
+        None
+    };
+    PendingPromptView {
+        id,
+        kind: "action".into(),
+        origin: origin.into(),
+        app_name,
+        method: method.into(),
+        title,
+        summary,
+        details,
+        grant_duration: "session".into(),
+        amount_primary,
+        amount_secondary: None,
+        item_outpoint: None,
+        token_id: None,
+        item_name: None,
+        item_image_url: None,
+        preview_kind: None,
+        monthly_cap: None,
+        signing_required,
+    }
+}
+
+fn request_consent(
+    services: &AppServices,
+    origin: &str,
+    method: &str,
+    body: &Value,
+    action: bool,
+) -> ConsentOutcome {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let origin_host = normalize_origin_host(origin);
     let (tx, rx) = std::sync::mpsc::channel();
-    {
-        let mut pending = pending_decision().lock().unwrap_or_else(|e| e.into_inner());
-        // Concurrent callers must never replace another request's prompt.
-        if pending.is_some() { return false; }
-        *pending = Some((id, tx));
-        let view = PendingPromptView {
-            id, kind: if action { "action" } else { "connect" }.into(),
-            origin: origin.into(), app_name: origin.into(), method: method.into(),
-            title: if action { format!("Approve {method}") } else { "Connect app".into() },
-            summary: if action { format!("{origin} requests {method}. Approve only if you initiated this request.") }
-                else { format!("{origin} wants to connect to this wallet.") },
-            details: vec![], grant_duration: "session".into(),
-            amount_primary: None, amount_secondary: None, item_outpoint: None,
-            token_id: None, item_name: None, item_image_url: None, preview_kind: None,
-            monthly_cap: None, signing_required: false,
-        };
-        set_pending_permission(Some(if action { PendingPermissionModal::Action(view) }
-            else { PendingPermissionModal::Connect(view) }));
-    }
-    let approved = rx.recv_timeout(std::time::Duration::from_secs(120)).unwrap_or(false);
+    let id = {
+        let mut state = permission_queue().lock().unwrap_or_else(|e| e.into_inner());
+        // Coalesce concurrent connect prompts for the same origin (1:1 with TS permissions.ts).
+        if !action {
+            if let Some(cur) = state.current.as_mut() {
+                if !cur.is_action && cur.origin_host == origin_host {
+                    cur.waiters.push(tx);
+                    cur.id
+                } else if let Some(queued) = state
+                    .queue
+                    .iter_mut()
+                    .find(|q| !q.is_action && q.origin_host == origin_host)
+                {
+                    queued.waiters.push(tx);
+                    queued.id
+                } else {
+                    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                    let view = build_prompt_view(id, origin, method, body, false);
+                    state.queue.push_back(QueuedPrompt {
+                        id,
+                        origin_host,
+                        is_action: false,
+                        modal: PendingPermissionModal::Connect(view),
+                        waiters: vec![tx],
+                    });
+                    pump_permission_queue_locked(&mut state);
+                    id
+                }
+            } else {
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let view = build_prompt_view(id, origin, method, body, false);
+                state.queue.push_back(QueuedPrompt {
+                    id,
+                    origin_host,
+                    is_action: false,
+                    modal: PendingPermissionModal::Connect(view),
+                    waiters: vec![tx],
+                });
+                pump_permission_queue_locked(&mut state);
+                id
+            }
+        } else {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let view = build_prompt_view(id, origin, method, body, true);
+            state.queue.push_back(QueuedPrompt {
+                id,
+                origin_host,
+                is_action: true,
+                modal: PendingPermissionModal::Action(view),
+                waiters: vec![tx],
+            });
+            pump_permission_queue_locked(&mut state);
+            id
+        }
+    };
+    services.brc100.set_prompt_open(true);
+    let outcome = rx
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .unwrap_or(ConsentOutcome {
+            approved: false,
+            grant_duration: None,
+        });
     // A timed-out request cannot be approved by a later click.
-    resolve_pending_permission(id, false);
-    approved
+    let _ = resolve_pending_permission(id, false);
+    let still_open = current_pending_permission().is_some();
+    services.brc100.set_prompt_open(still_open);
+    outcome
 }
 
 #[cfg(test)]
@@ -887,8 +1288,17 @@ mod brc100_extended_tests {
         headers.insert("originator".into(), "https://claimed.example".into());
         headers.insert("Origin".into(), "https://caller.example:444".into());
         assert_eq!(request_origin(&headers).as_deref(), Some("https://caller.example:444"));
+        // Public plaintext http:// is refused (1:1 with bridgeOrigin.ts).
+        headers.insert("Origin".into(), "http://evil.example".into());
+        assert_eq!(request_origin(&headers), None);
+        // Loopback http:// is allowed for local development.
+        headers.insert("Origin".into(), "http://localhost:5173".into());
+        assert_eq!(request_origin(&headers).as_deref(), Some("http://localhost:5173"));
         headers.insert("Origin".into(), "null".into());
         assert_eq!(request_origin(&headers), None);
+        // Bare Originator host (from @bsv/sdk) is accepted when no Origin header is present.
+        let bare = HashMap::from([("originator".into(), "market.handcash.io".into())]);
+        assert_eq!(request_origin(&bare).as_deref(), Some("https://market.handcash.io"));
         for method in ["createSignature", "encrypt", "decrypt", "createHmac", "listOutputs",
             "createAction", "signAction", "internalizeAction", "newSensitiveMethod"] {
             assert!(sensitive_method(method), "{method}");
@@ -897,25 +1307,71 @@ mod brc100_extended_tests {
     }
 
     #[test]
-    fn consent_requires_matching_id_and_each_action_gets_a_new_decision() {
-        let request = std::thread::spawn(|| request_consent("https://test.example", "encrypt", true));
-        let view = loop {
+    fn consent_requires_matching_id_queues_concurrent_requests_and_persists_connect() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-queue-{nanos}"));
+        let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        svc.create_vault("queueuser", "password1234", "main").unwrap();
+
+        let s1 = Arc::clone(&svc);
+        let req1 = std::thread::spawn(move || request_consent(&s1, "https://test.example", "encrypt", &json!({}), true));
+        let view1 = loop {
             if let Some(PendingPermissionModal::Action(view)) = current_pending_permission() { break view; }
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
-        assert!(!resolve_pending_permission(view.id + 1, true));
-        assert!(!request_consent("https://other.example", "decrypt", true));
-        assert!(resolve_pending_permission(view.id, false));
-        assert!(!request.join().unwrap());
-        assert!(!resolve_pending_permission(view.id, true));
-        let request = std::thread::spawn(|| request_consent("https://test.example", "encrypt", true));
-        let next = loop {
-            if let Some(PendingPermissionModal::Action(view)) = current_pending_permission() { break view; }
+        assert_eq!(view1.title, "Encrypt data");
+        assert!(!view1.signing_required);
+        assert!(!resolve_pending_permission(view1.id + 1, true));
+
+        // Second concurrent action queues behind the first instead of failing immediately.
+        let s2 = Arc::clone(&svc);
+        let req2 = std::thread::spawn(move || request_consent(&s2, "https://other.example", "decrypt", &json!({}), true));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(resolve_pending_permission(view1.id, false));
+        assert!(!req1.join().unwrap().approved);
+        assert!(!resolve_pending_permission(view1.id, true));
+
+        let view2 = loop {
+            if let Some(PendingPermissionModal::Action(view)) = current_pending_permission() {
+                if view.id != view1.id { break view; }
+            }
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
-        assert_ne!(view.id, next.id);
-        assert!(resolve_pending_permission(next.id, true));
-        assert!(request.join().unwrap());
+        assert_eq!(view2.title, "Decrypt data");
+        assert!(resolve_pending_permission(view2.id, true));
+        assert!(req2.join().unwrap().approved);
+
+        // Public health endpoint works without auth/origin.
+        let health = super::handle_brc100_request(&svc, "GET", "/health", &HashMap::new(), "");
+        assert_eq!(health.status, 200);
+        assert!(health.body.contains("\"ok\":true"));
+
+        // Connect persists to connected apps and revoke immediately clears access.
+        let headers = HashMap::from([("origin".into(), "https://persist.example".into())]);
+        let s3 = Arc::clone(&svc);
+        let h3 = headers.clone();
+        let connect_worker = std::thread::spawn(move || {
+            super::handle_brc100_request(&s3, "POST", "/waitForAuthentication", &h3, "{}")
+        });
+        let connect_id = loop {
+            if let Some(PendingPermissionModal::Connect(view)) = current_pending_permission() { break view.id; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        set_pending_grant_duration(connect_id, "week".into());
+        assert!(resolve_pending_permission(connect_id, true));
+        assert_eq!(connect_worker.join().unwrap().status, 200);
+        let apps = svc.list_connected_apps();
+        assert!(apps.iter().any(|a| a.origin == "https://persist.example" && a.expires_at.is_some()));
+        assert_eq!(
+            serde_json::from_str::<Value>(&super::handle_brc100_request(&svc, "POST", "/isAuthenticated", &headers, "{}").body).unwrap()["authenticated"],
+            true
+        );
+        svc.revoke_connected_app("https://persist.example").unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&super::handle_brc100_request(&svc, "POST", "/isAuthenticated", &headers, "{}").body).unwrap()["authenticated"],
+            false
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
     use crate::native_services::with_native_signing_for_test;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -948,12 +1404,11 @@ mod brc100_extended_tests {
         let connect = wait_for(false);
         assert!(resolve_pending_permission(connect, true));
         let action = wait_for(true);
-        // An approval after lock must not use the captured signing key.
+        // Locking the wallet must immediately cancel the open prompt and refuse the request.
         svc.lock();
-        assert!(resolve_pending_permission(action, true));
+        assert!(!resolve_pending_permission(action, true));
         let reply = worker.join().unwrap();
         assert_eq!(reply.status, 403);
-        assert!(reply.body.contains("SESSION_CHANGED"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
