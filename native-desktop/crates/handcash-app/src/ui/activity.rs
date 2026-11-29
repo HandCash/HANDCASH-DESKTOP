@@ -3,9 +3,9 @@
 //! and `src/components/PaymentDetailsPanel.tsx`.
 
 use crate::icons::{
-    bsv_logo_png_data_uri, ActivityIcon, AppsIcon, CancelListingIcon, CopyIcon, FilterIcon,
-    FireIcon, LaunchIcon, ListingIcon, MintIcon, PurchaseIcon, ReceiveIcon, SendIcon, SoldIcon,
-    WarningIcon,
+    bsv_logo_png_data_uri, ActivityIcon, AppsIcon, CancelListingIcon, CheckIcon, CollectablesIcon,
+    CopyIcon, FilterIcon, FireIcon, LaunchIcon, ListingIcon, MintIcon,
+    PurchaseIcon, ReceiveIcon, SendIcon, SoldIcon, WarningIcon,
 };
 use crate::machines::{
     DisplayCurrency, FiatCode, NavChild, NavSection, PaymentFilters, PaymentKindFilter,
@@ -13,8 +13,9 @@ use crate::machines::{
 };
 use crate::state::{
     copy_to_clipboard, format_bsv, format_relative_time, now_ms, open_external_url, truncate_mid,
-    tx_explorer_url, FxRates, WalletSnapshot,
+    tx_explorer_url, AccountProfileView, ActivityDisplayMeta, FxRates, WalletSnapshot,
 };
+use crate::ui::artwork::ArtworkImage;
 use crate::ui::primitives::LoadingSpinner;
 use crate::ui::EmptyState;
 use aeon_dioxus::use_aeon_machine_with;
@@ -37,8 +38,12 @@ fn is_failed(row: &ActivityRow) -> bool {
 }
 
 /// TS `activityActionMark` (`src/wallet/activityActionMark.ts`).
-fn action_mark(row: &ActivityRow) -> Option<&'static str> {
-    let kind = row.kind.to_ascii_lowercase();
+fn action_mark(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> Option<&'static str> {
+    let raw_method = meta
+        .and_then(|m| m.method.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(row.kind.as_str());
+    let kind = raw_method.to_ascii_lowercase();
     let named = match kind.as_str() {
         "market-list" | "direct-offer-list" => Some("list"),
         "market-cancel" | "direct-offer-cancel" => Some("cancel"),
@@ -46,7 +51,7 @@ fn action_mark(row: &ActivityRow) -> Option<&'static str> {
         "market-purchase" | "market-purchase-receive" | "direct-offer-buy" => Some("purchase"),
         _ => None,
     };
-    if named.is_none() && is_event(row) {
+    if named.is_none() && is_event(row) && !meta.is_some_and(|m| m.is_item) {
         return None;
     }
     if is_failed(row) {
@@ -62,6 +67,17 @@ fn action_mark(row: &ActivityRow) -> Option<&'static str> {
         return Some("mint");
     }
     Some(if is_spent(row) { "send" } else { "receive" })
+}
+
+/// TS `batchCountLabel` (`src/components/activity/batchCountLabel.ts`).
+fn batch_count_label(count: u32) -> String {
+    if count < 1_000 {
+        count.to_string()
+    } else if count < 10_000 {
+        format!("{:.1}k", (count as f64) / 1_000.0)
+    } else {
+        format!("{}k", count / 1_000)
+    }
 }
 
 fn is_pending(row: &ActivityRow) -> bool {
@@ -127,32 +143,94 @@ pub fn HistoryActionMarkBadge(mark: String) -> Element {
     }
 }
 
-/// TS `HistoryIconCluster`: subject mark plus the corner subscripts.
+/// TS `HistoryIconCluster`: subject mark plus all 4 corner subscripts:
+/// - top-left: `.history-batch-count` (when `batch_count > 1`)
+/// - top-right: `.history-pending-mark` (sending/burning/listing) or `.collectable-verify-mark`
+/// - bottom-left: `.history-app-badge` (app avatar for BRC-100 apps, sender/own profile avatar for wallet actions)
+/// - bottom-right: `.history-action-badge` (send/receive/mint/burn/list/cancel/sale/purchase/failed)
 #[component]
-pub fn HistoryIconCluster(row: ActivityRow) -> Element {
-    let event = is_event(&row);
-    let mark = action_mark(&row);
+pub fn HistoryIconCluster(
+    row: ActivityRow,
+    #[props(default)] meta: Option<ActivityDisplayMeta>,
+    #[props(default)] own_profile: Option<AccountProfileView>,
+) -> Element {
+    let event = is_event(&row) && !meta.as_ref().is_some_and(|m| m.is_item);
+    let mark = action_mark(&row, meta.as_ref());
     let origin = row
         .app_origin
         .clone()
         .filter(|o| !o.is_empty() && o != "wallet");
     let bsv = bsv_logo_png_data_uri();
     let pending_label = pending_mark_label(&row, mark);
+    let is_item = meta.as_ref().is_some_and(|m| m.is_item);
+    let item_image = meta.as_ref().and_then(|m| m.item_image.clone());
+    let batch_count = meta.as_ref().map(|m| m.batch_count).unwrap_or(0);
+    let show_stack = batch_count > 1;
+    let batch_label = if show_stack {
+        batch_count_label(batch_count)
+    } else {
+        String::new()
+    };
+    let stack_images: Vec<String> = meta
+        .as_ref()
+        .map(|m| m.stack_images.iter().take(2).cloned().collect())
+        .unwrap_or_default();
+
+    // Top-right verify mark when not already showing a pending spinner.
+    let status_lower = row.status.to_ascii_lowercase();
+    let verify_phase: Option<&'static str> = if pending_label.is_some() || !is_item {
+        None
+    } else if status_lower.contains("verify") {
+        Some("busy")
+    } else if meta.as_ref().is_some_and(|m| m.item_proven) {
+        Some("done")
+    } else {
+        None
+    };
+
+    // Bottom-left wallet profile badge (mirrors TS `HistoryAppBadge`).
+    let profile_badge: Option<(String, String, Option<String>)> = if !event && origin.is_none() {
+        if !is_spent(&row) {
+            let name = meta
+                .as_ref()
+                .and_then(|m| m.sender_name.clone())
+                .or_else(|| row.counterparty.clone());
+            let avatar = meta.as_ref().and_then(|m| m.sender_avatar.clone());
+            name.map(|n| (format!("From: {n}"), n, avatar))
+        } else {
+            own_profile
+                .as_ref()
+                .map(|p| (format!("Profile: {}", p.name), p.name.clone(), p.image_data_url.clone()))
+        }
+    } else {
+        None
+    };
+
     rsx! {
         div { class: "history-icon-wrap",
-            if let Some(label) = pending_label {
-                span {
-                    class: "history-pending-mark",
-                    aria_live: "polite",
-                    aria_label: "{label}",
-                    title: "{label}",
-                    LoadingSpinner { size: "sm" }
+            if show_stack && !stack_images.is_empty() {
+                span { class: "history-icon-stack", aria_hidden: true,
+                    for (idx, src) in stack_images.into_iter().enumerate() {
+                        span {
+                            key: "stack-{idx}",
+                            class: "history-icon-stack-face",
+                            ArtworkImage { src, width: 28, height: 28 }
+                        }
+                    }
                 }
             }
             div { class: "history-icon",
                 if event {
                     span { class: "history-item-thumb-icon", aria_hidden: true,
                         if origin.is_some() { AppsIcon { size: 18 } } else { ActivityIcon { size: 18 } }
+                    }
+                } else if is_item {
+                    if let Some(src) = item_image {
+                        ArtworkImage { src, width: 32, height: 32 }
+                    } else {
+                        span { class: "history-item-thumb-icon", aria_hidden: true,
+                            CollectablesIcon { size: 18 }
+                        }
                     }
                 } else {
                     img {
@@ -163,6 +241,38 @@ pub fn HistoryIconCluster(row: ActivityRow) -> Element {
                         height: "32",
                         draggable: "false",
                     }
+                }
+            }
+            if let Some(phase) = verify_phase {
+                span {
+                    class: "collectable-verify-mark collectable-verify-mark--{phase}",
+                    aria_live: "polite",
+                    aria_label: if phase == "busy" { "Verifying authenticity" } else { "Verified" },
+                    title: if phase == "busy" { "Verifying authenticity" } else { "Verified" },
+                    if phase == "busy" {
+                        LoadingSpinner { size: "sm" }
+                    } else {
+                        CheckIcon { size: 10 }
+                    }
+                }
+            }
+            if let Some(label) = pending_label {
+                span {
+                    class: "history-pending-mark",
+                    aria_live: "polite",
+                    aria_label: "{label}",
+                    title: "{label}",
+                    LoadingSpinner { size: "sm" }
+                }
+            }
+            if show_stack {
+                span {
+                    class: "history-batch-count",
+                    "data-aeon-part": "batch-count",
+                    "data-aeon-state": if batch_label.len() > 3 { "long" } else { "short" },
+                    aria_label: "{batch_count} collectables",
+                    title: "{batch_count} collectables",
+                    "{batch_label}"
                 }
             }
             if !event {
@@ -177,6 +287,29 @@ pub fn HistoryIconCluster(row: ActivityRow) -> Element {
                             "data-aeon-state": "fallback",
                             title: "{name}",
                             span { class: "app-avatar-fallback", AppsIcon { size: 8 } }
+                        }
+                    }
+                } else if let Some((aria, name, avatar)) = profile_badge {
+                    {
+                        let initial: String = name
+                            .trim()
+                            .chars()
+                            .next()
+                            .map(|c| c.to_uppercase().collect())
+                            .unwrap_or_else(|| "?".into());
+                        rsx! {
+                            span {
+                                class: "history-app-badge",
+                                aria_label: "{aria}",
+                                title: "{name}",
+                                span { "data-aeon-part": "avatar",
+                                    if let Some(src) = avatar {
+                                        ArtworkImage { src, width: 12, height: 12 }
+                                    } else {
+                                        "{initial}"
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -430,6 +563,8 @@ pub fn ActivityFeed(
                         };
                         let right_sub = when_str;
                         let row_clone = (*row).clone();
+                        let row_meta = snap.activity_meta.get(&row.activity_id).cloned();
+                        let own_prof = snap.own_profile.clone();
                         rsx! {
                             li {
                                 key: "{row.activity_id}",
@@ -442,7 +577,7 @@ pub fn ActivityFeed(
                                     onclick: move |_| {
                                         nav_child.set(Some(NavChild::PaymentDetails(aid.clone())));
                                     },
-                                    HistoryIconCluster { row: row_clone }
+                                    HistoryIconCluster { row: row_clone, meta: row_meta, own_profile: own_prof }
                                     div { class: "history-body history-progress-body",
                                         strong { class: "history-title", "{row.title}" }
                                         if let Some(ref sub) = subtitle {
@@ -603,7 +738,11 @@ pub fn PaymentDetailsPanel(
             "data-aeon-state": if failed { "failed" } else { "{row.status}" },
 
             div { class: "payment-details-hero",
-                HistoryIconCluster { row: row.clone() }
+                HistoryIconCluster {
+                    row: row.clone(),
+                    meta: snap.activity_meta.get(&row.activity_id).cloned(),
+                    own_profile: snap.own_profile.clone(),
+                }
                 div { class: "payment-details-copy",
                     style: "display:flex;flex-direction:column;flex:1;min-width:0;gap:2px;",
                     div { class: "payment-details-title-row",
@@ -1245,5 +1384,82 @@ mod activity_subcomponent_tests {
         assert_eq!(accept_single_pairing_digit("", "123456", 6), None);
         assert_eq!(accept_single_pairing_digit("4", "4a", 6), None);
         assert_eq!(accept_single_pairing_digit("123456", "1234567", 6), None);
+    }
+
+    #[cfg(feature = "aeon")]
+    #[test]
+    fn activity_icon_cluster_places_all_four_corner_subscripts_without_overlap() {
+        use aeon_native::AeonNativeSession;
+        use crate::css_scope::{PLATFORM, ROOT_CLASSES, SCOPED_SHEETS};
+        use crate::theme::{build_theme_override_css, read_resolved_theme};
+
+        #[component]
+        fn Scene() -> Element {
+            let resolved = read_resolved_theme();
+            let override_css = build_theme_override_css(&resolved);
+            let sheets: &str = &SCOPED_SHEETS;
+            let row = ActivityRow {
+                activity_id: "act-batch-1".into(),
+                txid: Some("a".repeat(64)),
+                kind: "spent".into(),
+                direction: "out".into(),
+                satoshis: -1000,
+                status: "pending".into(),
+                title: "Sent 5 Pixel Foxes".into(),
+                counterparty: None,
+                app_origin: None,
+                sort_ts_ms: 1,
+            };
+            let meta = ActivityDisplayMeta {
+                method: Some("market-list".into()),
+                is_item: true,
+                batch_count: 5,
+                ..Default::default()
+            };
+            let own = AccountProfileView {
+                identity_key: "02".repeat(33),
+                name: "Alice".into(),
+                description: String::new(),
+                image_data_url: None,
+            };
+            rsx! {
+                style { "{sheets}" }
+                style { "{override_css}" }
+                div { class: ROOT_CLASSES, "data-hc": "", "data-aeon-mode": resolved.mode.as_str(), "data-aeon-platform": PLATFORM,
+                    div { style: "padding: 24px;",
+                        HistoryIconCluster { row, meta: Some(meta), own_profile: Some(own) }
+                    }
+                }
+            }
+        }
+
+        let dom = VirtualDom::new(Scene);
+        let session = AeonNativeSession::from_virtual_dom(dom, 320.0, 200.0);
+        let rect_of = |needle: &str| {
+            session
+                .tree
+                .nodes
+                .iter()
+                .flatten()
+                .find(|n| n.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|t| t == needle)))
+                .and_then(|n| session.layout.get(n.id).map(|l| l.abs_rect))
+                .unwrap_or_else(|| panic!("missing node with class `{needle}`"))
+        };
+
+        let icon = rect_of("history-icon");
+        let top_left = rect_of("history-batch-count");
+        let top_right = rect_of("history-pending-mark");
+        let bottom_left = rect_of("history-app-badge");
+        let bottom_right = rect_of("history-action-badge");
+
+        assert!(top_left.x < icon.x && top_left.y < icon.y, "top-left batch count misplaced: {top_left:?} vs {icon:?}");
+        assert!(top_right.x > icon.x && top_right.y < icon.y, "top-right pending mark misplaced: {top_right:?} vs {icon:?}");
+        assert!(bottom_left.x < icon.x && bottom_left.y > icon.y, "bottom-left app/profile badge misplaced: {bottom_left:?} vs {icon:?}");
+        assert!(bottom_right.x > icon.x && bottom_right.y > icon.y, "bottom-right action badge misplaced: {bottom_right:?} vs {icon:?}");
+        // No corner overlaps any other corner
+        assert!(top_left.x + top_left.width <= top_right.x);
+        assert!(bottom_left.x + bottom_left.width <= bottom_right.x);
+        assert!(top_left.y + top_left.height <= bottom_left.y);
+        assert!(top_right.y + top_right.height <= bottom_right.y);
     }
 }

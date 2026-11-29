@@ -460,6 +460,22 @@ pub struct ResolvedIssuerDisplay {
     pub issuer_attested: bool,
 }
 
+/// Per-activity display metadata for the 4 corner subscripts and subject artwork
+/// in `HistoryIconCluster` (action mark, app/profile badge, verify/pending mark, batch count).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActivityDisplayMeta {
+    pub method: Option<String>,
+    pub sender_name: Option<String>,
+    pub sender_avatar: Option<String>,
+    pub is_item: bool,
+    pub is_token: bool,
+    pub item_outpoint: Option<String>,
+    pub item_image: Option<String>,
+    pub item_proven: bool,
+    pub batch_count: u32,
+    pub stack_images: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Eq)]
 pub struct WalletSnapshot {
     pub balance: BalanceSummary,
@@ -469,7 +485,9 @@ pub struct WalletSnapshot {
     pub item_meta: Arc<HashMap<String, ItemDisplayMeta>>,
     pub held_coins: HeldCoins,
     pub activity: Arc<Vec<ActivityRow>>,
+    pub activity_meta: Arc<HashMap<String, ActivityDisplayMeta>>,
     pub activity_total: u64,
+    pub own_profile: Option<AccountProfileView>,
     pub bridge_online: bool,
     pub bridge_http_url: String,
     pub bridge_https_url: String,
@@ -483,6 +501,7 @@ impl PartialEq for WalletSnapshot {
             && self.items_total == other.items_total
             && self.held_coins == other.held_coins
             && self.activity_total == other.activity_total
+            && self.own_profile == other.own_profile
             && self.bridge_online == other.bridge_online
             && self.bridge_http_url == other.bridge_http_url
             && self.bridge_https_url == other.bridge_https_url
@@ -492,6 +511,8 @@ impl PartialEq for WalletSnapshot {
             && (Arc::ptr_eq(&self.item_art, &other.item_art) || self.item_art == other.item_art)
             && (Arc::ptr_eq(&self.item_meta, &other.item_meta) || self.item_meta == other.item_meta)
             && (Arc::ptr_eq(&self.activity, &other.activity) || self.activity == other.activity)
+            && (Arc::ptr_eq(&self.activity_meta, &other.activity_meta)
+                || self.activity_meta == other.activity_meta)
     }
 }
 
@@ -3155,7 +3176,15 @@ impl AppServices {
         // 3. Proven collectables already applied in step 2b before art lookup.
 
         // 4. Merge rich appActivity entries from durable store (`handcash.brc100.appActivity:*`).
-        self.merge_durable_app_activity(&summary, Arc::make_mut(&mut snap.activity));
+        snap.own_profile =
+            self.account_profile_for(&summary.chain, summary.account_index, &summary.identity_key);
+        self.merge_durable_app_activity(
+            &summary,
+            Arc::make_mut(&mut snap.activity),
+            Arc::make_mut(&mut snap.activity_meta),
+            &snap.items,
+            &snap.item_art,
+        );
         snap.activity_total = snap.activity_total.max(snap.activity.len() as u64);
 
         // 5. Hydrate displayed balance from account-scoped `lastTrusted` durable cache ONLY when
@@ -3566,8 +3595,16 @@ impl AppServices {
         fill_item_art_remote_with_meta(&summary.chain, &snap.items, &snap.item_meta, Arc::make_mut(&mut snap.item_art));
 
         snap.held_coins = self.read_held_coins(summary);
+        snap.own_profile =
+            self.account_profile_for(&summary.chain, summary.account_index, &summary.identity_key);
 
-        self.merge_durable_app_activity(summary, Arc::make_mut(&mut snap.activity));
+        self.merge_durable_app_activity(
+            summary,
+            Arc::make_mut(&mut snap.activity),
+            Arc::make_mut(&mut snap.activity_meta),
+            &snap.items,
+            &snap.item_art,
+        );
         snap.activity_total = snap.activity_total.max(snap.activity.len() as u64);
 
         if !balance_known {
@@ -4223,7 +4260,14 @@ impl AppServices {
         }
     }
 
-    fn merge_durable_app_activity(&self, summary: &SessionSummary, rows: &mut Vec<ActivityRow>) {
+    fn merge_durable_app_activity(
+        &self,
+        summary: &SessionSummary,
+        rows: &mut Vec<ActivityRow>,
+        activity_meta: &mut HashMap<String, ActivityDisplayMeta>,
+        items: &[ItemCardRow],
+        item_art: &HashMap<String, String>,
+    ) {
         let scoped = format!(
             "{APP_ACTIVITY_STORAGE_KEY}:{}:{}",
             summary.chain, summary.identity_key
@@ -4250,6 +4294,21 @@ impl AppServices {
                 by_txid.insert(tx.to_ascii_lowercase(), idx);
             }
         }
+        let mut proven_outpoints: HashSet<String> = HashSet::new();
+        let mut art_by_origin: HashMap<String, String> = HashMap::new();
+        for item in items {
+            if item.authenticity_status == "brc150" {
+                proven_outpoints.insert(item.outpoint.to_ascii_lowercase());
+                proven_outpoints.insert(item.origin_outpoint.to_ascii_lowercase());
+            }
+            if let Some(uri) = item_art.get(&item.outpoint) {
+                art_by_origin
+                    .entry(item.origin_outpoint.to_ascii_lowercase())
+                    .or_insert_with(|| uri.clone());
+            }
+        }
+        let mut peer_cache: HashMap<String, Option<AccountProfileView>> = HashMap::new();
+        let mut batch_by_key: HashMap<String, usize> = HashMap::new();
 
         for entry in entries {
             let id = entry
@@ -4262,6 +4321,12 @@ impl AppServices {
                 .and_then(Value::as_str)
                 .unwrap_or("payment")
                 .to_string();
+            let method = entry
+                .get("method")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
             let origin = entry
                 .get("origin")
                 .and_then(Value::as_str)
@@ -4295,6 +4360,63 @@ impl AppServices {
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(ToString::to_string);
+            let from_ik = entry
+                .get("from")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let sender_profile = from_ik.as_deref().and_then(|ik| {
+                let key = ik.to_ascii_lowercase();
+                peer_cache
+                    .entry(key)
+                    .or_insert_with(|| self.identity_profile_for(&summary.chain, ik))
+                    .clone()
+            });
+
+            let item_obj = entry.get("item").and_then(Value::as_object);
+            let is_item = item_obj.is_some();
+            let is_token = item_obj
+                .and_then(|o| o.get("isToken").and_then(Value::as_bool))
+                .unwrap_or(false)
+                || item_obj
+                    .and_then(|o| o.get("token"))
+                    .is_some();
+            let item_outpoint = item_obj
+                .and_then(|o| o.get("outpoint").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let item_origin = item_obj
+                .and_then(|o| o.get("origin").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let item_image = item_obj
+                .and_then(|o| {
+                    o.get("imageUrl")
+                        .or_else(|| o.get("image"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| item_outpoint.as_deref().and_then(|op| item_art.get(op).cloned()))
+                .or_else(|| {
+                    item_origin
+                        .as_deref()
+                        .and_then(|o| art_by_origin.get(&o.to_ascii_lowercase()).cloned())
+                });
+            let item_proven = item_outpoint
+                .as_deref()
+                .is_some_and(|op| proven_outpoints.contains(&op.to_ascii_lowercase()))
+                || item_origin
+                    .as_deref()
+                    .is_some_and(|o| proven_outpoints.contains(&o.to_ascii_lowercase()))
+                || item_obj
+                    .and_then(|o| o.get("verified").and_then(Value::as_bool))
+                    .unwrap_or(false);
+
             let title = entry
                 .get("title")
                 .or_else(|| entry.get("description"))
@@ -4315,6 +4437,55 @@ impl AppServices {
             }
             .to_string();
 
+            let meta = ActivityDisplayMeta {
+                method: method.clone(),
+                sender_name: sender_profile.as_ref().map(|p| p.name.clone()),
+                sender_avatar: sender_profile.and_then(|p| p.image_data_url),
+                is_item,
+                is_token,
+                item_outpoint,
+                item_image: item_image.clone(),
+                item_proven,
+                batch_count: if is_item { 1 } else { 0 },
+                stack_images: Vec::new(),
+            };
+
+            // Fold batch collectable rows sharing the same txid + direction into one record
+            // (mirroring TS `activityRecords.ts` batch folding).
+            if is_item {
+                let batch_key = txid
+                    .as_deref()
+                    .map(|tx| format!("{}:{}", tx.to_ascii_lowercase(), direction))
+                    .or_else(|| {
+                        entry
+                            .get("groupId")
+                            .or_else(|| entry.get("sendGroup"))
+                            .and_then(Value::as_str)
+                            .map(|g| format!("grp:{g}:{direction}"))
+                    });
+                if let Some(bkey) = batch_key {
+                    if let Some(&existing_idx) = batch_by_key.get(&bkey) {
+                        let existing_id = rows[existing_idx].activity_id.clone();
+                        let existing_meta = activity_meta.entry(existing_id).or_default();
+                        existing_meta.batch_count = existing_meta.batch_count.max(1) + 1;
+                        if let Some(ref img) = item_image {
+                            if existing_meta.stack_images.len() < 2
+                                && existing_meta.item_image.as_deref() != Some(img.as_str())
+                                && !existing_meta.stack_images.iter().any(|u| u == img)
+                            {
+                                existing_meta.stack_images.push(img.clone());
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(ref tx) = txid {
+                        if let Some(&existing_idx) = by_txid.get(&tx.to_ascii_lowercase()) {
+                            batch_by_key.insert(bkey, existing_idx);
+                        }
+                    }
+                }
+            }
+
             if let Some(ref tx) = txid {
                 if let Some(&existing_idx) = by_txid.get(&tx.to_ascii_lowercase()) {
                     let row = &mut rows[existing_idx];
@@ -4327,8 +4498,40 @@ impl AppServices {
                     if origin.is_some() {
                         row.app_origin = origin;
                     }
+                    if let Some(ref m) = method {
+                        if row.kind.is_empty() || row.kind == "payment" || row.kind == "spent" || row.kind == "earned" {
+                            row.kind = m.clone();
+                        }
+                    }
                     if ts > 0 && row.sort_ts_ms == 0 {
                         row.sort_ts_ms = ts;
+                    }
+                    let target_id = row.activity_id.clone();
+                    if let Some(prev) = activity_meta.get_mut(&target_id) {
+                        if meta.is_item && prev.is_item {
+                            prev.batch_count = prev.batch_count.max(1) + 1;
+                            if let Some(ref img) = meta.item_image {
+                                if prev.stack_images.len() < 2
+                                    && prev.item_image.as_deref() != Some(img.as_str())
+                                {
+                                    prev.stack_images.push(img.clone());
+                                }
+                            }
+                        } else {
+                            if prev.method.is_none() { prev.method = meta.method; }
+                            if prev.sender_name.is_none() { prev.sender_name = meta.sender_name; }
+                            if prev.sender_avatar.is_none() { prev.sender_avatar = meta.sender_avatar; }
+                            if !prev.is_item && meta.is_item {
+                                prev.is_item = true;
+                                prev.is_token = meta.is_token;
+                                prev.item_outpoint = meta.item_outpoint;
+                                prev.item_image = meta.item_image;
+                                prev.item_proven = meta.item_proven;
+                                prev.batch_count = meta.batch_count;
+                            }
+                        }
+                    } else {
+                        activity_meta.insert(target_id, meta);
                     }
                     continue;
                 }
@@ -4338,11 +4541,24 @@ impl AppServices {
                 let new_idx = rows.len();
                 if let Some(ref tx) = txid {
                     by_txid.insert(tx.to_ascii_lowercase(), new_idx);
+                    if is_item {
+                        batch_by_key.insert(format!("{}:{}", tx.to_ascii_lowercase(), direction), new_idx);
+                    }
+                } else if is_item {
+                    if let Some(g) = entry
+                        .get("groupId")
+                        .or_else(|| entry.get("sendGroup"))
+                        .and_then(Value::as_str)
+                    {
+                        batch_by_key.insert(format!("grp:{g}:{direction}"), new_idx);
+                    }
                 }
+                let row_kind = method.clone().unwrap_or(kind);
+                activity_meta.insert(id.clone(), meta);
                 rows.push(ActivityRow {
                     activity_id: id,
                     txid,
-                    kind,
+                    kind: row_kind,
                     direction,
                     satoshis: signed_sats,
                     status,

@@ -1958,6 +1958,143 @@ html, body {{
   gap: 10px;
   padding-top: 8px;
 }}
+/* Activity icon 4-corner subscripts: explicit px offsets because aeon-native does not evaluate calc(). */
+.history-icon-wrap {{
+  position: relative;
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  overflow: visible;
+}}
+.history-icon {{
+  position: relative;
+  z-index: 2;
+  width: 36px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: var(--hc-radius);
+  background: var(--hc-sunken);
+  border: var(--hc-border-w) solid var(--hc-border);
+}}
+.history-icon-stack {{
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 36px;
+  height: 36px;
+  z-index: 0;
+  pointer-events: none;
+}}
+.history-icon-stack-face {{
+  position: absolute;
+  top: -4px;
+  left: 4px;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  overflow: hidden;
+  opacity: 0.7;
+}}
+.history-action-badge {{
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  z-index: 8;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid hsl(var(--background));
+  border-radius: 50%;
+  color: #ffffff;
+  pointer-events: none;
+}}
+.history-action-badge--inline {{
+  position: static;
+  right: auto;
+  bottom: auto;
+  pointer-events: auto;
+}}
+.history-app-badge {{
+  position: absolute;
+  left: -4px;
+  bottom: -4px;
+  z-index: 8;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border: 2px solid hsl(var(--background));
+  border-radius: 50%;
+  background: var(--hc-sunken);
+  pointer-events: none;
+}}
+.history-app-badge [data-aeon-part="avatar"] {{
+  width: 12px;
+  height: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  overflow: hidden;
+  font-size: 8px;
+  font-weight: 700;
+  line-height: 1;
+}}
+.history-icon-wrap > .collectable-verify-mark,
+.history-icon-wrap > .history-pending-mark {{
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  bottom: auto;
+  left: auto;
+  z-index: 8;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid hsl(var(--background));
+  border-radius: 50%;
+  background: hsl(var(--background));
+  pointer-events: none;
+}}
+.history-batch-count {{
+  position: absolute;
+  left: -4px;
+  top: -4px;
+  z-index: 8;
+  box-sizing: border-box;
+  min-width: 16px;
+  max-width: 26px;
+  height: 16px;
+  padding: 0 3px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  white-space: nowrap;
+  border: 2px solid hsl(var(--background));
+  border-radius: 999px;
+  background: var(--hc-accent);
+  color: #0a120e;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  pointer-events: none;
+}}
+[data-aeon-mode="light"] .history-batch-count {{
+  color: #ffffff;
+}}
 {shell_gradients}
 "#,
         bg = t.bg,
