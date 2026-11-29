@@ -149,6 +149,8 @@ pub fn HandCashApp() -> Element {
     }
 
     // Live reactive updates from WalletEngine push patches (0Hz when idle).
+    // Offload `read_snapshot` to Tokio's blocking pool and coalesce rapid patch bursts
+    // so SQLite reads + base64 art hydration never stall the UI thread.
     {
         let svc_patch = Arc::clone(&services);
         use_future(move || {
@@ -156,7 +158,16 @@ pub fn HandCashApp() -> Element {
             async move {
                 let mut rx = svc.subscribe_patches();
                 while rx.changed().await.is_ok() {
-                    let next = svc.read_snapshot();
+                    let _ = rx.borrow_and_update();
+                    let svc_bg = Arc::clone(&svc);
+                    let Ok(next) = svc
+                        .engine
+                        .runtime_handle()
+                        .spawn_blocking(move || svc_bg.read_snapshot())
+                        .await
+                    else {
+                        continue;
+                    };
                     let sats = next.balance.displayed_sats;
                     let online = next.bridge_online;
                     snapshot.set(next);

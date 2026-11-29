@@ -1166,6 +1166,18 @@ pub struct ActiveSession {
     pub summary: SessionSummary,
 }
 
+/// Immutable per-outpoint hydration cached across `read_snapshot()` calls so hundreds of
+/// 1Sat ordinals never re-read cold blobs, raw txs, BEEF/Sigma proofs, or re-encode base64.
+#[derive(Clone, Debug)]
+struct CachedToolboxItem {
+    name: String,
+    mime: String,
+    origin_outpoint: String,
+    issuer_key: Option<String>,
+    art: Option<String>,
+    meta: Option<ItemDisplayMeta>,
+}
+
 pub struct AppServices {
     pub user_data_dir: PathBuf,
     pub durable: Arc<DurableStore>,
@@ -1179,6 +1191,8 @@ pub struct AppServices {
     pub session: Mutex<Option<ActiveSession>>,
     /// In-memory session cache of resolved item art (`origin_key -> Some(data_uri) | None` for misses).
     item_art_mem: Mutex<HashMap<String, Option<String>>>,
+    /// In-memory session cache of immutable per-outpoint toolbox hydration (`(outpoint, art_blob_hash)`).
+    toolbox_item_cache: Mutex<HashMap<(String, Option<String>), CachedToolboxItem>>,
     /// Origins currently being fetched in the background so we never storm indexers.
     item_art_inflight: Mutex<HashSet<String>>,
     /// Origins already queried against GorillaPool `/api/txos/outpoints` this session.
@@ -1283,6 +1297,7 @@ impl AppServices {
             scan_login: Arc::new(crate::scan_login::ScanLoginManager::new()),
             session: Mutex::new(None),
             item_art_mem: Mutex::new(HashMap::new()),
+            toolbox_item_cache: Mutex::new(HashMap::new()),
             item_art_inflight: Mutex::new(HashSet::new()),
             meta_backfill_asked: Mutex::new(HashSet::new()),
             viewed_cloud_snapshots: Mutex::new(HashMap::new()),
@@ -2933,6 +2948,9 @@ impl AppServices {
         if let Ok(mut art) = self.item_art_mem.lock() {
             art.clear();
         }
+        if let Ok(mut cache) = self.toolbox_item_cache.lock() {
+            cache.clear();
+        }
         if let Ok(mut art_in) = self.item_art_inflight.lock() {
             art_in.clear();
         }
@@ -3201,10 +3219,41 @@ impl AppServices {
             return false;
         };
         // Decode 1Sat inscription artwork, MAP metadata, and BRC-247/Sigma issuer attribution.
+        // Cache immutable per-outpoint hydration so subsequent `read_snapshot()` calls skip
+        // thousands of SQLite blob/raw_tx reads, Sigma verifications, and base64 encodes.
         let mut item_art = HashMap::new();
         let mut item_meta: HashMap<String, ItemDisplayMeta> = HashMap::new();
-        let ci_map = tb.read_item_custom_instructions(2000);
-        for item in &mut items {
+        let mut uncached_indices: Vec<usize> = Vec::new();
+        if let Ok(cache) = self.toolbox_item_cache.lock() {
+            for (idx, item) in items.iter_mut().enumerate() {
+                let key = (item.outpoint.clone(), item.art_blob_hash.clone());
+                if let Some(hit) = cache.get(&key) {
+                    item.name = hit.name.clone();
+                    item.mime = hit.mime.clone();
+                    item.origin_outpoint = hit.origin_outpoint.clone();
+                    item.issuer_key = hit.issuer_key.clone();
+                    if let Some(ref uri) = hit.art {
+                        item_art.insert(item.outpoint.clone(), uri.clone());
+                    }
+                    if let Some(ref meta) = hit.meta {
+                        item_meta.insert(item.outpoint.clone(), meta.clone());
+                    }
+                } else {
+                    uncached_indices.push(idx);
+                }
+            }
+        } else {
+            uncached_indices.extend(0..items.len());
+        }
+        let ci_map = if uncached_indices.is_empty() {
+            HashMap::new()
+        } else {
+            tb.read_item_custom_instructions(2000)
+        };
+        let mut newly_cached: Vec<((String, Option<String>), CachedToolboxItem)> =
+            Vec::with_capacity(uncached_indices.len());
+        for idx in uncached_indices {
+            let item = &mut items[idx];
             if let Some(ref existing_iss) = item.issuer_key {
                 item.issuer_key = normalize_issuer_identity_key(existing_iss);
             }
@@ -3341,6 +3390,24 @@ impl AppServices {
                             entry.issuer_attested = true;
                         }
                     }
+                }
+            }
+            newly_cached.push((
+                (item.outpoint.clone(), item.art_blob_hash.clone()),
+                CachedToolboxItem {
+                    name: item.name.clone(),
+                    mime: item.mime.clone(),
+                    origin_outpoint: item.origin_outpoint.clone(),
+                    issuer_key: item.issuer_key.clone(),
+                    art: item_art.get(&item.outpoint).cloned(),
+                    meta: item_meta.get(&item.outpoint).cloned(),
+                },
+            ));
+        }
+        if !newly_cached.is_empty() {
+            if let Ok(mut cache) = self.toolbox_item_cache.lock() {
+                for (k, v) in newly_cached {
+                    cache.insert(k, v);
                 }
             }
         }
@@ -3594,7 +3661,6 @@ impl AppServices {
                         Some((origin, Some((ct, b64))))
                     }));
                 }
-                let mut chunk_hit = false;
                 for h in handles {
                     if let Ok(Some((origin, res))) = h.await {
                         if let Ok(mut inf) = svc.item_art_inflight.lock() {
@@ -3607,7 +3673,6 @@ impl AppServices {
                                     mem.insert(origin.clone(), Some(uri));
                                 }
                                 new_durable.push((origin, mime, b64));
-                                chunk_hit = true;
                                 any_hit = true;
                             }
                             None => {
@@ -3618,18 +3683,18 @@ impl AppServices {
                         }
                     }
                 }
-                if chunk_hit {
-                    let next = svc.patch_tx.borrow().wrapping_add(1);
-                    let _ = svc.patch_tx.send(next);
-                }
             }
             if let Ok(mut inf) = svc.item_art_inflight.lock() {
                 for o in &missing {
                     inf.remove(o);
                 }
             }
-            if any_hit && !new_durable.is_empty() {
-                svc.persist_item_art_cache(&new_durable);
+            if any_hit {
+                if !new_durable.is_empty() {
+                    svc.persist_item_art_cache(&new_durable);
+                }
+                let next = svc.patch_tx.borrow().wrapping_add(1);
+                let _ = svc.patch_tx.send(next);
             }
         });
     }

@@ -6,17 +6,92 @@ use dioxus::prelude::*;
 mod loader {
     use aeon_native::ImagePixels;
     use base64::Engine;
-    use std::{collections::VecDeque, sync::{Mutex, OnceLock}};
+    use std::{
+        collections::HashMap,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Mutex, OnceLock,
+        },
+    };
     const MAX_ENCODED: usize = 2 * 1024 * 1024;
-    const CACHE_BYTES: usize = 32 * 1024 * 1024;
-    static CACHE: Mutex<VecDeque<(String, ImagePixels)>> = Mutex::new(VecDeque::new());
+    const CACHE_BYTES: usize = 64 * 1024 * 1024;
+    type CacheKey = (usize, u64, u32);
+    struct CacheState {
+        entries: HashMap<CacheKey, (u64, usize, ImagePixels)>,
+        total_bytes: usize,
+    }
+    static CACHE: OnceLock<Mutex<CacheState>> = OnceLock::new();
+    static TICK: AtomicU64 = AtomicU64::new(1);
+
+    fn cache() -> &'static Mutex<CacheState> {
+        CACHE.get_or_init(|| {
+            Mutex::new(CacheState {
+                entries: HashMap::new(),
+                total_bytes: 0,
+            })
+        })
+    }
+
+    fn http_client() -> &'static reqwest::Client {
+        static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+        CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .expect("artwork http client")
+        })
+    }
+
+    /// O(1) UI-thread-safe cache key: hashes length plus head/middle/tail samples
+    /// instead of running SHA-256 over 200KB+ base64 data URIs on every render.
+    fn fast_key(src: &str, max_dim: u32) -> CacheKey {
+        let b = src.as_bytes();
+        let len = b.len();
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut mix = |slice: &[u8]| {
+            for &byte in slice {
+                h ^= byte as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        if len <= 384 {
+            mix(b);
+        } else {
+            mix(&b[..128]);
+            let mid = len / 2;
+            mix(&b[mid - 64..mid + 64]);
+            mix(&b[len - 128..]);
+        }
+        (len, h, max_dim)
+    }
+
+    pub fn target_max_dim(width: Option<u32>, height: Option<u32>) -> u32 {
+        match width.max(height) {
+            Some(d) => (d.saturating_mul(2)).clamp(64, 512),
+            None => 256,
+        }
+    }
+
     pub fn runtime() -> &'static tokio::runtime::Runtime {
         static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-        RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2)
-            .enable_all().build().expect("artwork runtime"))
+        RT.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("artwork runtime")
+        })
     }
+
     pub fn decode(bytes: &[u8]) -> Option<ImagePixels> {
-        if bytes.len() > MAX_ENCODED { return None; }
+        decode_capped(bytes, 512)
+    }
+
+    pub fn decode_capped(bytes: &[u8], max_dim: u32) -> Option<ImagePixels> {
+        if bytes.len() > MAX_ENCODED {
+            return None;
+        }
+        let max_dim = max_dim.clamp(64, 512);
         if std::str::from_utf8(bytes).is_ok_and(|text| text.contains("<svg")) {
             // Inscription SVG is untrusted: no filesystem/network image references.
             let mut options = resvg::usvg::Options::default();
@@ -24,11 +99,15 @@ mod loader {
             options.image_href_resolver.resolve_data = Box::new(|_, _, _| None);
             let tree = resvg::usvg::Tree::from_data(bytes, &options).ok()?;
             let size = tree.size();
-            let scale = (512.0 / size.width().max(size.height())).min(1.0);
+            let scale = (max_dim as f32 / size.width().max(size.height())).min(1.0);
             let width = (size.width() * scale).ceil().max(1.0) as u32;
             let height = (size.height() * scale).ceil().max(1.0) as u32;
             let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
-            resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+            resvg::render(
+                &tree,
+                resvg::tiny_skia::Transform::from_scale(scale, scale),
+                &mut pixmap.as_mut(),
+            );
             // tiny-skia stores premultiplied RGBA; ImagePixels requires straight RGBA.
             let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
             for pixel in pixmap.pixels() {
@@ -37,63 +116,98 @@ mod loader {
             }
             return ImagePixels::rgba8(width, height, rgba).ok();
         }
-        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(2048);
         limits.max_image_height = Some(2048);
         limits.max_alloc = Some(32 * 1024 * 1024);
         reader.limits(limits);
         let mut img = reader.decode().ok()?;
-        // Cap decoded raster artwork to 512px on the longest side (matching SVG
-        // rasterization) so high-res cards do not thrash the 32 MB cache or GPU.
-        const MAX_DIM: u32 = 512;
-        if img.width() > MAX_DIM || img.height() > MAX_DIM {
-            img = img.resize(MAX_DIM, MAX_DIM, image::imageops::FilterType::Triangle);
+        if img.width() > max_dim || img.height() > max_dim {
+            img = img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle);
         }
         let rgba = img.into_rgba8();
         ImagePixels::rgba8(rgba.width(), rgba.height(), rgba.into_raw()).ok()
     }
-    pub fn get_cached(src: &str) -> Option<ImagePixels> {
-        use sha2::{Digest, Sha256};
-        let key = hex::encode(Sha256::digest(src.as_bytes()));
-        CACHE.lock().ok()?.iter().find(|(k, _)| k == &key).map(|(_, p)| p.clone())
+
+    pub fn get_cached(src: &str, max_dim: u32) -> Option<ImagePixels> {
+        let key = fast_key(src, max_dim);
+        let mut state = cache().lock().ok()?;
+        let entry = state.entries.get_mut(&key)?;
+        entry.0 = TICK.fetch_add(1, Ordering::Relaxed);
+        Some(entry.2.clone())
     }
+
+    #[allow(dead_code)]
     pub async fn load(src: String) -> Option<ImagePixels> {
-        use sha2::{Digest, Sha256};
-        let key = hex::encode(Sha256::digest(src.as_bytes()));
-        if let Some(pixels) = CACHE.lock().ok()?.iter().find(|(k, _)| k == &key).map(|(_, p)| p.clone()) {
+        load_capped(src, 512).await
+    }
+
+    pub async fn load_capped(src: String, max_dim: u32) -> Option<ImagePixels> {
+        let max_dim = max_dim.clamp(64, 512);
+        if let Some(pixels) = get_cached(&src, max_dim) {
             return Some(pixels);
         }
+        let key = fast_key(&src, max_dim);
         static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
         let _slot = SLOTS.acquire().await.ok()?;
         let bytes = if src.starts_with("data:image/") {
             let (head, body) = src.split_once(',')?;
-            if !head.ends_with(";base64") || body.len() > MAX_ENCODED * 4 / 3 + 4 { return None; }
+            if !head.ends_with(";base64") || body.len() > MAX_ENCODED * 4 / 3 + 4 {
+                return None;
+            }
             base64::engine::general_purpose::STANDARD.decode(body).ok()?
         } else {
             let url = reqwest::Url::parse(&src).ok()?;
-            if url.scheme() != "https" { return None; }
-            let mut response = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10))
-                .build().ok()?.get(url).send().await.ok()?.error_for_status().ok()?;
-            if response.content_length().is_some_and(|n| n > MAX_ENCODED as u64) { return None; }
+            if url.scheme() != "https" {
+                return None;
+            }
+            let mut response = http_client()
+                .get(url)
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?;
+            if response.content_length().is_some_and(|n| n > MAX_ENCODED as u64) {
+                return None;
+            }
             let mut bytes = Vec::new();
             while let Some(chunk) = response.chunk().await.ok()? {
-                if bytes.len() + chunk.len() > MAX_ENCODED { return None; }
+                if bytes.len() + chunk.len() > MAX_ENCODED {
+                    return None;
+                }
                 bytes.extend_from_slice(&chunk);
             }
             bytes
         };
-        let pixels = tokio::task::spawn_blocking(move || decode(&bytes)).await.ok()??;
-        if let Ok(mut cache) = CACHE.lock() {
-            let size = |p: &ImagePixels| p.width() as usize * p.height() as usize * 4;
-            let px_size = size(&pixels);
+        let pixels = tokio::task::spawn_blocking(move || decode_capped(&bytes, max_dim))
+            .await
+            .ok()??;
+        if let Ok(mut state) = cache().lock() {
+            let px_size = pixels.width() as usize * pixels.height() as usize * 4;
             if px_size <= CACHE_BYTES {
-                while cache.iter().map(|(_, p)| size(p)).sum::<usize>() + px_size > CACHE_BYTES {
-                    if cache.pop_front().is_none() {
+                if let Some((_, old_size, _)) = state.entries.remove(&key) {
+                    state.total_bytes = state.total_bytes.saturating_sub(old_size);
+                }
+                while state.total_bytes + px_size > CACHE_BYTES {
+                    let Some(oldest_key) = state
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, (tick, _, _))| *tick)
+                        .map(|(k, _)| *k)
+                    else {
                         break;
+                    };
+                    if let Some((_, evicted_size, _)) = state.entries.remove(&oldest_key) {
+                        state.total_bytes = state.total_bytes.saturating_sub(evicted_size);
                     }
                 }
-                cache.push_back((key, pixels.clone()));
+                let tick = TICK.fetch_add(1, Ordering::Relaxed);
+                state.entries.insert(key, (tick, px_size, pixels.clone()));
+                state.total_bytes += px_size;
             }
         }
         Some(pixels)
@@ -111,12 +225,17 @@ pub fn ArtworkImage(
 ) -> Element {
     #[cfg(feature = "aeon")]
     {
-        let cached = loader::get_cached(&src);
-        let result = use_resource(use_reactive((&src,), |(src,)| async move {
-            if let Some(pixels) = loader::get_cached(&src) {
+        let max_dim = loader::target_max_dim(width, height);
+        let cached = loader::get_cached(&src, max_dim);
+        let result = use_resource(use_reactive((&src, &max_dim), |(src, max_dim)| async move {
+            if let Some(pixels) = loader::get_cached(&src, max_dim) {
                 return (src, Some(pixels));
             }
-            let pixels = loader::runtime().spawn(loader::load(src.clone())).await.ok().flatten();
+            let pixels = loader::runtime()
+                .spawn(loader::load_capped(src.clone(), max_dim))
+                .await
+                .ok()
+                .flatten();
             (src, pixels)
         }));
         // A recycled card must never paint the previous source while a new one loads.

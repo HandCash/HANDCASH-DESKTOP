@@ -483,17 +483,26 @@ fn group_by_identity<'a>(
 ) -> (Vec<IdentityShelf<'a>>, Vec<&'a ItemCardRow>) {
     use handcash_engine::collectables::{self, Attribution};
     let mut resolved = BTreeMap::new();
+    let mut issuer_cache: std::collections::HashMap<(String, Option<String>, bool), crate::state::ResolvedIssuerDisplay> =
+        std::collections::HashMap::new();
     let projected: Vec<_> = items
         .iter()
         .map(|item| {
             let mut view = read_item(item, snap);
             if let Some(key) = collectables::normalize_issuer(&view.issuer) {
-                let r = services.resolve_issuer_display(
-                    chain,
-                    &key,
-                    non_empty(Some(&view.bap_id)),
-                    view.issuer_attested,
-                );
+                let bap_opt = non_empty(Some(&view.bap_id)).map(ToString::to_string);
+                let cache_key = (key.clone(), bap_opt.clone(), view.issuer_attested);
+                let r = issuer_cache
+                    .entry(cache_key)
+                    .or_insert_with(|| {
+                        services.resolve_issuer_display(
+                            chain,
+                            &key,
+                            bap_opt.as_deref(),
+                            view.issuer_attested,
+                        )
+                    })
+                    .clone();
                 view.attribution = match r.state {
                     "listed" | "verified" | "imitation" | "shared-name" => {
                         Some(Attribution::Verified {
@@ -626,7 +635,7 @@ fn collect_grid_card(
                 },
                 div { class: "collectable-media",
                     if let Some(art_url) = art_url {
-                        ArtworkImage { class: "collectable-img", src: art_url.clone(), alt: item.name.clone() }
+                        ArtworkImage { class: "collectable-img", src: art_url.clone(), alt: item.name.clone(), width: 160, height: 160 }
                     } else {
                         span { class: "collectable-media-fallback", "aria-hidden": "true",
                             CollectablesIcon { size: 36 }
@@ -688,7 +697,7 @@ fn collect_list_row(
                 },
                 div { class: "collectable-media collectable-media-sm",
                     if let Some(art_url) = art_url {
-                        ArtworkImage { class: "collectable-img", src: art_url.clone(), alt: item.name.clone() }
+                        ArtworkImage { class: "collectable-img", src: art_url.clone(), alt: item.name.clone(), width: 44, height: 44 }
                     } else {
                         span { class: "collectable-media-fallback", "aria-hidden": "true",
                             CollectablesIcon { size: 22 }
@@ -726,7 +735,7 @@ fn collect_list_row(
     }
 }
 
-const ITEMS_PAGE_SIZE: usize = 48;
+const ITEMS_PAGE_SIZE: usize = 24;
 
 fn section_visible_count(limits: &BTreeMap<String, usize>, section_key: &str, total: usize) -> usize {
     limits
@@ -821,12 +830,12 @@ pub fn InventoryPanel(
     let mut selected_outpoints = selected_outpoints_ext.unwrap_or(local_selected);
     let mut shelf_view = use_signal(|| (Option::<String>::None, BTreeMap::<String, usize>::new()));
     let last_prefetch_key =
-        use_hook(|| std::cell::RefCell::new((String::new(), 0usize, 0usize)));
+        use_hook(|| std::cell::RefCell::new((String::new(), 0usize)));
     let mut last_seq = use_signal(|| dock_trigger.map(|t| t.read().seq).unwrap_or_default());
 
-    // Trigger bounded background prefetch only when the snapshot changes, never on
-    // every keystroke, shelf toggle, or checkbox click.
-    let prefetch_key = (chain.clone(), snap.items.len(), snap.item_art.len());
+    // Trigger bounded background prefetch only when the item list changes, never on
+    // every thumbnail arrival, keystroke, shelf toggle, or checkbox click.
+    let prefetch_key = (chain.clone(), snap.items.len());
     if !snap.items.is_empty() && *last_prefetch_key.borrow() != prefetch_key {
         *last_prefetch_key.borrow_mut() = prefetch_key;
         services.prefetch_missing_item_art(&chain, &snap);
