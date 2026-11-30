@@ -130,6 +130,8 @@ import {
   prepareBrcActionSpend,
   runExclusiveSpend,
 } from './spendGuard'
+import { moveActiveAccountForSpend, spendNeedsMove } from './spendAutoMove'
+import { activeAccountSpendRefusal } from './vaultAccountHolding'
 import { spendBlockedMessage } from './walletCoordinator'
 import { withImmediateAppBroadcast } from './appCreateAction'
 import { funnelAppSignedCheque } from './appSignedCheque'
@@ -497,6 +499,48 @@ async function refreshBsvPrice(): Promise<void> {
 async function refreshCoinPrices(chain: CoinChain): Promise<void> {
   const [{ refreshBsvMarket }, { refreshUsdPerBsv }] = await Promise.all([import('./bsvMarket'), import('./fx')])
   await Promise.all([refreshUsdPerBsv(), refreshBsvMarket(false, chain)].map(p => p.catch(() => null)))
+}
+
+const HOLDING_GUARDED_BRC100_METHODS: ReadonlySet<string> = new Set([
+  'createSignature',
+  'createHmac',
+  'encrypt',
+  'decrypt',
+  'acquireCertificate',
+  'proveCertificate',
+  'relinquishCertificate',
+  'relinquishOutput',
+  'abortAction',
+  'revealCounterpartyKeyLinkage',
+  'revealSpecificKeyLinkage',
+  'createAdminIdentityProof',
+  'claimCloudHandle',
+  'clearClaimedCloudHandle',
+  'beginHandCashImport',
+  'completeHandCashImport',
+  'createMarketPurchaseIntent',
+  'executeArcUsdcFractionalize',
+  'executeArcUsdcRedeem',
+  'issueHandle',
+])
+
+async function runHeldBrc100Signing<T>(
+  active: { identityKey: string; accountIndex?: number; vaultMaster?: import('./vaultMaster').VaultMaster | null },
+  fn: () => Promise<T>,
+): Promise<T> {
+  const refusal = activeAccountSpendRefusal(active as Parameters<typeof activeAccountSpendRefusal>[0])
+  if (refusal) {
+    if (spendNeedsMove(refusal) && active.vaultMaster) {
+      await moveActiveAccountForSpend({
+        identityKey: active.identityKey,
+        accountIndex: active.accountIndex ?? 0,
+        vaultMaster: active.vaultMaster,
+      })
+    } else {
+      throw new Error(refusal)
+    }
+  }
+  return runExclusiveSpend(fn, undefined, { promote: false })
 }
 
 export async function dispatchWalletMethod(
@@ -1247,21 +1291,33 @@ async function handleBrc100RequestInner(
 
   if (method === 'issueHandle') {
     try {
-      const issued = await issueHandleCertificate(
-        originator ?? '',
-        args,
-        walletHandleIssueDeps(() => getActiveWallet()?.identityKey ?? null, event.request_id),
+      const issued = await runHeldBrc100Signing(active, () =>
+        issueHandleCertificate(
+          originator ?? '',
+          args,
+          walletHandleIssueDeps(() => getActiveWallet()?.identityKey ?? null, event.request_id),
+        ),
       )
       return { status: 200, body: JSON.stringify(issued) }
     } catch (err) {
-      if (!(err instanceof HandleIssueError)) throw err
+      if (err instanceof HandleIssueError) {
+        return {
+          status: err.status,
+          body: JSON.stringify({
+            status: 'error',
+            code: err.code,
+            description: err.message,
+            ...(err.reason ? { reason: err.reason } : {}),
+          }),
+        }
+      }
+      const mapped = brcSpendErrorCode(err)
       return {
-        status: err.status,
+        status: mapped.status,
         body: JSON.stringify({
           status: 'error',
-          code: err.code,
-          description: err.message,
-          ...(err.reason ? { reason: err.reason } : {}),
+          code: mapped.code,
+          description: mapped.description,
         }),
       }
     }
@@ -1701,6 +1757,26 @@ async function handleBrc100RequestInner(
       )
       lapActionPhase(event.request_id, 'ingest')
       liveAction(bridgeActionId(event.request_id))?.stage('settling')
+    } else if (HOLDING_GUARDED_BRC100_METHODS.has(method)) {
+      // Signing, key-using, certificate, and state-mutating BRC-100 methods
+      // must never run on an account held by another device without moving it
+      // here first through the holding guard / exclusive spend fence.
+      try {
+        result = await runHeldBrc100Signing(active, () =>
+          dispatchWalletMethod(active.wallet, method, args, originator),
+        )
+      } catch (err) {
+        const blocked = spendBlockedMessage(err)
+        const mapped = brcSpendErrorCode(blocked ? new Error(blocked) : err)
+        return {
+          status: mapped.status,
+          body: JSON.stringify({
+            status: 'error',
+            code: mapped.code,
+            description: mapped.description,
+          }),
+        }
+      }
     } else {
       // Reads share the wallet with background ingest but must not raise spend
       // priority. Mint Studio / explorers poll `listOutputs` while a ticker is

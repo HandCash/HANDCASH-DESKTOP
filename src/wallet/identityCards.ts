@@ -1,36 +1,43 @@
 /**
  * Identity cards: pure projection for the credit-card deck on Identity.
  *
- * Card 1 is always the wallet identity key alone. Every further card is a
- * collected identity that meets the BRC-169 handle format: this wallet's own
- * claimed handle, then each saved friend that pins a handle.
+ * Card 1 is always the wallet identity key alone (naked ID). If this wallet
+ * holds a claimed handle IPT, it is represented by a card in the exact same
+ * deck — never in a separate section and never mixed with contacts.
  */
-import { friendHasFixedHandle, type Friend } from './friends'
 import type { HandleIptView } from './handleIpt'
 
 export type IdentityCard = {
   id: string
   kind: 'key' | 'handle'
-  /** Large line: key groups for the key card, `$handle` otherwise. */
+  /** Large line: 'Identity key' for the key card, `$handle` for an IPT. */
   title: string
-  /** Four-character groups, credit-card number style. */
+  /** Four-character groups, credit-card number style (rendered in 2 rows of 4). */
   groups: string[]
   holder: string
   identityKey: string
   own: boolean
 }
 
-/** Identity key as four-character groups: first 16 and last 16 hex chars, 4 rows of 4 groups collapse to 2 lines. */
+/** Identity key as four-character groups: first 16 and last 16 hex chars (8 groups → 2 rows of 4). */
 export function keyGroups(key: string): string[] {
   const k = key.trim().toLowerCase()
   const hex = k.length > 32 ? k.slice(0, 16) + k.slice(-16) : k
   return hex.match(/.{1,4}/g) ?? []
 }
 
+/** Split four-character key groups into rows of 4 (2 rows for a standard key). */
+export function keyGroupRows(groups: readonly string[]): string[][] {
+  const rows: string[][] = []
+  for (let i = 0; i < groups.length; i += 4) {
+    rows.push(groups.slice(i, i + 4))
+  }
+  return rows
+}
+
 export function buildIdentityCards(
   identityKey: string,
   ownHandle: HandleIptView,
-  friends: readonly Friend[],
 ): IdentityCard[] {
   const cards: IdentityCard[] = [
     {
@@ -52,22 +59,6 @@ export function buildIdentityCards(
       holder: 'YOU',
       identityKey: ownHandle.identityKey || identityKey,
       own: true,
-    })
-  }
-  const seen = new Set<string>([identityKey.toLowerCase()])
-  for (const f of friends) {
-    if (!friendHasFixedHandle(f)) continue
-    const k = f.identityKey.toLowerCase()
-    if (seen.has(k)) continue
-    seen.add(k)
-    cards.push({
-      id: `friend-${f.id}`,
-      kind: 'handle',
-      title: (f.handle?.trim() || f.label).trim(),
-      groups: keyGroups(f.identityKey),
-      holder: f.label.replace(/^[$@]/, '').toUpperCase(),
-      identityKey: f.identityKey,
-      own: false,
     })
   }
   return cards

@@ -37,12 +37,43 @@ export type HandleIptView = {
   state: 'certificate' | 'tip' | 'empty'
   /** Present when a local certificate binds the name. */
   claimedAt?: number
+  /** Present when `state === 'tip'` (filed `iptnft` outpoint and asset id). */
+  assetId?: string
+  tipOutpoint?: string
+}
+
+export type HandleIptTipRef = {
+  assetId: string
+  outpoint: string
+}
+
+/** Project a filed `iptnft` handle tip into the IPT view model. */
+export function handleIptFromTip(args: {
+  handle: string
+  domain?: string
+  identityKey: string
+  assetId: string
+  outpoint: string
+  displayLabel?: string | null
+}): HandleIptView {
+  const handle = normalizeHandleName(args.handle)
+  return {
+    profile: HANDLE_IPT_PROFILE,
+    label: args.displayLabel || `$${handle}`,
+    handle,
+    domain: args.domain || HOME_HANDLE_DOMAIN,
+    identityKey: args.identityKey,
+    state: 'tip',
+    assetId: args.assetId,
+    tipOutpoint: args.outpoint,
+  }
 }
 
 /** Project a claimed handle into the IPT view model Identity / Collect use. */
 export function handleIptFromClaim(
   claimed: ClaimedHandleState | null,
   displayLabel: string | null,
+  tip?: HandleIptTipRef | null,
 ): HandleIptView {
   if (!claimed) {
     return {
@@ -53,6 +84,15 @@ export function handleIptFromClaim(
       identityKey: '',
       state: 'empty',
     }
+  }
+  if (tip && tip.assetId && tip.outpoint) {
+    return handleIptFromTip({
+      handle: claimed.handle,
+      identityKey: claimed.identityKey,
+      assetId: tip.assetId,
+      outpoint: tip.outpoint,
+      displayLabel,
+    })
   }
   return {
     profile: HANDLE_IPT_PROFILE,

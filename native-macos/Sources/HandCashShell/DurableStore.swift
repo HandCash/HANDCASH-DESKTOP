@@ -113,6 +113,14 @@ final class DurableStore {
         return ok
     }
 
+    func currentVaultOpenError() -> String? {
+        if let err = vaultOpenError { return err }
+        if fm.fileExists(atPath: fileURL(for: Self.vaultKey).path) {
+            _ = get(Self.vaultKey)
+        }
+        return vaultOpenError
+    }
+
     func safeStorageAvailable() -> Bool {
         KeychainSeal.isAvailable()
     }
@@ -165,9 +173,22 @@ final class DurableStore {
         let tmp = url.appendingPathExtension("tmp")
         do {
             try value.write(to: tmp, atomically: true, encoding: .utf8)
-            if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
-            try fm.moveItem(at: tmp, to: url)
-            if key.count > Self.maxPlainName {
+            // Atomic POSIX rename so a crash never leaves the vault file deleted.
+            if Darwin.rename(tmp.path, url.path) != 0 {
+                let code = errno
+                try? fm.removeItem(at: tmp)
+                NSLog("[DurableStore] atomic rename failed (errno=%d)", code)
+                return false
+            }
+            if isVaultKey(key) {
+                guard let readBack = try? String(contentsOf: url, encoding: .utf8),
+                      readBack == value
+                else {
+                    NSLog("[DurableStore] vault read-back verification failed")
+                    return false
+                }
+            }
+            if !Self.isPlainName(key) {
                 try key.write(to: sidecarURL(for: key), atomically: true, encoding: .utf8)
             }
             cache[key] = .some(cachePlain ?? value)

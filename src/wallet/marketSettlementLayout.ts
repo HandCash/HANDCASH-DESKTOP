@@ -16,7 +16,9 @@ import type { MarketAssetType } from './marketListing'
 import { unlockSighashByte } from './offerSeal'
 import { SELLER_SIGHASH, SELLER_SIGHASH_BYTE } from './offerTerms'
 
-export type MarketSettlementLayout = 'ordinal-v2'
+export type MarketTokenFiling = 'bntft' | 'bntnft' | 'iptft' | 'iptnft'
+export type MarketSettlementAssetType = MarketAssetType | MarketTokenFiling
+export type MarketSettlementLayout = 'ordinal-v2' | 'token-v2'
 
 export type MarketSettlementShape = {
   layout: MarketSettlementLayout
@@ -51,13 +53,32 @@ const ORDINAL: MarketSettlementShape = {
   firstChangeIndex: 4,
 }
 
-export function marketSettlementShape(_assetType: MarketAssetType): MarketSettlementShape {
-  return ORDINAL
+const TOKEN: MarketSettlementShape = {
+  layout: 'token-v2',
+  padVins: [],
+  itemVin: 0,
+  offerVin: 1,
+  padReturnOutputIndex: null,
+  buyerOutputIndex: 2,
+  sellerOutputIndex: 0,
+  feeOutputIndex: 1,
+  firstChangeIndex: 3,
 }
 
-/** True when (seller, fee) are the payment outputs of the v2 layout. */
+export function isTokenMarketFiling(assetType: string): assetType is MarketTokenFiling {
+  return assetType === 'bntft' || assetType === 'bntnft' || assetType === 'iptft' || assetType === 'iptnft'
+}
+
+export function marketSettlementShape(assetType: MarketSettlementAssetType): MarketSettlementShape {
+  return isTokenMarketFiling(assetType) ? TOKEN : ORDINAL
+}
+
+/** True when (seller, fee) are the payment outputs of a v2 layout (`ordinal-v2` or `token-v2`). */
 export function isMarketPayoutIndexPair(sellerOutputIndex: number, feeOutputIndex: number): boolean {
-  return ORDINAL.sellerOutputIndex === sellerOutputIndex && ORDINAL.feeOutputIndex === feeOutputIndex
+  return (
+    (ORDINAL.sellerOutputIndex === sellerOutputIndex && ORDINAL.feeOutputIndex === feeOutputIndex) ||
+    (TOKEN.sellerOutputIndex === sellerOutputIndex && TOKEN.feeOutputIndex === feeOutputIndex)
+  )
 }
 
 export type MarketSettlementUnlocksV2 = {
@@ -78,7 +99,7 @@ export type MarketSettlementUnlocksV2 = {
  */
 export function unlocksBindSellerPayment(
   unlocks: unknown,
-  assetType: MarketAssetType,
+  assetType: MarketSettlementAssetType,
 ): unlocks is MarketSettlementUnlocksV2 {
   if (!unlocks || typeof unlocks !== 'object') return false
   const u = unlocks as Partial<MarketSettlementUnlocksV2>

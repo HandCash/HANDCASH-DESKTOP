@@ -32,3 +32,13 @@ No publishing/deployment occurred. Required separately: approve and deploy serve
 ## Verification
 
 29 focused tests passed across logShip, logShipPrivacy, appLogRedaction, appLog and transactionTelemetry. Both renderer and Electron TypeScript checks and git diff --check passed. Tests prove local behavior, not deployed receipt, historical leakage or device installation.
+
+## Update — 29 November 2026 (BRC-CLOUD production gate probe)
+
+Read-only probe against `https://brc-cloud.bcryderman.workers.dev/v1/logs/synthetic-probe-00000000` (and current `BRC-CLOUD/src/logs.js` at `d7fa55c`):
+
+- Anonymous `GET` -> `HTTP/2 401` `{"error":"auth-required"}` (`cache-control: no-store`, `x-content-type-options: nosniff`).
+- Anonymous `DELETE` -> `HTTP/2 401` `{"error":"auth-required"}`.
+- Anonymous `POST` -> `HTTP/2 503` `{"error":"log-uploads-paused"}`.
+
+The server-side `isAdmin` read/delete gate and paused-ingestion guard are deployed and enforced in production. Authorized admin read/delete verification, time-based R2 retention, and derived-data deletion remain separate operator checks.

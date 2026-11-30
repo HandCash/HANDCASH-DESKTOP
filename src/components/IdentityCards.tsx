@@ -1,26 +1,16 @@
-import { useMemo, useSyncExternalStore } from 'react'
+import { useMemo } from 'react'
 import { copyText } from '../wallet/clipboard'
-import { listFriends, subscribeFriends } from '../wallet/friends'
 import type { HandleIptView } from '../wallet/handleIpt'
-import { buildIdentityCards } from '../wallet/identityCards'
+import { buildIdentityCards, keyGroupRows } from '../wallet/identityCards'
+import { HandCashMarkIcon } from './icons'
 
 type Props = { identityKey: string; ownHandle: HandleIptView }
 
-let friendsSnapshot = listFriends()
-function subscribe(cb: () => void) {
-  return subscribeFriends((f) => {
-    friendsSnapshot = f
-    cb()
-  })
-}
-const snapshot = () => friendsSnapshot
-
-/** Scrollable deck of credit-card-shaped identity cards. */
+/** Scrollable deck of credit-card-shaped identity cards (naked key + own IPTs). */
 export function IdentityCards({ identityKey, ownHandle }: Props) {
-  const friends = useSyncExternalStore(subscribe, snapshot)
   const cards = useMemo(
-    () => buildIdentityCards(identityKey, ownHandle, friends),
-    [identityKey, ownHandle, friends],
+    () => buildIdentityCards(identityKey, ownHandle),
+    [identityKey, ownHandle],
   )
   return (
     <div className="id-deck" data-aeon-scope="identity-cards" aria-label="Identity cards">
@@ -41,13 +31,23 @@ export function IdentityCards({ identityKey, ownHandle }: Props) {
           </span>
           <span className="id-card-chip" aria-hidden="true" />
           <span className="id-card-number mono">
-            {c.groups.map((g, i) => (
-              <span key={i}>{g}</span>
+            {keyGroupRows(c.groups).map((row, r) => (
+              <span key={r} className="id-card-number-row">
+                {row.map((g, i) => (
+                  <span key={i}>{g}</span>
+                ))}
+              </span>
             ))}
           </span>
           <span className="id-card-bottom">
             <span className="id-card-holder">{c.holder}</span>
-            <span className="id-card-mark" aria-hidden="true" />
+            {c.kind === 'handle' ? (
+              <span className="id-card-mark id-card-mark-ipt" aria-hidden="true">
+                <HandCashMarkIcon size={24} />
+              </span>
+            ) : (
+              <span className="id-card-mark" aria-hidden="true" />
+            )}
           </span>
         </button>
       ))}

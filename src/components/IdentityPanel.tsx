@@ -4,7 +4,6 @@ import { PublicIdentitiesPanel } from './PublicIdentitiesPanel'
 import { IdentityCards } from './IdentityCards'
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import type { WalletProfile } from '../machines/appMachine'
-import { copyText } from '../wallet/clipboard'
 import {
   claimedHandleForIdentity,
   subscribeClaimedCloudHandle,
@@ -100,11 +99,6 @@ export function IdentityPanel({ profile }: Props) {
     [claimed, handleLabel],
   )
 
-  const copyHandle = async () => {
-    if (!claimed) return
-    await copyText(claimed.display, { label: 'handle' })
-  }
-
   const openClaim = () => {
     void window.handcash?.openExternal?.(CLAIM_HANDLE_URL)
   }
@@ -140,26 +134,30 @@ export function IdentityPanel({ profile }: Props) {
               </div>
             </div>
 
-          {/*
-           * Handle = issuer-permissioned token (iptnft). Certificate binds the
-           * name today; on-chain tip waits on countersigned mode. Sits beside
-           * the QR so the owned handle leads the panel.
-           */}
-          <section
-            className="handle-ipt"
-            data-aeon-scope="handle-ipt"
-            data-aeon-state={handleIpt.state}
-            aria-label="Handle"
-          >
-            <header data-aeon-part="head">
-              <h3 data-aeon-part="title">Handle</h3>
-              <span data-aeon-part="profile">{handleIpt.profile}</span>
-            </header>
-            {handleIpt.state === 'empty' ? (
-              <div data-aeon-part="empty">
-                <p className="identity-handle-missing">
-                  No handle yet.
-                </p>
+            <div className="identity-meta">
+              <ul className="identity-list">
+                <li className="identity-field">
+                  <span className="identity-field-label">Network</span>
+                  <strong
+                    className="identity-network"
+                    data-network={profile.chain}
+                  >
+                    {profile.chain === 'main'
+                      ? 'Bitcoin SV Mainnet'
+                      : 'Bitcoin SV Testnet'}
+                  </strong>
+                </li>
+                {bapProfileId ? (
+                  <li className="identity-field">
+                    <span className="identity-field-label">Profile ID</span>
+                    <strong className="mono identity-bap-id" title={bapProfileId}>
+                      <ProfileIdenticon id={bapProfileId} />
+                      {shortIdentityKey(bapProfileId)}
+                    </strong>
+                  </li>
+                ) : null}
+              </ul>
+              {handleIpt.state === 'empty' ? (
                 <Button.Root
                   variant="ghost"
                   className="btn btn-ghost identity-claim-btn"
@@ -167,51 +165,9 @@ export function IdentityPanel({ profile }: Props) {
                 >
                   <Button.Label>Claim handle</Button.Label>
                 </Button.Root>
-              </div>
-            ) : (
-              <div data-aeon-part="held">
-                <button
-                  type="button"
-                  className="identity-qr-handle"
-                  data-aeon-part="label"
-                  title={`Click to copy ${handleIpt.label}`}
-                  onClick={() => void copyHandle()}
-                >
-                  {handleIpt.label}
-                </button>
-                <span
-                  data-aeon-part="owned"
-                  title="Your BRC-169 certificate binds this handle to this wallet"
-                >
-                  Owned
-                </span>
-              </div>
-            )}
-          </section>
+              ) : null}
+            </div>
           </div>
-
-          <ul className="identity-list">
-            <li className="identity-field">
-              <span className="identity-field-label">Network</span>
-              <strong
-                className="identity-network"
-                data-network={profile.chain}
-              >
-                {profile.chain === 'main'
-                  ? 'Bitcoin SV Mainnet'
-                  : 'Bitcoin SV Testnet'}
-              </strong>
-            </li>
-            {bapProfileId ? (
-              <li className="identity-field">
-                <span className="identity-field-label">Profile ID</span>
-                <strong className="mono identity-bap-id" title={bapProfileId}>
-                  <ProfileIdenticon id={bapProfileId} />
-                  {shortIdentityKey(bapProfileId)}
-                </strong>
-              </li>
-            ) : null}
-          </ul>
           <p className="identity-note">
             {bapProfileId
               ? 'People pay your wallet key. Your profile ID is the public name they check: a copycat can borrow your name and picture, never this ID.'

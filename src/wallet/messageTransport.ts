@@ -1376,6 +1376,9 @@ export async function pollInboundTipHints(args: {
   paymentTxids: string[]
   paymentHints: InboundPaymentHint[]
 }> {
+  if (await isAccountHeldElsewhereForRoot(args.rootKeyHex)) {
+    return { messages: 0, tipHints: 0, paymentTxids: [], paymentHints: [] }
+  }
   const box = normalizeMessageboxBase(args.messagebox)
   const url = `${box}/listMessages`
   try {
@@ -1804,7 +1807,18 @@ export async function acknowledgeMessageIds(
   rootKeyHex: string,
   messagebox?: string | null,
 ): Promise<void> {
+  if (await isAccountHeldElsewhereForRoot(rootKeyHex)) return
   return acknowledgeMessages(messageIds, rootKeyHex, messagebox)
+}
+
+async function isAccountHeldElsewhereForRoot(rootKeyHex: string): Promise<boolean> {
+  const [{ getWalletRuntime }, { activeAccountSpendRefusal }] = await Promise.all([
+    import('./walletRuntime'),
+    import('./vaultAccountHolding'),
+  ])
+  const active = getWalletRuntime()?.instance ?? null
+  if (!active || active.rootKeyHex !== rootKeyHex) return false
+  return activeAccountSpendRefusal(active) != null
 }
 
 export type ReviewedMessageKind =

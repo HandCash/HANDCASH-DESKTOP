@@ -134,7 +134,7 @@ final class HandcashBridge: NSObject, WKScriptMessageHandler {
         case "safeStorageAvailable":
             replyOk(id, DurableStore.shared.safeStorageAvailable())
         case "vaultOpenError":
-            if let err = DurableStore.shared.vaultOpenError {
+            if let err = DurableStore.shared.currentVaultOpenError() {
                 replyOk(id, err)
             } else {
                 replyOk(id, NSNull())

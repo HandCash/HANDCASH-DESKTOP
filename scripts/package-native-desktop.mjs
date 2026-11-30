@@ -168,6 +168,9 @@ fs.writeFileSync(
   ].join('\n'),
 )
 
+console.log('==> generate built-artifact SBOM & third-party notices')
+run(process.execPath, [path.join(root, 'scripts/generate-sbom-notices.mjs'), '--out', outDir])
+
 const releaseRoot = path.join(root, 'release')
 fs.mkdirSync(releaseRoot, { recursive: true })
 const zipName =

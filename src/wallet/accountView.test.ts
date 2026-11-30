@@ -6,8 +6,11 @@ vi.mock('./balanceSnapshot', () => ({ readTrustedBalanceSnapshot: (...args: unkn
 
 import {
   accountViewBalance,
+  accountViewSats,
   clearAccountView,
   getAccountView,
+  loadAccountViewProjection,
+  resetAccountViewProjectionsForTest,
   subscribeAccountView,
   takeViewedAccountForSpend,
   viewAccount,
@@ -50,6 +53,7 @@ function steps(overrides: Partial<{ move: boolean | string; switchFails: boolean
 describe('account view', () => {
   beforeEach(() => {
     clearAccountView()
+    resetAccountViewProjectionsForTest()
     snapshot.mockReset()
   })
 
@@ -103,5 +107,71 @@ describe('account view', () => {
       takeViewedAccountForSpend({ view, master }, s),
     ])
     expect(s.move).toHaveBeenCalledTimes(1)
+  })
+
+  it('loads a remote display projection when no local cache exists (newly paired device)', async () => {
+    snapshot.mockReturnValue(null)
+    viewAccount(view)
+    let resolveProbe!: (v: { kind: 'present'; etag: string | null; exportedAt: number | null; bytes: number | null; spendableSats: number | null; actionCount: number | null }) => void
+    const probe = vi.fn(() => new Promise<Awaited<ReturnType<NonNullable<Parameters<typeof loadAccountViewProjection>[2]>['probe']>>>((r) => { resolveProbe = r }))
+    const listener = vi.fn()
+    const off = subscribeAccountView(listener)
+
+    const loading = loadAccountViewProjection(view, master, { probe, now: () => 5000 })
+    expect(accountViewBalance(view)).toEqual({ kind: 'loading' })
+    expect(accountViewSats(accountViewBalance(view))).toBeNull()
+
+    resolveProbe({
+      kind: 'present',
+      etag: '"e1"',
+      exportedAt: 4200,
+      bytes: 1024,
+      spendableSats: 98765,
+      actionCount: 12,
+    })
+    const result = await loading
+    expect(result).toEqual({ kind: 'remote', sats: 98765, readAt: 4200, actionCount: 12 })
+    expect(accountViewBalance(view)).toEqual(result)
+    expect(accountViewSats(result)).toBe(98765)
+    expect(listener).toHaveBeenCalledTimes(2)
+    off()
+  })
+
+  it('never invents a zero balance when the remote probe is absent or lacks spendableSats', async () => {
+    snapshot.mockReturnValue(null)
+    const absent = await loadAccountViewProjection(view, master, {
+      probe: async () => ({ kind: 'absent' }),
+    })
+    expect(absent).toEqual({ kind: 'unavailable' })
+
+    const noHeader = await loadAccountViewProjection(view, master, {
+      probe: async () => ({
+        kind: 'present',
+        etag: null,
+        exportedAt: 100,
+        bytes: 512,
+        spendableSats: null,
+        actionCount: null,
+      }),
+    })
+    expect(noHeader).toEqual({ kind: 'unavailable' })
+  })
+
+  it('prefers the newer balance between local cache and remote projection', async () => {
+    snapshot.mockReturnValue({ identityKey: 'ik-2', chain: 'main', sats: 1000, readAt: 200 })
+    await loadAccountViewProjection(view, master, {
+      probe: async () => ({
+        kind: 'present',
+        etag: null,
+        exportedAt: 300,
+        bytes: 512,
+        spendableSats: 2500,
+        actionCount: 4,
+      }),
+    })
+    expect(accountViewBalance(view)).toEqual({ kind: 'remote', sats: 2500, readAt: 300, actionCount: 4 })
+
+    snapshot.mockReturnValue({ identityKey: 'ik-2', chain: 'main', sats: 3000, readAt: 500 })
+    expect(accountViewBalance(view)).toEqual({ kind: 'cached', sats: 3000, readAt: 500 })
   })
 })

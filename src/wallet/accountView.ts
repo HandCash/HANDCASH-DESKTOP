@@ -16,6 +16,7 @@
  */
 import { appendAppLog } from './appLog'
 import { readTrustedBalanceSnapshot } from './balanceSnapshot'
+import type { RemoteBrc39Head } from './historyRemoteProbe'
 import type { Chain } from './vault'
 import type { VaultMaster } from './vaultMaster'
 
@@ -30,13 +31,35 @@ export type AccountView = {
 /** Display-only balance for a viewed account. Never spend authority. */
 export type AccountViewBalance =
   | { kind: 'cached'; sats: number; readAt: number }
+  | { kind: 'remote'; sats: number; readAt: number; actionCount: number | null }
+  | { kind: 'loading' }
   | { kind: 'unavailable' }
+
+type RemoteAccountProjection = {
+  sats: number
+  readAt: number
+  actionCount: number | null
+}
 
 let current: AccountView | null = null
 const listeners = new Set<() => void>()
+const remoteProjections = new Map<string, RemoteAccountProjection>()
+const probingKeys = new Set<string>()
+const projectionFlights = new Map<string, Promise<AccountViewBalance>>()
+
+function projectionKey(view: Pick<AccountView, 'identityKey' | 'chain'>): string {
+  return `${view.chain}:${view.identityKey}`
+}
 
 function emit(): void {
   for (const listener of listeners) listener()
+}
+
+function emitProjectionUpdate(): void {
+  // Clone `current` so useSyncExternalStore(subscribeAccountView, getAccountView)
+  // sees a fresh snapshot reference when the remote projection resolves.
+  if (current) current = { ...current }
+  emit()
 }
 
 export function getAccountView(): AccountView | null {
@@ -63,7 +86,89 @@ export function subscribeAccountView(listener: () => void): () => void {
 
 export function accountViewBalance(view: Pick<AccountView, 'identityKey' | 'chain'>): AccountViewBalance {
   const snapshot = readTrustedBalanceSnapshot(view.identityKey, view.chain)
-  return snapshot ? { kind: 'cached', sats: snapshot.sats, readAt: snapshot.readAt } : { kind: 'unavailable' }
+  const key = projectionKey(view)
+  const remote = remoteProjections.get(key)
+  if (remote && (!snapshot || snapshot.readAt === 0 || remote.readAt >= snapshot.readAt)) {
+    return { kind: 'remote', sats: remote.sats, readAt: remote.readAt, actionCount: remote.actionCount }
+  }
+  if (snapshot) return { kind: 'cached', sats: snapshot.sats, readAt: snapshot.readAt }
+  if (probingKeys.has(key)) return { kind: 'loading' }
+  return { kind: 'unavailable' }
+}
+
+/** Spendable-display sats from a viewed-account balance, or null when unavailable/loading. */
+export function accountViewSats(balance: AccountViewBalance): number | null {
+  return balance.kind === 'cached' || balance.kind === 'remote' ? balance.sats : null
+}
+
+export type AccountViewProjectionDeps = {
+  probe?: (view: AccountView, master: VaultMaster) => Promise<RemoteBrc39Head | null>
+  now?: () => number
+}
+
+async function defaultProbeRemote(view: AccountView, master: VaultMaster): Promise<RemoteBrc39Head | null> {
+  const [{ rootKeyHexForAccount }, { getHistoryBackupPrefs, historyBackupObjectUrl }, { probeRemoteBrc39 }] =
+    await Promise.all([
+      import('./vaultAccounts'),
+      import('./historyBackupPrefs'),
+      import('./historyRemoteProbe'),
+    ])
+  let url: string
+  try {
+    url = historyBackupObjectUrl(view.identityKey, getHistoryBackupPrefs())
+  } catch {
+    return null
+  }
+  const rootKeyHex = rootKeyHexForAccount(master, view.accountIndex)
+  return probeRemoteBrc39(rootKeyHex, url)
+}
+
+/**
+ * Load a read-only remote display projection for a viewed account (single
+ * authenticated BRC-39 HEAD request). Never downloads into IndexedDB, never
+ * opens a signing Toolbox, and never invents a zero balance.
+ */
+export function loadAccountViewProjection(
+  view: AccountView,
+  master: VaultMaster,
+  deps?: AccountViewProjectionDeps,
+): Promise<AccountViewBalance> {
+  const key = projectionKey(view)
+  const existing = projectionFlights.get(key)
+  if (existing) return existing
+  const hadKnown =
+    remoteProjections.has(key) || readTrustedBalanceSnapshot(view.identityKey, view.chain) != null
+  probingKeys.add(key)
+  if (!hadKnown) emitProjectionUpdate()
+  const probe = deps?.probe ?? defaultProbeRemote
+  const now = deps?.now ?? Date.now
+  const run = (async (): Promise<AccountViewBalance> => {
+    try {
+      const head = await probe(view, master)
+      if (head?.kind === 'present' && head.spendableSats != null) {
+        remoteProjections.set(key, {
+          sats: head.spendableSats,
+          readAt: head.exportedAt ?? now(),
+          actionCount: head.actionCount ?? null,
+        })
+      }
+    } catch {
+      /* Display-only projection: fall back to cached snapshot or unavailable. */
+    } finally {
+      probingKeys.delete(key)
+      projectionFlights.delete(key)
+      emitProjectionUpdate()
+    }
+    return accountViewBalance(view)
+  })()
+  projectionFlights.set(key, run)
+  return run
+}
+
+export function resetAccountViewProjectionsForTest(): void {
+  remoteProjections.clear()
+  probingKeys.clear()
+  projectionFlights.clear()
 }
 
 export type TakeForSpendSteps<W> = {

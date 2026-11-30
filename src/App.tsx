@@ -148,9 +148,14 @@ export function App() {
         if (cancelled) return
         if (vaultOpenError) throw new Error(vaultOpenError)
         if (cancelled) return
-        const orphanedToolbox = !hasVault() ? await hasOrphanedToolboxWallet() : false
-        if (cancelled) return
         const vaultPresent = hasVault()
+        if (!vaultPresent && window.handcash?.vaultOpenError) {
+          const postReadError = await window.handcash.vaultOpenError()
+          if (cancelled) return
+          if (postReadError) throw new Error(postReadError)
+        }
+        const orphanedToolbox = !vaultPresent ? await hasOrphanedToolboxWallet() : false
+        if (cancelled) return
         send({
           type: 'BOOTSTRAPPED',
           hasVault: vaultPresent,
