@@ -623,23 +623,58 @@ pub fn ActivityFeed(
         div { class: "connected-panel-head",
             h2 { "{title}" }
             if show_filters {
-                button {
-                    r#type: "button",
-                    class: if *filters_open.read() || active_filter_count > 0 {
-                        "btn btn-ghost payment-filter-toggle is-active"
-                    } else {
-                        "btn btn-ghost payment-filter-toggle"
-                    },
-                    aria_expanded: *filters_open.read(),
-                    onclick: move |_| {
-                        let next = !*filters_open.read();
-                        filters_open.set(next);
-                    },
-                    FilterIcon { size: 15 }
-                    if active_filter_count > 0 {
-                        span { "Filters ({active_filter_count})" }
-                    } else {
-                        span { "Filters" }
+                if embedded {
+                    crate::ui::primitives::TitlebarActions {
+                        section: crate::machines::NavSection::Activity,
+                        class: "connected-panel-head-actions",
+                        button {
+                            r#type: "button",
+                            class: if *filters_open.read() || active_filter_count > 0 {
+                                "wallet-nav-chrome-btn activity-filter-btn is-active"
+                            } else {
+                                "wallet-nav-chrome-btn activity-filter-btn"
+                            },
+                            aria_label: if active_filter_count > 0 {
+                                format!("Filter activity ({active_filter_count} active)")
+                            } else {
+                                "Filter activity".into()
+                            },
+                            aria_expanded: *filters_open.read(),
+                            title: if active_filter_count > 0 {
+                                format!("Filters ({active_filter_count})")
+                            } else {
+                                "Filters".into()
+                            },
+                            "data-active": if *filters_open.read() || active_filter_count > 0 { Some("true") } else { None },
+                            onclick: move |_| {
+                                let next = !*filters_open.read();
+                                filters_open.set(next);
+                            },
+                            FilterIcon { size: 16 }
+                            if active_filter_count > 0 {
+                                span { class: "wallet-nav-action-badge", "{active_filter_count}" }
+                            }
+                        }
+                    }
+                } else {
+                    button {
+                        r#type: "button",
+                        class: if *filters_open.read() || active_filter_count > 0 {
+                            "btn btn-ghost payment-filter-toggle is-active"
+                        } else {
+                            "btn btn-ghost payment-filter-toggle"
+                        },
+                        aria_expanded: *filters_open.read(),
+                        onclick: move |_| {
+                            let next = !*filters_open.read();
+                            filters_open.set(next);
+                        },
+                        FilterIcon { size: 15 }
+                        if active_filter_count > 0 {
+                            span { "Filters ({active_filter_count})" }
+                        } else {
+                            span { "Filters" }
+                        }
                     }
                 }
             }
@@ -651,6 +686,7 @@ pub fn ActivityFeed(
             div {
                 class: "history-embedded history-with-filters",
                 "data-aeon-scope": "activity-feed",
+                {head}
                 {body}
             }
         }

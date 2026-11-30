@@ -6,13 +6,13 @@ use dioxus::prelude::*;
 use std::sync::OnceLock;
 
 pub const HANDCASH_MARK_SVG: &str =
-    include_str!("../../../../public/brand/handcash-mark-green.svg");
-/// Same file `src/assets/brand/index.ts` ships as `markGreenPng` (handcash_v6_icon.png).
+    include_str!("../assets/brand/handcash-mark-green.svg");
+/// Bundled HandCash mark PNG (handcash_v6_icon.png).
 const HANDCASH_MARK_GREEN_PNG: &[u8] =
-    include_bytes!("../../../../src/assets/brand/handcash-mark-green.png");
+    include_bytes!("../assets/brand/handcash-mark-green.png");
 
-/// `src/assets/brand/bsv-logo.png` — TS `bsvLogoDefault`.
-const BSV_LOGO_PNG: &[u8] = include_bytes!("../../../../src/assets/brand/bsv-logo.png");
+/// Bundled BSV logo PNG.
+const BSV_LOGO_PNG: &[u8] = include_bytes!("../assets/brand/bsv-logo.png");
 
 pub fn bsv_logo_png_data_uri() -> &'static str {
     static URI: OnceLock<String> = OnceLock::new();
@@ -100,6 +100,26 @@ pub fn HandCashBrandMark(#[props(default = 28)] size: u32) -> Element {
                 alt: "HandCash",
                 draggable: "false",
             }
+        }
+    }
+}
+
+/// HandCash mark (ring, hub and spoke) as a one-colour glyph — 1:1 port of TS `HandCashMarkIcon`.
+#[component]
+pub fn HandCashMarkIcon(#[props(default = 24)] size: u32) -> Element {
+    rsx! {
+        svg {
+            view_box: "0 0 24 24",
+            width: "{size}",
+            height: "{size}",
+            fill: "currentColor",
+            "aria-hidden": "true",
+            path {
+                fill_rule: "evenodd",
+                d: "M12 4.125a7.875 7.875 0 1 0 0 15.75 7.875 7.875 0 0 0 0-15.75zm0 2.25a5.625 5.625 0 1 1 0 11.25 5.625 5.625 0 0 1 0-11.25z",
+            }
+            path { d: "M12 9.56a2.44 2.44 0 1 0 0 4.88 2.44 2.44 0 0 0 0-4.88z" }
+            path { d: "M12 10.6h7.1v2.8H12z" }
         }
     }
 }

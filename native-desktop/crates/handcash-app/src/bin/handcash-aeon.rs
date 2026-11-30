@@ -33,6 +33,7 @@ fn install_crash_log() {
 
 fn main() {
     install_crash_log();
+    handcash_app::theme::register_bundled_fonts();
     let t0 = Instant::now();
     let (tx, rx) = tokio::sync::watch::channel(StartupPhase::Loading {
         label: "Starting HandCash…",

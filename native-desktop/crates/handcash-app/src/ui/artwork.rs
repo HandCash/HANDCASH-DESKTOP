@@ -1,6 +1,7 @@
 // Copyright HandCash. Licensed under the Apache License, Version 2.0.
 //! Display-only media bridge: Aeon consumes pixels, never fetches img src itself.
 use dioxus::prelude::*;
+use std::sync::Arc;
 
 #[cfg(feature = "aeon")]
 mod loader {
@@ -10,7 +11,7 @@ mod loader {
         collections::HashMap,
         sync::{
             atomic::{AtomicU64, Ordering},
-            Mutex, OnceLock,
+            Arc, Mutex, OnceLock,
         },
     };
     const MAX_ENCODED: usize = 2 * 1024 * 1024;
@@ -147,6 +148,10 @@ mod loader {
     }
 
     pub async fn load_capped(src: String, max_dim: u32) -> Option<ImagePixels> {
+        load_capped_shared(Arc::<str>::from(src), max_dim).await
+    }
+
+    pub async fn load_capped_shared(src: Arc<str>, max_dim: u32) -> Option<ImagePixels> {
         let max_dim = max_dim.clamp(64, 512);
         if let Some(pixels) = get_cached(&src, max_dim) {
             return Some(pixels);
@@ -154,12 +159,21 @@ mod loader {
         let key = cache_key(&src, max_dim);
         static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
         let _slot = SLOTS.acquire().await.ok()?;
-        let bytes = if src.starts_with("data:image/") {
-            let (head, body) = src.split_once(',')?;
-            if !head.ends_with(";base64") || body.len() > MAX_ENCODED * 4 / 3 + 4 {
-                return None;
-            }
-            base64::engine::general_purpose::STANDARD.decode(body).ok()?
+        if let Some(pixels) = get_cached(&src, max_dim) {
+            return Some(pixels);
+        }
+        let pixels = if src.starts_with("data:image/") {
+            let src_bg = Arc::clone(&src);
+            tokio::task::spawn_blocking(move || {
+                let (head, body) = src_bg.split_once(',')?;
+                if !head.ends_with(";base64") || body.len() > MAX_ENCODED * 4 / 3 + 4 {
+                    return None;
+                }
+                let bytes = base64::engine::general_purpose::STANDARD.decode(body).ok()?;
+                decode_capped(&bytes, max_dim)
+            })
+            .await
+            .ok()??
         } else {
             let url = reqwest::Url::parse(&src).ok()?;
             if url.scheme() != "https" {
@@ -182,11 +196,10 @@ mod loader {
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            bytes
+            tokio::task::spawn_blocking(move || decode_capped(&bytes, max_dim))
+                .await
+                .ok()??
         };
-        let pixels = tokio::task::spawn_blocking(move || decode_capped(&bytes, max_dim))
-            .await
-            .ok()??;
         if let Ok(mut state) = cache().lock() {
             let px_size = pixels.width() as usize * pixels.height() as usize * 4;
             if px_size <= CACHE_BYTES {
@@ -213,6 +226,74 @@ mod loader {
         }
         Some(pixels)
     }
+}
+
+/// Arc-shared artwork URI so Dioxus prop diffing is O(1) pointer equality and
+/// large base64 data URIs are never cloned on the UI thread.
+#[derive(Clone, Debug)]
+pub struct SharedArtworkSrc(pub Arc<str>);
+
+impl SharedArtworkSrc {
+    pub fn new(src: impl Into<Arc<str>>) -> Self {
+        Self(src.into())
+    }
+}
+
+impl PartialEq for SharedArtworkSrc {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+/// Zero-clone variant of `ArtworkImage` for large inventory lists and facepiles.
+#[component]
+pub fn SharedArtworkImage(
+    src: SharedArtworkSrc,
+    #[props(default)] alt: String,
+    #[props(default)] class: Option<String>,
+    #[props(default)] width: Option<u32>,
+    #[props(default)] height: Option<u32>,
+) -> Element {
+    #[cfg(feature = "aeon")]
+    {
+        let max_dim = loader::target_max_dim(width, height);
+        let key = loader::cache_key(&src.0, max_dim);
+        let cached = loader::get_cached(&src.0, max_dim);
+        let src_for_load = if cached.is_some() { None } else { Some(Arc::clone(&src.0)) };
+        let result = use_resource(use_reactive((&key,), move |(key,)| {
+            let src_opt = src_for_load.clone();
+            async move {
+                let Some(src) = src_opt else {
+                    return (key, None);
+                };
+                if let Some(pixels) = loader::get_cached(&src, key.2) {
+                    return (key, Some(pixels));
+                }
+                let pixels = loader::runtime()
+                    .spawn(loader::load_capped_shared(src, key.2))
+                    .await
+                    .ok()
+                    .flatten();
+                (key, pixels)
+            }
+        }));
+        let resolved = result.read();
+        let current = resolved.as_ref().filter(|(k, _)| *k == key);
+        let pixels = cached.or_else(|| current.and_then(|(_, pixels)| pixels.clone()));
+        let state = if pixels.is_some() { "ready" } else if current.is_some() { "unavailable" } else { "loading" };
+        return rsx! {
+            img {
+                class,
+                alt,
+                width: width.map(|n| n.to_string()),
+                height: height.map(|n| n.to_string()),
+                "data-aeon-state": state,
+                "aeon-image": pixels.map(|p| aeon_native::ImageAttr::new(p).into_attr_value()),
+            }
+        };
+    }
+    #[cfg(not(feature = "aeon"))]
+    rsx! { img { src: src.0.as_ref(), alt, class, width: width.map(|n| n.to_string()), height: height.map(|n| n.to_string()) } }
 }
 
 /// Uses the derived/cached source selected by the wallet, never custody metadata.
@@ -381,5 +462,22 @@ mod tests {
         assert_eq!((vector.width(), vector.height()), (24, 12));
         assert!(loader::decode(b"not an image").is_none());
         assert!(loader::runtime().block_on(loader::load("file:///etc/passwd".into())).is_none());
+    }
+
+    #[test]
+    fn shared_artwork_src_uses_arc_and_decodes_pixels() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="blue"/></svg>"##;
+        let uri = format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(svg)
+        );
+        let a = super::SharedArtworkSrc::new(uri.as_str());
+        let b = a.clone();
+        assert_eq!(a, b);
+        assert!(std::sync::Arc::ptr_eq(&a.0, &b.0));
+        let p = loader::runtime()
+            .block_on(loader::load_capped_shared(std::sync::Arc::clone(&a.0), 64))
+            .unwrap();
+        assert_eq!((p.width(), p.height()), (16, 16));
     }
 }

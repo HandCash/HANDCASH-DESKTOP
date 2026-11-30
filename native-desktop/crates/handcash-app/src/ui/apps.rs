@@ -75,7 +75,7 @@ pub fn AppAvatar(
             }
             if cur_state != "fallback" {
                 img {
-                    class: "app-avatar-img",
+                    class: if cur_state == "ready" { "app-avatar-img is-ready" } else { "app-avatar-img" },
                     src: "{icon_url}",
                     alt: "",
                     onload: move |_| state.set("ready"),

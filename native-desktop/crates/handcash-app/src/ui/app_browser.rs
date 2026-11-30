@@ -297,9 +297,7 @@ pub fn AppBrowserTabSwitcher(
     }
 }
 
-/// 1:1 port of `src/components/AppBrowserPanel.tsx`.
-/// Opens apps in a dedicated native webview host (`handcash-shell`) or the OS browser
-/// connected to the local BRC-100 bridge.
+/// Opens apps in the OS browser connected to the local BRC-100 bridge.
 #[component]
 pub fn AppBrowserPanel(
     name: String,
@@ -346,7 +344,7 @@ pub fn AppBrowserPanel(
                     button {
                         r#type: "button",
                         aria_label: "Reload",
-                        title: "Reload in webview",
+                        title: "Open in browser",
                         onclick: move |_| {
                             let _ = crate::native_services::launch_app_browser_window(&reload_url);
                         },
@@ -386,7 +384,7 @@ pub fn AppBrowserPanel(
                 status_banner::Root { tone: status_banner::StatusTone::Info, status: Some("ready".to_string()),
                     status_banner::Copy {
                         status_banner::Title { "{name} is ready on the local BRC-100 bridge" }
-                        status_banner::Body { "Launch {safe_url} in a dedicated native webview window or your system browser." }
+                        status_banner::Body { "Open {safe_url} in your system browser connected to the local BRC-100 bridge." }
                     }
                 }
                 div { class: "actions",

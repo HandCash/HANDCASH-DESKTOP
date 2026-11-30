@@ -205,21 +205,6 @@ pub fn launch_app_browser_window(url: &str) -> Result<String, String> {
     if !ok_scheme {
         return Err("Only https:// or localhost URLs may be opened.".into());
     }
-    // Prefer sibling `handcash-shell` native webview host when installed beside us,
-    // otherwise open directly in the OS browser connected to the local BRC-100 bridge.
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let shell_name = if cfg!(target_os = "windows") {
-                "handcash-shell.exe"
-            } else {
-                "handcash-shell"
-            };
-            let candidate = dir.join(shell_name);
-            if candidate.exists() && Command::new(&candidate).args(["--url", trimmed]).spawn().is_ok() {
-                return Ok("Opened in native webview window".into());
-            }
-        }
-    }
     open::that(trimmed).map_err(|e| format!("Could not open browser: {e}"))?;
     Ok("Opened in browser".into())
 }

@@ -45,7 +45,7 @@ pub fn HandCashApp() -> Element {
     let services = use_context::<Arc<AppServices>>();
     let mut os_theme = use_signal(read_resolved_theme);
     let appearance = use_signal(|| services.load_appearance());
-    let existing_vault = use_signal(|| services.load_vault_record());
+    let existing_vault = use_hook(|| services.load_vault_record());
 
     // Auto-unlock passwordless vaults (mirrors `src/App.tsx` + `src/wallet/deviceLockPrefs.ts`).
     let initial_session = use_hook(|| {
@@ -67,7 +67,7 @@ pub fn HandCashApp() -> Element {
     let app_machine = use_aeon_machine::<AppMachine>();
     use_hook(|| {
         let snap = snapshot.peek().clone();
-        let has_vault = existing_vault.peek().is_some();
+        let has_vault = existing_vault.is_some();
         app_machine.send(AppEvent::Bridge {
             online: snap.bridge_online,
         });
@@ -100,23 +100,35 @@ pub fn HandCashApp() -> Element {
     let mut nav_child = use_signal(|| Option::<NavChild>::None);
     let currency = use_signal(|| DisplayCurrency::Usd);
     let fiat_code = use_signal(|| services.load_fiat_currency());
+    let mut accepted_coins = use_signal(|| services.load_accepted_coins());
     let mut fx_rates = use_signal(|| services.current_fx_rates());
     let mut toast = use_signal(|| Option::<ToastNotice>::None);
     let mut fresh_mnemonic = use_signal(|| Option::<String>::None);
 
-    let initial_auth_mode = if existing_vault.read().is_some() {
+    let initial_auth_mode = if existing_vault.is_some() {
         AuthFormMode::Unlock
     } else {
         AuthFormMode::Entry
     };
     let mut auth_mode = use_signal(move || initial_auth_mode);
 
-    // Keep WalletStatusMachine synchronized with AppMachine session transitions.
-    use_effect(move || {
-        wallet_status.send(WalletStatusEvent::Session {
-            session: app_state_to_wallet_session(app_machine.state()),
+    // Keep WalletStatusMachine synchronized with AppMachine session transitions
+    // and reload persisted accepted_coins when entering Ready (e.g. after onboarding).
+    {
+        let svc_acc = Arc::clone(&services);
+        use_effect(move || {
+            let st = app_machine.state();
+            wallet_status.send(WalletStatusEvent::Session {
+                session: app_state_to_wallet_session(st),
+            });
+            if st == AppState::Ready {
+                let loaded = svc_acc.load_accepted_coins();
+                if *accepted_coins.peek() != loaded {
+                    accepted_coins.set(loaded);
+                }
+            }
         });
-    });
+    }
 
     // Live FX rate updates + initial background fetch (12 fiat currencies).
     {
@@ -302,7 +314,15 @@ pub fn HandCashApp() -> Element {
                                     });
                                 },
                                 span { class: "status-dot", "data-tone": status_view.tone.as_str() }
-                                span { class: "status-pill-sizer", aria_hidden: true, "Synced" }
+                                span {
+                                    class: "status-pill-sizer",
+                                    aria_hidden: true,
+                                    if cfg!(feature = "aeon") && status_view.label.chars().count() > 6 {
+                                        "{status_view.label}"
+                                    } else {
+                                        "Synced"
+                                    }
+                                }
                                 primitives::TextOverflowCarousel {
                                     label: status_view.label.to_string(),
                                     class: "status-pill-label".to_string(),
@@ -317,7 +337,15 @@ pub fn HandCashApp() -> Element {
                                 "data-tone": status_view.tone.as_str(),
                                 title: "{status_view.detail}",
                                 span { class: "status-dot", "data-tone": status_view.tone.as_str() }
-                                span { class: "status-pill-sizer", aria_hidden: true, "Synced" }
+                                span {
+                                    class: "status-pill-sizer",
+                                    aria_hidden: true,
+                                    if cfg!(feature = "aeon") && status_view.label.chars().count() > 6 {
+                                        "{status_view.label}"
+                                    } else {
+                                        "Synced"
+                                    }
+                                }
                                 primitives::TextOverflowCarousel {
                                     label: status_view.label.to_string(),
                                     class: "status-pill-label".to_string(),
@@ -454,6 +482,7 @@ pub fn HandCashApp() -> Element {
                                         currency,
                                         fiat_code,
                                         fx_rates,
+                                        accepted_coins,
                                         appearance,
                                         toast,
                                         fresh_mnemonic,
@@ -478,7 +507,10 @@ pub fn HandCashApp() -> Element {
                     let upd_phase = upd.get("phase").and_then(|v| v.as_str()).unwrap_or("idle").to_string();
                     let upd_ver = upd.get("availableVersion").and_then(|v| v.as_str()).map(ToString::to_string);
                     rsx! {
-                        permissions::PermissionModalHost {}
+                        permissions::PermissionModalHost {
+                            wallet_unlocked: app_state == AppState::Ready,
+                            toast: Some(toast),
+                        }
                         platform_extras::UpdatePrompt {
                             phase: upd_phase,
                             available_version: upd_ver,
@@ -501,7 +533,6 @@ pub fn HandCashApp() -> Element {
                         platform_extras::ScreenshotToast { copied_version: shot_ver }
                     }
                 }
-                chrome::AppToastHost { toast }
             }
             }
         }

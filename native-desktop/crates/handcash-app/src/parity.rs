@@ -1245,6 +1245,8 @@ mod tests {
             grant_duration: "week".into(),
             amount_primary: None,
             amount_secondary: None,
+            amount_label: None,
+            amount_note: None,
             item_outpoint: None,
             token_id: None,
             item_name: None,

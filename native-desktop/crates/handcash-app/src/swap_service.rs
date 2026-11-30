@@ -1,0 +1,1268 @@
+// Copyright HandCash. Licensed under the Apache License, Version 2.0.
+//! Pure-Rust Swaps engine with 1:1 parity to TypeScript (`src/wallet/swap/*`):
+//! - `assets.ts`: `SwapAsset` (`MarketCoin`), Exolix codes, decimal conversion
+//! - `offer.ts`: canonical signed swap offers (BRC-42 `(2, "swap order")`), verification, cancel & filled signatures
+//! - `fee.ts`: 0.5% success-only fee, claim cost floors, `fee_leg_of`, `taker_totals`, `lock_within`
+//! - `routing.ts`: `route_swap` (direct >= Exolix best-then-oldest, then Exolix, then worse direct), `intercept_price`
+//! - `exolix.ts` & `exolixSwap.ts`: live Exolix v2 fixed-rate quotes, exchange creation & validation, durable `SwapRecord`
+//! - `offerBook.ts`: `draft_offer_at_market`, BRC-CLOUD `/v1/market/swap-offers` browse/publish/cancel
+//! - `htlc.ts`: Bitcoin-family HTLC script builder (P2WSH for LTC/BTC, P2SH for BCH/DOGE)
+
+use crate::health::PUBLIC_BRC_CLOUD_ORIGIN;
+use crate::machines::MarketCoin;
+use crate::multicoin::{format_coin_units, parse_coin_decimal, validate_coin_address};
+use handcash_primitives::encoding::{decode_hex, encode_hex, sha256};
+use handcash_primitives::keys::{
+    anyone_private_key, hash160, sign_ecdsa_der, verify_ecdsa_der, Counterparty, KeyDeriver,
+    SecretKeyBytes,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+pub const EXOLIX_RATE_URL: &str = "https://exolix.com/api/v2/rate";
+pub const EXOLIX_TX_URL: &str = "https://exolix.com/api/v2/transactions";
+pub const SWAP_OFFER_PROTOCOL: (u8, &str) = (2, "swap order");
+pub const MAX_OFFER_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+pub const MAX_OFFER_SKEW_MS: i64 = 5 * 60 * 1000;
+pub const SWAP_FEE_BPS: u128 = 50;
+pub const FEE_FLOOR_CLAIMS: u128 = 10;
+pub const HANDCASH_SWAP_FEE_PUB: &str =
+    "03a7844691b951beb4261441a53e5248fba582babb72ce189e8b21e8dfe8442487";
+pub const TAKER_LOCK_S: u64 = 36 * 3600;
+pub const MAKER_LOCK_S: u64 = 12 * 3600;
+pub const MAKER_FUND_WITHIN_S: u64 = 24 * 3600;
+pub const SWAP_RECORDS_KEY_BASE: &str = "handcash.swap.exolix.v1";
+
+const OFFER_DOMAIN: &str = "handcash swap offer v1\n";
+const CANCEL_DOMAIN: &str = "handcash swap offer cancel v1\n";
+const FILLED_DOMAIN: &str = "handcash swap offer filled v1\n";
+const PRICE_SCALE: u128 = 100_000_000;
+const PART_SHARE: u128 = 10;
+
+/// Exolix coin & network codes matching `src/wallet/swap/assets.ts`.
+pub fn exolix_codes(coin: MarketCoin) -> Option<(&'static str, &'static str)> {
+    match coin {
+        MarketCoin::Bsv => Some(("BSV", "BSV")),
+        MarketCoin::Ltc => Some(("LTC", "LTC")),
+        MarketCoin::Bch => Some(("BCH", "BCH")),
+        MarketCoin::Btc => Some(("BTC", "BTC")),
+        MarketCoin::Doge => Some(("DOGE", "DOGE")),
+        // Arc is not an Exolix network — direct wallet-to-wallet only.
+        MarketCoin::ArcUsd => None,
+    }
+}
+
+/// Upper bound of one claim transaction per coin (`DIRECT_CLAIM_COST`).
+pub const fn direct_claim_cost(coin: MarketCoin) -> u128 {
+    match coin {
+        MarketCoin::Bsv => 100,
+        MarketCoin::Ltc => 1_000,
+        MarketCoin::Bch => 500,
+        MarketCoin::Btc => 5_000,
+        MarketCoin::Doge => 200_000,
+        MarketCoin::ArcUsd => 100_000,
+    }
+}
+
+pub fn parse_swap_asset(raw: &str) -> Option<MarketCoin> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bsv" => Some(MarketCoin::Bsv),
+        "ltc" => Some(MarketCoin::Ltc),
+        "bch" => Some(MarketCoin::Bch),
+        "btc" => Some(MarketCoin::Btc),
+        "doge" => Some(MarketCoin::Doge),
+        "arc-usd" => Some(MarketCoin::ArcUsd),
+        _ => None,
+    }
+}
+
+pub fn units_to_decimal(coin: MarketCoin, units: u128) -> String {
+    format_coin_units(coin, units)
+}
+
+pub fn decimal_to_units(coin: MarketCoin, raw: &str) -> Option<u128> {
+    parse_coin_decimal(coin, raw).map(u128::from)
+}
+
+pub fn decimal_f64_to_units(coin: MarketCoin, val: f64) -> Option<u128> {
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    let d = coin.decimals() as usize + 2;
+    let formatted = format!("{val:.d$}");
+    decimal_to_units(coin, &formatted)
+}
+
+// ---------------------------------------------------------------------------
+// Signed Swap Offers (`src/wallet/swap/offer.ts`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferPrice {
+    pub give: String,
+    pub get: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwapOffer {
+    pub v: u8,
+    pub maker: String,
+    pub give: String,
+    pub get: String,
+    pub price: OfferPrice,
+    pub min_get: String,
+    pub max_get: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub nonce: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub messagebox: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedSwapOffer {
+    #[serde(flatten)]
+    pub offer: SwapOffer,
+    pub sig: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfferRefusal {
+    Malformed,
+    Signature,
+    Expired,
+    NotYetValid,
+    TooLong,
+}
+
+/// Canonical digest matching `swapOfferDigest` in `src/wallet/swap/offer.ts`.
+pub fn swap_offer_digest(offer: &SwapOffer) -> [u8; 32] {
+    let fields = json!([
+        offer.v,
+        offer.maker,
+        offer.give,
+        offer.get,
+        offer.price.give,
+        offer.price.get,
+        offer.min_get,
+        offer.max_get,
+        offer.created_at,
+        offer.expires_at,
+        offer.nonce,
+        offer.messagebox.as_deref().unwrap_or(""),
+    ]);
+    let mut msg = Vec::with_capacity(OFFER_DOMAIN.len() + 256);
+    msg.extend_from_slice(OFFER_DOMAIN.as_bytes());
+    msg.extend_from_slice(fields.to_string().as_bytes());
+    sha256(&msg)
+}
+
+pub fn swap_offer_cancel_digest(nonce: &str) -> [u8; 32] {
+    let mut msg = Vec::with_capacity(CANCEL_DOMAIN.len() + nonce.len());
+    msg.extend_from_slice(CANCEL_DOMAIN.as_bytes());
+    msg.extend_from_slice(nonce.as_bytes());
+    sha256(&msg)
+}
+
+pub fn swap_offer_filled_digest(nonce: &str, filled: u128) -> [u8; 32] {
+    let payload = format!("{FILLED_DOMAIN}{nonce}\n{filled}");
+    sha256(payload.as_bytes())
+}
+
+pub fn sign_swap_offer(offer: SwapOffer, root: &SecretKeyBytes) -> Result<SignedSwapOffer, String> {
+    let maker_pub = root.public_key_hex().map_err(|e| e.to_string())?;
+    if maker_pub != offer.maker {
+        return Err("The offer names another maker.".into());
+    }
+    let deriver = KeyDeriver::new(root.clone());
+    let child = deriver
+        .derive_private_key(
+            SWAP_OFFER_PROTOCOL,
+            &offer.nonce,
+            Counterparty::parse(Some("anyone"), false),
+        )
+        .map_err(|e| e.to_string())?;
+    let digest = swap_offer_digest(&offer);
+    let sig = sign_ecdsa_der(&child, &digest).map_err(|e| e.to_string())?;
+    Ok(SignedSwapOffer {
+        offer,
+        sig: encode_hex(&sig),
+    })
+}
+
+pub fn sign_swap_offer_cancel(nonce: &str, root: &SecretKeyBytes) -> Result<String, String> {
+    let deriver = KeyDeriver::new(root.clone());
+    let child = deriver
+        .derive_private_key(
+            SWAP_OFFER_PROTOCOL,
+            nonce,
+            Counterparty::parse(Some("anyone"), false),
+        )
+        .map_err(|e| e.to_string())?;
+    let digest = swap_offer_cancel_digest(nonce);
+    let sig = sign_ecdsa_der(&child, &digest).map_err(|e| e.to_string())?;
+    Ok(encode_hex(&sig))
+}
+
+pub fn sign_swap_offer_filled(
+    nonce: &str,
+    filled: u128,
+    root: &SecretKeyBytes,
+) -> Result<String, String> {
+    let deriver = KeyDeriver::new(root.clone());
+    let child = deriver
+        .derive_private_key(
+            SWAP_OFFER_PROTOCOL,
+            nonce,
+            Counterparty::parse(Some("anyone"), false),
+        )
+        .map_err(|e| e.to_string())?;
+    let digest = swap_offer_filled_digest(nonce, filled);
+    let sig = sign_ecdsa_der(&child, &digest).map_err(|e| e.to_string())?;
+    Ok(encode_hex(&sig))
+}
+
+fn is_units_str(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 18
+        && !s.starts_with('0')
+        && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_compressed_pub_hex(s: &str) -> bool {
+    s.len() == 66
+        && (s.starts_with("02") || s.starts_with("03"))
+        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_well_formed(signed: &SignedSwapOffer) -> bool {
+    let o = &signed.offer;
+    if o.v != 1 || !is_compressed_pub_hex(&o.maker) {
+        return false;
+    }
+    let (Some(give), Some(get)) = (parse_swap_asset(&o.give), parse_swap_asset(&o.get)) else {
+        return false;
+    };
+    if give == get {
+        return false;
+    }
+    if !is_units_str(&o.price.give)
+        || !is_units_str(&o.price.get)
+        || !is_units_str(&o.min_get)
+        || !is_units_str(&o.max_get)
+    {
+        return false;
+    }
+    let (Ok(min_g), Ok(max_g)) = (o.min_get.parse::<u128>(), o.max_get.parse::<u128>()) else {
+        return false;
+    };
+    if min_g > max_g || !is_hex64(&o.nonce) {
+        return false;
+    }
+    if let Some(ref mb) = o.messagebox {
+        if !mb.starts_with("https://") || mb.chars().any(char::is_whitespace) {
+            return false;
+        }
+    }
+    if signed.sig.len() < 16
+        || signed.sig.len() > 160
+        || !signed
+            .sig
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return false;
+    }
+    true
+}
+
+/// Verify offer shape, timestamps, and maker signature (never trust the offer book host).
+pub fn verify_swap_offer(
+    signed: &SignedSwapOffer,
+    now_ms: i64,
+) -> Result<(), OfferRefusal> {
+    if !is_well_formed(signed) {
+        return Err(OfferRefusal::Malformed);
+    }
+    if signed.offer.expires_at <= now_ms {
+        return Err(OfferRefusal::Expired);
+    }
+    if signed.offer.created_at > now_ms + MAX_OFFER_SKEW_MS {
+        return Err(OfferRefusal::NotYetValid);
+    }
+    if signed.offer.expires_at - signed.offer.created_at > MAX_OFFER_TTL_MS {
+        return Err(OfferRefusal::TooLong);
+    }
+    let anyone = KeyDeriver::new(anyone_private_key());
+    let cp = Counterparty::parse(Some(&signed.offer.maker), false);
+    let pub_bytes = anyone
+        .derive_public_key(SWAP_OFFER_PROTOCOL, &signed.offer.nonce, cp, false)
+        .map_err(|_| OfferRefusal::Signature)?;
+    let sig_bytes = decode_hex(&signed.sig).map_err(|_| OfferRefusal::Signature)?;
+    let digest = swap_offer_digest(&signed.offer);
+    let valid = verify_ecdsa_der(&pub_bytes, &digest, &sig_bytes).unwrap_or(false);
+    if valid {
+        Ok(())
+    } else {
+        Err(OfferRefusal::Signature)
+    }
+}
+
+pub fn fill_offer(offer: &SwapOffer, pay: u128, filled: u128) -> Option<u128> {
+    let min_g = offer.min_get.parse::<u128>().ok()?;
+    let max_g = offer.max_get.parse::<u128>().ok()?;
+    let room = max_g.checked_sub(filled)?;
+    if pay < min_g || pay > room {
+        return None;
+    }
+    let pg = offer.price.give.parse::<u128>().ok()?;
+    let pget = offer.price.get.parse::<u128>().ok()?;
+    if pget == 0 {
+        return None;
+    }
+    pay.checked_mul(pg).map(|v| v / pget)
+}
+
+pub fn offer_room(offer: &SwapOffer, filled: u128) -> Option<(u128, u128)> {
+    let min_g = offer.min_get.parse::<u128>().ok()?;
+    let max_g = offer.max_get.parse::<u128>().ok()?;
+    let room = max_g.checked_sub(filled)?;
+    if room >= min_g {
+        Some((min_g, room))
+    } else {
+        None
+    }
+}
+
+pub fn fills_in_parts(offer: &SwapOffer) -> bool {
+    match (offer.min_get.parse::<u128>(), offer.max_get.parse::<u128>()) {
+        (Ok(min_g), Ok(max_g)) => min_g < max_g,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fee Math (`src/wallet/swap/fee.ts`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwapLegId {
+    Taker,
+    Maker,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwapFee {
+    pub leg: SwapLegId,
+    pub amount: u128,
+}
+
+pub fn fee_leg_of(give: MarketCoin, get: MarketCoin) -> SwapLegId {
+    let _ = give;
+    if get == MarketCoin::Bsv {
+        SwapLegId::Taker
+    } else {
+        SwapLegId::Maker
+    }
+}
+
+pub fn swap_fee(give: MarketCoin, get: MarketCoin, pay: u128, receive: u128) -> Option<SwapFee> {
+    let leg = fee_leg_of(give, get);
+    let chain = match leg {
+        SwapLegId::Taker => get,
+        SwapLegId::Maker => give,
+    };
+    let base = match leg {
+        SwapLegId::Taker => pay,
+        SwapLegId::Maker => receive,
+    };
+    let amount = (base * SWAP_FEE_BPS) / 10_000;
+    if amount < direct_claim_cost(chain) * FEE_FLOOR_CLAIMS {
+        None
+    } else {
+        Some(SwapFee { leg, amount })
+    }
+}
+
+pub fn taker_totals(pay: u128, receive: u128, fee: Option<SwapFee>) -> (u128, u128, u128) {
+    let fee_amt = fee.map_or(0, |f| f.amount);
+    let on_taker = matches!(fee.map(|f| f.leg), Some(SwapLegId::Taker));
+    let pays = pay.saturating_add(if on_taker { fee_amt } else { 0 });
+    let receives = receive.saturating_sub(if on_taker { 0 } else { fee_amt });
+    (pays, receives, fee_amt)
+}
+
+pub fn lock_within(give: MarketCoin, get: MarketCoin, budget: u128, fill_at: impl Fn(u128) -> Option<u128>) -> u128 {
+    if fee_leg_of(give, get) != SwapLegId::Taker {
+        return budget;
+    }
+    let floor = direct_claim_cost(get) * FEE_FLOOR_CLAIMS;
+    let candidate = (budget * 10_000) / (10_000 + SWAP_FEE_BPS);
+    if let Some(gross) = fill_at(candidate) {
+        if let Some(f) = swap_fee(give, get, candidate, gross) {
+            if f.amount >= floor && candidate + f.amount <= budget {
+                return candidate;
+            }
+        }
+    }
+    budget
+}
+
+// ---------------------------------------------------------------------------
+// Routing & Intercept Pricing (`src/wallet/swap/routing.ts`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExolixQuote {
+    pub from: MarketCoin,
+    pub to: MarketCoin,
+    pub pay: u128,
+    pub receive: u128,
+    pub min: u128,
+    pub max: u128,
+    pub fetched_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExolixRefusal {
+    BelowMin { min: u128 },
+    AboveMax { max: u128 },
+    Unavailable { detail: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RankedSwapRoute {
+    Direct {
+        offer: SignedSwapOffer,
+        pay: u128,
+        lock: u128,
+        receive: u128,
+        fee: u128,
+        net: u128,
+    },
+    Exolix {
+        quote: ExolixQuote,
+        pay: u128,
+        receive: u128,
+        net: u128,
+    },
+}
+
+impl RankedSwapRoute {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Direct { .. } => "direct",
+            Self::Exolix { .. } => "exolix",
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Direct { offer, .. } => {
+                let mk = &offer.offer.maker;
+                if mk.len() > 14 {
+                    format!("Direct · {}…{}", &mk[..6], &mk[mk.len() - 4..])
+                } else {
+                    "Direct".to_string()
+                }
+            }
+            Self::Exolix { .. } => "Exolix".to_string(),
+        }
+    }
+
+    pub fn pay(&self) -> u128 {
+        match self {
+            Self::Direct { pay, .. } | Self::Exolix { pay, .. } => *pay,
+        }
+    }
+
+    pub fn receive(&self) -> u128 {
+        match self {
+            Self::Direct { receive, .. } | Self::Exolix { receive, .. } => *receive,
+        }
+    }
+
+    pub fn net(&self) -> u128 {
+        match self {
+            Self::Direct { net, .. } | Self::Exolix { net, .. } => *net,
+        }
+    }
+
+    pub fn fee(&self) -> u128 {
+        match self {
+            Self::Direct { fee, .. } => *fee,
+            Self::Exolix { .. } => 0,
+        }
+    }
+}
+
+/// Rank verified direct offers + Exolix quote matching `routeSwap` in `src/wallet/swap/routing.ts`.
+pub fn route_swap(
+    from: MarketCoin,
+    to: MarketCoin,
+    pay: u128,
+    offers: &[SignedSwapOffer],
+    exolix: Option<&ExolixQuote>,
+    now_ms: i64,
+    self_identity_key: Option<&str>,
+    filled_map: &HashMap<String, u128>,
+) -> Vec<RankedSwapRoute> {
+    let mut seen = HashSet::new();
+    let mut direct: Vec<RankedSwapRoute> = Vec::new();
+    let claim_cost = direct_claim_cost(to);
+
+    for offer in offers {
+        if verify_swap_offer(offer, now_ms).is_err() {
+            continue;
+        }
+        if !seen.insert(offer.offer.nonce.clone()) {
+            continue;
+        }
+        let (Some(o_give), Some(o_get)) = (
+            parse_swap_asset(&offer.offer.give),
+            parse_swap_asset(&offer.offer.get),
+        ) else {
+            continue;
+        };
+        if o_get != from || o_give != to {
+            continue;
+        }
+        if let Some(me) = self_identity_key {
+            if offer.offer.maker.eq_ignore_ascii_case(me) {
+                continue;
+            }
+        }
+        let filled = filled_map.get(&offer.offer.nonce).copied().unwrap_or(0);
+        let lock = lock_within(o_give, o_get, pay, |p| fill_offer(&offer.offer, p, filled));
+        let Some(gross) = fill_offer(&offer.offer, lock, filled) else {
+            continue;
+        };
+        let fee = swap_fee(o_give, o_get, lock, gross);
+        let (pays, receives, fee_amt) = taker_totals(lock, gross, fee);
+        if receives <= claim_cost {
+            continue;
+        }
+        direct.push(RankedSwapRoute::Direct {
+            offer: offer.clone(),
+            pay: pays,
+            lock,
+            receive: receives,
+            fee: fee_amt,
+            net: receives - claim_cost,
+        });
+    }
+
+    direct.sort_by(|a, b| {
+        b.net().cmp(&a.net()).then_with(|| {
+            let ca = match a {
+                RankedSwapRoute::Direct { offer, .. } => offer.offer.created_at,
+                _ => i64::MAX,
+            };
+            let cb = match b {
+                RankedSwapRoute::Direct { offer, .. } => offer.offer.created_at,
+                _ => i64::MAX,
+            };
+            ca.cmp(&cb)
+        })
+    });
+
+    let backstop = exolix.and_then(|q| {
+        if q.from == from && q.to == to && q.pay == pay {
+            Some(RankedSwapRoute::Exolix {
+                quote: q.clone(),
+                pay,
+                receive: q.receive,
+                net: q.receive,
+            })
+        } else {
+            None
+        }
+    });
+
+    if let Some(exo) = backstop {
+        let exo_net = exo.net();
+        let mut routes = Vec::with_capacity(direct.len() + 1);
+        let mut worse = Vec::new();
+        for r in direct {
+            if r.net() >= exo_net {
+                routes.push(r);
+            } else {
+                worse.push(r);
+            }
+        }
+        routes.push(exo);
+        routes.extend(worse);
+        routes
+    } else {
+        direct
+    }
+}
+
+/// Market-rate offer draft matching `draftOfferAtMarket` in `src/wallet/swap/offerBook.ts`.
+pub fn draft_offer_at_market(
+    from: MarketCoin,
+    to: MarketCoin,
+    pay: u128,
+    held: Option<u128>,
+    partial: bool,
+    usd_from: Option<f64>,
+    usd_to: Option<f64>,
+) -> Result<handcash_machines::swap::SwapOfferDraft, &'static str> {
+    if from == to {
+        return Err("same-coin");
+    }
+    if pay == 0 {
+        return Err("no-amount");
+    }
+    if let Some(h) = held {
+        if pay > h {
+            return Err("over-balance");
+        }
+    }
+    let (Some(uf), Some(ut)) = (usd_from, usd_to) else {
+        return Err("no-price");
+    };
+    if !uf.is_finite() || !ut.is_finite() || uf <= 0.0 || ut <= 0.0 {
+        return Err("no-price");
+    }
+    let dec_diff = (from.decimals() as i32) - (to.decimals() as i32);
+    let per_unit = (ut / uf) * 10f64.powi(dec_diff) * (PRICE_SCALE as f64);
+    if !per_unit.is_finite() || per_unit < 1.0 || per_unit > 1e18 {
+        return Err("no-price");
+    }
+    let price_give = per_unit.floor() as u128;
+    let want = (pay * PRICE_SCALE) / price_give;
+    if want == 0 {
+        return Err("no-amount");
+    }
+    let smallest_useful =
+        (PART_SHARE * direct_claim_cost(from) * PRICE_SCALE + price_give - 1) / price_give;
+    let part = (want / PART_SHARE).max(smallest_useful);
+    let part_want = part.min(want);
+    Ok(handcash_machines::swap::SwapOfferDraft {
+        give: from.as_str().to_string(),
+        get: to.as_str().to_string(),
+        pay,
+        want,
+        min_want: if partial { part_want } else { want },
+        part_want,
+        price: handcash_machines::swap::SwapPrice {
+            give: price_give.to_string(),
+            get: PRICE_SCALE.to_string(),
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Live Exolix HTTP Client & Durable SwapRecord (`exolix.ts`, `exolixSwap.ts`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwapRecord {
+    pub id: String,
+    pub via: String,
+    pub from: String,
+    pub to: String,
+    pub pay: String,
+    pub receive: String,
+    pub deposit_address: String,
+    pub payout: String,
+    pub stage: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub txid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payout_txid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub fn swap_record_tone(status: &str, stage: &str) -> &'static str {
+    if stage == "pay-failed" {
+        return "failed";
+    }
+    match status {
+        "success" | "claimed" | "done" => "done",
+        "refunded" => "refunded",
+        "overdue" | "failed" | "cancelled" => "failed",
+        _ => "moving",
+    }
+}
+
+pub fn swap_record_status_label(status: &str, stage: &str) -> &'static str {
+    if stage == "pay-failed" {
+        return "Deposit failed";
+    }
+    match status {
+        "wait" => "Waiting for deposit",
+        "confirmation" => "Confirming deposit",
+        "confirmed" => "Deposit confirmed",
+        "exchanging" => "Exchanging",
+        "sending" => "Sending payout",
+        "success" => "Completed",
+        "overdue" => "Expired",
+        "refunded" => "Refunded",
+        _ => "In progress",
+    }
+}
+
+fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("HTTP client failed: {e}"))
+}
+
+/// Fetch a fixed-rate quote from Exolix v2 (`GET https://exolix.com/api/v2/rate`).
+pub async fn fetch_exolix_quote(
+    from: MarketCoin,
+    to: MarketCoin,
+    pay: u128,
+    now_ms: i64,
+) -> Result<ExolixQuote, ExolixRefusal> {
+    if from == to || pay == 0 {
+        return Err(ExolixRefusal::Unavailable {
+            detail: "Nothing to swap.".into(),
+        });
+    }
+    let (Some((fc, fn_net)), Some((tc, tn_net))) = (exolix_codes(from), exolix_codes(to)) else {
+        return Err(ExolixRefusal::Unavailable {
+            detail: "Exolix does not support this coin pair; direct offers only.".into(),
+        });
+    };
+    let client = http_client().map_err(|detail| ExolixRefusal::Unavailable { detail })?;
+    let amount_str = units_to_decimal(from, pay);
+    let res = client
+        .get(EXOLIX_RATE_URL)
+        .query(&[
+            ("coinFrom", fc),
+            ("networkFrom", fn_net),
+            ("coinTo", tc),
+            ("networkTo", tn_net),
+            ("amount", amount_str.as_str()),
+            ("rateType", "fixed"),
+        ])
+        .send()
+        .await
+        .map_err(|e| ExolixRefusal::Unavailable {
+            detail: e.to_string(),
+        })?;
+    let status = res.status().as_u16();
+    let body: Value = res.json().await.unwrap_or(Value::Null);
+    if status != 200 && status != 422 {
+        return Err(ExolixRefusal::Unavailable {
+            detail: format!("Exolix HTTP {status}"),
+        });
+    }
+    let min = body
+        .get("minAmount")
+        .and_then(Value::as_f64)
+        .and_then(|v| decimal_f64_to_units(from, v));
+    let max = body
+        .get("maxAmount")
+        .and_then(Value::as_f64)
+        .and_then(|v| decimal_f64_to_units(from, v));
+    if let Some(min_u) = min {
+        if pay < min_u {
+            return Err(ExolixRefusal::BelowMin { min: min_u });
+        }
+    }
+    if let Some(max_u) = max {
+        if pay > max_u {
+            return Err(ExolixRefusal::AboveMax { max: max_u });
+        }
+    }
+    let receive = body
+        .get("toAmount")
+        .and_then(Value::as_f64)
+        .and_then(|v| decimal_f64_to_units(to, v));
+    if body.get("message").is_some() || receive.is_none() || min.is_none() || max.is_none() {
+        let detail = body
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("No fixed-rate quote available.")
+            .to_string();
+        return Err(ExolixRefusal::Unavailable { detail });
+    }
+    Ok(ExolixQuote {
+        from,
+        to,
+        pay,
+        receive: receive.unwrap(),
+        min: min.unwrap(),
+        max: max.unwrap(),
+        fetched_at_ms: now_ms,
+    })
+}
+
+/// Create an Exolix fixed-rate exchange and verify payout, refund, and deposit addresses
+/// against the confirmed quote before any coin leaves the wallet.
+pub async fn create_exolix_exchange(
+    from: MarketCoin,
+    to: MarketCoin,
+    pay: u128,
+    quoted_receive: u128,
+    own_withdrawal: &str,
+    own_refund: &str,
+    now_ms: i64,
+) -> Result<SwapRecord, String> {
+    let (Some((fc, fn_net)), Some((tc, tn_net))) = (exolix_codes(from), exolix_codes(to)) else {
+        return Err("Exolix does not support this coin pair.".into());
+    };
+    let client = http_client()?;
+    let payload = json!({
+        "coinFrom": fc,
+        "networkFrom": fn_net,
+        "coinTo": tc,
+        "networkTo": tn_net,
+        "amount": units_to_decimal(from, pay),
+        "withdrawalAddress": own_withdrawal,
+        "refundAddress": own_refund,
+        "rateType": "fixed",
+    });
+    let res = client
+        .post(EXOLIX_TX_URL)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("Exolix request failed: {e}"))?;
+    let status_code = res.status();
+    let status = status_code.as_u16();
+    let body: Value = res.json().await.unwrap_or(Value::Null);
+    if !status_code.is_success() {
+        let detail = body
+            .get("message")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("Exolix HTTP {status}"));
+        return Err(detail);
+    }
+    let id = body
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Exolix returned an exchange without an id.".to_string())?
+        .to_string();
+    let deposit_address = body
+        .get("depositAddress")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Exolix returned no deposit address.".to_string())?
+        .to_string();
+    let withdrawal_address = body
+        .get("withdrawalAddress")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !withdrawal_address.eq_ignore_ascii_case(own_withdrawal.trim()) {
+        return Err("Exolix payout address did not match this wallet; refused before paying.".into());
+    }
+    validate_coin_address(from, &deposit_address)
+        .map_err(|e| format!("Exolix deposit address invalid for {}: {e}", from.code()))?;
+    let actual_receive = body
+        .get("amountTo")
+        .and_then(|v| {
+            v.as_f64()
+                .and_then(|f| decimal_f64_to_units(to, f))
+                .or_else(|| v.as_str().and_then(|s| decimal_to_units(to, s)))
+        })
+        .ok_or_else(|| "Exolix returned an unreadable payout amount.".to_string())?;
+    if actual_receive < quoted_receive {
+        return Err("Exolix payout dropped below the confirmed quote; refused before paying.".into());
+    }
+    let ex_status = body
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("wait")
+        .to_string();
+    Ok(SwapRecord {
+        id,
+        via: "exolix".into(),
+        from: from.as_str().into(),
+        to: to.as_str().into(),
+        pay: pay.to_string(),
+        receive: actual_receive.to_string(),
+        deposit_address,
+        payout: own_withdrawal.to_string(),
+        stage: "created".into(),
+        status: ex_status,
+        txid: None,
+        payout_txid: None,
+        error: None,
+        created_at: now_ms,
+        updated_at: now_ms,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Offer Book HTTP Client (`src/wallet/swap/offerBook.ts`)
+// ---------------------------------------------------------------------------
+
+pub fn swap_offer_book_url(path: &str) -> String {
+    let base = PUBLIC_BRC_CLOUD_ORIGIN.trim_end_matches('/');
+    format!("{base}/v1/market/swap-offers{path}")
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OfferBookPage {
+    pub offers: Vec<SignedSwapOffer>,
+    pub filled: HashMap<String, u128>,
+}
+
+/// Fetch standing swap offers from BRC-CLOUD and re-verify every offer's signature locally.
+pub async fn browse_swap_offer_book(
+    give: Option<MarketCoin>,
+    get: Option<MarketCoin>,
+    now_ms: i64,
+) -> Result<OfferBookPage, String> {
+    let client = http_client()?;
+    let mut params: Vec<(&str, &str)> = vec![("limit", "100")];
+    if let Some(g) = give {
+        params.push(("give", g.as_str()));
+    }
+    if let Some(g) = get {
+        params.push(("get", g.as_str()));
+    }
+    let res = client
+        .get(swap_offer_book_url(""))
+        .query(&params)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("Offer book unavailable: {e}"))?;
+    if !res.status().is_success() {
+        return Err(format!("Offer book HTTP {}", res.status().as_u16()));
+    }
+    let body: Value = res.json().await.unwrap_or(Value::Null);
+    let mut offers = Vec::new();
+    if let Some(arr) = body.get("offers").and_then(Value::as_array) {
+        for item in arr {
+            if let Ok(signed) = serde_json::from_value::<SignedSwapOffer>(item.clone()) {
+                if verify_swap_offer(&signed, now_ms).is_ok() {
+                    offers.push(signed);
+                }
+            }
+        }
+    }
+    let mut filled = HashMap::new();
+    if let Some(obj) = body.get("filled").and_then(Value::as_object) {
+        for o in &offers {
+            if let Some(u) = obj
+                .get(&o.offer.nonce)
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u128>().ok())
+            {
+                filled.insert(o.offer.nonce.clone(), u);
+            }
+        }
+    }
+    offers.sort_by(|a, b| b.offer.created_at.cmp(&a.offer.created_at));
+    Ok(OfferBookPage { offers, filled })
+}
+
+/// Sign a swap offer draft and publish it to BRC-CLOUD (`/v1/market/swap-offers`).
+pub async fn publish_swap_offer(
+    draft: &handcash_machines::swap::SwapOfferDraft,
+    root: &SecretKeyBytes,
+    messagebox: Option<String>,
+    now_ms: i64,
+) -> Result<SignedSwapOffer, String> {
+    let maker = root.public_key_hex().map_err(|e| e.to_string())?;
+    let nonce = encode_hex(SecretKeyBytes::random().as_bytes());
+    let offer = SwapOffer {
+        v: 1,
+        maker,
+        give: draft.give.clone(),
+        get: draft.get.clone(),
+        price: OfferPrice {
+            give: draft.price.give.clone(),
+            get: draft.price.get.clone(),
+        },
+        min_get: draft.min_want.to_string(),
+        max_get: draft.want.to_string(),
+        created_at: now_ms,
+        expires_at: now_ms + MAX_OFFER_TTL_MS,
+        nonce,
+        messagebox,
+    };
+    let signed = sign_swap_offer(offer, root)?;
+    let client = http_client()?;
+    let res = client
+        .post(swap_offer_book_url(""))
+        .json(&json!({ "offer": signed }))
+        .send()
+        .await
+        .map_err(|e| format!("Offer publish failed: {e}"))?;
+    let status_code = res.status();
+    if !status_code.is_success() {
+        let body: Value = res.json().await.unwrap_or(Value::Null);
+        let detail = body
+            .get("error")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("HTTP {}", status_code.as_u16()));
+        return Err(format!("Offer book refused the offer: {detail}"));
+    }
+    Ok(signed)
+}
+
+/// Withdraw this wallet's standing offer by posting a signed cancel to BRC-CLOUD.
+pub async fn cancel_swap_offer(nonce: &str, root: &SecretKeyBytes) -> Result<(), String> {
+    let sig = sign_swap_offer_cancel(nonce, root)?;
+    let client = http_client()?;
+    let res = client
+        .post(swap_offer_book_url(&format!("/{nonce}/cancel")))
+        .json(&json!({ "sig": sig }))
+        .send()
+        .await
+        .map_err(|e| format!("Offer cancel failed: {e}"))?;
+    let status_code = res.status();
+    if !status_code.is_success() {
+        let body: Value = res.json().await.unwrap_or(Value::Null);
+        let detail = body
+            .get("error")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("HTTP {}", status_code.as_u16()));
+        return Err(format!("Offer book refused the cancel: {detail}"));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Bitcoin-Family HTLC Script Builder (`src/wallet/swap/htlc.ts`)
+// ---------------------------------------------------------------------------
+
+fn encode_script_num(n: u32) -> Vec<u8> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut v = n as u64;
+    let mut out = Vec::new();
+    while v > 0 {
+        out.push((v & 0xff) as u8);
+        v >>= 8;
+    }
+    if out.last().copied().unwrap_or(0) & 0x80 != 0 {
+        out.push(0x00);
+    }
+    out
+}
+
+fn push_data(buf: &mut Vec<u8>, data: &[u8]) {
+    let len = data.len();
+    if len <= 75 {
+        buf.push(len as u8);
+    } else if len <= 255 {
+        buf.push(0x4c);
+        buf.push(len as u8);
+    } else {
+        buf.push(0x4d);
+        buf.extend_from_slice(&(len as u16).to_le_bytes());
+    }
+    buf.extend_from_slice(data);
+}
+
+/// Build standard Bitcoin-family HTLC redeem/witness script:
+/// `OP_IF OP_SHA256 <hash32> OP_EQUALVERIFY <claimer_pk33> OP_CHECKSIG
+///  OP_ELSE <locktime> OP_CHECKLOCKTIMEVERIFY OP_DROP <refunder_pk33> OP_CHECKSIG OP_ENDIF`
+pub fn build_coin_htlc_script(
+    hash_lock: &[u8; 32],
+    claimer_pubkey: &[u8; 33],
+    refunder_pubkey: &[u8; 33],
+    locktime: u32,
+) -> Vec<u8> {
+    let mut s = Vec::with_capacity(110);
+    s.push(0x63); // OP_IF
+    s.push(0xa8); // OP_SHA256
+    push_data(&mut s, hash_lock);
+    s.push(0x88); // OP_EQUALVERIFY
+    push_data(&mut s, claimer_pubkey);
+    s.push(0xac); // OP_CHECKSIG
+    s.push(0x67); // OP_ELSE
+    let lt_bytes = encode_script_num(locktime);
+    push_data(&mut s, &lt_bytes);
+    s.push(0xb1); // OP_CHECKLOCKTIMEVERIFY
+    s.push(0x75); // OP_DROP
+    push_data(&mut s, refunder_pubkey);
+    s.push(0xac); // OP_CHECKSIG
+    s.push(0x68); // OP_ENDIF
+    s
+}
+
+/// P2WSH locking script (`OP_0 <sha256(witness_script)>`) for LTC/BTC HTLCs.
+pub fn p2wsh_locking_script(witness_script: &[u8]) -> Vec<u8> {
+    let h = sha256(witness_script);
+    let mut out = Vec::with_capacity(34);
+    out.push(0x00);
+    out.push(0x20);
+    out.extend_from_slice(&h);
+    out
+}
+
+/// P2SH locking script (`OP_HASH160 <hash160(redeem_script)> OP_EQUAL`) for BCH/DOGE HTLCs.
+pub fn p2sh_locking_script(redeem_script: &[u8]) -> Vec<u8> {
+    let h = hash160(redeem_script);
+    let mut out = Vec::with_capacity(23);
+    out.push(0xa9);
+    out.push(0x14);
+    out.extend_from_slice(&h);
+    out.push(0x87);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_swap_offer_roundtrip_and_tamper_rejection() {
+        let root = SecretKeyBytes::from_hex(&"22".repeat(32)).unwrap();
+        let maker = root.public_key_hex().unwrap();
+        let now = 1_700_000_000_000i64;
+        let offer = SwapOffer {
+            v: 1,
+            maker,
+            give: "ltc".into(),
+            get: "bsv".into(),
+            price: OfferPrice {
+                give: "50000000".into(),
+                get: "100000000".into(),
+            },
+            min_get: "10000000".into(),
+            max_get: "100000000".into(),
+            created_at: now - 1000,
+            expires_at: now + 3_600_000,
+            nonce: "ab".repeat(32),
+            messagebox: Some("https://brc-cloud.handcash.io".into()),
+        };
+        let signed = sign_swap_offer(offer, &root).unwrap();
+        assert_eq!(verify_swap_offer(&signed, now), Ok(()));
+
+        // Tampering with price invalidates signature
+        let mut bad = signed.clone();
+        bad.offer.price.give = "99999999".into();
+        assert_eq!(verify_swap_offer(&bad, now), Err(OfferRefusal::Signature));
+
+        // Expired offer is rejected
+        assert_eq!(
+            verify_swap_offer(&signed, signed.offer.expires_at + 1),
+            Err(OfferRefusal::Expired)
+        );
+    }
+
+    #[test]
+    fn route_swap_ranks_better_direct_before_exolix_and_worse_after() {
+        let now = 1_700_000_000_000i64;
+        let m1 = SecretKeyBytes::from_hex(&"33".repeat(32)).unwrap();
+        let m2 = SecretKeyBytes::from_hex(&"44".repeat(32)).unwrap();
+        let good_offer = sign_swap_offer(
+            SwapOffer {
+                v: 1,
+                maker: m1.public_key_hex().unwrap(),
+                give: "ltc".into(),
+                get: "bsv".into(),
+                price: OfferPrice {
+                    give: "60000000".into(),
+                    get: "100000000".into(),
+                },
+                min_get: "10000000".into(),
+                max_get: "200000000".into(),
+                created_at: now - 10_000,
+                expires_at: now + 3_600_000,
+                nonce: "11".repeat(32),
+                messagebox: None,
+            },
+            &m1,
+        )
+        .unwrap();
+        let worse_offer = sign_swap_offer(
+            SwapOffer {
+                v: 1,
+                maker: m2.public_key_hex().unwrap(),
+                give: "ltc".into(),
+                get: "bsv".into(),
+                price: OfferPrice {
+                    give: "40000000".into(),
+                    get: "100000000".into(),
+                },
+                min_get: "10000000".into(),
+                max_get: "200000000".into(),
+                created_at: now - 20_000,
+                expires_at: now + 3_600_000,
+                nonce: "22".repeat(32),
+                messagebox: None,
+            },
+            &m2,
+        )
+        .unwrap();
+        let exolix = ExolixQuote {
+            from: MarketCoin::Bsv,
+            to: MarketCoin::Ltc,
+            pay: 100_000_000,
+            receive: 50_000_000,
+            min: 10_000_000,
+            max: 500_000_000,
+            fetched_at_ms: now,
+        };
+        let routes = route_swap(
+            MarketCoin::Bsv,
+            MarketCoin::Ltc,
+            100_000_000,
+            &[worse_offer, good_offer],
+            Some(&exolix),
+            now,
+            None,
+            &HashMap::new(),
+        );
+        assert_eq!(routes.len(), 3);
+        assert_eq!(routes[0].kind(), "direct");
+        assert_eq!(routes[1].kind(), "exolix");
+        assert_eq!(routes[2].kind(), "direct");
+        assert!(routes[0].net() >= routes[1].net());
+        assert!(routes[1].net() > routes[2].net());
+    }
+
+    #[test]
+    fn draft_offer_at_market_and_htlc_script_build() {
+        let draft = draft_offer_at_market(
+            MarketCoin::Bsv,
+            MarketCoin::Ltc,
+            100_000_000,
+            Some(200_000_000),
+            false,
+            Some(50.0),
+            Some(100.0),
+        )
+        .unwrap();
+        assert_eq!(draft.give, "bsv");
+        assert_eq!(draft.get, "ltc");
+        assert_eq!(draft.want, 50_000_000);
+
+        let claimer = SecretKeyBytes::from_hex(&"55".repeat(32))
+            .unwrap()
+            .public_key_compressed()
+            .unwrap();
+        let refunder = SecretKeyBytes::from_hex(&"66".repeat(32))
+            .unwrap()
+            .public_key_compressed()
+            .unwrap();
+        let htlc = build_coin_htlc_script(&[0xaa; 32], &claimer, &refunder, 1_700_100_000);
+        assert_eq!(htlc[0], 0x63); // OP_IF
+        assert_eq!(*htlc.last().unwrap(), 0x68); // OP_ENDIF
+        assert_eq!(p2wsh_locking_script(&htlc).len(), 34);
+        assert_eq!(p2sh_locking_script(&htlc).len(), 23);
+    }
+}

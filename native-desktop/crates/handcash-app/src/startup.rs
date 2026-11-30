@@ -150,7 +150,7 @@ pub fn HandCashBootstrapApp() -> Element {
                                             style: "width:200px;height:4px;border-radius:999px;background:rgba(128,128,128,0.22);overflow:hidden;",
                                             div {
                                                 class: "startup-progress-fill",
-                                                style: "height:100%;width:{pct}%;background:var(--accent, #22c55e);border-radius:999px;",
+                                                style: "height:100%;width:{pct}%;background:var(--hc-accent, #22c55e);border-radius:999px;",
                                             }
                                         }
                                     }

@@ -71,6 +71,7 @@ pub const ITEM_ART_CACHE_KEY: &str = "handcash.itemArt.v1";
 pub const COLLECTABLES_VIEW_KEY: &str = "handcash.collectables.view";
 pub const FRIENDS_STORAGE_KEY: &str = "handcash.brc100.friends";
 pub const CONNECTED_APPS_STORAGE_KEY: &str = "handcash.brc100.connectedApps";
+pub const AUTO_PAY_STORAGE_KEY: &str = "handcash.brc100.autoPay";
 /// Shared with `src/wallet/labs.ts` — JSON object of enabled lab flags.
 pub const LABS_STORAGE_KEY: &str = "handcash.labs.v1";
 /// Shared with `src/wallet/acceptedCoins.ts` — `bitcoin` | `all`.
@@ -372,6 +373,16 @@ fn format_with_commas(n: u64) -> String {
     out
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoPayRecord {
+    pub enabled: bool,
+    pub max_usd: f64,
+    pub window_hours: u32,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectedAppRecord {
@@ -458,6 +469,158 @@ pub struct ResolvedIssuerDisplay {
     pub profile_id: Option<String>,
     pub image_url: Option<String>,
     pub issuer_attested: bool,
+}
+
+/// Per-batch issuer display resolver that hoists `verified_issuers` and `known_identity_names`
+/// once and memoizes per-(key, bap_id, attested) lookups across a large inventory.
+pub struct IssuerDisplayContext<'a> {
+    services: &'a AppServices,
+    chain: &'a str,
+    verified_list: Option<Vec<VerifiedIssuerEntry>>,
+    known_names: Option<Vec<(String, String)>>,
+    cache: HashMap<(String, Option<String>, bool), ResolvedIssuerDisplay>,
+}
+
+impl<'a> IssuerDisplayContext<'a> {
+    pub fn resolve(
+        &mut self,
+        issuer_key: &str,
+        bap_id: Option<&str>,
+        issuer_attested: bool,
+    ) -> ResolvedIssuerDisplay {
+        let key_clean = issuer_key.trim();
+        let norm_key =
+            normalize_issuer_identity_key(key_clean).unwrap_or_else(|| key_clean.to_string());
+        let norm_bap = bap_id.and_then(normalize_bap_id);
+        let cache_key = (norm_key.clone(), norm_bap.clone(), issuer_attested);
+        if let Some(hit) = self.cache.get(&cache_key) {
+            return hit.clone();
+        }
+        let short_key = if norm_key.is_ascii() && norm_key.len() == 66 {
+            format!("{}…{}", &norm_key[..8], &norm_key[60..])
+        } else {
+            truncate_mid(&norm_key, 10)
+        };
+
+        // An attribution key is not a signature. Match TS issuerViewFor: never
+        // lend a verified profile's name, image or listing to an unsigned claim.
+        if !issuer_attested {
+            let res = ResolvedIssuerDisplay {
+                identity_key: norm_key,
+                label: format!("Issuer claim {short_key}"),
+                state: "claim",
+                profile_id: None,
+                image_url: None,
+                issuer_attested: false,
+            };
+            self.cache.insert(cache_key, res.clone());
+            return res;
+        }
+
+        let own_profile = self.services.peer_identity_for(self.chain, &norm_key);
+        // A copied BAP stamp does not bind its signer to that profile.
+        let bap_identity = norm_bap
+            .as_deref()
+            .and_then(|id| self.services.bap_identity_for(self.chain, id))
+            .filter(|bap| {
+                bap.linked_identity_keys
+                    .iter()
+                    .any(|key| key.eq_ignore_ascii_case(&norm_key))
+            })
+            .or_else(|| self.services.linked_bap_identity_for_key(self.chain, &norm_key))
+            .or_else(|| self.services.published_bap_for_own_key(self.chain, &norm_key));
+
+        if let Some(stamped) = norm_bap.as_deref() {
+            if bap_identity.as_ref().is_none_or(|bap| bap.bap_id != stamped) {
+                let res = ResolvedIssuerDisplay {
+                    identity_key: norm_key,
+                    label: format!(
+                        "Unconfirmed profile {}",
+                        handcash_engine::collectables::short_profile_id(stamped)
+                    ),
+                    state: "unconfirmed",
+                    profile_id: Some(stamped.to_string()),
+                    image_url: None,
+                    issuer_attested,
+                };
+                self.cache.insert(cache_key, res.clone());
+                return res;
+            }
+        }
+
+        let res = if let Some(prof) = own_profile {
+            let verified_list = self
+                .verified_list
+                .get_or_insert_with(|| self.services.verified_issuers());
+            let known_names = self
+                .known_names
+                .get_or_insert_with(|| self.services.known_identity_names(self.chain));
+            let resolved_bap = bap_identity
+                .as_ref()
+                .map(|b| b.bap_id.as_str())
+                .or(norm_bap.as_deref());
+            let trust = compute_issuer_trust_state(
+                &norm_key,
+                &prof.name,
+                resolved_bap,
+                verified_list,
+                known_names,
+            );
+            ResolvedIssuerDisplay {
+                identity_key: norm_key.clone(),
+                label: prof.name,
+                state: trust,
+                profile_id: Some(resolved_bap.map(ToString::to_string).unwrap_or(norm_key)),
+                image_url: prof.image_data_url,
+                issuer_attested,
+            }
+        } else if let Some(bap) = bap_identity {
+            let verified_list = self
+                .verified_list
+                .get_or_insert_with(|| self.services.verified_issuers());
+            let known_names = self
+                .known_names
+                .get_or_insert_with(|| self.services.known_identity_names(self.chain));
+            let trust = compute_issuer_trust_state(
+                &bap.bap_id,
+                &bap.name,
+                Some(&bap.bap_id),
+                verified_list,
+                known_names,
+            );
+            ResolvedIssuerDisplay {
+                identity_key: norm_key,
+                label: bap.name,
+                state: trust,
+                profile_id: Some(bap.bap_id),
+                image_url: bap.image_data_url,
+                issuer_attested,
+            }
+        } else if let Some(bid) = norm_bap {
+            ResolvedIssuerDisplay {
+                identity_key: norm_key,
+                label: format!(
+                    "Unconfirmed profile {}",
+                    handcash_engine::collectables::short_profile_id(&bid)
+                ),
+                state: "unconfirmed",
+                profile_id: Some(bid),
+                image_url: None,
+                issuer_attested,
+            }
+        } else {
+            ResolvedIssuerDisplay {
+                identity_key: norm_key,
+                label: short_key,
+                state: if issuer_attested { "key" } else { "claim" },
+                profile_id: None,
+                image_url: None,
+                issuer_attested,
+            }
+        };
+        self.cache.insert(cache_key, res.clone());
+        res
+    }
 }
 
 /// Per-activity display metadata for the 4 corner subscripts and subject artwork
@@ -1901,6 +2064,60 @@ impl AppServices {
         }
     }
 
+    fn auto_pay_storage_key(&self) -> String {
+        if let Some(s) = self.current_session_summary() {
+            format!("{AUTO_PAY_STORAGE_KEY}:{}:{}", s.chain, s.identity_key)
+        } else {
+            AUTO_PAY_STORAGE_KEY.to_string()
+        }
+    }
+
+    /// Read persisted BRC-100 auto-pay settings for an origin (1:1 with `src/wallet/autoPay.ts`).
+    pub fn get_auto_pay_settings(&self, origin: &str) -> Option<AutoPayRecord> {
+        let scoped = self.auto_pay_storage_key();
+        let raw = self
+            .durable
+            .get(&scoped)
+            .or_else(|| self.durable.get(AUTO_PAY_STORAGE_KEY))?;
+        let map: std::collections::HashMap<String, AutoPayRecord> = serde_json::from_str(&raw).ok()?;
+        let norm = crate::brc100_native::normalize_origin_host(origin);
+        map.get(&norm).cloned()
+    }
+
+    /// Persist BRC-100 auto-pay settings for an origin (1:1 with `src/wallet/autoPay.ts`).
+    pub fn set_auto_pay_settings(
+        &self,
+        origin: &str,
+        enabled: bool,
+        max_usd: f64,
+        window_hours: u32,
+    ) -> Result<(), String> {
+        let scoped = self.auto_pay_storage_key();
+        let raw = self
+            .durable
+            .get(&scoped)
+            .or_else(|| self.durable.get(AUTO_PAY_STORAGE_KEY));
+        let mut map: std::collections::HashMap<String, AutoPayRecord> = raw
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let norm = crate::brc100_native::normalize_origin_host(origin);
+        map.insert(
+            norm,
+            AutoPayRecord {
+                enabled,
+                max_usd: if max_usd.is_finite() && max_usd > 0.0 { max_usd } else { 10.0 },
+                window_hours: window_hours.clamp(1, 744),
+                updated_at: now_ms(),
+            },
+        );
+        let json = serde_json::to_string(&map).map_err(|e| e.to_string())?;
+        if !self.durable.set(&scoped, &json, false) {
+            return Err("Failed to save auto-pay settings.".into());
+        }
+        self.notify_snapshot_changed();
+        Ok(())
+    }
+
     /// Read connected BRC-100 apps from durable store (1:1 with `src/wallet/permissions.ts`).
     pub fn list_connected_apps(&self) -> Vec<ConnectedAppRecord> {
         let scoped = self.connected_apps_storage_key();
@@ -2204,34 +2421,13 @@ impl AppServices {
 
     /// If any held collectable has an issuing identity key whose profile is not on this device,
     /// trigger a rate-limited (30 s) background pull from connected peer devices.
+    /// Runs off the UI thread so large inventories never stall initial mount.
     pub fn maybe_sync_missing_identities_from_peers(
         self: &Arc<Self>,
         chain: &str,
         snap: &WalletSnapshot,
     ) {
-        let has_unknown_issuer = snap.items.iter().any(|item| {
-            let meta = snap.item_meta.get(&item.outpoint);
-            let key = item
-                .issuer_key
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    meta.and_then(|m| m.signer.as_deref())
-                        .filter(|s| !s.trim().is_empty())
-                });
-            let Some(key) = key else {
-                return false;
-            };
-            let bap_id = meta
-                .and_then(|m| m.bap_id.as_deref())
-                .filter(|s| !s.trim().is_empty());
-            let attested = meta.is_some_and(|m| m.issuer_attested);
-            matches!(
-                self.resolve_issuer_display(chain, key, bap_id, attested).state,
-                "key" | "claim" | "unconfirmed"
-            )
-        });
-        if !has_unknown_issuer {
+        if snap.items.is_empty() {
             return;
         }
         let now = now_ms();
@@ -2241,18 +2437,60 @@ impl AppServices {
         if now.saturating_sub(prev) < 30_000 {
             return;
         }
-        if self
-            .last_peer_identity_sync_ms
-            .compare_exchange(
-                prev,
-                now,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            self.spawn_sync_identities_from_peers();
-        }
+        let svc = Arc::clone(self);
+        let chain = chain.to_string();
+        let snap = snap.clone();
+        self.engine.runtime_handle().spawn_blocking(move || {
+            let mut resolver = svc.issuer_display_context(&chain);
+            let mut seen: HashSet<(String, Option<String>, bool)> = HashSet::new();
+            let has_unknown_issuer = snap.items.iter().any(|item| {
+                let meta = snap.item_meta.get(&item.outpoint);
+                let key = item
+                    .issuer_key
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        meta.and_then(|m| m.signer.as_deref())
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                let Some(key) = key else {
+                    return false;
+                };
+                let bap_id = meta
+                    .and_then(|m| m.bap_id.as_deref())
+                    .filter(|s| !s.trim().is_empty());
+                let attested = meta.is_some_and(|m| m.issuer_attested);
+                if !seen.insert((key.to_string(), bap_id.map(ToString::to_string), attested)) {
+                    return false;
+                }
+                matches!(
+                    resolver.resolve(key, bap_id, attested).state,
+                    "key" | "claim" | "unconfirmed"
+                )
+            });
+            if !has_unknown_issuer {
+                return;
+            }
+            let now = now_ms();
+            let prev = svc
+                .last_peer_identity_sync_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if now.saturating_sub(prev) < 30_000 {
+                return;
+            }
+            if svc
+                .last_peer_identity_sync_ms
+                .compare_exchange(
+                    prev,
+                    now,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                svc.spawn_sync_identities_from_peers();
+            }
+        });
     }
 
     pub fn subscribe_theme(&self) -> watch::Receiver<ResolvedTheme> {
@@ -2304,13 +2542,21 @@ impl AppServices {
         }
     }
 
-    /// True when local wallet databases/archives or legacy Electron durable-prefs.json
+    /// True when local wallet databases/archives or legacy Electron profile artifacts
     /// exist in `user_data_dir` without an openable vault. Mirrors TS `hasOrphanedToolboxWallet`.
     pub fn has_orphaned_wallet_data(&self) -> bool {
         if self.load_vault_record().is_some() {
             return false;
         }
-        if self.user_data_dir.join("durable-prefs.json").is_file() {
+        if self.user_data_dir.join("durable-prefs.json").is_file()
+            || self.user_data_dir.join("durable-prefs.json.previous").is_file()
+        {
+            return true;
+        }
+        if self.durable.keys().iter().any(|k| {
+            k == "handcash.brc100.vault.backup.v1"
+                || k.starts_with("handcash.brc100.vault.history.")
+        }) {
             return true;
         }
         let has_files_with_ext = |dir: PathBuf, exts: &[&str]| -> bool {
@@ -2327,12 +2573,29 @@ impl AppServices {
                     || exts.iter().any(|ext| name.ends_with(ext))
             })
         };
+        let has_nonempty_subdir = |dir: PathBuf| -> bool {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return false;
+            };
+            entries.flatten().any(|e| {
+                let p = e.path();
+                if p.is_file() {
+                    return true;
+                }
+                p.is_dir()
+                    && std::fs::read_dir(p)
+                        .map(|mut d| d.next().is_some())
+                        .unwrap_or(false)
+            })
+        };
         has_files_with_ext(self.user_data_dir.join("toolbox-sqlite"), &[".sqlite3"])
             || has_files_with_ext(
                 self.user_data_dir.join("engine-accounts"),
                 &[".sqlite3", ".db"],
             )
             || has_files_with_ext(self.user_data_dir.join("brc39-archive"), &[])
+            || has_nonempty_subdir(self.user_data_dir.join("IndexedDB"))
+            || has_files_with_ext(self.user_data_dir.join("Local Storage/leveldb"), &[])
     }
 
     /// Mirrors `src/wallet/deviceLockPrefs.ts` (`getDeviceLockMode`).
@@ -3644,57 +3907,61 @@ impl AppServices {
     /// Prefetch missing collectable artwork in bounded parallel batches, storing results in
     /// session memory and persisting bounded entries to the shared `handcash.itemArt.v1` cache.
     pub fn prefetch_missing_item_art(self: &Arc<Self>, chain: &str, snap: &WalletSnapshot) {
-        let mut missing: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mem_guard = self.item_art_mem.lock().ok();
-        let mut inflight_guard = self.item_art_inflight.lock().ok();
-        for item in snap.items.iter() {
-            if snap.item_art.contains_key(&item.outpoint) {
-                continue;
-            }
-            let mime = item.mime.to_ascii_lowercase();
-            if !(mime.starts_with("image/")
-                || mime.is_empty()
-                || mime == "application/octet-stream")
-            {
-                continue;
-            }
-            let origin = snap
-                .item_meta
-                .get(&item.outpoint)
-                .and_then(|m| m.media_origin.clone())
-                .unwrap_or_else(|| origin_art_key(&item.origin_outpoint));
-            if !is_valid_origin_key(&origin) || !seen.insert(origin.clone()) {
-                continue;
-            }
-            if mem_guard
-                .as_ref()
-                .is_some_and(|m| m.contains_key(&origin))
-            {
-                continue;
-            }
-            if let Some(ref mut inflight) = inflight_guard {
-                if !inflight.insert(origin.clone()) {
-                    continue;
-                }
-            }
-            missing.push(origin);
-            if missing.len() >= 32 {
-                break;
-            }
-        }
-        drop(mem_guard);
-        drop(inflight_guard);
-        if missing.is_empty() {
+        if snap.items.is_empty() {
             return;
         }
         let svc = Arc::clone(self);
+        let snap = snap.clone();
         let base = if chain == "main" {
             "https://ordinals.gorillapool.io"
         } else {
             "https://testnet.ordinals.gorillapool.io"
         };
         self.engine.runtime_handle().spawn(async move {
+            let mut missing: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            {
+                let mem_guard = svc.item_art_mem.lock().ok();
+                let mut inflight_guard = svc.item_art_inflight.lock().ok();
+                for item in snap.items.iter() {
+                    if snap.item_art.contains_key(&item.outpoint) {
+                        continue;
+                    }
+                    let mime = item.mime.to_ascii_lowercase();
+                    if !(mime.starts_with("image/")
+                        || mime.is_empty()
+                        || mime == "application/octet-stream")
+                    {
+                        continue;
+                    }
+                    let origin = snap
+                        .item_meta
+                        .get(&item.outpoint)
+                        .and_then(|m| m.media_origin.clone())
+                        .unwrap_or_else(|| origin_art_key(&item.origin_outpoint));
+                    if !is_valid_origin_key(&origin) || !seen.insert(origin.clone()) {
+                        continue;
+                    }
+                    if mem_guard
+                        .as_ref()
+                        .is_some_and(|m| m.contains_key(&origin))
+                    {
+                        continue;
+                    }
+                    if let Some(ref mut inflight) = inflight_guard {
+                        if !inflight.insert(origin.clone()) {
+                            continue;
+                        }
+                    }
+                    missing.push(origin);
+                    if missing.len() >= 32 {
+                        break;
+                    }
+                }
+            }
+            if missing.is_empty() {
+                return;
+            }
             let client = match reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(8))
                 .build()
@@ -4007,42 +4274,47 @@ impl AppServices {
         chain: &str,
         snap: &WalletSnapshot,
     ) {
-        let mut candidates: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let Ok(mut asked) = self.meta_backfill_asked.lock() else {
-            return;
-        };
-        for item in snap.items.iter() {
-            let meta = snap.item_meta.get(&item.outpoint);
-            let has_attribution = item.issuer_key.is_some()
-                || meta.is_some_and(|m| m.signer.is_some() || m.app.is_some());
-            if has_attribution && !is_bare_item_name(item) {
-                continue;
-            }
-            for cand in [
-                origin_art_key(&item.origin_outpoint),
-                origin_art_key(&item.outpoint),
-            ] {
-                if is_valid_origin_key(&cand) && !asked.contains(&cand) && seen.insert(cand.clone()) {
-                    asked.insert(cand.clone());
-                    candidates.push(cand);
-                }
-            }
-            if candidates.len() >= 100 {
-                break;
-            }
-        }
-        drop(asked);
-        if candidates.is_empty() {
+        if snap.items.is_empty() {
             return;
         }
         let svc = Arc::clone(self);
+        let snap = snap.clone();
         let base = if chain == "main" {
             "https://ordinals.gorillapool.io"
         } else {
             "https://testnet.ordinals.gorillapool.io"
         };
         self.engine.runtime_handle().spawn(async move {
+            let mut candidates: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            {
+                let Ok(mut asked) = svc.meta_backfill_asked.lock() else {
+                    return;
+                };
+                for item in snap.items.iter() {
+                    let meta = snap.item_meta.get(&item.outpoint);
+                    let has_attribution = item.issuer_key.is_some()
+                        || meta.is_some_and(|m| m.signer.is_some() || m.app.is_some());
+                    if has_attribution && !is_bare_item_name(item) {
+                        continue;
+                    }
+                    for cand in [
+                        origin_art_key(&item.origin_outpoint),
+                        origin_art_key(&item.outpoint),
+                    ] {
+                        if is_valid_origin_key(&cand) && !asked.contains(&cand) && seen.insert(cand.clone()) {
+                            asked.insert(cand.clone());
+                            candidates.push(cand);
+                        }
+                    }
+                    if candidates.len() >= 100 {
+                        break;
+                    }
+                }
+            }
+            if candidates.is_empty() {
+                return;
+            }
             let Ok(client) = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(12))
                 .build()
@@ -4712,6 +4984,118 @@ impl AppServices {
                     .run_brc150_pass(&summary.account_id, summary.generation, 10),
             )
             .map_err(|e| e.to_string())
+    }
+
+    /// Active account root secret key (zeroized on drop), if unlocked.
+    pub fn active_root_secret(&self) -> Option<handcash_primitives::keys::SecretKeyBytes> {
+        let hex = self.current_root_key_hex()?;
+        handcash_primitives::keys::SecretKeyBytes::from_hex(&hex).ok()
+    }
+
+    /// Derive the active account's native deposit address for any supported coin
+    /// (`1…` BSV, `ltc1q…` LTC, `bitcoincash:q…` BCH, `bc1q…` BTC, `D…` DOGE, `0x…` Arc USDC).
+    pub fn derive_account_coin_address(&self, coin: MarketCoin) -> Result<String, String> {
+        let summary = self
+            .current_session_summary()
+            .ok_or_else(|| "Unlock the wallet to derive coin addresses.".to_string())?;
+        if coin == MarketCoin::Bsv {
+            return Ok(summary.address);
+        }
+        let root = self
+            .active_root_secret()
+            .ok_or_else(|| "Account key is not available.".to_string())?;
+        let testnet = summary.chain.eq_ignore_ascii_case("test");
+        crate::multicoin::derive_native_coin_address(&root, coin, testnet)
+    }
+
+    fn swap_records_storage_key(&self) -> Option<String> {
+        let summary = self.current_session_summary()?;
+        Some(format!(
+            "{}:{}:{}:{}",
+            crate::swap_service::SWAP_RECORDS_KEY_BASE,
+            summary.chain,
+            summary.account_index,
+            summary.identity_key.trim().to_ascii_lowercase()
+        ))
+    }
+
+    /// Load persisted swap records for the active account (newest first).
+    pub fn list_swap_records(&self) -> Vec<crate::swap_service::SwapRecord> {
+        let Some(key) = self.swap_records_storage_key() else {
+            return Vec::new();
+        };
+        let Some(raw) = self.durable.get(&key) else {
+            return Vec::new();
+        };
+        let mut list: Vec<crate::swap_service::SwapRecord> =
+            serde_json::from_str(&raw).unwrap_or_default();
+        list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        list
+    }
+
+    /// Persist or update a swap record for the active account.
+    pub fn save_swap_record(&self, record: crate::swap_service::SwapRecord) {
+        let Some(key) = self.swap_records_storage_key() else {
+            return;
+        };
+        let mut list = self.list_swap_records();
+        if let Some(pos) = list.iter().position(|r| r.id == record.id) {
+            list[pos] = record;
+        } else {
+            list.insert(0, record);
+        }
+        list.truncate(50);
+        if let Ok(raw) = serde_json::to_string(&list) {
+            let _ = self.durable.set(&key, &raw, false);
+        }
+    }
+
+    /// Validate a multi-coin send target and estimate its network fee in base units.
+    pub fn preview_coin_send(
+        &self,
+        coin: MarketCoin,
+        recipient: &str,
+        units: u64,
+    ) -> Result<(u64, u64), String> {
+        if coin == MarketCoin::Bsv {
+            return self.preview_send(recipient, units);
+        }
+        if units == 0 {
+            return Err(format!("Amount must be greater than 0 {}.", coin.code()));
+        }
+        crate::multicoin::validate_coin_address(coin, recipient)?;
+        let summary = self
+            .current_session_summary()
+            .ok_or_else(|| "Unlock the wallet before sending.".to_string())?;
+        let held = self.read_held_coins(&summary).units(coin).unwrap_or(0);
+        let fee = crate::swap_service::direct_claim_cost(coin) as u64;
+        let total = units.saturating_add(fee);
+        if total > held {
+            return Err(format!("Not enough {} (need {} including fee).", coin.code(), crate::multicoin::format_coin_units(coin, total as u128)));
+        }
+        Ok((total, fee))
+    }
+
+    /// Execute a multi-coin send (enforces `require_native_signing_review` for non-BSV live broadcast).
+    pub fn execute_coin_send(
+        &self,
+        coin: MarketCoin,
+        recipient: &str,
+        units: u64,
+    ) -> Result<String, String> {
+        let (total, fee) = self.preview_coin_send(coin, recipient, units)?;
+        crate::native_services::require_native_signing_review(&format!("{} send broadcast", coin.code()))?;
+        let normalized = crate::multicoin::validate_coin_address(coin, recipient)?;
+        let amt_str = crate::multicoin::format_coin_units(coin, units as u128);
+        Ok(format!(
+            "Prepared {} send of {} {} (+{} fee, total {}) to {}",
+            coin.name(),
+            amt_str,
+            coin.code(),
+            crate::multicoin::format_coin_units(coin, fee as u128),
+            crate::multicoin::format_coin_units(coin, total as u128),
+            normalized
+        ))
     }
 
     /// Validate a P2PKH send target and estimate its BSV network fee.
@@ -5801,43 +6185,6 @@ impl AppServices {
                 own: true,
             });
         }
-        let mut seen = HashSet::new();
-        seen.insert(profile.identity_key.to_ascii_lowercase());
-        for friend in self.list_friends() {
-            let has_fixed_handle = friend
-                .handle
-                .as_deref()
-                .map(|h| !h.trim().is_empty())
-                .unwrap_or_else(|| friend.label.trim().starts_with('$'));
-            if !has_fixed_handle {
-                continue;
-            }
-            let k = friend.identity_key.to_ascii_lowercase();
-            if !seen.insert(k) {
-                continue;
-            }
-            let title = friend
-                .handle
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(friend.label.trim())
-                .to_string();
-            let holder = friend
-                .label
-                .trim()
-                .trim_start_matches(['$', '@'])
-                .to_uppercase();
-            cards.push(IdentityCardItem {
-                id: format!("friend-{}", friend.id),
-                kind: "handle",
-                title,
-                groups: key_groups(&friend.identity_key),
-                holder,
-                identity_key: friend.identity_key,
-                own: false,
-            });
-        }
         cards
     }
 
@@ -6145,6 +6492,18 @@ impl AppServices {
         out
     }
 
+    /// Create a reusable per-batch issuer display resolver that hoists shared durable reads
+    /// (`verified_issuers` and `known_identity_names`) once across many items.
+    pub fn issuer_display_context<'a>(&'a self, chain: &'a str) -> IssuerDisplayContext<'a> {
+        IssuerDisplayContext {
+            services: self,
+            chain,
+            verified_list: None,
+            known_names: None,
+            cache: HashMap::new(),
+        }
+    }
+
     /// Resolve an asset's issuing identity key / BAP ID into its display profile and trust badge.
     pub fn resolve_issuer_display(
         &self,
@@ -6153,112 +6512,8 @@ impl AppServices {
         bap_id: Option<&str>,
         issuer_attested: bool,
     ) -> ResolvedIssuerDisplay {
-        let key_clean = issuer_key.trim();
-        let norm_key = normalize_issuer_identity_key(key_clean).unwrap_or_else(|| key_clean.to_string());
-        let norm_bap = bap_id.and_then(normalize_bap_id);
-        let short_key = if norm_key.is_ascii() && norm_key.len() == 66 {
-            format!("{}…{}", &norm_key[..8], &norm_key[60..])
-        } else {
-            truncate_mid(&norm_key, 10)
-        };
-
-        // An attribution key is not a signature. Match TS issuerViewFor: never
-        // lend a verified profile's name, image or listing to an unsigned claim.
-        if !issuer_attested {
-            return ResolvedIssuerDisplay {
-                identity_key: norm_key.clone(),
-                label: format!("Issuer claim {short_key}"),
-                state: "claim",
-                profile_id: None,
-                image_url: None,
-                issuer_attested: false,
-            };
-        }
-
-        let own_profile = self.peer_identity_for(chain, &norm_key);
-        // A copied BAP stamp does not bind its signer to that profile.
-        let bap_identity = norm_bap
-            .as_deref()
-            .and_then(|id| self.bap_identity_for(chain, id))
-            .filter(|bap| bap.linked_identity_keys.iter().any(|key| key.eq_ignore_ascii_case(&norm_key)))
-            .or_else(|| self.linked_bap_identity_for_key(chain, &norm_key))
-            .or_else(|| self.published_bap_for_own_key(chain, &norm_key));
-
-        if let Some(stamped) = norm_bap.as_deref() {
-            if bap_identity.as_ref().is_none_or(|bap| bap.bap_id != stamped) {
-                return ResolvedIssuerDisplay {
-                    identity_key: norm_key,
-                    label: format!("Unconfirmed profile {}", handcash_engine::collectables::short_profile_id(stamped)),
-                    state: "unconfirmed",
-                    profile_id: Some(stamped.to_string()),
-                    image_url: None,
-                    issuer_attested,
-                };
-            }
-        }
-
-        let verified_list = self.verified_issuers();
-        let known_names = self.known_identity_names(chain);
-
-        if let Some(prof) = own_profile {
-            let resolved_bap = bap_identity
-                .as_ref()
-                .map(|b| b.bap_id.as_str())
-                .or(norm_bap.as_deref());
-            let trust = compute_issuer_trust_state(
-                &norm_key,
-                &prof.name,
-                resolved_bap,
-                &verified_list,
-                &known_names,
-            );
-            return ResolvedIssuerDisplay {
-                identity_key: norm_key.clone(),
-                label: prof.name,
-                state: trust,
-                profile_id: Some(resolved_bap.map(ToString::to_string).unwrap_or(norm_key)),
-                image_url: prof.image_data_url,
-                issuer_attested,
-            };
-        }
-
-        if let Some(bap) = bap_identity {
-            let trust = compute_issuer_trust_state(
-                &bap.bap_id,
-                &bap.name,
-                Some(&bap.bap_id),
-                &verified_list,
-                &known_names,
-            );
-            return ResolvedIssuerDisplay {
-                identity_key: norm_key,
-                label: bap.name,
-                state: trust,
-                profile_id: Some(bap.bap_id),
-                image_url: bap.image_data_url,
-                issuer_attested,
-            };
-        }
-
-        if let Some(bid) = norm_bap {
-            return ResolvedIssuerDisplay {
-                identity_key: norm_key,
-                label: format!("Unconfirmed profile {}", handcash_engine::collectables::short_profile_id(&bid)),
-                state: "unconfirmed",
-                profile_id: Some(bid),
-                image_url: None,
-                issuer_attested,
-            };
-        }
-
-        ResolvedIssuerDisplay {
-            identity_key: norm_key.clone(),
-            label: short_key,
-            state: if issuer_attested { "key" } else { "claim" },
-            profile_id: None,
-            image_url: None,
-            issuer_attested,
-        }
+        self.issuer_display_context(chain)
+            .resolve(issuer_key, bap_id, issuer_attested)
     }
 
     /// Read a contact's shared profile (`handcash.identityProfiles`, canonical TS `handcash.identityCards.v1:{chain}` links, or linked BAP).
@@ -7617,13 +7872,13 @@ pub struct DeviceWalletRow {
 
 // ── Built-in Signed Chart Apps (`src/apps/builtin/*`) ──
 
-const CHART_HASHES_JSON: &str = include_str!("../../../../src/apps/builtin/hashes.json");
+const CHART_HASHES_JSON: &str = include_str!("../assets/apps/hashes.json");
 const CHART_PAYMENT_REQUEST_JSON: &str =
-    include_str!("../../../../src/apps/builtin/payment-request.json");
-const CHART_TIP_JAR_JSON: &str = include_str!("../../../../src/apps/builtin/tip-jar.json");
-const CHART_SPLIT_BILL_JSON: &str = include_str!("../../../../src/apps/builtin/split-bill.json");
-const CHART_SEND_ITEM_JSON: &str = include_str!("../../../../src/apps/builtin/send-item.json");
-const CHART_MESSAGE_BOX_JSON: &str = include_str!("../../../../src/apps/builtin/message-box.json");
+    include_str!("../assets/apps/payment-request.json");
+const CHART_TIP_JAR_JSON: &str = include_str!("../assets/apps/tip-jar.json");
+const CHART_SPLIT_BILL_JSON: &str = include_str!("../assets/apps/split-bill.json");
+const CHART_SEND_ITEM_JSON: &str = include_str!("../assets/apps/send-item.json");
+const CHART_MESSAGE_BOX_JSON: &str = include_str!("../assets/apps/message-box.json");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuiltinChartApp {

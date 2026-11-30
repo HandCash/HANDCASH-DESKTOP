@@ -21,7 +21,7 @@ use crate::ui::primitives::{
     SignerFingerprint,
 };
 use crate::ui::EmptyState;
-use crate::ui::artwork::ArtworkImage;
+use crate::ui::artwork::{ArtworkImage, SharedArtworkImage, SharedArtworkSrc};
 use aeon_dioxus::use_aeon_machine;
 use base64::Engine as _;
 use dioxus::prelude::*;
@@ -318,7 +318,7 @@ pub(crate) fn facepile_width_px(face_count: usize) -> usize {
 /// Arc-shared facepile entries so Dioxus props diff is O(1) pointer equality
 /// instead of cloning and memcmp'ing 120+ base64 data URIs on every shelf toggle.
 #[derive(Clone, Debug)]
-struct FacepileList(Arc<Vec<(String, Option<String>)>>);
+struct FacepileList(Arc<Vec<(String, Option<SharedArtworkSrc>)>>);
 
 impl PartialEq for FacepileList {
     fn eq(&self, other: &Self) -> bool {
@@ -346,7 +346,7 @@ fn CollectFacepile(faces: FacepileList) -> Element {
                     rsx! {
                         span { key: "{outpoint}", class: "collect-facepile-face", style: "{face_style}",
                             if let Some(src) = image {
-                                ArtworkImage { src: src.clone(), width: 36, height: 36 }
+                                SharedArtworkImage { src: src.clone(), width: 36, height: 36 }
                             } else {
                                 span { class: "collectable-media-fallback", "aria-hidden": "true",
                                     CollectablesIcon { size: 16 }
@@ -417,14 +417,117 @@ struct IdentityShelf {
     loose: Vec<usize>,
     faces: FacepileList,
     fingerprint_id: Option<String>,
-    avatar_url: Option<String>,
+    avatar_url: Option<SharedArtworkSrc>,
     label: String,
     /// TS `issuerViewState` for the trust badge.
     trust_state: &'static str,
     /// Hover title on the shelf name.
     title: String,
-    items: Vec<usize>,
+    items: Arc<Vec<usize>>,
     quantity_label: String,
+}
+
+/// Cached grouped inventory shared across tab switches and background computation.
+struct GroupedInventory {
+    filtered_empty: bool,
+    shelves: Vec<IdentityShelf>,
+    ungrouped: Vec<usize>,
+}
+
+struct GlobalGroupCacheEntry {
+    items_arc: Arc<Vec<ItemCardRow>>,
+    meta_arc: Arc<std::collections::HashMap<String, crate::state::ItemDisplayMeta>>,
+    art_arc: Arc<std::collections::HashMap<String, String>>,
+    chain: String,
+    query: String,
+    grouped: Arc<GroupedInventory>,
+}
+
+impl GlobalGroupCacheEntry {
+    fn matches(&self, snap: &WalletSnapshot, chain: &str, query: &str) -> bool {
+        Arc::ptr_eq(&self.items_arc, &snap.items)
+            && Arc::ptr_eq(&self.meta_arc, &snap.item_meta)
+            && Arc::ptr_eq(&self.art_arc, &snap.item_art)
+            && self.chain == chain
+            && self.query == query
+    }
+}
+
+static GLOBAL_GROUP_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<GlobalGroupCacheEntry>>> =
+    std::sync::OnceLock::new();
+
+fn lookup_global_group_cache(
+    snap: &WalletSnapshot,
+    chain: &str,
+    query: &str,
+) -> Option<Arc<GroupedInventory>> {
+    let lock = GLOBAL_GROUP_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let guard = lock.lock().ok()?;
+    guard
+        .as_ref()
+        .filter(|e| e.matches(snap, chain, query))
+        .map(|e| Arc::clone(&e.grouped))
+}
+
+fn store_global_group_cache(
+    snap: &WalletSnapshot,
+    chain: String,
+    query: String,
+    grouped: Arc<GroupedInventory>,
+) {
+    let lock = GLOBAL_GROUP_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(GlobalGroupCacheEntry {
+            items_arc: Arc::clone(&snap.items),
+            meta_arc: Arc::clone(&snap.item_meta),
+            art_arc: Arc::clone(&snap.item_art),
+            chain,
+            query,
+            grouped,
+        });
+    }
+}
+
+/// Lightweight projection for `group_by_identity`: skips cloning traits, extras, content,
+/// item_type, sub_type, and mime_type that `collectables::group` never reads.
+fn read_item_for_group(item: &ItemCardRow, snap: &WalletSnapshot) -> handcash_engine::collectables::Item {
+    use handcash_engine::collectables::Item;
+    use std::hash::{Hash, Hasher};
+    let meta = snap.item_meta.get(&item.outpoint);
+    let image_key = snap
+        .item_art
+        .get(&item.outpoint)
+        .map(|art| {
+            let b = art.as_bytes();
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            b.len().hash(&mut h);
+            if b.len() <= 256 {
+                b.hash(&mut h);
+            } else {
+                b[..64].hash(&mut h);
+                let mid = b.len() / 2;
+                b[mid - 32..mid + 32].hash(&mut h);
+                b[b.len() - 64..].hash(&mut h);
+            }
+            format!("art:{:016x}", h.finish())
+        })
+        .unwrap_or_default();
+    Item {
+        outpoint: item.outpoint.clone(),
+        origin: item.origin_outpoint.clone(),
+        name: item.name.clone(),
+        image_url: image_key,
+        issuer: item.issuer_key.clone().unwrap_or_default(),
+        issuer_attested: meta.is_some_and(|m| m.issuer_attested),
+        bap_id: meta.and_then(|m| m.bap_id.clone()).unwrap_or_default(),
+        collection_id: meta
+            .and_then(|m| m.collection_id.clone())
+            .unwrap_or_default(),
+        app: meta.and_then(|m| m.app.clone()).unwrap_or_default(),
+        signer: meta.and_then(|m| m.signer.clone()).unwrap_or_default(),
+        proven: authenticity_display(&item.authenticity_status).1 == "brc150",
+        ..Item::default()
+    }
 }
 
 /// Adapt cached display metadata only; this does not read custody rows or proofs.
@@ -505,27 +608,15 @@ fn group_by_identity(
 ) -> (Vec<IdentityShelf>, Vec<usize>) {
     use handcash_engine::collectables::{self, Attribution};
     let mut resolved = BTreeMap::new();
-    let mut issuer_cache: std::collections::HashMap<(String, Option<String>, bool), crate::state::ResolvedIssuerDisplay> =
-        std::collections::HashMap::new();
+    let mut issuer_ctx = services.issuer_display_context(chain);
     let projected: Vec<_> = indices
         .iter()
         .map(|&idx| {
             let item = &snap.items[idx];
-            let mut view = read_item(item, snap);
+            let mut view = read_item_for_group(item, snap);
             if let Some(key) = collectables::normalize_issuer(&view.issuer) {
                 let bap_opt = non_empty(Some(&view.bap_id)).map(ToString::to_string);
-                let cache_key = (key.clone(), bap_opt.clone(), view.issuer_attested);
-                let r = issuer_cache
-                    .entry(cache_key)
-                    .or_insert_with(|| {
-                        services.resolve_issuer_display(
-                            chain,
-                            &key,
-                            bap_opt.as_deref(),
-                            view.issuer_attested,
-                        )
-                    })
-                    .clone();
+                let r = issuer_ctx.resolve(&key, bap_opt.as_deref(), view.issuer_attested);
                 view.attribution = match r.state {
                     "listed" | "verified" | "imitation" | "shared-name" => {
                         Some(Attribution::Verified {
@@ -603,7 +694,14 @@ fn group_by_identity(
                     s.faces
                         .iter()
                         .take(FACE_LIMIT)
-                        .map(|f| (f.outpoint.clone(), snap.item_art.get(&f.outpoint).cloned()))
+                        .map(|f| {
+                            (
+                                f.outpoint.clone(),
+                                snap.item_art
+                                    .get(&f.outpoint)
+                                    .map(|u| SharedArtworkSrc::new(u.as_str())),
+                            )
+                        })
                         .collect(),
                 )),
                 fingerprint_id: issuer
@@ -616,11 +714,11 @@ fn group_by_identity(
                             .strip_prefix("issuer:signer:")
                             .map(ToString::to_string)
                     }),
-                avatar_url: issuer.image_url,
+                avatar_url: issuer.image_url.map(SharedArtworkSrc::new),
                 label: issuer.label.clone(),
                 trust_state: r.map(|r| r.state).unwrap_or("claim"),
                 title: issuer.label,
-                items: shelf_items,
+                items: Arc::new(shelf_items),
                 quantity_label,
                 key: issuer.key,
             }
@@ -632,6 +730,32 @@ fn group_by_identity(
         .filter_map(|op| by_outpoint.get(op.as_str()).copied())
         .collect();
     (shelves, loose)
+}
+
+fn compute_grouped_inventory(
+    snap: &WalletSnapshot,
+    services: &AppServices,
+    chain: &str,
+    q: &str,
+) -> Arc<GroupedInventory> {
+    let searching = !q.trim().is_empty();
+    let filtered: Vec<usize> = if searching {
+        snap.items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item_matches(item, snap, q))
+            .map(|(idx, _)| idx)
+            .collect()
+    } else {
+        (0..snap.items.len()).collect()
+    };
+    let filtered_empty = filtered.is_empty();
+    let (shelves, ungrouped) = group_by_identity(&filtered, snap, services, chain);
+    Arc::new(GroupedInventory {
+        filtered_empty,
+        shelves,
+        ungrouped,
+    })
 }
 
 fn collect_grid_card(
@@ -761,7 +885,10 @@ fn collect_list_row(
 }
 
 const ITEMS_PAGE_SIZE: usize = 24;
+const INITIAL_SHELVES_BATCH: usize = 12;
 const SHELVES_PAGE_SIZE: usize = 30;
+/// Inventories above this size group off the UI thread when not yet cached.
+const SYNC_GROUP_THRESHOLD: usize = 48;
 
 fn section_visible_count(limits: &BTreeMap<String, usize>, section_key: &str, total: usize) -> usize {
     limits
@@ -860,14 +987,7 @@ pub fn InventoryPanel(
     let last_prefetch_key =
         use_hook(|| std::cell::RefCell::new((String::new(), 0usize)));
     type GroupCacheKey = (usize, usize, usize, String, String);
-    let group_cache = use_hook(|| {
-        std::rc::Rc::new(std::cell::RefCell::new(Option::<(
-            GroupCacheKey,
-            bool,
-            Vec<IdentityShelf>,
-            Vec<usize>,
-        )>::None))
-    });
+    let last_grouped = use_hook(|| std::cell::RefCell::new(Option::<Arc<GroupedInventory>>::None));
     let mut last_seq = use_signal(|| dock_trigger.map(|t| t.read().seq).unwrap_or_default());
 
     // Trigger bounded background prefetch only when the item list changes, never on
@@ -981,35 +1101,98 @@ pub fn InventoryPanel(
         chain.clone(),
         q.clone(),
     );
-    {
-        let mut cache = group_cache.borrow_mut();
-        if cache.as_ref().is_none_or(|(k, _, _, _)| *k != cache_key) {
-            let filtered: Vec<usize> = if searching {
-                snap.items
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, item)| item_matches(item, &snap, &q))
-                    .map(|(idx, _)| idx)
-                    .collect()
+    let sync_grouped: Option<Arc<GroupedInventory>> = if snap.items.is_empty() {
+        None
+    } else if let Some(hit) = lookup_global_group_cache(&snap, &chain, &q) {
+        Some(hit)
+    } else if snap.items.len() <= SYNC_GROUP_THRESHOLD {
+        let grouped = compute_grouped_inventory(&snap, &services, &chain, &q);
+        store_global_group_cache(&snap, chain.clone(), q.clone(), Arc::clone(&grouped));
+        Some(grouped)
+    } else {
+        None
+    };
+
+    let needs_bg_group = !snap.items.is_empty() && sync_grouped.is_none();
+    let bg_snap = snap.clone();
+    let bg_services = Arc::clone(&services);
+    let bg_chain = chain.clone();
+    let bg_q = q.clone();
+    let group_job = use_resource(use_reactive((&cache_key, &needs_bg_group), move |(key, needed)| {
+        let snap_for_bg = bg_snap.clone();
+        let svc_for_bg = Arc::clone(&bg_services);
+        let chain_for_bg = bg_chain.clone();
+        let q_for_bg = bg_q.clone();
+        async move {
+            if !needed {
+                return None;
+            }
+            let snap_cache = snap_for_bg.clone();
+            let chain_cache = chain_for_bg.clone();
+            let q_cache = q_for_bg.clone();
+            let rt = svc_for_bg.engine.runtime_handle().clone();
+            let handle = rt.spawn_blocking(move || {
+                compute_grouped_inventory(&snap_for_bg, &svc_for_bg, &chain_for_bg, &q_for_bg)
+            });
+            if let Ok(grouped) = handle.await {
+                store_global_group_cache(&snap_cache, chain_cache, q_cache, Arc::clone(&grouped));
+                Some((key, grouped))
             } else {
-                (0..snap.items.len()).collect()
-            };
-            let filtered_empty = filtered.is_empty();
-            let (shelves, ungrouped) = group_by_identity(&filtered, &snap, &services, &chain);
-            *cache = Some((cache_key, filtered_empty, shelves, ungrouped));
+                None
+            }
         }
+    }));
+
+    let resolved_grouped: Option<Arc<GroupedInventory>> = sync_grouped.or_else(|| {
+        group_job
+            .read()
+            .as_ref()
+            .and_then(|opt| opt.as_ref())
+            .filter(|(k, _)| *k == cache_key)
+            .map(|(_, g)| Arc::clone(g))
+    });
+
+    if let Some(ref g) = resolved_grouped {
+        *last_grouped.borrow_mut() = Some(Arc::clone(g));
     }
-    let cache_ref = group_cache.borrow();
-    let (_, filtered_empty, shelves, ungrouped) = cache_ref.as_ref().unwrap();
+    let active_grouped: Option<Arc<GroupedInventory>> =
+        resolved_grouped.or_else(|| last_grouped.borrow().clone());
+
+    // Progressive first-frame reveal: mount the first 12 shelves immediately (filling the
+    // viewport with <= 48 facepile icons instead of 120), then expand to 30 on the next tick.
+    let shelves_hydrated = shelf_view.read().1.contains_key("__shelves__");
+    let needs_shelf_hydrate = active_grouped
+        .as_ref()
+        .is_some_and(|g| g.shelves.len() > INITIAL_SHELVES_BATCH)
+        && !shelves_hydrated;
+    let svc_hydrate = Arc::clone(&services);
+    use_effect(move || {
+        if !needs_shelf_hydrate || shelf_view.peek().1.contains_key("__shelves__") {
+            return;
+        }
+        let handle = svc_hydrate.engine.runtime_handle().clone();
+        spawn(async move {
+            let _ = handle
+                .spawn(async { tokio::time::sleep(std::time::Duration::from_millis(16)).await })
+                .await;
+            if !shelf_view.peek().1.contains_key("__shelves__") {
+                let mut next = shelf_view.peek().clone();
+                next.1.insert("__shelves__".to_string(), SHELVES_PAGE_SIZE);
+                shelf_view.set(next);
+            }
+        });
+    });
+
+    let shelves_len = active_grouped.as_ref().map_or(0, |g| g.shelves.len());
     let shelves_shown = shelf_view
         .read()
         .1
         .get("__shelves__")
         .copied()
-        .unwrap_or(SHELVES_PAGE_SIZE)
-        .min(shelves.len());
-    let shelves_remaining = shelves.len().saturating_sub(shelves_shown);
-    let next_shelves_limit = shelves_shown.saturating_add(SHELVES_PAGE_SIZE);
+        .unwrap_or(INITIAL_SHELVES_BATCH)
+        .min(shelves_len);
+    let shelves_remaining = shelves_len.saturating_sub(shelves_shown);
+    let next_shelves_limit = shelves_shown.max(SHELVES_PAGE_SIZE).saturating_add(SHELVES_PAGE_SIZE);
 
     rsx! {
         div {
@@ -1020,8 +1203,10 @@ pub fn InventoryPanel(
 
             div { class: "connected-panel-head",
                 h2 { "Collect" }
-                if !snap.items.is_empty() {
-                    div { class: "collectables-toolbar",
+                crate::ui::primitives::TitlebarActions {
+                    section: crate::machines::NavSection::Collectables,
+                    class: "connected-panel-head-actions",
+                    if !snap.items.is_empty() {
                         div { class: "field collectables-search-field",
                             input {
                                 id: "collectables-search-input",
@@ -1051,8 +1236,8 @@ pub fn InventoryPanel(
                                 }
                             }
                         }
-                        CollectionViewToggle { view }
                     }
+                    CollectionViewToggle { view }
                 }
             }
 
@@ -1064,63 +1249,65 @@ pub fn InventoryPanel(
                 }
             } else {
                 div { class: "nav-section-scroll-body",
-                    if *filtered_empty {
-                        div { class: "friends-empty",
-                            strong { "No collectables found" }
-                            span { "Try another name, trait, origin, or id." }
-                        }
-                    } else {
-                        section { class: "collect-items-section", aria_label: "Issuers and items",
-                            div { class: "collect-collections",
-                                for shelf in shelves.iter().take(shelves_shown) {
-                                    {
-                                        let open = open_key.as_deref() == Some(shelf.key.as_str());
-                                        let shelf_selected = shelf
-                                            .items
-                                            .iter()
-                                            .filter(|&&idx| selected_set.contains(&snap.items[idx].outpoint))
-                                            .count();
-                                        let all_selected = !shelf.items.is_empty() && shelf_selected == shelf.items.len();
-                                        let some_selected = shelf_selected > 0 && !all_selected;
-                                        let shelf_outpoints: Vec<String> = shelf
-                                            .items
-                                            .iter()
-                                            .map(|&idx| snap.items[idx].outpoint.clone())
-                                            .collect();
-                                        let toggle_key = shelf.key.clone();
-                                        let faces = shelf.faces.clone();
-                                        let collections = &shelf.collections;
-                                        let uncollected = &shelf.loose;
-                                        rsx! {
-                                            div {
-                                                class: "collect-collection",
-                                                key: "{shelf.key}",
-                                                "data-state": if open { "open" } else { "closed" },
-                                                "data-selected": if all_selected { Some("all") } else if some_selected { Some("some") } else { None },
-                                                div { class: "collect-collection-head",
-                                                    button {
-                                                        r#type: "button",
-                                                        class: "collect-collection-trigger",
-                                                        "aria-expanded": "{open}",
-                                                        onclick: move |_| {
-                                                            let mut next = shelf_view.peek().clone();
-                                                            next.0 = if next.0.as_deref() == Some(toggle_key.as_str()) {
-                                                                None
+                    if let Some(ref grouped) = active_grouped {
+                        if grouped.filtered_empty {
+                            div { class: "friends-empty",
+                                strong { "No collectables found" }
+                                span { "Try another name, trait, origin, or id." }
+                            }
+                        } else {
+                            section { class: "collect-items-section", aria_label: "Issuers and items",
+                                div { class: "collect-collections",
+                                    for shelf in grouped.shelves.iter().take(shelves_shown) {
+                                        {
+                                            let open = open_key.as_deref() == Some(shelf.key.as_str());
+                                            let shelf_selected = if selected_set.is_empty() {
+                                                0
+                                            } else {
+                                                shelf
+                                                    .items
+                                                    .iter()
+                                                    .filter(|&&idx| selected_set.contains(&snap.items[idx].outpoint))
+                                                    .count()
+                                            };
+                                            let all_selected = !shelf.items.is_empty() && shelf_selected == shelf.items.len();
+                                            let some_selected = shelf_selected > 0 && !all_selected;
+                                            let shelf_item_indices = Arc::clone(&shelf.items);
+                                            let snap_items_arc = Arc::clone(&snap.items);
+                                            let toggle_key = shelf.key.clone();
+                                            let faces = shelf.faces.clone();
+                                            let collections = &shelf.collections;
+                                            let uncollected = &shelf.loose;
+                                            rsx! {
+                                                div {
+                                                    class: "collect-collection",
+                                                    key: "{shelf.key}",
+                                                    "data-state": if open { "open" } else { "closed" },
+                                                    "data-selected": if all_selected { Some("all") } else if some_selected { Some("some") } else { None },
+                                                    div { class: "collect-collection-head",
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "collect-collection-trigger",
+                                                            "aria-expanded": "{open}",
+                                                            onclick: move |_| {
+                                                                let mut next = shelf_view.peek().clone();
+                                                                next.0 = if next.0.as_deref() == Some(toggle_key.as_str()) {
+                                                                    None
+                                                                } else {
+                                                                    Some(toggle_key.clone())
+                                                                };
+                                                                shelf_view.set(next);
+                                                            },
+                                                            if let Some(ref src) = shelf.avatar_url {
+                                                                SharedArtworkImage {
+                                                                    class: "collect-issuer-icon",
+                                                                    src: src.clone(),
+                                                                    width: 40,
+                                                                    height: 40,
+                                                                }
                                                             } else {
-                                                                Some(toggle_key.clone())
-                                                            };
-                                                            shelf_view.set(next);
-                                                        },
-                                                        if let Some(ref src) = shelf.avatar_url {
-                                                            ArtworkImage {
-                                                                class: "collect-issuer-icon",
-                                                                src: src.clone(),
-                                                                width: 40,
-                                                                height: 40,
+                                                                CollectFacepile { faces }
                                                             }
-                                                        } else {
-                                                            CollectFacepile { faces }
-                                                        }
                                                         span { class: "collect-collection-body",
                                                             strong {
                                                                 class: "collect-collection-name",
@@ -1163,15 +1350,23 @@ pub fn InventoryPanel(
                                                         label: if all_selected { format!("Deselect {}", shelf.label) } else { format!("Select {}", shelf.label) },
                                                         on_change: move |_on: bool| {
                                                             let mut next = selected_outpoints.peek().clone();
-                                                            let all_now = !shelf_outpoints.is_empty()
-                                                                && shelf_outpoints.iter().all(|op| next.contains(op));
+                                                            let all_now = !shelf_item_indices.is_empty()
+                                                                && shelf_item_indices.iter().all(|&idx| {
+                                                                    snap_items_arc
+                                                                        .get(idx)
+                                                                        .is_some_and(|it| next.contains(&it.outpoint))
+                                                                });
                                                             if all_now {
-                                                                for op in &shelf_outpoints {
-                                                                    next.remove(op);
+                                                                for &idx in shelf_item_indices.iter() {
+                                                                    if let Some(it) = snap_items_arc.get(idx) {
+                                                                        next.remove(&it.outpoint);
+                                                                    }
                                                                 }
                                                             } else {
-                                                                for op in &shelf_outpoints {
-                                                                    next.insert(op.clone());
+                                                                for &idx in shelf_item_indices.iter() {
+                                                                    if let Some(it) = snap_items_arc.get(idx) {
+                                                                        next.insert(it.outpoint.clone());
+                                                                    }
                                                                 }
                                                             }
                                                             selected_outpoints.set(next);
@@ -1215,12 +1410,17 @@ pub fn InventoryPanel(
                                     }
                                 }
                             }
-                            if !ungrouped.is_empty() {
-                                if !shelves.is_empty() {
+                            if !grouped.ungrouped.is_empty() {
+                                if !grouped.shelves.is_empty() {
                                     h3 { class: "collect-section-title", "No issuer" }
                                 }
-                                {collect_items_list("ungrouped", &ungrouped, &snap, grid, &selected_set, nav_child, selected_outpoints, shelf_view)}
+                                {collect_items_list("ungrouped", &grouped.ungrouped, &snap, grid, &selected_set, nav_child, selected_outpoints, shelf_view)}
                             }
+                        }
+                    }
+                    } else {
+                        div { class: "friends-empty", "aria-busy": "true",
+                            strong { "Loading collectables…" }
                         }
                     }
                 }
@@ -2313,6 +2513,8 @@ mod burn_economics_ts_port_tests {
                 grant_duration: "month".into(),
                 amount_primary: None,
                 amount_secondary: None,
+                amount_label: None,
+                amount_note: None,
                 item_outpoint: None,
                 token_id: None,
                 item_name: None,
@@ -2329,7 +2531,7 @@ mod burn_economics_ts_port_tests {
                         div { class: "collect-collections", style: "width: 720px;",
                             for count in 1..=4usize {
                                 {
-                                    let faces: Vec<(String, Option<String>)> = (0..count)
+                                    let faces: Vec<(String, Option<SharedArtworkSrc>)> = (0..count)
                                         .map(|i| (format!("out:{count}:{i}"), None))
                                         .collect();
                                     rsx! {
@@ -2447,5 +2649,72 @@ mod burn_economics_ts_port_tests {
         let preview = estimate_burn_economics(1, 0, true, None);
         assert_eq!(preview.recoverable_sats, 1);
         assert!(preview.recoverable_sats < preview.estimated_fee_sats);
+    }
+
+    #[test]
+    fn large_inventory_groups_and_hits_cross_mount_cache() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hc-collectables-perf-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let services = AppServices::open_in(tmp.clone(), false).expect("open test services");
+        let mut items = Vec::with_capacity(200);
+        let mut meta = std::collections::HashMap::new();
+        let mut art = std::collections::HashMap::new();
+        for i in 0..200usize {
+            let outpoint = format!("{:064x}.0", i + 1);
+            let shelf_id = i % 40;
+            items.push(ItemCardRow {
+                outpoint: outpoint.clone(),
+                origin_outpoint: outpoint.clone(),
+                basket: "1sat".to_string(),
+                name: format!("Item #{i}"),
+                mime: "image/png".to_string(),
+                authenticity_status: "brc150".to_string(),
+                authenticity_reason: None,
+                verified_at_ms: Some(0),
+                issuer_key: None,
+                art_blob_hash: None,
+                sort_key: i as i64,
+            });
+            meta.insert(
+                outpoint.clone(),
+                crate::state::ItemDisplayMeta {
+                    app: Some(format!("Studio {shelf_id:02}")),
+                    ..Default::default()
+                },
+            );
+            art.insert(
+                outpoint,
+                "data:image/png;base64,iVBORw0KGgo=".to_string(),
+            );
+        }
+        let mut snap = WalletSnapshot::default();
+        snap.items = Arc::new(items);
+        snap.item_meta = Arc::new(meta);
+        snap.item_art = Arc::new(art);
+
+        assert!(lookup_global_group_cache(&snap, "main", "").is_none());
+        let grouped = compute_grouped_inventory(&snap, &services, "main", "");
+        assert_eq!(grouped.shelves.len(), 40);
+        assert!(grouped.ungrouped.is_empty());
+        store_global_group_cache(&snap, "main".into(), String::new(), Arc::clone(&grouped));
+        let hit = lookup_global_group_cache(&snap, "main", "").expect("global cache hit");
+        assert!(Arc::ptr_eq(&grouped, &hit));
+        assert!(lookup_global_group_cache(&snap, "main", "Item").is_none());
+
+        // IssuerDisplayContext matches resolve_issuer_display for both attested and unattested keys.
+        let mut ctx = services.issuer_display_context("main");
+        let key = "02".to_string() + &"ab".repeat(32);
+        assert_eq!(
+            ctx.resolve(&key, None, false),
+            services.resolve_issuer_display("main", &key, None, false)
+        );
+        assert_eq!(
+            ctx.resolve(&key, None, true),
+            services.resolve_issuer_display("main", &key, None, true)
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

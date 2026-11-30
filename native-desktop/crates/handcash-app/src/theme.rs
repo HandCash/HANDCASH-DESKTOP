@@ -9,11 +9,28 @@ use handcash_shell::omarchy_theme;
 /// Desktop shell fill-height & titlebar drag chrome (chrome.css, scrollbars.css, and
 /// consumer-shell.css are now provided natively by `aeon-ui 0.4.0` via `AeonThemeProvider`).
 pub const AEON_ELECTRON_CSS: &str =
-    include_str!("../../../../vendor/aeon-ui-engine/packages/panda/src/theme/electron.css");
+    include_str!("../assets/styles/electron.css");
 
-/// The real HandCash Desktop stylesheets — rendered natively by Blitz/Stylo.
-pub const HANDCASH_CSS: &str = include_str!("../../../../src/styles/handcash.css");
-pub const LAYOUT_COMPACT_CSS: &str = include_str!("../../../../src/styles/layout-compact.css");
+/// The real HandCash Desktop stylesheets — rendered natively by aeon-native.
+pub const HANDCASH_CSS: &str = include_str!("../assets/styles/handcash.css");
+pub const LAYOUT_COMPACT_CSS: &str = include_str!("../assets/styles/layout-compact.css");
+
+/// Bundled Syncopate Bold (Apache-2.0) — the exact display typeface loaded in `index.html`
+/// for `.brand-name` (`--hc-display`).
+#[cfg(feature = "aeon")]
+const SYNCOPATE_BOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Syncopate-Bold.ttf");
+
+/// Register bundled HandCash display fonts with `aeon-native` so Parley resolves `'Syncopate'`
+/// identically in live `handcash-aeon`, headless `handcash-rsi`, and unit tests.
+pub fn register_bundled_fonts() {
+    #[cfg(feature = "aeon")]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            aeon_native::register_font_bytes(SYNCOPATE_BOLD_TTF);
+        });
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AppearancePreference {
@@ -83,7 +100,7 @@ impl ResolvedTheme {
             bg: "#fafbfa".into(),
             surface: "#ffffff".into(),
             surface_raised: "#f3f5f3".into(),
-            border: "#e4e7e5".into(),
+            border: "#e4e8e4".into(),
             text: "#141814".into(),
             muted: "#4a524c".into(),
             accent: "#0a3d22".into(),
@@ -163,28 +180,34 @@ fn hex_to_rgb_channels(hex: &str) -> String {
 /// (`.app-shell[data-aeon-scope='app']`, `.app-shell > .stage`, `.app-shell > .titlebar.aeon-titlebar`).
 /// Solid `--hc-bg` with the TS emboss shadows. TS layers a translucent sheen here, but Blitz/Vello
 /// paints translucent gradient stops as a mid-gray wash, so no gradient is drawn.
-fn shell_gradient_css(_t: &ResolvedTheme) -> String {
+fn shell_gradient_css(t: &ResolvedTheme) -> String {
     let _ = hex_to_rgb_channels;
-    r#"
+    let shadow = if t.mode == AeonMode::Light {
+        "0 1px 2px 0 rgba(20, 24, 20, 0.08)"
+    } else {
+        "0 1px 2px 0 rgba(0, 0, 0, 0.28)"
+    };
+    format!(
+        r#"
 .app-shell[data-aeon-scope="app"],
-.app-shell[data-aeon-scope="app"] > .stage {
+.app-shell[data-aeon-scope="app"] > .stage {{
   background-color: var(--hc-bg);
   background-image: none;
-  box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.28);
-}
-.app-shell[data-aeon-scope="app"] > .titlebar.aeon-titlebar {
+  box-shadow: {shadow};
+}}
+.app-shell[data-aeon-scope="app"] > .titlebar.aeon-titlebar {{
   background-color: var(--hc-bg);
   background-image: none;
   border-bottom-color: hsl(var(--border));
-  box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.28);
-}
-.wallet-nav-actions-pill {
+  box-shadow: {shadow};
+}}
+.wallet-nav-actions-pill {{
   background-color: var(--hc-bg);
   background-image: none;
-  box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.28);
-}
+  box-shadow: {shadow};
+}}
 "#
-    .to_string()
+    )
 }
 
 /// Generates `:root` + `[data-aeon-theme]` token overrides matching `applyBrandPalette`
@@ -226,6 +249,12 @@ pub fn build_theme_override_css(t: &ResolvedTheme) -> String {
   --hc-sunken: rgba(0, 0, 0, 0.28);
   --hc-sunken-strong: rgba(0, 0, 0, 0.38);
   --hc-hover: rgba(255, 255, 255, 0.045);
+  --hc-accent-ink: #060a08;
+  --hc-positive: #3ecf8e;
+  --hc-info: #b7d4ff;
+  --hc-gold: #ffd983;
+  --hc-gold-soft: #ffe3a0;
+  --hc-claimed: #e0b35a;
   --coin-bsv: #eab300;
   --coin-ltc: #3660a3;
   --coin-bch: #0ac18e;
@@ -250,6 +279,7 @@ pub fn build_theme_override_css(t: &ResolvedTheme) -> String {
   --hc-nav-chrome: #eaedea;
   --wallet-nav-select: #0b0b0d;
   --wallet-nav-unselected: #eef1ef;
+  --hc-nav-selected-ink: #fafafa;
   --hc-select-3d-bg: #0b0b0d;
   --hc-select-3d: linear-gradient(180deg, #27272b 0%, #151518 47%, #060607 53%, #0e0e11 100%);
   --hc-select-3d-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
@@ -271,11 +301,17 @@ pub fn build_theme_override_css(t: &ResolvedTheme) -> String {
   --hc-accent: var(--hc-accent-deep);
   --hc-accent-2: var(--hc-accent-deep);
   --hc-accent-dim: rgba(10, 61, 34, 0.14);
+  --hc-accent-ink: #ffffff;
   --hc-success: var(--hc-accent-deep);
+  --hc-positive: var(--hc-accent-deep);
   --hc-warn: #9a6700;
   --hc-error: #b91c1c;
   --hc-down: #dc2626;
-  --hc-fail: #dc2626;
+  --hc-fail: #b91c1c;
+  --hc-info: #1d4ed8;
+  --hc-gold: #9a6700;
+  --hc-gold-soft: #8a5b0a;
+  --hc-claimed: #9a6700;
   --hc-shadow: 0 16px 36px -14px rgba(20, 24, 20, 0.1);
   --coin-bsv: #af8600;
   --coin-ltc: #345d9d;
@@ -325,6 +361,7 @@ pub fn build_theme_override_css(t: &ResolvedTheme) -> String {
   --hc-bg-elevated: {surface_raised};
   --hc-surface: {surface};
   --hc-surface-2: {surface_raised};
+  --hc-surface-raised: {surface_raised};
   --hc-border: {border};
   --hc-text: {text};
   --hc-muted: {muted};
@@ -622,7 +659,7 @@ html, body {{
   margin-left: 4px;
   border-radius: 999px;
   background: var(--hc-accent);
-  color: #060a08;
+  color: var(--hc-accent-ink, #060a08);
   font-size: 10px;
   font-weight: 700;
   line-height: 1;
@@ -662,6 +699,9 @@ html, body {{
 .compact-only-ticker {{
   display: none;
 }}
+.compact-only-permission {{
+  display: none;
+}}
 .dashboard-side {{
   min-height: 0;
   height: 100%;
@@ -675,6 +715,9 @@ html, body {{
     display: none !important;
   }}
   .compact-only-ticker {{
+    display: none !important;
+  }}
+  .compact-only-permission {{
     display: none !important;
   }}
 }}
@@ -710,6 +753,16 @@ html, body {{
     order: 2;
     flex: 0 0 auto;
     width: 100%;
+  }}
+  .compact-only-permission {{
+    display: flex !important;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+  }}
+  .wallet-nav-stage[data-compact-permission] > .wallet-nav-panel {{
+    display: none !important;
   }}
   .wallet-hero-main {{
     flex-direction: column !important;
@@ -822,6 +875,10 @@ html, body {{
   align-items: center;
   justify-content: center;
   gap: 5px;
+  margin-top: 6px;
+}}
+[data-aeon-scope="what-is-bsv"][data-aeon-shell="compact"] .bsv-carousel-dots {{
+  position: static;
   margin-top: 6px;
 }}
 .bsv-carousel-dots > button {{
@@ -1131,6 +1188,12 @@ html, body {{
   background-image: none;
   border-color: #3d3d48;
 }}
+[data-aeon-mode="light"] .wallet-actions [data-aeon-scope="button"][data-aeon-part="root"].btn {{
+  border-color: var(--hc-border);
+}}
+[data-aeon-mode="light"] .wallet-actions [data-aeon-scope="button"][data-aeon-part="root"].btn:hover:not([data-disabled]):not([aria-pressed="true"]):not([data-aeon-state="selected"]) {{
+  border-color: color-mix(in srgb, var(--hc-text) 22%, var(--hc-border));
+}}
 .wallet-actions [data-aeon-scope="button"][data-aeon-part="root"].btn[aria-pressed="true"],
 .wallet-actions [data-aeon-scope="button"][data-aeon-part="root"].btn[data-aeon-state="selected"],
 .wallet-actions [data-aeon-scope="button"][data-aeon-part="root"].btn:active:not([data-disabled]) {{
@@ -1334,12 +1397,16 @@ html, body {{
   border-radius: 6px;
   border: 1.5px solid var(--hc-border);
   background: rgba(0, 0, 0, 0.65);
-  color: #060a08;
+  color: var(--hc-accent-ink, #060a08);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   padding: 0;
   cursor: pointer;
+}}
+[data-aeon-mode="light"] .collectable-select-box {{
+  background: rgba(255, 255, 255, 0.88);
+  color: var(--hc-text);
 }}
 .collectable-select-box--row {{
   position: static;
@@ -1348,7 +1415,7 @@ html, body {{
 .collectable-select-box.is-selected {{
   background: var(--hc-accent);
   border-color: var(--hc-accent);
-  color: #060a08;
+  color: var(--hc-accent-ink, #060a08);
 }}
 .collectable-card.is-selected,
 .collectable-row.is-selected {{
@@ -1490,6 +1557,9 @@ html, body {{
   background: var(--hc-unselected-plate);
   flex-shrink: 0;
 }}
+[data-aeon-mode="light"] .collectables-sort-group {{
+  border-color: var(--hc-border);
+}}
 .collectables-sort-btn {{
   appearance: none;
   border: 0;
@@ -1594,7 +1664,7 @@ html, body {{
   border: 1px solid color-mix(in srgb, var(--hc-muted) 65%, transparent);
   border-radius: var(--hc-radius-sm);
   background: var(--hc-surface);
-  color: #060a08;
+  color: var(--hc-accent-ink, #060a08);
   font-size: 12px;
   font-weight: 900;
   line-height: 1;
@@ -1605,7 +1675,7 @@ html, body {{
 .collect-select input:checked + span {{
   border-color: var(--hc-accent);
   background: var(--hc-accent);
-  color: #060a08;
+  color: var(--hc-accent-ink, #060a08);
 }}
 .collect-select input:checked + span::after,
 .collect-select input:indeterminate + span::after {{
@@ -1725,6 +1795,9 @@ html, body {{
   flex-shrink: 0;
   margin-left: -20px;
 }}
+[data-aeon-mode="light"] .collect-facepile-face {{
+  background: #edf0ee;
+}}
 .collect-facepile-face:first-child {{
   margin-left: 0;
 }}
@@ -1736,7 +1809,7 @@ html, body {{
   border-radius: 8px;
 }}
 .collect-collection-trigger:hover {{
-  background: var(--hc-surface-hover, rgb(255 255 255 / 4%));
+  background: var(--hc-hover);
 }}
 .collect-collection-body {{
   display: grid;
@@ -1822,6 +1895,11 @@ html, body {{
   background: rgba(0, 0, 0, 0.65);
   color: var(--hc-text);
   cursor: pointer;
+}}
+[data-aeon-mode="light"] .collectables-grid .collectable-card-actions .collectable-send-btn {{
+  background: rgba(255, 255, 255, 0.9);
+  border-color: var(--hc-border);
+  color: var(--hc-text);
 }}
 .collectables-grid .collectable-card-actions .collectable-send-btn:disabled {{
   opacity: 0.5;
@@ -1932,6 +2010,9 @@ html, body {{
   box-sizing: border-box;
   background: rgba(0, 0, 0, 0.82);
 }}
+[data-aeon-mode="light"] .permission-backdrop {{
+  background: rgba(20, 24, 20, 0.45);
+}}
 .permission-modal {{
   position: relative;
   display: flex;
@@ -1950,6 +2031,48 @@ html, body {{
   display: flex;
   flex-direction: column;
   gap: 14px;
+  width: 100%;
+  min-width: 0;
+}}
+.permission-request-scroll {{
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  overflow-y: auto;
+}}
+.grant-duration {{
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  flex-shrink: 0;
+}}
+.scope-list {{
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  flex-shrink: 0;
+}}
+.scope-row {{
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}}
+.permission-meta {{
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  flex-shrink: 0;
 }}
 .permission-request-actions {{
   display: flex;
@@ -1957,6 +2080,125 @@ html, body {{
   justify-content: flex-end;
   gap: 10px;
   padding-top: 8px;
+}}
+.dashboard-side[data-aeon-state="permission"] {{
+  gap: 0;
+}}
+.dashboard-side > .permission-side-panel {{
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--hc-accent) 35%, transparent);
+}}
+.dashboard-side > .permission-side-panel .permission-request-panel--column {{
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}}
+.dashboard-side > .permission-side-panel .permission-request-scroll {{
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 14px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}}
+.dashboard-side > .permission-side-panel .permission-request-actions {{
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 12px 14px;
+  border-top: 1px solid color-mix(in srgb, var(--hc-accent) 22%, transparent);
+  justify-content: stretch;
+  gap: 8px;
+}}
+.dashboard-side > .permission-side-panel .permission-request-actions .btn {{
+  flex: 1 1 0;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 8px 8px;
+  font-size: 13px;
+}}
+.connect-app-hero {{
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+}}
+.connect-app-hero-copy {{
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  flex: 1 1 0;
+  width: 0;
+  max-width: 100%;
+}}
+.permission-request-title,
+.connect-app-host,
+.permission-lede-compact {{
+  white-space: normal;
+  word-break: break-word;
+  min-width: 0;
+  max-width: 100%;
+}}
+.dashboard-side > .permission-side-panel .permission-request-title {{
+  font-size: 14px;
+  line-height: 1.25;
+  width: 100%;
+}}
+.auto-pay-toggle {{
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  width: 100%;
+}}
+.auto-pay-toggle input {{
+  width: 18px !important;
+  min-width: 18px !important;
+  max-width: 18px !important;
+  height: 18px !important;
+  flex: 0 0 18px !important;
+  padding: 0 !important;
+  margin: 2px 0 0 !important;
+}}
+.auto-pay-toggle span {{
+  min-width: 0;
+  flex: 1 1 0;
+  white-space: normal;
+  word-break: break-word;
+}}
+.auto-pay-params {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0 2px 26px;
+}}
+.auto-pay-field input {{
+  width: 56px !important;
+  min-width: 44px !important;
+  max-width: 72px !important;
+  flex: 0 0 auto !important;
+  padding: 0 !important;
+}}
+.auto-pay-field-hours input {{
+  width: 44px !important;
+  min-width: 36px !important;
+  max-width: 56px !important;
 }}
 /* Activity icon 4-corner subscripts: explicit px offsets because aeon-native does not evaluate calc(). */
 .history-icon-wrap {{
@@ -2164,5 +2406,123 @@ mod tests {
         assert!(css.contains(".wallet-nav-shell {\n    order: 3;\n  }\n  .compact-only-ticker {\n    display: block !important;\n    order: 2;"));
         assert!(css.contains(".wallet-nav-titlebar:not([data-has-crumbs]) {\n    display: none !important;\n  }"));
         assert!(css.contains(".nav-child-body .connected-panel-head:not(.nav-breadcrumb-head) > h2 {\n    display: none;\n  }"));
+        // Shared TS CSS (mobile + compact): ticker in middle row (order: 2), wallet-nav-shell in bottom row (order: 3)
+        let ticker_block = HANDCASH_CSS
+            .split("[data-aeon-scope='what-is-bsv'][data-aeon-shell='compact'] {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("compact ticker block in handcash.css");
+        assert!(ticker_block.contains("order: 2;"), "mobile/compact ticker must sit in middle row (order: 2)");
+        let nav_block = LAYOUT_COMPACT_CSS
+            .split("html:is(.platform-mobile, .layout-compact) .wallet-nav-shell {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("compact wallet-nav-shell block in layout-compact.css");
+        assert!(nav_block.contains("order: 3;"), "mobile/compact wallet-nav-shell must sit in bottom row (order: 3)");
+        // Rust DOM order also places compact-only-ticker between hero and wallet-nav-shell
+        let dash_rs = include_str!("ui/dashboard.rs");
+        let ticker_pos = dash_rs.find("class: \"compact-only-ticker\"").expect("compact-only-ticker in dashboard.rs");
+        let nav_pos = dash_rs.find("class: \"wallet-nav-shell panel\"").expect("wallet-nav-shell in dashboard.rs");
+        assert!(ticker_pos < nav_pos, "compact-only-ticker must precede wallet-nav-shell in DOM order");
+    }
+
+    #[cfg(feature = "aeon")]
+    #[test]
+    fn brand_name_matches_ts_syncopate_wordmark_parity() {
+        use dioxus::prelude::*;
+        register_bundled_fonts();
+
+        fn brand_fixture() -> Element {
+            let css = crate::css_scope::scope_html_css(&format!(
+                "{AEON_ELECTRON_CSS}\n{HANDCASH_CSS}\n{LAYOUT_COMPACT_CSS}"
+            ));
+            let ov = build_theme_override_css(&ResolvedTheme::dark_handcash());
+            rsx! {
+                style { "{css}" }
+                style { "{ov}" }
+                div { class: "hc-root", "data-hc": "", "data-aeon-theme": "handcash", "data-aeon-mode": "dark",
+                    header { class: "titlebar aeon-titlebar",
+                        crate::ui::BrandLogo { size: 28, show_wordmark: true }
+                    }
+                }
+            }
+        }
+
+        let session = aeon_native::AeonNativeSession::new(brand_fixture, 1120.0, 200.0);
+        let node = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| n.attr("class").is_some_and(|c| c.split_whitespace().any(|t| t == "brand-name")))
+            .expect("brand-name node");
+        let ln = session.layout.nodes.get(&node.id).expect("brand-name layout");
+        let s = &ln.style;
+        assert!(
+            s.font_family.as_deref().is_some_and(|f| f.contains("Syncopate")),
+            "expected Syncopate font-family, got {:?}",
+            s.font_family
+        );
+        assert!((s.font_size - 16.0).abs() < 0.1, "expected 16px, got {}", s.font_size);
+        assert!((s.font_weight.as_f32() - 700.0).abs() < 1.0, "expected weight 700, got {}", s.font_weight.as_f32());
+        assert_eq!(s.text_transform, aeon_native::style::TextTransform::Uppercase);
+        assert!(
+            (s.letter_spacing - 0.96).abs() < 0.05,
+            "expected 0.06em (0.96px) letter-spacing, got {}",
+            s.letter_spacing
+        );
+        // Syncopate Bold uppercase HANDCASH at 16px + 0.06em tracking is wide (~140-175px vs ~85px system sans).
+        assert!(
+            ln.abs_rect.width > 125.0,
+            "expected wide Syncopate Bold wordmark (>125px), got {}px",
+            ln.abs_rect.width
+        );
+    }
+
+    #[test]
+    fn light_mode_theme_parity_invariants() {
+        let light = ResolvedTheme::light_handcash();
+        assert_eq!(light.border, "#e4e8e4");
+        let css = build_theme_override_css(&light);
+
+        // Complete light-mode token parity with src/styles/handcash.css & HANDCASH_LIGHT_PALETTE
+        for token in [
+            "--hc-surface-raised: #f3f5f3;",
+            "--hc-nav-selected-ink: #fafafa;",
+            "--hc-accent-ink: #ffffff;",
+            "--hc-positive: var(--hc-accent-deep);",
+            "--hc-fail: #b91c1c;",
+            "--hc-info: #1d4ed8;",
+            "--hc-gold: #9a6700;",
+            "--hc-gold-soft: #8a5b0a;",
+            "--hc-claimed: #9a6700;",
+        ] {
+            assert!(css.contains(token), "light theme override missing token: {token}");
+        }
+
+        // Soft paper shadow instead of dark-mode shadow
+        assert!(css.contains("0 1px 2px 0 rgba(20, 24, 20, 0.08)"));
+
+        // Light-mode component overrides for borders, surfaces, and contrast inks
+        for rule in [
+            "color: var(--hc-accent-ink, #060a08);",
+            "[data-aeon-mode=\"light\"] .wallet-actions [data-aeon-scope=\"button\"][data-aeon-part=\"root\"].btn {",
+            "[data-aeon-mode=\"light\"] .collectable-select-box {",
+            "[data-aeon-mode=\"light\"] .collectables-sort-group {",
+            "[data-aeon-mode=\"light\"] .collect-facepile-face {",
+            "[data-aeon-mode=\"light\"] .collectables-grid .collectable-card-actions .collectable-send-btn {",
+            "[data-aeon-mode=\"light\"] .permission-backdrop {",
+        ] {
+            assert!(css.contains(rule), "light theme override missing rule: {rule}");
+        }
+
+        // No dark-only hover fallback left on collect-collection-trigger
+        assert!(!css.contains("rgb(255 255 255 / 4%)"));
+        // Shared CSS light-mode parity checks
+        assert!(HANDCASH_CSS.contains("html[data-aeon-mode='light'] .wallet-account-option:hover"));
+        assert!(HANDCASH_CSS.contains("html[data-aeon-mode='light'] .chat-shell.chat-shell--fullscreen"));
+        assert!(HANDCASH_CSS.contains("html[data-aeon-mode='light'] .chat-bubble.is-card"));
+        assert!(HANDCASH_CSS.contains("html[data-aeon-mode='light'] .handle-verified-badge"));
+        assert!(!HANDCASH_CSS.contains("border: 1px solid rgb(255 255 255 / 8%)"));
     }
 }

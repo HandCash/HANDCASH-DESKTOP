@@ -13,12 +13,12 @@ use crate::machines::{
     PaymentFilters, ToastNotice,
 };
 use crate::state::{
-    copy_to_clipboard, format_bsv, format_coin, format_fiat_value, AppServices, FxRates,
-    SessionSummary, WalletSnapshot,
+    copy_to_clipboard, format_bsv, format_coin, format_fiat_value, AcceptedCoins, AppServices,
+    FxRates, SessionSummary, WalletSnapshot,
 };
 use crate::theme::AppearancePreference;
 use crate::ui::chrome::{DockSpec, DockTrigger, WalletActionBarFooter, WalletActionBarNav};
-use crate::ui::{activity, apps, chrome, collectables, friends, panels, send, side};
+use crate::ui::{activity, apps, chrome, collectables, friends, panels, permissions, primitives, send, side};
 use aeon_dioxus::{use_aeon_machine, AeonMachineHandle};
 use aeon_ui::button;
 use dioxus::prelude::*;
@@ -41,6 +41,7 @@ pub fn Dashboard(
     mut currency: Signal<DisplayCurrency>,
     fiat_code: Signal<FiatCode>,
     fx_rates: Signal<FxRates>,
+    accepted_coins: Signal<AcceptedCoins>,
     appearance: Signal<AppearancePreference>,
     mut toast: Signal<Option<ToastNotice>>,
     mut fresh_mnemonic: Signal<Option<String>>,
@@ -48,7 +49,7 @@ pub fn Dashboard(
     let services = use_context::<Arc<AppServices>>();
     let account_chart = use_aeon_machine::<WalletAccountMenuMachine>();
     let mut open_menu = use_signal(|| Option::<&'static str>::None);
-    let active_coin = use_signal(MarketCoin::default);
+    let mut active_coin = use_signal(MarketCoin::default);
     let mut dock_spec = use_signal(|| Option::<DockSpec>::None);
     let dock_trigger = use_signal(DockTrigger::default);
     let collection_view = use_signal(|| services.load_collection_view());
@@ -93,8 +94,20 @@ pub fn Dashboard(
     } else {
         (snap.clone(), true)
     };
+    let pending_perm = permissions::use_pending_permission();
+    let (perm_nav_dock, perm_nav_trigger) = permissions::use_permission_nav_bridge();
+    let signing_enabled = crate::native_services::is_native_signing_enabled();
     let cur = *currency.read();
-    let selected_coin = *active_coin.read();
+    let accepted_now = *accepted_coins.read();
+    let multi_coin = accepted_now == AcceptedCoins::All;
+    if !multi_coin && *active_coin.peek() != MarketCoin::Bsv {
+        active_coin.set(MarketCoin::Bsv);
+    }
+    let selected_coin = if multi_coin {
+        *active_coin.read()
+    } else {
+        MarketCoin::Bsv
+    };
     let active_child = nav_child.read().clone();
     let active_section = *nav_section.read();
 
@@ -145,7 +158,7 @@ pub fn Dashboard(
     };
     // Portfolio total for the chrome pill (TS `usdLabel`): sum BSV + all held
     // non-BSV coins when every held coin has a known price; otherwise "—".
-    let holds_other_coins = display_snap.held_coins.any_held();
+    let holds_other_coins = multi_coin && display_snap.held_coins.any_held();
     let portfolio_fiat_label = if !balance_known {
         "—".to_string()
     } else if holds_other_coins {
@@ -310,27 +323,29 @@ pub fn Dashboard(
                                 SendIcon { size: 22 }
                                 span { class: "wallet-action-label", "Send" }
                             }
-                            button::Root {
-                                variant: button::ButtonVariant::Ghost,
-                                class: "btn btn-ghost btn-icon wallet-action--swap",
-                                disabled: is_taking_viewed,
-                                aria_pressed: active_child == Some(NavChild::Swap),
-                                "data-aeon-state": if active_child == Some(NavChild::Swap) { "selected" } else { "idle" },
-                                onclick: move |_| {
-                                    start_spend_from_view(
-                                        viewed_index,
-                                        NavChild::Swap,
-                                        Arc::clone(&svc_swap),
-                                        snapshot,
-                                        app_machine,
-                                        account_chart,
-                                        nav_child,
-                                        toast,
-                                        Arc::clone(&tv_swap),
-                                    );
-                                },
-                                SwapIcon { size: 22 }
-                                span { class: "wallet-action-label", "Swap" }
+                            if multi_coin {
+                                button::Root {
+                                    variant: button::ButtonVariant::Ghost,
+                                    class: "btn btn-ghost btn-icon wallet-action--swap",
+                                    disabled: is_taking_viewed,
+                                    aria_pressed: matches!(active_child, Some(NavChild::Swap | NavChild::SwapOffers | NavChild::SwapDetail(_))),
+                                    "data-aeon-state": if matches!(active_child, Some(NavChild::Swap | NavChild::SwapOffers | NavChild::SwapDetail(_))) { "selected" } else { "idle" },
+                                    onclick: move |_| {
+                                        start_spend_from_view(
+                                            viewed_index,
+                                            NavChild::Swap,
+                                            Arc::clone(&svc_swap),
+                                            snapshot,
+                                            app_machine,
+                                            account_chart,
+                                            nav_child,
+                                            toast,
+                                            Arc::clone(&tv_swap),
+                                        );
+                                    },
+                                    SwapIcon { size: 22 }
+                                    span { class: "wallet-action-label", "Swap" }
+                                }
                             }
                             button::Root {
                                 variant: button::ButtonVariant::Ghost,
@@ -387,6 +402,20 @@ pub fn Dashboard(
                                 button::Label { "I saved it" }
                             }
                         }
+                    }
+                }
+
+                // ── Compact / Mobile Ticker Bar (`src/components/WhatIsBsvPanel.tsx`, middle row between hero and nav) ──
+                div { class: "compact-only-ticker",
+                    side::WhatIsBsvPanel {
+                        active_coin,
+                        accepted_coins: accepted_now,
+                        bsv_sats: display_snap.balance.displayed_sats,
+                        held: display_snap.held_coins,
+                        fiat_code: cur_fiat,
+                        fx_rates: fx.clone(),
+                        toast,
+                        compact: true,
                     }
                 }
 
@@ -599,8 +628,65 @@ pub fn Dashboard(
                             }
                         }
 
-                        // Stage: either active child flow or active root section
-                        div { class: "wallet-nav-stage",
+                        // Stage: either active child flow or active root section (compact inline permission overlays on <= 820px)
+                        primitives::WalletNavChromeProvider {
+                            section: active_section,
+                            child_active: active_child.is_some(),
+                            render_inline: true,
+                            div {
+                                class: "wallet-nav-stage",
+                            "data-compact-permission": if pending_perm.is_some() { Some("") } else { None },
+                            if let Some(ref modal) = pending_perm {
+                                div { class: "compact-only-permission",
+                                    match modal.clone() {
+                                        crate::brc100_native::PendingPermissionModal::Connect(view) => {
+                                            let request_id = view.id;
+                                            let origin = view.origin.clone();
+                                            let app_name = view.app_name.clone();
+                                            let title = view.title.clone();
+                                            rsx! {
+                                                permissions::PermissionRequestPanel {
+                                                    pending: view,
+                                                    placement: "nav".to_string(),
+                                                    signing_gated: false,
+                                                    on_duration_change: Some(EventHandler::new(move |dur| {
+                                                        crate::brc100_native::set_pending_grant_duration(request_id, dur);
+                                                    })),
+                                                    on_allow: Some(Callback::new(move |choice| {
+                                                        permissions::resolve_permission_allow(request_id, true, &origin, &app_name, &title, choice, Some(toast))
+                                                    })),
+                                                    on_deny: Some(Callback::new(move |_| {
+                                                        crate::brc100_native::resolve_pending_permission(request_id, false)
+                                                    })),
+                                                    nav_dock: Some(perm_nav_dock),
+                                                    nav_trigger: Some(perm_nav_trigger),
+                                                }
+                                            }
+                                        }
+                                        crate::brc100_native::PendingPermissionModal::Action(view) => {
+                                            let request_id = view.id;
+                                            let origin = view.origin.clone();
+                                            let app_name = view.app_name.clone();
+                                            let title = view.title.clone();
+                                            rsx! {
+                                                permissions::PermissionRequestPanel {
+                                                    pending: view,
+                                                    placement: "nav".to_string(),
+                                                    signing_gated: !signing_enabled,
+                                                    on_allow: Some(Callback::new(move |choice| {
+                                                        permissions::resolve_permission_allow(request_id, false, &origin, &app_name, &title, choice, Some(toast))
+                                                    })),
+                                                    on_deny: Some(Callback::new(move |_| {
+                                                        crate::brc100_native::resolve_pending_permission(request_id, false)
+                                                    })),
+                                                    nav_dock: Some(perm_nav_dock),
+                                                    nav_trigger: Some(perm_nav_trigger),
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(child) = active_child {
                                 div { class: "wallet-nav-panel nav-child-stage",
                                     div { class: "nav-child-body",
@@ -610,6 +696,10 @@ pub fn Dashboard(
                                                     send::SendPanel {
                                                         snap: display_snap.clone(),
                                                         initial_recipient,
+                                                        initial_coin: selected_coin,
+                                                        accepted_coins: accepted_now,
+                                                        fiat_code: cur_fiat,
+                                                        fx_rates: fx.clone(),
                                                         nav_child,
                                                         dock_spec,
                                                         dock_trigger,
@@ -620,11 +710,39 @@ pub fn Dashboard(
                                             NavChild::Receive => rsx! {
                                                 panels::ReceivePanel {
                                                     profile: display_profile.clone(),
+                                                    initial_coin: selected_coin,
+                                                    accepted_coins: accepted_now,
                                                     toast,
                                                 }
                                             },
                                             NavChild::Swap => rsx! {
-                                                panels::SwapPanel {}
+                                                panels::SwapPanel {
+                                                    snap: display_snap.clone(),
+                                                    initial_from: selected_coin,
+                                                    fiat_code: cur_fiat,
+                                                    fx_rates: fx.clone(),
+                                                    nav_child,
+                                                    toast,
+                                                }
+                                            },
+                                            NavChild::SwapOffers => rsx! {
+                                                crate::ui::swaps::SwapOffersPanel {
+                                                    swap_gated: !signing_enabled,
+                                                    on_done: move |_| nav_child.set(Some(NavChild::Swap)),
+                                                }
+                                            },
+                                            NavChild::SwapDetail(swap_id) => {
+                                                let view = services
+                                                    .list_swap_records()
+                                                    .into_iter()
+                                                    .find(|r| r.id == swap_id)
+                                                    .map(|r| crate::ui::swaps::SwapDetailView::from_record(&r));
+                                                rsx! {
+                                                    crate::ui::swaps::SwapDetailPanel {
+                                                        view,
+                                                        on_swap_again: move |_| nav_child.set(Some(NavChild::Swap)),
+                                                    }
+                                                }
                                             },
                                             NavChild::Scan => rsx! {
                                                 panels::ScanPanel {
@@ -715,8 +833,26 @@ pub fn Dashboard(
                                                     }
                                                 }
                                             },
-                                            NavChild::TickerCoins | NavChild::FiatCurrency => rsx! {
-                                                panels::SwapPanel {}
+                                            NavChild::TickerCoins => rsx! {
+                                                side::WhatIsBsvPanel {
+                                                    active_coin,
+                                                    accepted_coins: accepted_now,
+                                                    bsv_sats: display_snap.balance.displayed_sats,
+                                                    held: display_snap.held_coins,
+                                                    fiat_code: cur_fiat,
+                                                    fx_rates: fx.clone(),
+                                                    toast,
+                                                    compact: false,
+                                                }
+                                            },
+                                            NavChild::FiatCurrency => rsx! {
+                                                panels::SettingsPanel {
+                                                    snap: display_snap.clone(),
+                                                    appearance,
+                                                    nav_child,
+                                                    fiat_code,
+                                                    accepted_coins,
+                                                }
                                             },
                                             NavChild::AddFriend => rsx! {
                                                 friends::AddFriendPanel {
@@ -836,6 +972,7 @@ pub fn Dashboard(
                                                     appearance,
                                                     nav_child,
                                                     fiat_code,
+                                                    accepted_coins,
                                                 }
                                             },
                                         }
@@ -843,16 +980,41 @@ pub fn Dashboard(
                                 }
                             }
                         }
+                        }
 
                         // Bottom navigation / action bar for compact & mobile layouts (`src/components/WalletNav.tsx` lines 946-1003)
                         nav {
                             class: "wallet-nav-bar",
-                            aria_label: if active_dock.is_some() { "Actions" } else { "Wallet sections" },
+                            aria_label: if pending_perm.is_some() { "Permission decision" } else if active_dock.is_some() { "Actions" } else { "Wallet sections" },
+                            "data-permission": if pending_perm.is_some() || active_dock.is_some() { Some("") } else { None },
+                            "data-cta": pending_perm.as_ref().and_then(|modal| {
+                                let (is_connect, view) = match modal {
+                                    crate::brc100_native::PendingPermissionModal::Connect(v) => (true, v),
+                                    crate::brc100_native::PendingPermissionModal::Action(v) => (false, v),
+                                };
+                                perm_nav_dock
+                                    .read()
+                                    .as_ref()
+                                    .filter(|d| d.request_id == view.id)
+                                    .map(|d| d.cta)
+                                    .unwrap_or_else(|| {
+                                        let gated = !is_connect && view.signing_required && !signing_enabled;
+                                        if gated { None } else { Some("primary") }
+                                    })
+                            }),
                             div {
                                 class: "wallet-nav-bar-track",
-                                role: if active_dock.is_some() { "group" } else { "tablist" },
-                                "data-permission": has_detail_actions_attr,
-                                if let Some(ref spec) = active_dock {
+                                role: if pending_perm.is_some() || active_dock.is_some() { "group" } else { "tablist" },
+                                "data-permission": if pending_perm.is_some() || has_detail_actions_attr.is_some() { Some("") } else { None },
+                                if let Some(ref modal) = pending_perm {
+                                    permissions::CompactPermissionNavFooter {
+                                        modal: modal.clone(),
+                                        signing_gated: !signing_enabled,
+                                        toast: Some(toast),
+                                        nav_dock: Some(perm_nav_dock),
+                                        nav_trigger: Some(perm_nav_trigger),
+                                    }
+                                } else if let Some(ref spec) = active_dock {
                                     WalletActionBarFooter {
                                         spec: spec.clone(),
                                         trigger: dock_trigger,
@@ -890,24 +1052,13 @@ pub fn Dashboard(
                     }
                 }
 
-                // ── Compact / Mobile Ticker Bar (`src/components/WhatIsBsvPanel.tsx`, underneath wallet section) ──
-                div { class: "compact-only-ticker",
-                    side::WhatIsBsvPanel {
-                        active_coin,
-                        bsv_sats: display_snap.balance.displayed_sats,
-                        held: display_snap.held_coins,
-                        fiat_code: cur_fiat,
-                        fx_rates: fx.clone(),
-                        toast,
-                        compact: true,
-                    }
-                }
             }
 
             // ── Right Side Column (`src/components/DashboardSideColumn.tsx`) ──
             side::DashboardSideColumn {
                 snap: display_snap,
                 active_coin,
+                accepted_coins: accepted_now,
                 currency: cur,
                 fiat_code: cur_fiat,
                 fx_rates: fx,

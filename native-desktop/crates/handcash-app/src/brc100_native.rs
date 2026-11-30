@@ -1033,7 +1033,7 @@ pub fn resolve_pending_permission(id: u64, approved: bool) -> bool {
         PendingPermissionModal::Action(_) => None,
     };
     let outcome = ConsentOutcome { approved, grant_duration };
-    let mut delivered = false;
+    let mut delivered = cur.waiters.is_empty();
     for tx in cur.waiters {
         if tx.send(outcome.clone()).is_ok() {
             delivered = true;
@@ -1041,6 +1041,23 @@ pub fn resolve_pending_permission(id: u64, approved: bool) -> bool {
     }
     pump_permission_queue_locked(&mut state);
     delivered
+}
+
+/// Enqueue a synthetic permission prompt for interactive UI demos (no live HTTP waiter).
+pub fn enqueue_demo_permission(modal: PendingPermissionModal) {
+    let (id, origin_host, is_action) = match &modal {
+        PendingPermissionModal::Connect(v) => (v.id, v.origin.clone(), false),
+        PendingPermissionModal::Action(v) => (v.id, v.origin.clone(), true),
+    };
+    let mut state = permission_queue().lock().unwrap_or_else(|e| e.into_inner());
+    state.queue.push_back(QueuedPrompt {
+        id,
+        origin_host,
+        is_action,
+        modal,
+        waiters: Vec::new(),
+    });
+    pump_permission_queue_locked(&mut state);
 }
 
 pub fn cancel_all_pending_permissions() {
@@ -1090,6 +1107,8 @@ fn build_prompt_view(
             grant_duration: "month".into(),
             amount_primary: None,
             amount_secondary: None,
+            amount_label: None,
+            amount_note: None,
             item_outpoint: None,
             token_id: None,
             item_name: None,
@@ -1185,6 +1204,8 @@ fn build_prompt_view(
         grant_duration: "session".into(),
         amount_primary,
         amount_secondary: None,
+        amount_label: None,
+        amount_note: None,
         item_outpoint: None,
         token_id: None,
         item_name: None,

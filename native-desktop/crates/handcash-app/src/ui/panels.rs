@@ -12,7 +12,7 @@ use crate::icons::{
 };
 use crate::machines::{FiatCode, NavChild, SettingSubpage, ToastNotice};
 use crate::state::{
-    copy_to_clipboard, load_builtin_chart_apps, open_external_url, render_qr_svg, truncate_mid,
+    copy_to_clipboard, load_builtin_chart_apps, open_external_url, truncate_mid,
     AcceptedCoins, AppServices, IdentityCardItem, LabFeature, RecoverScan,
     SessionSummary, WalletSnapshot, APP_VERSION,
 };
@@ -88,13 +88,28 @@ pub fn AnimatedQr(
         }
     });
     let cur = (*frame_idx.read()).min(count - 1);
-    let svg = frames.get(cur).map(|f| render_qr_svg(f)).unwrap_or_default();
+    let frame_data = frames.get(cur).map(String::as_str).unwrap_or("");
+    let qr_src = if !frame_data.is_empty() {
+        crate::scan_login::render_qr_svg_data_uri(frame_data)
+    } else {
+        String::new()
+    };
+    let qr_pixels = if !frame_data.is_empty() {
+        crate::scan_login::render_qr_image_attr(frame_data, size)
+    } else {
+        None
+    };
     rsx! {
         div { class: "animated-qr", "data-aeon-part": "animated-qr", aria_label: "{alt}",
-            if !svg.is_empty() {
-                div {
-                    style: "width: {size}px; height: {size}px;",
-                    dangerous_inner_html: "{svg}",
+            if !qr_src.is_empty() {
+                img {
+                    src: "{qr_src}",
+                    "aeon-image": qr_pixels,
+                    width: "{size}",
+                    height: "{size}",
+                    style: "width: {size}px; height: {size}px; display: block;",
+                    alt: "{alt}",
+                    draggable: "false",
                 }
             } else {
                 crate::ui::primitives::SkeletonQr { size }
@@ -515,29 +530,79 @@ pub fn ChartAppView(
     }
 }
 
-/// 1:1 port of `src/components/ReceivePanel.tsx`.
+/// 1:1 port of `src/components/ReceivePanel.tsx` with multi-coin derivation & NetworkPicker.
 #[component]
-pub fn ReceivePanel(profile: SessionSummary, mut toast: Signal<Option<ToastNotice>>) -> Element {
-    let mut mode = use_signal(|| "address");
-    let current_mode = *mode.read();
-    let value = if current_mode == "peerpay" {
-        format!("peerpay:{}", profile.identity_key)
+pub fn ReceivePanel(
+    profile: SessionSummary,
+    #[props(default = crate::machines::MarketCoin::Bsv)] initial_coin: crate::machines::MarketCoin,
+    #[props(default = AcceptedCoins::All)] accepted_coins: AcceptedCoins,
+    mut toast: Signal<Option<ToastNotice>>,
+) -> Element {
+    let services = try_use_context::<Arc<AppServices>>();
+    let mut receive_state = use_signal(move || {
+        let start_coin = if accepted_coins == AcceptedCoins::All {
+            initial_coin
+        } else {
+            crate::machines::MarketCoin::Bsv
+        };
+        ("address", start_coin)
+    });
+    let (current_mode, raw_coin) = *receive_state.read();
+    let coin = if accepted_coins == AcceptedCoins::All {
+        raw_coin
     } else {
-        profile.address.clone()
+        crate::machines::MarketCoin::Bsv
     };
-    let qr_svg = render_qr_svg(&value);
+    let is_bsv = coin == crate::machines::MarketCoin::Bsv;
+    let value = if is_bsv {
+        if current_mode == "peerpay" {
+            format!("peerpay:{}", profile.identity_key)
+        } else {
+            profile.address.clone()
+        }
+    } else {
+        services
+            .as_ref()
+            .and_then(|svc| svc.derive_account_coin_address(coin).ok())
+            .unwrap_or_else(|| profile.address.clone())
+    };
+    let subtitle = crate::multicoin::coin_receive_subtitle(coin, is_bsv && current_mode == "peerpay");
+    let eta_label = format!(
+        "{} · {}",
+        crate::multicoin::coin_picker_detail(coin),
+        coin.code()
+    );
+    let qr_src = crate::scan_login::render_qr_svg_data_uri(&value);
+    let qr_pixels = crate::scan_login::render_qr_image_attr(&value, 200);
     let val_for_qr = value.clone();
     let val_for_addr = value.clone();
     let val_for_btn = value.clone();
+    let copy_label = if is_bsv && current_mode == "peerpay" {
+        "Copy PeerPay"
+    } else {
+        "Copy address"
+    };
 
     rsx! {
         div {
             class: "nav-child-panel receive-panel",
             "data-aeon-scope": "receive",
-            "data-chain": "bsv",
+            "data-chain": coin.as_str(),
+            if accepted_coins == AcceptedCoins::All {
+                crate::ui::swaps::NetworkPicker {
+                    label: "Coin".to_string(),
+                    value: coin.as_str().to_string(),
+                    options: Some(crate::ui::swaps::network_options_for(accepted_coins)),
+                    on_change: move |next: String| {
+                        if let Some(c) = crate::swap_service::parse_swap_asset(&next) {
+                            receive_state.write().1 = c;
+                        }
+                    },
+                }
+            }
             div { class: "receive-layout",
                 header { class: "receive-panel-intro",
-                    h3 { class: "receive-panel-title", "Receive BSV" }
+                    h3 { class: "receive-panel-title", "Receive {coin.code()}" }
                 }
 
                 div { class: "receive-qr", "data-aeon-part": "media",
@@ -548,7 +613,7 @@ pub fn ReceivePanel(profile: SessionSummary, mut toast: Signal<Option<ToastNotic
                         onclick: move |_| match copy_to_clipboard(&val_for_qr) {
                             Ok(()) => toast.set(Some(ToastNotice {
                                 title: "Copied".into(),
-                                body: Some("Receive address copied.".into()),
+                                body: Some(format!("{} receive address copied.", coin.code())),
                                 tone: "success",
                             })),
                             Err(e) => toast.set(Some(ToastNotice {
@@ -557,33 +622,41 @@ pub fn ReceivePanel(profile: SessionSummary, mut toast: Signal<Option<ToastNotic
                                 tone: "error",
                             })),
                         },
-                        div { dangerous_inner_html: "{qr_svg}" }
-                    }
-                    div { class: "receive-mode-toggle", role: "group",
-                        button {
-                            r#type: "button",
-                            class: "receive-mode-opt",
-                            "data-active": if current_mode == "peerpay" { Some("") } else { None },
-                            aria_pressed: current_mode == "peerpay",
-                            onclick: move |_| mode.set("peerpay"),
-                            "PeerPay"
+                        img {
+                            src: "{qr_src}",
+                            "aeon-image": qr_pixels,
+                            width: "200",
+                            height: "200",
+                            style: "width: 100%; height: 100%; display: block;",
+                            alt: "Receive {coin.code()} QR code",
+                            draggable: "false",
                         }
-                        button {
-                            r#type: "button",
-                            class: "receive-mode-opt",
-                            "data-active": if current_mode == "address" { Some("") } else { None },
-                            aria_pressed: current_mode == "address",
-                            onclick: move |_| mode.set("address"),
-                            "Address"
+                    }
+                    if is_bsv {
+                        div { class: "receive-mode-toggle", role: "group",
+                            button {
+                                r#type: "button",
+                                class: "receive-mode-opt",
+                                "data-active": if current_mode == "peerpay" { Some("") } else { None },
+                                aria_pressed: current_mode == "peerpay",
+                                onclick: move |_| receive_state.write().0 = "peerpay",
+                                "PeerPay"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "receive-mode-opt",
+                                "data-active": if current_mode == "address" { Some("") } else { None },
+                                aria_pressed: current_mode == "address",
+                                onclick: move |_| receive_state.write().0 = "address",
+                                "Address"
+                            }
                         }
                     }
                 }
 
                 div { class: "receive-side",
                     div { class: "field receive-address-field",
-                        label {
-                            if current_mode == "peerpay" { "PeerPay link" } else { "BSV address" }
-                        }
+                        label { "{subtitle}" }
                         button {
                             r#type: "button",
                             class: "mono qr-value receive-address",
@@ -605,7 +678,7 @@ pub fn ReceivePanel(profile: SessionSummary, mut toast: Signal<Option<ToastNotic
                     }
                     p { class: "receive-eta-row", "data-native": "",
                         span { class: "receive-eta-label", "Arrival" }
-                        strong { class: "receive-eta-value", "Instant · BSV" }
+                        strong { class: "receive-eta-value", "{eta_label}" }
                     }
                 }
 
@@ -625,9 +698,7 @@ pub fn ReceivePanel(profile: SessionSummary, mut toast: Signal<Option<ToastNotic
                                 tone: "error",
                             })),
                         },
-                        button::Label {
-                            if current_mode == "peerpay" { "Copy PeerPay" } else { "Copy address" }
-                        }
+                        button::Label { "{copy_label}" }
                     }
                 }
             }
@@ -636,19 +707,22 @@ pub fn ReceivePanel(profile: SessionSummary, mut toast: Signal<Option<ToastNotic
 }
 
 #[component]
-pub fn SwapPanel() -> Element {
-    let mut network = use_signal(|| "bsv".to_string());
-    let swap_gated = !crate::native_services::is_native_signing_enabled();
+pub fn SwapPanel(
+    snap: WalletSnapshot,
+    #[props(default = crate::machines::MarketCoin::Bsv)] initial_from: crate::machines::MarketCoin,
+    #[props(default = FiatCode::Usd)] fiat_code: FiatCode,
+    #[props(default)] fx_rates: crate::state::FxRates,
+    nav_child: Signal<Option<NavChild>>,
+    toast: Signal<Option<ToastNotice>>,
+) -> Element {
     rsx! {
-        div { class: "nav-child-panel", "data-aeon-scope": "swap-panel", "data-aeon-state": "ready",
-            crate::ui::swaps::NetworkPicker {
-                value: network.read().clone(),
-                on_change: move |next| network.set(next),
-            }
-            crate::ui::swaps::SwapOffersPanel {
-                offers: Vec::new(),
-                swap_gated,
-            }
+        crate::ui::swaps::SwapPanel {
+            snap,
+            initial_from,
+            fiat_code,
+            fx_rates,
+            nav_child,
+            toast,
         }
     }
 }
@@ -688,6 +762,7 @@ pub fn IdentityCards(
                             key: "{c.id}",
                             r#type: "button",
                             class: "id-card",
+                            style: "display: flex; flex-direction: column; justify-content: space-between; align-items: stretch; text-align: left;",
                             "data-aeon-part": "card",
                             "data-aeon-state": "{c.kind}",
                             "data-own": "{own_str}",
@@ -701,19 +776,37 @@ pub fn IdentityCards(
                                     }));
                                 }
                             },
-                            span { class: "id-card-top",
+                            span { class: "id-card-top", style: "display: flex; flex-direction: row; justify-content: space-between; align-items: center; width: 100%; gap: 10px;",
                                 span { class: "id-card-title", "{c.title}" }
                                 span { class: "id-card-kind", "{kind_label}" }
                             }
-                            span { class: "id-card-chip", "aria-hidden": "true" }
-                            span { class: "id-card-number mono",
-                                for (i, g) in c.groups.iter().enumerate() {
-                                    span { key: "{i}", "{g}" }
+                            span { class: "id-card-chip", style: "align-self: flex-start; flex-shrink: 0;", "aria-hidden": "true" }
+                            span {
+                                class: "id-card-number mono",
+                                style: "display: flex; flex-direction: column; align-items: stretch; width: 100%; gap: 4px;",
+                                for (r, row) in c.groups.chunks(4).enumerate() {
+                                    span {
+                                        key: "{r}",
+                                        class: "id-card-number-row",
+                                        style: "display: flex; flex-direction: row; justify-content: space-between; align-items: center; width: 100%; gap: 8px;",
+                                        for (i, g) in row.iter().enumerate() {
+                                            span { key: "{i}", "{g}" }
+                                        }
+                                    }
                                 }
                             }
-                            span { class: "id-card-bottom",
+                            span { class: "id-card-bottom", style: "display: flex; flex-direction: row; justify-content: space-between; align-items: center; width: 100%; gap: 10px;",
                                 span { class: "id-card-holder", "{c.holder}" }
-                                span { class: "id-card-mark", "aria-hidden": "true" }
+                                if c.kind == "handle" {
+                                    span {
+                                        class: "id-card-mark id-card-mark-ipt",
+                                        style: "display: inline-flex; align-items: center; justify-content: center; color: rgba(255, 255, 255, 0.92); background: none;",
+                                        "aria-hidden": "true",
+                                        crate::icons::HandCashMarkIcon { size: 24 }
+                                    }
+                                } else {
+                                    span { class: "id-card-mark", "aria-hidden": "true" }
+                                }
                             }
                         }
                     }
@@ -735,13 +828,9 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
     let cards = services.build_identity_cards(&profile);
     let qr_src = crate::scan_login::render_qr_svg_data_uri(&profile.identity_key);
     let qr_pixels = crate::scan_login::render_qr_image_attr(&profile.identity_key, 112);
-    let claimed_handle =
-        services.claimed_handle_for(&profile.chain, profile.account_index, &profile.identity_key);
-    let handle_state = if claimed_handle.is_some() {
-        "certificate"
-    } else {
-        "empty"
-    };
+    let has_claimed_handle = services
+        .claimed_handle_for(&profile.chain, profile.account_index, &profile.identity_key)
+        .is_some();
     let bap_profile_id = details.bap_profile_id.clone();
 
     rsx! {
@@ -767,89 +856,48 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                                 }
                             }
                         }
-                        section {
-                            class: "handle-ipt",
-                            style: "display:flex;flex-direction:column;justify-content:center;flex:1;min-width:0;",
-                            "data-aeon-scope": "handle-ipt",
-                            "data-aeon-state": "{handle_state}",
-                            aria_label: "Handle",
-                            header { "data-aeon-part": "head",
-                                h3 { "data-aeon-part": "title", "Handle" }
-                                span { "data-aeon-part": "profile", "iptnft" }
-                            }
-                            if let Some(ref handle_str) = claimed_handle {
-                                {
-                                    let h_copy = handle_str.clone();
-                                    let h_title = format!("Click to copy {handle_str}");
-                                    rsx! {
-                                        div { "data-aeon-part": "held",
-                                            button {
-                                                r#type: "button",
-                                                class: "identity-qr-handle",
-                                                "data-aeon-part": "label",
-                                                title: "{h_title}",
-                                                onclick: move |_| {
-                                                    if copy_to_clipboard(&h_copy).is_ok() {
-                                                        toast.set(Some(ToastNotice {
-                                                            title: "Copied".into(),
-                                                            body: Some(format!("{h_copy} copied.")),
-                                                            tone: "success",
-                                                        }));
-                                                    }
-                                                },
-                                                "{handle_str}"
-                                            }
-                                            span {
-                                                "data-aeon-part": "owned",
-                                                title: "Your BRC-169 certificate binds this handle to this wallet",
-                                                "Owned"
-                                            }
+                        div {
+                            class: "identity-meta",
+                            style: "display:flex;flex-direction:column;justify-content:center;align-items:flex-start;gap:8px;flex:1;min-width:0;",
+                            ul { class: "identity-list",
+                                li { class: "identity-field",
+                                    span { class: "identity-field-label", "Network" }
+                                    strong {
+                                        class: "identity-network",
+                                        "data-network": "{profile.chain}",
+                                        if profile.chain == "main" {
+                                            "Bitcoin SV Mainnet"
+                                        } else {
+                                            "Bitcoin SV Testnet"
                                         }
                                     }
                                 }
-                            } else {
-                                div { "data-aeon-part": "empty",
-                                    p { class: "identity-handle-missing", "No handle yet." }
-                                    button::Root {
-                                        variant: button::ButtonVariant::Ghost,
-                                        class: "btn btn-ghost identity-claim-btn",
-                                        onclick: move |_| {
-                                            if let Err(e) = open_external_url("https://handcash.io") {
-                                                toast.set(Some(ToastNotice {
-                                                    title: "Claim handle".into(),
-                                                    body: Some(e),
-                                                    tone: "error",
-                                                }));
-                                            }
-                                        },
-                                        button::Label { "Claim handle" }
+                                if let Some(ref bap_id) = bap_profile_id {
+                                    li { class: "identity-field",
+                                        span { class: "identity-field-label", "Profile ID" }
+                                        strong {
+                                            class: "mono identity-bap-id",
+                                            title: "{bap_id}",
+                                            ProfileIdenticon { id: bap_id.clone(), size: 16 }
+                                            "{truncate_mid(bap_id, 10)}"
+                                        }
                                     }
                                 }
                             }
-                        }
-                    }
-
-                    ul { class: "identity-list",
-                        li { class: "identity-field",
-                            span { class: "identity-field-label", "Network" }
-                            strong {
-                                class: "identity-network",
-                                "data-network": "{profile.chain}",
-                                if profile.chain == "main" {
-                                    "Bitcoin SV Mainnet"
-                                } else {
-                                    "Bitcoin SV Testnet"
-                                }
-                            }
-                        }
-                        if let Some(ref bap_id) = bap_profile_id {
-                            li { class: "identity-field",
-                                span { class: "identity-field-label", "Profile ID" }
-                                strong {
-                                    class: "mono identity-bap-id",
-                                    title: "{bap_id}",
-                                    ProfileIdenticon { id: bap_id.clone(), size: 16 }
-                                    "{truncate_mid(bap_id, 10)}"
+                            if !has_claimed_handle {
+                                button::Root {
+                                    variant: button::ButtonVariant::Ghost,
+                                    class: "btn btn-ghost identity-claim-btn",
+                                    onclick: move |_| {
+                                        if let Err(e) = open_external_url("https://handcash.io") {
+                                            toast.set(Some(ToastNotice {
+                                                title: "Claim handle".into(),
+                                                body: Some(e),
+                                                tone: "error",
+                                            }));
+                                        }
+                                    },
+                                    button::Label { "Claim handle" }
                                 }
                             }
                         }
@@ -924,10 +972,14 @@ pub fn PublicIdentitiesPanel(
     rsx! {
         section {
             class: "identity-card identity-compose",
+            style: "display: flex; flex-direction: column; gap: 8px; width: 100%; min-width: 0;",
             "data-aeon-scope": "public-identities",
             "data-aeon-state": "{pub_state_attr}",
             aria_label: "Public identities",
-            div { "data-aeon-part": "actions", "data-aeon-state": "idle",
+            div {
+                "data-aeon-part": "actions",
+                "data-aeon-state": "idle",
+                style: "display: flex; flex-direction: column; gap: 8px; width: 100%; min-width: 0;",
                 if pub_state == PublicIdentitiesState::Browsing {
                     div { class: "public-identities-head", "data-aeon-part": "head",
                         style: "position: relative;",
@@ -947,7 +999,7 @@ pub fn PublicIdentitiesPanel(
                         if *more_open.read() {
                             div {
                                 class: "wallet-account-dropdown",
-                                style: "position: absolute; right: 0; top: 38px; z-index: 30; min-width: 210px; padding: 6px;",
+                                style: "position: absolute; left: auto; right: 0; top: 100%; margin-top: 6px; z-index: 40; width: 220px; min-width: 220px; display: flex; flex-direction: column; align-items: stretch; padding: 6px;",
                                 role: "menu",
                                 button {
                                     r#type: "button",
@@ -1136,12 +1188,12 @@ pub fn PublicIdentitiesPanel(
                                                 img {
                                                     src: "{src}",
                                                     alt: "",
-                                                    width: "44",
-                                                    height: "44",
+                                                    width: "40",
+                                                    height: "40",
                                                     style: "border-radius: 50%; object-fit: cover;",
                                                 }
                                             } else {
-                                                ProfileIdenticon { id: profile_id.clone(), size: 44 }
+                                                ProfileIdenticon { id: profile_id.clone(), size: 40 }
                                             }
                                         }
                                         div { class: "public-identity-main",
@@ -1224,7 +1276,7 @@ pub fn PublicIdentitiesPanel(
                                             if row_menu_open {
                                                 div {
                                                     class: "wallet-account-dropdown",
-                                                    style: "position: absolute; right: 0; top: 48px; z-index: 30; min-width: 210px; padding: 6px;",
+                                                    style: "position: absolute; left: auto; right: 0; top: 100%; margin-top: 6px; z-index: 40; width: 220px; min-width: 220px; display: flex; flex-direction: column; align-items: stretch; padding: 6px;",
                                                     role: "menu",
                                                     if !is_issuer {
                                                         button {
@@ -1355,7 +1407,7 @@ pub fn PublicIdentitiesPanel(
                             oninput: move |e| import_key_input.set(e.value()),
                         }
                     }
-                    div { class: "actions",
+                    div { class: "actions", style: "display: flex; flex-direction: row; align-items: center; gap: 8px; margin-top: 8px;",
                         button::Root {
                             variant: button::ButtonVariant::Solid,
                             class: "btn btn-primary",
@@ -1413,10 +1465,13 @@ pub fn PublicIdentitiesPanel(
                                 "Signed by this identity key and kept on this device; contacts get it with your identity card. No transaction, no fee."
                             }
                             div { class: "public-identity-compose", "data-aeon-part": "compose",
+                                style: "display: flex; flex-direction: row; align-items: flex-start; gap: 12px; width: 100%; min-width: 0; margin: 6px 0 2px;",
                                 div { class: "public-identity-image-col",
+                                    style: "display: flex; flex-direction: column; align-items: center; gap: 4px; flex-shrink: 0; width: 80px;",
                                     button {
                                         r#type: "button",
                                         class: "public-identity-image-pick",
+                                        style: "position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; width: 80px; height: 80px; flex-shrink: 0;",
                                         "data-aeon-part": "image",
                                         "data-aeon-state": if cur_img.is_some() { "set" } else { "empty" },
                                         aria_label: if cur_img.is_some() { "Change image" } else { "Choose image" },
@@ -1478,6 +1533,7 @@ pub fn PublicIdentitiesPanel(
                                     }
                                 }
                                 div { class: "public-identity-compose-fields",
+                                    style: "display: flex; flex-direction: column; gap: 6px; flex: 1; min-width: 0;",
                                     div { class: "field identity-compose-field",
                                         label { r#for: "public-identity-name", "Name" }
                                         input {
@@ -1505,7 +1561,7 @@ pub fn PublicIdentitiesPanel(
                                     }
                                 }
                             }
-                            div { class: "actions",
+                            div { class: "actions", style: "display: flex; flex-direction: row; align-items: center; gap: 8px; margin-top: 8px;",
                                 button::Root {
                                     variant: button::ButtonVariant::Solid,
                                     class: "btn btn-primary",
@@ -1569,11 +1625,11 @@ pub fn SettingsPanel(
     mut appearance: Signal<AppearancePreference>,
     mut nav_child: Signal<Option<NavChild>>,
     fiat_code: Signal<FiatCode>,
+    mut accepted_coins: Signal<AcceptedCoins>,
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
     let app_pref = *appearance.read();
-    let mut accepted = use_signal(|| services.load_accepted_coins());
-    let accepted_now = *accepted.read();
+    let accepted_now = *accepted_coins.read();
     let prefs_chart = use_aeon_machine::<SettingsPreferencesMachine>();
     let init_appearance = match *appearance.peek() {
         AppearancePreference::System => MachineAppearance::System,
@@ -1723,7 +1779,7 @@ pub fn SettingsPanel(
                                         } else {
                                             AcceptedCoins::Bitcoin
                                         };
-                                        accepted.set(choice);
+                                        accepted_coins.set(choice);
                                         svc_coins.save_accepted_coins(choice);
                                     }
                                 },
@@ -4048,7 +4104,8 @@ fn DeviceHandoffPanel(
     let _ = *rev.read();
 
     let pair_json = services.build_local_pair_qr_json();
-    let qr_svg = pair_json.as_ref().map(|j| render_qr_svg(j));
+    let qr_src = pair_json.as_ref().map(|j| crate::scan_login::render_qr_svg_data_uri(j));
+    let qr_pixels = pair_json.as_ref().and_then(|j| crate::scan_login::render_qr_image_attr(j, 180));
     let peers = services.list_peer_devices();
     let svc_link = Arc::clone(&services);
 
@@ -4070,15 +4127,24 @@ fn DeviceHandoffPanel(
                         ScanQrIcon { size: 16 }
                         button::Label { "Show my code" }
                     }
-                } else if let (Some(ref json_str), Some(ref svg_str)) = (&pair_json, &qr_svg) {
+                } else if let (Some(ref json_str), Some(ref src_str)) = (&pair_json, &qr_src) {
                     {
                         let copy_json = json_str.clone();
+                        let pixels = qr_pixels.clone();
                         rsx! {
                             div { style: "display: flex; flex-direction: column; gap: 10px; align-items: flex-start;",
                                 div {
                                     class: "qr-frame",
                                     style: "width: 180px; height: 180px; padding: 10px; background: #fff; border-radius: 12px;",
-                                    dangerous_inner_html: "{svg_str}",
+                                    img {
+                                        src: "{src_str}",
+                                        "aeon-image": pixels,
+                                        width: "160",
+                                        height: "160",
+                                        style: "width: 100%; height: 100%; display: block;",
+                                        alt: "Device pairing QR code",
+                                        draggable: "false",
+                                    }
                                 }
                                 div { class: "actions", style: "display: flex; gap: 8px;",
                                     button::Root {

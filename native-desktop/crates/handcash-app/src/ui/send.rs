@@ -1,12 +1,20 @@
 // Copyright HandCash. Licensed under the Apache License, Version 2.0.
 //! 1:1 port of `src/components/SendPanel.tsx` (`editing.destination` → `editing.amount` → `confirming` / `failure`),
-//! with CTAs baked directly into the `WalletNav` action bar via `WalletActionBarNav`.
+//! with multi-coin support (BSV, LTC, BCH, BTC, DOGE, Arc USDC) and CTAs baked directly into
+//! the `WalletNav` action bar via `WalletActionBarNav`.
 
 use crate::machines::{
-    classify_recipient, NavChild, RecipientKind, SendUnit, ToastNotice,
+    classify_recipient, FiatCode, MarketCoin, NavChild, RecipientKind, SendUnit, ToastNotice,
 };
-use crate::state::{format_bsv, AppServices, WalletSnapshot};
+use crate::multicoin::{
+    coin_address_hint, coin_payment_eta, format_coin_units, parse_coin_decimal,
+    validate_coin_address,
+};
+use crate::state::{
+    format_bsv, format_coin_short, AcceptedCoins, AppServices, FxRates, WalletSnapshot,
+};
 use crate::ui::chrome::{ActionIcon, ActionTone, DockActionSpec, DockSpec, DockTrigger};
+use crate::ui::swaps::{NetworkAssetOption, NetworkPicker};
 use aeon_dioxus::use_aeon_machine;
 use dioxus::prelude::*;
 use handcash_machines::send::{
@@ -15,41 +23,43 @@ use handcash_machines::send::{
 use std::sync::Arc;
 
 fn parse_amount_to_sats(raw: &str, unit: SendUnit) -> Option<u64> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim().replace(',', ".");
     if trimmed.is_empty() {
         return None;
     }
     match unit {
         SendUnit::Sats => trimmed.parse::<u64>().ok().filter(|&v| v > 0),
-        SendUnit::Bsv => {
-            let v = trimmed.parse::<f64>().ok()?;
-            if !v.is_finite() || v <= 0.0 {
-                return None;
-            }
-            let sats = (v * 100_000_000.0).round();
-            if sats < 1.0 || sats > (u64::MAX as f64) {
-                return None;
-            }
-            Some(sats as u64)
-        }
+        SendUnit::Bsv => parse_coin_decimal(MarketCoin::Bsv, &trimmed),
     }
 }
 
 fn format_sats_for_unit(sats: u64, unit: SendUnit) -> String {
     match unit {
         SendUnit::Sats => sats.to_string(),
-        SendUnit::Bsv => {
-            let full = format!("{:.8}", (sats as f64) / 100_000_000.0);
-            full.trim_end_matches('0').trim_end_matches('.').to_string()
-        }
+        SendUnit::Bsv => format_coin_units(MarketCoin::Bsv, sats as u128),
     }
 }
 
-/// 1:1 port of `src/components/SendPanel.tsx` with multi-stage statechart & WalletNav-docked CTAs.
+fn parse_send_coin_from_str(s: &str) -> MarketCoin {
+    match s {
+        "ltc" => MarketCoin::Ltc,
+        "bch" => MarketCoin::Bch,
+        "btc" => MarketCoin::Btc,
+        "doge" => MarketCoin::Doge,
+        "arc-usd" => MarketCoin::ArcUsd,
+        _ => MarketCoin::Bsv,
+    }
+}
+
+/// 1:1 port of `src/components/SendPanel.tsx` with multi-coin NetworkPicker, multi-stage statechart & WalletNav-docked CTAs.
 #[component]
 pub fn SendPanel(
     snap: WalletSnapshot,
     #[props(default = None)] initial_recipient: Option<String>,
+    #[props(default = MarketCoin::Bsv)] initial_coin: MarketCoin,
+    #[props(default = AcceptedCoins::All)] accepted_coins: AcceptedCoins,
+    #[props(default = FiatCode::Usd)] fiat_code: FiatCode,
+    #[props(default)] fx_rates: FxRates,
     mut nav_child: Signal<Option<NavChild>>,
     mut dock_spec: Signal<Option<DockSpec>>,
     dock_trigger: Signal<DockTrigger>,
@@ -57,6 +67,14 @@ pub fn SendPanel(
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
     let send_chart = use_aeon_machine::<SendMachine>();
+    let mut ui_draft = use_signal(move || {
+        let start_coin = if accepted_coins == AcceptedCoins::All {
+            initial_coin
+        } else {
+            MarketCoin::Bsv
+        };
+        (start_coin, SendUnit::Bsv, 0u64, 0u64, dock_trigger.peek().seq)
+    });
     let initial_rec = initial_recipient.unwrap_or_default();
     use_hook(|| {
         if !initial_rec.is_empty() {
@@ -69,45 +87,139 @@ pub fn SendPanel(
             }
         }
     });
-    let mut unit = use_signal(|| SendUnit::Sats);
-    let mut estimated_fee = use_signal(|| 0u64);
-    let mut estimated_total = use_signal(|| 0u64);
-    let mut last_seq = use_signal(|| dock_trigger.read().seq);
 
+    let (draft_coin, current_unit, draft_fee, draft_total, _) = *ui_draft.read();
+    let coin = if accepted_coins == AcceptedCoins::All {
+        draft_coin
+    } else {
+        MarketCoin::Bsv
+    };
+    let is_bsv = coin == MarketCoin::Bsv;
     let current_state = send_chart.state();
     let current_ctx = send_chart.context();
     let state_attr = send_chart.state_attr();
-    let current_unit = *unit.read();
     let raw_recipient = current_ctx.to.clone();
-    let parsed_recipient = classify_recipient(&raw_recipient);
+
+    let parsed_bsv_recipient = if is_bsv {
+        classify_recipient(&raw_recipient)
+    } else {
+        None
+    };
+    let validated_other_addr = if !is_bsv && !raw_recipient.trim().is_empty() {
+        validate_coin_address(coin, &raw_recipient)
+    } else {
+        Err(String::new())
+    };
+    let recipient_valid = if is_bsv {
+        parsed_bsv_recipient.is_some()
+    } else {
+        validated_other_addr.is_ok()
+    };
     let recipient_non_empty = !raw_recipient.trim().is_empty();
-    let recipient_invalid = recipient_non_empty && parsed_recipient.is_none();
+    let recipient_invalid = recipient_non_empty && !recipient_valid;
+    let recipient_error_msg = if is_bsv {
+        "Not a valid BSV address, peerpay: URI, $handle, or wallet key.".to_string()
+    } else {
+        validated_other_addr
+            .as_ref()
+            .err()
+            .cloned()
+            .unwrap_or_else(|| format!("Not a valid {} address.", coin.name()))
+    };
 
     let raw_amount = current_ctx.amount.clone();
-    let parsed_sats = parse_amount_to_sats(&raw_amount, current_unit);
-    let over_held = parsed_sats
-        .map(|s| s > snap.balance.spendable_sats)
-        .unwrap_or(false);
+    let parsed_units = if is_bsv {
+        parse_amount_to_sats(&raw_amount, current_unit)
+    } else {
+        parse_coin_decimal(coin, &raw_amount)
+    };
+    let held_units = if is_bsv {
+        snap.balance.spendable_sats
+    } else {
+        snap.held_coins.units(coin).unwrap_or(0)
+    };
+    let over_held = parsed_units.map(|u| u > held_units).unwrap_or(false);
 
-    let avail_bsv = format_bsv(snap.balance.spendable_sats);
-    let recipient_label = parsed_recipient
-        .as_ref()
-        .map(RecipientKind::display_label)
-        .unwrap_or_else(|| raw_recipient.trim().to_string());
+    let avail_label = if is_bsv {
+        format!("{} · {} sats", format_bsv(held_units), held_units)
+    } else {
+        format!("{} {}", format_coin_units(coin, held_units as u128), coin.code())
+    };
 
-    let secondary_amount = parsed_sats.map(|sats| match current_unit {
-        SendUnit::Sats => format_bsv(sats),
-        SendUnit::Bsv => format!("{sats} sats"),
+    let recipient_label = if is_bsv {
+        parsed_bsv_recipient
+            .as_ref()
+            .map(RecipientKind::display_label)
+            .unwrap_or_else(|| raw_recipient.trim().to_string())
+    } else {
+        validated_other_addr
+            .as_ref()
+            .ok()
+            .cloned()
+            .unwrap_or_else(|| raw_recipient.trim().to_string())
+    };
+
+    let secondary_amount = parsed_units.and_then(|u| {
+        if is_bsv {
+            fx_rates
+                .format_sats(u, fiat_code)
+                .or_else(|| Some(match current_unit {
+                    SendUnit::Sats => format_bsv(u),
+                    SendUnit::Bsv => format!("{u} sats"),
+                }))
+        } else {
+            fx_rates.format_coin_fiat(coin, u, fiat_code)
+        }
     });
 
-    let primary_amount_label = parsed_sats
-        .map(|sats| match current_unit {
-            SendUnit::Sats => format!("{sats} sats"),
-            SendUnit::Bsv => format_bsv(sats),
+    let primary_amount_label = parsed_units
+        .map(|u| {
+            if is_bsv {
+                match current_unit {
+                    SendUnit::Sats => format!("{u} sats"),
+                    SendUnit::Bsv => format_bsv(u),
+                }
+            } else {
+                format!("{} {}", format_coin_units(coin, u as u128), coin.code())
+            }
         })
-        .unwrap_or_else(|| "0 sats".into());
+        .unwrap_or_else(|| format!("0 {}", coin.code()));
 
-    // Bake CTAs into the WalletNav action bar (`wallet-nav-titlebar-tabs[data-permission=""]`).
+    let eta_text = format!("{} · {}", coin_payment_eta(coin), coin.code());
+
+    let picker_options: Vec<NetworkAssetOption> = if accepted_coins == AcceptedCoins::All {
+        MarketCoin::ALL
+            .iter()
+            .map(|&c| {
+                let u = if c == MarketCoin::Bsv {
+                    snap.balance.spendable_sats
+                } else {
+                    snap.held_coins.units(c).unwrap_or(0)
+                };
+                let detail = if u > 0 {
+                    Some(format!("{} {}", format_coin_short(u, c.decimals()), c.code()))
+                } else {
+                    Some("0".to_string())
+                };
+                NetworkAssetOption {
+                    value: c.as_str().to_string(),
+                    name: c.name().to_string(),
+                    sym: c.code().to_string(),
+                    detail,
+                    disabled: false,
+                }
+            })
+            .collect()
+    } else {
+        vec![NetworkAssetOption {
+            value: "bsv".into(),
+            name: "Bitcoin SV".into(),
+            sym: "BSV".into(),
+            detail: Some(format_bsv(snap.balance.spendable_sats)),
+            disabled: false,
+        }]
+    };
+
     let desired_dock = match current_state {
         SendState::Editing(SendEditingState::Destination) => DockSpec {
             aria_label: "Send actions",
@@ -123,7 +235,7 @@ pub fn SendPanel(
                 ActionTone::Primary,
                 ActionIcon::Check,
             )
-            .disabled(parsed_recipient.is_none()),
+            .disabled(!recipient_valid),
         },
         SendState::Editing(SendEditingState::Amount(_)) => DockSpec {
             aria_label: "Send actions",
@@ -139,7 +251,7 @@ pub fn SendPanel(
                 ActionTone::Primary,
                 ActionIcon::Check,
             )
-            .disabled(parsed_sats.is_none() || over_held),
+            .disabled(parsed_units.is_none() || over_held),
         },
         SendState::Confirming => DockSpec {
             aria_label: "Confirm transaction",
@@ -191,10 +303,11 @@ pub fn SendPanel(
         let svc_review = Arc::clone(&services);
         use_effect(move || {
             let trig = *dock_trigger.read();
-            if trig.seq == *last_seq.read() {
+            if trig.seq == ui_draft.peek().4 {
                 return;
             }
-            last_seq.set(trig.seq);
+            ui_draft.write().4 = trig.seq;
+            let cur_coin = ui_draft.peek().0;
             match trig.action_id {
                 "cancel" => {
                     dock_spec.set(None);
@@ -202,48 +315,80 @@ pub fn SendPanel(
                 }
                 "continue" => {
                     let rec = send_chart.peek_snapshot().context.to;
-                    if classify_recipient(&rec).is_some() {
+                    let ok = if cur_coin == MarketCoin::Bsv {
+                        classify_recipient(&rec).is_some()
+                    } else {
+                        validate_coin_address(cur_coin, &rec).is_ok()
+                    };
+                    if ok {
                         send_chart.send(SendEvent::Next);
                     }
                 }
                 "back" | "edit" => send_chart.send(SendEvent::Back),
                 "review" => {
                     let ctx = send_chart.peek_snapshot().context;
-                    let cur_u = *unit.read();
-                    let Some(sats) = parse_amount_to_sats(&ctx.amount, cur_u) else {
+                    let cur_u = ui_draft.peek().1;
+                    let units_opt = if cur_coin == MarketCoin::Bsv {
+                        parse_amount_to_sats(&ctx.amount, cur_u)
+                    } else {
+                        parse_coin_decimal(cur_coin, &ctx.amount)
+                    };
+                    let Some(units) = units_opt else {
                         return;
                     };
-                    match classify_recipient(&ctx.to) {
-                        Some(RecipientKind::P2pkhAddress(addr)) => {
-                            match svc_review.preview_send(&addr, sats) {
-                                Ok((total, fee)) => {
-                                    estimated_fee.set(fee);
-                                    estimated_total.set(total);
-                                    send_chart.send(SendEvent::Review);
-                                }
-                                Err(error) => {
-                                    send_chart.send(SendEvent::Review);
-                                    send_chart.send(SendEvent::Fail { error });
+                    if cur_coin == MarketCoin::Bsv {
+                        match classify_recipient(&ctx.to) {
+                            Some(RecipientKind::P2pkhAddress(addr)) => {
+                                match svc_review.preview_send(&addr, units) {
+                                    Ok((total, fee)) => {
+                                        let mut w = ui_draft.write();
+                                        w.2 = fee;
+                                        w.3 = total;
+                                        send_chart.send(SendEvent::Review);
+                                    }
+                                    Err(error) => {
+                                        send_chart.send(SendEvent::Review);
+                                        send_chart.send(SendEvent::Fail { error });
+                                    }
                                 }
                             }
+                            Some(_) => {
+                                let mut w = ui_draft.write();
+                                w.2 = 1;
+                                w.3 = units.saturating_add(1);
+                                send_chart.send(SendEvent::Review);
+                            }
+                            None => {
+                                send_chart.send(SendEvent::Review);
+                                send_chart.send(SendEvent::Fail {
+                                    error: "Invalid recipient.".into(),
+                                });
+                            }
                         }
-                        Some(_) => {
-                            estimated_fee.set(1);
-                            estimated_total.set(sats.saturating_add(1));
-                            send_chart.send(SendEvent::Review);
-                        }
-                        None => {
-                            send_chart.send(SendEvent::Review);
-                            send_chart.send(SendEvent::Fail {
-                                error: "Invalid recipient.".into(),
-                            });
+                    } else {
+                        match svc_review.preview_coin_send(cur_coin, &ctx.to, units) {
+                            Ok((total, fee)) => {
+                                let mut w = ui_draft.write();
+                                w.2 = fee;
+                                w.3 = total;
+                                send_chart.send(SendEvent::Review);
+                            }
+                            Err(error) => {
+                                send_chart.send(SendEvent::Review);
+                                send_chart.send(SendEvent::Fail { error });
+                            }
                         }
                     }
                 }
                 "confirm" => {
                     let ctx = send_chart.peek_snapshot().context;
-                    let cur_u = *unit.read();
-                    let Some(sats) = parse_amount_to_sats(&ctx.amount, cur_u) else {
+                    let cur_u = ui_draft.peek().1;
+                    let units_opt = if cur_coin == MarketCoin::Bsv {
+                        parse_amount_to_sats(&ctx.amount, cur_u)
+                    } else {
+                        parse_coin_decimal(cur_coin, &ctx.amount)
+                    };
+                    let Some(units) = units_opt else {
                         send_chart.send(SendEvent::Fail {
                             error: "Invalid send amount.".into(),
                         });
@@ -253,19 +398,36 @@ pub fn SendPanel(
                     let svc = Arc::clone(&svc_review);
                     let to = ctx.to.clone();
                     let memo = ctx.friend_label.clone().unwrap_or_default();
-                    spawn(async move {
-                        let svc_bg = Arc::clone(&svc);
-                        let res = svc
-                            .engine
-                            .runtime_handle()
-                            .spawn(async move { svc_bg.send_bsv_async(&to, sats, &memo).await })
-                            .await
-                            .unwrap_or_else(|e| Err(format!("Send task failed: {e}")));
-                        match res {
-                            Ok(txid) => {
+                    if cur_coin == MarketCoin::Bsv {
+                        spawn(async move {
+                            let svc_bg = Arc::clone(&svc);
+                            let res = svc
+                                .engine
+                                .runtime_handle()
+                                .spawn(async move { svc_bg.send_bsv_async(&to, units, &memo).await })
+                                .await
+                                .unwrap_or_else(|e| Err(format!("Send task failed: {e}")));
+                            match res {
+                                Ok(txid) => {
+                                    toast.set(Some(ToastNotice {
+                                        title: "Sent BSV".into(),
+                                        body: Some(format!("txid: {txid}")),
+                                        tone: "success",
+                                    }));
+                                    dock_spec.set(None);
+                                    nav_child.set(None);
+                                }
+                                Err(error) => {
+                                    send_chart.send(SendEvent::Fail { error });
+                                }
+                            }
+                        });
+                    } else {
+                        match svc.execute_coin_send(cur_coin, &to, units) {
+                            Ok(msg) => {
                                 toast.set(Some(ToastNotice {
-                                    title: "Sent BSV".into(),
-                                    body: Some(format!("txid: {txid}")),
+                                    title: format!("Sent {}", cur_coin.code()),
+                                    body: Some(msg),
                                     tone: "success",
                                 }));
                                 dock_spec.set(None);
@@ -275,7 +437,7 @@ pub fn SendPanel(
                                 send_chart.send(SendEvent::Fail { error });
                             }
                         }
-                    });
+                    }
                 }
                 _ => {}
             }
@@ -287,14 +449,29 @@ pub fn SendPanel(
             class: "nav-child-panel send-panel",
             "data-aeon-scope": "send",
             "data-aeon-state": "{state_attr}",
-            "data-chain": "bsv",
+            "data-chain": coin.as_str(),
+
+            if accepted_coins == AcceptedCoins::All && matches!(current_state, SendState::Editing(_)) {
+                NetworkPicker {
+                    label: "Coin".to_string(),
+                    value: coin.as_str().to_string(),
+                    options: Some(picker_options),
+                    on_change: move |next: String| {
+                        let next_coin = parse_send_coin_from_str(&next);
+                        if next_coin != ui_draft.peek().0 {
+                            ui_draft.write().0 = next_coin;
+                            send_chart.send(SendEvent::Reset);
+                        }
+                    },
+                }
+            }
 
             match current_state {
                 SendState::Editing(SendEditingState::Destination) => rsx! {
                     div { class: "send-stage send-stage-edit",
                         div { class: "send-layout",
                             header { class: "send-panel-intro",
-                                h3 { class: "send-panel-title", "Send BSV" }
+                                h3 { class: "send-panel-title", "Send {coin.code()}" }
                             }
                             div { class: "send-side",
                                 div { class: "field friend-recipient-field send-to-field",
@@ -302,7 +479,7 @@ pub fn SendPanel(
                                     div { class: "send-to-input",
                                         input {
                                             id: "send-to",
-                                            placeholder: "BSV address (1…), peerpay:, $handle, or wallet key",
+                                            placeholder: coin_address_hint(coin),
                                             value: "{raw_recipient}",
                                             oninput: move |e| send_chart.send(SendEvent::Edit(SendEdit {
                                                 to: Some(e.value()),
@@ -312,19 +489,19 @@ pub fn SendPanel(
                                     }
                                     if recipient_invalid {
                                         p { class: "wallet-sync-note is-error", role: "alert",
-                                            "Not a valid BSV address, peerpay: URI, $handle, or wallet key."
+                                            "{recipient_error_msg}"
                                         }
                                     }
-                                    if let Some(ref kind) = parsed_recipient {
+                                    if recipient_valid {
                                         p { class: "send-resolved", aria_live: "polite",
                                             "Sending to "
-                                            strong { "{kind.display_label()}" }
+                                            strong { "{recipient_label}" }
                                         }
                                     }
                                 }
                                 p { class: "send-eta-row", "data-ready": "",
                                     span { class: "send-eta-label", "Arrival" }
-                                    strong { class: "send-eta-value", "Instant · BSV" }
+                                    strong { class: "send-eta-value", "{eta_text}" }
                                 }
                             }
                         }
@@ -335,13 +512,17 @@ pub fn SendPanel(
                     div { class: "send-stage send-stage-edit",
                         div { class: "send-layout",
                             header { class: "send-panel-intro",
-                                h3 { class: "send-panel-title", "Send BSV" }
+                                h3 { class: "send-panel-title", "Send {coin.code()}" }
                             }
                             div { class: "send-amount-hero",
                                 label { r#for: "send-amount", class: "send-amount-label", "Amount" }
                                 div { class: "send-amount-row",
                                     span { class: "send-amount-prefix", aria_hidden: true,
-                                        if current_unit == SendUnit::Bsv { "BSV" } else { "sats" }
+                                        if is_bsv {
+                                            if current_unit == SendUnit::Bsv { "BSV" } else { "sats" }
+                                        } else {
+                                            "{coin.code()}"
+                                        }
                                     }
                                     input {
                                         id: "send-amount",
@@ -354,44 +535,46 @@ pub fn SendPanel(
                                         })),
                                     }
                                 }
-                                div { class: "send-currency-toggle", role: "group", aria_label: "Amount unit",
-                                    button {
-                                        r#type: "button",
-                                        class: "send-currency-opt",
-                                        "data-active": if current_unit == SendUnit::Bsv { Some("") } else { None },
-                                        aria_pressed: current_unit == SendUnit::Bsv,
-                                        onclick: move |_| {
-                                            if current_unit != SendUnit::Bsv {
-                                                let cur_val = send_chart.peek_snapshot().context.amount;
-                                                if let Some(s) = parse_amount_to_sats(&cur_val, current_unit) {
-                                                    send_chart.send(SendEvent::Edit(SendEdit {
-                                                        amount: Some(format_sats_for_unit(s, SendUnit::Bsv)),
-                                                        ..Default::default()
-                                                    }));
+                                if is_bsv {
+                                    div { class: "send-currency-toggle", role: "group", aria_label: "Amount unit",
+                                        button {
+                                            r#type: "button",
+                                            class: "send-currency-opt",
+                                            "data-active": if current_unit == SendUnit::Bsv { Some("") } else { None },
+                                            aria_pressed: current_unit == SendUnit::Bsv,
+                                            onclick: move |_| {
+                                                if current_unit != SendUnit::Bsv {
+                                                    let cur_val = send_chart.peek_snapshot().context.amount;
+                                                    if let Some(s) = parse_amount_to_sats(&cur_val, current_unit) {
+                                                        send_chart.send(SendEvent::Edit(SendEdit {
+                                                            amount: Some(format_sats_for_unit(s, SendUnit::Bsv)),
+                                                            ..Default::default()
+                                                        }));
+                                                    }
+                                                    ui_draft.write().1 = SendUnit::Bsv;
                                                 }
-                                                unit.set(SendUnit::Bsv);
-                                            }
-                                        },
-                                        "BSV"
-                                    }
-                                    button {
-                                        r#type: "button",
-                                        class: "send-currency-opt",
-                                        "data-active": if current_unit == SendUnit::Sats { Some("") } else { None },
-                                        aria_pressed: current_unit == SendUnit::Sats,
-                                        onclick: move |_| {
-                                            if current_unit != SendUnit::Sats {
-                                                let cur_val = send_chart.peek_snapshot().context.amount;
-                                                if let Some(s) = parse_amount_to_sats(&cur_val, current_unit) {
-                                                    send_chart.send(SendEvent::Edit(SendEdit {
-                                                        amount: Some(format_sats_for_unit(s, SendUnit::Sats)),
-                                                        ..Default::default()
-                                                    }));
+                                            },
+                                            "BSV"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "send-currency-opt",
+                                            "data-active": if current_unit == SendUnit::Sats { Some("") } else { None },
+                                            aria_pressed: current_unit == SendUnit::Sats,
+                                            onclick: move |_| {
+                                                if current_unit != SendUnit::Sats {
+                                                    let cur_val = send_chart.peek_snapshot().context.amount;
+                                                    if let Some(s) = parse_amount_to_sats(&cur_val, current_unit) {
+                                                        send_chart.send(SendEvent::Edit(SendEdit {
+                                                            amount: Some(format_sats_for_unit(s, SendUnit::Sats)),
+                                                            ..Default::default()
+                                                        }));
+                                                    }
+                                                    ui_draft.write().1 = SendUnit::Sats;
                                                 }
-                                                unit.set(SendUnit::Sats);
-                                            }
-                                        },
-                                        "SATS"
+                                            },
+                                            "SATS"
+                                        }
                                     }
                                 }
                                 div { class: "send-amount-note", aria_live: "polite",
@@ -404,7 +587,7 @@ pub fn SendPanel(
                                     }
                                 }
                                 p { class: "send-available",
-                                    "Available {avail_bsv} · {snap.balance.spendable_sats} sats"
+                                    "Available {avail_label}"
                                 }
                             }
 
@@ -415,7 +598,7 @@ pub fn SendPanel(
                                 }
                                 p { class: "send-eta-row", "data-ready": "",
                                     span { class: "send-eta-label", "Arrival" }
-                                    strong { class: "send-eta-value", "Instant · BSV" }
+                                    strong { class: "send-eta-value", "{eta_text}" }
                                 }
                             }
                         }
@@ -423,12 +606,21 @@ pub fn SendPanel(
                 },
 
                 SendState::Confirming | SendState::Handoff => {
-                    let fee = *estimated_fee.read();
-                    let total = *estimated_total.read();
-                    let target_raw = parsed_recipient
-                        .as_ref()
-                        .map(RecipientKind::raw_value)
-                        .unwrap_or_else(|| raw_recipient.clone());
+                    let fee = draft_fee;
+                    let total = draft_total;
+                    let target_raw = if is_bsv {
+                        parsed_bsv_recipient
+                            .as_ref()
+                            .map(RecipientKind::raw_value)
+                            .unwrap_or_else(|| raw_recipient.clone())
+                    } else {
+                        recipient_label.clone()
+                    };
+                    let fee_summary = if is_bsv {
+                        format!("Est. fee {fee} sat · Total {total} sats")
+                    } else {
+                        format!("Est. fee {} {} · Total {} {}", format_coin_units(coin, fee as u128), coin.code(), format_coin_units(coin, total as u128), coin.code())
+                    };
 
                     rsx! {
                         div { class: "send-stage send-stage-confirm",
@@ -442,8 +634,8 @@ pub fn SendPanel(
                                         }
                                     }
                                     p { class: "send-eta-row", "data-ready": "",
-                                        span { class: "send-eta-label", "BSV" }
-                                        strong { class: "send-eta-value", "Est. fee {fee} sat · Total {total} sats" }
+                                        span { class: "send-eta-label", "{coin.code()}" }
+                                        strong { class: "send-eta-value", "{fee_summary}" }
                                     }
                                 }
                                 div { class: "send-side",
@@ -456,7 +648,11 @@ pub fn SendPanel(
                                         class: "send-confirm-note",
                                         "data-aeon-state": if crate::native_services::is_native_signing_enabled() { "ready" } else { "review-pending" },
                                         if crate::native_services::is_native_signing_enabled() {
-                                            "Ready to sign and broadcast via Arcade."
+                                            if is_bsv {
+                                                "Ready to sign and broadcast via Arcade."
+                                            } else {
+                                                "Ready to sign and broadcast on the {coin.name()} network."
+                                            }
                                         } else {
                                             "Awaiting independent crypto review sign-off before live broadcast."
                                         }
@@ -465,7 +661,7 @@ pub fn SendPanel(
                             }
                         }
                     }
-                }
+                },
 
                 SendState::Failure => {
                     let err = current_ctx.error.as_deref().unwrap_or("Couldn't prepare send");

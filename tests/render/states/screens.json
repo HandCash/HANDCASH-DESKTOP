@@ -1,0 +1,167 @@
+{
+  "group": "screens",
+  "themes": ["dark", "light"],
+  "widths": [1120, 420],
+  "height": 820,
+  "fixtures": [
+    {
+      "name": "screens/auth-entry",
+      "about": "Fresh launch onboarding entry screen (no vault)",
+      "vault": "none",
+      "steps": []
+    },
+    {
+      "name": "screens/auth-signin",
+      "about": "Device sign-in QR screen from entry",
+      "vault": "none",
+      "steps": [
+        { "clickText": "Sign in" }
+      ]
+    },
+    {
+      "name": "screens/auth-create",
+      "about": "Create new wallet form from entry",
+      "vault": "none",
+      "steps": [
+        { "clickText": "Create new wallet" }
+      ]
+    },
+    {
+      "name": "screens/auth-unlock",
+      "about": "Locked existing vault unlock screen",
+      "vault": "locked",
+      "steps": []
+    },
+    {
+      "name": "screens/activity",
+      "about": "Default unlocked Dashboard with Activity tab, hero, ticker/side column and nav",
+      "vault": "unlocked",
+      "steps": []
+    },
+    {
+      "name": "screens/activity-filters",
+      "about": "Activity tab with filter bar expanded",
+      "vault": "unlocked",
+      "steps": [
+        { "clickClass": "activity-filter-btn" }
+      ]
+    },
+    {
+      "name": "screens/apps",
+      "about": "Connect (Apps) tab",
+      "vault": "unlocked",
+      "steps": [
+        { "clickTab": "Connect" }
+      ]
+    },
+    {
+      "name": "screens/collectables",
+      "about": "Collect (Collectables) tab",
+      "vault": "unlocked",
+      "steps": [
+        { "clickTab": "Collect" }
+      ]
+    },
+    {
+      "name": "screens/friends",
+      "about": "Friends tab with populated contacts",
+      "vault": "unlocked",
+      "steps": [
+        { "clickTab": "Friends" }
+      ]
+    },
+    {
+      "name": "screens/add-friend",
+      "about": "Friends -> Add friend child flow",
+      "vault": "unlocked",
+      "steps": [
+        { "clickTab": "Friends" },
+        { "clickTitle": "Add friend" }
+      ]
+    },
+    {
+      "name": "screens/settings",
+      "about": "Settings root list",
+      "vault": "unlocked",
+      "steps": [
+        { "clickTab": "Settings" }
+      ]
+    },
+    {
+      "name": "screens/settings-backup",
+      "about": "Settings -> Recovery backup subpage",
+      "vault": "unlocked",
+      "steps": [
+        { "clickTab": "Settings" },
+        { "clickText": "Recovery backup" }
+      ]
+    },
+    {
+      "name": "screens/settings-history",
+      "about": "Settings -> History backup subpage",
+      "vault": "unlocked",
+      "steps": [
+        { "clickTab": "Settings" },
+        { "clickText": "History" }
+      ]
+    },
+    {
+      "name": "screens/settings-health",
+      "about": "Settings -> Wallet health subpage",
+      "vault": "unlocked",
+      "steps": [
+        { "clickTab": "Settings" },
+        { "clickText": "Wallet health" }
+      ]
+    },
+    {
+      "name": "screens/settings-about",
+      "about": "Settings -> HandCash (About) subpage",
+      "vault": "unlocked",
+      "steps": [
+        { "clickTab": "Settings" },
+        { "clickText": "HandCash" }
+      ]
+    },
+    {
+      "name": "screens/send",
+      "about": "Wallet hero -> Send child panel",
+      "vault": "unlocked",
+      "steps": [
+        { "clickText": "Send" }
+      ]
+    },
+    {
+      "name": "screens/receive",
+      "about": "Wallet hero -> Receive child panel",
+      "vault": "unlocked",
+      "steps": [
+        { "clickText": "Receive" }
+      ]
+    },
+    {
+      "name": "screens/swap",
+      "about": "Wallet hero -> Swap child panel",
+      "vault": "unlocked",
+      "steps": [
+        { "clickText": "Swap" }
+      ]
+    },
+    {
+      "name": "screens/account-menu",
+      "about": "Wallet hero account switcher dropdown open",
+      "vault": "unlocked",
+      "steps": [
+        { "clickClass": "wallet-hero-identity" }
+      ]
+    },
+    {
+      "name": "screens/fiat-menu",
+      "about": "Wallet hero fiat currency dropdown open",
+      "vault": "unlocked",
+      "steps": [
+        { "clickClass": "fiat-currency-trigger" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "name": "HandCash Desktop Identity RSI",
+  "renderCommand": "cargo run --manifest-path native-desktop/Cargo.toml -p handcash-app --no-default-features --features aeon --bin handcash-rsi -- --fixture {fixture} --out {out}",
+  "evalCommand": "cargo run --manifest-path native-desktop/Cargo.toml -p handcash-app --no-default-features --features aeon --bin handcash-rsi -- --out {out}",
+  "renderDir": ".alignity/renders",
+  "fixtureDir": "tests/render/states",
+  "groups": ["identity"],
+  "scorecardPath": ".alignity/renders/scorecard.json"
+}

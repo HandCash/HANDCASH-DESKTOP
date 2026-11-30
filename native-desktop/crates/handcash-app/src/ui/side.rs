@@ -5,7 +5,8 @@
 use crate::icons::{BsvLogoMark, CheckIcon, ExpandMoreIcon, TickerCoinMark};
 use crate::machines::{DisplayCurrency, FiatCode, MarketCoin, NavChild, NavSection, ToastNotice};
 use crate::state::{
-    format_bsv, format_coin_short, format_fiat_value, FxRates, HeldCoins, WalletSnapshot,
+    format_bsv, format_coin_short, format_fiat_value, AcceptedCoins, FxRates, HeldCoins,
+    WalletSnapshot,
 };
 use crate::ui::activity::ActivityFeed;
 use aeon_dioxus::use_aeon_machine_with;
@@ -103,6 +104,7 @@ fn coin_demo_stats(
 pub fn DashboardSideColumn(
     snap: WalletSnapshot,
     active_coin: Signal<MarketCoin>,
+    #[props(default = AcceptedCoins::All)] accepted_coins: AcceptedCoins,
     currency: DisplayCurrency,
     fiat_code: FiatCode,
     fx_rates: FxRates,
@@ -110,31 +112,101 @@ pub fn DashboardSideColumn(
     nav_child: Signal<Option<NavChild>>,
     toast: Signal<Option<ToastNotice>>,
 ) -> Element {
+    let pending_perm = crate::ui::permissions::use_pending_permission();
+    let signing_enabled = crate::native_services::is_native_signing_enabled();
+    let side_state = if pending_perm.is_some() { "permission" } else { "idle" };
     rsx! {
         aside {
             class: "dashboard-side",
             "data-aeon-scope": "dashboard-side",
-            "data-aeon-state": "idle",
-            WhatIsBsvPanel {
-                active_coin,
-                bsv_sats: snap.balance.displayed_sats,
-                held: snap.held_coins,
-                fiat_code,
-                fx_rates: fx_rates.clone(),
-                toast,
-                compact: false,
-            }
-            ActivityFeed {
-                snap,
-                title: "Your activity",
-                embedded: false,
-                show_view_all: true,
-                show_filters: false,
-                currency,
-                fiat_code,
-                fx_rates,
-                nav_section,
-                nav_child,
+            "data-aeon-state": side_state,
+            if let Some(modal) = pending_perm {
+                section {
+                    class: "panel permission-side-panel",
+                    aria_label: "Permission request",
+                    match modal {
+                        crate::brc100_native::PendingPermissionModal::Connect(view) => {
+                            let request_id = view.id;
+                            let origin = view.origin.clone();
+                            let app_name = view.app_name.clone();
+                            let title = view.title.clone();
+                            rsx! {
+                                crate::ui::permissions::PermissionRequestPanel {
+                                    pending: view,
+                                    placement: "inline".to_string(),
+                                    signing_gated: false,
+                                    on_duration_change: Some(EventHandler::new(move |dur| {
+                                        crate::brc100_native::set_pending_grant_duration(request_id, dur);
+                                    })),
+                                    on_allow: Some(Callback::new(move |choice| {
+                                        crate::ui::permissions::resolve_permission_allow(
+                                            request_id,
+                                            true,
+                                            &origin,
+                                            &app_name,
+                                            &title,
+                                            choice,
+                                            Some(toast),
+                                        )
+                                    })),
+                                    on_deny: Some(Callback::new(move |_| {
+                                        crate::brc100_native::resolve_pending_permission(request_id, false)
+                                    })),
+                                }
+                            }
+                        }
+                        crate::brc100_native::PendingPermissionModal::Action(view) => {
+                            let request_id = view.id;
+                            let origin = view.origin.clone();
+                            let app_name = view.app_name.clone();
+                            let title = view.title.clone();
+                            rsx! {
+                                crate::ui::permissions::PermissionRequestPanel {
+                                    pending: view,
+                                    placement: "inline".to_string(),
+                                    signing_gated: !signing_enabled,
+                                    on_allow: Some(Callback::new(move |choice| {
+                                        crate::ui::permissions::resolve_permission_allow(
+                                            request_id,
+                                            false,
+                                            &origin,
+                                            &app_name,
+                                            &title,
+                                            choice,
+                                            Some(toast),
+                                        )
+                                    })),
+                                    on_deny: Some(Callback::new(move |_| {
+                                        crate::brc100_native::resolve_pending_permission(request_id, false)
+                                    })),
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                WhatIsBsvPanel {
+                    active_coin,
+                    accepted_coins,
+                    bsv_sats: snap.balance.displayed_sats,
+                    held: snap.held_coins,
+                    fiat_code,
+                    fx_rates: fx_rates.clone(),
+                    toast,
+                    compact: false,
+                }
+                ActivityFeed {
+                    snap,
+                    title: "Your activity",
+                    embedded: false,
+                    show_view_all: true,
+                    show_filters: false,
+                    currency,
+                    fiat_code,
+                    fx_rates,
+                    nav_section,
+                    nav_child,
+                }
             }
         }
     }
@@ -145,6 +217,7 @@ pub fn DashboardSideColumn(
 #[component]
 pub fn WhatIsBsvPanel(
     mut active_coin: Signal<MarketCoin>,
+    #[props(default = AcceptedCoins::All)] accepted_coins: AcceptedCoins,
     bsv_sats: u64,
     #[props(default)] held: HeldCoins,
     fiat_code: FiatCode,
@@ -158,10 +231,15 @@ pub fn WhatIsBsvPanel(
     });
     let mut chart_range = use_signal(|| "24h");
 
+    let multi_coin = accepted_coins == AcceptedCoins::All;
     let is_about = *about_open.read();
-    let is_choosing = matches!(ticker.state(), TickerState::Choosing);
+    let is_choosing = multi_coin && matches!(ticker.state(), TickerState::Choosing);
     let cur_range = *chart_range.read();
-    let current_coin = *active_coin.read();
+    let current_coin = if multi_coin {
+        *active_coin.read()
+    } else {
+        MarketCoin::Bsv
+    };
     let active_toast = toast.read().clone();
 
     let bsv_usd = fx_rates.rate_for(FiatCode::Usd).unwrap_or(48.20);
@@ -273,7 +351,11 @@ pub fn WhatIsBsvPanel(
                         div {
                             class: "bsv-market-body bsv-slide bsv-slide--compact",
                             "data-coin": current_coin.as_str(),
-                            onclick: move |_| ticker.send(TickerEvent::Choose),
+                            onclick: move |_| {
+                                if multi_coin {
+                                    ticker.send(TickerEvent::Choose);
+                                }
+                            },
 
                             div { class: "bsv-asset-row",
                                 button {
@@ -281,10 +363,13 @@ pub fn WhatIsBsvPanel(
                                     class: "bsv-asset-trigger",
                                     "data-aeon-part": "coin-trigger",
                                     aria_haspopup: "listbox",
+                                    disabled: !multi_coin,
                                     title: "Choose the coin shown here",
                                     onclick: move |evt| {
                                         evt.stop_propagation();
-                                        ticker.send(TickerEvent::Choose);
+                                        if multi_coin {
+                                            ticker.send(TickerEvent::Choose);
+                                        }
                                     },
                                     span { class: "bsv-logo-btn", aria_hidden: true,
                                         if current_coin == MarketCoin::Bsv {
@@ -340,17 +425,19 @@ pub fn WhatIsBsvPanel(
                             }
                         }
                     }
-                    div { class: "bsv-carousel-dots", "data-aeon-part": "dots",
-                        for coin in MarketCoin::ALL {
-                            button {
-                                key: "{coin.as_str()}",
-                                r#type: "button",
-                                aria_label: "Show {coin.name()}",
-                                aria_current: if coin == current_coin { Some("true") } else { None },
-                                onclick: move |evt| {
-                                    evt.stop_propagation();
-                                    active_coin.set(coin);
-                                },
+                    if multi_coin {
+                        div { class: "bsv-carousel-dots", "data-aeon-part": "dots",
+                            for coin in MarketCoin::ALL {
+                                button {
+                                    key: "{coin.as_str()}",
+                                    r#type: "button",
+                                    aria_label: "Show {coin.name()}",
+                                    aria_current: if coin == current_coin { Some("true") } else { None },
+                                    onclick: move |evt| {
+                                        evt.stop_propagation();
+                                        active_coin.set(coin);
+                                    },
+                                }
                             }
                         }
                     }
@@ -368,7 +455,12 @@ pub fn WhatIsBsvPanel(
                                     aria_haspopup: "listbox",
                                     aria_label: "{current_coin.name()}. Choose the coin shown here",
                                     title: "Choose the coin shown here",
-                                    onclick: move |_| ticker.send(TickerEvent::Choose),
+                                    disabled: !multi_coin,
+                                    onclick: move |_| {
+                                        if multi_coin {
+                                            ticker.send(TickerEvent::Choose);
+                                        }
+                                    },
                                     span { class: "bsv-logo-btn", aria_hidden: true,
                                         if current_coin == MarketCoin::Bsv {
                                             span { class: "bsv-logo-stack",
@@ -444,14 +536,16 @@ pub fn WhatIsBsvPanel(
                             }
                         }
                     }
-                    div { class: "bsv-carousel-dots", "data-aeon-part": "dots",
-                        for coin in MarketCoin::ALL {
-                            button {
-                                key: "{coin.as_str()}",
-                                r#type: "button",
-                                aria_label: "Show {coin.name()}",
-                                aria_current: if coin == current_coin { Some("true") } else { None },
-                                onclick: move |_| active_coin.set(coin),
+                    if multi_coin {
+                        div { class: "bsv-carousel-dots", "data-aeon-part": "dots",
+                            for coin in MarketCoin::ALL {
+                                button {
+                                    key: "{coin.as_str()}",
+                                    r#type: "button",
+                                    aria_label: "Show {coin.name()}",
+                                    aria_current: if coin == current_coin { Some("true") } else { None },
+                                    onclick: move |_| active_coin.set(coin),
+                                }
                             }
                         }
                     }

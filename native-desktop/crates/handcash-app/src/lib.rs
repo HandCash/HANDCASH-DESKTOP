@@ -10,11 +10,14 @@ pub mod health;
 pub mod icons;
 pub mod machines;
 pub mod messagebox;
+pub mod multicoin;
 pub mod native_media_auth;
+pub mod swap_service;
 pub mod native_services;
 pub mod native_wallet_ops;
 pub mod p2p_chat_calls;
-pub mod parity;
+#[cfg(test)]
+mod parity;
 pub mod scan_login;
 pub mod startup;
 pub mod state;
@@ -357,6 +360,134 @@ mod tests {
         let html_err = dioxus_ssr::render(&dom_err);
         assert!(html_err.contains("startup-error"));
         assert!(html_err.contains("disk full"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multicurrency_derivation_accepted_coins_receive_send_and_swaps_e2e() {
+        use crate::machines::{FiatCode, MarketCoin, NavChild, ToastNotice};
+        use crate::multicoin::validate_coin_address;
+        use crate::state::{AcceptedCoins, FxRates};
+        use crate::swap_service::SwapRecord;
+        use crate::ui::swaps::{
+            network_options_for, SwapDetailPanel, SwapDetailView, SwapOffersPanel, SwapPanel,
+        };
+
+        let dir = temp_dir("multi-swap-e2e");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (summary, _) = svc.create_vault("multiswap", "passphrase123", "main").unwrap();
+
+        // 1. All 6 coins derive exact TS-parity addresses
+        let bsv = svc.derive_account_coin_address(MarketCoin::Bsv).unwrap();
+        let ltc = svc.derive_account_coin_address(MarketCoin::Ltc).unwrap();
+        let bch = svc.derive_account_coin_address(MarketCoin::Bch).unwrap();
+        let btc = svc.derive_account_coin_address(MarketCoin::Btc).unwrap();
+        let doge = svc.derive_account_coin_address(MarketCoin::Doge).unwrap();
+        let usdc = svc.derive_account_coin_address(MarketCoin::ArcUsd).unwrap();
+        assert_eq!(bsv, summary.address);
+        assert!(ltc.starts_with("ltc1q"));
+        assert!(bch.starts_with("bitcoincash:q"));
+        assert!(btc.starts_with("bc1q"));
+        assert!(doge.starts_with('D'));
+        assert!(usdc.starts_with("0x") && usdc.len() == 42);
+        // BTC refuses 1... addresses (BSV collision guard)
+        assert!(validate_coin_address(MarketCoin::Btc, &bsv).is_err());
+        assert!(validate_coin_address(MarketCoin::Btc, &btc).is_ok());
+
+        // 2. AcceptedCoins gates Swap hero button, ticker dots, and NetworkPicker
+        svc.save_accepted_coins(AcceptedCoins::Bitcoin);
+        let html_btc = render_with_services(Arc::clone(&svc));
+        assert!(!html_btc.contains("btn-icon wallet-action--swap"));
+        assert!(!html_btc.contains("class=\"bsv-carousel-dots\""));
+        assert_eq!(network_options_for(AcceptedCoins::Bitcoin).len(), 1);
+
+        svc.save_accepted_coins(AcceptedCoins::All);
+        let html_all = render_with_services(Arc::clone(&svc));
+        assert!(html_all.contains("btn-icon wallet-action--swap"));
+        assert!(html_all.contains("class=\"bsv-carousel-dots\""));
+        assert_eq!(network_options_for(AcceptedCoins::All).len(), 6);
+
+        // 3. ReceivePanel renders multi-coin addresses and hides PeerPay for non-BSV
+        #[component]
+        fn ReceiveCheck(profile: SessionSummary, coin: MarketCoin) -> Element {
+            let toast = use_signal(|| Option::<ToastNotice>::None);
+            rsx! {
+                crate::ui::panels::ReceivePanel {
+                    profile,
+                    initial_coin: coin,
+                    accepted_coins: AcceptedCoins::All,
+                    toast,
+                }
+            }
+        }
+        let mut dom_ltc = VirtualDom::new_with_props(
+            ReceiveCheck,
+            ReceiveCheckProps {
+                profile: summary.clone(),
+                coin: MarketCoin::Ltc,
+            },
+        );
+        dom_ltc.provide_root_context(Arc::clone(&svc));
+        dom_ltc.rebuild_in_place();
+        let html_ltc = dioxus_ssr::render(&dom_ltc);
+        assert!(html_ltc.contains("Receive LTC"));
+        assert!(html_ltc.contains(&ltc));
+        assert!(!html_ltc.contains("receive-mode-toggle"));
+
+        // 4. SwapRecord durable roundtrip + SwapPanel / SwapOffersPanel / SwapDetailPanel SSR
+        let rec = SwapRecord {
+            id: "exo-e2e-1".into(),
+            via: "exolix".into(),
+            from: "bsv".into(),
+            to: "ltc".into(),
+            pay: "100000000".into(),
+            receive: "55000000".into(),
+            deposit_address: bsv.clone(),
+            payout: ltc.clone(),
+            stage: "paid".into(),
+            status: "exchanging".into(),
+            txid: Some("a".repeat(64)),
+            payout_txid: None,
+            error: None,
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_001_000,
+        };
+        svc.save_swap_record(rec.clone());
+        assert_eq!(svc.list_swap_records().len(), 1);
+
+        #[component]
+        fn SwapCheck(rec: SwapRecord) -> Element {
+            let svc = use_context::<Arc<AppServices>>();
+            let snap = svc.read_snapshot();
+            let nav_child = use_signal(|| Option::<NavChild>::None);
+            let toast = use_signal(|| Option::<ToastNotice>::None);
+            let detail = SwapDetailView::from_record(&rec);
+            rsx! {
+                div {
+                    SwapPanel {
+                        snap,
+                        initial_from: MarketCoin::Bsv,
+                        fiat_code: FiatCode::Usd,
+                        fx_rates: FxRates::default(),
+                        nav_child,
+                        toast,
+                    }
+                    SwapOffersPanel { swap_gated: false }
+                    SwapDetailPanel { view: Some(detail) }
+                }
+            }
+        }
+        let mut dom_swap = VirtualDom::new_with_props(SwapCheck, SwapCheckProps { rec });
+        dom_swap.provide_root_context(Arc::clone(&svc));
+        dom_swap.rebuild_in_place();
+        let html_swap = dioxus_ssr::render(&dom_swap);
+        assert!(html_swap.contains("data-aeon-scope=\"swap\""));
+        assert!(html_swap.contains("Browse swap offers"));
+        assert!(html_swap.contains("Recent swaps"));
+        assert!(html_swap.contains("BSV → LTC"));
+        assert!(html_swap.contains("data-aeon-scope=\"swap-offers\""));
+        assert!(html_swap.contains("data-aeon-scope=\"swap-detail\""));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

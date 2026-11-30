@@ -1,0 +1,315 @@
+// Copyright HandCash. Licensed under the Apache License, Version 2.0.
+//! End-to-end integration tests for Rust multicurrency and swaps parity:
+//! - Deterministic BRC-42 derivation & validation for BSV, LTC, BCH, BTC, DOGE, Arc USDC
+//! - AcceptedCoins (bitcoin vs all) enforcement across Dashboard, Ticker, Receive, Send, Swap
+//! - Multi-coin ReceivePanel & SendPanel SSR + preview/execute guards
+//! - SwapPanel (SwapMachine), SwapOffersPanel (SwapOffersMachine), SwapDetailPanel SSR
+//! - Signed swap offers, 0.5% fee math, route ranking, durable SwapRecords, HTLC scripts
+
+use dioxus::prelude::*;
+use handcash_app::machines::{FiatCode, MarketCoin, NavChild, ToastNotice};
+use handcash_app::multicoin::{
+    derive_native_coin_address, format_coin_units, parse_coin_decimal, validate_coin_address,
+};
+use handcash_app::state::{AcceptedCoins, AppServices, FxRates};
+use handcash_app::swap_service::{
+    build_coin_htlc_script, draft_offer_at_market, p2sh_locking_script, p2wsh_locking_script,
+    route_swap, sign_swap_offer, sign_swap_offer_cancel, swap_fee, verify_swap_offer, ExolixQuote,
+    OfferPrice, OfferRefusal, SwapOffer, SwapRecord,
+};
+use handcash_app::ui::swaps::{
+    network_options_for, SwapDetailPanel, SwapDetailView, SwapOffersPanel, SwapPanel,
+};
+use handcash_app::ui::HandCashApp;
+use handcash_primitives::keys::SecretKeyBytes;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("hc-multi-swap-{tag}-{nanos}"))
+}
+
+fn render_app(services: Arc<AppServices>) -> String {
+    let mut dom = VirtualDom::new(HandCashApp);
+    dom.provide_root_context(services);
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+#[test]
+fn unlocked_vault_derives_all_six_coins_with_ts_parity_formats() {
+    let dir = temp_dir("derive");
+    let svc = AppServices::open_in(dir.clone(), false).unwrap();
+    let (summary, _) = svc.create_vault("multi", "passphrase123", "main").unwrap();
+
+    let bsv = svc.derive_account_coin_address(MarketCoin::Bsv).unwrap();
+    let ltc = svc.derive_account_coin_address(MarketCoin::Ltc).unwrap();
+    let bch = svc.derive_account_coin_address(MarketCoin::Bch).unwrap();
+    let btc = svc.derive_account_coin_address(MarketCoin::Btc).unwrap();
+    let doge = svc.derive_account_coin_address(MarketCoin::Doge).unwrap();
+    let usdc = svc.derive_account_coin_address(MarketCoin::ArcUsd).unwrap();
+
+    assert_eq!(bsv, summary.address);
+    assert!(bsv.starts_with('1'));
+    assert!(ltc.starts_with("ltc1q"));
+    assert!(bch.starts_with("bitcoincash:q"));
+    assert!(btc.starts_with("bc1q"));
+    assert!(doge.starts_with('D'));
+    assert!(usdc.starts_with("0x") && usdc.len() == 42);
+
+    // Validation parity: BTC refuses 1... addresses because they collide with BSV
+    assert!(validate_coin_address(MarketCoin::Btc, &bsv).is_err());
+    assert!(validate_coin_address(MarketCoin::Btc, &btc).is_ok());
+    assert!(validate_coin_address(MarketCoin::Ltc, &ltc).is_ok());
+    assert!(validate_coin_address(MarketCoin::Bch, &bch).is_ok());
+    assert!(validate_coin_address(MarketCoin::Doge, &doge).is_ok());
+    assert!(validate_coin_address(MarketCoin::ArcUsd, &usdc).is_ok());
+
+    // Deterministic across re-derivation from root key
+    let root = svc.active_root_secret().unwrap();
+    assert_eq!(
+        derive_native_coin_address(&root, MarketCoin::Ltc, false).unwrap(),
+        ltc
+    );
+    assert_eq!(
+        derive_native_coin_address(&root, MarketCoin::ArcUsd, false).unwrap(),
+        usdc
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn accepted_coins_controls_swap_button_ticker_dots_and_network_picker() {
+    let dir = temp_dir("accepted");
+    let svc = AppServices::open_in(dir.clone(), false).unwrap();
+    let _ = svc.create_vault("acc", "passphrase123", "main").unwrap();
+
+    // Just Bitcoin SV: Swap action button and ticker dots must be hidden
+    svc.save_accepted_coins(AcceptedCoins::Bitcoin);
+    let html_btc_only = render_app(Arc::clone(&svc));
+    assert!(!html_btc_only.contains("btn-icon wallet-action--swap"));
+    assert!(!html_btc_only.contains("class=\"bsv-carousel-dots\""));
+    assert_eq!(network_options_for(AcceptedCoins::Bitcoin).len(), 1);
+
+    // Bitcoin SV and crypto: Swap action button and ticker dots must appear
+    svc.save_accepted_coins(AcceptedCoins::All);
+    let html_all = render_app(Arc::clone(&svc));
+    assert!(html_all.contains("btn-icon wallet-action--swap"));
+    assert!(html_all.contains("class=\"bsv-carousel-dots\""));
+    let all_opts = network_options_for(AcceptedCoins::All);
+    assert_eq!(all_opts.len(), 6);
+    assert!(all_opts.iter().all(|o| !o.disabled));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn receive_panel_renders_multi_coin_addresses_and_hides_peerpay_for_non_bsv() {
+    let dir = temp_dir("receive");
+    let svc = AppServices::open_in(dir.clone(), false).unwrap();
+    let (summary, _) = svc.create_vault("recv", "passphrase123", "main").unwrap();
+    let ltc_addr = svc.derive_account_coin_address(MarketCoin::Ltc).unwrap();
+    let usdc_addr = svc.derive_account_coin_address(MarketCoin::ArcUsd).unwrap();
+
+    #[component]
+    fn ReceiveHarness(profile: handcash_app::SessionSummary, coin: MarketCoin) -> Element {
+        let toast = use_signal(|| Option::<ToastNotice>::None);
+        rsx! {
+            handcash_app::ui::panels::ReceivePanel {
+                profile,
+                initial_coin: coin,
+                accepted_coins: AcceptedCoins::All,
+                toast,
+            }
+        }
+    }
+
+    let render_coin = |coin: MarketCoin| {
+        let mut dom = VirtualDom::new_with_props(
+            ReceiveHarness,
+            ReceiveHarnessProps {
+                profile: summary.clone(),
+                coin,
+            },
+        );
+        dom.provide_root_context(Arc::clone(&svc));
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    };
+
+    let html_bsv = render_coin(MarketCoin::Bsv);
+    assert!(html_bsv.contains("Receive BSV"));
+    assert!(html_bsv.contains("PeerPay"));
+    assert!(html_bsv.contains(&summary.address));
+
+    let html_ltc = render_coin(MarketCoin::Ltc);
+    assert!(html_ltc.contains("Receive LTC"));
+    assert!(html_ltc.contains(&ltc_addr));
+    assert!(html_ltc.contains("send only LTC"));
+    assert!(!html_ltc.contains("receive-mode-toggle"));
+
+    let html_usdc = render_coin(MarketCoin::ArcUsd);
+    assert!(html_usdc.contains("Receive USDC"));
+    assert!(html_usdc.contains(&usdc_addr));
+    assert!(html_usdc.contains("USDC on Arc"));
+    assert!(!html_usdc.contains("receive-mode-toggle"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn swap_panel_offers_and_detail_ssr_and_durable_records_roundtrip() {
+    let dir = temp_dir("swaps");
+    let svc = AppServices::open_in(dir.clone(), false).unwrap();
+    let _ = svc.create_vault("swapper", "passphrase123", "main").unwrap();
+
+    let rec = SwapRecord {
+        id: "exo-swap-999".into(),
+        via: "exolix".into(),
+        from: "bsv".into(),
+        to: "ltc".into(),
+        pay: "100000000".into(),
+        receive: "55000000".into(),
+        deposit_address: "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".into(),
+        payout: svc.derive_account_coin_address(MarketCoin::Ltc).unwrap(),
+        stage: "paid".into(),
+        status: "exchanging".into(),
+        txid: Some("a".repeat(64)),
+        payout_txid: None,
+        error: None,
+        created_at: 1_700_000_000_000,
+        updated_at: 1_700_000_005_000,
+    };
+    svc.save_swap_record(rec.clone());
+    let loaded = svc.list_swap_records();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].id, "exo-swap-999");
+
+    #[component]
+    fn SwapHarness(rec: SwapRecord) -> Element {
+        let svc = use_context::<Arc<AppServices>>();
+        let snap = svc.read_snapshot();
+        let nav_child = use_signal(|| Option::<NavChild>::None);
+        let toast = use_signal(|| Option::<ToastNotice>::None);
+        let detail = SwapDetailView::from_record(&rec);
+        rsx! {
+            div {
+                SwapPanel {
+                    snap,
+                    initial_from: MarketCoin::Bsv,
+                    fiat_code: FiatCode::Usd,
+                    fx_rates: FxRates::default(),
+                    nav_child,
+                    toast,
+                }
+                SwapOffersPanel { swap_gated: false }
+                SwapDetailPanel { view: Some(detail) }
+            }
+        }
+    }
+
+    let mut dom = VirtualDom::new_with_props(SwapHarness, SwapHarnessProps { rec });
+    dom.provide_root_context(Arc::clone(&svc));
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("data-aeon-scope=\"swap\""));
+    assert!(html.contains("Browse swap offers"));
+    assert!(html.contains("Recent swaps"));
+    assert!(html.contains("BSV → LTC"));
+    assert!(html.contains("data-aeon-scope=\"swap-offers\""));
+    assert!(html.contains("data-aeon-scope=\"swap-detail\""));
+    assert!(html.contains("Exchanging"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn swap_offer_signing_fees_routing_draft_and_htlc_scripts_match_ts() {
+    let maker = SecretKeyBytes::from_hex(&"77".repeat(32)).unwrap();
+    let now = 1_700_000_000_000i64;
+    let offer = SwapOffer {
+        v: 1,
+        maker: maker.public_key_hex().unwrap(),
+        give: "btc".into(),
+        get: "bsv".into(),
+        price: OfferPrice {
+            give: "100000".into(),
+            get: "100000000".into(),
+        },
+        min_get: "10000000".into(),
+        max_get: "500000000".into(),
+        created_at: now - 5_000,
+        expires_at: now + 3_600_000,
+        nonce: "cd".repeat(32),
+        messagebox: None,
+    };
+    let signed = sign_swap_offer(offer, &maker).unwrap();
+    assert_eq!(verify_swap_offer(&signed, now), Ok(()));
+    let cancel_sig = sign_swap_offer_cancel(&signed.offer.nonce, &maker).unwrap();
+    assert!(cancel_sig.len() >= 128);
+
+    let mut tampered = signed.clone();
+    tampered.offer.max_get = "999999999".into();
+    assert_eq!(verify_swap_offer(&tampered, now), Err(OfferRefusal::Signature));
+
+    // 0.5% fee on BSV leg
+    let fee = swap_fee(MarketCoin::Btc, MarketCoin::Bsv, 100_000_000, 100_000).unwrap();
+    assert_eq!(fee.amount, 500_000);
+
+    // Route ranking vs Exolix
+    let exo = ExolixQuote {
+        from: MarketCoin::Bsv,
+        to: MarketCoin::Btc,
+        pay: 100_000_000,
+        receive: 80_000,
+        min: 10_000_000,
+        max: 500_000_000,
+        fetched_at_ms: now,
+    };
+    let routes = route_swap(
+        MarketCoin::Bsv,
+        MarketCoin::Btc,
+        100_000_000,
+        &[signed],
+        Some(&exo),
+        now,
+        None,
+        &HashMap::new(),
+    );
+    assert_eq!(routes.len(), 2);
+    assert_eq!(routes[0].kind(), "direct");
+    assert_eq!(routes[1].kind(), "exolix");
+
+    // Market-rate offer draft & decimal parsing
+    assert_eq!(parse_coin_decimal(MarketCoin::ArcUsd, "25.5"), Some(25_500_000));
+    assert_eq!(format_coin_units(MarketCoin::ArcUsd, 25_500_000), "25.5");
+    let draft = draft_offer_at_market(
+        MarketCoin::Ltc,
+        MarketCoin::Bsv,
+        100_000_000,
+        Some(100_000_000),
+        true,
+        Some(100.0),
+        Some(50.0),
+    )
+    .unwrap();
+    assert_eq!(draft.want, 200_000_000);
+    assert!(draft.min_want < draft.want);
+
+    // HTLC locking scripts
+    let pk_a = maker.public_key_compressed().unwrap();
+    let pk_b = SecretKeyBytes::from_hex(&"88".repeat(32))
+        .unwrap()
+        .public_key_compressed()
+        .unwrap();
+    let redeem = build_coin_htlc_script(&[0x11; 32], &pk_a, &pk_b, 1_700_200_000);
+    assert_eq!(p2wsh_locking_script(&redeem).len(), 34);
+    assert_eq!(p2sh_locking_script(&redeem).len(), 23);
+}

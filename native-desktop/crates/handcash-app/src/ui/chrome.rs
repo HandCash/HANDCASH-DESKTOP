@@ -895,31 +895,11 @@ pub fn TickerCoinSelector(
     }
 }
 
-/// 1:1 port of `src/components/AppToastHost.tsx` (global dismissible toast banner).
+/// 1:1 port of `src/components/AppToastHost.tsx`.
+/// Intentionally empty: event toasts (payments, copy, errors) render in the
+/// integrated BSV ticker slot (`bsv-toast-cover` in `ui/side.rs`).
 #[component]
-pub fn AppToastHost(mut toast: Signal<Option<ToastNotice>>) -> Element {
-    let current = toast.read().clone();
-    let Some(t) = current else {
-        return rsx! {};
-    };
-    rsx! {
-        div {
-            class: "app-toast-host",
-            role: "status",
-            aria_live: "polite",
-            "data-aeon-scope": "toast",
-            "data-tone": "{t.tone}",
-            button {
-                r#type: "button",
-                class: "app-toast",
-                "data-tone": "{t.tone}",
-                title: "Dismiss",
-                onclick: move |_| toast.set(None),
-                strong { class: "app-toast-title", "{t.title}" }
-                if let Some(ref b) = t.body {
-                    span { class: "app-toast-body", "{b}" }
-                }
-            }
-        }
-    }
+pub fn AppToastHost(toast: Signal<Option<ToastNotice>>) -> Element {
+    let _ = toast;
+    rsx! {}
 }

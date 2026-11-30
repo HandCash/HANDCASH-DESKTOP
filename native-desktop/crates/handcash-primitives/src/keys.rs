@@ -45,7 +45,10 @@ const WALLET_ASSET_PROTOCOLS: &[&str] = &[
     "bch coin payment",
     "btc coin payment",
     "doge coin payment",
+    "arc usd",
     "swap order",
+    "swap settle",
+    "swap secret",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +136,15 @@ impl SecretKeyBytes {
             .map_err(|e| KeyError::InvalidPrivateKey(e.to_string()))?;
         let ep = sk.public_key().to_encoded_point(true);
         let mut out = [0u8; 33];
+        out.copy_from_slice(ep.as_bytes());
+        Ok(out)
+    }
+
+    pub fn public_key_uncompressed(&self) -> Result<[u8; 65], KeyError> {
+        let sk = SecretKey::from_slice(&self.0)
+            .map_err(|e| KeyError::InvalidPrivateKey(e.to_string()))?;
+        let ep = sk.public_key().to_encoded_point(false);
+        let mut out = [0u8; 65];
         out.copy_from_slice(ep.as_bytes());
         Ok(out)
     }

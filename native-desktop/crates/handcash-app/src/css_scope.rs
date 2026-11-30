@@ -44,18 +44,20 @@ pub const ROOT_CLASSES: &str = if cfg!(target_os = "macos") {
     "hc-root"
 };
 
-/// `electron.css` + `handcash.css` + `layout-compact.css`, in `main.tsx` order, scoped once.
-pub static SCOPED_SHEETS: LazyLock<String> = LazyLock::new(|| {
-    let mut all = String::with_capacity(
-        AEON_ELECTRON_CSS.len() + HANDCASH_CSS.len() + LAYOUT_COMPACT_CSS.len() + 2,
-    );
-    all.push_str(AEON_ELECTRON_CSS);
+/// Scope live CSS sources (`electron.css`, `handcash.css`, `layout-compact.css`) in `main.tsx` order.
+pub fn scope_sheets_from_sources(electron: &str, handcash: &str, compact: &str) -> String {
+    let mut all = String::with_capacity(electron.len() + handcash.len() + compact.len() + 2);
+    all.push_str(electron);
     all.push('\n');
-    all.push_str(HANDCASH_CSS);
+    all.push_str(handcash);
     all.push('\n');
-    all.push_str(LAYOUT_COMPACT_CSS);
+    all.push_str(compact);
     scope_html_css(&strip_alpha_sheens(&all))
-});
+}
+
+/// `electron.css` + `handcash.css` + `layout-compact.css`, in `main.tsx` order, scoped once.
+pub static SCOPED_SHEETS: LazyLock<String> =
+    LazyLock::new(|| scope_sheets_from_sources(AEON_ELECTRON_CSS, HANDCASH_CSS, LAYOUT_COMPACT_CSS));
 
 /// Embossed sheen gradients with translucent stops (white 9-12% -> transparent -> black 12-16%).
 /// Blitz/Vello paints them as an opaque mid-gray wash, so they become `none` (solid `--hc-bg`).

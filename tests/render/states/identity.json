@@ -1,0 +1,93 @@
+{
+  "group": "identity",
+  "themes": ["dark", "light"],
+  "widths": [1120, 420],
+  "height": 1080,
+  "fixtures": [
+    {
+      "name": "identity/unclaimed",
+      "about": "Default mainnet wallet identity with unclaimed handle (1 key card, Claim handle button, browsing public identities)",
+      "chain": "main",
+      "claimedHandle": null,
+      "friends": [],
+      "profile": null,
+      "importedSigner": false,
+      "action": "none",
+      "expected": {
+        "handleState": "empty",
+        "publicIdentitiesState": "browsing",
+        "minCards": 1,
+        "expectBapId": false
+      }
+    },
+    {
+      "name": "identity/claimed",
+      "about": "Mainnet wallet identity with claimed $alice handle IPT card (no contact cards, no separate handle section), saved profile, and imported issuer signer",
+      "chain": "main",
+      "claimedHandle": "$alice",
+      "friends": [
+        { "recipient": "$bob", "label": "Bob Builder" }
+      ],
+      "profile": {
+        "name": "Alice Builder",
+        "description": "Self-custodial BRC-100 wallet identity and verified issuer profile."
+      },
+      "importedSigner": true,
+      "action": "none",
+      "expected": {
+        "handleState": "certificate",
+        "publicIdentitiesState": "browsing",
+        "minCards": 2,
+        "expectBapId": false
+      }
+    },
+    {
+      "name": "identity/compose",
+      "about": "Public identities panel transitioned via real button click into composing (Add profile) state",
+      "chain": "main",
+      "claimedHandle": "$alice",
+      "friends": [],
+      "profile": null,
+      "importedSigner": false,
+      "action": "compose",
+      "expected": {
+        "handleState": "certificate",
+        "publicIdentitiesState": "composing",
+        "minCards": 2,
+        "expectBapId": false
+      }
+    },
+    {
+      "name": "identity/importing",
+      "about": "Public identities panel transitioned via More menu into importing signing key state",
+      "chain": "main",
+      "claimedHandle": null,
+      "friends": [],
+      "profile": null,
+      "importedSigner": false,
+      "action": "importing",
+      "expected": {
+        "handleState": "empty",
+        "publicIdentitiesState": "importing",
+        "minCards": 1,
+        "expectBapId": false
+      }
+    },
+    {
+      "name": "identity/testnet",
+      "about": "Testnet wallet identity verifying data-network=test styling and unclaimed handle layout",
+      "chain": "test",
+      "claimedHandle": null,
+      "friends": [],
+      "profile": null,
+      "importedSigner": false,
+      "action": "none",
+      "expected": {
+        "handleState": "empty",
+        "publicIdentitiesState": "browsing",
+        "minCards": 1,
+        "expectBapId": false
+      }
+    }
+  ]
+}

@@ -7,7 +7,7 @@
 //! - `src/components/GoogleEmailRecoveryMethods.tsx`
 
 use crate::icons::{DevicesIcon, ScanQrIcon};
-use crate::state::{render_qr_svg, AppServices};
+use crate::state::AppServices;
 use crate::ui::EmptyState;
 use aeon_dioxus::use_aeon_machine;
 use aeon_ui::{button, field, status_banner};
@@ -138,10 +138,15 @@ pub fn PairDevicePanel() -> Element {
     let state_attr = backup.state_attr();
     let peers = services.list_peer_devices();
     let pair_json = services.build_local_pair_qr_json().unwrap_or_default();
-    let qr_svg = if pair_json.is_empty() {
+    let qr_src = if pair_json.is_empty() {
         None
     } else {
-        Some(render_qr_svg(&pair_json))
+        Some(crate::scan_login::render_qr_svg_data_uri(&pair_json))
+    };
+    let qr_pixels = if pair_json.is_empty() {
+        None
+    } else {
+        crate::scan_login::render_qr_image_attr(&pair_json, 200)
     };
 
     if matches!(backup_state, DeviceBackupState::Scanning) {
@@ -203,8 +208,18 @@ pub fn PairDevicePanel() -> Element {
             }
             if backup_ctx.show_my_code {
                 div { class: "qr-card",
-                    if let Some(svg) = qr_svg {
-                        div { class: "qr-svg", dangerous_inner_html: "{svg}" }
+                    if let Some(src) = qr_src {
+                        div { class: "qr-svg",
+                            img {
+                                src: "{src}",
+                                "aeon-image": qr_pixels,
+                                width: "200",
+                                height: "200",
+                                style: "width: 100%; height: 100%; display: block;",
+                                alt: "Device pairing QR code",
+                                draggable: "false",
+                            }
+                        }
                     }
                     p { class: "settings-hint mono", "{pair_json}" }
                 }

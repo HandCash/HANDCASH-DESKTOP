@@ -303,7 +303,7 @@ mod tests {
         assert!(dashboard.contains("read_viewed_account_snapshot"));
         assert!(dashboard.contains("start_spend_from_view"));
         assert!(!dashboard.contains("On another device · Read only"));
-        let css = include_str!("../../../../src/styles/handcash.css");
+        let css = include_str!("../../handcash-app/assets/styles/handcash.css");
         assert!(css.contains("max-height: 34px;\n  align-self: center;\n  grid-template-rows: 1fr;"));
     }
 

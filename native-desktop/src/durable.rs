@@ -64,6 +64,12 @@ impl DurableStore {
     }
 
     pub fn vault_open_error(&self) -> Option<String> {
+        if let Some(err) = self.vault_open_error.lock().ok()?.clone() {
+            return Some(err);
+        }
+        if self.has_vault_file() {
+            let _ = self.get(VAULT_KEY);
+        }
         self.vault_open_error.lock().ok()?.clone()
     }
 
@@ -657,6 +663,11 @@ mod tests {
 
             let store = DurableStore::open(dir.clone()).expect("open");
             assert!(store.has_vault_file());
+            // Cold vault_open_error() before any get() must still fail closed.
+            assert!(
+                store.vault_open_error().is_some(),
+                "{label} must report vault_open_error on cold boot before get()"
+            );
             assert_eq!(store.get(VAULT_KEY), None, "{label} must not decode");
             assert!(store.vault_open_error().is_some(), "{label} must set vault_open_error");
 

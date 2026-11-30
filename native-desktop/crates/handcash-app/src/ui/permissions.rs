@@ -22,7 +22,7 @@ use handcash_machines::permission_decision::{
     PermissionDecisionEvent, PermissionDecisionMachine, PermissionDecisionState,
 };
 
-pub const DEFAULT_AUTO_PAY_MAX_USD: f64 = 1.0;
+pub const DEFAULT_AUTO_PAY_MAX_USD: f64 = 10.0;
 pub const DEFAULT_AUTO_PAY_WINDOW_HOURS: u32 = 24;
 
 /// Scope metadata matching `CONNECT_GRANTED_SCOPES` in `src/wallet/appIdentity.ts`.
@@ -206,7 +206,9 @@ pub fn WalletRequestTemplate(
                         onclick: move |_| {
                             if let Some(cb) = on_primary { cb.call(()); }
                         },
-                        CheckIcon { size: 18 }
+                        if actions.primary_label != "Review pending" {
+                            CheckIcon { size: 18 }
+                        }
                         button::Label { "{actions.primary_label}" }
                     }
                 }
@@ -358,15 +360,18 @@ pub fn AutoPayControls(
     let use_monthly_cap = monthly_cap.is_some();
     rsx! {
         div { class: "auto-pay", "data-aeon-part": "auto-pay",
-            label { class: "auto-pay-toggle",
+            div {
+                class: "auto-pay-toggle",
+                role: "checkbox",
+                aria_checked: if enabled { "true" } else { "false" },
+                onclick: move |_| {
+                    if let Some(cb) = on_enabled_change {
+                        cb.call(!enabled);
+                    }
+                },
                 input {
                     r#type: "checkbox",
                     checked: enabled,
-                    onchange: move |e| {
-                        if let Some(cb) = on_enabled_change {
-                            cb.call(e.checked());
-                        }
-                    },
                 }
                 span {
                     "Auto-pay from "
@@ -632,6 +637,132 @@ pub fn PermissionDetailsPanel(
     }
 }
 
+/// 1:1 port of `humanActionCopy` in `src/wallet/appIdentity.ts`.
+pub fn human_action_copy(method: &str, title: Option<&str>) -> (&'static str, &'static str) {
+    let title_str = title.unwrap_or("");
+    if method == "walletPayment" {
+        return ("Payment", "needs your approval to pay");
+    }
+    if matches!(title_str, "Send item" | "Confirm item send" | "Release item") {
+        return ("Item transfer", "wants to send or release a collectable");
+    }
+    if matches!(title_str, "Send token" | "Confirm token send" | "Release token") {
+        return ("Token transfer", "wants to send or release a fungible token");
+    }
+    if title_str == "Mint token" {
+        return ("Identity mint", "wants to mint a token backed by your identity");
+    }
+    if title_str == "Receive token" {
+        return ("Receive token", "wants to add a fungible token to your inventory");
+    }
+    if title_str == "Receive item" {
+        return ("Receive item", "wants to add a collectable to your inventory");
+    }
+    if title_str == "View items" || method == "listOutputs" {
+        return ("View items", "wants to see collectables in your wallet");
+    }
+    match method {
+        "createAction" => ("Payment request", "wants to make a payment"),
+        "sendCoins" => {
+            let lower = title_str.to_ascii_lowercase();
+            if lower.contains("ltc") || lower.contains("litecoin") {
+                ("Payment request", "wants to make a Litecoin payment")
+            } else if lower.contains("bch") || lower.contains("bitcoin cash") {
+                ("Payment request", "wants to make a Bitcoin Cash payment")
+            } else if lower.contains("btc") || lower.contains("bitcoin") {
+                ("Payment request", "wants to make a Bitcoin payment")
+            } else if lower.contains("doge") {
+                ("Payment request", "wants to make a Dogecoin payment")
+            } else {
+                ("Payment request", "wants to make a payment")
+            }
+        }
+        "sendArcUsd" => ("Payment request", "wants to make a USDC payment"),
+        "signAction" => ("Confirm payment", "wants you to confirm a payment"),
+        "internalizeAction" => ("Incoming funds", "wants to add funds to your wallet"),
+        "decrypt" => ("Decrypt", "wants to decrypt data with your keys"),
+        "createSignature" => {
+            if title_str == "Prove wallet identity" {
+                ("Identity proof", "wants proof that this wallet approved its challenge")
+            } else {
+                ("Signature", "wants a signature from your wallet")
+            }
+        }
+        "revealCounterpartyKeyLinkage" | "revealSpecificKeyLinkage" => (
+            "Key access",
+            "wants to reveal key linkage details",
+        ),
+        "acquireCertificate" | "proveCertificate" | "relinquishCertificate" => (
+            "Certificate",
+            "wants to use a wallet certificate",
+        ),
+        "relinquishOutput" => ("Release funds", "wants to relinquish a wallet output"),
+        _ => ("Wallet request", "wants to use your wallet"),
+    }
+}
+
+/// 1:1 port of `appHomepage` in `src/wallet/appIdentity.ts`.
+pub fn app_homepage(origin: &str) -> Option<String> {
+    let trimmed = origin.trim();
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Shared reactive subscription to BRC-100 pending permission prompts.
+/// Used by `PermissionModalHost` (locked), `DashboardSideColumn` (desktop unlocked),
+/// and `Dashboard` (compact/mobile unlocked).
+pub fn use_pending_permission() -> Option<crate::brc100_native::PendingPermissionModal> {
+    let mut perm_rev = use_signal(|| 0u64);
+    use_future(move || async move {
+        let mut updates = crate::brc100_native::subscribe_permissions();
+        while updates.changed().await.is_ok() {
+            let next = perm_rev.peek().wrapping_add(1);
+            perm_rev.set(next);
+        }
+    });
+    let _ = perm_rev.read();
+    crate::brc100_native::current_pending_permission()
+}
+
+/// Resolve a pending permission prompt, persist optional Auto-pay choice, and emit the matching TS toast notification.
+pub fn resolve_permission_allow(
+    id: u64,
+    is_connect: bool,
+    origin: &str,
+    app_name: &str,
+    title: &str,
+    auto_pay: Option<AutoPayChoice>,
+    mut toast: Option<Signal<Option<crate::machines::ToastNotice>>>,
+) -> bool {
+    if !crate::brc100_native::resolve_pending_permission(id, true) {
+        return false;
+    }
+    if let Some(ap) = auto_pay {
+        if let Some(svc) = try_use_context::<std::sync::Arc<crate::state::AppServices>>() {
+            let _ = svc.set_auto_pay_settings(origin, ap.enabled, ap.max_usd, ap.window_hours);
+        }
+    }
+    if let Some(ref mut t) = toast {
+        if is_connect {
+            t.set(Some(crate::machines::ToastNotice {
+                title: "Connected".into(),
+                body: Some(format!("{app_name} can use your wallet")),
+                tone: "success",
+            }));
+        } else {
+            t.set(Some(crate::machines::ToastNotice {
+                title: "Approved".into(),
+                body: Some(if title.is_empty() { app_name.to_string() } else { title.to_string() }),
+                tone: "success",
+            }));
+        }
+    }
+    true
+}
+
 /// Pending prompt payload for `ConnectPermissionDialog`, `ActionPermissionDialog`, and `PermissionRequestPanel`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingPromptView {
@@ -646,6 +777,8 @@ pub struct PendingPromptView {
     pub grant_duration: String,
     pub amount_primary: Option<String>,
     pub amount_secondary: Option<String>,
+    pub amount_label: Option<String>,
+    pub amount_note: Option<String>,
     pub item_outpoint: Option<String>,
     pub token_id: Option<String>,
     pub item_name: Option<String>,
@@ -655,26 +788,43 @@ pub struct PendingPromptView {
     pub signing_required: bool,
 }
 
-/// Auto-pay fields as typed on one prompt; reset together when the prompt changes.
+/// Draft form state for one prompt; reset together when the prompt changes.
 #[derive(Clone, Debug, PartialEq)]
-struct AutoPayDraft {
+struct PromptDraft {
     enabled: bool,
     max_usd: String,
     window_hours: String,
+    grant_duration: String,
+    accept_incoming: bool,
 }
 
-impl Default for AutoPayDraft {
-    fn default() -> Self {
+impl PromptDraft {
+    fn for_prompt(
+        services: Option<&crate::state::AppServices>,
+        origin: &str,
+        grant_duration: String,
+        accept_incoming: bool,
+    ) -> Self {
+        let existing = services.and_then(|svc| svc.get_auto_pay_settings(origin));
+        if let Some(ap) = existing.filter(|a| a.enabled) {
+            return Self {
+                enabled: true,
+                max_usd: ap.max_usd.to_string(),
+                window_hours: ap.window_hours.to_string(),
+                grant_duration,
+                accept_incoming,
+            };
+        }
         Self {
             enabled: false,
             max_usd: DEFAULT_AUTO_PAY_MAX_USD.to_string(),
             window_hours: DEFAULT_AUTO_PAY_WINDOW_HOURS.to_string(),
+            grant_duration,
+            accept_incoming,
         }
     }
-}
 
-impl AutoPayDraft {
-    fn choice(&self) -> AutoPayChoice {
+    fn auto_pay_choice(&self) -> AutoPayChoice {
         AutoPayChoice {
             enabled: self.enabled,
             max_usd: self.max_usd.parse().unwrap_or(DEFAULT_AUTO_PAY_MAX_USD),
@@ -683,28 +833,61 @@ impl AutoPayDraft {
     }
 }
 
+/// Shared compact/mobile permission dock state synced between `PermissionRequestPanel` and `CompactPermissionNavFooter`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionNavDockState {
+    pub request_id: u64,
+    pub primary_label: String,
+    pub primary_disabled: bool,
+    pub secondary_label: String,
+    pub secondary_disabled: bool,
+    pub cta: Option<&'static str>,
+}
+
+/// Hook creating the paired (dock state, footer click trigger) signals for compact permission nav.
+pub fn use_permission_nav_bridge() -> (
+    Signal<Option<PermissionNavDockState>>,
+    Signal<Option<(u64, bool)>>,
+) {
+    (
+        use_signal(|| Option::<PermissionNavDockState>::None),
+        use_signal(|| Option::<(u64, bool)>::None),
+    )
+}
+
 /// 1:1 port of `src/components/PermissionRequestPanel.tsx`.
 #[component]
 pub fn PermissionRequestPanel(
     pending: PendingPromptView,
     #[props(default = "nav".to_string())] placement: String,
     #[props(default = true)] signing_gated: bool,
+    #[props(default)] secondary_label: Option<String>,
     #[props(default)] on_duration_change: Option<EventHandler<String>>,
     #[props(default)] on_allow: Option<Callback<Option<AutoPayChoice>, bool>>,
     #[props(default)] on_deny: Option<Callback<(), bool>>,
+    #[props(default)] nav_dock: Option<Signal<Option<PermissionNavDockState>>>,
+    #[props(default)] nav_trigger: Option<Signal<Option<(u64, bool)>>>,
 ) -> Element {
     let decision = use_aeon_machine::<PermissionDecisionMachine>();
-    let mut auto_pay = use_signal(AutoPayDraft::default);
-    let mut duration = use_signal(|| pending.grant_duration.clone());
-    let mut accept_incoming = use_signal(|| false);
+    let services_opt = try_use_context::<std::sync::Arc<crate::state::AppServices>>();
+    let init_accept = services_opt
+        .as_ref()
+        .map(|svc| {
+            svc.list_connected_apps()
+                .into_iter()
+                .find(|a| a.origin == pending.origin)
+                .and_then(|a| a.accept_incoming_funds)
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let init_draft = PromptDraft::for_prompt(services_opt.as_deref(), &pending.origin, pending.grant_duration.clone(), init_accept);
+    let mut draft_sig = use_signal(move || init_draft);
     let mut prompt_owner = use_signal(|| (pending.id, pending.origin.clone()));
     let owner = (pending.id, pending.origin.clone());
     if *prompt_owner.peek() != owner {
         prompt_owner.set(owner.clone());
         decision.send(PermissionDecisionEvent::Reset);
-        auto_pay.set(AutoPayDraft::default());
-        duration.set(pending.grant_duration.clone());
-        accept_incoming.set(false);
+        draft_sig.set(PromptDraft::for_prompt(services_opt.as_deref(), &pending.origin, pending.grant_duration.clone(), init_accept));
     }
     let allow_owner = owner.clone();
     let deny_owner = owner;
@@ -714,7 +897,7 @@ pub fn PermissionRequestPanel(
     let show_auto_pay =
         is_connect || is_auto_payable_action(Some(&pending.kind), &pending.method, Some(&pending.title));
     let show_accept_incoming = !is_connect && pending.title == "Accept incoming funds";
-    let draft = auto_pay.read().clone();
+    let draft = draft_sig.read().clone();
     let limits_bad = auto_pay_limits_invalid(draft.enabled, &draft.max_usd, &draft.window_hours);
     let gated = !is_connect && pending.signing_required && signing_gated;
     let allow_disabled =
@@ -722,9 +905,15 @@ pub fn PermissionRequestPanel(
 
     let actions = WalletRequestActions {
         aria_label: "Permission decision".to_string(),
-        secondary_label: "Deny".to_string(),
+        secondary_label: secondary_label.unwrap_or_else(|| "Deny".to_string()),
         secondary_disabled: committing,
-        primary_label: if gated { "Review pending".to_string() } else { "Approve".to_string() },
+        primary_label: if gated {
+            "Review pending".to_string()
+        } else if committing {
+            "Approving…".to_string()
+        } else {
+            "Approve".to_string()
+        },
         primary_disabled: allow_disabled,
     };
     let scope = if is_connect {
@@ -737,6 +926,7 @@ pub fn PermissionRequestPanel(
     } else {
         decision.state_attr()
     };
+    let origin_for_allow = pending.origin.clone();
 
     let on_primary = EventHandler::new(move |_| {
         // Re-read the chart synchronously: a rendered boolean is stale for a
@@ -744,13 +934,22 @@ pub fn PermissionRequestPanel(
         if allow_disabled || *prompt_owner.peek() != allow_owner
             || decision.state() != PermissionDecisionState::Pending { return; }
         decision.send(PermissionDecisionEvent::Approve);
+        let cur_draft = draft_sig.peek().clone();
         let choice = if show_auto_pay {
-            Some(auto_pay.peek().choice())
+            Some(cur_draft.auto_pay_choice())
         } else {
             None
         };
         let accepted = on_allow.is_some_and(|cb| cb.call(choice));
-        if !accepted && *prompt_owner.peek() == allow_owner {
+        if accepted {
+            if show_accept_incoming {
+                if let Some(ref svc) = services_opt {
+                    let _ = svc.set_connected_app_accept_incoming(&origin_for_allow, cur_draft.accept_incoming);
+                }
+            }
+            return;
+        }
+        if *prompt_owner.peek() == allow_owner {
             decision.send(PermissionDecisionEvent::Reset);
         }
     });
@@ -764,6 +963,46 @@ pub fn PermissionRequestPanel(
         }
     });
 
+    // Sync compact nav dock state and consume footer Approve/Deny triggers so compact nav footer
+    // drives the exact same PermissionDecisionMachine, validation, and auto-pay persistence.
+    if placement == "nav" {
+        if let Some(mut dock_sig) = nav_dock {
+            let next_dock = PermissionNavDockState {
+                request_id: pending.id,
+                primary_label: actions.primary_label.clone(),
+                primary_disabled: actions.primary_disabled,
+                secondary_label: actions.secondary_label.clone(),
+                secondary_disabled: actions.secondary_disabled,
+                cta: if actions.primary_disabled { None } else { Some("primary") },
+            };
+            if dock_sig.peek().as_ref() != Some(&next_dock) {
+                dock_sig.set(Some(next_dock));
+            }
+        }
+        if let Some(mut trig_sig) = nav_trigger {
+            let trig_val = *trig_sig.read();
+            if let Some((req_id, is_allow)) = trig_val {
+                if req_id == pending.id {
+                    trig_sig.set(None);
+                    if is_allow {
+                        on_primary.call(());
+                    } else {
+                        on_secondary.call(());
+                    }
+                }
+            }
+        }
+    }
+
+    let (action_eyebrow, action_verb) = human_action_copy(&pending.method, Some(&pending.title));
+    let home = if is_connect { app_homepage(&pending.origin) } else { None };
+    let primary_amt = pending
+        .amount_primary
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "—")
+        .or(pending.amount_label.as_deref().filter(|s| !s.is_empty()));
+    let detail_limit = if pending.title == "Mint token" { 4 } else { 2 };
+
     rsx! {
         WalletRequestTemplate {
             scope: scope.to_string(),
@@ -774,20 +1013,45 @@ pub fn PermissionRequestPanel(
             on_primary: Some(on_primary),
             div { class: "connect-app-hero",
                 AppAvatar { origin: pending.origin.clone(), name: pending.app_name.clone(), size: "md" }
-                div {
-                    p { class: "permission-eyebrow", if is_connect { "Connect" } else { "Wallet action" } }
-                    h2 { class: "permission-request-title", if is_connect { "{pending.app_name}" } else { "{pending.title}" } }
-                    p { class: "connect-app-host mono", "{pending.origin}" }
+                div { class: "connect-app-hero-copy",
+                    if is_connect {
+                        p { class: "permission-eyebrow", "Connect" }
+                        h2 { class: "permission-request-title", "{pending.app_name}" }
+                        p { class: "connect-app-host mono", "{pending.origin}" }
+                    } else {
+                        p { class: "permission-eyebrow", "{action_eyebrow}" }
+                        h2 { class: "permission-request-title", "{pending.title}" }
+                        p { class: "lede permission-lede-compact", style: "margin-bottom: 0;",
+                            strong { class: "permission-origin", "{pending.app_name}" }
+                            " {action_verb}."
+                        }
+                    }
                 }
             }
             if is_connect {
-                p { class: "lede permission-lede-compact", "Wants to connect to your wallet" }
+                p { class: "lede permission-lede-compact",
+                    "Wants to connect to your wallet"
+                    if let Some(ref url) = home {
+                        " · "
+                        button {
+                            r#type: "button",
+                            class: "link-btn",
+                            onclick: {
+                                let target = url.clone();
+                                move |_| {
+                                    let _ = crate::state::open_external_url(&target);
+                                }
+                            },
+                            "Visit site"
+                        }
+                    }
+                }
                 ConnectScopesList {}
                 GrantDurationPicker {
                     pending_id: pending.id,
-                    grant_duration: duration.read().clone(),
+                    grant_duration: draft.grant_duration.clone(),
                     on_change: move |next: String| {
-                        duration.set(next.clone());
+                        draft_sig.write().grant_duration = next.clone();
                         if let Some(cb) = on_duration_change {
                             cb.call(next);
                         }
@@ -799,9 +1063,9 @@ pub fn PermissionRequestPanel(
                     max_usd: draft.max_usd.clone(),
                     window_hours: draft.window_hours.clone(),
                     monthly_cap: pending.monthly_cap.clone(),
-                    on_enabled_change: move |v| auto_pay.write().enabled = v,
-                    on_max_usd_change: move |v| auto_pay.write().max_usd = v,
-                    on_window_hours_change: move |v| auto_pay.write().window_hours = v,
+                    on_enabled_change: move |v| draft_sig.write().enabled = v,
+                    on_max_usd_change: move |v| draft_sig.write().max_usd = v,
+                    on_window_hours_change: move |v| draft_sig.write().window_hours = v,
                 }
                 p { class: "permission-note",
                     "{connect_permission_note(pending.monthly_cap.as_ref(), draft.enabled)}"
@@ -816,22 +1080,32 @@ pub fn PermissionRequestPanel(
                         preview_kind: pending.preview_kind.clone(),
                     }
                 }
-                if let Some(amt) = pending.amount_primary.as_ref() {
+                if let Some(amt) = primary_amt {
                     div { class: "action-amount",
                         span { "Amount" }
                         strong { "{amt}" }
-                        if let Some(sec) = pending.amount_secondary.as_ref() {
+                        if let Some(sec) = pending.amount_secondary.as_ref().filter(|_| pending.amount_primary.as_deref().is_some_and(|p| !p.is_empty() && p != "—")) {
                             em { class: "action-amount-bsv", "{sec}" }
+                        } else if pending.amount_primary.is_none() {
+                            if let Some(note) = pending.amount_note.as_ref() {
+                                em { class: "action-amount-bsv", "{note}" }
+                            }
                         }
                     }
                 }
                 if show_accept_incoming {
                     div { class: "auto-pay", "data-aeon-part": "accept-incoming",
-                        label { class: "auto-pay-toggle",
+                        div {
+                            class: "auto-pay-toggle",
+                            role: "checkbox",
+                            aria_checked: if draft.accept_incoming { "true" } else { "false" },
+                            onclick: move |_| {
+                                let cur = draft_sig.peek().accept_incoming;
+                                draft_sig.write().accept_incoming = !cur;
+                            },
                             input {
                                 r#type: "checkbox",
-                                checked: *accept_incoming.read(),
-                                onchange: move |e| accept_incoming.set(e.checked()),
+                                checked: draft.accept_incoming,
                             }
                             span { "Accept funds automatically from " strong { "{pending.app_name}" } }
                         }
@@ -839,7 +1113,13 @@ pub fn PermissionRequestPanel(
                 }
                 dl { class: "permission-meta",
                     div { dt { "What for" } dd { "{pending.summary}" } }
-                    for line in pending.details.iter().take(4) {
+                    if pending.title == "Mint token" {
+                        div {
+                            dt { "Extra transaction" }
+                            dd { "A 2-sat Sigma signing anchor, sent with the mint, and its network fee" }
+                        }
+                    }
+                    for line in pending.details.iter().take(detail_limit) {
                         div { key: "{line}", dt { "Detail" } dd { "{line}" } }
                     }
                 }
@@ -852,10 +1132,92 @@ pub fn PermissionRequestPanel(
                         enabled: draft.enabled,
                         max_usd: draft.max_usd.clone(),
                         window_hours: draft.window_hours.clone(),
-                        on_enabled_change: move |v| auto_pay.write().enabled = v,
-                        on_max_usd_change: move |v| auto_pay.write().max_usd = v,
-                        on_window_hours_change: move |v| auto_pay.write().window_hours = v,
+                        on_enabled_change: move |v| draft_sig.write().enabled = v,
+                        on_max_usd_change: move |v| draft_sig.write().max_usd = v,
+                        on_window_hours_change: move |v| draft_sig.write().window_hours = v,
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Compact/mobile bottom nav Deny / Approve footer (1:1 with `WalletNav.tsx` `mobileInlinePermission` + `WalletActionBar.tsx`).
+#[component]
+pub fn CompactPermissionNavFooter(
+    modal: crate::brc100_native::PendingPermissionModal,
+    signing_gated: bool,
+    #[props(default)] toast: Option<Signal<Option<crate::machines::ToastNotice>>>,
+    #[props(default)] nav_dock: Option<Signal<Option<PermissionNavDockState>>>,
+    #[props(default)] nav_trigger: Option<Signal<Option<(u64, bool)>>>,
+) -> Element {
+    let (is_connect, view) = match modal {
+        crate::brc100_native::PendingPermissionModal::Connect(v) => (true, v),
+        crate::brc100_native::PendingPermissionModal::Action(v) => (false, v),
+    };
+    let request_id = view.id;
+    let gated = !is_connect && view.signing_required && signing_gated;
+    let origin = view.origin.clone();
+    let app_name = view.app_name.clone();
+    let title = view.title.clone();
+    let dock = nav_dock
+        .and_then(|s| s.read().clone())
+        .filter(|d| d.request_id == request_id);
+    let primary_disabled = dock.as_ref().map(|d| d.primary_disabled).unwrap_or(gated);
+    let secondary_disabled = dock.as_ref().map(|d| d.secondary_disabled).unwrap_or(false);
+    let primary_label = dock
+        .as_ref()
+        .map(|d| d.primary_label.clone())
+        .unwrap_or_else(|| if gated { "Review pending".into() } else { "Approve".into() });
+    let secondary_label = dock
+        .as_ref()
+        .map(|d| d.secondary_label.clone())
+        .unwrap_or_else(|| "Deny".into());
+    // Match TS WalletActionBar: Cancel/Deny (danger secondaries) never rest selected.
+    let cta_attr = if primary_disabled { None } else { Some("primary") };
+    rsx! {
+        footer {
+            class: "wallet-action-bar wallet-action-bar--nav",
+            role: "group",
+            aria_label: "Permission decision",
+            "data-cta": cta_attr,
+            span { class: "wallet-action-slot wallet-action-slot--neutral",
+                button {
+                    r#type: "button",
+                    class: "wallet-nav-tab wallet-nav-tab-danger",
+                    disabled: secondary_disabled,
+                    onclick: move |_| {
+                        if secondary_disabled { return; }
+                        if let Some(mut trig) = nav_trigger {
+                            trig.set(Some((request_id, false)));
+                        } else {
+                            let _ = crate::brc100_native::resolve_pending_permission(request_id, false);
+                        }
+                    },
+                    span { class: "wallet-nav-tab-icon", CloseIcon { size: 18 } }
+                    span { class: "wallet-nav-tab-label", "{secondary_label}" }
+                    span { class: "wallet-nav-tab-label-short", "{secondary_label}" }
+                }
+            }
+            span {
+                class: if primary_disabled { "wallet-action-slot wallet-action-slot--neutral" } else { "wallet-action-slot wallet-action-slot--primary" },
+                "data-highlighted": if !primary_disabled { Some("") } else { None },
+                button {
+                    r#type: "button",
+                    class: "wallet-nav-tab wallet-nav-tab-accept",
+                    disabled: primary_disabled,
+                    "data-selected": if !primary_disabled { Some("") } else { None },
+                    onclick: move |_| {
+                        if primary_disabled { return; }
+                        if let Some(mut trig) = nav_trigger {
+                            trig.set(Some((request_id, true)));
+                        } else {
+                            let _ = resolve_permission_allow(request_id, is_connect, &origin, &app_name, &title, None, toast);
+                        }
+                    },
+                    span { class: "wallet-nav-tab-icon", CheckIcon { size: 18 } }
+                    span { class: "wallet-nav-tab-label", "{primary_label}" }
+                    span { class: "wallet-nav-tab-label-short", "{primary_label}" }
                 }
             }
         }
@@ -925,6 +1287,7 @@ pub fn ActionPermissionDialog(
                             pending: p,
                             placement: "inline".to_string(),
                             signing_gated,
+                            secondary_label: Some("Cancel".to_string()),
                             on_allow,
                             on_deny,
                         }
@@ -936,32 +1299,34 @@ pub fn ActionPermissionDialog(
 }
 
 /// Isolated permission modal host so BRC-100 approval prompts never re-render `HandCashApp` root.
+/// Mirrors `src/App.tsx`: modal dialogs are only shown when the wallet is locked;
+/// when unlocked, desktop renders inline in `DashboardSideColumn` and compact/mobile renders inline in `Dashboard`.
 #[component]
-pub fn PermissionModalHost() -> Element {
-    let mut perm_rev = use_signal(|| 0u64);
-    use_future(move || async move {
-        let mut updates = crate::brc100_native::subscribe_permissions();
-        while updates.changed().await.is_ok() {
-            let next = perm_rev.peek().wrapping_add(1);
-            perm_rev.set(next);
-        }
-    });
-    let _ = perm_rev.read();
-    let pending_perm = crate::brc100_native::current_pending_permission();
+pub fn PermissionModalHost(
+    #[props(default = false)] wallet_unlocked: bool,
+    #[props(default)] toast: Option<Signal<Option<crate::machines::ToastNotice>>>,
+) -> Element {
+    let pending_perm = use_pending_permission();
+    if wallet_unlocked {
+        return rsx! {};
+    }
     let signing_enabled = crate::native_services::is_native_signing_enabled();
     rsx! {
         if let Some(modal) = pending_perm {
             match modal {
                 crate::brc100_native::PendingPermissionModal::Connect(view) => {
                     let request_id = view.id;
+                    let origin = view.origin.clone();
+                    let app_name = view.app_name.clone();
+                    let title = view.title.clone();
                     rsx! {
                         ConnectPermissionDialog {
                             pending: Some(view),
                             on_duration_change: Some(EventHandler::new(move |dur| {
                                 crate::brc100_native::set_pending_grant_duration(request_id, dur);
                             })),
-                            on_allow: Some(Callback::new(move |_| {
-                                crate::brc100_native::resolve_pending_permission(request_id, true)
+                            on_allow: Some(Callback::new(move |choice| {
+                                resolve_permission_allow(request_id, true, &origin, &app_name, &title, choice, toast)
                             })),
                             on_deny: Some(Callback::new(move |_| {
                                 crate::brc100_native::resolve_pending_permission(request_id, false)
@@ -971,12 +1336,15 @@ pub fn PermissionModalHost() -> Element {
                 }
                 crate::brc100_native::PendingPermissionModal::Action(view) => {
                     let request_id = view.id;
+                    let origin = view.origin.clone();
+                    let app_name = view.app_name.clone();
+                    let title = view.title.clone();
                     rsx! {
                         ActionPermissionDialog {
                             pending: Some(view),
                             signing_gated: !signing_enabled,
-                            on_allow: Some(Callback::new(move |_| {
-                                crate::brc100_native::resolve_pending_permission(request_id, true)
+                            on_allow: Some(Callback::new(move |choice| {
+                                resolve_permission_allow(request_id, false, &origin, &app_name, &title, choice, toast)
                             })),
                             on_deny: Some(Callback::new(move |_| {
                                 crate::brc100_native::resolve_pending_permission(request_id, false)
@@ -1018,5 +1386,187 @@ mod tests {
         let note_cap = connect_permission_note(Some(&cap), true);
         assert!(note_cap.contains("Up to $5/month"));
         assert!(note_cap.contains("monthly cap"));
+    }
+
+    #[test]
+    fn human_action_copy_and_homepage_match_ts() {
+        assert_eq!(human_action_copy("walletPayment", None), ("Payment", "needs your approval to pay"));
+        assert_eq!(human_action_copy("createAction", Some("Pay app")), ("Payment request", "wants to make a payment"));
+        assert_eq!(human_action_copy("createAction", Some("Send item")), ("Item transfer", "wants to send or release a collectable"));
+        assert_eq!(human_action_copy("createAction", Some("Mint token")), ("Identity mint", "wants to mint a token backed by your identity"));
+        assert_eq!(human_action_copy("createSignature", Some("Prove wallet identity")), ("Identity proof", "wants proof that this wallet approved its challenge"));
+        assert_eq!(human_action_copy("internalizeAction", Some("Accept incoming funds")), ("Incoming funds", "wants to add funds to your wallet"));
+        assert_eq!(app_homepage("https://market.handcash.io"), Some("https://market.handcash.io".to_string()));
+        assert_eq!(app_homepage("app://local"), None);
+    }
+
+    #[test]
+    fn ssr_permission_request_panel_and_modal_host_parity() {
+        fn scene() -> Element {
+            let connect = PendingPromptView {
+                id: 1,
+                kind: "connect".into(),
+                origin: "https://market.handcash.io".into(),
+                app_name: "HandCash Market".into(),
+                method: "waitForAuthentication".into(),
+                title: "Connect".into(),
+                summary: "Connect wallet".into(),
+                details: vec![],
+                grant_duration: "month".into(),
+                amount_primary: None,
+                amount_secondary: None,
+                amount_label: None,
+                amount_note: None,
+                item_outpoint: None,
+                token_id: None,
+                item_name: None,
+                item_image_url: None,
+                preview_kind: None,
+                monthly_cap: None,
+                signing_required: false,
+            };
+            let mint = PendingPromptView {
+                id: 2,
+                kind: "action".into(),
+                origin: "https://market.handcash.io".into(),
+                app_name: "HandCash Market".into(),
+                method: "createAction".into(),
+                title: "Mint token".into(),
+                summary: "Mint identity token".into(),
+                details: vec!["d1".into(), "d2".into(), "d3".into()],
+                grant_duration: "session".into(),
+                amount_primary: None,
+                amount_secondary: None,
+                amount_label: Some("100 sats".into()),
+                amount_note: Some("plus fee".into()),
+                item_outpoint: None,
+                token_id: None,
+                item_name: None,
+                item_image_url: None,
+                preview_kind: None,
+                monthly_cap: None,
+                signing_required: true,
+            };
+            rsx! {
+                div {
+                    PermissionRequestPanel { pending: connect, placement: "inline".to_string(), signing_gated: false }
+                    PermissionRequestPanel { pending: mint, placement: "inline".to_string(), signing_gated: true }
+                    PermissionModalHost { wallet_unlocked: true }
+                }
+            }
+        }
+        let html = dioxus_ssr::render_element(scene());
+        assert!(html.contains("Visit site"), "connect prompt should render Visit site link");
+        assert!(html.contains("Identity mint"), "action prompt should render human_action_copy eyebrow");
+        assert!(html.contains("wants to mint a token backed by your identity"), "action prompt should render human_action_copy verb");
+        assert!(html.contains("Extra transaction"), "Mint token should render Extra transaction row");
+        assert!(html.contains("100 sats"), "action prompt should fall back to amount_label");
+        assert!(html.contains("plus fee"), "action prompt should render amount_note when amount_primary is None");
+        assert!(html.contains("Review pending"), "gated signing action should show Review pending");
+        assert!(!html.to_ascii_lowercase().contains("autofocus"), "approval UI must never set autofocus on decision buttons");
+        assert_eq!(DEFAULT_AUTO_PAY_MAX_USD, 10.0, "default auto-pay max USD must match TS ($10)");
+    }
+
+    #[test]
+    fn ssr_compact_nav_footer_cta_and_icons_match_ts() {
+        fn scene() -> Element {
+            let connect = crate::brc100_native::PendingPermissionModal::Connect(PendingPromptView {
+                id: 10,
+                kind: "connect".into(),
+                origin: "https://market.handcash.io".into(),
+                app_name: "HandCash Market".into(),
+                method: "waitForAuthentication".into(),
+                title: "Connect".into(),
+                summary: "Connect".into(),
+                details: vec![],
+                grant_duration: "month".into(),
+                amount_primary: None,
+                amount_secondary: None,
+                amount_label: None,
+                amount_note: None,
+                item_outpoint: None,
+                token_id: None,
+                item_name: None,
+                item_image_url: None,
+                preview_kind: None,
+                monthly_cap: None,
+                signing_required: false,
+            });
+            let gated = crate::brc100_native::PendingPermissionModal::Action(PendingPromptView {
+                id: 11,
+                kind: "action".into(),
+                origin: "https://studio.handcash.io".into(),
+                app_name: "HandCash Studio".into(),
+                method: "createAction".into(),
+                title: "Mint token".into(),
+                summary: "Mint".into(),
+                details: vec![],
+                grant_duration: "session".into(),
+                amount_primary: None,
+                amount_secondary: None,
+                amount_label: None,
+                amount_note: None,
+                item_outpoint: None,
+                token_id: None,
+                item_name: None,
+                item_image_url: None,
+                preview_kind: None,
+                monthly_cap: None,
+                signing_required: true,
+            });
+            rsx! {
+                div {
+                    section { id: "connect-footer", CompactPermissionNavFooter { modal: connect, signing_gated: false } }
+                    section { id: "gated-footer", CompactPermissionNavFooter { modal: gated, signing_gated: true } }
+                }
+            }
+        }
+        let html = dioxus_ssr::render_element(scene());
+        assert!(html.contains("wallet-nav-tab-icon"), "compact nav footer must wrap icons in .wallet-nav-tab-icon");
+        assert!(html.contains("data-cta=\"primary\""), "enabled connect footer must set data-cta=primary");
+        assert!(!html.contains("data-cta=\"danger\""), "gated footer must never rest with Deny selected (data-cta=danger)");
+        assert!(!html.to_ascii_lowercase().contains("autofocus"), "compact nav footer must never set autofocus");
+    }
+
+    #[test]
+    fn ssr_identity_publish_review_stages_and_error_alert() {
+        fn scene() -> Element {
+            let plan = IdentityPublishPlanView {
+                kind: "publish".into(),
+                name: "Alice Builder".into(),
+                fee_sats: 42,
+                max_fee_sats: 100,
+                image_summary: "New · 12.0 KB image/png".into(),
+                signing_key_label: "identity-0 · 02abcd…1234".into(),
+                retired_key_label: None,
+                tx_summaries: vec![("Profile record".into(), "120 B · 0-sat data".into())],
+            };
+            rsx! {
+                div {
+                    IdentityPublishReview { stage: Some("quoting".into()), signing_gated: false }
+                    IdentityPublishReview { stage: Some("publishing".into()), plan: Some(plan.clone()), signing_gated: false }
+                    IdentityPublishReview { stage: Some("refused".into()), error: Some("Insufficient balance for BAP publish".into()), signing_gated: false }
+                }
+            }
+        }
+        let html = dioxus_ssr::render_element(scene());
+        assert!(html.contains("Preparing…"), "quoting stage should show Preparing…");
+        assert!(html.contains("Signing…"), "publishing stage should show Signing…");
+        assert!(html.contains("Insufficient balance for BAP publish"), "refused stage should render error alert");
+        assert!(html.contains("Back"), "refused stage should render Back button");
+    }
+
+    #[test]
+    fn auto_pay_settings_round_trip_in_durable_store() {
+        let tmp = std::env::temp_dir().join(format!("hc-autopay-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let svc = crate::state::AppServices::open_in(tmp.clone(), false).expect("open services");
+        assert!(svc.get_auto_pay_settings("https://market.handcash.io").is_none());
+        svc.set_auto_pay_settings("https://market.handcash.io", true, 12.5, 48).expect("save auto-pay");
+        let loaded = svc.get_auto_pay_settings("https://market.handcash.io/checkout").expect("load auto-pay");
+        assert!(loaded.enabled);
+        assert!((loaded.max_usd - 12.5).abs() < 1e-6);
+        assert_eq!(loaded.window_hours, 48);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

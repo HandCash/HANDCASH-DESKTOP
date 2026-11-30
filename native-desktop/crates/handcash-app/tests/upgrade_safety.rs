@@ -199,3 +199,40 @@ fn orphaned_toolbox_sqlite_blocks_create_and_boots_recovery_only() {
     assert!(!html.contains("Create new wallet"));
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn orphaned_electron_indexeddb_localstorage_and_vault_backup_block_create() {
+    for (label, setup) in [
+        ("indexeddb-only", (|d: &Path| {
+            let idb = d.join("IndexedDB/http_localhost_5173.indexeddb.leveldb");
+            fs::create_dir_all(&idb).unwrap();
+            fs::write(idb.join("000003.log"), b"toolbox-idb").unwrap();
+        }) as fn(&Path)),
+        ("localstorage-only", (|d: &Path| {
+            let ls = d.join("Local Storage/leveldb");
+            fs::create_dir_all(&ls).unwrap();
+            fs::write(ls.join("000003.log"), b"ls-prefs").unwrap();
+        }) as fn(&Path)),
+        ("vault-backup-only", (|d: &Path| {
+            let dur = d.join("durable");
+            fs::create_dir_all(&dur).unwrap();
+            fs::write(dur.join("handcash.brc100.vault.backup.v1"), b"{\"identityKey\":\"03abc\"}").unwrap();
+        }) as fn(&Path)),
+    ] {
+        let dir = temp_root(label);
+        setup(&dir);
+        let before = hash_tree(&dir);
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        assert!(svc.has_orphaned_wallet_data(), "{label} must be detected as orphaned wallet data");
+        assert!(svc.create_vault("newuser", "password12345", "main").is_err(), "{label} must block create_vault");
+        let html = render_ssr(Arc::clone(&svc));
+        assert!(html.contains("data-aeon-state=\"recovery-only\""), "{label} expected recovery-only UI: {html}");
+        assert!(!html.contains("Create new wallet"), "{label} must hide Create new wallet");
+        // All existing TS beta files remain untouched (only logs/durable dirs may be created alongside).
+        let after = hash_tree(&dir);
+        for (rel, digest) in &before {
+            assert_eq!(after.get(rel), Some(digest), "{label} modified {rel:?}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+}

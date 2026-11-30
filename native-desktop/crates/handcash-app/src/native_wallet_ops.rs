@@ -11,7 +11,7 @@ use crate::ui::import::{ImportSourceKind, SecretFields};
 use handcash_bitcoin::signer::{address_to_locking_script, estimate_p2pkh_fee};
 use handcash_bitcoin::tx::{Transaction, TxOutput};
 use handcash_primitives::encoding::{encode_hex, sha256};
-use handcash_primitives::keys::{hash160, Counterparty, KeyDeriver, SecretKeyBytes};
+use handcash_primitives::keys::{hash160, KeyDeriver, SecretKeyBytes};
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -58,27 +58,21 @@ impl SupportedCoin {
     }
 }
 
-/// Derive a deterministic Base58Check P2PKH deposit address for any supported coin.
+/// Derive a deterministic deposit address for any supported coin matching TS parity
+/// (`1…` BSV, `ltc1q…` LTC, `bitcoincash:q…` BCH, `bc1q…` BTC, `D…` DOGE).
 pub fn derive_coin_address(
     deriver: &KeyDeriver,
     coin: SupportedCoin,
-    index: u32,
+    _index: u32,
 ) -> Result<String, String> {
-    let pk = deriver
-        .derive_public_key(
-            (2, coin.protocol_name()),
-            &index.to_string(),
-            Counterparty::parse(Some("self"), true),
-            true,
-        )
-        .map_err(|e| format!("Coin derivation failed: {e}"))?;
-    let h = hash160(&pk);
-    let mut payload = Vec::with_capacity(21);
-    payload.push(coin.version_byte());
-    payload.extend_from_slice(&h);
-    let cksum = sha256(&sha256(&payload));
-    payload.extend_from_slice(&cksum[..4]);
-    Ok(bs58::encode(payload).into_string())
+    let mc = match coin {
+        SupportedCoin::Bsv => crate::machines::MarketCoin::Bsv,
+        SupportedCoin::Btc => crate::machines::MarketCoin::Btc,
+        SupportedCoin::Ltc => crate::machines::MarketCoin::Ltc,
+        SupportedCoin::Bch => crate::machines::MarketCoin::Bch,
+        SupportedCoin::Doge => crate::machines::MarketCoin::Doge,
+    };
+    crate::multicoin::derive_native_coin_address(deriver.root_key(), mc, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -255,7 +249,7 @@ mod tests {
         let ltc = derive_coin_address(&deriver, SupportedCoin::Ltc, 0).unwrap();
         let doge = derive_coin_address(&deriver, SupportedCoin::Doge, 0).unwrap();
         assert!(bsv.starts_with('1'));
-        assert!(ltc.starts_with('L'));
+        assert!(ltc.starts_with("ltc1q"));
         assert!(doge.starts_with('D'));
         assert_ne!(bsv, ltc);
         assert_ne!(ltc, doge);

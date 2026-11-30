@@ -5,13 +5,38 @@
 //! - `src/components/CoinDepositProgress.tsx`
 //! - `src/components/CoinDepositDetails.tsx`
 //! - `src/components/NetworkPicker.tsx`
-//! - `src/components/SwapOffersPanel.tsx`
+//! - `src/components/SwapPanel.tsx` (wired to `handcash_machines::swap::SwapMachine`)
+//! - `src/components/SwapOffersPanel.tsx` (wired to `handcash_machines::swap_offers::SwapOffersMachine`)
 //! - `src/components/SwapDetailPanel.tsx`
 
 use crate::icons::{CheckIcon, CoinGlyphIcon, FriendsIcon, SwapIcon, TickerCoinMark};
+use crate::machines::{FiatCode, MarketCoin, NavChild, ToastNotice};
+use crate::multicoin::{coin_picker_detail, format_coin_units, parse_coin_decimal};
+use crate::state::{
+    format_coin_short, now_ms, AcceptedCoins, AppServices, FxRates, WalletSnapshot,
+};
+use crate::swap_service::{
+    browse_swap_offer_book, cancel_swap_offer, create_exolix_exchange, draft_offer_at_market,
+    fetch_exolix_quote, parse_swap_asset, publish_swap_offer, route_swap, swap_record_status_label,
+    swap_record_tone, units_to_decimal, ExolixRefusal, RankedSwapRoute, SwapRecord,
+    MAKER_FUND_WITHIN_S, MAKER_LOCK_S, TAKER_LOCK_S,
+};
 use crate::ui::EmptyState;
+use aeon_dioxus::{use_aeon_machine, use_aeon_machine_with};
 use aeon_ui::{button, select, status_banner};
 use dioxus::prelude::*;
+use handcash_machines::bnt_holdings::{CacheState, CacheView};
+use handcash_machines::swap::{
+    PublishedSwapOffer, SwapEvent, SwapMachine, SwapQuote, SwapQuoteResult, SwapRefusal,
+    SwapRequest, SwapRoute, SwapStart, SwapState,
+};
+use handcash_machines::swap_offers::{
+    OfferBookPage as MachineOfferBookPage, SignedSwapOffer as MachineSignedOffer,
+    SwapAsset as MachineSwapAsset, SwapOffersEvent, SwapOffersInput, SwapOffersMachine,
+    SwapOffersState,
+};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub fn swap_asset_ticker(asset: &str) -> &'static str {
     match asset {
@@ -19,6 +44,7 @@ pub fn swap_asset_ticker(asset: &str) -> &'static str {
         "ltc" => "LTC",
         "bch" => "BCH",
         "btc" => "BTC",
+        "doge" => "DOGE",
         "arc-usd" | "usdc" => "USDC",
         _ => "COIN",
     }
@@ -30,7 +56,8 @@ pub fn swap_asset_label(asset: &str) -> &'static str {
         "ltc" => "Litecoin",
         "bch" => "Bitcoin Cash",
         "btc" => "Bitcoin",
-        "arc-usd" | "usdc" => "Arc USD",
+        "doge" => "Dogecoin",
+        "arc-usd" | "usdc" => "USDC",
         _ => "Coin",
     }
 }
@@ -42,6 +69,28 @@ pub fn swap_tone_label(tone: &str) -> &'static str {
         "refunded" => "Refunded",
         "stopped" | "failed" => "Stopped",
         _ => "Pending",
+    }
+}
+
+fn coin_to_machine_asset(coin: MarketCoin) -> MachineSwapAsset {
+    match coin {
+        MarketCoin::Bsv => MachineSwapAsset::Bsv,
+        MarketCoin::Ltc => MachineSwapAsset::Ltc,
+        MarketCoin::Bch => MachineSwapAsset::Bch,
+        MarketCoin::Btc => MachineSwapAsset::Btc,
+        MarketCoin::Doge => MachineSwapAsset::Doge,
+        MarketCoin::ArcUsd => MachineSwapAsset::ArcUsd,
+    }
+}
+
+fn machine_asset_to_coin(asset: MachineSwapAsset) -> MarketCoin {
+    match asset {
+        MachineSwapAsset::Bsv => MarketCoin::Bsv,
+        MachineSwapAsset::Ltc => MarketCoin::Ltc,
+        MachineSwapAsset::Bch => MarketCoin::Bch,
+        MachineSwapAsset::Btc => MarketCoin::Btc,
+        MachineSwapAsset::Doge => MarketCoin::Doge,
+        MachineSwapAsset::ArcUsd => MarketCoin::ArcUsd,
     }
 }
 
@@ -306,12 +355,26 @@ pub struct NetworkAssetOption {
     pub disabled: bool,
 }
 
+/// All 6 native coins enabled (matching `NETWORK_OPTIONS` in `src/components/NetworkPicker.tsx`).
 pub fn default_network_options() -> Vec<NetworkAssetOption> {
-    vec![
-        NetworkAssetOption { value: "bsv".into(), name: "Bitcoin SV".into(), sym: "BSV".into(), detail: None, disabled: false },
-        NetworkAssetOption { value: "ltc".into(), name: "Litecoin".into(), sym: "LTC".into(), detail: Some("Multi-chain pending".into()), disabled: true },
-        NetworkAssetOption { value: "bch".into(), name: "Bitcoin Cash".into(), sym: "BCH".into(), detail: Some("Multi-chain pending".into()), disabled: true },
-    ]
+    network_options_for(AcceptedCoins::All)
+}
+
+pub fn network_options_for(accepted: AcceptedCoins) -> Vec<NetworkAssetOption> {
+    let coins: &[MarketCoin] = match accepted {
+        AcceptedCoins::All => &MarketCoin::ALL,
+        AcceptedCoins::Bitcoin => &[MarketCoin::Bsv],
+    };
+    coins
+        .iter()
+        .map(|&c| NetworkAssetOption {
+            value: c.as_str().to_string(),
+            name: c.name().to_string(),
+            sym: c.code().to_string(),
+            detail: Some(coin_picker_detail(c)),
+            disabled: false,
+        })
+        .collect()
 }
 
 /// 1:1 port of `src/components/NetworkPicker.tsx`.
@@ -356,7 +419,829 @@ pub fn NetworkPicker(
     }
 }
 
-/// Direct swap offer row for `SwapOffersPanel`.
+// ---------------------------------------------------------------------------
+// Full SwapPanel (`src/components/SwapPanel.tsx` wired to `SwapMachine`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct SwapFormDraft {
+    from: MarketCoin,
+    to: MarketCoin,
+    amount: String,
+    ranked_routes: Vec<RankedSwapRoute>,
+}
+
+impl Default for SwapFormDraft {
+    fn default() -> Self {
+        Self {
+            from: MarketCoin::Bsv,
+            to: MarketCoin::Ltc,
+            amount: String::new(),
+            ranked_routes: Vec::new(),
+        }
+    }
+}
+
+fn held_for_coin(snap: &WalletSnapshot, coin: MarketCoin) -> u64 {
+    if coin == MarketCoin::Bsv {
+        snap.balance.spendable_sats
+    } else {
+        snap.held_coins.units(coin).unwrap_or(0)
+    }
+}
+
+fn rate_text(from: MarketCoin, to: MarketCoin, pay: u128, receive: u128) -> String {
+    if pay == 0 {
+        return String::new();
+    }
+    let pf = (pay as f64) / 10f64.powi(from.decimals() as i32);
+    let rf = (receive as f64) / 10f64.powi(to.decimals() as i32);
+    if pf <= 0.0 {
+        return String::new();
+    }
+    let rate = rf / pf;
+    let fmt = if rate >= 100.0 {
+        format!("{rate:.2}")
+    } else if rate >= 1.0 {
+        format!("{rate:.4}")
+    } else {
+        format!("{rate:.6}")
+    };
+    format!("1 {} = {} {}", from.code(), fmt, to.code())
+}
+
+/// 1:1 port of `src/components/SwapPanel.tsx` wired directly to `handcash_machines::swap::SwapMachine`.
+#[component]
+pub fn SwapPanel(
+    snap: WalletSnapshot,
+    #[props(default = MarketCoin::Bsv)] initial_from: MarketCoin,
+    #[props(default = FiatCode::Usd)] fiat_code: FiatCode,
+    #[props(default)] fx_rates: FxRates,
+    mut nav_child: Signal<Option<NavChild>>,
+    mut toast: Signal<Option<ToastNotice>>,
+) -> Element {
+    let services = use_context::<Arc<AppServices>>();
+    let swap_chart = use_aeon_machine::<SwapMachine>();
+    let mut draft = use_signal(move || {
+        let from = initial_from;
+        let to = if from == MarketCoin::Bsv {
+            MarketCoin::Ltc
+        } else {
+            MarketCoin::Bsv
+        };
+        SwapFormDraft {
+            from,
+            to,
+            amount: String::new(),
+            ranked_routes: Vec::new(),
+        }
+    });
+
+    let state = swap_chart.state();
+    let ctx = swap_chart.context();
+    let state_attr = swap_chart.state_attr();
+    let d = draft.read().clone();
+    let from = d.from;
+    let to = d.to;
+    let amount = d.amount.clone();
+    let pay_units = parse_coin_decimal(from, &amount).unwrap_or(0) as u128;
+    let held_from = held_for_coin(&snap, from) as u128;
+    let held_to = held_for_coin(&snap, to) as u128;
+    let over_balance = pay_units > 0 && pay_units > held_from;
+
+    let pay_fiat = if pay_units > 0 {
+        fx_rates.format_coin_fiat(from, pay_units as u64, fiat_code)
+    } else {
+        None
+    };
+
+    let chosen_machine_route = ctx.route().cloned();
+    let chosen_ranked = d.ranked_routes.get(ctx.picked).cloned();
+    let get_fiat = chosen_machine_route
+        .as_ref()
+        .and_then(|r| fx_rates.format_coin_fiat(to, r.receive as u64, fiat_code));
+
+    let offer_draft = if state == SwapState::Refused && pay_units > 0 && !over_balance {
+        draft_offer_at_market(
+            from,
+            to,
+            pay_units,
+            Some(held_from),
+            false,
+            fx_rates.coin_price_usd(from),
+            fx_rates.coin_price_usd(to),
+        )
+        .ok()
+    } else {
+        None
+    };
+
+    let recent_records = services.list_swap_records();
+
+    let coin_options = |is_from: bool| -> Vec<NetworkAssetOption> {
+        MarketCoin::ALL
+            .iter()
+            .map(|&c| {
+                let u = held_for_coin(&snap, c);
+                let detail = if is_from {
+                    Some(if u > 0 {
+                        format!("{} {}", format_coin_short(u, c.decimals()), c.code())
+                    } else {
+                        "0".to_string()
+                    })
+                } else {
+                    None
+                };
+                NetworkAssetOption {
+                    value: c.as_str().to_string(),
+                    name: c.name().to_string(),
+                    sym: c.code().to_string(),
+                    detail,
+                    disabled: false,
+                }
+            })
+            .collect()
+    };
+
+    let trigger_quote = {
+        let svc_q = Arc::clone(&services);
+        move |q_from: MarketCoin, q_to: MarketCoin, q_pay: u128| {
+            if q_pay == 0 || q_from == q_to {
+                return;
+            }
+            swap_chart.send(SwapEvent::Quote {
+                request: SwapRequest {
+                    from: q_from.as_str().to_string(),
+                    to: q_to.as_str().to_string(),
+                    pay: q_pay,
+                },
+            });
+            let svc = Arc::clone(&svc_q);
+            spawn(async move {
+                let now = now_ms();
+                let self_ik = svc
+                    .current_session_summary()
+                    .map(|s| s.identity_key.to_ascii_lowercase());
+                let res = svc
+                    .engine
+                    .runtime_handle()
+                    .spawn(async move {
+                        let (book_res, exo_res) = tokio::join!(
+                            browse_swap_offer_book(Some(q_to), Some(q_from), now),
+                            fetch_exolix_quote(q_from, q_to, q_pay, now)
+                        );
+                        let book = book_res.unwrap_or_default();
+                        let (exo_quote, exo_refusal) = match exo_res {
+                            Ok(q) => (Some(q), None),
+                            Err(r) => (None, Some(r)),
+                        };
+                        let ranked = route_swap(
+                            q_from,
+                            q_to,
+                            q_pay,
+                            &book.offers,
+                            exo_quote.as_ref(),
+                            now,
+                            self_ik.as_deref(),
+                            &book.filled,
+                        );
+                        (ranked, exo_refusal)
+                    })
+                    .await;
+                match res {
+                    Ok((ranked, exo_refusal)) => {
+                        if ranked.is_empty() {
+                            let detail = match exo_refusal {
+                                Some(ExolixRefusal::BelowMin { min }) => Some(format!(
+                                    "Minimum for instant swap is {} {}.",
+                                    units_to_decimal(q_from, min),
+                                    q_from.code()
+                                )),
+                                Some(ExolixRefusal::AboveMax { max }) => Some(format!(
+                                    "Maximum for instant swap is {} {}.",
+                                    units_to_decimal(q_from, max),
+                                    q_from.code()
+                                )),
+                                Some(ExolixRefusal::Unavailable { detail }) => Some(detail),
+                                None => Some("No route available for this pair and amount.".into()),
+                            };
+                            draft.write().ranked_routes.clear();
+                            swap_chart.send(SwapEvent::QuoteDone {
+                                result: SwapQuoteResult::Refused {
+                                    refusal: SwapRefusal::NoRoute { detail },
+                                },
+                            });
+                        } else {
+                            let routes: Vec<SwapRoute> = ranked
+                                .iter()
+                                .map(|r| SwapRoute {
+                                    kind: r.kind().to_string(),
+                                    label: r.label(),
+                                    receive: r.receive(),
+                                })
+                                .collect();
+                            draft.write().ranked_routes = ranked;
+                            swap_chart.send(SwapEvent::QuoteDone {
+                                result: SwapQuoteResult::Ok {
+                                    quote: SwapQuote { routes },
+                                },
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        swap_chart.send(SwapEvent::QuoteError {
+                            detail: format!("Quote task failed: {e}"),
+                        });
+                    }
+                }
+            });
+        }
+    };
+
+    let view = match state {
+        SwapState::Reviewing | SwapState::Swapping => "review",
+        SwapState::Offering | SwapState::Publishing => "offer",
+        SwapState::Published | SwapState::Done | SwapState::Failed => "result",
+        _ => "form",
+    };
+
+    rsx! {
+        div {
+            class: "nav-child-panel",
+            "data-aeon-scope": "swap",
+            "data-aeon-state": "{state_attr}",
+
+            if view == "form" {
+                div { "data-aeon-part": "pair",
+                    section { "data-aeon-part": "leg", aria_label: "You pay",
+                        div { "data-aeon-part": "leg-head",
+                            span { "data-aeon-part": "leg-label", "You pay" }
+                            span {
+                                "data-aeon-part": "held",
+                                "data-aeon-state": if over_balance { "over" } else { "ok" },
+                                {format!("Held {} {}", format_coin_units(from, held_from), from.code())}
+                            }
+                        }
+                        div { "data-aeon-part": "leg-row",
+                            input {
+                                "data-aeon-part": "amount",
+                                placeholder: "0.00",
+                                aria_label: format!("Amount of {} to pay", from.code()),
+                                value: "{amount}",
+                                oninput: move |e| {
+                                    let val = e.value().replace(',', ".");
+                                    draft.write().amount = val;
+                                    if state != SwapState::Editing {
+                                        swap_chart.send(SwapEvent::Reset);
+                                    }
+                                },
+                            }
+                            NetworkPicker {
+                                label: String::new(),
+                                value: from.as_str().to_string(),
+                                options: Some(coin_options(true)),
+                                on_change: move |next: String| {
+                                    if let Some(c) = parse_swap_asset(&next) {
+                                        let mut w = draft.write();
+                                        if c == w.to {
+                                            w.to = w.from;
+                                        }
+                                        w.from = c;
+                                        w.ranked_routes.clear();
+                                        swap_chart.send(SwapEvent::Reset);
+                                    }
+                                },
+                            }
+                        }
+                        span { "data-aeon-part": "fiat",
+                            if let Some(ref f) = pay_fiat { "≈ {f}" } else { " " }
+                        }
+                    }
+
+                    button {
+                        r#type: "button",
+                        "data-aeon-part": "flip",
+                        aria_label: "Swap direction",
+                        disabled: held_to == 0,
+                        onclick: move |_| {
+                            let mut w = draft.write();
+                            let old_from = w.from;
+                            w.from = w.to;
+                            w.to = old_from;
+                            w.amount.clear();
+                            w.ranked_routes.clear();
+                            swap_chart.send(SwapEvent::Reset);
+                        },
+                        SwapIcon { size: 18 }
+                    }
+
+                    section { "data-aeon-part": "leg", aria_label: "You receive",
+                        div { "data-aeon-part": "leg-head",
+                            span { "data-aeon-part": "leg-label", "You receive" }
+                        }
+                        div { "data-aeon-part": "leg-row",
+                            output {
+                                "data-aeon-part": "receive",
+                                "data-aeon-state": if chosen_machine_route.is_some() { "quoted" } else { "empty" },
+                                aria_live: "polite",
+                                if let Some(ref r) = chosen_machine_route {
+                                    {units_to_decimal(to, r.receive)}
+                                } else {
+                                    "0.00"
+                                }
+                            }
+                            NetworkPicker {
+                                label: String::new(),
+                                value: to.as_str().to_string(),
+                                options: Some(coin_options(false)),
+                                on_change: move |next: String| {
+                                    if let Some(c) = parse_swap_asset(&next) {
+                                        let mut w = draft.write();
+                                        if c == w.from {
+                                            w.from = w.to;
+                                        }
+                                        w.to = c;
+                                        w.ranked_routes.clear();
+                                        swap_chart.send(SwapEvent::Reset);
+                                    }
+                                },
+                            }
+                        }
+                        span { "data-aeon-part": "fiat",
+                            if let Some(ref f) = get_fiat { "≈ {f}" } else { " " }
+                        }
+                    }
+                }
+
+                if state == SwapState::Quoted {
+                    if let Some(ref q) = ctx.quote {
+                        if q.routes.len() > 1 {
+                            ul { "data-aeon-part": "routes", role: "radiogroup", aria_label: "Route",
+                                for (idx, r) in q.routes.iter().enumerate() {
+                                    {let selected = idx == ctx.picked;
+                                    rsx! {
+                                        li { key: "{idx}",
+                                            button {
+                                                r#type: "button",
+                                                class: "settings-row",
+                                                role: "radio",
+                                                aria_checked: selected,
+                                                "data-aeon-state": if selected { "selected" } else { "idle" },
+                                                "data-route": "{r.kind}",
+                                                onclick: move |_| swap_chart.send(SwapEvent::Pick { index: idx }),
+                                                SwapRouteBadge { kind: r.kind.clone() }
+                                                div { class: "settings-row-copy",
+                                                    strong { "{r.label}" }
+                                                    span { class: "settings-row-desc",
+                                                        if r.kind == "direct" { "Wallet to wallet · 0.5% fee" } else { "Fixed rate · Exolix" }
+                                                    }
+                                                }
+                                                span { class: "mono", {format!("{} {}", units_to_decimal(to, r.receive), to.code())} }
+                                            }
+                                        }
+                                    }}
+                                }
+                            }
+                        } else if let Some(ref r) = chosen_machine_route {
+                            p { "data-aeon-part": "rate",
+                                {format!("{} · via {}", rate_text(from, to, pay_units, r.receive), r.label)}
+                            }
+                        }
+                    }
+                }
+
+                if state == SwapState::Refused {
+                    if let Some(ref refu) = ctx.refusal {
+                        {let msg = match refu {
+                            SwapRefusal::BadRequest { detail } | SwapRefusal::Failed { detail } => detail.clone(),
+                            SwapRefusal::NoRoute { detail } => detail
+                                .clone()
+                                .unwrap_or_else(|| "No route available for this amount.".into()),
+                        };
+                        rsx! {
+                            status_banner::Root { tone: status_banner::StatusTone::Warning, status: Some("refused".into()),
+                                status_banner::Copy {
+                                    status_banner::Body {
+                                        "{msg}"
+                                        if offer_draft.is_some() {
+                                            " You can publish this amount as an offer for another wallet to take."
+                                        }
+                                    }
+                                }
+                            }
+                        }}
+                    }
+                }
+
+                footer { "data-aeon-part": "actions",
+                    if pay_units == 0 {
+                        button::Root { variant: button::ButtonVariant::Solid, class: "btn btn-primary", disabled: true,
+                            button::Label { "Enter an amount" }
+                        }
+                    } else if over_balance {
+                        button::Root { variant: button::ButtonVariant::Solid, class: "btn btn-primary", disabled: true,
+                            button::Label { {format!("Not enough {}", from.code())} }
+                        }
+                    } else if state == SwapState::Quoting {
+                        button::Root { variant: button::ButtonVariant::Solid, class: "btn btn-primary", disabled: true,
+                            button::Label { "Finding the best price…" }
+                        }
+                    } else if state == SwapState::Quoted && chosen_machine_route.is_some() {
+                        button::Root {
+                            variant: button::ButtonVariant::Solid,
+                            class: "btn btn-primary",
+                            onclick: move |_| swap_chart.send(SwapEvent::Review),
+                            button::Label { "Review swap" }
+                        }
+                    } else if state == SwapState::Refused && offer_draft.is_some() {
+                        {let od = offer_draft.clone().unwrap();
+                        rsx! {
+                            button::Root {
+                                variant: button::ButtonVariant::Solid,
+                                class: "btn btn-primary",
+                                onclick: move |_| swap_chart.send(SwapEvent::Offer { draft: od.clone() }),
+                                button::Label { "Publish an offer" }
+                            }
+                        }}
+                    } else {
+                        button::Root {
+                            variant: button::ButtonVariant::Solid,
+                            class: "btn btn-primary",
+                            onclick: move |_| trigger_quote(from, to, pay_units),
+                            button::Label {
+                                if state == SwapState::Stale { "Get a new price" } else { "Get price" }
+                            }
+                        }
+                    }
+                    button::Root {
+                        variant: button::ButtonVariant::Ghost,
+                        class: "btn btn-ghost",
+                        onclick: move |_| nav_child.set(Some(NavChild::SwapOffers)),
+                        button::Label { "Browse swap offers" }
+                    }
+                }
+            }
+
+            if view == "review" {
+                if let Some(ref r) = chosen_machine_route {
+                    {let is_direct = r.kind == "direct";
+                    let fee_units = chosen_ranked.as_ref().map_or(0, RankedSwapRoute::fee);
+                    let is_swapping = state == SwapState::Swapping;
+                    let svc_exec = Arc::clone(&services);
+                    let ranked_exec = chosen_ranked.clone();
+                    let recv_exec = r.receive;
+                    rsx! {
+                        section { "data-aeon-part": "review", aria_label: "Confirm swap",
+                            SwapSummary {
+                                pay: SwapSummaryLeg { asset: from.as_str().into(), amount: units_to_decimal(from, pay_units), caption: "You pay".into() },
+                                receive: SwapSummaryLeg { asset: to.as_str().into(), amount: units_to_decimal(to, r.receive), caption: "You receive".into() },
+                            }
+                            dl { class: "wallet-details",
+                                div { class: "wallet-detail",
+                                    span { "Rate" }
+                                    span { class: "wallet-detail-value",
+                                        if is_direct {
+                                            {format!("{}, signed by the maker", rate_text(from, to, pay_units, r.receive))}
+                                        } else {
+                                            {format!("{}, fixed for about a minute", rate_text(from, to, pay_units, r.receive))}
+                                        }
+                                    }
+                                }
+                                div { class: "wallet-detail",
+                                    span { "Through" }
+                                    span { class: "wallet-detail-value",
+                                        if is_direct { "{r.label}" } else { "Exolix. If it cannot finish, it refunds this wallet." }
+                                    }
+                                }
+                                if is_direct {
+                                    div { class: "wallet-detail",
+                                        span { "Fee" }
+                                        span { class: "wallet-detail-value",
+                                            if fee_units > 0 {
+                                                {format!("0.5% success-only fee ({fee_units} units)")}
+                                            } else {
+                                                "None on a swap this small"
+                                            }
+                                        }
+                                    }
+                                    div { class: "wallet-detail",
+                                        span { "Timing" }
+                                        span { class: "wallet-detail-value",
+                                            {format!("Maker has {}h to lock ({}h lock); your lock stands {}h.", MAKER_FUND_WITHIN_S / 3600, MAKER_LOCK_S / 3600, TAKER_LOCK_S / 3600)}
+                                        }
+                                    }
+                                }
+                            }
+                            if is_direct {
+                                status_banner::Root { tone: status_banner::StatusTone::Info, status: Some("trustless".into()),
+                                    status_banner::Copy {
+                                        status_banner::Title { "Both sides complete, or both are refunded" }
+                                        status_banner::Body { "Coins are locked on their own chains, never held by anyone." }
+                                    }
+                                }
+                            } else {
+                                status_banner::Root { tone: status_banner::StatusTone::Warning, status: Some("custodial".into()),
+                                    status_banner::Copy {
+                                        status_banner::Title { "Exolix holds your coins while it swaps" }
+                                        status_banner::Body { "From your deposit until its payout to this wallet. Your deposit's network fee is paid on top." }
+                                    }
+                                }
+                            }
+                            div { class: "actions",
+                                button::Root {
+                                    variant: button::ButtonVariant::Ghost,
+                                    class: "btn btn-ghost",
+                                    disabled: is_swapping,
+                                    onclick: move |_| swap_chart.send(SwapEvent::Back),
+                                    button::Label { "Back" }
+                                }
+                                button::Root {
+                                    variant: button::ButtonVariant::Solid,
+                                    class: "btn btn-primary",
+                                    disabled: is_swapping,
+                                    onclick: move |_| {
+                                        swap_chart.send(SwapEvent::Confirm);
+                                        let svc = Arc::clone(&svc_exec);
+                                        let chosen_opt = ranked_exec.clone();
+                                        spawn(async move {
+                                            if let Err(err) = crate::native_services::require_native_signing_review("Swap execution") {
+                                                swap_chart.send(SwapEvent::ExecuteError {
+                                                    reason: Some("review-pending".into()),
+                                                    message: err,
+                                                });
+                                                return;
+                                            }
+                                            match chosen_opt {
+                                                Some(RankedSwapRoute::Exolix { .. }) => {
+                                                    let own_w = match svc.derive_account_coin_address(to) {
+                                                        Ok(a) => a,
+                                                        Err(e) => {
+                                                            swap_chart.send(SwapEvent::ExecuteError { reason: None, message: e });
+                                                            return;
+                                                        }
+                                                    };
+                                                    let own_r = match svc.derive_account_coin_address(from) {
+                                                        Ok(a) => a,
+                                                        Err(e) => {
+                                                            swap_chart.send(SwapEvent::ExecuteError { reason: None, message: e });
+                                                            return;
+                                                        }
+                                                    };
+                                                    let now = now_ms();
+                                                    let ex_res = svc
+                                                        .engine
+                                                        .runtime_handle()
+                                                        .spawn(async move {
+                                                            create_exolix_exchange(from, to, pay_units, recv_exec, &own_w, &own_r, now).await
+                                                        })
+                                                        .await
+                                                        .unwrap_or_else(|e| Err(e.to_string()));
+                                                    match ex_res {
+                                                        Ok(rec) => {
+                                                            let id = rec.id.clone();
+                                                            svc.save_swap_record(rec);
+                                                            swap_chart.send(SwapEvent::ExecuteDone {
+                                                                started: SwapStart { via: "exolix".into(), id },
+                                                            });
+                                                        }
+                                                        Err(message) => {
+                                                            swap_chart.send(SwapEvent::ExecuteError { reason: None, message });
+                                                        }
+                                                    }
+                                                }
+                                                Some(RankedSwapRoute::Direct { offer, .. }) => {
+                                                    let id = offer.offer.nonce.clone();
+                                                    let now = now_ms();
+                                                    let rec = SwapRecord {
+                                                        id: id.clone(),
+                                                        via: "direct".into(),
+                                                        from: from.as_str().into(),
+                                                        to: to.as_str().into(),
+                                                        pay: pay_units.to_string(),
+                                                        receive: recv_exec.to_string(),
+                                                        deposit_address: offer.offer.maker.clone(),
+                                                        payout: svc.derive_account_coin_address(to).unwrap_or_default(),
+                                                        stage: "created".into(),
+                                                        status: "wait".into(),
+                                                        txid: None,
+                                                        payout_txid: None,
+                                                        error: None,
+                                                        created_at: now,
+                                                        updated_at: now,
+                                                    };
+                                                    svc.save_swap_record(rec);
+                                                    swap_chart.send(SwapEvent::ExecuteDone {
+                                                        started: SwapStart { via: "direct".into(), id },
+                                                    });
+                                                }
+                                                None => {
+                                                    swap_chart.send(SwapEvent::ExecuteError {
+                                                        reason: None,
+                                                        message: "No swap route selected.".into(),
+                                                    });
+                                                }
+                                            }
+                                        });
+                                    },
+                                    button::Label { if is_swapping { "Swapping…" } else { "Confirm swap" } }
+                                }
+                            }
+                        }
+                    }}
+                }
+            }
+
+            if view == "offer" {
+                if let Some(ref od) = ctx.draft {
+                    {let publishing = state == SwapState::Publishing;
+                    let allow_parts = od.min_want < od.want;
+                    let can_split = od.part_want < od.want;
+                    let svc_pub = Arc::clone(&services);
+                    let od_pub = od.clone();
+                    rsx! {
+                        section { "data-aeon-part": "review", aria_label: "Publish swap offer",
+                            SwapSummary {
+                                pay: SwapSummaryLeg { asset: od.give.clone(), amount: units_to_decimal(from, od.pay), caption: "You give".into() },
+                                receive: SwapSummaryLeg { asset: od.get.clone(), amount: units_to_decimal(to, od.want), caption: "You ask".into() },
+                            }
+                            dl { class: "wallet-details",
+                                div { class: "wallet-detail",
+                                    span { "Rate" }
+                                    span { class: "wallet-detail-value", {format!("{}, market rate", rate_text(from, to, od.pay, od.want))} }
+                                }
+                                div { class: "wallet-detail",
+                                    span { "Listed" }
+                                    span { class: "wallet-detail-value",
+                                        if allow_parts {
+                                            {format!("For 24 hours, in parts of at least {} {}", units_to_decimal(to, od.min_want), to.code())}
+                                        } else {
+                                            "For 24 hours, whole. Cancel any time from Offers."
+                                        }
+                                    }
+                                }
+                            }
+                            if can_split {
+                                button {
+                                    r#type: "button",
+                                    class: "settings-row",
+                                    disabled: publishing,
+                                    onclick: move |_| swap_chart.send(SwapEvent::Parts { allow: !allow_parts }),
+                                    div { class: "settings-row-copy",
+                                        strong { "Let takers fill part of it" }
+                                        span { class: "settings-row-desc", if allow_parts { "Enabled" } else { "Whole offer only" } }
+                                    }
+                                }
+                            }
+                            status_banner::Root { tone: status_banner::StatusTone::Info, status: Some("offer".into()),
+                                status_banner::Copy {
+                                    status_banner::Title { "Publishing moves no coins" }
+                                    status_banner::Body { "It signs your price for other wallets to see. Nothing leaves this wallet until a taker settles with you." }
+                                }
+                            }
+                            if let Some(ref f) = ctx.failure {
+                                p { class: "wallet-sync-note is-error", "{f.message}" }
+                            }
+                            div { class: "actions",
+                                button::Root {
+                                    variant: button::ButtonVariant::Ghost,
+                                    class: "btn btn-ghost",
+                                    disabled: publishing,
+                                    onclick: move |_| swap_chart.send(SwapEvent::Back),
+                                    button::Label { "Back" }
+                                }
+                                button::Root {
+                                    variant: button::ButtonVariant::Solid,
+                                    class: "btn btn-primary",
+                                    disabled: publishing,
+                                    onclick: move |_| {
+                                        swap_chart.send(SwapEvent::Publish);
+                                        let svc = Arc::clone(&svc_pub);
+                                        let draft_clone = od_pub.clone();
+                                        spawn(async move {
+                                            let Some(root) = svc.active_root_secret() else {
+                                                swap_chart.send(SwapEvent::PublishError {
+                                                    message: "Unlock the wallet to sign an offer.".into(),
+                                                });
+                                                return;
+                                            };
+                                            let now = now_ms();
+                                            let res = svc
+                                                .engine
+                                                .runtime_handle()
+                                                .spawn(async move {
+                                                    publish_swap_offer(&draft_clone, &root, None, now).await
+                                                })
+                                                .await
+                                                .unwrap_or_else(|e| Err(e.to_string()));
+                                            match res {
+                                                Ok(signed) => {
+                                                    toast.set(Some(ToastNotice {
+                                                        title: "Offer published".into(),
+                                                        body: Some("Listed for 24 hours.".into()),
+                                                        tone: "success",
+                                                    }));
+                                                    swap_chart.send(SwapEvent::PublishDone {
+                                                        published: PublishedSwapOffer { nonce: signed.offer.nonce },
+                                                    });
+                                                }
+                                                Err(message) => {
+                                                    swap_chart.send(SwapEvent::PublishError { message });
+                                                }
+                                            }
+                                        });
+                                    },
+                                    button::Label { if publishing { "Publishing…" } else { "Publish offer" } }
+                                }
+                            }
+                        }
+                    }}
+                }
+            }
+
+            if view == "result" {
+                if state == SwapState::Published {
+                    status_banner::Root { tone: status_banner::StatusTone::Success, status: Some("published".into()),
+                        status_banner::Copy {
+                            status_banner::Title { "Offer published" }
+                            status_banner::Body { "Listed for 24 hours. Nothing has left this wallet." }
+                        }
+                    }
+                    div { class: "actions",
+                        button::Root { variant: button::ButtonVariant::Ghost, class: "btn btn-ghost", onclick: move |_| nav_child.set(Some(NavChild::SwapOffers)),
+                            button::Label { "See offers" }
+                        }
+                        button::Root { variant: button::ButtonVariant::Solid, class: "btn btn-primary", onclick: move |_| swap_chart.send(SwapEvent::Reset),
+                            button::Label { "New swap" }
+                        }
+                    }
+                } else {
+                    {let is_done = state == SwapState::Done;
+                    let body = if is_done {
+                        ctx.started
+                            .as_ref()
+                            .map(|s| format!("Started via {} ({}). Progress shows below.", s.via, s.id))
+                            .unwrap_or_else(|| "Progress shows below.".into())
+                    } else {
+                        ctx.failure
+                            .as_ref()
+                            .map(|f| f.message.clone())
+                            .unwrap_or_else(|| "Swap could not be started.".into())
+                    };
+                    rsx! {
+                        status_banner::Root {
+                            tone: if is_done { status_banner::StatusTone::Success } else { status_banner::StatusTone::Danger },
+                            status: Some(if is_done { "done" } else { "failed" }.into()),
+                            status_banner::Copy {
+                                status_banner::Title { if is_done { "Swap started" } else { "Swap not started" } }
+                                status_banner::Body { "{body}" }
+                            }
+                        }
+                        div { class: "actions",
+                            button::Root { variant: button::ButtonVariant::Ghost, class: "btn btn-ghost", onclick: move |_| swap_chart.send(SwapEvent::Reset),
+                                button::Label { if is_done { "New swap" } else { "Try again" } }
+                            }
+                        }
+                    }}
+                }
+            }
+
+            if view != "review" && view != "offer" && !recent_records.is_empty() {
+                section { "data-aeon-part": "history", aria_label: "Recent swaps",
+                    span { "data-aeon-part": "leg-label", "Recent swaps" }
+                    ul { class: "settings-list",
+                        for rec in recent_records.iter().take(5) {
+                            {let rec_id = rec.id.clone();
+                            let tone = swap_record_tone(&rec.status, &rec.stage).to_string();
+                            let status_lbl = swap_record_status_label(&rec.status, &rec.stage);
+                            let title = format!("{} → {}", swap_asset_ticker(&rec.from), swap_asset_ticker(&rec.to));
+                            rsx! {
+                                li { key: "{rec.id}",
+                                    button {
+                                        r#type: "button",
+                                        class: "settings-row",
+                                        onclick: move |_| nav_child.set(Some(NavChild::SwapDetail(rec_id.clone()))),
+                                        SwapPairMark { from: rec.from.clone(), to: rec.to.clone(), size: 22 }
+                                        div { class: "settings-row-copy",
+                                            strong { "{title}" }
+                                            span { class: "settings-row-desc", "{status_lbl}" }
+                                        }
+                                        SwapStatusPill { tone }
+                                    }
+                                }
+                            }}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SwapOffersPanel (`src/components/SwapOffersPanel.tsx` wired to `SwapOffersMachine`)
+// ---------------------------------------------------------------------------
+
+/// Direct swap offer row for `SwapOffersPanel` (kept for SSR parity & static previews).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwapOfferView {
     pub id: String,
@@ -367,95 +1252,253 @@ pub struct SwapOfferView {
     pub maker_label: String,
 }
 
-/// 1:1 port of `src/components/SwapOffersPanel.tsx`.
-/// Offers and HTLC plans are live; on-chain funding broadcast enforces `native_services::CRYPTO_REVIEW_APPROVED`.
+/// 1:1 port of `src/components/SwapOffersPanel.tsx` wired to `handcash_machines::swap_offers::SwapOffersMachine`.
 #[component]
 pub fn SwapOffersPanel(
     #[props(default)] offers: Vec<SwapOfferView>,
     #[props(default)] swap_gated: bool,
     #[props(default)] on_done: Option<EventHandler<()>>,
 ) -> Element {
-    let mut selected_id = use_signal(|| Option::<String>::None);
-    let chosen = selected_id
-        .read()
-        .as_deref()
-        .and_then(|id| offers.iter().find(|o| o.id == id).cloned());
+    let services = try_use_context::<Arc<AppServices>>();
+    let self_key = services
+        .as_ref()
+        .and_then(|s| s.current_session_summary())
+        .map(|s| s.identity_key.to_ascii_lowercase());
+    let chart = use_aeon_machine_with::<SwapOffersMachine>(SwapOffersInput {
+        self_key: self_key.clone(),
+        key: "swap-offers".into(),
+    });
 
-    if let Some(offer) = chosen {
-        return rsx! {
-            section {
-                class: "nav-child-panel",
-                "data-aeon-scope": "swap-offers",
-                "data-aeon-state": if swap_gated { "review-pending" } else { "confirming" },
-                SwapSummary {
-                    pay: SwapSummaryLeg { asset: offer.from_asset.clone(), amount: offer.pay_amount.clone(), caption: "You pay".into() },
-                    receive: SwapSummaryLeg { asset: offer.to_asset.clone(), amount: offer.receive_amount.clone(), caption: "You get".into() },
-                }
-                status_banner::Root { tone: status_banner::StatusTone::Info, status: Some("trustless".to_string()),
-                    status_banner::Copy {
-                        status_banner::Title { "Both sides complete, or both are refunded" }
-                        status_banner::Body { "Coins are locked on their own chains, never held by anyone." }
+    // Load live offer book from BRC-CLOUD when mounted with AppServices and no static preview offers.
+    if offers.is_empty() {
+        if let Some(svc_opt) = services.clone() {
+            use_future(move || {
+                let svc = Arc::clone(&svc_opt);
+                async move {
+                    let now = now_ms();
+                    let res = svc
+                        .engine
+                        .runtime_handle()
+                        .spawn(async move { browse_swap_offer_book(None, None, now).await })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    match res {
+                        Ok(page) => {
+                            let mut mapped_offers = Vec::new();
+                            for s in page.offers {
+                                let (Some(g), Some(t)) = (
+                                    parse_swap_asset(&s.offer.give),
+                                    parse_swap_asset(&s.offer.get),
+                                ) else {
+                                    continue;
+                                };
+                                let (Ok(pg), Ok(pt), Ok(min_g), Ok(max_g)) = (
+                                    s.offer.price.give.parse::<u128>(),
+                                    s.offer.price.get.parse::<u128>(),
+                                    s.offer.min_get.parse::<u128>(),
+                                    s.offer.max_get.parse::<u128>(),
+                                ) else {
+                                    continue;
+                                };
+                                mapped_offers.push(MachineSignedOffer {
+                                    v: s.offer.v,
+                                    maker: s.offer.maker,
+                                    give: coin_to_machine_asset(g),
+                                    get: coin_to_machine_asset(t),
+                                    price_give: pg,
+                                    price_get: pt,
+                                    min_get: min_g,
+                                    max_get: max_g,
+                                    created_at: s.offer.created_at.max(0) as u64,
+                                    expires_at: s.offer.expires_at.max(0) as u64,
+                                    nonce: s.offer.nonce,
+                                    sig: s.sig,
+                                });
+                            }
+                            let filled: BTreeMap<String, u128> = page.filled.into_iter().collect();
+                            chart.send(SwapOffersEvent::CacheUpdate {
+                                cache: "swap-offers".into(),
+                                key: "swap-offers".into(),
+                                view: CacheView {
+                                    state: CacheState::Ready,
+                                    data: Some(MachineOfferBookPage {
+                                        id: now.max(1) as u64,
+                                        offers: mapped_offers,
+                                        filled,
+                                    }),
+                                    error: None,
+                                    loaded_at: Some(now.max(1) as u64),
+                                },
+                            });
+                        }
+                        Err(err) => {
+                            chart.send(SwapOffersEvent::CacheUpdate {
+                                cache: "swap-offers".into(),
+                                key: "swap-offers".into(),
+                                view: CacheView {
+                                    state: CacheState::Failed,
+                                    data: None,
+                                    error: Some(err),
+                                    loaded_at: None,
+                                },
+                            });
+                        }
                     }
                 }
-                if swap_gated {
-                    p { class: "settings-row-desc", "Direct swaps are not enabled in this native build yet." }
-                }
-                div { class: "actions",
-                    button::Root {
-                        variant: button::ButtonVariant::Ghost,
-                        class: "btn btn-ghost",
-                        onclick: move |_| selected_id.set(None),
-                        button::Label { "Back" }
-                    }
-                    button::Root {
-                        variant: button::ButtonVariant::Solid,
-                        class: "btn btn-primary",
-                        disabled: swap_gated,
-                        onclick: move |_| {
-                            if let Some(cb) = on_done { cb.call(()); }
-                        },
-                        button::Label { "Confirm swap" }
-                    }
-                }
-            }
-        };
+            });
+        }
     }
+
+    let st = chart.state();
+    let ctx = chart.context();
+    let state_attr = chart.state_attr();
+
+    if matches!(st, SwapOffersState::Reviewing | SwapOffersState::Taking) {
+        if let Some(offer) = ctx.reviewed().cloned() {
+            let from_coin = machine_asset_to_coin(offer.get);
+            let to_coin = machine_asset_to_coin(offer.give);
+            let pay_u = ctx.pay.unwrap_or(offer.max_get);
+            let recv_u = handcash_machines::swap_offers::fill_offer(&offer, pay_u, 0).unwrap_or(0);
+            return rsx! {
+                section {
+                    class: "nav-child-panel",
+                    "data-aeon-scope": "swap-offers",
+                    "data-aeon-state": "{state_attr}",
+                    SwapSummary {
+                        pay: SwapSummaryLeg { asset: from_coin.as_str().into(), amount: units_to_decimal(from_coin, pay_u), caption: "You pay".into() },
+                        receive: SwapSummaryLeg { asset: to_coin.as_str().into(), amount: units_to_decimal(to_coin, recv_u), caption: "You get".into() },
+                    }
+                    status_banner::Root { tone: status_banner::StatusTone::Info, status: Some("trustless".to_string()),
+                        status_banner::Copy {
+                            status_banner::Title { "Both sides complete, or both are refunded" }
+                            status_banner::Body { "Coins are locked on their own chains, never held by anyone." }
+                        }
+                    }
+                    if swap_gated {
+                        p { class: "settings-row-desc", "Live HTLC broadcast awaits independent crypto review sign-off." }
+                    }
+                    div { class: "actions",
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            onclick: move |_| chart.send(SwapOffersEvent::Back),
+                            button::Label { "Back" }
+                        }
+                        button::Root {
+                            variant: button::ButtonVariant::Solid,
+                            class: "btn btn-primary",
+                            disabled: swap_gated || st == SwapOffersState::Taking,
+                            onclick: move |_| {
+                                chart.send(SwapOffersEvent::Confirm { now_ms: now_ms().max(0) as u64 });
+                                if let Some(cb) = on_done { cb.call(()); }
+                            },
+                            button::Label { if st == SwapOffersState::Taking { "Taking…" } else { "Confirm swap" } }
+                        }
+                    }
+                }
+            };
+        }
+    }
+
+    let live_offers = ctx.offers.clone();
+    let show_static = !offers.is_empty();
 
     rsx! {
         section {
             class: "nav-child-panel",
             "data-aeon-scope": "swap-offers",
-            "data-aeon-state": "listing",
-            if offers.is_empty() {
+            "data-aeon-state": "{state_attr}",
+            if show_static {
+                ul { class: "settings-list",
+                    for offer in offers {
+                        li { key: "{offer.id}",
+                            div { class: "settings-row",
+                                SwapPairMark { from: offer.from_asset.clone(), to: offer.to_asset.clone(), size: 22 }
+                                div { class: "settings-row-copy",
+                                    strong { "{offer.pay_amount} {swap_asset_ticker(&offer.from_asset)} → {offer.receive_amount} {swap_asset_ticker(&offer.to_asset)}" }
+                                    span { class: "settings-row-desc", "{offer.maker_label}" }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if live_offers.is_empty() {
                 EmptyState {
                     icon: rsx! { SwapIcon { size: 28 } },
-                    title: "No direct swap offers".to_string(),
-                    body: Some(if swap_gated {
-                        "Direct multi-chain swaps are not enabled in this native build yet."
+                    title: (if st == SwapOffersState::Loading { "Loading swap offers…" } else { "No direct swap offers" }).to_string(),
+                    body: Some(if let Some(ref err) = ctx.failure {
+                        err.clone()
                     } else {
-                        "No open peer offers match right now."
-                    }.to_string()),
+                        "No open peer offers match right now.".to_string()
+                    }),
                 }
             } else {
                 ul { class: "settings-list",
-                    for offer in offers {
-                        {
-                            let id = offer.id.clone();
-                            rsx! {
-                                li { key: "{offer.id}",
-                                    button {
-                                        r#type: "button",
-                                        class: "settings-row",
-                                        onclick: move |_| selected_id.set(Some(id.clone())),
-                                        SwapPairMark { from: offer.from_asset.clone(), to: offer.to_asset.clone(), size: 22 }
-                                        div { class: "settings-row-copy",
-                                            strong { "{offer.pay_amount} {swap_asset_ticker(&offer.from_asset)} → {offer.receive_amount} {swap_asset_ticker(&offer.to_asset)}" }
-                                            span { class: "settings-row-desc", "{offer.maker_label}" }
+                    for offer in live_offers {
+                        {let from_coin = machine_asset_to_coin(offer.get);
+                        let to_coin = machine_asset_to_coin(offer.give);
+                        let is_own = self_key
+                            .as_deref()
+                            .map(|me| offer.maker.eq_ignore_ascii_case(me))
+                            .unwrap_or(false);
+                        let filled = ctx.filled.get(&offer.nonce).copied().unwrap_or(0);
+                        let max_pay = offer.max_get.saturating_sub(filled);
+                        let recv = handcash_machines::swap_offers::fill_offer(&offer, max_pay, filled).unwrap_or(0);
+                        let nonce_take = offer.nonce.clone();
+                        let nonce_cancel = offer.nonce.clone();
+                        let svc_cancel = services.clone();
+                        rsx! {
+                            li { key: "{offer.nonce}",
+                                div { class: "settings-row",
+                                    SwapPairMark { from: from_coin.as_str().to_string(), to: to_coin.as_str().to_string(), size: 22 }
+                                    div { class: "settings-row-copy",
+                                        strong { {format!("{} {} → {} {}", units_to_decimal(from_coin, max_pay), from_coin.code(), units_to_decimal(to_coin, recv), to_coin.code())} }
+                                        span { class: "settings-row-desc", if is_own { "Your standing offer" } else { "Peer direct offer" } }
+                                    }
+                                    if is_own {
+                                        button::Root {
+                                            variant: button::ButtonVariant::Ghost,
+                                            class: "btn btn-ghost",
+                                            disabled: st == SwapOffersState::Cancelling,
+                                            onclick: move |_| {
+                                                let nonce = nonce_cancel.clone();
+                                                chart.send(SwapOffersEvent::Cancel { nonce: nonce.clone() });
+                                                if let Some(ref svc) = svc_cancel {
+                                                    let svc = Arc::clone(svc);
+                                                    spawn(async move {
+                                                        let Some(root) = svc.active_root_secret() else {
+                                                            chart.send(SwapOffersEvent::CancelError { error: "Unlock wallet to cancel.".into() });
+                                                            return;
+                                                        };
+                                                        let res = svc
+                                                            .engine
+                                                            .runtime_handle()
+                                                            .spawn(async move { cancel_swap_offer(&nonce, &root).await })
+                                                            .await
+                                                            .unwrap_or_else(|e| Err(e.to_string()));
+                                                        match res {
+                                                            Ok(()) => chart.send(SwapOffersEvent::CancelDone),
+                                                            Err(error) => chart.send(SwapOffersEvent::CancelError { error }),
+                                                        }
+                                                    });
+                                                }
+                                            },
+                                            button::Label { "Cancel" }
+                                        }
+                                    } else {
+                                        button::Root {
+                                            variant: button::ButtonVariant::Solid,
+                                            class: "btn btn-primary",
+                                            onclick: move |_| chart.send(SwapOffersEvent::Review {
+                                                nonce: nonce_take.clone(),
+                                                now_ms: now_ms().max(0) as u64,
+                                            }),
+                                            button::Label { "Take" }
                                         }
                                     }
                                 }
                             }
-                        }
+                        }}
                     }
                 }
             }
@@ -477,6 +1520,53 @@ pub struct SwapDetailView {
     pub pay_amount: String,
     pub receive_amount: String,
     pub steps: Vec<(String, String, String, Option<String>)>,
+}
+
+impl SwapDetailView {
+    pub fn from_record(rec: &SwapRecord) -> Self {
+        let from_c = parse_swap_asset(&rec.from).unwrap_or(MarketCoin::Bsv);
+        let to_c = parse_swap_asset(&rec.to).unwrap_or(MarketCoin::Ltc);
+        let pay_u = rec.pay.parse::<u128>().unwrap_or(0);
+        let recv_u = rec.receive.parse::<u128>().unwrap_or(0);
+        let tone = swap_record_tone(&rec.status, &rec.stage).to_string();
+        let status = swap_record_status_label(&rec.status, &rec.stage).to_string();
+        let mut steps = vec![
+            (
+                "created".into(),
+                "Swap created".into(),
+                "done".into(),
+                None,
+            ),
+            (
+                "deposit".into(),
+                format!("Deposit {}", from_c.code()),
+                if rec.txid.is_some() { "done" } else { "active" }.into(),
+                rec.txid.clone(),
+            ),
+            (
+                "payout".into(),
+                format!("Receive {}", to_c.code()),
+                if tone == "done" { "done" } else { "pending" }.into(),
+                rec.payout_txid.clone(),
+            ),
+        ];
+        if let Some(ref err) = rec.error {
+            steps.push(("error".into(), err.clone(), "failed".into(), None));
+        }
+        Self {
+            id: rec.id.clone(),
+            title: format!("{} → {}", from_c.code(), to_c.code()),
+            route: rec.via.clone(),
+            tone,
+            status,
+            created_label: format!("Swap #{}", &rec.id[..rec.id.len().min(12)]),
+            from_asset: rec.from.clone(),
+            to_asset: rec.to.clone(),
+            pay_amount: units_to_decimal(from_c, pay_u),
+            receive_amount: units_to_decimal(to_c, recv_u),
+            steps,
+        }
+    }
 }
 
 /// 1:1 port of `src/components/SwapDetailPanel.tsx`.
@@ -575,9 +1665,14 @@ mod tests {
     fn swap_helpers_and_deposit_count_match_ts() {
         assert_eq!(swap_asset_ticker("bsv"), "BSV");
         assert_eq!(swap_asset_ticker("ltc"), "LTC");
+        assert_eq!(swap_asset_ticker("doge"), "DOGE");
+        assert_eq!(swap_asset_ticker("arc-usd"), "USDC");
         assert_eq!(swap_tone_label("done"), "Swapped");
         assert_eq!(swap_tone_label("moving"), "In progress");
         assert_eq!(deposit_short_count("movable", 6, 6), None);
         assert_eq!(deposit_short_count("confirming", 3, 6), Some("3/6".to_string()));
+        assert_eq!(network_options_for(AcceptedCoins::Bitcoin).len(), 1);
+        assert_eq!(network_options_for(AcceptedCoins::All).len(), 6);
+        assert!(network_options_for(AcceptedCoins::All).iter().all(|o| !o.disabled));
     }
 }

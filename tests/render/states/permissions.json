@@ -1,0 +1,95 @@
+{
+  "group": "permissions",
+  "themes": ["dark", "light"],
+  "widths": [1120, 420],
+  "height": 820,
+  "fixtures": [
+    {
+      "name": "permissions/locked-connect",
+      "about": "Locked wallet modal for BRC-100 Connect permission request (scopes, duration picker, auto-pay, Deny/Approve)",
+      "vault": "locked",
+      "prompt": "connect",
+      "steps": []
+    },
+    {
+      "name": "permissions/locked-action",
+      "about": "Locked wallet modal for BRC-100 Action payment request with amount, summary, details, and auto-pay",
+      "vault": "locked",
+      "prompt": "action-payment",
+      "steps": []
+    },
+    {
+      "name": "permissions/locked-mint-gated",
+      "about": "Locked wallet modal for Mint token action when native signing is gated (Review pending disabled)",
+      "vault": "locked",
+      "prompt": "mint-token-gated",
+      "steps": []
+    },
+    {
+      "name": "permissions/unlocked-connect",
+      "about": "Unlocked wallet Connect request: desktop side panel (1120px) and compact inline + nav footer (420px)",
+      "vault": "unlocked",
+      "prompt": "connect",
+      "steps": []
+    },
+    {
+      "name": "permissions/unlocked-connect-cap",
+      "about": "Unlocked wallet Connect request with monthly spending authorization cap and auto-pay enabled",
+      "vault": "unlocked",
+      "prompt": "connect-monthly-cap",
+      "steps": [
+        { "clickClass": "auto-pay-toggle" }
+      ]
+    },
+    {
+      "name": "permissions/unlocked-action-autopay",
+      "about": "Unlocked wallet Action payment with Auto-pay checkbox toggled open showing $ and hours limit inputs",
+      "vault": "unlocked",
+      "prompt": "action-payment",
+      "steps": [
+        { "clickClass": "auto-pay-toggle" }
+      ]
+    },
+    {
+      "name": "permissions/unlocked-mint-gated",
+      "about": "Unlocked wallet Mint token request with item preview, Extra transaction, and Review pending signing gate",
+      "vault": "unlocked",
+      "prompt": "mint-token-gated",
+      "steps": []
+    },
+    {
+      "name": "permissions/unlocked-item-transfer",
+      "about": "Unlocked wallet Send item request showing PermissionItemPreview and hiding Auto-pay controls",
+      "vault": "unlocked",
+      "prompt": "item-transfer",
+      "steps": []
+    },
+    {
+      "name": "permissions/unlocked-incoming",
+      "about": "Unlocked wallet Accept incoming funds request showing auto-accept checkbox",
+      "vault": "unlocked",
+      "prompt": "accept-incoming",
+      "steps": []
+    },
+    {
+      "name": "permissions/approved-toast",
+      "about": "Unlocked wallet after clicking Approve on Connect request: prompt clears and Connected toast displays",
+      "vault": "unlocked",
+      "prompt": "connect",
+      "steps": [
+        { "clickText": "Approve" }
+      ],
+      "expectToast": "success"
+    },
+    {
+      "name": "permissions/denied-dismiss",
+      "about": "Unlocked wallet after clicking Deny on Action request: prompt clears cleanly back to idle dashboard",
+      "vault": "unlocked",
+      "prompt": "action-payment",
+      "steps": [
+        { "clickText": "Deny" }
+      ],
+      "expectIdle": true
+    }
+  ]
+}

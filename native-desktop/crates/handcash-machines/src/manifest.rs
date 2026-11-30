@@ -194,28 +194,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ts_manifest_file_matches_const_catalog() {
-        let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../src/machines/machineManifest.ts");
-        let raw = std::fs::read_to_string(&manifest_path)
-            .expect("src/machines/machineManifest.ts should exist");
-        let start = raw
-            .find("export const machineManifest = Object.freeze({")
-            .expect("machineManifest export");
-        let body = &raw[start..];
-        let end = body.find("})").expect("machineManifest closing");
-        let mut parsed = BTreeSet::new();
-        for line in body[..end].lines().skip(1) {
-            let trimmed = line.trim();
-            if let Some((key, _)) = trimmed.split_once(':') {
-                let k = key.trim();
-                if !k.is_empty() && !k.starts_with('/') {
-                    parsed.insert(k.to_string());
-                }
-            }
-        }
-        let expected: BTreeSet<String> = TS_MANIFEST_IDS.iter().map(|s| s.to_string()).collect();
-        assert_eq!(parsed, expected, "Rust TS_MANIFEST_IDS drifted from machineManifest.ts");
-    }
 }
