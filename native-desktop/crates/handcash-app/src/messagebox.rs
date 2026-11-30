@@ -142,6 +142,23 @@ pub fn default_messagebox_base(services: &AppServices) -> String {
     }
 }
 
+/// True when `base_url` is BRC-CLOUD, which accepts `X-BRC103-*` and `HandCash-request-v1`
+/// (`X-HandCash-*`) headers (`src/wallet/messageTransport.ts:messageboxHostAllowsAuthrite`).
+pub fn messagebox_host_allows_authrite(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    if trimmed.starts_with('/') {
+        return true;
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    host.eq_ignore_ascii_case("brc-cloud.bcryderman.workers.dev")
+}
+
 /// Build exact `X-BRC33-*` and `X-BRC103-*` auth headers matching `src/wallet/messageboxAuth.ts`.
 pub fn build_messagebox_auth_headers(
     root: &SecretKeyBytes,
@@ -149,7 +166,10 @@ pub fn build_messagebox_auth_headers(
     message_box: &str,
     timestamp_ms: i64,
 ) -> Result<Vec<(&'static str, String)>, String> {
-    let ik = root.public_key_hex().map_err(|e| e.to_string())?;
+    let ik = root
+        .public_key_hex()
+        .map_err(|e| e.to_string())?
+        .to_ascii_lowercase();
     let nonce_key = SecretKeyBytes::random();
     let nonce = encode_hex(&nonce_key.as_bytes()[..16]);
     let preimage = format!("BRC-33-lite\n{method}\n{message_box}\n{timestamp_ms}");
@@ -840,19 +860,36 @@ async fn list_messages(
     root: &SecretKeyBytes,
     message_box: &str,
 ) -> Option<Vec<Value>> {
-    let headers = build_messagebox_auth_headers(root, "listMessages", message_box, now_ms()).ok()?;
+    let ts = now_ms();
+    let url = format!("{base_url}/listMessages");
+    let body_bytes = serde_json::to_vec(&json!({ "messageBox": message_box })).ok()?;
+    let headers = build_messagebox_auth_headers(root, "listMessages", message_box, ts).ok()?;
     let mut req = client
-        .post(format!("{base_url}/listMessages"))
+        .post(&url)
         .header("content-type", "application/json")
         .header("accept", "application/json");
     for (k, v) in headers {
         req = req.header(k, v);
     }
-    let resp = req
-        .json(&json!({ "messageBox": message_box }))
-        .send()
-        .await
+    if messagebox_host_allows_authrite(base_url) {
+        let id_headers = crate::native_services::signed_identity_request_headers(
+            root,
+            "messagebox",
+            "POST",
+            &url,
+            "application/json",
+            &body_bytes,
+            ts,
+            "",
+            "",
+            "",
+        )
         .ok()?;
+        for (k, v) in id_headers {
+            req = req.header(k, v);
+        }
+    }
+    let resp = req.body(body_bytes).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -868,28 +905,47 @@ async fn send_message(
     message_box: &str,
     body: &str,
 ) -> bool {
-    let Ok(headers) = build_messagebox_auth_headers(root, "sendMessage", message_box, now_ms())
-    else {
+    let ts = now_ms();
+    let url = format!("{base_url}/sendMessage");
+    let Ok(body_bytes) = serde_json::to_vec(&json!({
+        "message": {
+            "recipient": recipient.trim().to_ascii_lowercase(),
+            "messageBox": message_box,
+            "body": body,
+        }
+    })) else {
+        return false;
+    };
+    let Ok(headers) = build_messagebox_auth_headers(root, "sendMessage", message_box, ts) else {
         return false;
     };
     let mut req = client
-        .post(format!("{base_url}/sendMessage"))
+        .post(&url)
         .header("content-type", "application/json")
         .header("accept", "application/json");
     for (k, v) in headers {
         req = req.header(k, v);
     }
-    let Ok(resp) = req
-        .json(&json!({
-            "message": {
-                "recipient": recipient.trim().to_ascii_lowercase(),
-                "messageBox": message_box,
-                "body": body,
-            }
-        }))
-        .send()
-        .await
-    else {
+    if messagebox_host_allows_authrite(base_url) {
+        let Ok(id_headers) = crate::native_services::signed_identity_request_headers(
+            root,
+            "messagebox",
+            "POST",
+            &url,
+            "application/json",
+            &body_bytes,
+            ts,
+            "",
+            "",
+            "",
+        ) else {
+            return false;
+        };
+        for (k, v) in id_headers {
+            req = req.header(k, v);
+        }
+    }
+    let Ok(resp) = req.body(body_bytes).send().await else {
         return false;
     };
     resp.status().is_success()
@@ -905,22 +961,44 @@ async fn acknowledge_messages(
     if message_ids.is_empty() {
         return;
     }
-    let Ok(headers) =
-        build_messagebox_auth_headers(root, "acknowledgeMessage", message_box, now_ms())
+    let ts = now_ms();
+    let url = format!("{base_url}/acknowledgeMessage");
+    let Ok(body_bytes) = serde_json::to_vec(&json!({
+        "messageBox": message_box,
+        "messageIds": message_ids,
+    })) else {
+        return;
+    };
+    let Ok(headers) = build_messagebox_auth_headers(root, "acknowledgeMessage", message_box, ts)
     else {
         return;
     };
     let mut req = client
-        .post(format!("{base_url}/acknowledgeMessage"))
+        .post(&url)
         .header("content-type", "application/json")
         .header("accept", "application/json");
     for (k, v) in headers {
         req = req.header(k, v);
     }
-    let _ = req
-        .json(&json!({ "messageBox": message_box, "messageIds": message_ids }))
-        .send()
-        .await;
+    if messagebox_host_allows_authrite(base_url) {
+        if let Ok(id_headers) = crate::native_services::signed_identity_request_headers(
+            root,
+            "messagebox",
+            "POST",
+            &url,
+            "application/json",
+            &body_bytes,
+            ts,
+            "",
+            "",
+            "",
+        ) {
+            for (k, v) in id_headers {
+                req = req.header(k, v);
+            }
+        }
+    }
+    let _ = req.body(body_bytes).send().await;
 }
 
 fn listed_sender(msg: &Value) -> Option<String> {

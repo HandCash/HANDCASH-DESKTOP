@@ -541,33 +541,88 @@ pub fn verify_holder_record(rec: &HolderRecord) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReleaseRequestEnvelope {
+    pub v: u8,
+    #[serde(rename = "type")]
     pub kind: String,
-    pub account_index: u32,
     pub identity_key: String,
-    pub requester_device_id: String,
-    pub requested_at_ms: i64,
+    pub device_id: String,
+    pub seq: u64,
+    pub nonce: String,
+    pub at: i64,
     pub signature: String,
+}
+
+impl ReleaseRequestEnvelope {
+    pub fn signing_preimage(&self) -> String {
+        format!(
+            "account-release-request\nv1\n{}\n{}\n{}\n{}\n{}",
+            self.identity_key, self.device_id, self.seq, self.nonce, self.at
+        )
+    }
 }
 
 pub fn build_signed_release_request(
     root: &SecretKeyBytes,
-    account_index: u32,
+    seq: u64,
     requester_device_id: &str,
     requested_at_ms: i64,
 ) -> Result<ReleaseRequestEnvelope, String> {
-    let identity_key = root.public_key_hex().map_err(|e| e.to_string())?;
-    let preimage = format!(
-        "BRC-249-release-request\n{account_index}\n{identity_key}\n{requester_device_id}\n{requested_at_ms}"
-    );
-    let sig = sign_ecdsa_compact(root, preimage.as_bytes()).map_err(|e| e.to_string())?;
-    Ok(ReleaseRequestEnvelope {
+    let identity_key = root
+        .public_key_hex()
+        .map_err(|e| e.to_string())?
+        .to_ascii_lowercase();
+    let nonce = encode_hex(&SecretKeyBytes::random().as_bytes()[..16]);
+    let mut env = ReleaseRequestEnvelope {
+        v: 1,
         kind: "release-request".into(),
-        account_index,
         identity_key,
-        requester_device_id: requester_device_id.to_string(),
-        requested_at_ms,
-        signature: encode_hex(&sig),
-    })
+        device_id: requester_device_id.to_string(),
+        seq,
+        nonce,
+        at: requested_at_ms,
+        signature: String::new(),
+    };
+    let sig = sign_ecdsa_compact(root, env.signing_preimage().as_bytes()).map_err(|e| e.to_string())?;
+    env.signature = encode_hex(&sig);
+    Ok(env)
+}
+
+/// Build the `/sendMessage` URL, headers, and serialized JSON body for a BRC-249
+/// `release-request`, matching `src/wallet/messageTransport.ts:sendToOwnBox` and
+/// `src/wallet/messageboxAuth.ts`.
+pub fn build_release_request_http_request(
+    root: &SecretKeyBytes,
+    base_url: &str,
+    req_env: &ReleaseRequestEnvelope,
+    timestamp_ms: i64,
+) -> Result<(String, Vec<(&'static str, String)>, Vec<u8>), String> {
+    let send_url = format!("{}/sendMessage", base_url.trim_end_matches('/'));
+    let payload = json!({
+        "message": {
+            "recipient": req_env.identity_key.trim().to_ascii_lowercase(),
+            "messageBox": ACCOUNT_HOLDING_BOX,
+            "body": serde_json::to_string(req_env).map_err(|e| e.to_string())?,
+        }
+    });
+    let body_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    let mut headers =
+        build_messagebox_auth_headers(root, "sendMessage", ACCOUNT_HOLDING_BOX, timestamp_ms)?;
+    if crate::messagebox::messagebox_host_allows_authrite(base_url) {
+        let id_headers = signed_identity_request_headers(
+            root,
+            "messagebox",
+            "POST",
+            &send_url,
+            "application/json",
+            &body_bytes,
+            timestamp_ms,
+            "",
+            "",
+            "",
+        )?;
+        headers.extend(id_headers);
+    }
+    Ok((send_url, headers, body_bytes))
 }
 
 /// Move an account held on another device to this device (BRC-249).
@@ -575,33 +630,57 @@ pub fn build_signed_release_request(
 /// request cannot be delivered, fails without forcing. If delivered and no
 /// live holder responds within the accept window, takes holding cleanly.
 pub async fn move_account_here(services: &AppServices, account_index: u32) -> Result<String, String> {
-    let (root, device_id) = {
+    let (root, device_id, seq) = {
         let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
         let active = guard.as_ref().ok_or("Wallet is locked.")?;
+        let acc_key = active
+            .vault
+            .master
+            .account_private_key(account_index)
+            .map_err(|e| format!("Failed to derive account #{account_index} key: {e}"))?;
         let dev = services
             .durable
             .get(DEVICE_ID_STORAGE_KEY)
             .unwrap_or_else(|| "native-device".to_string());
-        (active.deriver.root_key().clone(), dev)
+        let store_key = format!("{}{}", crate::state::VAULT_ACCOUNTS_PREFIX, active.vault.record.identity_key);
+        let seq = services
+            .durable
+            .get(&store_key)
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| {
+                v.get("accounts")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter().find(|item| {
+                            item.get("index").and_then(serde_json::Value::as_u64)
+                                == Some(account_index as u64)
+                        })
+                    })
+                    .and_then(|item| item.get("holding"))
+                    .and_then(|h| h.get("seq"))
+                    .and_then(serde_json::Value::as_u64)
+            })
+            .unwrap_or(0);
+        (acc_key, dev, seq)
     };
-    let req_env = build_signed_release_request(&root, account_index, &device_id, now_ms())?;
+    let ts = now_ms();
+    let req_env = build_signed_release_request(&root, seq, &device_id, ts)?;
     let base = default_messagebox_base(services);
-    let send_url = format!("{base}/sendMessage");
-    let headers = build_messagebox_auth_headers(&root, "POST", ACCOUNT_HOLDING_BOX, now_ms())?;
+    let (send_url, headers, body_bytes) =
+        build_release_request_http_request(&root, &base, &req_env, ts)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
-    let body = json!({
-        "recipient": req_env.identity_key,
-        "messageBox": ACCOUNT_HOLDING_BOX,
-        "body": serde_json::to_string(&req_env).unwrap_or_default(),
-    });
-    let mut req = client.post(&send_url).json(&body);
+    let mut req = client
+        .post(&send_url)
+        .header("content-type", "application/json")
+        .header("accept", "application/json");
     for (k, v) in headers {
         req = req.header(k, v);
     }
     let resp = req
+        .body(body_bytes)
         .send()
         .await
         .map_err(|e| format!("Could not deliver release request (move aborted, never forced): {e}"))?;
@@ -722,5 +801,96 @@ mod tests {
         assert_eq!(headers[2].1.len(), 32);
         assert_eq!(headers[3].0, "X-HandCash-Request-Signature");
         assert_eq!(headers[3].1.len(), 128);
+    }
+
+    fn verify_compact_sig(pub_hex: &str, message: &[u8], sig_hex: &str) -> bool {
+        let Ok(pk) = decode_hex(pub_hex) else { return false; };
+        let Ok(sig) = decode_hex(sig_hex) else { return false; };
+        if sig.len() != 64 {
+            return false;
+        }
+        let digest = sha256(message);
+        fn push_int(out: &mut Vec<u8>, bytes: &[u8]) {
+            let trimmed = bytes.iter().position(|&b| b != 0).map(|i| &bytes[i..]).unwrap_or(&[0]);
+            let pad = trimmed[0] & 0x80 != 0;
+            out.push(0x02);
+            out.push((trimmed.len() + usize::from(pad)) as u8);
+            if pad { out.push(0x00); }
+            out.extend_from_slice(trimmed);
+        }
+        let mut body = Vec::with_capacity(70);
+        push_int(&mut body, &sig[..32]);
+        push_int(&mut body, &sig[32..]);
+        let mut der = Vec::with_capacity(72);
+        der.push(0x30);
+        der.push(body.len() as u8);
+        der.extend_from_slice(&body);
+        verify_ecdsa_der(&pk, &digest, &der).unwrap_or(false)
+    }
+
+    #[test]
+    fn release_request_wire_and_send_message_auth_match_ts_contract() {
+        let sk = SecretKeyBytes::random();
+        let ik = sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let ts = 1_700_000_000_000i64;
+        let env = build_signed_release_request(&sk, 3, "dev-abc", ts).unwrap();
+        assert_eq!(env.v, 1);
+        assert_eq!(env.kind, "release-request");
+        assert_eq!(env.identity_key, ik);
+        assert_eq!(env.device_id, "dev-abc");
+        assert_eq!(env.seq, 3);
+        assert_eq!(env.nonce.len(), 32);
+        assert_eq!(env.at, ts);
+        assert!(verify_compact_sig(&ik, env.signing_preimage().as_bytes(), &env.signature));
+
+        let env_json: serde_json::Value = serde_json::to_value(&env).unwrap();
+        assert_eq!(env_json["v"], 1);
+        assert_eq!(env_json["type"], "release-request");
+        assert_eq!(env_json["identityKey"], ik);
+        assert_eq!(env_json["deviceId"], "dev-abc");
+        assert_eq!(env_json["seq"], 3);
+        assert_eq!(env_json["at"], ts);
+
+        let base = "https://brc-cloud.bcryderman.workers.dev/v1/messagebox";
+        let (url, headers, body_bytes) =
+            build_release_request_http_request(&sk, base, &env, ts).unwrap();
+        assert_eq!(url, format!("{base}/sendMessage"));
+
+        // Payload must wrap recipient/messageBox/body under `message`
+        let payload: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(payload["message"]["recipient"], ik);
+        assert_eq!(payload["message"]["messageBox"], ACCOUNT_HOLDING_BOX);
+        assert!(payload["message"]["body"].as_str().unwrap().contains("\"type\":\"release-request\""));
+
+        let hdr = |name: &str| -> String {
+            headers
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        // BRC-33 & BRC-103 signatures must bind method="sendMessage" (never "POST")
+        let brc33_preimage = format!("BRC-33-lite\nsendMessage\n{ACCOUNT_HOLDING_BOX}\n{ts}");
+        assert_eq!(hdr("X-BRC33-Identity"), ik);
+        assert!(verify_compact_sig(&ik, brc33_preimage.as_bytes(), &hdr("X-BRC33-Signature")));
+        let brc103_nonce = hdr("X-BRC103-Nonce");
+        let brc103_preimage = format!("BRC-103-identity\nsendMessage\n{ACCOUNT_HOLDING_BOX}\n{ts}\n{brc103_nonce}");
+        assert!(verify_compact_sig(&ik, brc103_preimage.as_bytes(), &hdr("X-BRC103-Signature")));
+
+        // BRC-CLOUD also receives HandCash-request-v1 headers with scope="messagebox"
+        assert_eq!(hdr("X-HandCash-Identity"), ik);
+        assert_eq!(hdr("X-HandCash-Timestamp"), ts.to_string());
+        assert_eq!(hdr("X-HandCash-Nonce").len(), 32);
+        assert_eq!(hdr("X-HandCash-Request-Signature").len(), 128);
+
+        // Non-BRC-CLOUD host omits HandCash-request-v1 headers
+        let (_, other_headers, _) = build_release_request_http_request(
+            &sk,
+            "https://messagebox.example.com/v1/messagebox",
+            &env,
+            ts,
+        )
+        .unwrap();
+        assert!(!other_headers.iter().any(|(k, _)| *k == "X-HandCash-Identity"));
     }
 }
