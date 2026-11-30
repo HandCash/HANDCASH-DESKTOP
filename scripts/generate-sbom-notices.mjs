@@ -137,12 +137,13 @@ function gitCommit(root) {
 }
 
 function collectBuiltArtifacts(root) {
+  const cargoProfile = (process.env.HANDCASH_CARGO_PROFILE || '').trim() || 'release'
   const candidates = [
     { name: 'wallet-engine-bundle', rel: 'packages/wallet-engine/dist/index.mjs' },
     { name: 'renderer-index', rel: 'dist/index.html' },
-    { name: 'native-aeon-linux', rel: 'native-desktop/target/release/handcash-aeon' },
-    { name: 'native-shell-linux', rel: 'native-desktop/target/release/handcash-shell' },
-    { name: 'native-sidecar-linux', rel: 'native-desktop/target/release/handcash-sidecar' },
+    { name: 'native-aeon-linux', rel: `native-desktop/target/${cargoProfile}/handcash-aeon` },
+    { name: 'native-shell-linux', rel: `native-desktop/target/${cargoProfile}/handcash-shell` },
+    { name: 'native-sidecar-linux', rel: `native-desktop/target/${cargoProfile}/handcash-sidecar` },
   ]
   const found = []
   for (const c of candidates) {

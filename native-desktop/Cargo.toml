@@ -46,3 +46,9 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 lto = true
 codegen-units = 1
 strip = true
+
+# Fast optimized profile for local developer installs (keeps full LTO for release builds).
+[profile.local-install]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

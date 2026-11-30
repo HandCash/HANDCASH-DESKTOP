@@ -7,8 +7,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 DEST="${HANDCASH_INSTALL_DIR:-$HOME/Applications/handcash/HandCash}"
+export HANDCASH_CARGO_PROFILE="${HANDCASH_CARGO_PROFILE:-local-install}"
 
-echo "==> Packaging…"
+echo "==> Packaging (profile: $HANDCASH_CARGO_PROFILE)…"
 npm run package:linux
 
 SRC="$(find release -maxdepth 2 -type d -name HandCash -path 'release/linux-*' | head -n 1)"

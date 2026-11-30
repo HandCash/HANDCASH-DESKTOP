@@ -73,15 +73,20 @@ if (!useDioxusNative && process.env.HANDCASH_SKIP_RENDERER !== '1') {
 
 // Keep artifacts in-tree (Cursor sandboxes otherwise redirect CARGO_TARGET_DIR).
 const cargoTargetDir = path.join(crate, 'target')
+const cargoProfile = (process.env.HANDCASH_CARGO_PROFILE || '').trim() || 'release'
+if (!/^[a-zA-Z0-9_-]+$/.test(cargoProfile)) {
+  throw new Error(`invalid HANDCASH_CARGO_PROFILE: ${cargoProfile}`)
+}
+const cargoProfileArgs = cargoProfile === 'release' ? ['--release'] : ['--profile', cargoProfile]
 if (useDioxusNative) {
-  console.log('==> cargo build --release -p handcash-app --no-default-features --features aeon --bin handcash-aeon (aeon-native)')
-  run('cargo', ['build', '--release', '-p', 'handcash-app', '--no-default-features', '--features', 'aeon', '--bin', 'handcash-aeon'], {
+  console.log(`==> cargo build ${cargoProfileArgs.join(' ')} -p handcash-app --no-default-features --features aeon --bin handcash-aeon (aeon-native)`)
+  run('cargo', ['build', ...cargoProfileArgs, '-p', 'handcash-app', '--no-default-features', '--features', 'aeon', '--bin', 'handcash-aeon'], {
     cwd: crate,
     env: { ...process.env, CARGO_TARGET_DIR: cargoTargetDir },
   })
 } else {
-  console.log('==> cargo build --release (native-desktop)')
-  run('cargo', ['build', '--release'], {
+  console.log(`==> cargo build ${cargoProfileArgs.join(' ')} (native-desktop)`)
+  run('cargo', ['build', ...cargoProfileArgs], {
     cwd: crate,
     env: { ...process.env, CARGO_TARGET_DIR: cargoTargetDir },
   })
@@ -92,7 +97,7 @@ const binName = useDioxusNative
   : target === 'win'
     ? 'handcash-shell.exe'
     : 'handcash-shell'
-const binSrc = path.join(cargoTargetDir, 'release', binName)
+const binSrc = path.join(cargoTargetDir, cargoProfile, binName)
 if (!fs.existsSync(binSrc)) {
   throw new Error(`missing ${binSrc} — build on ${target} (or install the Rust target)`)
 }
