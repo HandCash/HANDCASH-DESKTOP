@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.3.724] - 2026-11-30
+
+### Changed
+
+- Patch release (every push must ship a new version).
+
 ## [1.3.721] - 2026-11-23
 
 ### Changed

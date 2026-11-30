@@ -2174,6 +2174,13 @@ export async function createMarketPurchaseIntent(args: {
       'Market settlement is mainnet only.'
     )
   }
+  const { moveIfHeldElsewhere } = await import('./spendAutoMove')
+  const { activeAccountSpendRefusal } = await import('./vaultAccountHolding')
+  await moveIfHeldElsewhere(active)
+  const heldElsewhere = activeAccountSpendRefusal(getActiveWallet() ?? active)
+  if (heldElsewhere) {
+    throw new MarketListingError('ACCOUNT_HELD_ELSEWHERE', heldElsewhere)
+  }
   const proof = await verifyMarketListingProvenance(args)
   if (!proof.verified) {
     throw new MarketListingError(

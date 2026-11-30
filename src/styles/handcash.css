@@ -47,6 +47,8 @@
   --hc-accent-dim: var(--colors-aeon-accent-dim, hsl(var(--primary) / 0.14));
   /* Currency figures — neon on black; deep green on paper (see light block). */
   --hc-accent-deep: #57ff97;
+  --hc-accent-ink: #060a08;
+  --hc-positive: #3ecf8e;
   --hc-danger: var(--colors-aeon-danger, hsl(var(--destructive)));
   /* OLED: black pixels are off, so dark surfaces stay true black and are told apart by their borders. */
   --hc-glow: var(--hc-bg);
@@ -192,8 +194,10 @@ html[data-aeon-mode='light'] {
   --hc-accent: var(--hc-accent-deep);
   --hc-accent-2: var(--hc-accent-deep);
   --hc-accent-dim: color-mix(in srgb, var(--hc-accent-deep) 14%, transparent);
+  --hc-accent-ink: #ffffff;
 
   --hc-success: var(--hc-accent-deep);
+  --hc-positive: var(--hc-accent-deep);
 
   --hc-warn: #9a6700;
   --hc-error: #b91c1c;
@@ -2976,6 +2980,11 @@ button.wallet-detail-value.is-copied {
   background: rgba(0, 0, 0, 0.82);
 }
 
+html[data-aeon-mode='light'] .modal-backdrop,
+html[data-aeon-mode='light'] .permission-backdrop {
+  background: rgba(20, 24, 20, 0.45);
+}
+
 /* Locked-wallet fallback — center like Aeon dialog positioner (above titlebar). */
 .permission-positioner {
   z-index: 1101;
@@ -3038,7 +3047,7 @@ button.wallet-detail-value.is-copied {
   gap: 6px;
   margin: 10px 0;
   padding: 10px 12px;
-  background: rgba(87, 255, 151, 0.06);
+  background: color-mix(in srgb, var(--hc-accent) 6%, transparent);
   border-radius: var(--hc-radius);
 }
 
@@ -3107,7 +3116,7 @@ button.wallet-detail-value.is-copied {
   margin: 10px 0;
   padding: 10px 12px;
   border-radius: var(--hc-radius);
-  background: rgba(87, 255, 151, 0.06);
+  background: color-mix(in srgb, var(--hc-accent) 6%, transparent);
   display: grid;
   gap: 8px;
 }
@@ -4307,7 +4316,7 @@ li[data-aeon-state='failed'] .history-progress-range {
 }
 
 .key-slice-trigger:hover {
-  background: rgba(87, 255, 151, 0.04);
+  background: color-mix(in srgb, var(--hc-accent) 5%, transparent);
 }
 
 .key-slice-row {
@@ -5137,6 +5146,10 @@ html:not(.platform-mobile):not(.layout-compact) .wallet-hero-identity-chrome .wa
 
 .wallet-account-option:hover {
   background: #141418;
+}
+
+html[data-aeon-mode='light'] .wallet-account-option:hover {
+  background: var(--hc-hover);
 }
 
 .wallet-account-option.is-selected,
@@ -6089,104 +6102,25 @@ html:is(.platform-mobile, .layout-compact) .wallet-nav-actions-pill:not(.wallet-
   color: var(--hc-accent);
 }
 
-/* Handle as IPT (iptnft) — certificate held; tip awaits countersigned mode. */
-[data-aeon-scope='handle-ipt'] {
-  display: grid;
-  align-content: center;
-  gap: 6px;
-  width: 100%;
-  min-width: 0;
-  box-sizing: border-box;
-  padding: 10px 12px;
-  border: var(--hc-border-w) solid hsl(var(--border));
-  border-radius: calc(var(--hc-radius) * 2);
-  background: var(--hc-bg);
-  box-shadow: inset 0 2px 0 color-mix(in srgb, var(--hc-accent) 55%, transparent);
-}
-
-[data-aeon-scope='handle-ipt'][data-aeon-state='empty'] {
-  border-style: dashed;
-  box-shadow: none;
-}
-
 .chat-call-btn {
   margin-inline-end: auto;
 }
 
-/* Held handle: accent edge + larger name so ownership reads first. */
-[data-aeon-scope='handle-ipt'][data-aeon-state='certificate'],
-[data-aeon-scope='handle-ipt'][data-aeon-state='tip'] {
-  border-color: color-mix(in srgb, var(--hc-accent) 40%, hsl(var(--border)));
-  background: var(--hc-bg);
-}
-
-[data-aeon-scope='handle-ipt'] [data-aeon-part='held'] {
-  grid-template-columns: minmax(0, auto) auto;
-  align-items: center;
-  column-gap: 10px;
-}
-
-[data-aeon-scope='handle-ipt'] [data-aeon-part='held'] .identity-qr-handle {
-  font-size: clamp(1.35rem, 6cqi, 2rem);
-}
-
-[data-aeon-scope='handle-ipt'] [data-aeon-part='owned'] {
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--hc-accent) 18%, transparent);
-  color: var(--hc-accent);
-  font-size: var(--hc-text-2xs);
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  white-space: nowrap;
-}
-
-[data-aeon-scope='handle-ipt'] [data-aeon-part='held'] [data-aeon-part='lede'] {
-  grid-column: 1 / -1;
-}
-
-[data-aeon-scope='handle-ipt'] [data-aeon-part='head'] {
+.identity-meta {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-start;
+  gap: var(--hc-space-2);
+  flex: 1;
+  min-width: 0;
 }
 
-[data-aeon-scope='handle-ipt'] [data-aeon-part='title'] {
-  margin: 0;
-  font-family: var(--hc-font);
-  font-size: var(--hc-text-md);
-  font-weight: 650;
-  font-variant-caps: all-small-caps;
-  letter-spacing: 0.05em;
-  color: var(--hc-text);
+.identity-meta .identity-list {
+  width: 100%;
 }
 
-[data-aeon-scope='handle-ipt'] [data-aeon-part='profile'] {
-  font-family: var(--hc-mono, ui-monospace, monospace);
-  font-size: var(--hc-text-2xs);
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--hc-accent);
-}
-
-[data-aeon-scope='handle-ipt'] [data-aeon-part='empty'],
-[data-aeon-scope='handle-ipt'] [data-aeon-part='held'] {
-  display: grid;
-  gap: 6px;
-  justify-items: start;
-}
-
-[data-aeon-scope='handle-ipt'] [data-aeon-part='lede'] {
-  margin: 0;
-  color: var(--hc-muted);
-  font-size: var(--hc-text-xs);
-  line-height: 1.4;
-}
-
-[data-aeon-scope='handle-ipt'] .identity-claim-btn {
+.identity-claim-btn {
   width: fit-content;
   padding: 4px 10px;
   font-size: var(--hc-text-sm);
@@ -6327,8 +6261,8 @@ html:is(.platform-mobile, .layout-compact) .wallet-nav-actions-pill:not(.wallet-
 [data-aeon-scope="public-identities"] [data-aeon-part="chip"][data-aeon-state="revoked"],
 [data-aeon-scope="public-identities"] [data-aeon-part="chip"][data-aeon-state="imported"],
 [data-aeon-scope="public-identities"] [data-aeon-part="chip"][data-aeon-state="unlinked"] {
-  border-color: color-mix(in srgb, #f5a524 45%, transparent);
-  color: #f5a524;
+  border-color: color-mix(in srgb, var(--hc-warn) 45%, transparent);
+  color: var(--hc-warn);
 }
 
 .public-identity-actions {
@@ -6943,8 +6877,8 @@ html:is(.platform-mobile, .layout-compact)
   padding: 0 10px;
   height: 28px;
   border-radius: var(--hc-radius);
-  border: 1px solid rgb(255 107 107 / 34%);
-  background: rgb(255 107 107 / 10%);
+  border: 1px solid color-mix(in srgb, var(--hc-danger) 34%, transparent);
+  background: color-mix(in srgb, var(--hc-danger) 10%, transparent);
   color: var(--hc-danger);
   font-size: var(--hc-text-xs);
   font-weight: 600;
@@ -6954,8 +6888,8 @@ html:is(.platform-mobile, .layout-compact)
 }
 
 .activity-clear-failed:hover {
-  background: rgb(255 107 107 / 16%);
-  border-color: rgb(255 107 107 / 48%);
+  background: color-mix(in srgb, var(--hc-danger) 16%, transparent);
+  border-color: color-mix(in srgb, var(--hc-danger) 48%, transparent);
 }
 
 .activity-clear-failed:disabled {
@@ -6971,14 +6905,14 @@ html:is(.platform-mobile, .layout-compact)
 .wallet-health-trailing .wallet-health-alert {
   cursor: default;
   color: var(--hc-warn, #ffc857);
-  background: rgb(255 200 87 / 14%);
-  box-shadow: inset 0 0 0 1px rgb(255 200 87 / 42%);
+  background: color-mix(in srgb, var(--hc-warn, #ffc857) 14%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hc-warn, #ffc857) 42%, transparent);
 }
 
 .wallet-health-trailing .wallet-health-alert[data-tone='error'] {
   color: var(--hc-danger);
-  background: rgb(255 107 107 / 12%);
-  box-shadow: inset 0 0 0 1px rgb(255 107 107 / 42%);
+  background: color-mix(in srgb, var(--hc-danger) 12%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hc-danger) 42%, transparent);
 }
 
 .index-packs-progress {
@@ -6987,14 +6921,14 @@ html:is(.platform-mobile, .layout-compact)
   margin: 0 0 12px;
   padding: 10px 12px;
   border-radius: var(--hc-radius);
-  border: 1px solid rgb(255 255 255 / 8%);
-  background: rgb(255 255 255 / 4%);
+  border: 1px solid var(--hc-border);
+  background: var(--hc-sunken-soft);
 }
 
 .wallet-progress-bar {
   height: 4px;
   border-radius: 999px;
-  background: rgb(255 255 255 / 10%);
+  background: var(--hc-sunken-strong);
   overflow: hidden;
 }
 
@@ -7018,9 +6952,9 @@ html:is(.platform-mobile, .layout-compact)
   padding: 0 10px;
   height: 28px;
   border-radius: var(--hc-radius);
-  border: 1px solid rgb(0 212 170 / 34%);
-  background: rgb(0 212 170 / 10%);
-  color: var(--hc-brand);
+  border: 1px solid color-mix(in srgb, var(--hc-accent) 34%, transparent);
+  background: color-mix(in srgb, var(--hc-accent) 10%, transparent);
+  color: var(--hc-accent);
   font-size: var(--hc-text-xs);
   font-weight: 600;
   letter-spacing: 0.02em;
@@ -7029,8 +6963,8 @@ html:is(.platform-mobile, .layout-compact)
 }
 
 .activity-rebroadcast-failed:hover {
-  background: rgb(0 212 170 / 16%);
-  border-color: rgb(0 212 170 / 48%);
+  background: color-mix(in srgb, var(--hc-accent) 16%, transparent);
+  border-color: color-mix(in srgb, var(--hc-accent) 48%, transparent);
 }
 
 .activity-rebroadcast-failed:disabled {
@@ -8716,7 +8650,7 @@ html[data-aeon-mode='light']
 .app-money-cell {
   padding: 8px 10px;
   border-radius: var(--hc-radius);
-  background: rgba(87, 255, 151, 0.06);
+  background: color-mix(in srgb, var(--hc-accent) 6%, transparent);
   border: var(--hc-border-w) solid hsl(var(--border));
   display: grid;
   gap: 2px;
@@ -9236,7 +9170,7 @@ html[data-aeon-mode='light']
   position: relative;
   padding: 8px 12px 8px 28px;
   border-radius: var(--hc-radius);
-  background: rgba(87, 255, 151, 0.06);
+  background: color-mix(in srgb, var(--hc-accent) 6%, transparent);
   border: var(--hc-border-w) solid hsl(var(--border));
   color: var(--hc-text);
   font-size: var(--hc-text-md);
@@ -13418,7 +13352,7 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
 }
 
 .collect-collection-trigger:hover {
-  background: var(--hc-surface-hover, rgb(255 255 255 / 4%));
+  background: var(--hc-hover);
 }
 
 /* A compact overlapping deck (≤ 84px for four faces) so the shelf name keeps
@@ -13434,7 +13368,7 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
 }
 
 .collect-collection-trigger:hover .collect-facepile {
-  --facepile-bg: color-mix(in srgb, var(--hc-surface-2, var(--hc-surface)), rgb(255 255 255) 4%);
+  --facepile-bg: color-mix(in srgb, var(--hc-surface-2, var(--hc-surface)), var(--hc-text) 4%);
 }
 
 .collect-facepile-face {
@@ -14147,7 +14081,7 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
 }
 
 .fungible-activity-icon.is-burn {
-  color: #e8b060;
+  color: var(--hc-warn);
   border-color: color-mix(in srgb, #c9852a 55%, hsl(var(--border)));
   background: color-mix(in srgb, #c9852a 22%, hsl(var(--background)));
 }
@@ -16928,6 +16862,108 @@ html[data-aeon-mode='light'] .chat-sidebar {
 html[data-aeon-mode='light'] .chat-bubble {
   background: var(--chat-theirs);
   border-color: hsl(var(--border));
+  box-shadow: 0 1px 3px rgba(20, 24, 20, 0.07);
+}
+
+html[data-aeon-mode='light'] .chat-bubble.is-mine {
+  background: var(--chat-mine);
+  color: var(--chat-mine-fg);
+  border-color: color-mix(in srgb, var(--hc-accent) 26%, transparent);
+}
+
+html[data-aeon-mode='light'] .chat-bubble.is-card {
+  background: var(--hc-surface);
+  border-color: var(--hc-border);
+  color: var(--hc-text);
+}
+
+html[data-aeon-mode='light'] .chat-bubble.is-mine.is-card {
+  background: var(--chat-mine);
+  border-color: color-mix(in srgb, var(--hc-accent) 28%, transparent);
+  color: var(--hc-text);
+}
+
+html[data-aeon-mode='light'] .chat-bubble.is-tip,
+html[data-aeon-mode='light'] .chat-bubble.is-tip.is-mine {
+  background: linear-gradient(155deg, #fffdf5, #f9f2dc);
+  border-color: color-mix(in srgb, var(--hc-gold) 45%, transparent);
+  color: var(--hc-text);
+}
+
+html[data-aeon-mode='light'] .chat-card-badge,
+html[data-aeon-mode='light'] .chat-card-status[data-status='sent'],
+html[data-aeon-mode='light'] .chat-bubble[data-pay-status='sent'] .chat-card-meta {
+  color: var(--hc-accent);
+}
+
+html[data-aeon-mode='light'] .chat-card-status[data-status='pending'],
+html[data-aeon-mode='light'] .chat-hint {
+  color: var(--hc-warn);
+}
+
+html[data-aeon-mode='light'] .chat-card-btn-primary,
+html[data-aeon-mode='light'] .chat-send-btn,
+html[data-aeon-mode='light'] .chat-shell--fullscreen .chat-unread-badge {
+  color: var(--hc-accent-ink);
+}
+
+html[data-aeon-mode='light'] .chat-system {
+  background: var(--hc-sunken);
+  border-color: var(--hc-border);
+  color: var(--hc-muted);
+}
+
+html[data-aeon-mode='light'] .chat-peer-row .friend-avatar,
+html[data-aeon-mode='light'] .chat-msg-avatar,
+html[data-aeon-mode='light'] .chat-thread-avatar {
+  background: var(--hc-sunken-strong);
+  color: var(--hc-text);
+}
+
+html[data-aeon-mode='light'] .chat-thread-tab[data-active],
+html[data-aeon-mode='light'] .chat-action-btn:hover {
+  background: var(--hc-hover);
+}
+
+html[data-aeon-mode='light'] .chat-payment-activity-row {
+  background: var(--hc-surface);
+  border-color: var(--hc-border);
+}
+
+html[data-aeon-mode='light'] .handle-verified-badge {
+  color: var(--hc-accent-ink);
+  background: var(--hc-accent);
+}
+
+html[data-aeon-mode='light'] .chat-shell.chat-shell--fullscreen {
+  background: var(--hc-bg);
+  box-shadow: none;
+}
+
+html[data-aeon-mode='light'] .chat-shell--fullscreen .chat-topbar,
+html[data-aeon-mode='light'] .chat-shell--fullscreen .chat-thread-head {
+  background: color-mix(in srgb, var(--hc-surface) 92%, transparent);
+  border-bottom-color: var(--hc-border);
+}
+
+html[data-aeon-mode='light'] .chat-shell--fullscreen .chat-sidebar {
+  background: hsl(var(--secondary));
+  border-right-color: var(--hc-border);
+}
+
+html[data-aeon-mode='light'] .chat-shell--fullscreen .chat-thread {
+  background: var(--hc-surface);
+}
+
+html[data-aeon-mode='light'] .chat-shell--fullscreen .chat-peer-row[data-selected] {
+  background: var(--hc-accent-dim);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hc-accent) 26%, transparent);
+}
+
+html[data-aeon-mode='light'] .chat-shell--fullscreen .chat-composer {
+  background: var(--hc-surface);
+  border-top-color: var(--hc-border);
+  box-shadow: 0 -4px 16px rgba(20, 24, 20, 0.06);
 }
 
 html[data-aeon-mode='light'] .app-toast.aeonToast__root,
@@ -19277,11 +19313,11 @@ html[data-aeon-mode='light']:not(.platform-mobile):not(.layout-compact)
 }
 
 :is([data-aeon-scope='swap'], [data-aeon-scope='swap-offers']) [data-aeon-scope='statusBanner'][data-aeon-part='root'][data-aeon-state~='warning'] {
-  --banner-tone: #f5a524;
+  --banner-tone: var(--hc-warn);
 }
 
 :is([data-aeon-scope='swap'], [data-aeon-scope='swap-offers']) [data-aeon-scope='statusBanner'][data-aeon-part='root'][data-aeon-state~='danger'] {
-  --banner-tone: #f04848;
+  --banner-tone: var(--hc-danger);
 }
 
 :is([data-aeon-scope='swap'], [data-aeon-scope='swap-offers']) [data-aeon-scope='statusBanner'][data-aeon-part='root'] [data-aeon-part='copy'] {
@@ -19490,12 +19526,12 @@ html[data-aeon-mode='light']:not(.platform-mobile):not(.layout-compact)
 }
 
 [data-aeon-scope='swap-route-badge'][data-route='exolix'] {
-  background: color-mix(in srgb, #f5a524 14%, transparent);
-  color: #f5a524;
+  background: color-mix(in srgb, var(--hc-warn) 14%, transparent);
+  color: var(--hc-warn);
 }
 
 [data-aeon-scope='swap-status'] {
-  --tone: #5aa9ff;
+  --tone: var(--hc-info);
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -19525,11 +19561,11 @@ html[data-aeon-mode='light']:not(.platform-mobile):not(.layout-compact)
 }
 
 [data-aeon-scope='swap-status'][data-tone='returned'] {
-  --tone: #f5a524;
+  --tone: var(--hc-warn);
 }
 
 [data-aeon-scope='swap-status'][data-tone='stopped'] {
-  --tone: #f04848;
+  --tone: var(--hc-danger);
 }
 
 @keyframes swap-status-pulse {
@@ -19791,7 +19827,7 @@ html[data-aeon-mode='light'] .balance-split-share[data-chain] {
   --ticker-dot: 4px;
   --ticker-dot-active: 10px;
   --ticker-spark-h: 24px;
-  order: 3;
+  order: 2;
   flex: 0 0 auto;
   min-height: 0 !important;
   height: auto !important;
@@ -20218,9 +20254,9 @@ html[data-aeon-mode='light']
   justify-items: center;
   text-align: center;
   padding: 18px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  border: 1px solid var(--hc-border);
   border-radius: calc(var(--hc-radius) * 2);
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--hc-sunken-soft);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
 }
@@ -20596,11 +20632,14 @@ html[data-aeon-mode='light'] .wallet-hero .wallet-nav-actions-pill .wallet-balan
   box-sizing: border-box;
   flex: 0 0 min(340px, 86%);
   aspect-ratio: 1.586;
+  min-height: 214px;
   border-radius: 16px;
   padding: 18px 20px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
+  align-items: stretch;
+  text-align: left;
   scroll-snap-align: start;
   cursor: pointer;
   color: #fff;
@@ -20611,27 +20650,47 @@ html[data-aeon-mode='light'] .wallet-hero .wallet-nav-actions-pill .wallet-balan
   background: linear-gradient(135deg, var(--hc-brand, #0a3d22) 0%, color-mix(in srgb, var(--hc-brand, #0a3d22) 55%, #000) 100%);
 }
 .id-card:focus-visible { outline: 2px solid var(--hc-accent, #fff); outline-offset: 3px; }
-.id-card-top, .id-card-bottom { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.id-card-top, .id-card-bottom { display: flex; justify-content: space-between; align-items: center; gap: 10px; width: 100%; }
 .id-card-title { font-size: 1.1rem; font-weight: 700; letter-spacing: 0.02em; }
 .id-card-kind { font-size: 0.7rem; letter-spacing: 0.12em; opacity: 0.7; }
 .id-card-chip {
   width: 44px; height: 33px; border-radius: 6px;
+  align-self: flex-start;
   background: linear-gradient(135deg, #f1d98a, #b8953a);
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.25);
 }
 .id-card-number {
-  display: grid;
-  grid-template-columns: repeat(4, auto);
-  justify-content: space-between;
-  font-size: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  font-size: 0.95rem;
+  line-height: 1.25;
   letter-spacing: 0.08em;
   text-shadow: 0 1px 0 rgba(0, 0, 0, 0.4);
+}
+.id-card-number-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  gap: 8px;
 }
 .id-card-holder { font-size: 0.78rem; letter-spacing: 0.14em; opacity: 0.85; }
 .id-card-mark {
   width: 34px; height: 22px; border-radius: 11px;
   background: radial-gradient(circle at 35% 50%, rgba(255,255,255,0.85) 0 9px, transparent 10px),
               radial-gradient(circle at 65% 50%, rgba(255,255,255,0.45) 0 9px, transparent 10px);
+}
+.id-card-mark-ipt {
+  width: auto;
+  height: auto;
+  border-radius: 0;
+  background: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(255, 255, 255, 0.92);
 }
 html[data-aeon-mode='light'] .id-card[data-aeon-state='key'] {
   background: linear-gradient(135deg, #2a2a30 0%, #55555f 100%);

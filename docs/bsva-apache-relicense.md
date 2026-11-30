@@ -30,3 +30,22 @@ Status: technical record of a public upstream change, not legal clearance.
 2. Narrow the unsent BSVA request (`docs/multicurrency-permission-request.md`) to the pre-2026 Wallet Toolbox v4 snapshot only, or rebase `packages/wallet-engine` onto post-relicense Toolbox code with the v4 portions removed.
 3. Restore the missing v4 texts in `packages/wallet-engine/LICENSES/` byte-identical from snapshot `d215223a` (gate L2).
 4. Counsel confirms before any public "multicurrency is licence-clear" claim; ownership (L5) is unchanged.
+
+## Update — 29 November 2026 (npm Apache-2.0 audit & L2–L4 local closure)
+
+### L1 npm registry availability & upgrade impact
+
+All three BSV packages now have Apache-2.0 releases published on npm (each shipping `LICENSE`, `NOTICE`, and `PATENTS`):
+
+| Package | Installed | First Apache-2.0 | Latest Apache-2.0 (2026-11-27) | Peer/Engine & Upgrade Impact | Historical Notice Caveat |
+|---|---|---|---|---|---|
+| `@bsv/sdk` | `2.8.11` (Open BSV v6) | `4.1.0` | `4.2.0` | Major `2.8.11 -> 4.2.0`; `node >= 22` (local `v26.13.0`); wildcard `./primitives/*` and `./wallet/*` exports retain `AESGCM.js`, `Hash.js`, `utils.js`, `validationHelpers.js` used by `packages/wallet-engine`. Needs full custody/signing/BRC-100 regression pass before bumping. | `THIRD_PARTY_NOTICES.md` still retains pre-2026 Open BSV v4 (`d215223a`), bitcoin-sv test material (v5 AND MIT), and Teranode test material (v6). |
+| `@bsv/verifast` | `0.3.6` (Open BSV v6) | `0.3.10` | `0.3.10` | Low-risk patch bump; peerDep `@bsv/sdk: ^2.1.8 || ^3.0.0 || ^4.0.1` (compatible before or after SDK upgrade); used only for BSV script verification (`BdkVerifier`). | Wraps C++/WASM BDK 1.2.2 (Open BSV Legacy AND MIT), bitcoin-sv (v5 AND MIT), and pre-2026 VeriFast v4. Remains BSV-only. |
+| `@bsv/webrtpay` | `file:vendor/bsv-webrtpay-0.2.1.tgz` (Open BSV v6) | `0.2.4` | `0.2.4` | Low-risk patch bump; replaces vendored tarball; peerDep `@bsv/sdk: ^2.8.6 || ^3.0.0 || ^4.0.1`; `node >= 22`; `ws ^8.21.3`; root exports intact. | Clean Apache-2.0 (`LICENSE`, `NOTICE`, `PATENTS` only; no Open BSV v4/v5/v6 notices). |
+
+`@bsv/wallet-toolbox@2.18.1` is also published under `Apache-2.0` on npm; `packages/wallet-engine` still carries the pre-2026 Wallet Toolbox v4 snapshot (`d215223a`) until granted, rebased, or retired by the Rust cutover.
+
+### L2–L4 local closure
+
+- **L2 closed locally:** Restored byte-identical `packages/wallet-engine/LICENSE.txt` (`sha256=bac995a0c84dd533f7d5335b6d870aae9fee7d28d189b8aa78b103e0c9932bc0`, matching `LICENSE.upstream.txt` and `ts-stack` `4760b26d~1:LICENSE.txt`), `packages/wallet-engine/LICENSES/Open-BSV-License-4-wallet-pre-2026.txt` (`sha256=4d618174402ba25005d71ce752b72662cc829cd04768a727cec2a66134a6a3d9`), and `packages/wallet-engine/LICENSES/Open-BSV-License-4-wallet-client-pre-2026.txt` (`sha256=c4f6a3ca5c169ebfaba88747696e370b35705f9b276450b2ae768400919c5ab1`).
+- **L3–L4 local pipeline closed:** Added `scripts/generate-sbom-notices.mjs` (tested in `scripts/generate-sbom-notices.test.mjs`) and wired it into `scripts/package-native-desktop.mjs` so every packaged Desktop build generates and bundles CycloneDX 1.5 `sbom.cdx.json`, consolidated `THIRD_PARTY_NOTICES.txt`, and `LICENSES/wallet-engine/`, failing closed if any `THIRD_PARTY_NOTICES.md` reference is missing. Signed release CI artifacts and Mobile APK provenance remain external release-time checks.

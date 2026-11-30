@@ -98,6 +98,23 @@ const eventOf = (step: Exclude<SettleStep, { kind: 'wait' }>): SwapSettleEvent =
   }
 }
 
+/** Ensure the open account is held here (moving on demand if held elsewhere) before user-initiated swap signing. */
+async function ensureSwapAccountHeld(): Promise<ActiveWallet> {
+  const active = requireActiveWallet()
+  const [{ moveIfHeldElsewhere }, { activeAccountSpendRefusal }] = await Promise.all([
+    import('../spendAutoMove'),
+    import('../vaultAccountHolding'),
+  ])
+  await moveIfHeldElsewhere(active)
+  const current = requireActiveWallet()
+  if (current.identityKey !== active.identityKey || current.accountIndex !== active.accountIndex) {
+    throw new Error('Wallet account changed')
+  }
+  const refusal = activeAccountSpendRefusal(current)
+  if (refusal) throw new Error(refusal)
+  return current
+}
+
 // ── Taking an offer ───────────────────────────────────────────────────────
 
 /**
@@ -122,7 +139,7 @@ export function ownTakenOf(): ReadonlyMap<string, bigint> {
  * returns at T1.
  */
 export async function takeSwapOffer(offer: SignedSwapOffer, pay: bigint): Promise<SettleRecord> {
-  const active = requireActiveWallet()
+  const active = await ensureSwapAccountHeld()
   const mine = Object.values(readSettleState().swaps).filter((s) => s.role === 'taker' && s.terms.offer.nonce === offer.nonce)
   const left = offerRemaining(offer, mine)
   if (!takeFits(offer, left, pay)) {
@@ -155,7 +172,7 @@ export async function takeSwapOffer(offer: SignedSwapOffer, pay: bigint): Promis
 
 /** Publish an offer as the open account, remembered so a take of it is answered. */
 export async function publishOwnSwapOffer(draft: SwapOfferDraft): Promise<SignedSwapOffer> {
-  const active = requireActiveWallet()
+  const active = await ensureSwapAccountHeld()
   const { publicMessageboxBase } = await import('../messageTransport')
   const { publishSwapOffer } = await import('./offerBook')
   const offer = await publishSwapOffer(draft, { rootKeyHex: active.rootKeyHex, messagebox: publicMessageboxBase() })
@@ -165,7 +182,7 @@ export async function publishOwnSwapOffer(draft: SwapOfferDraft): Promise<Signed
 
 /** Withdraw one of the open account's offers; a take arriving after this is declined. */
 export async function cancelOwnSwapOffer(nonce: string): Promise<void> {
-  const active = requireActiveWallet()
+  const active = await ensureSwapAccountHeld()
   markOfferCancelled(nonce)
   const { cancelSwapOffer } = await import('./offerBook')
   await cancelSwapOffer(nonce, { rootKeyHex: active.rootKeyHex })

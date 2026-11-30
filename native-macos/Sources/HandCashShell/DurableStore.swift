@@ -27,6 +27,13 @@ final class DurableStore {
     private(set) var vaultOpenError: String?
 
     static func defaultDirectory() -> URL {
+        if let raw = ProcessInfo.processInfo.environment["HANDCASH_USER_DATA"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty
+        {
+            return URL(fileURLWithPath: raw, isDirectory: true)
+                .appendingPathComponent("thin-shell", isDirectory: true)
+                .appendingPathComponent("durable", isDirectory: true)
+        }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base
             .appendingPathComponent("HandCash", isDirectory: true)
@@ -75,10 +82,23 @@ final class DurableStore {
 
     func set(_ key: String, _ value: String, allowVaultIdentityReplace: Bool) -> Bool {
         if key.isEmpty { return false }
-        if value.isEmpty { return remove(key) }
-        if key == Self.vaultKey, let previous = get(key), previous != value {
-            if !vaultReplaceAllowed(previous, value, allowVaultIdentityReplace) { return false }
-            if !archiveVault(previous) { return false }
+        if value.isEmpty {
+            if key == Self.vaultKey { return false }
+            return remove(key)
+        }
+        if key == Self.vaultKey, let existingRaw = readFile(key) {
+            if let previous = get(key) {
+                if previous != value {
+                    if !vaultReplaceAllowed(previous, value, allowVaultIdentityReplace) { return false }
+                    if !archiveVault(previous) { return false }
+                }
+            } else {
+                if !allowVaultIdentityReplace {
+                    NSLog("[DurableStore] refused to overwrite unreadable existing vault")
+                    return false
+                }
+                if !archiveVault(existingRaw) { return false }
+            }
         }
         let toStore = sealIfVault(key, value)
         let ok = put(key, toStore, cachePlain: value)
@@ -91,6 +111,14 @@ final class DurableStore {
             )
         }
         return ok
+    }
+
+    func currentVaultOpenError() -> String? {
+        if let err = vaultOpenError { return err }
+        if fm.fileExists(atPath: fileURL(for: Self.vaultKey).path) {
+            _ = get(Self.vaultKey)
+        }
+        return vaultOpenError
     }
 
     func safeStorageAvailable() -> Bool {
@@ -145,9 +173,22 @@ final class DurableStore {
         let tmp = url.appendingPathExtension("tmp")
         do {
             try value.write(to: tmp, atomically: true, encoding: .utf8)
-            if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
-            try fm.moveItem(at: tmp, to: url)
-            if key.count > Self.maxPlainName {
+            // Atomic POSIX rename so a crash never leaves the vault file deleted.
+            if Darwin.rename(tmp.path, url.path) != 0 {
+                let code = errno
+                try? fm.removeItem(at: tmp)
+                NSLog("[DurableStore] atomic rename failed (errno=%d)", code)
+                return false
+            }
+            if isVaultKey(key) {
+                guard let readBack = try? String(contentsOf: url, encoding: .utf8),
+                      readBack == value
+                else {
+                    NSLog("[DurableStore] vault read-back verification failed")
+                    return false
+                }
+            }
+            if !Self.isPlainName(key) {
                 try key.write(to: sidecarURL(for: key), atomically: true, encoding: .utf8)
             }
             cache[key] = .some(cachePlain ?? value)
@@ -178,7 +219,7 @@ final class DurableStore {
             NSLog("[DurableStore] vault guard parse failed — refusing write")
             return false
         }
-        if before.isEmpty || after.isEmpty || before == after { return true }
+        if !before.isEmpty && before == after { return true }
         if !allow {
             NSLog(
                 "[DurableStore] blocked vault identity overwrite %@ → %@",
@@ -222,7 +263,18 @@ final class DurableStore {
 
     private func openIfVault(_ key: String, _ raw: String) throws -> String {
         guard isVaultKey(key) else { return raw }
-        return try KeychainSeal.unseal(raw)
+        if !KeychainSeal.isSealed(raw), raw.hasPrefix("sealed:") {
+            throw KeychainSeal.SealError.decryptFailed
+        }
+        let plain = try KeychainSeal.unseal(raw)
+        if key == Self.vaultKey {
+            guard let data = plain.data(using: .utf8),
+                  (try? JSONSerialization.jsonObject(with: data)) != nil
+            else {
+                throw KeychainSeal.SealError.corrupt
+            }
+        }
+        return plain
     }
 
     private static func isPlainName(_ key: String) -> Bool {

@@ -4,9 +4,11 @@ import { Button } from '@aeon-ui/react'
 import { getActiveWallet, refreshSelectedWalletBalance } from '../wallet/session'
 import {
   accountViewBalance,
+  accountViewSats,
   clearAccountView,
   defaultTakeSteps,
   getAccountView,
+  loadAccountViewProjection,
   subscribeAccountView,
   takeViewedAccountForSpend,
 } from '../wallet/accountView'
@@ -235,10 +237,16 @@ export function Dashboard({
   )
   const activeFlow = useSyncExternalStore(subscribeNav, () => getNavState().child?.type ?? null)
   /** An account held on another device, shown read-only; never moved by viewing. */
-  const viewed = useSyncExternalStore(subscribeAccountView, getAccountView)
+  const viewed = useSyncExternalStore(subscribeAccountView, getAccountView, getAccountView)
   const [takingViewed, setTakingViewed] = useState(false)
   // The view belongs to this open account; leave it when the account changes or the dashboard closes.
   useEffect(() => () => clearAccountView(), [profile.identityKey])
+  useEffect(() => {
+    if (!viewed) return
+    const master = getWalletRuntime()?.instance?.vaultMaster
+    if (!master) return
+    void loadAccountViewProjection(viewed, master)
+  }, [viewed?.identityKey, viewed?.accountIndex, viewed?.chain])
 
   /**
    * Spending from a viewed account moves it here quietly first. The flow opens
@@ -812,7 +820,22 @@ export function Dashboard({
           data-aeon-shell={compact ? 'compact' : 'wide'}
         >
           <div className="connected-panel-head wallet-hero-head">
-            <FiatCurrencyMenu amountLabel={usdLabel} pending={balancePending} />
+            {(() => {
+              const viewedBalance = viewed ? accountViewBalance(viewed) : null
+              const viewedSats = viewedBalance ? accountViewSats(viewedBalance) : null
+              return (
+                <FiatCurrencyMenu
+                  amountLabel={
+                    viewed
+                      ? viewedSats != null
+                        ? formatUsdFromSats(viewedSats, usdPerBsv)
+                        : '—'
+                      : usdLabel
+                  }
+                  pending={viewed ? viewedBalance?.kind === 'loading' : balancePending}
+                />
+              )
+            })()}
             {(() => {
               const identity = walletIdentityChip(profile, claimedHandle)
               if (!identity) return null
@@ -832,25 +855,30 @@ export function Dashboard({
           <div className="wallet-hero-main">
             {viewed ? (() => {
               const shown = accountViewBalance(viewed)
+              const shownSats = accountViewSats(shown)
               return (
                 <div className="wallet-balance-block" data-aeon-part="view-only" data-aeon-state={shown.kind}>
                   <div className="wallet-balance-slot">
                     <span className="wallet-balance" data-aeon-part="balance" data-aeon-state="view-only">
                       <span className="balance balance-primary balance-coin">
-                        {shown.kind === 'cached' ? formatBsvSignificant(shown.sats) : '—'}
+                        {shownSats != null ? formatBsvSignificant(shownSats) : '—'}
                       </span>
                     </span>
                   </div>
                   <p className="wallet-view-note" role="status">
                     {takingViewed
                       ? `Moving ${viewed.name} here…`
-                      : `${viewed.name} is held on another device · ${
-                          shown.kind === 'cached' && shown.readAt > 0
-                            ? `balance as of ${new Date(shown.readAt).toLocaleString()}`
-                            : shown.kind === 'cached'
-                              ? 'last known balance'
-                              : 'balance unavailable'
-                        }. Sending from it moves it here.`}
+                      : shown.kind === 'loading'
+                        ? `Loading ${viewed.name}… (held on another device)`
+                        : `${viewed.name} is held on another device · ${
+                            shown.kind === 'remote' && shown.readAt > 0
+                              ? `remote snapshot as of ${new Date(shown.readAt).toLocaleString()}`
+                              : shown.kind === 'cached' && shown.readAt > 0
+                                ? `balance as of ${new Date(shown.readAt).toLocaleString()}`
+                                : shownSats != null
+                                  ? 'last known balance'
+                                  : 'balance unavailable'
+                          }. Sending from it moves it here.`}
                   </p>
                 </div>
               )
@@ -969,7 +997,16 @@ export function Dashboard({
       </div>
 
       <RenderProbe id="side">
-        <DashboardSideColumn profile={profile} heldBsvSats={balancePending ? null : balanceSats} />
+        <DashboardSideColumn
+          profile={profile}
+          heldBsvSats={
+            viewed
+              ? accountViewSats(accountViewBalance(viewed))
+              : balancePending
+                ? null
+                : balanceSats
+          }
+        />
       </RenderProbe>
     </section>
   )

@@ -1,5 +1,11 @@
-import { memo, useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { WalletProfile } from '../machines/appMachine'
+import {
+  accountViewBalance,
+  clearAccountView,
+  getAccountView,
+  subscribeAccountView,
+} from '../wallet/accountView'
 import { useCompactShell } from '../wallet/isCompactShell'
 import {
   resolvePermission,
@@ -39,6 +45,7 @@ type Props = {
  */
 export const DashboardSideColumn = memo(function DashboardSideColumn({ profile, heldBsvSats }: Props) {
   const compact = useCompactShell()
+  const viewed = useSyncExternalStore(subscribeAccountView, getAccountView, getAccountView)
   const sideRef = useRef<HTMLElement>(null)
   const [pendingPrompt, setPendingPrompt] = useState<PendingPrompt | null>(null)
   const [paymentProgress, setPaymentProgressState] = useState<PaymentProgress>(() =>
@@ -121,7 +128,7 @@ export const DashboardSideColumn = memo(function DashboardSideColumn({ profile, 
   }, [pendingPrompt])
 
   if (compact) {
-    // Compact layout (see layout-compact.css) places this below hero and nav;
+    // Compact layout (see layout-compact.css) places this between hero and nav;
     // it is also the only toast viewport on phone shells.
     return <WhatIsBsvPanel heldBsvSats={heldBsvSats} />
   }
@@ -168,7 +175,38 @@ export const DashboardSideColumn = memo(function DashboardSideColumn({ profile, 
             />
           ) : null}
         </section>
-      ) : (
+      ) : viewed ? (() => {
+        const shown = accountViewBalance(viewed)
+        return (
+          <>
+            {sideScanOpen ? <ScanPanel placement="side" /> : <WhatIsBsvPanel heldBsvSats={heldBsvSats} />}
+            <section
+              className="panel wallet-view-side-panel"
+              data-aeon-part="view-only-side"
+              data-aeon-state={shown.kind}
+              aria-label={`${viewed.name} read-only status`}
+            >
+              <p className="send-status-title">{viewed.name} · Read-only</p>
+              <p className="send-status-sub">
+                {shown.kind === 'loading'
+                  ? 'Loading remote snapshot from another device…'
+                  : shown.kind === 'remote'
+                    ? `Held on another device${
+                        shown.actionCount != null ? ` · ${shown.actionCount} recorded action${shown.actionCount === 1 ? '' : 's'}` : ''
+                      }. Recent activity stays on the holding device.`
+                    : 'Held on another device. Recent activity stays on the holding device.'}
+              </p>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => clearAccountView()}
+              >
+                Back to held wallet
+              </button>
+            </section>
+          </>
+        )
+      })() : (
         <>
           {sideScanOpen ? <ScanPanel placement="side" /> : <WhatIsBsvPanel heldBsvSats={heldBsvSats} />}
           <RenderProbe id="recent-activity">

@@ -1,5 +1,6 @@
 import { errorText } from '../errorText'
-import { Beef, Transaction, Utils } from '@bsv/sdk'
+import { Beef, Transaction, Utils, type ChainTracker } from '@bsv/sdk'
+import { readBeaconPackage, type BeaconPackage } from './beacon'
 import { rememberHeldBntAssets } from './heldAssets'
 import { bntDeployArt } from './art'
 import { createActor } from 'xstate'
@@ -125,6 +126,8 @@ type Wire =
       proof: BntPackage
       /** Atomic BEEF of the subject for the recipient's toolbox, when it fits. */
       beef?: string
+      /** Optional BRC-253 §9 beacon release package for released IPT transfers. */
+      beacon?: BeaconPackage
     }
   | { v: 1; t: 'need'; asset: string; deploy: string; txid: string }
   | { v: 1; t: 'history'; asset: string; proof: BntPackage }
@@ -1748,7 +1751,12 @@ async function askFor(active: ActiveWallet, peer: string, wire: Extract<Wire, { 
  * the deploy. A deploy is never credited by a transfer, and a countersigned
  * asset is left in the box until this wallet can file it.
  */
-async function ingestTransfer(active: ActiveWallet, sender: string, wire: Extract<Wire, { t: 'transfer' }>): Promise<'filed' | 'invalid' | 'retry'> {
+async function ingestTransfer(
+  active: ActiveWallet,
+  sender: string,
+  wire: Extract<Wire, { t: 'transfer' }>,
+  tracker?: ChainTracker,
+): Promise<'filed' | 'invalid' | 'retry'> {
   const startedAt = Date.now()
   const from = sender.trim().toLowerCase()
   if (!KEY_RE.test(from) || String(wire.senderIdentityKey ?? '').toLowerCase() !== from) return 'invalid'
@@ -1768,7 +1776,6 @@ async function ingestTransfer(active: ActiveWallet, sender: string, wire: Extrac
       return 'invalid'
     }
     if (!(await holdsUnder(active, remittance, read.clause.holder, read.clause.mode))) return 'invalid'
-    if (read.clause.mode !== 'open') return 'retry'
     mine.push({ vout: o.vout, read, remittance })
   }
   const deploy = await deployOf(active, wire.asset, at, pkg.deploys.get(at.txid))
@@ -1777,11 +1784,17 @@ async function ingestTransfer(active: ActiveWallet, sender: string, wire: Extrac
     await askFor(active, from, wire, at.txid)
     return 'retry'
   }
-  if (deploy.fields.mode !== 'open') return 'retry'
+  if (mine.some((m) => m.read.clause.mode !== deploy.fields.mode)) return 'invalid'
+  const beaconPkg = wire.beacon !== undefined ? readBeaconPackage(wire.beacon) : null
+  if (wire.beacon !== undefined && !beaconPkg) return 'invalid'
   const basket = bntFilingOf(deploy.fields.kind, deploy.fields.mode)
   const filed = await active.wallet.listOutputs({ basket, includeTags: true, limit: 10_000 })
   if ((filed.outputs ?? []).some((o) => o.outpoint.replace('_', '.').startsWith(`${txid}.`))) return 'filed'
   for (const tx of [...pkg.txs.values(), ...pkg.deploys.values()]) await putBntTx(tx).catch(() => {})
+  const releaseContext =
+    deploy.fields.mode === 'countersign' && tracker
+      ? { chain: beaconPkg?.chain, tracker }
+      : undefined
   const walk = await walkBnt(
     txid,
     deploy,
@@ -1792,6 +1805,7 @@ async function ingestTransfer(active: ActiveWallet, sender: string, wire: Extrac
     },
     (id) => isBntValidatedSync(id, wire.asset),
     backingSource(pkg.backing),
+    releaseContext,
   )
   if (!walk.ok) {
     console.warn(`[bnt] transfer ${txid.slice(0, 12)}… ${walk.reason} at ${walk.txid.slice(0, 12)}… — ${walk.detail}`)
@@ -1939,4 +1953,13 @@ export async function serveBntBox(opts?: { force?: boolean }): Promise<void> {
 /** Every deploy output a transaction carries, for callers that only hold its body. */
 export function bntDeploysOf(tx: Transaction): BntDeploy[] {
   return readBntDeploys(tx)
+}
+
+/** File a BNT or IPT transfer delivery into the active wallet (BRC-255 §8 / BRC-253 §11). */
+export async function ingestBntTransfer(
+  sender: string,
+  wire: Extract<Wire, { t: 'transfer' }>,
+  tracker?: ChainTracker,
+): Promise<'filed' | 'invalid' | 'retry'> {
+  return ingestTransfer(requireActive(), sender, wire, tracker)
 }

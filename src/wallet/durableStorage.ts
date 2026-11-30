@@ -435,10 +435,13 @@ export function durableSetItem(key: string, value: string, opts?: DurableSetOpti
       noteStoreCost('write', key, writeStartedAt, value.length)
       if (typeof ok === 'boolean') {
         // The shell owns the durable copy — localStorage is only a small-key mirror.
-        mirrorLocally(key, value)
-        // A rejected write must not be cached as though it stuck.
-        if (ok) cache.set(key, value)
-        else cache.delete(key)
+        // A rejected write must not be cached or mirrored as though it stuck.
+        if (ok) {
+          mirrorLocally(key, value)
+          cache.set(key, value)
+        } else {
+          cache.delete(key)
+        }
         return ok
       }
     } catch {

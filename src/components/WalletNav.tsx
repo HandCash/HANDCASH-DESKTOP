@@ -5,11 +5,20 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type ComponentType,
   type SVGProps,
 } from 'react'
 import { stateToAttr } from '@aeon-ui/core'
 import type { WalletProfile } from '../machines/appMachine'
+import {
+  accountViewBalance,
+  accountViewSats,
+  clearAccountView,
+  getAccountView,
+  subscribeAccountView,
+} from '../wallet/accountView'
+import { formatBsvSignificant } from '../wallet/session'
 import {
   resolvePermission,
   subscribePermissionRequests,
@@ -216,6 +225,7 @@ export const WalletNav = memo(function WalletNav({
   onFail,
 }: Props) {
   const compact = useCompactShell()
+  const viewed = useSyncExternalStore(subscribeAccountView, getAccountView, getAccountView)
   const tickerCoin = useTickerCoin()
   const [nav, setNav] = useState<NavState>(() => getNavState())
   const navRef = useRef(nav)
@@ -562,7 +572,15 @@ export const WalletNav = memo(function WalletNav({
     })
   }
 
+  const showRemoteAccountView =
+    viewed != null &&
+    activeSection !== 'settings' &&
+    !stageChild &&
+    !browserVisible &&
+    !mobileInlinePermission
+
   const hideSectionPanel =
+    showRemoteAccountView ||
     ((stageChild != null || browserForeground) && !mobileInlinePermission) ||
     (browserUnderPermission && !compact)
 
@@ -889,6 +907,46 @@ export const WalletNav = memo(function WalletNav({
               </div>
             </div>
           ) : null}
+
+          {showRemoteAccountView && viewed ? (() => {
+            const shown = accountViewBalance(viewed)
+            const shownSats = accountViewSats(shown)
+            return (
+              <div
+                className="wallet-nav-panel wallet-remote-view-panel"
+                data-aeon-part="remote-account-view"
+                data-aeon-state={shown.kind}
+                role="status"
+              >
+                <div className="wallet-remote-view-card">
+                  <p className="send-status-title">{viewed.name} · Read-only</p>
+                  <p className="send-status-sub">
+                    {shown.kind === 'loading'
+                      ? 'Loading remote snapshot…'
+                      : shown.kind === 'remote'
+                        ? `Held on another device · ${formatBsvSignificant(shown.sats)}${
+                            shown.actionCount != null
+                              ? ` · ${shown.actionCount} recorded action${shown.actionCount === 1 ? '' : 's'}`
+                              : ''
+                          }`
+                        : shownSats != null
+                          ? `Held on another device · last known balance ${formatBsvSignificant(shownSats)}`
+                          : 'Held on another device · balance unavailable'}
+                  </p>
+                  <p className="wallet-view-note">
+                    Activity, collectables, and signing stay on the device that holds this wallet. Sending or swapping moves it here automatically.
+                  </p>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => clearAccountView()}
+                  >
+                    Return to held wallet
+                  </button>
+                </div>
+              </div>
+            )
+          })() : null}
 
           <div
             className="wallet-nav-panel"

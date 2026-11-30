@@ -19,21 +19,39 @@ export async function startDirectPayments(account: { rootKeyHex: string; chain: 
   const transport = await import('./messageTransport')
   const { internalizeBrc29Payment } = await import('./sendBrc29Payment')
   const { rootKeyHex } = account
+  const isDisplaced = async () => {
+    const [{ getWalletRuntime }, { activeAccountSpendRefusal }] = await Promise.all([
+      import('./walletRuntime'),
+      import('./vaultAccountHolding'),
+    ])
+    const active = getWalletRuntime()?.instance ?? null
+    return Boolean(active && active.rootKeyHex === rootKeyHex && activeAccountSpendRefusal(active) != null)
+  }
   try {
     const stopNext = await receiveDirectPayments({
       rootKeyHex,
       chain: account.chain,
       io: {
-        list: async () =>
-          (await transport.listOwnBox(rootKeyHex, SIGNALS_MESSAGEBOX))?.map((m) => ({
-            messageId: String(m.messageId ?? ''),
-            body: m.body,
-            sender: transport.listedSender(m),
-          })) ?? null,
-        acknowledge: (ids) => transport.acknowledgeOwnBox(rootKeyHex, SIGNALS_MESSAGEBOX, ids),
+        list: async () => {
+          if (await isDisplaced()) return []
+          return (
+            (await transport.listOwnBox(rootKeyHex, SIGNALS_MESSAGEBOX))?.map((m) => ({
+              messageId: String(m.messageId ?? ''),
+              body: m.body,
+              sender: transport.listedSender(m),
+            })) ?? null
+          )
+        },
+        acknowledge: async (ids) => {
+          if (await isDisplaced()) return
+          await transport.acknowledgeOwnBox(rootKeyHex, SIGNALS_MESSAGEBOX, ids)
+        },
         send: (to, body) => transport.postToPeerBox(rootKeyHex, to, SIGNALS_MESSAGEBOX, body),
       },
       take: async (payment, txid): Promise<PaymentDecision> => {
+        if (await isDisplaced()) {
+          return { status: 'rejected', reason: 'account held on another device' }
+        }
         const result = await internalizeBrc29Payment({
           txid,
           remittance: {

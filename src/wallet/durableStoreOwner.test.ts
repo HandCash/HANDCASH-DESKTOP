@@ -244,4 +244,25 @@ describe('durable store ownership', () => {
       local.get('handcash.wallet.utxoLocks.v1:wallet:main:0:root'),
     ).toBe('critical')
   })
+
+  it('does not mirror or cache values when the shell rejects a write', async () => {
+    const local = installLocalStorage()
+    const shell = new Map<string, string>()
+    shell.set('handcash.brc100.fiatCurrency', 'usd')
+    local.set('handcash.brc100.fiatCurrency', 'usd')
+    vi.stubGlobal('window', {
+      handcash: {
+        storageGetSync: (key: string) => shell.get(key) ?? null,
+        storageSetSync: (key: string, value: string) => {
+          if (key === 'handcash.brc100.fiatCurrency') return false
+          shell.set(key, value)
+          return true
+        },
+      },
+    })
+    const { durableGetItem, durableSetItem } = await loadDurable()
+    expect(durableSetItem('handcash.brc100.fiatCurrency', 'eur')).toBe(false)
+    expect(local.get('handcash.brc100.fiatCurrency')).toBe('usd')
+    expect(durableGetItem('handcash.brc100.fiatCurrency')).toBe('usd')
+  })
 })
