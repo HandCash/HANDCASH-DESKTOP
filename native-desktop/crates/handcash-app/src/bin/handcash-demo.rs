@@ -14,7 +14,9 @@
 //!   --prompt payment|connect|item  Open with a live BRC-100 permission modal
 //!   --no-demo-bar             Hide the floating demo controls pill
 
+use aeon_native::{AeonNativeSession, HeadlessRenderOptions, HeadlessRenderer, NodeId};
 use base64::Engine;
+use dioxus::html::input_data::MouseButton;
 use dioxus::prelude::*;
 use handcash_app::brc100_native::{enqueue_demo_permission, PendingPermissionModal};
 use handcash_app::state::{
@@ -1131,12 +1133,67 @@ fn HandCashDemoRoot() -> Element {
     }
 }
 
+fn capture_find_tab(session: &AeonNativeSession, title: &str) -> Option<NodeId> {
+    session
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .find(|n| {
+            n.tag() == Some("button")
+                && n.attr("role") == Some("tab")
+                && n.attr("title") == Some(title)
+                && session
+                    .layout
+                    .get(n.id)
+                    .is_some_and(|l| l.abs_rect.width > 10.0 && l.abs_rect.height > 10.0)
+        })
+        .map(|n| n.id)
+}
+
+fn capture_find_button_by_text(session: &AeonNativeSession, label: &str) -> Option<NodeId> {
+    session
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .find(|n| {
+            n.tag() == Some("button")
+                && session
+                    .layout
+                    .get(n.id)
+                    .is_some_and(|l| l.abs_rect.width > 8.0 && l.abs_rect.height > 8.0)
+                && session.tree.nodes.iter().flatten().any(|t| {
+                    t.text()
+                        .map(str::trim)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(label))
+                        && session.tree.ancestors(t.id).contains(&n.id)
+                })
+        })
+        .map(|n| n.id)
+}
+
+fn capture_click(session: &mut AeonNativeSession, id: NodeId) -> Result<(), String> {
+    let rect = session
+        .layout
+        .get(id)
+        .ok_or_else(|| format!("missing layout for {id:?}"))?
+        .abs_rect;
+    let (x, y) = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+    session.dispatch_pointer_move(x, y);
+    session.dispatch_pointer_down(x, y, MouseButton::Primary);
+    session.dispatch_pointer_up(x, y, MouseButton::Primary);
+    session.sync();
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut appearance = AppearancePreference::Dark;
     let mut initial_prompt: Option<String> = None;
     let mut show_demo_bar = true;
     let mut smoke = false;
+    let mut capture_dir: Option<std::path::PathBuf> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -1154,6 +1211,12 @@ fn main() {
             "--prompt" => {
                 if let Some(val) = args.get(i + 1) {
                     initial_prompt = Some(val.clone());
+                    i += 1;
+                }
+            }
+            "--capture" => {
+                if let Some(val) = args.get(i + 1) {
+                    capture_dir = Some(std::path::PathBuf::from(val));
                     i += 1;
                 }
             }
@@ -1244,6 +1307,53 @@ fn main() {
         let mut session = aeon_native::AeonNativeSession::from_virtual_dom(dom, 1180.0, 780.0);
         let _ = session.paint_scene();
         println!("DEMO PAINT OK: painted_images={}", session.painted_images().len());
+        let _ = std::fs::remove_dir_all(&demo_dir);
+        return;
+    }
+
+    if let Some(out_dir) = capture_dir {
+        std::fs::create_dir_all(&out_dir).expect("create capture dir");
+        let mut renderer = HeadlessRenderer::new().expect("HeadlessRenderer::new");
+        let dom = VirtualDom::new(HandCashDemoRoot);
+        dom.provide_root_context(Arc::clone(&services));
+        dom.provide_root_context(DemoConfig { show_demo_bar });
+        let mut session = AeonNativeSession::from_virtual_dom(dom, 1180.0, 780.0);
+
+        let shots: [(&str, Option<(&str, &str)>); 6] = [
+            ("01-activity", None),
+            ("02-collectables", Some(("tab", "Collect"))),
+            ("03-friends", Some(("tab", "Friends"))),
+            ("04-apps", Some(("tab", "Connect"))),
+            ("05-settings", Some(("tab", "Settings"))),
+            ("06-send", Some(("button", "Send"))),
+        ];
+
+        for (name, action) in shots {
+            if let Some((kind, label)) = action {
+                let id = match kind {
+                    "tab" => capture_find_tab(&session, label),
+                    "button" => capture_find_button_by_text(&session, label),
+                    _ => None,
+                };
+                match id {
+                    Some(node_id) => {
+                        if let Err(e) = capture_click(&mut session, node_id) {
+                            eprintln!("[capture] click {name} ({label}) failed: {e}");
+                        }
+                    }
+                    None => eprintln!("[capture] target not found for {name} ({kind}:{label})"),
+                }
+            }
+            let _ = session.paint_scene();
+            let imgs = session.painted_images().len();
+            let nodes = session.tree.nodes.iter().flatten().count();
+            let frame = renderer
+                .render_session(&mut session, HeadlessRenderOptions::default())
+                .expect("headless render_session");
+            let png_path = out_dir.join(format!("{name}.png"));
+            frame.save_png(&png_path).expect("save_png");
+            println!("[capture] {name}.png nodes={nodes} painted_images={imgs}");
+        }
         let _ = std::fs::remove_dir_all(&demo_dir);
         return;
     }
