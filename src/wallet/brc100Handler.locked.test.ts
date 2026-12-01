@@ -22,7 +22,30 @@ const call = (method: string) =>
   )
 
 describe('BRC-100 bridge while locked', () => {
-  it.each(['listLtcDeposits', 'getLtcDepositAddress', 'listOutputs', 'createAction'])(
+  it('answers BRC-100 discovery probes while locked without requiring Origin', async () => {
+    const ver = await handleBrc100Request(
+      { method: 'POST', path: '/getVersion', headers: {}, body: '{}', request_id: 1 },
+      null,
+    )
+    expect(ver.status).toBe(200)
+    const verBody = JSON.parse(ver.body) as { version: string }
+    expect(typeof verBody.version).toBe('string')
+    expect(Buffer.byteLength(verBody.version, 'utf8')).toBeGreaterThanOrEqual(7)
+    expect(Buffer.byteLength(verBody.version, 'utf8')).toBeLessThanOrEqual(30)
+
+    const net = await handleBrc100Request(
+      { method: 'POST', path: '/getNetwork', headers: {}, body: '{}', request_id: 2 },
+      null,
+    )
+    expect(net.status).toBe(200)
+    expect(['mainnet', 'testnet']).toContain(JSON.parse(net.body).network)
+
+    const auth = await call('isAuthenticated')
+    expect(auth.status).toBe(200)
+    expect(JSON.parse(auth.body)).toEqual({ authenticated: false })
+  })
+
+  it.each(['listLtcDeposits', 'getLtcDepositAddress', 'listOutputs', 'createAction', 'waitForAuthentication'])(
     '%s answers WALLET_LOCKED instead of reading account storage',
     async (method) => {
       const res = await call(method)

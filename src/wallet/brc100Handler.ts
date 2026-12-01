@@ -1131,11 +1131,22 @@ async function handleBrc100RequestInner(
   // Grants live in account storage, which a locked wallet has not bound.
   const active = runtime?.instance ?? null
   if (!active) {
-    requestUnlockForBridge()
-    // BRC-100: isAuthenticated is a probe; a locked wallet answers "no", not an error.
+    // BRC-100 discovery and passive auth probes must succeed without popping
+    // unlock or failing substrate detection (WalletClient probes /getVersion
+    // and validates version length 7..=30 UTF-8 bytes).
+    if (method === 'getVersion') {
+      return { status: 200, body: JSON.stringify({ version: 'wallet-brc100-1.0.0' }) }
+    }
+    if (method === 'getNetwork') {
+      return { status: 200, body: JSON.stringify({ network: 'mainnet' }) }
+    }
+    if (method === 'health') {
+      return { status: 200, body: JSON.stringify({ ok: true, service: 'handcash-brc100' }) }
+    }
     if (method === 'isAuthenticated') {
       return { status: 200, body: JSON.stringify({ authenticated: false }) }
     }
+    requestUnlockForBridge()
     return {
       status: 503,
       body: JSON.stringify({

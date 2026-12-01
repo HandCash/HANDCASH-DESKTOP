@@ -21,6 +21,18 @@ pub fn install_direct_handler(services: &Arc<AppServices>) {
         });
 }
 
+/// BRC-100 `/getVersion` string guaranteed to satisfy `@bsv/sdk`'s
+/// `WalletResultValidation` length constraint (7..=30 UTF-8 bytes) even if
+/// `HANDCASH_PACKAGE_VERSION` is a short semver like `0.1.0` or `2.0.0`.
+pub fn brc100_version() -> String {
+    let raw = format!("handcash-{APP_VERSION}");
+    if raw.len() <= 30 {
+        raw
+    } else {
+        raw.chars().take(30).collect()
+    }
+}
+
 fn json_reply(status: u16, value: Value) -> BridgeReply {
     BridgeReply {
         status,
@@ -319,10 +331,42 @@ fn dispatch_brc100_request(
 
     match endpoint.as_str() {
         "health" => {
-            return json_reply(200, json!({ "ok": true, "version": APP_VERSION }));
+            return json_reply(200, json!({ "ok": true, "version": brc100_version() }));
         }
         "getVersion" => {
-            return json_reply(200, json!({ "version": APP_VERSION }));
+            return json_reply(200, json!({ "version": brc100_version() }));
+        }
+        "getNetwork" => {
+            let chain = services
+                .current_session_summary()
+                .map(|s| s.chain)
+                .unwrap_or_else(|| "main".to_string());
+            let net = if chain == "test" { "testnet" } else { "mainnet" };
+            return json_reply(200, json!({ "network": net }));
+        }
+        "getHeaderForHeight" => {
+            let Some(height) = body.get("height").and_then(Value::as_u64) else {
+                return err_reply(400, "INVALID_PARAM", "height (integer) is required");
+            };
+            let net_testnet = services
+                .current_session_summary()
+                .is_some_and(|s| s.chain == "test");
+            let fetcher = handcash_net::HeaderFetcher::new(
+                reqwest::Client::new(),
+                handcash_net::HostRateLimiter::default(),
+                net_testnet,
+            );
+            return match services
+                .engine
+                .runtime_handle()
+                .block_on(fetcher.fetch_header_at_height(height))
+            {
+                Some(hdr) => match hdr.serialize_80() {
+                    Ok(raw) => json_reply(200, json!({ "header": encode_hex(&raw) })),
+                    Err(e) => err_reply(502, "HEADER_ENCODE_FAILED", &e.to_string()),
+                },
+                None => err_reply(502, "HEADER_FETCH_FAILED", "Block header not available"),
+            };
         }
         "isAuthenticated" => {
             let authed = services.current_session_summary().is_some();
@@ -374,16 +418,8 @@ fn dispatch_brc100_request(
     }
 
     match endpoint.as_str() {
-        "getNetwork" => {
-            let net = if summary.chain == "test" {
-                "testnet"
-            } else {
-                "mainnet"
-            };
-            json_reply(200, json!({ "network": net }))
-        }
         "getHeight" => {
-            let h = services
+            match services
                 .engine
                 .runtime_handle()
                 .block_on(
@@ -393,8 +429,14 @@ fn dispatch_brc100_request(
                 )
                 .ok()
                 .flatten()
-                .unwrap_or(0);
-            json_reply(200, json!({ "height": h }))
+            {
+                Some(h) if h >= 1 => json_reply(200, json!({ "height": h })),
+                _ => err_reply(
+                    503,
+                    "HEADER_HEIGHT_UNAVAILABLE",
+                    "Current block height is not yet available.",
+                ),
+            }
         }
         "getBalance" => {
             match services.engine.runtime_handle().block_on(
@@ -625,28 +667,7 @@ fn dispatch_brc100_request(
                 Err(e) => err_reply(500, "ENGINE_ERROR", &e.to_string()),
             }
         }
-        "getHeaderForHeight" => {
-            let Some(height) = body.get("height").and_then(Value::as_u64) else {
-                return err_reply(400, "INVALID_PARAM", "height (integer) is required");
-            };
-            let net_testnet = summary.chain == "test";
-            let fetcher = handcash_net::HeaderFetcher::new(
-                reqwest::Client::new(),
-                handcash_net::HostRateLimiter::default(),
-                net_testnet,
-            );
-            match services
-                .engine
-                .runtime_handle()
-                .block_on(fetcher.fetch_header_at_height(height))
-            {
-                Some(hdr) => match hdr.serialize_80() {
-                    Ok(raw) => json_reply(200, json!({ "header": encode_hex(&raw) })),
-                    Err(e) => err_reply(502, "HEADER_ENCODE_FAILED", &e.to_string()),
-                },
-                None => err_reply(502, "HEADER_FETCH_FAILED", "Block header not available"),
-            }
-        }
+
         "listCertificates" => {
             let certs = load_certificates(services, &summary.identity_key);
             let certifiers: Vec<String> = body
@@ -1509,6 +1530,36 @@ mod brc100_extended_tests {
         assert_eq!(abort_signed.status, 409);
 
         svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_endpoints_comply_with_brc100_while_locked_and_unlocked() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-disc-{nanos}"));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+
+        // Locked wallet: getVersion, getNetwork, and health work without Origin
+        // and satisfy @bsv/sdk WalletResultValidation constraints.
+        let ver = super::handle_brc100_request(&svc, "POST", "/getVersion", &HashMap::new(), "{}");
+        assert_eq!(ver.status, 200);
+        let ver_val: Value = serde_json::from_str(&ver.body).unwrap();
+        let ver_str = ver_val["version"].as_str().unwrap();
+        assert!((7..=30).contains(&ver_str.len()), "version length out of BRC-100 7..=30 range: {ver_str}");
+
+        let net = super::handle_brc100_request(&svc, "POST", "/getNetwork", &HashMap::new(), "{}");
+        assert_eq!(net.status, 200);
+        let net_val: Value = serde_json::from_str(&net.body).unwrap();
+        assert!(matches!(net_val["network"].as_str(), Some("mainnet" | "testnet")));
+
+        let origin_headers = HashMap::from([("origin".into(), "https://app.example".into())]);
+        let auth = super::handle_brc100_request(&svc, "POST", "/isAuthenticated", &origin_headers, "{}");
+        assert_eq!(auth.status, 200);
+        assert_eq!(serde_json::from_str::<Value>(&auth.body).unwrap()["authenticated"], false);
+
+        let wait = super::handle_brc100_request(&svc, "POST", "/waitForAuthentication", &origin_headers, "{}");
+        assert_eq!(wait.status, 401);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

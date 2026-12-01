@@ -214,8 +214,13 @@ mod tests {
             false
         );
 
-        let denied =
-            brc100_native::handle_brc100_request(&svc, "POST", "/getNetwork", &headers, "{}");
+        let denied = brc100_native::handle_brc100_request(
+            &svc,
+            "POST",
+            "/waitForAuthentication",
+            &headers,
+            "{}",
+        );
         assert_eq!(denied.status, 401);
 
         // Unlock via create
