@@ -950,8 +950,8 @@ export function Dashboard({
                   void spendFrom(openSendFlow)
                 }}
               >
-                <SendIcon size={22} />
-                <span className="wallet-action-label">Send</span>
+                <SendIcon size={20} />
+                <span className="wallet-action-label">SEND</span>
               </Button.Root>
               {shownChains.length > 0 ? (
                 <Button.Root variant="ghost"
@@ -963,8 +963,8 @@ export function Dashboard({
                     void spendFrom(openSwapFlow)
                   }}
                 >
-                  <SwapIcon size={22} />
-                  <span className="wallet-action-label">Swap</span>
+                  <SwapIcon size={20} />
+                  <span className="wallet-action-label">SWAP</span>
                 </Button.Root>
               ) : null}
               <Button.Root variant="ghost"
@@ -978,8 +978,8 @@ export function Dashboard({
                   openReceiveFlow()
                 }}
               >
-                <ReceiveIcon size={22} />
-                <span className="wallet-action-label">Receive</span>
+                <ReceiveIcon size={20} />
+                <span className="wallet-action-label">RECEIVE</span>
               </Button.Root>
             </div>
           </div>

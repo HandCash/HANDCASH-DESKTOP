@@ -1313,7 +1313,9 @@ fn find_visible_button_by_text(session: &AeonNativeSession, label: &str) -> Opti
             n.tag() == Some("button")
                 && node_rect(session, n.id).is_some_and(|r| r.w > 8.0 && r.h > 8.0)
                 && session.tree.nodes.iter().flatten().any(|t| {
-                    t.text().map(str::trim) == Some(label)
+                    t.text()
+                        .map(str::trim)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(label))
                         && session.tree.ancestors(t.id).contains(&n.id)
                 })
         })

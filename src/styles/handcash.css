@@ -1825,40 +1825,40 @@ html[data-aeon-mode='light'] .wallet-actions .btn-primary {
   align-items: stretch;
   flex-wrap: nowrap;
   min-width: 0;
-  gap: 10px;
+  gap: var(--hc-space-2);
 }
 
 .wallet-actions .btn {
-  flex: 35 1 0;
+  flex: 0 1 auto;
   min-width: 0;
   justify-content: center;
   align-self: stretch;
   box-sizing: border-box;
-  min-height: 44px;
-  font-size: var(--hc-text-lg);
+  min-height: 40px;
+  font-size: var(--hc-text-sm);
 }
 
 .wallet-actions .btn.wallet-action--swap {
-  flex-grow: 30;
+  flex: 0 1 auto;
 }
 
 .wallet-actions .btn-icon {
-  gap: 8px;
-  padding: 10px 16px;
+  gap: 6px;
+  padding: var(--hc-space-2) var(--hc-space-3);
 }
 
 .wallet-actions .btn-icon svg {
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
 }
 
 .wallet-action-label {
   display: inline;
   font-family: var(--hc-display);
-  font-size: var(--hc-text-xl);
-  font-variant-caps: all-small-caps;
-  text-transform: none;
-  letter-spacing: 0.04em;
+  font-size: var(--hc-text-sm);
+  font-variant-caps: normal;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
   font-weight: 700;
   line-height: 1.1;
 }
@@ -1907,17 +1907,18 @@ html[data-aeon-mode='light'] .wallet-actions .btn-primary {
   }
 
   .wallet-actions {
-    gap: 8px;
+    gap: var(--hc-space-2);
     width: 100%;
+    justify-content: center;
   }
 
   .wallet-actions .btn-icon {
     gap: 6px;
-    padding-inline: 10px;
+    padding-inline: var(--hc-space-2);
   }
 
   .wallet-action-label {
-    font-size: var(--hc-text-lg);
+    font-size: var(--hc-text-xs);
   }
 
   .wallet-backup-warn {
@@ -3649,9 +3650,9 @@ html[data-aeon-mode='light'] .permission-backdrop {
   top: auto;
   bottom: auto;
   margin-top: 0;
-  margin-bottom: 8px;
+  margin-bottom: var(--hc-space-2);
   padding-top: 0;
-  padding-bottom: 8px;
+  padding-bottom: var(--hc-space-2);
 }
 
 .settings-with-scroll .connected-panel-head::before,
@@ -3813,12 +3814,12 @@ html[data-aeon-mode='light'] .permission-backdrop {
   min-height: 0;
   min-width: 0;
   max-width: 100%;
-  padding-bottom: 8px;
+  padding-bottom: var(--hc-space-2);
   overflow-x: hidden;
 }
 
 .settings-hint {
-  margin: 0 0 14px;
+  margin: 0 0 var(--hc-space-3);
   color: var(--hc-muted);
   font-size: var(--hc-text-sm);
   line-height: 1.4;
@@ -3844,10 +3845,10 @@ html[data-aeon-mode='light'] .permission-backdrop {
 
 .settings-feature-about {
   margin-top: auto;
-  padding-top: 20px;
+  padding-top: var(--hc-space-5);
   border-top: var(--hc-border-w) solid hsl(var(--border));
   display: grid;
-  gap: 8px;
+  gap: var(--hc-space-2);
 }
 
 .settings-feature-about-tags {
@@ -3872,13 +3873,13 @@ html[data-aeon-mode='light'] .permission-backdrop {
 }
 
 .about-handcash-lead {
-  margin-bottom: 16px;
+  margin-bottom: var(--hc-space-4);
 }
 
 .about-handcash-body {
   display: grid;
-  gap: 12px;
-  margin: 0 0 20px;
+  gap: var(--hc-gap-stack);
+  margin: 0 0 var(--hc-space-5);
   color: var(--hc-muted);
   font-size: var(--hc-text-md);
   line-height: 1.45;
@@ -3889,8 +3890,8 @@ html[data-aeon-mode='light'] .permission-backdrop {
 }
 
 .backup-step {
-  margin: 0 0 28px;
-  padding: 0 0 24px;
+  margin: 0 0 var(--hc-space-6);
+  padding: 0 0 var(--hc-space-6);
   border-bottom: 1px solid hsl(var(--border) / 0.7);
 }
 
@@ -6733,7 +6734,7 @@ html:is(.platform-mobile, .layout-compact) .wallet-nav-actions-pill:not(.wallet-
 
 @container identity-panel (max-width: 460px) {
   .identity-card {
-    gap: 8px;
+    gap: var(--hc-space-2);
     padding-inline: 0;
   }
 
@@ -6750,7 +6751,7 @@ html:is(.platform-mobile, .layout-compact) .wallet-nav-actions-pill:not(.wallet-
 
 .history-panel {
   margin-top: 0;
-  padding: 10px 16px 14px;
+  padding: var(--hc-space-3) var(--hc-pad-panel);
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -6765,8 +6766,8 @@ html:is(.platform-mobile, .layout-compact) .wallet-nav-actions-pill:not(.wallet-
 
 .history-view-all-row {
   list-style: none;
-  margin: 4px 0 0;
-  padding-top: 8px;
+  margin: var(--hc-space-1) 0 0;
+  padding-top: var(--hc-space-2);
   border-top: var(--hc-border-w) solid hsl(var(--border));
 }
 
@@ -6816,7 +6817,7 @@ html:is(.platform-mobile, .layout-compact) .wallet-nav-actions-pill:not(.wallet-
 }
 
 .history-with-filters .payment-filters {
-  margin: 0 0 8px;
+  margin: 0 0 var(--hc-space-2);
   position: sticky;
   top: 0;
   z-index: 2;
@@ -6833,7 +6834,7 @@ html:is(.platform-mobile, .layout-compact) .wallet-nav-actions-pill:not(.wallet-
   display: inline-flex;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 8px;
+  gap: var(--hc-space-2);
   justify-content: flex-end;
   min-width: 0;
   margin-left: auto;
@@ -6847,7 +6848,7 @@ html:is(.platform-mobile, .layout-compact) .wallet-nav-actions-pill:not(.wallet-
 
 html:is(.platform-mobile, .layout-compact) .connected-panel-head {
   flex-wrap: nowrap;
-  gap: 8px;
+  gap: var(--hc-space-2);
 }
 
 html:is(.platform-mobile, .layout-compact)
@@ -7690,8 +7691,8 @@ html[data-aeon-mode='light'] .history-batch-count {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
-  margin: 0 0 10px;
-  padding: 0 0 8px;
+  margin: 0 0 var(--hc-space-3);
+  padding: 0 0 var(--hc-space-2);
   border-top: 0;
   border-bottom: var(--hc-border-w) solid hsl(var(--border));
   /* Match rows that include a 28px list/grid (or filter) control. */
@@ -8264,7 +8265,7 @@ a.connected-app-host:hover {
   width: min(400px, 100%);
   max-height: calc(100vh - 32px);
   overflow-y: auto;
-  padding: 14px 16px;
+  padding: var(--hc-pad-panel);
 }
 
 .app-details-head {
@@ -8327,7 +8328,7 @@ a.app-details-host:hover {
 }
 
 .app-details-section {
-  margin-bottom: 10px;
+  margin-bottom: var(--hc-space-3);
 }
 
 .app-details-section .scope-list-label {
@@ -8339,7 +8340,7 @@ a.app-details-host:hover {
 }
 
 .app-details-actions {
-  margin-top: 4px;
+  margin-top: var(--hc-space-1);
   margin-bottom: 0;
   flex-wrap: wrap;
 }
@@ -9270,16 +9271,16 @@ html[data-aeon-mode='light']
 .settings-nav {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: var(--hc-space-4);
   min-width: 0;
   max-width: 100%;
   min-height: min-content;
-  padding-bottom: 24px;
+  padding-bottom: var(--hc-space-6);
 }
 
 .settings-group {
   display: grid;
-  gap: 8px;
+  gap: var(--hc-space-2);
   flex-shrink: 0;
 }
 
@@ -9473,7 +9474,7 @@ html[data-aeon-mode='light'] .settings-icon-toggle-btn[data-selected] {
 
 
 .settings-lab-intro {
-  margin: 0.15rem 0 0.55rem;
+  margin: 0 0 var(--hc-space-2);
   font-size: var(--hc-text-sm);
   line-height: 1.45;
   color: var(--hc-muted);
@@ -9485,7 +9486,7 @@ html[data-aeon-mode='light'] .settings-icon-toggle-btn[data-selected] {
   margin: 0;
   padding: 0;
   display: grid;
-  gap: 4px;
+  gap: var(--hc-space-1);
 }
 
 .settings-nav-item {
@@ -9506,12 +9507,12 @@ html[data-aeon-mode='light'] .settings-icon-toggle-btn[data-selected] {
   grid-template-columns: 36px minmax(0, 1fr) auto;
   grid-template-rows: auto;
   align-items: center;
-  column-gap: 12px;
+  column-gap: var(--hc-space-3);
   row-gap: 2px;
   width: 100%;
   min-height: 3rem;
   margin: 0;
-  padding: 10px 12px;
+  padding: 10px var(--hc-space-3);
   border: 0;
   border-radius: var(--hc-radius);
   background: transparent;
@@ -9828,7 +9829,7 @@ html:is(.platform-mobile, .layout-compact)
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
+  gap: var(--hc-space-3);
   width: 100%;
   min-width: 0;
 }
@@ -9836,14 +9837,14 @@ html:is(.platform-mobile, .layout-compact)
 .settings-control-row-actions {
   flex-wrap: wrap;
   justify-content: flex-start;
-  gap: 8px;
+  gap: var(--hc-space-2);
 }
 
 .settings-action-stack {
   display: inline-flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 4px;
+  gap: var(--hc-space-1);
 }
 
 .settings-control-input,
@@ -10025,7 +10026,7 @@ html[data-aeon-mode='light'] .shortcut-key {
 
 .settings-detail {
   display: grid;
-  gap: 12px;
+  gap: var(--hc-gap-stack);
 }
 
 .settings-detail-compact {
@@ -10037,7 +10038,7 @@ html[data-aeon-mode='light'] .shortcut-key {
 [data-aeon-scope='settings-unlock'] {
   align-content: start;
   grid-auto-rows: max-content;
-  gap: 12px;
+  gap: var(--hc-gap-stack);
 }
 
 [data-aeon-scope='settings-unlock'] :is(
@@ -10062,7 +10063,7 @@ html[data-aeon-mode='light'] .shortcut-key {
 
 .settings-section {
   display: grid;
-  gap: 12px;
+  gap: var(--hc-gap-stack);
 }
 
 .settings-section-title {
@@ -10085,15 +10086,15 @@ html[data-aeon-mode='light'] .shortcut-key {
 
 .settings-form {
   display: grid;
-  gap: 12px;
+  gap: var(--hc-gap-stack);
 }
 
 .settings-form-compact {
-  gap: 8px;
+  gap: var(--hc-space-2);
 }
 
 .settings-form-compact .field {
-  gap: 4px;
+  gap: var(--hc-space-1);
   margin-bottom: 0;
 }
 
@@ -10106,7 +10107,7 @@ html[data-aeon-mode='light'] .shortcut-key {
 }
 
 .settings-form .actions {
-  margin-top: 4px;
+  margin-top: var(--hc-space-1);
 }
 
 .settings-success {
@@ -10364,7 +10365,7 @@ html[data-aeon-mode='light'] .shortcut-key {
 
 .friends-grid {
   grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-  gap: 12px;
+  gap: var(--hc-gap-stack);
 }
 
 .friend-grid-card .collection-grid-main {
@@ -10402,8 +10403,8 @@ html[data-aeon-mode='light'] .shortcut-key {
 .friends-empty {
   display: grid;
   justify-items: center;
-  gap: 14px;
-  padding: 28px 12px;
+  gap: var(--hc-gap-stack);
+  padding: var(--hc-space-6) var(--hc-space-3);
   color: var(--hc-muted);
   font-size: var(--hc-text-sm);
   text-align: center;
@@ -10424,7 +10425,7 @@ html[data-aeon-mode='light'] .shortcut-key {
 .friends-panel-head > h2 {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--hc-space-2);
   margin: 0;
 }
 
@@ -10489,7 +10490,7 @@ html[data-aeon-mode='light'] .shortcut-key {
 
 .friends-search {
   flex: 0 0 auto;
-  margin: 0 0 12px;
+  margin: 0 0 var(--hc-space-3);
   padding: 0;
 }
 
@@ -12226,7 +12227,7 @@ html[data-aeon-mode='light'] .skeleton {
   display: grid;
   gap: 0;
   margin: 0;
-  padding: 4px 0 0;
+  padding: var(--hc-space-1) 0 0;
   list-style: none;
 }
 
@@ -12234,9 +12235,9 @@ html[data-aeon-mode='light'] .skeleton {
   position: relative;
   display: grid;
   grid-template-columns: 28px minmax(0, 1fr);
-  gap: 14px;
+  gap: var(--hc-space-3);
   align-items: start;
-  padding: 0 0 18px;
+  padding: 0 0 var(--hc-space-4);
 }
 
 .item-history-list li:last-child {
@@ -13187,8 +13188,8 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
 }
 
 .collect-section-title {
-  margin: 0.75rem 0 0.4rem;
-  padding: 0 4px;
+  margin: var(--hc-space-3) 0 var(--hc-space-2);
+  padding: 0 var(--hc-space-1);
   font-size: var(--hc-text-xs);
   font-weight: 600;
   letter-spacing: 0.04em;
@@ -13197,13 +13198,13 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
 }
 
 .collect-tokens-section + .collect-items-section {
-  margin-top: 0.5rem;
+  margin-top: var(--hc-space-2);
 }
 
 /* Folded collections (Collect): facepile + quantity, items on expand. */
 .collect-collections {
   display: grid;
-  gap: 8px;
+  gap: var(--hc-space-2);
 }
 
 [data-aeon-scope='collectables'][data-aeon-state='grid'] .collect-collections {
@@ -13445,7 +13446,7 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
 
 .fungible-details-list-price {
   display: block;
-  margin-top: 4px;
+  margin-top: var(--hc-space-1);
   font-size: var(--hc-text-md);
   font-weight: 600;
   color: var(--hc-accent, #38d385);
@@ -13457,19 +13458,19 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
 
 [data-aeon-scope='fungible-details'] [data-aeon-part='checking'] {
   display: block;
-  margin-top: 4px;
+  margin-top: var(--hc-space-1);
   font-size: var(--hc-text-sm);
   color: var(--hc-warn, #ffc857);
 }
 
 .collect-market-section {
-  margin-bottom: 1.25rem;
+  margin-bottom: var(--hc-space-5);
 }
 
 .token-market-stack {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--hc-gap-stack);
 }
 
 .token-market-card {
@@ -13780,7 +13781,7 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
 
 [data-aeon-scope='fungible-details'] {
   display: grid;
-  gap: 14px;
+  gap: var(--hc-gap-stack);
   min-width: 0;
   align-content: start;
   overflow: auto;
@@ -13791,7 +13792,7 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
   display: grid;
   grid-template-columns: 72px minmax(0, 1fr);
   align-items: center;
-  gap: 14px;
+  gap: var(--hc-gap-stack);
 }
 
 /* The avatar size buckets round 72 up to 112, which used to overflow the hero
@@ -13859,7 +13860,7 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
 .fungible-details-title {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--hc-space-2);
   min-width: 0;
 }
 
@@ -13962,9 +13963,9 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
 
 .fungible-details-section {
   display: grid;
-  gap: 9px;
+  gap: var(--hc-space-2);
   min-width: 0;
-  padding-top: 12px;
+  padding-top: var(--hc-space-3);
   border-top: var(--hc-border-w) solid hsl(var(--border));
 }
 
@@ -13972,7 +13973,7 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 12px;
+  gap: var(--hc-space-3);
 }
 
 .fungible-section-heading h3 {
@@ -13996,7 +13997,7 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
 .fungible-detail-row {
   display: grid;
   grid-template-columns: 8.5rem minmax(0, 1fr);
-  gap: 12px;
+  gap: var(--hc-space-3);
   min-height: 34px;
   padding: 7px 0;
   border-bottom: 1px solid color-mix(in srgb, hsl(var(--border)) 65%, transparent);
@@ -17334,12 +17335,12 @@ html[data-aeon-mode='light'] .collectable-burn-btn.is-burning {
 
 .device-backup-sections {
   display: grid;
-  gap: 20px;
+  gap: var(--hc-space-5);
 }
 
 .device-backup-section {
   display: grid;
-  gap: 8px;
+  gap: var(--hc-space-2);
   min-width: 0;
 }
 
@@ -17364,7 +17365,7 @@ html[data-aeon-mode='light'] .collectable-burn-btn.is-burning {
 }
 
 .device-backup-section-empty {
-  padding: 11px 13px;
+  padding: var(--hc-space-3);
   border: 1px dashed hsl(var(--border));
   border-radius: var(--hc-radius);
   background: var(--hc-sunken-soft);
@@ -17385,7 +17386,7 @@ html[data-aeon-mode='light'] .collectable-burn-btn.is-burning {
   border: var(--hc-border-w) solid hsl(var(--border));
   border-radius: var(--hc-radius);
   background: var(--hc-sunken-soft);
-  padding: 12px 14px;
+  padding: var(--hc-space-3) var(--hc-space-4);
   cursor: pointer;
   display: grid;
   gap: 2px;
@@ -17414,8 +17415,8 @@ html[data-aeon-mode='light'] .collectable-burn-btn.is-burning {
 .device-backup-qr {
   display: grid;
   justify-items: center;
-  gap: 8px;
-  padding: 12px;
+  gap: var(--hc-space-2);
+  padding: var(--hc-space-3);
   border: var(--hc-border-w) solid hsl(var(--border));
   border-radius: var(--hc-radius);
 }
@@ -17446,7 +17447,7 @@ html[data-aeon-mode='light'] .collectable-burn-btn.is-burning {
 
 
 .device-backup-foot {
-  margin-top: 4px;
+  margin-top: var(--hc-space-1);
 }
 
 /* Remove is destructive: last in the row, pushed away from Back. */
@@ -17458,15 +17459,15 @@ html[data-aeon-mode='light'] .collectable-burn-btn.is-burning {
 /* Add sits under the sections it changes, separated by a rule so it never
    reads as part of the last list. */
 .device-backup-add {
-  margin-top: 4px;
-  padding-top: 14px;
+  margin-top: var(--hc-space-1);
+  padding-top: var(--hc-space-3);
   border-top: var(--hc-border-w) solid hsl(var(--border));
 }
 
 [data-aeon-scope='device-backup'] .empty-state {
   min-height: 0;
   flex: 0 0 auto;
-  padding: 18px 12px;
+  padding: var(--hc-space-4) var(--hc-space-3);
 }
 
 /* —— Windows / Linux: visible scrollbars ——
@@ -18469,7 +18470,7 @@ html[data-aeon-mode='light']:not(.platform-mobile):not(.layout-compact)
 }
 
 .identity-compose {
-  margin-top: 4px;
+  margin-top: var(--hc-space-1);
   width: 100%;
 }
 
@@ -18514,7 +18515,7 @@ html[data-aeon-mode='light']:not(.platform-mobile):not(.layout-compact)
 }
 
 .identity-compose-status {
-  margin: 4px 0 0;
+  margin: var(--hc-space-1) 0 0;
   font-size: var(--hc-text-xs);
   color: var(--hc-muted);
 }
@@ -18617,13 +18618,13 @@ html[data-aeon-mode='light']:not(.platform-mobile):not(.layout-compact)
 
 /* Root-page search contract: one field shape, rhythm, and focus treatment. */
 .nav-section-scroll-body > .root-search {
-  margin: 2px 0 14px;
+  margin: 2px 0 var(--hc-space-3);
   padding: 0 2px;
 }
 
 /* Settings → Import: saved legacy wallets (legacyImportMachine). */
 [data-aeon-scope='legacy-import'] [data-aeon-part='sources'] {
-  margin: 12px 0;
+  margin: var(--hc-space-3) 0;
 }
 
 /* Named wallets wear their own mark as an app-icon tile; phrases and keys keep the Settings glyph. */

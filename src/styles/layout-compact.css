@@ -177,41 +177,41 @@ html:is(.platform-mobile, .layout-compact) .wallet-actions {
   flex: 0 0 auto;
   width: 100%;
   max-width: none;
-  justify-content: space-between;
+  justify-content: center;
   align-items: stretch;
   flex-wrap: nowrap;
-  gap: 10px;
+  gap: var(--hc-space-2);
 }
 
 html:is(.platform-mobile, .layout-compact) .wallet-actions .btn {
-  flex: 35 1 0;
+  flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
   align-self: stretch;
   box-sizing: border-box;
   font-size: inherit;
-  text-transform: none;
+  text-transform: uppercase;
   letter-spacing: inherit;
 }
 
 html:is(.platform-mobile, .layout-compact) .wallet-actions .btn.wallet-action--swap {
-  flex-grow: 30;
+  flex-grow: 1;
 }
 
 html:is(.platform-mobile, .layout-compact) .wallet-actions .btn-icon {
   flex-direction: row;
-  gap: 10px;
-  padding: 14px 18px;
+  gap: 6px;
+  padding: var(--hc-space-3) var(--hc-space-2);
   overflow: hidden;
   justify-content: center;
   align-items: center;
-  min-height: 56px;
+  min-height: 48px;
   height: auto;
 }
 
 html:is(.platform-mobile, .layout-compact) .wallet-actions .btn-icon svg {
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
 }
 
 html:is(.platform-mobile, .layout-compact) .wallet-action-label {
@@ -220,10 +220,10 @@ html:is(.platform-mobile, .layout-compact) .wallet-action-label {
   max-width: none;
   box-sizing: border-box;
   font-family: var(--hc-display);
-  font-size: 1.2rem;
-  font-variant-caps: all-small-caps;
-  letter-spacing: 0.04em;
-  text-transform: none !important;
+  font-size: var(--hc-text-sm);
+  font-variant-caps: normal;
+  letter-spacing: 0.05em;
+  text-transform: uppercase !important;
   font-weight: 700;
   line-height: 1.1;
   white-space: nowrap;

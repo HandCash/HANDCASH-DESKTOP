@@ -320,8 +320,8 @@ pub fn Dashboard(
                                         Arc::clone(&tv_send),
                                     );
                                 },
-                                SendIcon { size: 22 }
-                                span { class: "wallet-action-label", "Send" }
+                                SendIcon { size: 20 }
+                                span { class: "wallet-action-label", "SEND" }
                             }
                             if multi_coin {
                                 button::Root {
@@ -343,8 +343,8 @@ pub fn Dashboard(
                                             Arc::clone(&tv_swap),
                                         );
                                     },
-                                    SwapIcon { size: 22 }
-                                    span { class: "wallet-action-label", "Swap" }
+                                    SwapIcon { size: 20 }
+                                    span { class: "wallet-action-label", "SWAP" }
                                 }
                             }
                             button::Root {
@@ -353,8 +353,8 @@ pub fn Dashboard(
                                 aria_pressed: active_child == Some(NavChild::Receive),
                                 "data-aeon-state": if active_child == Some(NavChild::Receive) { "selected" } else { "idle" },
                                 onclick: move |_| nav_child.set(Some(NavChild::Receive)),
-                                ReceiveIcon { size: 22 }
-                                span { class: "wallet-action-label", "Receive" }
+                                ReceiveIcon { size: 20 }
+                                span { class: "wallet-action-label", "RECEIVE" }
                             }
                         }
                     }

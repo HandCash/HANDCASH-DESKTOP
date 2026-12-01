@@ -881,15 +881,16 @@ html, body {{
     width: 100% !important;
     display: flex !important;
     flex-direction: row !important;
-    gap: 8px !important;
+    justify-content: center !important;
+    gap: var(--hc-space-2) !important;
   }}
   .wallet-actions .btn {{
-    flex: 35 1 0 !important;
+    flex: 1 1 0 !important;
     min-height: 40px !important;
-    padding: 8px 10px !important;
+    padding: var(--hc-space-2) var(--hc-space-2) !important;
   }}
   .wallet-actions .btn.wallet-action--swap {{
-    flex-grow: 30 !important;
+    flex-grow: 1 !important;
   }}
   .wallet-nav-titlebar:not([data-has-crumbs]) {{
     display: none !important;
@@ -1274,11 +1275,12 @@ html, body {{
 }}
 .wallet-actions [data-aeon-scope="button"][data-aeon-part="root"].btn {{
   display: inline-flex;
+  flex: 0 1 auto;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  min-height: 44px;
-  padding: 10px 16px;
+  gap: 6px;
+  min-height: 40px;
+  padding: var(--hc-space-2) var(--hc-space-3);
   box-sizing: border-box;
   background-color: var(--hc-unselected-plate);
   background-image: none;
@@ -1287,6 +1289,14 @@ html, body {{
   border-radius: var(--hc-radius);
   box-shadow: none;
   cursor: pointer;
+}}
+.wallet-action-label {{
+  font-family: var(--hc-display);
+  font-size: var(--hc-text-sm);
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  line-height: 1.1;
 }}
 .wallet-actions [data-aeon-scope="button"][data-aeon-part="root"].btn > * {{
   pointer-events: none;
@@ -1437,25 +1447,25 @@ html, body {{
 .collect-items-section {{
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: var(--hc-gap-stack);
 }}
 .collect-issuer-group {{
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--hc-space-2);
 }}
 .collect-issuer-head {{
   display: flex;
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 2px 4px;
+  gap: var(--hc-space-2);
+  padding: 2px var(--hc-space-1);
 }}
 .collect-issuer-copy {{
   display: flex;
   align-items: baseline;
-  gap: 8px;
+  gap: var(--hc-space-2);
   min-width: 0;
 }}
 .collect-issuer-title {{
@@ -1810,11 +1820,11 @@ html, body {{
   padding-right: 4px;
 }}
 .collect-nested-collection:first-child .collect-section-title {{
-  margin-top: 4px;
+  margin-top: var(--hc-space-1);
 }}
 .collect-section-title {{
-  margin: 0.75rem 0 0.4rem;
-  padding: 0 4px;
+  margin: var(--hc-space-3) 0 var(--hc-space-2);
+  padding: 0 var(--hc-space-1);
   font-size: var(--hc-text-xs);
   font-weight: 600;
   letter-spacing: 0.04em;
@@ -1829,7 +1839,7 @@ html, body {{
   flex-direction: column;
   align-items: stretch;
   flex-shrink: 0;
-  gap: 8px;
+  gap: var(--hc-space-2);
 }}
 .collect-collections,
 .collect-collection-body-content,
@@ -1860,7 +1870,7 @@ html, body {{
   align-items: center;
   grid-template-columns: auto minmax(0, 1fr) auto;
   gap: 10px;
-  padding: 10px 12px;
+  padding: 10px var(--hc-space-3);
   border: 0;
   background: none;
   color: inherit;
