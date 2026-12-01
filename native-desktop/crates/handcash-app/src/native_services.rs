@@ -7,8 +7,11 @@
 //! - Native screenshot capture to system clipboard
 //! - Native app-browser window launcher
 
-use crate::messagebox::{build_messagebox_auth_headers, default_messagebox_base};
-use crate::state::{now_ms, AppServices, DEVICE_ID_STORAGE_KEY};
+use crate::messagebox::{
+    acknowledge_messages, build_messagebox_auth_headers, default_messagebox_base, list_messages,
+    send_message,
+};
+use crate::state::{now_ms, AppServices};
 use handcash_primitives::encoding::{decode_hex, encode_hex, sha256};
 use handcash_primitives::keys::{sign_ecdsa_compact, verify_ecdsa_der, SecretKeyBytes};
 use handcash_shell::log_privacy::LogScrubber;
@@ -16,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::cell::Cell;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Independent Crypto / Security Review Gate
@@ -285,6 +288,36 @@ pub fn signed_identity_request_headers(
     spendable_sats: &str,
     action_count: &str,
 ) -> Result<Vec<(&'static str, String)>, String> {
+    signed_identity_request_headers_with_if_match(
+        root,
+        scope,
+        method,
+        url,
+        content_type,
+        body_bytes,
+        timestamp_ms,
+        exported_at,
+        spendable_sats,
+        action_count,
+        "",
+    )
+}
+
+/// Build `HandCash-request-v1` signed request headers binding `If-Match` (used by `holder.json` PUTs).
+#[allow(clippy::too_many_arguments)]
+pub fn signed_identity_request_headers_with_if_match(
+    root: &SecretKeyBytes,
+    scope: &str,
+    method: &str,
+    url: &str,
+    content_type: &str,
+    body_bytes: &[u8],
+    timestamp_ms: i64,
+    exported_at: &str,
+    spendable_sats: &str,
+    action_count: &str,
+    if_match: &str,
+) -> Result<Vec<(&'static str, String)>, String> {
     let ik = root.public_key_hex().map_err(|e| e.to_string())?.to_ascii_lowercase();
     let body_hash = encode_hex(&sha256(body_bytes));
     let nonce = encode_hex(&SecretKeyBytes::random().as_bytes()[..16]);
@@ -299,7 +332,7 @@ pub fn signed_identity_request_headers(
         ["x-handcash-exported-at", exported_at],
         ["x-handcash-spendable-sats", spendable_sats],
         ["x-handcash-action-count", action_count],
-        ["if-match", ""],
+        ["if-match", if_match],
     ]);
     let text = json!([
         "HandCash-request-v1",
@@ -327,6 +360,17 @@ pub async fn upload_brc39_cloud(
     held_here: bool,
     force_manual: bool,
 ) -> Result<String, String> {
+    let base = resolved_history_base_url(services);
+    upload_brc39_cloud_with_base(services, &base, ciphertext_bytes, held_here, force_manual).await
+}
+
+pub async fn upload_brc39_cloud_with_base(
+    services: &AppServices,
+    base: &str,
+    ciphertext_bytes: &[u8],
+    held_here: bool,
+    force_manual: bool,
+) -> Result<String, String> {
     let (root, identity_key, account_id, generation) = {
         let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
         let active = guard.as_ref().ok_or("Wallet is locked.")?;
@@ -348,8 +392,7 @@ pub async fn upload_brc39_cloud(
         .await
         .map_err(|e| e.to_string())?;
     let local_outputs = if bal.displayed_sats > 0 { 1 } else { 0 };
-    let base = resolved_history_base_url(services);
-    let url = history_backup_object_url(&base, &identity_key);
+    let url = history_backup_object_url(base, &identity_key);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
@@ -465,65 +508,32 @@ pub async fn recompose_wallet(services: &AppServices) -> Result<String, String> 
 // ---------------------------------------------------------------------------
 
 pub const ACCOUNT_HOLDING_BOX: &str = "account-holding";
+pub const HOLDING_SERVE_MS: u64 = 5_000;
 pub const RELEASE_ACCEPT_TIMEOUT_MS: u64 = 10_000;
 pub const RELEASE_COMPLETE_TIMEOUT_MS: u64 = 120_000;
+pub const REQUEST_MAX_AGE_MS: i64 = 10 * 60 * 1000;
+const MOVE_POLL_INTERVAL_MS: u64 = 1_000;
+const MAX_HOLDING_CONFLICTS: usize = 4;
+const MAX_MOVE_RESTARTS: usize = 2;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HolderRecord {
-    pub version: u8,
-    pub account_index: u32,
-    pub identity_key: String,
-    pub holder_device_id: String,
-    pub status: String, // "held" | "released"
-    pub updated_at_ms: i64,
-    pub signature: String,
-}
-
-impl HolderRecord {
-    pub fn signing_preimage(&self) -> String {
-        format!(
-            "BRC-249-holder\n{}\n{}\n{}\n{}\n{}\n{}",
-            self.version, self.account_index, self.identity_key, self.holder_device_id, self.status, self.updated_at_ms
-        )
-    }
-}
-
-pub fn sign_holder_record(
-    root: &SecretKeyBytes,
-    account_index: u32,
-    holder_device_id: &str,
-    status: &str,
-    updated_at_ms: i64,
-) -> Result<HolderRecord, String> {
-    let identity_key = root.public_key_hex().map_err(|e| e.to_string())?;
-    let mut rec = HolderRecord {
-        version: 1,
-        account_index,
-        identity_key,
-        holder_device_id: holder_device_id.to_string(),
-        status: status.to_string(),
-        updated_at_ms,
-        signature: String::new(),
-    };
-    let sig = sign_ecdsa_compact(root, rec.signing_preimage().as_bytes()).map_err(|e| e.to_string())?;
-    rec.signature = encode_hex(&sig);
-    Ok(rec)
-}
-
-pub fn verify_holder_record(rec: &HolderRecord) -> bool {
-    let Ok(pk) = decode_hex(&rec.identity_key) else { return false; };
-    let Ok(sig) = decode_hex(&rec.signature) else { return false; };
-    let digest = handcash_primitives::encoding::sha256(rec.signing_preimage().as_bytes());
+fn verify_compact_or_der_sig(pub_hex: &str, message: &[u8], sig_hex: &str) -> bool {
+    let Ok(pk) = decode_hex(pub_hex) else { return false; };
+    let Ok(sig) = decode_hex(sig_hex) else { return false; };
+    let digest = sha256(message);
     if sig.len() == 64 {
-        // Compact 64-byte signature verified via DER conversion helper
         let mut der = Vec::with_capacity(72);
         fn push_int(out: &mut Vec<u8>, bytes: &[u8]) {
-            let trimmed = bytes.iter().position(|&b| b != 0).map(|i| &bytes[i..]).unwrap_or(&[0]);
+            let trimmed = bytes
+                .iter()
+                .position(|&b| b != 0)
+                .map(|i| &bytes[i..])
+                .unwrap_or(&[0]);
             let pad = trimmed[0] & 0x80 != 0;
             out.push(0x02);
             out.push((trimmed.len() + usize::from(pad)) as u8);
-            if pad { out.push(0x00); }
+            if pad {
+                out.push(0x00);
+            }
             out.extend_from_slice(trimmed);
         }
         let mut body = Vec::with_capacity(70);
@@ -535,6 +545,335 @@ pub fn verify_holder_record(rec: &HolderRecord) -> bool {
         verify_ecdsa_der(&pk, &digest, &der).unwrap_or(false)
     } else {
         verify_ecdsa_der(&pk, &digest, &sig).unwrap_or(false)
+    }
+}
+
+fn valid_device_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128
+}
+
+fn valid_nonce(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Wire-compatible BRC-249 holder record (`src/wallet/accountHolding.ts:HolderRecord`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HolderRecord {
+    pub v: u8,
+    pub identity_key: String,
+    pub device_id: String,
+    pub state: String, // "held" | "released"
+    pub seq: u64,
+    pub at: i64,
+    pub signature: String,
+}
+
+impl HolderRecord {
+    pub fn signing_preimage(&self) -> String {
+        format!(
+            "account-holder\nv1\n{}\n{}\n{}\n{}\n{}",
+            self.identity_key, self.device_id, self.state, self.seq, self.at
+        )
+    }
+}
+
+pub fn sign_holder_record(
+    root: &SecretKeyBytes,
+    device_id: &str,
+    state: &str,
+    seq: u64,
+    at_ms: i64,
+) -> Result<HolderRecord, String> {
+    let identity_key = root
+        .public_key_hex()
+        .map_err(|e| e.to_string())?
+        .to_ascii_lowercase();
+    let mut rec = HolderRecord {
+        v: 1,
+        identity_key,
+        device_id: device_id.to_string(),
+        state: state.to_string(),
+        seq,
+        at: at_ms,
+        signature: String::new(),
+    };
+    let sig = sign_ecdsa_compact(root, rec.signing_preimage().as_bytes())
+        .map_err(|e| e.to_string())?;
+    rec.signature = encode_hex(&sig);
+    Ok(rec)
+}
+
+pub fn verify_holder_record(rec: &HolderRecord) -> bool {
+    if rec.v != 1 || rec.seq < 1 || rec.at < 0 || !valid_device_id(&rec.device_id) {
+        return false;
+    }
+    if rec.state != "held" && rec.state != "released" {
+        return false;
+    }
+    verify_compact_or_der_sig(&rec.identity_key, rec.signing_preimage().as_bytes(), &rec.signature)
+}
+
+pub fn parse_holder_record(raw: &serde_json::Value, identity_key: &str) -> Option<HolderRecord> {
+    let rec: HolderRecord = serde_json::from_value(raw.clone()).ok()?;
+    let owner = identity_key.trim().to_ascii_lowercase();
+    if rec.identity_key != owner {
+        return None;
+    }
+    if verify_holder_record(&rec) {
+        Some(rec)
+    } else {
+        None
+    }
+}
+
+pub fn holder_object_url(base_url: &str, identity_key: &str) -> String {
+    format!(
+        "{}/v1/wallets/{}/holder.json",
+        base_url.trim_end_matches('/'),
+        identity_key.trim().to_ascii_lowercase()
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HolderRead {
+    Record { record: HolderRecord, etag: Option<String> },
+    Absent,
+    Unsupported,
+    Unreachable(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HolderCondition {
+    Create,
+    Replace { etag: Option<String> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HolderWrite {
+    Written(HolderRecord),
+    Conflict,
+    Unsupported,
+    Unreachable(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalHolding {
+    Here { seq: u64 },
+    Elsewhere { seq: u64, device_id: Option<String> },
+}
+
+impl LocalHolding {
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::Here { seq } | Self::Elsewhere { seq, .. } => *seq,
+        }
+    }
+
+    pub fn is_here(&self) -> bool {
+        matches!(self, Self::Here { .. })
+    }
+
+    pub fn from_record(record: &HolderRecord, device_id: &str) -> Self {
+        if record.state == "held" && record.device_id == device_id {
+            Self::Here { seq: record.seq }
+        } else {
+            Self::Elsewhere {
+                seq: record.seq,
+                device_id: if record.state == "held" {
+                    Some(record.device_id.clone())
+                } else {
+                    None
+                },
+            }
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::Here { seq } => json!({ "kind": "here", "seq": seq }),
+            Self::Elsewhere { seq, device_id } => json!({
+                "kind": "elsewhere",
+                "seq": seq,
+                "deviceId": device_id,
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoldingStep {
+    Keep,
+    Adopt(LocalHolding),
+    Publish { seq: u64, condition: HolderCondition },
+}
+
+/// Exact parity with `src/wallet/accountHolding.ts:decideHoldingStep`.
+pub fn decide_holding_step(
+    local: &LocalHolding,
+    read: &HolderRead,
+    device_id: &str,
+    takeover: bool,
+) -> HoldingStep {
+    match read {
+        HolderRead::Unsupported | HolderRead::Unreachable(_) => HoldingStep::Keep,
+        HolderRead::Absent => match local {
+            LocalHolding::Here { seq } => HoldingStep::Publish {
+                seq: seq.saturating_add(1),
+                condition: HolderCondition::Create,
+            },
+            LocalHolding::Elsewhere { .. } => HoldingStep::Keep,
+        },
+        HolderRead::Record { record, etag } => {
+            let mine = record.state == "held" && record.device_id == device_id;
+            if local.is_here() && takeover && !mine {
+                return HoldingStep::Publish {
+                    seq: record.seq.max(local.seq()).saturating_add(1),
+                    condition: HolderCondition::Replace { etag: etag.clone() },
+                };
+            }
+            if record.seq < local.seq() {
+                return if local.is_here() {
+                    HoldingStep::Publish {
+                        seq: local.seq().saturating_add(1),
+                        condition: HolderCondition::Replace { etag: etag.clone() },
+                    }
+                } else {
+                    HoldingStep::Keep
+                };
+            }
+            let next = LocalHolding::from_record(record, device_id);
+            if &next == local {
+                HoldingStep::Keep
+            } else {
+                HoldingStep::Adopt(next)
+            }
+        }
+    }
+}
+
+pub async fn read_holder_record(
+    client: &reqwest::Client,
+    history_base: &str,
+    root: &SecretKeyBytes,
+) -> HolderRead {
+    let Ok(ik) = root.public_key_hex() else {
+        return HolderRead::Unreachable("invalid account key".into());
+    };
+    let ik_lower = ik.to_ascii_lowercase();
+    let url = holder_object_url(history_base, &ik_lower);
+    let Ok(headers) = signed_identity_request_headers(
+        root, "history", "GET", &url, "", &[], now_ms(), "", "", "",
+    ) else {
+        return HolderRead::Unreachable("failed to sign holder read".into());
+    };
+    let mut req = client.get(&url).header("Accept", "application/json");
+    for (k, v) in headers {
+        req = req.header(k, v);
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => return HolderRead::Unreachable(e.to_string()),
+    };
+    let status = resp.status().as_u16();
+    if status == 404 {
+        return HolderRead::Absent;
+    }
+    if status == 405 {
+        return HolderRead::Unsupported;
+    }
+    if !resp.status().is_success() {
+        return HolderRead::Unreachable(format!("holder read {status}"));
+    }
+    let etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let Ok(raw) = resp.json::<serde_json::Value>().await else {
+        return HolderRead::Unreachable("holder record is not JSON".into());
+    };
+    match parse_holder_record(&raw, &ik_lower) {
+        Some(record) => HolderRead::Record { record, etag },
+        None => HolderRead::Unreachable("holder record failed verification".into()),
+    }
+}
+
+pub async fn write_holder_record(
+    client: &reqwest::Client,
+    history_base: &str,
+    root: &SecretKeyBytes,
+    device_id: &str,
+    state: &str,
+    seq: u64,
+    condition: &HolderCondition,
+) -> HolderWrite {
+    let Ok(ik) = root.public_key_hex() else {
+        return HolderWrite::Unreachable("invalid account key".into());
+    };
+    let ik_lower = ik.to_ascii_lowercase();
+    let url = holder_object_url(history_base, &ik_lower);
+    let if_match_val = match condition {
+        HolderCondition::Create => "",
+        HolderCondition::Replace { etag } => match etag.as_deref().filter(|s| !s.is_empty()) {
+            Some(e) => e,
+            None => {
+                return HolderWrite::Unreachable(
+                    "backup host sent no ETag for the holder record".into(),
+                );
+            }
+        },
+    };
+    let record = match sign_holder_record(root, device_id, state, seq, now_ms()) {
+        Ok(r) => r,
+        Err(e) => return HolderWrite::Unreachable(e),
+    };
+    let Ok(body_bytes) = serde_json::to_vec(&record) else {
+        return HolderWrite::Unreachable("failed to serialize holder record".into());
+    };
+    let Ok(headers) = signed_identity_request_headers_with_if_match(
+        root,
+        "history",
+        "PUT",
+        &url,
+        "application/json",
+        &body_bytes,
+        now_ms(),
+        "",
+        "",
+        "",
+        if_match_val,
+    ) else {
+        return HolderWrite::Unreachable("failed to sign holder write".into());
+    };
+    let mut req = client
+        .put(&url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json");
+    match condition {
+        HolderCondition::Create => {
+            req = req.header("If-None-Match", "*");
+        }
+        HolderCondition::Replace { .. } => {
+            req = req.header("If-Match", if_match_val);
+        }
+    }
+    for (k, v) in headers {
+        req = req.header(k, v);
+    }
+    let resp = match req.body(body_bytes).send().await {
+        Ok(r) => r,
+        Err(e) => return HolderWrite::Unreachable(e.to_string()),
+    };
+    let status = resp.status().as_u16();
+    if resp.status().is_success() {
+        HolderWrite::Written(record)
+    } else if status == 412 || status == 409 {
+        HolderWrite::Conflict
+    } else if status == 404 || status == 405 {
+        HolderWrite::Unsupported
+    } else {
+        HolderWrite::Unreachable(format!("holder write {status}"))
     }
 }
 
@@ -561,6 +900,43 @@ impl ReleaseRequestEnvelope {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseAcceptEnvelope {
+    pub v: u8,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub identity_key: String,
+    pub device_id: String,
+    pub nonce: String,
+    pub at: i64,
+    pub signature: String,
+}
+
+impl ReleaseAcceptEnvelope {
+    pub fn signing_preimage(&self) -> String {
+        format!(
+            "account-release-accept\nv1\n{}\n{}\n{}\n{}",
+            self.identity_key, self.device_id, self.nonce, self.at
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoldingMessage {
+    ReleaseRequest(ReleaseRequestEnvelope),
+    ReleaseAccept(ReleaseAcceptEnvelope),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RequestAnswer {
+    Accept,
+    DropOvertaken,
+    DropExpired,
+    LeaveNotHolder,
+    LeaveNewerRecord,
+}
+
 pub fn build_signed_release_request(
     root: &SecretKeyBytes,
     seq: u64,
@@ -582,9 +958,96 @@ pub fn build_signed_release_request(
         at: requested_at_ms,
         signature: String::new(),
     };
-    let sig = sign_ecdsa_compact(root, env.signing_preimage().as_bytes()).map_err(|e| e.to_string())?;
+    let sig = sign_ecdsa_compact(root, env.signing_preimage().as_bytes())
+        .map_err(|e| e.to_string())?;
     env.signature = encode_hex(&sig);
     Ok(env)
+}
+
+pub fn build_signed_release_accept(
+    root: &SecretKeyBytes,
+    holder_device_id: &str,
+    nonce: &str,
+    accepted_at_ms: i64,
+) -> Result<ReleaseAcceptEnvelope, String> {
+    let identity_key = root
+        .public_key_hex()
+        .map_err(|e| e.to_string())?
+        .to_ascii_lowercase();
+    let mut env = ReleaseAcceptEnvelope {
+        v: 1,
+        kind: "release-accept".into(),
+        identity_key,
+        device_id: holder_device_id.to_string(),
+        nonce: nonce.to_string(),
+        at: accepted_at_ms,
+        signature: String::new(),
+    };
+    let sig = sign_ecdsa_compact(root, env.signing_preimage().as_bytes())
+        .map_err(|e| e.to_string())?;
+    env.signature = encode_hex(&sig);
+    Ok(env)
+}
+
+/// Parse and verify a `release-request` or `release-accept` signed by `identity_key`
+/// (`src/wallet/accountRelease.ts:parseHoldingMessage`).
+pub fn parse_holding_message(body: &str, identity_key: &str) -> Option<HoldingMessage> {
+    let raw: serde_json::Value = serde_json::from_str(body).ok()?;
+    let owner = identity_key.trim().to_ascii_lowercase();
+    if raw.get("v").and_then(serde_json::Value::as_u64) != Some(1) {
+        return None;
+    }
+    if raw.get("identityKey").and_then(serde_json::Value::as_str) != Some(owner.as_str()) {
+        return None;
+    }
+    let device_id = raw.get("deviceId").and_then(serde_json::Value::as_str)?;
+    let nonce = raw.get("nonce").and_then(serde_json::Value::as_str)?;
+    let at = raw.get("at").and_then(serde_json::Value::as_i64)?;
+    if !valid_device_id(device_id) || !valid_nonce(nonce) || at < 0 {
+        return None;
+    }
+    match raw.get("type").and_then(serde_json::Value::as_str)? {
+        "release-request" => {
+            let req: ReleaseRequestEnvelope = serde_json::from_value(raw).ok()?;
+            if verify_compact_or_der_sig(&owner, req.signing_preimage().as_bytes(), &req.signature)
+            {
+                Some(HoldingMessage::ReleaseRequest(req))
+            } else {
+                None
+            }
+        }
+        "release-accept" => {
+            let acc: ReleaseAcceptEnvelope = serde_json::from_value(raw).ok()?;
+            if verify_compact_or_der_sig(&owner, acc.signing_preimage().as_bytes(), &acc.signature)
+            {
+                Some(HoldingMessage::ReleaseAccept(acc))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Exact parity with `src/wallet/accountRelease.ts:decideRequestAnswer`.
+pub fn decide_request_answer(
+    request: &ReleaseRequestEnvelope,
+    local: &LocalHolding,
+    now_ms: i64,
+) -> RequestAnswer {
+    let LocalHolding::Here { seq: local_seq } = local else {
+        return RequestAnswer::LeaveNotHolder;
+    };
+    if request.seq > *local_seq {
+        return RequestAnswer::LeaveNewerRecord;
+    }
+    if request.seq < *local_seq {
+        return RequestAnswer::DropOvertaken;
+    }
+    if now_ms - request.at > REQUEST_MAX_AGE_MS || request.at - now_ms > REQUEST_MAX_AGE_MS {
+        return RequestAnswer::DropExpired;
+    }
+    RequestAnswer::Accept
 }
 
 /// Build the `/sendMessage` URL, headers, and serialized JSON body for a BRC-249
@@ -625,12 +1088,271 @@ pub fn build_release_request_http_request(
     Ok((send_url, headers, body_bytes))
 }
 
-/// Move an account held on another device to this device (BRC-249).
-/// Sends a signed `release-request` over BRC-33 `account-holding`; if the
-/// request cannot be delivered, fails without forcing. If delivered and no
-/// live holder responds within the accept window, takes holding cleanly.
+fn message_id_from_listed(m: &serde_json::Value) -> Option<String> {
+    m.get("messageId").and_then(|v| {
+        v.as_str()
+            .map(ToString::to_string)
+            .or_else(|| v.as_i64().map(|n| n.to_string()))
+    })
+}
+
+fn read_local_holding(services: &AppServices, master_ik: &str, account_index: u32) -> LocalHolding {
+    let store_key = format!("{}{master_ik}", crate::state::VAULT_ACCOUNTS_PREFIX);
+    let Some(raw) = services.durable.get(&store_key) else {
+        return LocalHolding::Here { seq: 0 };
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return LocalHolding::Here { seq: 0 };
+    };
+    let Some(item) = v
+        .get("accounts")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find(|item| {
+                item.get("index").and_then(serde_json::Value::as_u64)
+                    == Some(account_index as u64)
+            })
+        })
+    else {
+        return LocalHolding::Here { seq: 0 };
+    };
+    let Some(h) = item.get("holding") else {
+        return LocalHolding::Here { seq: 0 };
+    };
+    let seq = h.get("seq").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    if h.get("kind").and_then(serde_json::Value::as_str) == Some("elsewhere") {
+        let device_id = h
+            .get("deviceId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        LocalHolding::Elsewhere { seq, device_id }
+    } else {
+        LocalHolding::Here { seq }
+    }
+}
+
+fn set_local_holding(
+    services: &AppServices,
+    master_ik: &str,
+    account_index: u32,
+    identity_key: &str,
+    holding: &LocalHolding,
+) {
+    let store_key = format!("{}{master_ik}", crate::state::VAULT_ACCOUNTS_PREFIX);
+    let mut v = services
+        .durable
+        .get(&store_key)
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .unwrap_or_else(|| {
+            json!({
+                "version": 1,
+                "masterIdentityKey": master_ik,
+                "activeIndex": 0,
+                "accounts": []
+            })
+        });
+    let mut found = false;
+    if let Some(arr) = v
+        .get_mut("accounts")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for item in arr.iter_mut() {
+            if item.get("index").and_then(serde_json::Value::as_u64) == Some(account_index as u64)
+            {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("holding".into(), holding.to_json());
+                    found = true;
+                }
+            }
+        }
+        if !found {
+            let name = if account_index == 0 {
+                "Primary".to_string()
+            } else {
+                format!("Wallet {account_index}")
+            };
+            arr.push(json!({
+                "index": account_index,
+                "name": name,
+                "identityKey": identity_key,
+                "holding": holding.to_json(),
+            }));
+        }
+    }
+    if let Ok(updated) = serde_json::to_string(&v) {
+        let _ = services.durable.set(&store_key, &updated, false);
+    }
+    services.notify_snapshot_changed();
+}
+
+async fn retire_own_requests(
+    client: &reqwest::Client,
+    messagebox_base: &str,
+    root: &SecretKeyBytes,
+    identity_key: &str,
+    device_id: &str,
+    nonces: &[String],
+) {
+    if nonces.is_empty() {
+        return;
+    }
+    let Some(messages) = list_messages(client, messagebox_base, root, ACCOUNT_HOLDING_BOX).await
+    else {
+        return;
+    };
+    let mut ids = Vec::new();
+    for m in &messages {
+        let Some(body) = m.get("body").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if let Some(HoldingMessage::ReleaseRequest(req)) = parse_holding_message(body, identity_key)
+        {
+            if req.device_id == device_id && nonces.iter().any(|n| n == &req.nonce) {
+                if let Some(id) = message_id_from_listed(m) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    if !ids.is_empty() {
+        acknowledge_messages(client, messagebox_base, root, ACCOUNT_HOLDING_BOX, &ids).await;
+    }
+}
+
+async fn take_account_record(
+    client: &reqwest::Client,
+    history_base: &str,
+    root: &SecretKeyBytes,
+    device_id: &str,
+    force: bool,
+) -> Result<HolderRecord, String> {
+    for _ in 0..=MAX_HOLDING_CONFLICTS {
+        let read = read_holder_record(client, history_base, root).await;
+        let (seq, condition) = match read {
+            HolderRead::Unreachable(reason) => {
+                return Err(format!("Could not reach backup host: {reason}"));
+            }
+            HolderRead::Unsupported => {
+                return Err("Your backup host cannot record which device holds a wallet.".into());
+            }
+            HolderRead::Record { record, etag } => {
+                if record.state == "held" && record.device_id == device_id {
+                    return Ok(record);
+                }
+                if record.state == "held" && !force {
+                    return Err("Account is still held by another device.".into());
+                }
+                (record.seq.saturating_add(1), HolderCondition::Replace { etag })
+            }
+            HolderRead::Absent => {
+                if !force {
+                    return Err("Account holder record is absent; refusing unforced take.".into());
+                }
+                (1, HolderCondition::Create)
+            }
+        };
+        match write_holder_record(client, history_base, root, device_id, "held", seq, &condition)
+            .await
+        {
+            HolderWrite::Written(record) => return Ok(record),
+            HolderWrite::Conflict => continue,
+            HolderWrite::Unsupported => {
+                return Err("Your backup host cannot record which device holds a wallet.".into());
+            }
+            HolderWrite::Unreachable(reason) => {
+                return Err(format!("Could not update holder record: {reason}"));
+            }
+        }
+    }
+    Err("Another device kept changing this wallet's holder. Try again.".into())
+}
+
+async fn release_account_record(
+    client: &reqwest::Client,
+    history_base: &str,
+    root: &SecretKeyBytes,
+    device_id: &str,
+    local_seq: u64,
+) -> Result<LocalHolding, String> {
+    for _ in 0..=MAX_HOLDING_CONFLICTS {
+        let read = read_holder_record(client, history_base, root).await;
+        let (seq, condition) = match read {
+            HolderRead::Unreachable(reason) => {
+                return Err(format!("Could not reach backup host to release: {reason}"));
+            }
+            HolderRead::Unsupported => {
+                return Err("Backup host does not support holder records.".into());
+            }
+            HolderRead::Record { record, etag } => {
+                if record.seq >= local_seq
+                    && !(record.state == "held" && record.device_id == device_id)
+                {
+                    return Ok(LocalHolding::from_record(&record, device_id));
+                }
+                (
+                    record.seq.max(local_seq).saturating_add(1),
+                    HolderCondition::Replace { etag },
+                )
+            }
+            HolderRead::Absent => (local_seq.saturating_add(1), HolderCondition::Create),
+        };
+        match write_holder_record(
+            client,
+            history_base,
+            root,
+            device_id,
+            "released",
+            seq,
+            &condition,
+        )
+        .await
+        {
+            HolderWrite::Written(_) => {
+                return Ok(LocalHolding::Elsewhere {
+                    seq,
+                    device_id: None,
+                });
+            }
+            HolderWrite::Conflict => continue,
+            HolderWrite::Unsupported => {
+                return Err("Backup host does not support holder records.".into());
+            }
+            HolderWrite::Unreachable(reason) => {
+                return Err(format!("Could not publish release record: {reason}"));
+            }
+        }
+    }
+    Err("Another device kept changing this wallet's holder during release.".into())
+}
+
+/// Move an account held on another device to this device (BRC-249, `accountMove.ts` + `accountMoveMachine.ts`).
 pub async fn move_account_here(services: &AppServices, account_index: u32) -> Result<String, String> {
-    let (root, device_id, seq) = {
+    let history_base = resolved_history_base_url(services);
+    let messagebox_base = default_messagebox_base(services);
+    move_account_here_with_config(
+        services,
+        account_index,
+        &history_base,
+        &messagebox_base,
+        RELEASE_ACCEPT_TIMEOUT_MS,
+        RELEASE_COMPLETE_TIMEOUT_MS,
+        MOVE_POLL_INTERVAL_MS,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn move_account_here_with_config(
+    services: &AppServices,
+    account_index: u32,
+    history_base: &str,
+    messagebox_base: &str,
+    answer_window_ms: u64,
+    release_window_ms: u64,
+    poll_interval_ms: u64,
+) -> Result<String, String> {
+    let (root, identity_key, master_ik) = {
         let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
         let active = guard.as_ref().ok_or("Wallet is locked.")?;
         let acc_key = active
@@ -638,89 +1360,458 @@ pub async fn move_account_here(services: &AppServices, account_index: u32) -> Re
             .master
             .account_private_key(account_index)
             .map_err(|e| format!("Failed to derive account #{account_index} key: {e}"))?;
-        let dev = services
-            .durable
-            .get(DEVICE_ID_STORAGE_KEY)
-            .unwrap_or_else(|| "native-device".to_string());
-        let store_key = format!("{}{}", crate::state::VAULT_ACCOUNTS_PREFIX, active.vault.record.identity_key);
-        let seq = services
-            .durable
-            .get(&store_key)
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .and_then(|v| {
-                v.get("accounts")
-                    .and_then(serde_json::Value::as_array)
-                    .and_then(|arr| {
-                        arr.iter().find(|item| {
-                            item.get("index").and_then(serde_json::Value::as_u64)
-                                == Some(account_index as u64)
-                        })
-                    })
-                    .and_then(|item| item.get("holding"))
-                    .and_then(|h| h.get("seq"))
-                    .and_then(serde_json::Value::as_u64)
-            })
-            .unwrap_or(0);
-        (acc_key, dev, seq)
+        let ik = acc_key
+            .public_key_hex()
+            .map_err(|e| e.to_string())?
+            .to_ascii_lowercase();
+        (acc_key, ik, active.vault.record.identity_key.clone())
     };
-    let ts = now_ms();
-    let req_env = build_signed_release_request(&root, seq, &device_id, ts)?;
-    let base = default_messagebox_base(services);
-    let (send_url, headers, body_bytes) =
-        build_release_request_http_request(&root, &base, &req_env, ts)?;
+    let device_id = services.get_or_create_device_id();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
-    let mut req = client
-        .post(&send_url)
-        .header("content-type", "application/json")
-        .header("accept", "application/json");
-    for (k, v) in headers {
-        req = req.header(k, v);
-    }
-    let resp = req
-        .body(body_bytes)
-        .send()
-        .await
-        .map_err(|e| format!("Could not deliver release request (move aborted, never forced): {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!(
-            "Release request rejected by messagebox (HTTP {}); move not forced.",
-            resp.status().as_u16()
-        ));
-    }
-    // Record local holding claim for this device.
-    let holder = sign_holder_record(&root, account_index, &device_id, "held", now_ms())?;
-    let holder_key = format!("handcash.holding.v1.{account_index}");
-    if let Ok(raw) = serde_json::to_string(&holder) {
-        let _ = services.durable.set(&holder_key, &raw, false);
-    }
-    // Update local vault-accounts cache so `list_vault_accounts` immediately reflects `held_here = true`.
-    let master_ik = {
-        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|a| a.vault.record.identity_key.clone())
-    };
-    if let Some(master_ik) = master_ik {
-        let store_key = format!("{}{master_ik}", crate::state::VAULT_ACCOUNTS_PREFIX);
-        if let Some(raw) = services.durable.get(&store_key) {
-            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(arr) = v.get_mut("accounts").and_then(serde_json::Value::as_array_mut) {
-                    for item in arr.iter_mut() {
-                        if item.get("index").and_then(serde_json::Value::as_u64) == Some(account_index as u64) {
-                            if let Some(obj) = item.as_object_mut() {
-                                obj.insert("holding".into(), json!({ "kind": "here" }));
+
+    let mut sent_nonces: Vec<String> = Vec::new();
+    let poll_dur = Duration::from_millis(poll_interval_ms.max(10));
+    let answer_dur = Duration::from_millis(answer_window_ms);
+    let release_dur = Duration::from_millis(release_window_ms);
+
+    let result: Result<(HolderRecord, bool), String> = async {
+        for restart in 0..=MAX_MOVE_RESTARTS {
+            // 1. Read authoritative holder.json from backup host.
+            let asked_seq = match read_holder_record(&client, history_base, &root).await {
+                HolderRead::Unreachable(reason) => {
+                    return Err(format!(
+                        "Could not reach your backup host to move this wallet: {reason}"
+                    ));
+                }
+                HolderRead::Unsupported => {
+                    return Err(
+                        "Your backup host cannot record which device holds a wallet.".into(),
+                    );
+                }
+                HolderRead::Record { record, .. }
+                    if record.state == "released"
+                        || (record.state == "held" && record.device_id == device_id) =>
+                {
+                    let taken =
+                        take_account_record(&client, history_base, &root, &device_id, false).await?;
+                    return Ok((taken, false));
+                }
+                HolderRead::Record { record, .. } => record.seq,
+                HolderRead::Absent => 0,
+            };
+
+            // 2. Send signed release-request over BRC-33 account-holding box (fail closed if undelivered).
+            let ts = now_ms();
+            let req_env = build_signed_release_request(&root, asked_seq, &device_id, ts)?;
+            let (send_url, headers, body_bytes) =
+                build_release_request_http_request(&root, messagebox_base, &req_env, ts)?;
+            let mut req = client
+                .post(&send_url)
+                .header("content-type", "application/json")
+                .header("accept", "application/json");
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            let resp = req.body(body_bytes).send().await.map_err(|e| {
+                format!("Could not deliver release request (move aborted, never forced): {e}")
+            })?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "Release request rejected by messagebox (HTTP {}); move not forced.",
+                    resp.status().as_u16()
+                ));
+            }
+            sent_nonces.push(req_env.nonce.clone());
+
+            // 3. Await accept (up to answer_window_ms) while also watching holder.json.
+            let mut accepted = false;
+            let mut overtaken = false;
+            let accept_deadline = Instant::now() + answer_dur;
+            loop {
+                if let Some(messages) =
+                    list_messages(&client, messagebox_base, &root, ACCOUNT_HOLDING_BOX).await
+                {
+                    for m in &messages {
+                        let Some(body) = m.get("body").and_then(serde_json::Value::as_str) else {
+                            continue;
+                        };
+                        if let Some(HoldingMessage::ReleaseAccept(acc)) =
+                            parse_holding_message(body, &identity_key)
+                        {
+                            if acc.nonce == req_env.nonce && acc.device_id != device_id {
+                                if let Some(id) = message_id_from_listed(m) {
+                                    acknowledge_messages(
+                                        &client,
+                                        messagebox_base,
+                                        &root,
+                                        ACCOUNT_HOLDING_BOX,
+                                        &[id],
+                                    )
+                                    .await;
+                                }
+                                accepted = true;
+                                break;
                             }
                         }
                     }
                 }
-                if let Ok(updated) = serde_json::to_string(&v) {
-                    let _ = services.durable.set(&store_key, &updated, false);
+                if accepted {
+                    break;
+                }
+                match read_holder_record(&client, history_base, &root).await {
+                    HolderRead::Record { record, .. }
+                        if record.state == "released"
+                            || (record.state == "held" && record.device_id == device_id) =>
+                    {
+                        let taken =
+                            take_account_record(&client, history_base, &root, &device_id, false)
+                                .await?;
+                        return Ok((taken, false));
+                    }
+                    HolderRead::Record { record, .. }
+                        if record.state == "held" && record.seq > asked_seq =>
+                    {
+                        overtaken = true;
+                        break;
+                    }
+                    _ => {}
+                }
+                if Instant::now() >= accept_deadline {
+                    break;
+                }
+                tokio::time::sleep(poll_dur.min(accept_deadline.saturating_duration_since(Instant::now()))).await;
+            }
+            if overtaken {
+                if restart < MAX_MOVE_RESTARTS {
+                    continue;
+                }
+                return Err("Another device kept moving this wallet. Try again.".into());
+            }
+
+            // 4. If accepted, wait up to release_window_ms for holder.json to become released.
+            if accepted {
+                let release_deadline = Instant::now() + release_dur;
+                loop {
+                    match read_holder_record(&client, history_base, &root).await {
+                        HolderRead::Record { record, .. }
+                            if record.state == "released"
+                                || (record.state == "held" && record.device_id == device_id) =>
+                        {
+                            let taken = take_account_record(
+                                &client,
+                                history_base,
+                                &root,
+                                &device_id,
+                                false,
+                            )
+                            .await?;
+                            return Ok((taken, false));
+                        }
+                        HolderRead::Record { record, .. }
+                            if record.state == "held" && record.seq > asked_seq =>
+                        {
+                            overtaken = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    if Instant::now() >= release_deadline {
+                        break;
+                    }
+                    tokio::time::sleep(poll_dur.min(release_deadline.saturating_duration_since(Instant::now()))).await;
+                }
+                if overtaken {
+                    if restart < MAX_MOVE_RESTARTS {
+                        continue;
+                    }
+                    return Err("Another device kept moving this wallet. Try again.".into());
+                }
+            }
+
+            // 5. Holder offline (no accept within answer window) or stalled past release window: force take.
+            let taken =
+                take_account_record(&client, history_base, &root, &device_id, true).await?;
+            return Ok((taken, true));
+        }
+        Err("Another device kept moving this wallet. Try again.".into())
+    }
+    .await;
+
+    // Always retire our own release-request(s) from the holding box.
+    retire_own_requests(
+        &client,
+        messagebox_base,
+        &root,
+        &identity_key,
+        &device_id,
+        &sent_nonces,
+    )
+    .await;
+
+    let (taken, forced) = result?;
+    let holder_key = format!("handcash.holding.v1.{account_index}");
+    if let Ok(raw) = serde_json::to_string(&taken) {
+        let _ = services.durable.set(&holder_key, &raw, false);
+    }
+    set_local_holding(
+        services,
+        &master_ik,
+        account_index,
+        &identity_key,
+        &LocalHolding::Here { seq: taken.seq },
+    );
+    services.host_log.append(
+        "info",
+        "account-holding",
+        &format!(
+            "moved a{account_index} here seq={}{}",
+            taken.seq,
+            if forced { " (forced)" } else { "" }
+        ),
+    );
+    Ok(format!("Moved account #{account_index} to this device"))
+}
+
+/// Reconcile local `vault-accounts` holding state against remote `holder.json` records
+/// (`src/wallet/vaultAccountHolding.ts:checkVaultAccountHoldings`).
+pub async fn reconcile_vault_holdings(services: &AppServices) {
+    let history_base = resolved_history_base_url(services);
+    reconcile_vault_holdings_with_url(services, &history_base, None).await;
+}
+
+pub async fn reconcile_vault_holdings_with_url(
+    services: &AppServices,
+    history_base: &str,
+    only_indices: Option<&[u32]>,
+) {
+    let rows = services.list_vault_accounts();
+    let (master_ik, accounts) = {
+        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = guard.as_ref() else {
+            return;
+        };
+        let master_ik = active.vault.record.identity_key.clone();
+        let mut list = Vec::new();
+        for row in rows {
+            if let Some(filter) = only_indices {
+                if !filter.contains(&row.index) {
+                    continue;
+                }
+            }
+            if let Ok(key) = active.vault.master.account_private_key(row.index) {
+                if let Ok(ik) = key.public_key_hex() {
+                    list.push((row.index, ik.to_ascii_lowercase(), key));
+                }
+            }
+        }
+        (master_ik, list)
+    };
+    let device_id = services.get_or_create_device_id();
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+    else {
+        return;
+    };
+    for (index, ik, key) in accounts {
+        for _ in 0..=MAX_HOLDING_CONFLICTS {
+            let local = read_local_holding(services, &master_ik, index);
+            let read = read_holder_record(&client, history_base, &key).await;
+            match decide_holding_step(&local, &read, &device_id, false) {
+                HoldingStep::Keep => break,
+                HoldingStep::Adopt(next) => {
+                    set_local_holding(services, &master_ik, index, &ik, &next);
+                    break;
+                }
+                HoldingStep::Publish { seq, condition } => {
+                    match write_holder_record(
+                        &client,
+                        history_base,
+                        &key,
+                        &device_id,
+                        "held",
+                        seq,
+                        &condition,
+                    )
+                    .await
+                    {
+                        HolderWrite::Written(rec) => {
+                            set_local_holding(
+                                services,
+                                &master_ik,
+                                index,
+                                &ik,
+                                &LocalHolding::Here { seq: rec.seq },
+                            );
+                            break;
+                        }
+                        HolderWrite::Conflict => continue,
+                        HolderWrite::Unsupported | HolderWrite::Unreachable(_) => break,
+                    }
                 }
             }
         }
     }
-    Ok(format!("Moved account #{account_index} to this device"))
+}
+
+/// Poll `account-holding` once for every locally held account and answer valid `release-request`s
+/// automatically (`src/wallet/accountMove.ts:serveHoldingChannel`).
+pub async fn serve_holding_channels_once(services: &AppServices) {
+    let history_base = resolved_history_base_url(services);
+    let messagebox_base = default_messagebox_base(services);
+    serve_holding_channels_with_urls(services, &history_base, &messagebox_base).await;
+}
+
+pub async fn serve_holding_channels_with_urls(
+    services: &AppServices,
+    history_base: &str,
+    messagebox_base: &str,
+) {
+    let rows = services.list_vault_accounts();
+    let (master_ik, active_index, held_accounts) = {
+        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = guard.as_ref() else {
+            return;
+        };
+        let master_ik = active.vault.record.identity_key.clone();
+        let active_idx = active.summary.account_index;
+        let mut held = Vec::new();
+        for row in rows {
+            if !row.held_here {
+                continue;
+            }
+            if let Ok(key) = active.vault.master.account_private_key(row.index) {
+                if let Ok(ik) = key.public_key_hex() {
+                    held.push((row.index, ik.to_ascii_lowercase(), key));
+                }
+            }
+        }
+        // Serve the active account first, then every other locally held account.
+        held.sort_by_key(|(idx, _, _)| if *idx == active_idx { 0 } else { 1 });
+        (master_ik, active_idx, held)
+    };
+    if held_accounts.is_empty() {
+        return;
+    }
+    let device_id = services.get_or_create_device_id();
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    else {
+        return;
+    };
+
+    for (index, ik, key) in held_accounts {
+        let local = read_local_holding(services, &master_ik, index);
+        if !local.is_here() {
+            continue;
+        }
+        let Some(messages) = list_messages(&client, messagebox_base, &key, ACCOUNT_HOLDING_BOX).await
+        else {
+            continue;
+        };
+        let now = now_ms();
+        let mut consumed: Vec<String> = Vec::new();
+        let mut accepted: Option<(String, ReleaseRequestEnvelope)> = None;
+        let mut needs_recheck = false;
+        for m in &messages {
+            let Some(body) = m.get("body").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(HoldingMessage::ReleaseRequest(req)) = parse_holding_message(body, &ik) else {
+                continue;
+            };
+            let msg_id = message_id_from_listed(m);
+            if req.device_id == device_id {
+                if now - req.at > REQUEST_MAX_AGE_MS {
+                    if let Some(id) = msg_id {
+                        consumed.push(id);
+                    }
+                }
+                continue;
+            }
+            match decide_request_answer(&req, &local, now) {
+                RequestAnswer::Accept => {
+                    if let Some(id) = msg_id {
+                        if accepted.is_none() {
+                            accepted = Some((id, req));
+                        } else {
+                            consumed.push(id);
+                        }
+                    }
+                }
+                RequestAnswer::DropOvertaken | RequestAnswer::DropExpired => {
+                    if let Some(id) = msg_id {
+                        consumed.push(id);
+                    }
+                }
+                RequestAnswer::LeaveNewerRecord => {
+                    needs_recheck = true;
+                }
+                RequestAnswer::LeaveNotHolder => {}
+            }
+        }
+
+        if needs_recheck {
+            reconcile_vault_holdings_with_url(services, history_base, Some(&[index])).await;
+        }
+
+        let Some((accepted_id, req)) = accepted else {
+            if !consumed.is_empty() {
+                acknowledge_messages(&client, messagebox_base, &key, ACCOUNT_HOLDING_BOX, &consumed)
+                    .await;
+            }
+            continue;
+        };
+
+        // 1. Send signed release-accept immediately so mover enters awaitingRelease.
+        let Ok(acc_env) = build_signed_release_accept(&key, &device_id, &req.nonce, now_ms())
+        else {
+            continue;
+        };
+        let Ok(acc_body) = serde_json::to_string(&acc_env) else {
+            continue;
+        };
+        if !send_message(&client, messagebox_base, &key, &ik, ACCOUNT_HOLDING_BOX, &acc_body).await
+        {
+            continue;
+        }
+        consumed.push(accepted_id);
+        acknowledge_messages(&client, messagebox_base, &key, ACCOUNT_HOLDING_BOX, &consumed).await;
+
+        // 2. If this is the active account, flush its BRC-39 backup best-effort before releasing.
+        if index == active_index {
+            if let Ok(bytes) = services.create_brc39_backup_bytes_async().await {
+                let _ = upload_brc39_cloud_with_base(services, history_base, &bytes, true, false).await;
+            }
+        }
+
+        // 3. Publish holder.json state="released" and update local holding to elsewhere.
+        match release_account_record(&client, history_base, &key, &device_id, local.seq()).await {
+            Ok(next_holding) => {
+                set_local_holding(services, &master_ik, index, &ik, &next_holding);
+                services.host_log.append(
+                    "info",
+                    "account-holding",
+                    &format!(
+                        "released a{index} to {} seq={}",
+                        &req.device_id[..req.device_id.len().min(8)],
+                        next_holding.seq()
+                    ),
+                );
+            }
+            Err(err) => {
+                services.host_log.append(
+                    "warn",
+                    "account-holding",
+                    &format!("release a{index} after accept failed: {err}"),
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -771,11 +1862,98 @@ mod tests {
     #[test]
     fn holder_record_sign_and_verify_roundtrip() {
         let sk = SecretKeyBytes::random();
-        let rec = sign_holder_record(&sk, 0, "dev-1", "held", 1_700_000_000_000).unwrap();
+        let ik = sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let rec = sign_holder_record(&sk, "dev-1", "held", 1, 1_700_000_000_000).unwrap();
+        assert_eq!(rec.v, 1);
+        assert_eq!(rec.identity_key, ik);
+        assert_eq!(rec.device_id, "dev-1");
+        assert_eq!(rec.state, "held");
+        assert_eq!(rec.seq, 1);
+        assert_eq!(rec.at, 1_700_000_000_000);
         assert!(verify_holder_record(&rec));
+        let val = serde_json::to_value(&rec).unwrap();
+        assert_eq!(val["v"], 1);
+        assert_eq!(val["identityKey"], ik);
+        assert_eq!(val["deviceId"], "dev-1");
+        assert_eq!(val["state"], "held");
+        assert_eq!(val["seq"], 1);
+        assert_eq!(val["at"], 1_700_000_000_000i64);
+        assert!(parse_holder_record(&val, &ik).is_some());
         let mut tampered = rec.clone();
-        tampered.holder_device_id = "dev-2".into();
+        tampered.device_id = "dev-2".into();
         assert!(!verify_holder_record(&tampered));
+    }
+
+    #[test]
+    fn release_accept_parse_and_decide_request_answer_match_ts_contract() {
+        let sk = SecretKeyBytes::random();
+        let ik = sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let now = 1_700_000_000_000i64;
+        let req = build_signed_release_request(&sk, 3, "dev-b", now).unwrap();
+        let req_json = serde_json::to_string(&req).unwrap();
+        assert_eq!(
+            parse_holding_message(&req_json, &ik),
+            Some(HoldingMessage::ReleaseRequest(req.clone()))
+        );
+        let acc = build_signed_release_accept(&sk, "dev-a", &req.nonce, now + 50).unwrap();
+        let acc_json = serde_json::to_string(&acc).unwrap();
+        assert_eq!(
+            parse_holding_message(&acc_json, &ik),
+            Some(HoldingMessage::ReleaseAccept(acc.clone()))
+        );
+        assert_eq!(
+            decide_request_answer(&req, &LocalHolding::Here { seq: 3 }, now),
+            RequestAnswer::Accept
+        );
+        assert_eq!(
+            decide_request_answer(&req, &LocalHolding::Here { seq: 4 }, now),
+            RequestAnswer::DropOvertaken
+        );
+        assert_eq!(
+            decide_request_answer(&req, &LocalHolding::Here { seq: 2 }, now),
+            RequestAnswer::LeaveNewerRecord
+        );
+        assert_eq!(
+            decide_request_answer(
+                &req,
+                &LocalHolding::Elsewhere { seq: 3, device_id: Some("dev-a".into()) },
+                now
+            ),
+            RequestAnswer::LeaveNotHolder
+        );
+        assert_eq!(
+            decide_request_answer(&req, &LocalHolding::Here { seq: 3 }, now + REQUEST_MAX_AGE_MS + 1),
+            RequestAnswer::DropExpired
+        );
+    }
+
+    #[test]
+    fn decide_holding_step_matches_ts_account_holding() {
+        let sk = SecretKeyBytes::random();
+        let rec_a = sign_holder_record(&sk, "dev-a", "held", 2, 1_700_000_000_000).unwrap();
+        let rec_b = sign_holder_record(&sk, "dev-b", "held", 3, 1_700_000_000_100).unwrap();
+        assert_eq!(
+            decide_holding_step(&LocalHolding::Here { seq: 0 }, &HolderRead::Absent, "dev-a", false),
+            HoldingStep::Publish { seq: 1, condition: HolderCondition::Create }
+        );
+        assert_eq!(
+            decide_holding_step(
+                &LocalHolding::Here { seq: 2 },
+                &HolderRead::Record { record: rec_b.clone(), etag: Some("e3".into()) },
+                "dev-a",
+                false
+            ),
+            HoldingStep::Adopt(LocalHolding::Elsewhere { seq: 3, device_id: Some("dev-b".into()) })
+        );
+        assert_eq!(
+            decide_holding_step(
+                &LocalHolding::Here { seq: 2 },
+                &HolderRead::Record { record: rec_a, etag: Some("e2".into()) },
+                "dev-a",
+                false
+            ),
+            HoldingStep::Keep
+        );
     }
 
     #[test]
@@ -892,5 +2070,223 @@ mod tests {
         )
         .unwrap();
         assert!(!other_headers.iter().any(|(k, _)| *k == "X-HandCash-Identity"));
+    }
+
+    #[test]
+    fn end_to_end_cooperative_move_offline_force_and_fail_closed() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Default)]
+        struct MockCloud {
+            holders: HashMap<String, (String, String)>, // ik -> (json, etag)
+            etag_seq: u64,
+            boxes: HashMap<String, Vec<(String, String)>>, // box -> [(id, body)]
+            msg_seq: u64,
+            fail_send_message: bool,
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let state = Arc::new(Mutex::new(MockCloud::default()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_state = Arc::clone(&state);
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let st = Arc::clone(&server_state);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let header_end = loop {
+                            let Ok(n) = sock.read(&mut tmp).await else { return };
+                            if n == 0 { return; }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let mut lines = head.lines();
+                        let req_line = lines.next().unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("").to_string();
+                        let path = parts.next().unwrap_or("").to_string();
+                        let mut hdrs: HashMap<String, String> = HashMap::new();
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                            }
+                        }
+                        let content_len: usize = hdrs
+                            .get("content-length")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0);
+                        while buf.len() < header_end + content_len {
+                            let Ok(n) = sock.read(&mut tmp).await else { return };
+                            if n == 0 { break; }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        let body = &buf[header_end..header_end + content_len.min(buf.len() - header_end)];
+                        let (status, extra_hdr, resp_body) = {
+                            let mut g = st.lock().unwrap();
+                            if let Some(rest) = path.strip_prefix("/v1/wallets/") {
+                                if let Some(ik) = rest.strip_suffix("/holder.json") {
+                                    let ik = ik.to_ascii_lowercase();
+                                    if method == "GET" {
+                                        if let Some((json_str, etag)) = g.holders.get(&ik) {
+                                            ("200 OK", format!("ETag: {etag}\r\n"), json_str.clone())
+                                        } else {
+                                            ("404 Not Found", String::new(), "{}".into())
+                                        }
+                                    } else if method == "PUT" {
+                                        let inm = hdrs.get("if-none-match").map(String::as_str);
+                                        let im = hdrs.get("if-match").map(String::as_str);
+                                        let existing = g.holders.get(&ik).cloned();
+                                        let ok = match (inm, im, existing) {
+                                            (Some("*"), _, None) => true,
+                                            (_, Some(tag), Some((_, cur))) => tag == cur,
+                                            _ => false,
+                                        };
+                                        if !ok {
+                                            ("412 Precondition Failed", String::new(), "{}".into())
+                                        } else {
+                                            g.etag_seq += 1;
+                                            let new_etag = format!("\"e{}\"", g.etag_seq);
+                                            let body_str = String::from_utf8_lossy(body).to_string();
+                                            g.holders.insert(ik, (body_str, new_etag.clone()));
+                                            ("200 OK", format!("ETag: {new_etag}\r\n"), "{\"ok\":true}".into())
+                                        }
+                                    } else {
+                                        ("405 Method Not Allowed", String::new(), "{}".into())
+                                    }
+                                } else {
+                                    // wallet.brc39 HEAD/PUT stub
+                                    if method == "HEAD" {
+                                        ("404 Not Found", String::new(), String::new())
+                                    } else {
+                                        ("200 OK", String::new(), "{\"ok\":true}".into())
+                                    }
+                                }
+                            } else if path == "/v1/messagebox/sendMessage" {
+                                if g.fail_send_message {
+                                    ("500 Internal Server Error", String::new(), "{}".into())
+                                } else if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
+                                    let mbox = v["message"]["messageBox"].as_str().unwrap_or("").to_string();
+                                    let mbody = v["message"]["body"].as_str().unwrap_or("").to_string();
+                                    g.msg_seq += 1;
+                                    let id = format!("m{}", g.msg_seq);
+                                    g.boxes.entry(mbox).or_default().push((id, mbody));
+                                    ("200 OK", String::new(), "{\"status\":\"success\"}".into())
+                                } else {
+                                    ("400 Bad Request", String::new(), "{}".into())
+                                }
+                            } else if path == "/v1/messagebox/listMessages" {
+                                let mbox = serde_json::from_slice::<serde_json::Value>(body)
+                                    .ok()
+                                    .and_then(|v| v.get("messageBox").and_then(|x| x.as_str()).map(ToString::to_string))
+                                    .unwrap_or_default();
+                                let msgs: Vec<serde_json::Value> = g
+                                    .boxes
+                                    .get(&mbox)
+                                    .cloned()
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|(id, b)| json!({ "messageId": id, "body": b }))
+                                    .collect();
+                                ("200 OK", String::new(), json!({ "status": "success", "messages": msgs }).to_string())
+                            } else if path == "/v1/messagebox/acknowledgeMessage" {
+                                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
+                                    let mbox = v["messageBox"].as_str().unwrap_or("").to_string();
+                                    let ids: Vec<String> = v["messageIds"]
+                                        .as_array()
+                                        .map(|a| a.iter().filter_map(|x| x.as_str().map(ToString::to_string)).collect())
+                                        .unwrap_or_default();
+                                    if let Some(list) = g.boxes.get_mut(&mbox) {
+                                        list.retain(|(id, _)| !ids.contains(id));
+                                    }
+                                }
+                                ("200 OK", String::new(), "{\"status\":\"success\"}".into())
+                            } else {
+                                ("404 Not Found", String::new(), "{}".into())
+                            }
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let history_base = format!("http://{addr}");
+            let mbox_base = format!("http://{addr}/v1/messagebox");
+            let dir_a = std::env::temp_dir().join(format!("hc-move-a-{}", now_ms()));
+            let dir_b = std::env::temp_dir().join(format!("hc-move-b-{}", now_ms()));
+            let svc_a = AppServices::open_in(dir_a.clone(), false).unwrap();
+            let svc_b = AppServices::open_in(dir_b.clone(), false).unwrap();
+            let _ = svc_a.durable.set(crate::state::DEVICE_ID_STORAGE_KEY, "dev-a", false);
+            let _ = svc_b.durable.set(crate::state::DEVICE_ID_STORAGE_KEY, "dev-b", false);
+            let phrase = "absurd avoid scissors anxiety gather lottery category door army half long cage bachelor another expect people blade school educate curtain scrub monitor lady beyond";
+            let sum_a = svc_a
+                .restore_vault("alice", phrase, "", "Pass1234!", "main", handcash_primitives::keys::MnemonicScheme::Brc157)
+                .unwrap();
+            let _sum_b = svc_b
+                .restore_vault("alice", phrase, "", "Pass1234!", "main", handcash_primitives::keys::MnemonicScheme::Brc157)
+                .unwrap();
+            let _ = svc_b.switch_vault_account(1).unwrap();
+            // Mark account 0 as held elsewhere on Device B.
+            set_local_holding(
+                &svc_b,
+                &sum_a.identity_key,
+                0,
+                &sum_a.identity_key,
+                &LocalHolding::Elsewhere { seq: 1, device_id: Some("dev-a".into()) },
+            );
+
+            // 1. Device A reconciles -> publishes holder.json (state=held, seq=1, deviceId=dev-a).
+            reconcile_vault_holdings_with_url(&svc_a, &history_base, Some(&[0])).await;
+            assert_eq!(read_local_holding(&svc_a, &sum_a.identity_key, 0), LocalHolding::Here { seq: 1 });
+
+            // 2. Cooperative move: Device B requests account 0 while Device A serves account-holding.
+            let svc_a_bg = Arc::clone(&svc_a);
+            let hb = history_base.clone();
+            let mb = mbox_base.clone();
+            let holder_task = tokio::spawn(async move {
+                for _ in 0..30 {
+                    serve_holding_channels_with_urls(&svc_a_bg, &hb, &mb).await;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            });
+            let moved = move_account_here_with_config(&svc_b, 0, &history_base, &mbox_base, 2_000, 20_000, 25).await;
+            holder_task.abort();
+            assert!(moved.is_ok(), "cooperative move failed: {moved:?}");
+            // Device A released (seq 2), Device B took (seq 3).
+            assert!(!read_local_holding(&svc_a, &sum_a.identity_key, 0).is_here());
+            assert_eq!(read_local_holding(&svc_b, &sum_a.identity_key, 0), LocalHolding::Here { seq: 3 });
+            // Box was cleaned up (request + accept ACKed).
+            assert!(state.lock().unwrap().boxes.get(ACCOUNT_HOLDING_BOX).map(|v| v.is_empty()).unwrap_or(true));
+
+            // 3. Fail-closed: if sendMessage fails (HTTP 500), Device A must NOT force or take.
+            state.lock().unwrap().fail_send_message = true;
+            let failed = move_account_here_with_config(&svc_a, 0, &history_base, &mbox_base, 150, 150, 25).await;
+            assert!(failed.is_err());
+            assert!(!read_local_holding(&svc_a, &sum_a.identity_key, 0).is_here());
+
+            // 4. Offline holder forced take: Device B is offline; Device A waits answer_window then forces take (seq 4).
+            state.lock().unwrap().fail_send_message = false;
+            let forced = move_account_here_with_config(&svc_a, 0, &history_base, &mbox_base, 120, 120, 25).await;
+            assert!(forced.is_ok(), "offline forced take failed: {forced:?}");
+            assert_eq!(read_local_holding(&svc_a, &sum_a.identity_key, 0), LocalHolding::Here { seq: 4 });
+            // Own release-request was retired from account-holding.
+            assert!(state.lock().unwrap().boxes.get(ACCOUNT_HOLDING_BOX).map(|v| v.is_empty()).unwrap_or(true));
+
+            server.abort();
+            let _ = std::fs::remove_dir_all(&dir_a);
+            let _ = std::fs::remove_dir_all(&dir_b);
+        });
     }
 }

@@ -854,14 +854,14 @@ pub fn build_own_identity_card_v2(
     build_account_identity_card_v2(services, root, &summary.chain, summary.account_index)
 }
 
-async fn list_messages(
+pub(crate) async fn list_messages(
     client: &reqwest::Client,
     base_url: &str,
     root: &SecretKeyBytes,
     message_box: &str,
 ) -> Option<Vec<Value>> {
     let ts = now_ms();
-    let url = format!("{base_url}/listMessages");
+    let url = format!("{}/listMessages", base_url.trim_end_matches('/'));
     let body_bytes = serde_json::to_vec(&json!({ "messageBox": message_box })).ok()?;
     let headers = build_messagebox_auth_headers(root, "listMessages", message_box, ts).ok()?;
     let mut req = client
@@ -897,7 +897,7 @@ async fn list_messages(
     val.get("messages").and_then(Value::as_array).cloned()
 }
 
-async fn send_message(
+pub(crate) async fn send_message(
     client: &reqwest::Client,
     base_url: &str,
     root: &SecretKeyBytes,
@@ -906,7 +906,7 @@ async fn send_message(
     body: &str,
 ) -> bool {
     let ts = now_ms();
-    let url = format!("{base_url}/sendMessage");
+    let url = format!("{}/sendMessage", base_url.trim_end_matches('/'));
     let Ok(body_bytes) = serde_json::to_vec(&json!({
         "message": {
             "recipient": recipient.trim().to_ascii_lowercase(),
@@ -951,7 +951,7 @@ async fn send_message(
     resp.status().is_success()
 }
 
-async fn acknowledge_messages(
+pub(crate) async fn acknowledge_messages(
     client: &reqwest::Client,
     base_url: &str,
     root: &SecretKeyBytes,
@@ -962,7 +962,7 @@ async fn acknowledge_messages(
         return;
     }
     let ts = now_ms();
-    let url = format!("{base_url}/acknowledgeMessage");
+    let url = format!("{}/acknowledgeMessage", base_url.trim_end_matches('/'));
     let Ok(body_bytes) = serde_json::to_vec(&json!({
         "messageBox": message_box,
         "messageIds": message_ids,

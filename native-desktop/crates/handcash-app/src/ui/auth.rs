@@ -1172,6 +1172,7 @@ pub fn AuthFlow(
                         unlock_chart.send(UnlockEvent::Success);
                         svc_signed_in.spawn_sync_identities_from_peers();
                         svc_signed_in.spawn_recompose_if_empty(false);
+                        svc_signed_in.spawn_holding_service();
                         let snap = svc_signed_in.read_snapshot();
                         let sats = snap.balance.displayed_sats;
                         snapshot.set(snap);
@@ -1297,6 +1298,7 @@ pub fn AuthFlow(
                                     });
                                     svc_submit.spawn_sync_identities_from_peers();
                                     svc_submit.spawn_recompose_if_empty(false);
+                                    svc_submit.spawn_holding_service();
                                 }
                                 Err(err) => {
                                     unlock_chart.send(UnlockEvent::Fail {
@@ -1356,6 +1358,7 @@ pub fn AuthFlow(
                                     unlock_chart.send(UnlockEvent::Success);
                                     svc_submit.spawn_sync_identities_from_peers();
                                     svc_submit.spawn_recompose_if_empty(false);
+                                    svc_submit.spawn_holding_service();
                                     let snap = svc_submit.read_snapshot();
                                     let sats = snap.balance.displayed_sats;
                                     snapshot.set(snap);
@@ -1388,6 +1391,7 @@ pub fn AuthFlow(
                                     unlock_chart.send(UnlockEvent::Success);
                                     svc_submit.spawn_sync_identities_from_peers();
                                     svc_submit.spawn_recompose_if_empty(false);
+                                    svc_submit.spawn_holding_service();
                                     let snap = svc_submit.read_snapshot();
                                     let sats = snap.balance.displayed_sats;
                                     snapshot.set(snap);
@@ -1424,6 +1428,7 @@ pub fn AuthFlow(
                                     unlock_chart.send(UnlockEvent::Success);
                                     svc_submit.spawn_sync_identities_from_peers();
                                     svc_submit.spawn_recompose_if_empty(false);
+                                    svc_submit.spawn_holding_service();
                                     let snap = svc_submit.read_snapshot();
                                     let sats = snap.balance.displayed_sats;
                                     snapshot.set(snap);

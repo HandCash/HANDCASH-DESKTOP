@@ -1410,6 +1410,8 @@ pub struct AppServices {
     viewed_cloud_inflight: Mutex<HashSet<String>>,
     /// Epoch ms of the last automatic peer identity sync attempt (30 s cooldown).
     last_peer_identity_sync_ms: std::sync::atomic::AtomicI64,
+    /// Guard ensuring at most one BRC-249 background holding service loop runs per unlock session.
+    holding_service_running: std::sync::atomic::AtomicBool,
     patch_tx: watch::Sender<u64>,
     theme_tx: watch::Sender<ResolvedTheme>,
     fx_tx: watch::Sender<FxRates>,
@@ -1510,6 +1512,7 @@ impl AppServices {
             viewed_cloud_snapshots: Mutex::new(HashMap::new()),
             viewed_cloud_inflight: Mutex::new(HashSet::new()),
             last_peer_identity_sync_ms: std::sync::atomic::AtomicI64::new(0),
+            holding_service_running: std::sync::atomic::AtomicBool::new(false),
             patch_tx,
             theme_tx,
             fx_tx,
@@ -2514,6 +2517,48 @@ impl AppServices {
         });
     }
 
+    /// Start the BRC-249 background holding service (`startHoldingService` / `HOLDING_SERVE_MS` parity).
+    /// Reconciles `holder.json` on unlock, then polls `account-holding` every 5 s for every locally
+    /// held account so incoming `release-request`s from other devices are accepted and released
+    /// automatically. Stops cleanly when the vault locks.
+    pub fn spawn_holding_service(self: &Arc<Self>) {
+        if self
+            .holding_service_running
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let svc = Arc::clone(self);
+        self.engine.runtime_handle().spawn(async move {
+            crate::native_services::reconcile_vault_holdings(&svc).await;
+            let mut tick: u64 = 0;
+            while svc
+                .holding_service_running
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && svc.current_session_summary().is_some()
+            {
+                crate::native_services::serve_holding_channels_once(&svc).await;
+                tick = tick.wrapping_add(1);
+                // Re-check holder.json roughly every 5 minutes (60 * 5 s = HOLDING_WATCH_MS).
+                if tick % 60 == 0 {
+                    crate::native_services::reconcile_vault_holdings(&svc).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    crate::native_services::HOLDING_SERVE_MS,
+                ))
+                .await;
+            }
+            svc.holding_service_running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
     /// If any held collectable has an issuing identity key whose profile is not on this device,
     /// trigger a rate-limited (30 s) background pull from connected peer devices.
     /// Runs off the UI thread so large inventories never stall initial mount.
@@ -3362,6 +3407,8 @@ impl AppServices {
         }
         self.last_peer_identity_sync_ms
             .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.holding_service_running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         crate::brc100_native::cancel_all_pending_permissions();
         self.notify_snapshot_changed();
     }

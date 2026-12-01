@@ -60,6 +60,7 @@ pub fn HandCashApp() -> Element {
         if s.is_some() {
             services.spawn_sync_identities_from_peers();
             services.spawn_recompose_if_empty(false);
+            services.spawn_holding_service();
         }
         s
     });
