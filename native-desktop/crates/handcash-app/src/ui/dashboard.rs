@@ -48,6 +48,16 @@ pub fn Dashboard(
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
     let account_chart = use_aeon_machine::<WalletAccountMenuMachine>();
+    use_hook(|| {
+        if let Some(saved_viewed) = services.persisted_viewed_account_index() {
+            if matches!(account_chart.state(), WalletAccountMenuState::Closed) {
+                account_chart.send(WalletAccountMenuEvent::Toggle);
+            }
+            account_chart.send(WalletAccountMenuEvent::View {
+                account_index: Some(saved_viewed),
+            });
+        }
+    });
     let mut open_menu = use_signal(|| Option::<&'static str>::None);
     let mut active_coin = use_signal(MarketCoin::default);
     let mut dock_spec = use_signal(|| Option::<DockSpec>::None);

@@ -176,6 +176,8 @@ pub fn with_lab_flag(raw: Option<&str>, feature: LabFeature, enabled: bool) -> S
     Value::Object(map).to_string()
 }
 pub const VAULT_ACCOUNTS_PREFIX: &str = "handcash.vault-accounts.v1:";
+pub const ACCOUNT_HYDRATED_PREFIX: &str = "handcash.account-hydrated.v1:";
+pub const VIEWED_SNAPSHOT_CACHE_PREFIX: &str = "handcash.viewed-snapshot.v1:";
 pub const TOOLBOX_DB_POINTER_V1_PREFIX: &str = "handcash.toolboxDatabasePointer.v1:";
 pub const TOOLBOX_DB_POINTER_LEGACY_PREFIX: &str = "handcash.toolbox.dbPointer.";
 
@@ -1334,7 +1336,7 @@ pub fn parse_brc38_readonly_snapshot(json: &str, chain: &str) -> Result<WalletSn
     })
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BalanceSummary {
     pub spendable_sats: u64,
     pub pending_change_sats: u64,
@@ -2280,7 +2282,8 @@ impl AppServices {
             .activate_account(&account_id)
             .map_err(|e| e.to_string())?;
 
-        // Persist `activeIndex` in `handcash.vault-accounts.v1:<masterIdentityKey>`.
+        // Persist `activeIndex` (and ensure the target account entry exists, clearing any
+        // persisted `viewedIndex`) in `handcash.vault-accounts.v1:<masterIdentityKey>`.
         let store_key = format!("{VAULT_ACCOUNTS_PREFIX}{master_ik}");
         let mut store_val = self
             .durable
@@ -2298,8 +2301,27 @@ impl AppServices {
                     }]
                 })
             });
+        if let Some(arr) = store_val.get_mut("accounts").and_then(Value::as_array_mut) {
+            if !arr
+                .iter()
+                .any(|a| a.get("index").and_then(Value::as_u64) == Some(target_index as u64))
+            {
+                let name = if target_index == 0 {
+                    "Primary".to_string()
+                } else {
+                    format!("Wallet {target_index}")
+                };
+                arr.push(serde_json::json!({
+                    "index": target_index,
+                    "name": name,
+                    "identityKey": active_ik,
+                    "holding": { "kind": "here" }
+                }));
+            }
+        }
         if let Some(obj) = store_val.as_object_mut() {
             obj.insert("activeIndex".into(), Value::from(target_index));
+            obj.remove("viewedIndex");
         }
         if let Ok(json) = serde_json::to_string(&store_val) {
             let _ = self.durable.set(&store_key, &json, false);
@@ -2399,6 +2421,79 @@ impl AppServices {
             held_here: true,
         };
         Ok((row, summary))
+    }
+
+    /// Read the persisted read-only viewed account index (when the user last selected an
+    /// elsewhere-held wallet). Clears and returns `None` if that account is now held locally
+    /// or equals the active signing account.
+    pub fn persisted_viewed_account_index(&self) -> Option<u32> {
+        let (master_ik, signing_idx) = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard.as_ref()?;
+            (active.vault.record.identity_key.clone(), active.summary.account_index)
+        };
+        let store_key = format!("{VAULT_ACCOUNTS_PREFIX}{master_ik}");
+        let raw = self.durable.get(&store_key)?;
+        let v = serde_json::from_str::<Value>(&raw).ok()?;
+        let idx = v.get("viewedIndex").and_then(Value::as_u64)? as u32;
+        if idx == signing_idx {
+            self.set_persisted_viewed_account_index(None);
+            return None;
+        }
+        let still_elsewhere = self
+            .list_vault_accounts()
+            .into_iter()
+            .find(|a| a.index == idx)
+            .is_some_and(|a| !a.held_here);
+        if still_elsewhere {
+            Some(idx)
+        } else {
+            self.set_persisted_viewed_account_index(None);
+            None
+        }
+    }
+
+    /// Persist or clear the currently viewed (elsewhere-held) account index across restarts
+    /// without mutating `activeIndex` or activating a signing engine.
+    pub fn set_persisted_viewed_account_index(&self, target_index: Option<u32>) {
+        let Some(master_ik) = self
+            .session
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.vault.record.identity_key.clone()))
+        else {
+            return;
+        };
+        let store_key = format!("{VAULT_ACCOUNTS_PREFIX}{master_ik}");
+        let mut store_val = self
+            .durable
+            .get(&store_key)
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "version": 1,
+                    "masterIdentityKey": master_ik,
+                    "activeIndex": 0,
+                    "accounts": [{
+                        "index": 0,
+                        "name": "Primary",
+                        "identityKey": master_ik,
+                    }]
+                })
+            });
+        if let Some(obj) = store_val.as_object_mut() {
+            match target_index {
+                Some(idx) => {
+                    obj.insert("viewedIndex".into(), Value::from(idx));
+                }
+                None => {
+                    obj.remove("viewedIndex");
+                }
+            }
+        }
+        if let Ok(json) = serde_json::to_string(&store_val) {
+            let _ = self.durable.set(&store_key, &json, false);
+        }
     }
 
     pub fn subscribe_patches(&self) -> watch::Receiver<u64> {
@@ -2872,12 +2967,15 @@ impl AppServices {
     }
 
     fn activate_unlocked(&self, unlocked: UnlockedVault) -> Result<SessionSummary, String> {
-        let (account_index, active_identity_key) = self.resolve_active_subaccount(&unlocked.record);
+        let (account_index, fallback_identity_key) = self.resolve_active_subaccount(&unlocked.record);
         let acc_key = unlocked
             .master
             .account_private_key(account_index)
             .or_else(|_| unlocked.master.account_private_key(0))
             .map_err(|e| e.to_string())?;
+        let active_identity_key = acc_key
+            .public_key_hex()
+            .unwrap_or(fallback_identity_key);
         let testnet = unlocked.record.chain != "main";
         let address = if account_index == 0 {
             unlocked.record.address.clone()
@@ -3815,6 +3913,19 @@ impl AppServices {
                     snap.activity_total = cloud.activity_total;
                     balance_known = true;
                 }
+            }
+        }
+        if !balance_known {
+            if let Some(persisted) = self.load_persisted_viewed_snapshot(&summary.account_id) {
+                snap.balance = persisted.balance.clone();
+                snap.items = persisted.items.clone();
+                snap.items_total = persisted.items_total;
+                snap.activity = persisted.activity.clone();
+                snap.activity_total = persisted.activity_total;
+                if let Ok(mut cache) = self.viewed_cloud_snapshots.lock() {
+                    cache.insert(summary.account_id.clone(), persisted);
+                }
+                balance_known = true;
             }
         }
 
@@ -4960,6 +5071,7 @@ impl AppServices {
         {
             self.persist_last_trusted_balance(&summary, bal.displayed_sats);
         }
+        self.mark_account_hydrated(&summary.account_id);
         self.notify_snapshot_changed();
         Ok(format!(
             "Sync complete: tip={}, proofs_settled={}, spent_reconciled={spent_reconciled}, brc150_proven={proven}",
@@ -5453,6 +5565,61 @@ impl AppServices {
         Ok(bytes)
     }
 
+    /// Async variant of `export_live_brc38_json` safe to call inside the tokio runtime.
+    pub async fn export_live_brc38_json_async(&self) -> Result<String, String> {
+        let summary = self
+            .current_session_summary()
+            .ok_or_else(|| "Unlock the wallet first.".to_string())?;
+        let engine_json = self
+            .engine
+            .export_brc38(&summary.account_id, summary.generation)
+            .await
+            .map_err(|e| e.to_string())?;
+        let engine_has_outputs = serde_json::from_str::<Value>(&engine_json)
+            .ok()
+            .and_then(|v| {
+                v.get("tables")
+                    .and_then(|t| t.get("outputs"))
+                    .and_then(Value::as_array)
+                    .map(|a| !a.is_empty())
+            })
+            .unwrap_or(false);
+        if !engine_has_outputs {
+            if let Ok(Some(tb)) = self.toolbox.open_if_exists(&summary.toolbox_db_name) {
+                if let Ok(tb_json) = export_brc38_from_toolbox(&tb, now_ms()) {
+                    let _ = self
+                        .engine
+                        .import_brc38(&summary.account_id, summary.generation, tb_json.clone())
+                        .await;
+                    return Ok(tb_json);
+                }
+            }
+        }
+        Ok(engine_json)
+    }
+
+    /// Async variant of `create_brc39_backup_bytes` safe to call inside the tokio runtime.
+    pub async fn create_brc39_backup_bytes_async(&self) -> Result<Vec<u8>, String> {
+        let summary = self
+            .current_session_summary()
+            .ok_or_else(|| "Unlock the wallet first.".to_string())?;
+        let root_key = self
+            .current_root_key_hex()
+            .ok_or_else(|| "Unlock the wallet first.".to_string())?;
+        let secret = history_crypto_secret(&root_key)?;
+        let json = self.export_live_brc38_json_async().await?;
+        let bytes = self
+            .engine
+            .encrypt_brc39_async(json, secret)
+            .await
+            .map_err(|e| e.to_string())?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let _ = self
+            .brc39_archive
+            .write_snapshot(&summary.identity_key, &b64, Some(now_ms() as u64));
+        Ok(bytes)
+    }
+
     /// Decrypt and merge a `.brc39` (or plain `.json` BRC-38) backup into the active account's SQLite WAL store.
     /// Merge-only: never drops existing outputs or downgrades proven BRC-150 items.
     pub fn notify_snapshot_changed(&self) {
@@ -5521,38 +5688,112 @@ impl AppServices {
         ))
     }
 
-    /// Background sync/recompose for the active locally-held account: pulls cloud BRC-39 history
-    /// when local state is empty (or `force_cloud` is true), and ALWAYS runs chain sync directly
-    /// against local wallet storage (`handcash-storage`) even when no device bridge is present.
-    pub fn spawn_recompose_if_empty(self: &Arc<Self>, force_cloud: bool) {
-        let snap = self.read_snapshot();
-        let looks_empty = snap.balance.displayed_sats == 0
-            && snap.items.is_empty()
-            && snap.activity.is_empty();
-        let svc = Arc::clone(self);
-        if force_cloud || looks_empty {
-            self.engine.runtime_handle().spawn(async move {
-                match crate::native_services::recompose_wallet(&svc).await {
-                    Ok(msg) => {
-                        svc.host_log.append("info", "recompose", &msg);
-                    }
-                    Err(err) => {
-                        svc.host_log.append("warn", "recompose", &err);
-                    }
-                }
-            });
-        } else {
-            self.engine.runtime_handle().spawn(async move {
-                match svc.sync_now_async().await {
-                    Ok(msg) => {
-                        svc.host_log.append("info", "sync", &msg);
-                    }
-                    Err(err) => {
-                        svc.host_log.append("warn", "sync", &err);
-                    }
-                }
-            });
+    /// True when the active account already has persisted local wallet state (AccountStore,
+    /// ToolboxDb, non-empty snapshot, or a prior completed hydration marker), so reopening
+    /// restores local state immediately without forcing a full reload from scratch.
+    pub fn has_persisted_local_state(&self) -> bool {
+        let Some(summary) = self.current_session_summary() else {
+            return false;
+        };
+        if self
+            .engine
+            .has_wallet_state(&summary.account_id, summary.generation)
+            .unwrap_or(false)
+        {
+            return true;
         }
+        let hydrated_key = format!("{ACCOUNT_HYDRATED_PREFIX}{}", summary.account_id);
+        if self.durable.get(&hydrated_key).is_some() {
+            return true;
+        }
+        let snap = self.read_snapshot();
+        snap.balance.displayed_sats > 0 || !snap.items.is_empty() || !snap.activity.is_empty()
+    }
+
+    pub fn mark_account_hydrated(&self, account_id: &str) {
+        let key = format!("{ACCOUNT_HYDRATED_PREFIX}{account_id}");
+        let _ = self.durable.set(&key, &now_ms().to_string(), false);
+    }
+
+    fn save_persisted_viewed_snapshot(&self, account_id: &str, snap: &WalletSnapshot) {
+        let payload = serde_json::json!({
+            "version": 1,
+            "cachedAtMs": now_ms(),
+            "balance": snap.balance,
+            "items": snap.items.as_ref(),
+            "itemsTotal": snap.items_total,
+            "activity": snap.activity.as_ref(),
+            "activityTotal": snap.activity_total,
+        });
+        if let Ok(json) = serde_json::to_string(&payload) {
+            let key = format!("{VIEWED_SNAPSHOT_CACHE_PREFIX}{account_id}");
+            let _ = self.durable.set(&key, &json, false);
+        }
+    }
+
+    fn load_persisted_viewed_snapshot(&self, account_id: &str) -> Option<WalletSnapshot> {
+        let key = format!("{VIEWED_SNAPSHOT_CACHE_PREFIX}{account_id}");
+        let raw = self.durable.get(&key)?;
+        let v = serde_json::from_str::<Value>(&raw).ok()?;
+        let balance: BalanceSummary = serde_json::from_value(v.get("balance")?.clone()).ok()?;
+        let items: Vec<ItemCardRow> = v
+            .get("items")
+            .and_then(|x| serde_json::from_value(x.clone()).ok())
+            .unwrap_or_default();
+        let items_total = v
+            .get("itemsTotal")
+            .and_then(Value::as_u64)
+            .unwrap_or(items.len() as u64);
+        let activity: Vec<ActivityRow> = v
+            .get("activity")
+            .and_then(|x| serde_json::from_value(x.clone()).ok())
+            .unwrap_or_default();
+        let activity_total = v
+            .get("activityTotal")
+            .and_then(Value::as_u64)
+            .unwrap_or(activity.len() as u64);
+        Some(WalletSnapshot {
+            balance,
+            items: Arc::new(items),
+            items_total,
+            activity: Arc::new(activity),
+            activity_total,
+            ..Default::default()
+        })
+    }
+
+    /// Background sync/recompose for the active locally-held account: pulls cloud BRC-39 history
+    /// only when local state is absent (or `force_cloud` is true). When persisted local state is
+    /// already present on reopen, restores immediately without forcing a full reload.
+    pub fn spawn_recompose_if_empty(self: &Arc<Self>, force_cloud: bool) {
+        if !force_cloud && self.has_persisted_local_state() {
+            if let Some(summary) = self.current_session_summary() {
+                self.host_log.append(
+                    "info",
+                    "recompose",
+                    &format!(
+                        "Local state already present for a{}; skipping startup reload",
+                        summary.account_index
+                    ),
+                );
+            }
+            return;
+        }
+        let svc = Arc::clone(self);
+        let target_account_id = self.current_session_summary().map(|s| s.account_id);
+        self.engine.runtime_handle().spawn(async move {
+            match crate::native_services::recompose_wallet(&svc).await {
+                Ok(msg) => {
+                    if let Some(ref acct_id) = target_account_id {
+                        svc.mark_account_hydrated(acct_id);
+                    }
+                    svc.host_log.append("info", "recompose", &msg);
+                }
+                Err(err) => {
+                    svc.host_log.append("warn", "recompose", &err);
+                }
+            }
+        });
     }
 
     /// Fetch an elsewhere-held account's cloud BRC-39 backup in memory for read-only viewing.
@@ -5606,6 +5847,7 @@ impl AppServices {
                     if !snap.items.is_empty() {
                         svc.prefetch_missing_item_art(&chain, &snap);
                     }
+                    svc.save_persisted_viewed_snapshot(&account_id, &snap);
                     if let Ok(mut cache) = svc.viewed_cloud_snapshots.lock() {
                         cache.insert(account_id, snap);
                     }
@@ -8480,6 +8722,90 @@ mod tests {
         let (s3, cp3) = svc.resolve_send_recipient("$bob", &deriver).unwrap();
         assert_eq!(s3.len(), 25);
         assert_eq!(cp3.as_deref(), Some("$bob"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wallet_selection_and_local_state_persist_across_restarts() {
+        let tmp = std::env::temp_dir().join(format!("hc-persist-sel-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 1. Create vault, create/switch to sub-account #1, mark hydrated, and persist a viewed
+        //    elsewhere-held account #0 with a cached read-only snapshot.
+        let (a0_ik, a1_ik, a1_id) = {
+            let svc = AppServices::open_in(tmp.clone(), false).expect("open services");
+            let (a0, _) = svc
+                .create_vault("alice", "TestPass123!", "main")
+                .expect("create vault");
+            assert!(!svc.has_persisted_local_state(), "brand-new account has no local state yet");
+
+            let (_row1, a1) = svc.create_vault_account().expect("create sub-account 1");
+            assert_eq!(a1.account_index, 1);
+            assert_ne!(a1.identity_key, a0.identity_key);
+            svc.mark_account_hydrated(&a1.account_id);
+            assert!(svc.has_persisted_local_state(), "hydrated account reports local state present");
+
+            // Mark a0 as held elsewhere and select it for read-only viewing.
+            let store_key = format!("{VAULT_ACCOUNTS_PREFIX}{}", a0.identity_key);
+            let mut v: Value = serde_json::from_str(&svc.durable.get(&store_key).unwrap()).unwrap();
+            if let Some(arr) = v.get_mut("accounts").and_then(Value::as_array_mut) {
+                for item in arr.iter_mut() {
+                    if item.get("index").and_then(Value::as_u64) == Some(0) {
+                        item.as_object_mut().unwrap().insert(
+                            "holding".into(),
+                            serde_json::json!({ "kind": "elsewhere", "deviceId": "phone-1" }),
+                        );
+                    }
+                }
+            }
+            svc.durable.set(&store_key, &v.to_string(), false);
+            svc.set_persisted_viewed_account_index(Some(0));
+            assert_eq!(svc.persisted_viewed_account_index(), Some(0));
+
+            let cached_snap = WalletSnapshot {
+                balance: BalanceSummary {
+                    spendable_sats: 42_000,
+                    pending_change_sats: 0,
+                    displayed_sats: 42_000,
+                    spendable_utxo_count: 1,
+                    item_count: 0,
+                },
+                ..Default::default()
+            };
+            svc.save_persisted_viewed_snapshot(&a0.account_id, &cached_snap);
+            (a0.identity_key, a1.identity_key, a1.account_id)
+        };
+
+        // 2. Reopen from disk (cold restart) and unlock: active signing account #1, its hydration
+        //    state, viewed account #0 selection, and viewed account cached snapshot must all restore.
+        let svc2 = AppServices::open_in(tmp.clone(), false).expect("reopen services");
+        let restored = svc2
+            .unlock_with_password("TestPass123!")
+            .expect("unlock after restart");
+        assert_eq!(restored.account_index, 1, "active signing account must persist across restart");
+        assert_eq!(restored.identity_key, a1_ik, "derived identity key must match sub-account #1");
+        assert_eq!(restored.account_id, a1_id);
+        assert!(
+            svc2.has_persisted_local_state(),
+            "persisted local state must be recognized on reopen without forcing full reload"
+        );
+        assert_eq!(
+            svc2.persisted_viewed_account_index(),
+            Some(0),
+            "viewed elsewhere-held account selection must persist across restart"
+        );
+
+        let viewed_summary = svc2.view_account_summary(0).expect("view a0 summary");
+        assert_eq!(viewed_summary.identity_key, a0_ik);
+        let base_snap = svc2.read_snapshot();
+        let (viewed_snap, known) = svc2.read_viewed_account_snapshot(&viewed_summary, &base_snap);
+        assert!(known, "persisted viewed snapshot cache must restore immediately without cloud reload");
+        assert_eq!(viewed_snap.balance.displayed_sats, 42_000);
+
+        // 3. Switching back to a locally-held account clears viewedIndex.
+        svc2.switch_vault_account(1).expect("switch back to a1");
+        assert_eq!(svc2.persisted_viewed_account_index(), None);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

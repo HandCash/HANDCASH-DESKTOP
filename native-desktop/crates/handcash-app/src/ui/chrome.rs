@@ -632,7 +632,10 @@ pub fn WalletAccountMenu(
                                                         }
                                                         if !held_here || idx == signing_index {
                                                             if !held_here {
+                                                                svc_switch.set_persisted_viewed_account_index(Some(idx));
                                                                 svc_switch.spawn_fetch_viewed_account_cloud_snapshot(idx, false);
+                                                            } else {
+                                                                svc_switch.set_persisted_viewed_account_index(None);
                                                             }
                                                             menu_chart.send(WalletAccountMenuEvent::View {
                                                                 account_index: if held_here { None } else { Some(idx) },
