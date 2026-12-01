@@ -3,11 +3,112 @@
 //! `src/main.tsx`, `src/styles/handcash.css`, `src/styles/layout-compact.css`,
 //! `src/wallet/handcashTheme.ts`, and `src/wallet/omarchyTheme.ts`.
 
-use aeon_ui::AeonMode;
+use aeon_ui::{
+    aeon_css_layers, install_native_popups, AeonMode, AeonStyleLayers, AeonTheme, AEON_TOKENS,
+};
+use dioxus::prelude::*;
 use handcash_shell::omarchy_theme;
+use std::sync::LazyLock;
 
-/// Desktop shell fill-height & titlebar drag chrome (chrome.css, scrollbars.css, and
-/// consumer-shell.css are now provided natively by `aeon-ui 0.4.0` via `AeonThemeProvider`).
+/// Modular Aeon UI P1 stylesheet layers used by HandCash Desktop
+/// (excludes unused `motion`, `navigation`, and `three` layers).
+pub const HANDCASH_AEON_LAYERS: AeonStyleLayers = AeonStyleLayers {
+    tokens: false,
+    chrome: true,
+    motion: false,
+    layout: true,
+    controls: true,
+    navigation: false,
+    overlays: true,
+    feedback: true,
+    data: true,
+    conversation: true,
+    three: false,
+};
+
+/// Extract base `:root`, derived `[data-aeon-theme]`, mode semantics, and HandCash palettes
+/// from `aeon_ui::styles::TOKENS` without parsing the 11 unused sibling theme palettes.
+fn handcash_tokens_css() -> &'static str {
+    aeon_ui::styles::TOKENS
+        .split("/* ---- Signal ---- */")
+        .next()
+        .unwrap_or(aeon_ui::styles::TOKENS)
+}
+
+/// Strip CSS block comments and per-line indentation/blank lines without altering selectors or values.
+fn compact_css_lines(css: &str) -> String {
+    let mut stripped = String::with_capacity(css.len());
+    let bytes = css.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            let start = i;
+            while i < bytes.len() && !(i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*') {
+                i += 1;
+            }
+            stripped.push_str(&css[start..i]);
+        }
+    }
+    let mut out = String::with_capacity(stripped.len());
+    for line in stripped.lines() {
+        let t = line.trim();
+        if !t.is_empty() {
+            out.push_str(t);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Pre-composed modular Aeon UI CSS (`tokens` scoped to HandCash + `chrome`, `layout`,
+/// `controls`, `overlays`, `feedback`, `data`, and `conversation`).
+pub static HANDCASH_AEON_CSS: LazyLock<String> = LazyLock::new(|| {
+    let mut css = String::with_capacity(32 * 1024);
+    css.push_str(handcash_tokens_css());
+    css.push('\n');
+    css.push_str(&aeon_css_layers(HANDCASH_AEON_LAYERS));
+    compact_css_lines(&css)
+});
+
+static DARK_THEME_OVERRIDE_CSS: LazyLock<String> =
+    LazyLock::new(|| compact_css_lines(&build_theme_override_css(&ResolvedTheme::dark_handcash())));
+static LIGHT_THEME_OVERRIDE_CSS: LazyLock<String> =
+    LazyLock::new(|| compact_css_lines(&build_theme_override_css(&ResolvedTheme::light_handcash())));
+
+/// Return pre-built theme override CSS without per-render formatting for standard dark/light themes.
+pub fn cached_theme_override_css(t: &ResolvedTheme) -> std::borrow::Cow<'static, str> {
+    if *t == ResolvedTheme::dark_handcash() {
+        std::borrow::Cow::Borrowed(DARK_THEME_OVERRIDE_CSS.as_str())
+    } else if *t == ResolvedTheme::light_handcash() {
+        std::borrow::Cow::Borrowed(LIGHT_THEME_OVERRIDE_CSS.as_str())
+    } else {
+        std::borrow::Cow::Owned(compact_css_lines(&build_theme_override_css(t)))
+    }
+}
+
+/// HandCash root theme provider backed by Aeon UI P1 modular CSS layers (`HANDCASH_AEON_LAYERS`).
+#[component]
+pub fn HandCashThemeProvider(mode: AeonMode, children: Element) -> Element {
+    use_effect(install_native_popups);
+    let aeon_css: &str = &HANDCASH_AEON_CSS;
+    rsx! {
+        style { "{aeon_css}" }
+        div {
+            "data-aeon-theme": AeonTheme::Handcash.as_str(),
+            "data-aeon-mode": mode.as_str(),
+            {children}
+        }
+    }
+}
+
+/// Desktop shell fill-height & titlebar drag chrome (tokens, chrome, layout, and component layers
+/// are provided via `aeon-ui 0.5.0` `HANDCASH_AEON_LAYERS`).
 pub const AEON_ELECTRON_CSS: &str =
     include_str!("../assets/styles/electron.css");
 
@@ -189,12 +290,15 @@ fn shell_gradient_css(t: &ResolvedTheme) -> String {
     };
     format!(
         r#"
+.app-shell[data-aeon-scope="appShell"],
+.app-shell[data-aeon-scope="appShell"] > .stage,
 .app-shell[data-aeon-scope="app"],
 .app-shell[data-aeon-scope="app"] > .stage {{
   background-color: var(--hc-bg);
   background-image: none;
   box-shadow: {shadow};
 }}
+.app-shell[data-aeon-scope="appShell"] > .titlebar.aeon-titlebar,
 .app-shell[data-aeon-scope="app"] > .titlebar.aeon-titlebar {{
   background-color: var(--hc-bg);
   background-image: none;
@@ -332,6 +436,8 @@ pub fn build_theme_override_css(t: &ResolvedTheme) -> String {
     };
 
     let shell_gradients = shell_gradient_css(t);
+    let shell_reservation = crate::shell::build_shell_reservation_css(cfg!(target_os = "macos"));
+    let z_modal = AEON_TOKENS.z_index.modal;
 
     format!(
         r#"
@@ -664,7 +770,9 @@ html, body {{
   font-weight: 700;
   line-height: 1;
 }}
-.app-shell {{
+/* Isolated fixture fallback; live shell uses Aeon UI P2 Grid-first AppShell (`appShell`). */
+.app-shell:not([data-aeon-scope="appShell"]) {{
+  position: relative;
   width: 100%;
   height: 100%;
   max-height: 100vh;
@@ -1979,9 +2087,6 @@ html, body {{
   overflow: hidden;
   text-overflow: ellipsis;
 }}
-.app-shell {{
-  position: relative;
-}}
 [data-aeon-scope="connect-permission"][data-aeon-state="pending"],
 [data-aeon-scope="action-permission"][data-aeon-state="pending"],
 [data-aeon-scope="action-permission"][data-aeon-state="review-pending"] {{
@@ -1992,7 +2097,7 @@ html, body {{
   left: 0;
   width: 100%;
   height: 100%;
-  z-index: 1100;
+  z-index: var(--aeon-z-modal, {z_modal});
 }}
 .permission-backdrop {{
   position: absolute;
@@ -2002,11 +2107,11 @@ html, body {{
   left: 0;
   width: 100%;
   height: 100%;
-  z-index: 1100;
+  z-index: var(--aeon-z-modal, {z_modal});
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 16px;
+  padding: calc(var(--aeon-inset-top, 0px) + var(--aeon-space-4, 16px)) calc(var(--aeon-inset-right, 0px) + var(--aeon-space-4, 16px)) calc(var(--aeon-inset-bottom, 0px) + var(--aeon-space-4, 16px)) calc(var(--aeon-inset-left, 0px) + var(--aeon-space-4, 16px));
   box-sizing: border-box;
   background: rgba(0, 0, 0, 0.82);
 }}
@@ -2338,6 +2443,7 @@ html, body {{
   color: #ffffff;
 }}
 {shell_gradients}
+{shell_reservation}
 "#,
         bg = t.bg,
         surface = t.surface,

@@ -30,9 +30,10 @@ use crate::machines::{
     DisplayCurrency, NavChild, NavSection, ToastNotice,
 };
 use crate::state::{AppServices, SessionSummary};
-use crate::theme::{build_theme_override_css, read_resolved_theme};
+use crate::theme::{cached_theme_override_css, read_resolved_theme, HandCashThemeProvider};
 use aeon_dioxus::{use_aeon_machine, use_aeon_machine_with};
-use aeon_ui::{button, AeonTheme, AeonThemeProvider};
+use aeon_ui::aeon_primitives::AsideState;
+use aeon_ui::{app_shell, button};
 use dioxus::prelude::*;
 use handcash_machines::app::{AppEvent, AppMachine, AppState};
 use handcash_machines::wallet_status::{
@@ -194,7 +195,7 @@ pub fn HandCashApp() -> Element {
     }
 
     let resolved = os_theme.read().with_preference(*appearance.read());
-    let theme_override_css = build_theme_override_css(&resolved);
+    let theme_override_css = cached_theme_override_css(&resolved);
 
     let app_state = app_machine.state();
     let app_ctx = app_machine.context();
@@ -209,8 +210,7 @@ pub fn HandCashApp() -> Element {
     let scoped_sheets: &str = &SCOPED_SHEETS;
 
     rsx! {
-        AeonThemeProvider {
-            theme: AeonTheme::Handcash,
+        HandCashThemeProvider {
             mode: resolved.mode,
             link {
                 rel: "stylesheet",
@@ -225,13 +225,15 @@ pub fn HandCashApp() -> Element {
                 "data-hc": "",
                 "data-aeon-mode": resolved.mode.as_str(),
                 "data-aeon-platform": PLATFORM,
-            div {
+            app_shell::Root {
+                aside: AsideState::Collapsed,
+                dock_visible: false,
+                observe_layout_mode: false,
                 class: "app-shell",
-                "data-aeon-scope": "app",
-                "data-aeon-state": "{app_state_attr}",
+                "data-app-state": "{app_state_attr}",
 
                 // ── Top Titlebar (`src/App.tsx` lines 399-436) ──
-                header { class: "titlebar aeon-titlebar",
+                app_shell::Header { class: "titlebar aeon-titlebar",
                     BrandLogo { size: 28, show_wordmark: true }
 
                     div { class: "titlebar-end", "data-aeon-no-drag": "",
@@ -388,7 +390,7 @@ pub fn HandCashApp() -> Element {
                 }
 
                 // ── Main Stage (`src/App.tsx` lines 438-497) ──
-                main { class: "stage",
+                app_shell::Content { class: "stage",
                     match app_state {
                         AppState::Boot => rsx! {
                             auth::AuthShell { state: "loading",

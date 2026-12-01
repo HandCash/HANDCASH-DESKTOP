@@ -5,9 +5,10 @@
 
 use crate::css_scope::{PLATFORM, ROOT_CLASSES, SCOPED_SHEETS};
 use crate::state::AppServices;
-use crate::theme::{build_theme_override_css, read_resolved_theme};
+use crate::theme::{cached_theme_override_css, read_resolved_theme, HandCashThemeProvider};
 use crate::ui::{BrandLogo, HandCashApp};
-use aeon_ui::{AeonTheme, AeonThemeProvider};
+use aeon_ui::aeon_primitives::AsideState;
+use aeon_ui::app_shell;
 use dioxus::prelude::*;
 use std::sync::Arc;
 
@@ -73,11 +74,10 @@ pub fn HandCashBootstrapApp() -> Element {
         },
         StartupPhase::Failed(err) => {
             let resolved = read_resolved_theme();
-            let theme_override_css = build_theme_override_css(&resolved);
+            let theme_override_css = cached_theme_override_css(&resolved);
             let scoped_sheets: &str = &SCOPED_SHEETS;
             rsx! {
-                AeonThemeProvider {
-                    theme: AeonTheme::Handcash,
+                HandCashThemeProvider {
                     mode: resolved.mode,
                     style { "{scoped_sheets}" }
                     style { "{theme_override_css}" }
@@ -86,11 +86,13 @@ pub fn HandCashBootstrapApp() -> Element {
                         "data-hc": "",
                         "data-aeon-mode": resolved.mode.as_str(),
                         "data-aeon-platform": PLATFORM,
-                        div {
+                        app_shell::Root {
+                            aside: AsideState::Collapsed,
+                            dock_visible: false,
+                            observe_layout_mode: false,
                             class: "app-shell",
-                            "data-aeon-scope": "app",
-                            "data-aeon-state": "startup-error",
-                            main { class: "stage stage-auth",
+                            "data-app-state": "startup-error",
+                            app_shell::Content { class: "stage stage-auth",
                                 div { class: "auth-shell", "data-aeon-scope": "auth-shell",
                                     div { class: "auth-shell-content",
                                         BrandLogo { size: 40, show_wordmark: true }
@@ -105,7 +107,7 @@ pub fn HandCashBootstrapApp() -> Element {
         }
         StartupPhase::Loading { label, step, total } => {
             let resolved = read_resolved_theme();
-            let theme_override_css = build_theme_override_css(&resolved);
+            let theme_override_css = cached_theme_override_css(&resolved);
             let scoped_sheets: &str = &SCOPED_SHEETS;
             let pct = if total > 0 {
                 ((step as u32 * 100) / total as u32).min(100)
@@ -113,8 +115,7 @@ pub fn HandCashBootstrapApp() -> Element {
                 10
             };
             rsx! {
-                AeonThemeProvider {
-                    theme: AeonTheme::Handcash,
+                HandCashThemeProvider {
                     mode: resolved.mode,
                     style { "{scoped_sheets}" }
                     style { "{theme_override_css}" }
@@ -123,11 +124,13 @@ pub fn HandCashBootstrapApp() -> Element {
                         "data-hc": "",
                         "data-aeon-mode": resolved.mode.as_str(),
                         "data-aeon-platform": PLATFORM,
-                        div {
+                        app_shell::Root {
+                            aside: AsideState::Collapsed,
+                            dock_visible: false,
+                            observe_layout_mode: false,
                             class: "app-shell",
-                            "data-aeon-scope": "app",
-                            "data-aeon-state": "bootstrapping",
-                            main { class: "stage stage-auth",
+                            "data-app-state": "bootstrapping",
+                            app_shell::Content { class: "stage stage-auth",
                                 div {
                                     class: "auth-shell",
                                     "data-aeon-scope": "startup-loading",

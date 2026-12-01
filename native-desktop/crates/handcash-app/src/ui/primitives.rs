@@ -480,33 +480,43 @@ pub fn CommandConfirmPrompt(
         aeon_ui::prompt::PromptStatus::Pending
     };
     rsx! {
-        div { class: "permission-backdrop", onclick: move |_| on_cancel.call(()) }
-        div { class: "permission-positioner",
-            aeon_ui::prompt::Root {
-                status,
-                class: "panel modal permission-modal",
-                aeon_ui::prompt::Eyebrow { "Confirm command" }
-                h2 { "data-aeon-part": "title", "Confirm /{verb}" }
-                aeon_ui::prompt::Verb { "/{verb}" }
-                aeon_ui::prompt::Recipient { "{recipient}" }
-                aeon_ui::prompt::Amount {
-                    strong { "{amount_label}" }
-                    if let Some(ref sats) = sats_label {
-                        span { " · {sats}" }
-                    }
+        aeon_ui::dialog::Root {
+            open: Some(true),
+            on_open_change: move |next_open: bool| {
+                if !next_open {
+                    on_cancel.call(());
                 }
-                aeon_ui::prompt::Effect { "{effect}" }
-                aeon_ui::prompt::Actions { class: "actions",
-                    aeon_ui::prompt::Secondary {
-                        class: "btn btn-ghost",
-                        onclick: move |_| on_cancel.call(()),
-                        "Cancel"
-                    }
-                    aeon_ui::prompt::Primary {
-                        class: "btn btn-primary",
-                        disabled: confirming,
-                        onclick: move |_| on_confirm.call(()),
-                        if confirming { "Sending…" } else { "Confirm" }
+            },
+            aeon_ui::dialog::Portal {
+                aeon_ui::dialog::Backdrop { class: "permission-backdrop" }
+                aeon_ui::dialog::Positioner { class: "permission-positioner",
+                    aeon_ui::prompt::Root {
+                        status,
+                        class: "panel modal permission-modal",
+                        aeon_ui::prompt::Eyebrow { "Confirm command" }
+                        h2 { "data-aeon-part": "title", "Confirm /{verb}" }
+                        aeon_ui::prompt::Verb { "/{verb}" }
+                        aeon_ui::prompt::Recipient { "{recipient}" }
+                        aeon_ui::prompt::Amount {
+                            strong { "{amount_label}" }
+                            if let Some(ref sats) = sats_label {
+                                span { " · {sats}" }
+                            }
+                        }
+                        aeon_ui::prompt::Effect { "{effect}" }
+                        aeon_ui::prompt::Actions { class: "actions",
+                            aeon_ui::prompt::Secondary {
+                                class: "btn btn-ghost",
+                                onclick: move |_| on_cancel.call(()),
+                                "Cancel"
+                            }
+                            aeon_ui::prompt::Primary {
+                                class: "btn btn-primary",
+                                disabled: confirming,
+                                onclick: move |_| on_confirm.call(()),
+                                if confirming { "Sending…" } else { "Confirm" }
+                            }
+                        }
                     }
                 }
             }
@@ -538,24 +548,34 @@ pub fn AsyncActionPrompt(
     let cancel = spec.cancel_label.unwrap_or_else(|| "Cancel".to_string());
     let primary_class = if spec.danger { "btn btn-danger" } else { "btn btn-primary" };
     rsx! {
-        div { class: "permission-backdrop", onclick: move |_| on_cancel.call(()) }
-        div { class: "permission-positioner",
-            aeon_ui::prompt::Root {
-                status: aeon_ui::prompt::PromptStatus::Pending,
-                class: "panel modal permission-modal",
-                div { "data-aeon-part": "async-action-confirm", "data-aeon-state": state_attr,
-                    h2 { "data-aeon-part": "title", "{spec.title}" }
-                    aeon_ui::prompt::Effect { "{spec.body}" }
-                    aeon_ui::prompt::Actions { class: "actions",
-                        aeon_ui::prompt::Secondary {
-                            class: "btn btn-ghost",
-                            onclick: move |_| on_cancel.call(()),
-                            "{cancel}"
-                        }
-                        aeon_ui::prompt::Primary {
-                            class: primary_class,
-                            onclick: move |_| on_confirm.call(()),
-                            "{spec.confirm_label}"
+        aeon_ui::dialog::Root {
+            open: Some(true),
+            on_open_change: move |next_open: bool| {
+                if !next_open {
+                    on_cancel.call(());
+                }
+            },
+            aeon_ui::dialog::Portal {
+                aeon_ui::dialog::Backdrop { class: "permission-backdrop" }
+                aeon_ui::dialog::Positioner { class: "permission-positioner",
+                    aeon_ui::prompt::Root {
+                        status: aeon_ui::prompt::PromptStatus::Pending,
+                        class: "panel modal permission-modal",
+                        div { "data-aeon-part": "async-action-confirm", "data-aeon-state": state_attr,
+                            h2 { "data-aeon-part": "title", "{spec.title}" }
+                            aeon_ui::prompt::Effect { "{spec.body}" }
+                            aeon_ui::prompt::Actions { class: "actions",
+                                aeon_ui::prompt::Secondary {
+                                    class: "btn btn-ghost",
+                                    onclick: move |_| on_cancel.call(()),
+                                    "{cancel}"
+                                }
+                                aeon_ui::prompt::Primary {
+                                    class: primary_class,
+                                    onclick: move |_| on_confirm.call(()),
+                                    "{spec.confirm_label}"
+                                }
+                            }
                         }
                     }
                 }

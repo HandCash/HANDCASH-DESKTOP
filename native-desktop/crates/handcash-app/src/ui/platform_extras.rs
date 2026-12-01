@@ -6,7 +6,7 @@
 //! - `src/components/calls/CallDock.tsx`
 
 use aeon_dioxus::use_aeon_machine;
-use aeon_ui::{button, prompt};
+use aeon_ui::{button, dialog, prompt, toast};
 use dioxus::prelude::*;
 use handcash_machines::update::{UpdateEvent, UpdateMachine, UpdateMode, UpdatePhase, UpdateStatus};
 
@@ -155,12 +155,10 @@ pub fn UpdatePrompt(
         div { "data-aeon-scope": "app-update", "data-aeon-state": "{phase}",
             if !is_dismissed {
                 if let Some(c) = copy {
-                    div {
+                    toast::Viewport {
+                        placement: toast::ToastPlacement::BottomEnd,
                         class: "aeonToast__viewport update-toast-viewport",
-                        "data-aeon-scope": "toast",
-                        "data-aeon-part": "viewport",
                         "data-aeon-state": "active",
-                        "data-placement": "bottom-end",
                         div {
                             class: "aeonToast__root update-toast",
                             role: "status",
@@ -212,31 +210,42 @@ pub fn UpdatePrompt(
                 }
             }
             if prompt_open {
-                div { class: "permission-backdrop",
-                    prompt::Root {
-                        status: prompt::PromptStatus::Pending,
-                        class: "panel modal update-prompt-modal",
-                        prompt::Eyebrow { "Security" }
-                        h2 { "Restart to Update" }
-                        p {
-                            "HandCash Desktop "
-                            strong { "{available_version.clone().unwrap_or_default()}" }
-                            " has been downloaded and is ready to install."
+                dialog::Root {
+                    open: Some(true),
+                    on_open_change: move |open: bool| {
+                        if !open {
+                            if let Some(cb) = on_dismiss { cb.call(()); }
                         }
-                        prompt::Actions {
-                            prompt::Secondary {
-                                class: "btn btn-ghost",
-                                onclick: move |_| {
-                                    if let Some(cb) = on_dismiss { cb.call(()); }
-                                },
-                                "Later"
-                            }
-                            prompt::Primary {
-                                class: "btn btn-primary",
-                                onclick: move |_| {
-                                    if let Some(cb) = on_install { cb.call(()); }
-                                },
-                                "Restart to Update"
+                    },
+                    dialog::Portal {
+                        dialog::Backdrop { class: "permission-backdrop" }
+                        dialog::Positioner { class: "permission-positioner",
+                            prompt::Root {
+                                status: prompt::PromptStatus::Pending,
+                                class: "panel modal update-prompt-modal",
+                                prompt::Eyebrow { "Security" }
+                                h2 { "Restart to Update" }
+                                p {
+                                    "HandCash Desktop "
+                                    strong { "{available_version.clone().unwrap_or_default()}" }
+                                    " has been downloaded and is ready to install."
+                                }
+                                prompt::Actions {
+                                    prompt::Secondary {
+                                        class: "btn btn-ghost",
+                                        onclick: move |_| {
+                                            if let Some(cb) = on_dismiss { cb.call(()); }
+                                        },
+                                        "Later"
+                                    }
+                                    prompt::Primary {
+                                        class: "btn btn-primary",
+                                        onclick: move |_| {
+                                            if let Some(cb) = on_install { cb.call(()); }
+                                        },
+                                        "Restart to Update"
+                                    }
+                                }
                             }
                         }
                     }
@@ -254,13 +263,17 @@ pub fn ScreenshotToast(#[props(default)] copied_version: Option<String>) -> Elem
         return rsx! {};
     };
     rsx! {
-        div {
-            class: "aeonToast__root",
-            role: "status",
-            "data-aeon-scope": "screenshot-toast",
-            "data-aeon-state": "copied",
-            strong { "Screenshot copied" }
-            span { "v{version} BETA" }
+        toast::Viewport {
+            placement: toast::ToastPlacement::BottomEnd,
+            class: "screenshot-toast-viewport",
+            div {
+                class: "aeonToast__root screenshot-toast",
+                role: "status",
+                "data-aeon-scope": "screenshot-toast",
+                "data-aeon-state": "copied",
+                strong { "Screenshot copied" }
+                span { "v{version} BETA" }
+            }
         }
     }
 }

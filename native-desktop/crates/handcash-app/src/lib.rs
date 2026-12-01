@@ -19,6 +19,7 @@ pub mod p2p_chat_calls;
 #[cfg(test)]
 mod parity;
 pub mod scan_login;
+pub mod shell;
 pub mod startup;
 pub mod state;
 pub mod theme;

@@ -42,6 +42,16 @@ ring = "0.17"
 if-addrs = "0.15"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 
+# Keep CSS parsing and Taffy layout fast in dev builds (handcash-aeon / handcash-rsi).
+[profile.dev.package.aeon-native]
+opt-level = 2
+[profile.dev.package.cssparser]
+opt-level = 2
+[profile.dev.package.selectors]
+opt-level = 2
+[profile.dev.package.taffy]
+opt-level = 2
+
 [profile.release]
 lto = true
 codegen-units = 1

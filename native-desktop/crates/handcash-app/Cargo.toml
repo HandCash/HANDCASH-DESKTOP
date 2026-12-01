@@ -28,15 +28,15 @@ path = "src/bin/handcash-demo.rs"
 required-features = ["aeon"]
 
 [dependencies]
-aeon-core = "0.3.2"
-aeon-dioxus = "0.4.4"
-aeon-primitives = "0.3.1"
-aeon-ui = "0.4.4"
+aeon-core = "0.4.0"
+aeon-dioxus = "0.5.0"
+aeon-primitives = "0.4.0"
+aeon-ui = "0.5.0"
 arboard = { version = "3", features = ["wayland-data-control"] }
 base64 = "0.22"
 bs58 = "0.5"
 dioxus = { version = "0.7.10", default-features = false, features = ["macro", "html", "signals", "hooks"] }
-aeon-native = { version = "0.1.7", optional = true }
+aeon-native = { version = "0.2.0", optional = true }
 # aeon-native paints predecoded pixels only; bundled brand PNGs are decoded here.
 png = { version = "0.17", optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }

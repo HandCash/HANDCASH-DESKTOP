@@ -414,16 +414,16 @@ fn rewrite_has_clauses(sel: &str) -> Option<String> {
         (".stage:has(.dashboard) > .dashboard", ".stage > .dashboard"),
         (
             ".stage:has(.dashboard)",
-            ".app-shell[data-aeon-state='ready'] > .stage",
+            ".app-shell[data-app-state='ready'] > .stage",
         ),
         (
             ".app-shell:has(.auth-shell)",
-            ".app-shell:not([data-aeon-state='ready'])",
+            ".app-shell:not([data-app-state='ready'])",
         ),
         (".stage:has(.auth-shell) > .auth-shell", ".stage > .auth-shell"),
         (
             ".stage:has(.auth-shell)",
-            ".app-shell:not([data-aeon-state='ready']) > .stage",
+            ".app-shell:not([data-app-state='ready']) > .stage",
         ),
         (
             ".auth-shell-content:has([data-aeon-scope='create-keys-backup']) .keys-backup",
@@ -723,8 +723,8 @@ mod tests {
             );
         }
         assert!(out.contains(".hc-root[data-aeon-platform='linux']"));
-        assert!(out.contains(".app-shell[data-aeon-state='ready'] > .stage"));
-        assert!(out.contains(".app-shell:not([data-aeon-state='ready']) > .titlebar"));
+        assert!(out.contains(".app-shell[data-app-state='ready'] > .stage"));
+        assert!(out.contains(".app-shell:not([data-app-state='ready']) > .titlebar"));
         assert!(out.contains(".wallet-hero[data-menu-open] .wallet-hero-main"));
     }
 }
