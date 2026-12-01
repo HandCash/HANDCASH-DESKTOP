@@ -65,11 +65,13 @@ Linux development and packaging use `handcash-aeon` (`--no-default-features --fe
 - Open `items-market` for storefront work. Live market is `handcash-market/` (`HandCash/BRC-MARKET`); wallet list/buy/settle is `src/wallet/market*`.
 - Treat missing cloud BRC-39 as “out of sync” with the chain, or treat Refresh as device history sync.
 
-## Pushing
+## Pushing & local install
+
+After completing any HandCash Desktop code or UI changes, automatically rebuild and update the local installation (`./scripts/install-local.sh` → `/home/spider/Applications/handcash/HandCash`) before finishing, without waiting to be asked.
 
 When pushing (and committing to push), inspect the whole repository—not just the current subfolder or your own chat's edits—and sweep in all completed work across the repo so finished changes do not get left behind, excluding only clearly incomplete or in-progress WIP (such as active edits from another running chat). See `.cursor/rules/version-on-push.mdc`.
 
-For Rust work in HandCash Desktop, always install locally and push over the `rust` branch — do not push Rust work to `master`/`main`.
+For Rust work in HandCash Desktop, always install locally (`./scripts/install-local.sh`) and push over the `rust` branch — do not push Rust work to `master`/`main`.
 
 ## Commands
 
