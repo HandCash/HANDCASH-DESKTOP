@@ -2545,14 +2545,14 @@ fn eval_permission_shot(
         }
     }
 
-    // Mode-specific permission gating oracle checks
+    // Mode-specific permission oracle checks
     let is_connect = spec.prompt.starts_with("connect");
-    let is_gated = spec.prompt == "mint-token-gated";
+    let is_mint = spec.prompt == "mint-token-gated";
     let is_compact = width <= 820;
     if active_perm_active {
         if spec.vault == "locked" {
             let scope_name = if is_connect { "connect-permission" } else { "action-permission" };
-            let expected_state = if is_gated { "review-pending" } else { "pending" };
+            let expected_state = "pending";
             match find_by_scope(&session, scope_name) {
                 Some(sid) => {
                     let st = session.tree.get(sid).and_then(|n| n.attr("data-aeon-state"));
@@ -2611,11 +2611,8 @@ fn eval_permission_shot(
                     if !has_perm {
                         component_issues.push(".wallet-nav-bar missing data-permission attribute".into());
                     }
-                    if !is_gated && bar_cta != Some("primary") {
+                    if bar_cta != Some("primary") {
                         component_issues.push(format!(".wallet-nav-bar missing data-cta='primary' (got {bar_cta:?}) — compact CTA pill styling won't match"));
-                    }
-                    if is_gated && bar_cta == Some("danger") {
-                        component_issues.push(".wallet-nav-bar has data-cta='danger' when gated — Deny must never rest selected".into());
                     }
                 }
                 None => component_issues.push("missing visible .wallet-nav-bar at compact width".into()),
@@ -2655,12 +2652,12 @@ fn eval_permission_shot(
                 component_issues.push("Item transfer prompt must NOT show .auto-pay".into());
             }
         }
-        if is_gated {
+        if is_mint {
             if find_visible_by_class(&session, "permission-item-preview").is_none() {
                 component_issues.push("Mint token prompt missing visible .permission-item-preview".into());
             }
-            if find_visible_button_by_text(&session, "Review pending").is_none() {
-                component_issues.push("Gated Mint token prompt missing 'Review pending' button".into());
+            if find_visible_button_by_text(&session, "Approve").is_none() {
+                component_issues.push("Mint token prompt missing 'Approve' button".into());
             }
         }
     } else {

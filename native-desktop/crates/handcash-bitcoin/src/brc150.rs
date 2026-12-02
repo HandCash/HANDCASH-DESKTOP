@@ -306,4 +306,58 @@ mod tests {
             Brc150Verdict::Unproven { missing_txid: Some(id), .. } if id == mint_txid
         ));
     }
+
+    // Ported 1:1 from `src/wallet/oneSatAuthenticity.test.ts`
+    #[test]
+    fn never_promotes_indexer_identity_to_proven_and_pins_valid_ord_origin_commitment() {
+        // 1. Indexer resolution alone (empty BEEF, no BRC-150 proof) stays Unproven.
+        let held = format!("{}.0", "a".repeat(64));
+        let empty_beef = Beef::default();
+        let verdict = verify_lineage(&held, None, &empty_beef, DEFAULT_MAX_HOPS);
+        match verdict {
+            Brc150Verdict::Unproven { reason, .. } => {
+                assert!(!reason.is_empty());
+            }
+            Brc150Verdict::Proven { .. } => {
+                panic!("indexer identity without BRC-150 proof must never be promoted to Proven");
+            }
+        }
+
+        // 2. Valid one-sat ord origin script commitment pins Proven and matches SHA-256 commitment.
+        let ord_hex = "0063036f7264510a746578742f706c61696e0002686968";
+        let ord_bytes = handcash_primitives::encoding::decode_hex(ord_hex).unwrap();
+        let expected_hash = handcash_primitives::encoding::encode_hex(
+            &handcash_primitives::encoding::sha256(&ord_bytes),
+        );
+        let origin_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "00".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![],
+                sequence: u32::MAX,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 1,
+                locking_script: ord_bytes.clone(),
+            }],
+            lock_time: 0,
+        };
+        let origin_txid = origin_tx.txid_hex().unwrap();
+        let origin_op = format!("{origin_txid}_0");
+        let mut beef = Beef::default();
+        beef.merge_raw_tx(&origin_tx.to_bytes().unwrap()).unwrap();
+
+        let actual_hash = handcash_primitives::encoding::encode_hex(
+            &handcash_primitives::encoding::sha256(&origin_tx.outputs[0].locking_script),
+        );
+        assert_eq!(actual_hash, expected_hash);
+
+        let pinned = verify_lineage(&origin_op, Some(&origin_op), &beef, DEFAULT_MAX_HOPS);
+        assert!(matches!(
+            pinned,
+            Brc150Verdict::Proven { ref content_type, ref body_bytes, .. }
+                if content_type == "text/plain" && body_bytes == b"hi"
+        ));
+    }
 }

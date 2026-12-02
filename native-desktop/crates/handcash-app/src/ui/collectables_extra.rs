@@ -343,7 +343,6 @@ pub fn BntShelf(
     assets: Vec<BntAssetView>,
     #[props(default = "grid".to_string())] view: String,
     #[props(default)] error: Option<String>,
-    #[props(default)] send_gated: bool,
 ) -> Element {
     let mut composing = use_signal(|| Option::<String>::None);
     let mut recipient = use_signal(String::new);
@@ -355,7 +354,7 @@ pub fn BntShelf(
     if error.is_none() && open_asset.is_none() && assets.is_empty() {
         return rsx! {};
     }
-    let state = if error.is_some() { "failed" } else if send_gated { "review-pending" } else { "ready" };
+    let state = if error.is_some() { "failed" } else { "ready" };
     rsx! {
         div { "data-aeon-scope": "bnt-holdings", "data-aeon-state": "{state}",
             if let Some(err) = error {
@@ -378,7 +377,7 @@ pub fn BntShelf(
                 }
             }
             if let Some(asset) = open_asset {
-                div { class: "settings-form", "data-aeon-part": "bnt-send", "data-aeon-state": if send_gated { "review-pending" } else { "composing" },
+                div { class: "settings-form", "data-aeon-part": "bnt-send", "data-aeon-state": "composing",
                     h4 { "Send {asset.display_label()}" }
                     field::Root { class: "field",
                         field::Label { r#for: "bnt-recipient", "Recipient" }
@@ -402,9 +401,6 @@ pub fn BntShelf(
                             }
                         }
                     }
-                    if send_gated {
-                        p { class: "settings-row-desc", "BNT transfers and burns are not enabled in this build yet." }
-                    }
                     div { class: "actions",
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
@@ -415,13 +411,11 @@ pub fn BntShelf(
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
-                            disabled: send_gated,
                             button::Label { "Burn" }
                         }
                         button::Root {
                             variant: button::ButtonVariant::Solid,
                             class: "btn btn-primary",
-                            disabled: send_gated,
                             button::Label { "Send" }
                         }
                     }

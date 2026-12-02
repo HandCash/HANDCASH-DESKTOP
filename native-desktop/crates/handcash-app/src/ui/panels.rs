@@ -71,8 +71,29 @@ pub fn AnimatedQr(
     #[props(default = "Animated recovery code".to_string())] alt: String,
     #[props(default = 10)] fps: u32,
 ) -> Element {
-    let frames = split_qr_frames(&value, 220);
-    let count = frames.len().max(1);
+    let mut cached_frames = use_signal(|| {
+        (
+            String::new(),
+            0u32,
+            Vec::<(String, Option<dioxus::dioxus_core::AttributeValue>)>::new(),
+        )
+    });
+    if cached_frames.peek().0 != value || cached_frames.peek().1 != size {
+        let built = split_qr_frames(&value, 220)
+            .into_iter()
+            .map(|frame_data| {
+                if frame_data.is_empty() {
+                    (String::new(), None)
+                } else {
+                    let svg = crate::scan_login::render_qr_svg_data_uri(&frame_data);
+                    let pixels = crate::scan_login::render_qr_image_attr(&frame_data, size);
+                    (svg, pixels)
+                }
+            })
+            .collect::<Vec<_>>();
+        cached_frames.set((value.clone(), size, built));
+    }
+    let count = cached_frames.read().2.len().max(1);
     let mut frame_idx = use_signal(|| 0usize);
     let hz = fps.clamp(8, 12);
     let frame_count_bg = count;
@@ -88,17 +109,12 @@ pub fn AnimatedQr(
         }
     });
     let cur = (*frame_idx.read()).min(count - 1);
-    let frame_data = frames.get(cur).map(String::as_str).unwrap_or("");
-    let qr_src = if !frame_data.is_empty() {
-        crate::scan_login::render_qr_svg_data_uri(frame_data)
-    } else {
-        String::new()
-    };
-    let qr_pixels = if !frame_data.is_empty() {
-        crate::scan_login::render_qr_image_attr(frame_data, size)
-    } else {
-        None
-    };
+    let (qr_src, qr_pixels) = cached_frames
+        .read()
+        .2
+        .get(cur)
+        .cloned()
+        .unwrap_or_default();
     rsx! {
         div { class: "animated-qr", "data-aeon-part": "animated-qr", aria_label: "{alt}",
             if !qr_src.is_empty() {

@@ -5,7 +5,7 @@
 
 use crate::icons::{
     ActivityIcon, AppsIcon, BackIcon, ChainMark, CloseIcon, CoinGlyphIcon, CollectablesIcon, FilterIcon,
-    FriendsIcon, IdentityIcon, PersonAddIcon, ReceiveIcon, RefreshIcon, SendIcon, SettingsIcon,
+    FriendsIcon, IdentityIcon, PersonAddIcon, ReceiveIcon, SendIcon, SettingsIcon,
     SwapIcon,
 };
 use crate::machines::{
@@ -68,7 +68,6 @@ pub fn Dashboard(
     let mut selected_collectables = use_signal(BTreeSet::<String>::new);
     let last_display_account = use_hook(|| std::cell::RefCell::new(profile.account_id.clone()));
     let taking_viewed = use_hook(|| Arc::new(AtomicBool::new(false)));
-    let svc_brc150 = Arc::clone(&services);
 
     let snap = snapshot.read().clone();
     let viewed_index = account_chart.context().viewed_account_index;
@@ -106,7 +105,6 @@ pub fn Dashboard(
     };
     let pending_perm = permissions::use_pending_permission();
     let (perm_nav_dock, perm_nav_trigger) = permissions::use_permission_nav_bridge();
-    let signing_enabled = crate::native_services::is_native_signing_enabled();
     let cur = *currency.read();
     let accepted_now = *accepted_coins.read();
     let multi_coin = accepted_now == AcceptedCoins::All;
@@ -595,28 +593,6 @@ pub fn Dashboard(
                                             }
                                         }
                                         collectables::CollectionViewToggle { view: collection_view }
-                                        button {
-                                            r#type: "button",
-                                            class: "wallet-nav-chrome-btn",
-                                            aria_label: "Verify BRC-150",
-                                            title: "Verify BRC-150",
-                                            onclick: move |_| match svc_brc150.verify_brc150_batch() {
-                                                Ok(n) => {
-                                                    snapshot.set(svc_brc150.read_snapshot());
-                                                    toast.set(Some(ToastNotice {
-                                                        title: "BRC-150 verified".into(),
-                                                        body: Some(format!("Verified {n} item(s).")),
-                                                        tone: "success",
-                                                    }));
-                                                }
-                                                Err(e) => toast.set(Some(ToastNotice {
-                                                    title: "Verification failed".into(),
-                                                    body: Some(e),
-                                                    tone: "error",
-                                                })),
-                                            },
-                                            RefreshIcon { size: 16 }
-                                        }
                                     }
                                 } else if active_section == NavSection::Friends {
                                     div { class: "wallet-nav-actions-pill",
@@ -658,7 +634,6 @@ pub fn Dashboard(
                                                 permissions::PermissionRequestPanel {
                                                     pending: view,
                                                     placement: "nav".to_string(),
-                                                    signing_gated: false,
                                                     on_duration_change: Some(EventHandler::new(move |dur| {
                                                         crate::brc100_native::set_pending_grant_duration(request_id, dur);
                                                     })),
@@ -682,7 +657,6 @@ pub fn Dashboard(
                                                 permissions::PermissionRequestPanel {
                                                     pending: view,
                                                     placement: "nav".to_string(),
-                                                    signing_gated: !signing_enabled,
                                                     on_allow: Some(Callback::new(move |choice| {
                                                         permissions::resolve_permission_allow(request_id, false, &origin, &app_name, &title, choice, Some(toast))
                                                     })),
@@ -737,7 +711,6 @@ pub fn Dashboard(
                                             },
                                             NavChild::SwapOffers => rsx! {
                                                 crate::ui::swaps::SwapOffersPanel {
-                                                    swap_gated: !signing_enabled,
                                                     on_done: move |_| nav_child.set(Some(NavChild::Swap)),
                                                 }
                                             },
@@ -768,6 +741,7 @@ pub fn Dashboard(
                                                     fiat_code: cur_fiat,
                                                     fx_rates: fx.clone(),
                                                     toast,
+                                                    nav_child: Some(nav_child),
                                                 }
                                             },
                                             NavChild::CollectableDetails(outpoint) => rsx! {
@@ -998,19 +972,16 @@ pub fn Dashboard(
                             aria_label: if pending_perm.is_some() { "Permission decision" } else if active_dock.is_some() { "Actions" } else { "Wallet sections" },
                             "data-permission": if pending_perm.is_some() || active_dock.is_some() { Some("") } else { None },
                             "data-cta": pending_perm.as_ref().and_then(|modal| {
-                                let (is_connect, view) = match modal {
-                                    crate::brc100_native::PendingPermissionModal::Connect(v) => (true, v),
-                                    crate::brc100_native::PendingPermissionModal::Action(v) => (false, v),
+                                let view = match modal {
+                                    crate::brc100_native::PendingPermissionModal::Connect(v) => v,
+                                    crate::brc100_native::PendingPermissionModal::Action(v) => v,
                                 };
                                 perm_nav_dock
                                     .read()
                                     .as_ref()
                                     .filter(|d| d.request_id == view.id)
                                     .map(|d| d.cta)
-                                    .unwrap_or_else(|| {
-                                        let gated = !is_connect && view.signing_required && !signing_enabled;
-                                        if gated { None } else { Some("primary") }
-                                    })
+                                    .unwrap_or(Some("primary"))
                             }),
                             div {
                                 class: "wallet-nav-bar-track",
@@ -1019,7 +990,6 @@ pub fn Dashboard(
                                 if let Some(ref modal) = pending_perm {
                                     permissions::CompactPermissionNavFooter {
                                         modal: modal.clone(),
-                                        signing_gated: !signing_enabled,
                                         toast: Some(toast),
                                         nav_dock: Some(perm_nav_dock),
                                         nav_trigger: Some(perm_nav_trigger),

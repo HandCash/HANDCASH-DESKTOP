@@ -68,6 +68,7 @@ pub mod swap_offers;
 pub mod swap_settle;
 pub mod ticker;
 pub mod tx_lifecycle;
+pub mod ui_helpers;
 pub mod unlock;
 pub mod update;
 pub mod wallet_account_menu;

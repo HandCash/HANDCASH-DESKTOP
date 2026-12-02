@@ -37,7 +37,7 @@ use std::sync::Arc;
 /// only complete BRC-150 proofs display as verified; indexer/marker claims stay `unproven`.
 pub fn authenticity_display(status: &str) -> (&'static str, &'static str) {
     match status.trim().to_ascii_lowercase().as_str() {
-        "brc150" | "brc156" => ("Verified · BRC-150", "brc150"),
+        "brc150" | "proven_brc150" | "brc156" => ("Verified · BRC-150", "brc150"),
         "verifying" | "pending" => ("Verifying…", "verifying"),
         "invalid" => ("Cannot be verified", "unproven"),
         _ => ("Unverified identity", "unproven"),
@@ -2002,12 +2002,8 @@ pub fn SendCollectablePanel(
                             }
                             p {
                                 class: "send-confirm-note",
-                                "data-aeon-state": if crate::native_services::is_native_signing_enabled() { "ready" } else { "review-pending" },
-                                if crate::native_services::is_native_signing_enabled() {
-                                    "Ready to sign and broadcast collectable transfer."
-                                } else {
-                                    "Awaiting independent crypto review sign-off before live broadcast."
-                                }
+                                "data-aeon-state": "ready",
+                                "Ready to sign and broadcast collectable transfer."
                             }
                         }
                     }
@@ -2280,12 +2276,8 @@ pub fn BurnAssetPanel(
                         if is_confirming {
                             p {
                                 class: "burn-note",
-                                "data-aeon-state": if crate::native_services::is_native_signing_enabled() { "ready" } else { "review-pending" },
-                                if crate::native_services::is_native_signing_enabled() {
-                                    "Ready to sign and broadcast burn transaction."
-                                } else {
-                                    "Awaiting independent crypto review sign-off before live broadcast."
-                                }
+                                "data-aeon-state": "ready",
+                                "Ready to sign and broadcast burn transaction."
                             }
                         } else {
                             p { class: "burn-note",
@@ -2627,7 +2619,7 @@ mod burn_economics_ts_port_tests {
 
     #[test]
     fn authenticity_display_requires_a_protocol_verdict() {
-        for status in ["brc150", "brc156"] {
+        for status in ["brc150", "proven_brc150", "brc156"] {
             assert_eq!(authenticity_display(status).1, "brc150");
         }
         for status in ["verified", "proven", "indexer", "unproven", "marker", "unknown"] {

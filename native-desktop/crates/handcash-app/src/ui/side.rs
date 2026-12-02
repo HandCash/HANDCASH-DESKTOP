@@ -113,7 +113,6 @@ pub fn DashboardSideColumn(
     toast: Signal<Option<ToastNotice>>,
 ) -> Element {
     let pending_perm = crate::ui::permissions::use_pending_permission();
-    let signing_enabled = crate::native_services::is_native_signing_enabled();
     let side_state = if pending_perm.is_some() { "permission" } else { "idle" };
     rsx! {
         aside {
@@ -134,7 +133,6 @@ pub fn DashboardSideColumn(
                                 crate::ui::permissions::PermissionRequestPanel {
                                     pending: view,
                                     placement: "inline".to_string(),
-                                    signing_gated: false,
                                     on_duration_change: Some(EventHandler::new(move |dur| {
                                         crate::brc100_native::set_pending_grant_duration(request_id, dur);
                                     })),
@@ -164,7 +162,6 @@ pub fn DashboardSideColumn(
                                 crate::ui::permissions::PermissionRequestPanel {
                                     pending: view,
                                     placement: "inline".to_string(),
-                                    signing_gated: !signing_enabled,
                                     on_allow: Some(Callback::new(move |choice| {
                                         crate::ui::permissions::resolve_permission_allow(
                                             request_id,

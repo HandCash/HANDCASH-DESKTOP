@@ -43,11 +43,28 @@ mod tests {
     #[test]
     fn arcade_tx_lookup_never_claims_spent_status() {
         assert_eq!(spent_status_from_arcade_tx_lookup(Some("MINED")), None);
+        assert_eq!(
+            spent_status_from_arcade_tx_lookup(Some("SEEN_ON_NETWORK")),
+            None
+        );
         assert_eq!(spent_status_from_arcade_tx_lookup(None), None);
     }
 
     #[test]
-    fn bitails_classifier_fails_closed_on_unknown_or_missing() {
+    fn bitails_classifier_matches_ts_and_fails_closed_on_unknown_or_missing() {
+        // Ported 1:1 from `src/wallet/chainProbe/classify.test.ts`
+        assert_eq!(
+            classify_bitails_utxo_status(Some("exists"), Some(true)),
+            OutpointSpentStatus::Spent
+        );
+        assert_eq!(
+            classify_bitails_utxo_status(Some("exists"), Some(false)),
+            OutpointSpentStatus::Unspent
+        );
+        assert_eq!(
+            classify_bitails_utxo_status(Some("unknown"), None),
+            OutpointSpentStatus::Unknown
+        );
         assert_eq!(
             classify_bitails_utxo_status(Some("unknown"), Some(true)),
             OutpointSpentStatus::Unknown

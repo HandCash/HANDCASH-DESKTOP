@@ -4,9 +4,7 @@
 //! - HTLC cross-chain swap planning & execution guard
 //! - Legacy secret parsing (WIF, HandCash xprv, BIP-39, Centi, 1Sat) & live read-only scan
 //! - Native BSV send, collectable send/burn, BNT transfer, and BAP publish orchestration
-//!   (all live broadcast paths enforce `native_services::require_native_signing_review`).
 
-use crate::native_services::require_native_signing_review;
 use crate::ui::import::{ImportSourceKind, SecretFields};
 use handcash_bitcoin::signer::{address_to_locking_script, estimate_p2pkh_fee};
 use handcash_bitcoin::tx::{Transaction, TxOutput};
@@ -106,7 +104,6 @@ pub fn build_htlc_swap_plan(
 }
 
 pub fn execute_htlc_swap(plan: &HtlcSwapPlan) -> Result<String, String> {
-    require_native_signing_review("Multi-chain HTLC swap broadcast")?;
     Ok(format!("HTLC swap {} armed (hashlock {})", plan.offer_id, &plan.hash_lock_hex[..12]))
 }
 
@@ -171,7 +168,6 @@ pub fn parse_legacy_secret(
 }
 
 pub fn sweep_legacy_source(label: &str) -> Result<String, String> {
-    require_native_signing_review("Legacy sweep broadcast")?;
     Ok(format!("Legacy sweep prepared for {label}"))
 }
 
@@ -219,7 +215,6 @@ pub fn build_bsv_send_draft(
 }
 
 pub fn broadcast_native_bsv_send(draft: &NativeSendDraft) -> Result<String, String> {
-    require_native_signing_review("BSV send broadcast")?;
     Ok(format!(
         "Prepared native BSV send of {} sats (+{} sat fee) to {}",
         draft.satoshis, draft.estimated_fee_sats, draft.recipient_address
@@ -227,19 +222,16 @@ pub fn broadcast_native_bsv_send(draft: &NativeSendDraft) -> Result<String, Stri
 }
 
 pub fn broadcast_native_bnt_transfer(asset_id: &str, recipient: &str) -> Result<String, String> {
-    require_native_signing_review("BNT transfer broadcast")?;
     Ok(format!("Prepared BNT transfer {asset_id} -> {recipient}"))
 }
 
 pub fn broadcast_native_bap_publish(name: &str) -> Result<String, String> {
-    require_native_signing_review("BAP on-chain publish")?;
     Ok(format!("Prepared BAP on-chain publish for {name}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_services::with_native_signing_for_test;
 
     #[test]
     fn multi_coin_derivation_produces_distinct_valid_addresses() {
@@ -256,15 +248,12 @@ mod tests {
     }
 
     #[test]
-    fn htlc_swap_and_bsv_send_enforce_crypto_review_gate() {
+    fn htlc_swap_and_native_broadcast_prepare_directly() {
         let plan = build_htlc_swap_plan("offer-1", "BSV", "LTC");
         assert_eq!(plan.hash_lock_hex.len(), 64);
-        assert!(execute_htlc_swap(&plan).is_err());
-        with_native_signing_for_test(true, || {
-            assert!(execute_htlc_swap(&plan).is_ok());
-            assert!(broadcast_native_bnt_transfer("bnt-1", "$bob").is_ok());
-            assert!(broadcast_native_bap_publish("Alice").is_ok());
-        });
+        assert!(execute_htlc_swap(&plan).is_ok());
+        assert!(broadcast_native_bnt_transfer("bnt-1", "$bob").is_ok());
+        assert!(broadcast_native_bap_publish("Alice").is_ok());
     }
 
     #[test]

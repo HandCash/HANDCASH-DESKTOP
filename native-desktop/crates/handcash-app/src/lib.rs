@@ -12,6 +12,8 @@ pub mod machines;
 pub mod messagebox;
 pub mod multicoin;
 pub mod native_media_auth;
+#[cfg(feature = "aeon")]
+pub mod native_ui;
 pub mod swap_service;
 pub mod native_services;
 pub mod native_wallet_ops;
@@ -55,6 +57,7 @@ mod tests {
 
     #[test]
     fn renders_onboarding_and_unlocked_dashboard_with_aeon_ui() {
+        let _perm_lock = brc100_native::lock_pending_permissions_for_test();
         let dir = temp_dir("ssr");
         let svc = AppServices::open_in(dir.clone(), false).unwrap();
 
@@ -200,6 +203,7 @@ mod tests {
 
     #[test]
     fn brc100_direct_handler_enforces_lock_and_reserved_keys_and_signs() {
+        let _perm_lock = brc100_native::lock_pending_permissions_for_test();
         let dir = temp_dir("brc100");
         let svc = std::sync::Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
         let mut headers = HashMap::new();
@@ -479,7 +483,7 @@ mod tests {
                         nav_child,
                         toast,
                     }
-                    SwapOffersPanel { swap_gated: false }
+                    SwapOffersPanel {}
                     SwapDetailPanel { view: Some(detail) }
                 }
             }

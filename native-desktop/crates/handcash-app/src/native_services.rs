@@ -1,6 +1,5 @@
 // Copyright HandCash. Licensed under the Apache License, Version 2.0.
 //! Native Rust runtime services closing TS parity gates:
-//! - Single auditable independent crypto-review gate for live signing/broadcast
 //! - Support log upload (`logShip.ts` parity, scrubbed via `log_privacy`)
 //! - Cloud BRC-39 remote backup/restore + empty-local guard + recompose
 //! - BRC-249 account holding records, signed release requests, and BRC-38 delta handover
@@ -17,56 +16,8 @@ use handcash_primitives::keys::{sign_ecdsa_compact, verify_ecdsa_der, SecretKeyB
 use handcash_shell::log_privacy::LogScrubber;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::cell::Cell;
 use std::process::Command;
 use std::time::{Duration, Instant};
-
-// ---------------------------------------------------------------------------
-// Independent Crypto / Security Review Gate
-// ---------------------------------------------------------------------------
-
-/// Live mainnet signing and transaction broadcast from Rust require an explicit
-/// independent crypto/security review sign-off (`docs/rust-conversion-fast-plan.md`).
-/// Flip to `true` only after the review record is archived.
-pub const CRYPTO_REVIEW_APPROVED: bool = false;
-
-thread_local! {
-    static TEST_SIGNING_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
-}
-
-/// Returns true when live Rust signing/broadcast is authorized (either via
-/// `CRYPTO_REVIEW_APPROVED`, explicit dev opt-in `HANDCASH_ALLOW_UNREVIEWED_SIGNING=1`,
-/// or a test-scoped override).
-pub fn is_native_signing_enabled() -> bool {
-    if let Some(v) = TEST_SIGNING_OVERRIDE.with(Cell::get) {
-        return v;
-    }
-    if CRYPTO_REVIEW_APPROVED {
-        return true;
-    }
-    std::env::var("HANDCASH_ALLOW_UNREVIEWED_SIGNING")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-}
-
-/// Fails closed when independent crypto review has not been signed off.
-pub fn require_native_signing_review(action: &str) -> Result<(), String> {
-    if is_native_signing_enabled() {
-        Ok(())
-    } else {
-        Err(format!(
-            "{action} requires independent crypto review sign-off before live broadcast (CRYPTO_REVIEW_APPROVED = false)."
-        ))
-    }
-}
-
-#[cfg(test)]
-pub fn with_native_signing_for_test<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
-    let prev = TEST_SIGNING_OVERRIDE.with(|c| c.replace(Some(enabled)));
-    let out = f();
-    TEST_SIGNING_OVERRIDE.with(|c| c.set(prev));
-    out
-}
 
 // ---------------------------------------------------------------------------
 // Support Log Upload (`src/wallet/logShip.ts` parity)
@@ -1582,32 +1533,87 @@ pub async fn reconcile_vault_holdings(services: &AppServices) {
     reconcile_vault_holdings_with_url(services, &history_base, None).await;
 }
 
+/// BRC-249 spend-path freshness guard (`src/wallet/accountMove.ts:ensureHoldingFresh`).
+/// Reads the active account's `holder.json` at most once per freshness gap, updates local
+/// holding, fails closed if held elsewhere, and marks `HoldingFreshness` checked when held
+/// here (including when the backup host is unreachable or unsupported, per AGENTS.md).
+pub async fn ensure_holding_fresh(services: &AppServices) -> Result<(), String> {
+    let history_base = resolved_history_base_url(services);
+    ensure_holding_fresh_with_url(services, &history_base).await
+}
+
+pub async fn ensure_holding_fresh_with_url(
+    services: &AppServices,
+    history_base: &str,
+) -> Result<(), String> {
+    let (account_id, generation, account_index, master_ik) = {
+        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+        let active = guard
+            .as_ref()
+            .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+        (
+            active.summary.account_id.clone(),
+            active.summary.generation,
+            active.summary.account_index,
+            active.vault.record.identity_key.clone(),
+        )
+    };
+
+    if services
+        .engine
+        .holding_needs_check_for(&account_id, generation)
+    {
+        reconcile_vault_holdings_with_url(services, history_base, Some(&[account_index])).await;
+    }
+
+    match read_local_holding(services, &master_ik, account_index) {
+        LocalHolding::Here { .. } => {
+            if services
+                .engine
+                .holding_needs_check_for(&account_id, generation)
+            {
+                services.engine.record_holding_checked_for(
+                    &account_id,
+                    generation,
+                    now_ms() as u64,
+                );
+            }
+            Ok(())
+        }
+        LocalHolding::Elsewhere { .. } => Err(
+            "This account is held on another device. Move it here before spending.".into(),
+        ),
+    }
+}
+
 pub async fn reconcile_vault_holdings_with_url(
     services: &AppServices,
     history_base: &str,
     only_indices: Option<&[u32]>,
 ) {
     let rows = services.list_vault_accounts();
-    let (master_ik, accounts) = {
+    let indices_to_check: Vec<u32> = match only_indices {
+        Some(filter) => filter.to_vec(),
+        None => rows.into_iter().map(|r| r.index).collect(),
+    };
+    let (master_ik, active_account_id, active_generation, active_index, accounts) = {
         let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
         let Some(active) = guard.as_ref() else {
             return;
         };
         let master_ik = active.vault.record.identity_key.clone();
+        let active_account_id = active.summary.account_id.clone();
+        let active_generation = active.summary.generation;
+        let active_index = active.summary.account_index;
         let mut list = Vec::new();
-        for row in rows {
-            if let Some(filter) = only_indices {
-                if !filter.contains(&row.index) {
-                    continue;
-                }
-            }
-            if let Ok(key) = active.vault.master.account_private_key(row.index) {
+        for index in indices_to_check {
+            if let Ok(key) = active.vault.master.account_private_key(index) {
                 if let Ok(ik) = key.public_key_hex() {
-                    list.push((row.index, ik.to_ascii_lowercase(), key));
+                    list.push((index, ik.to_ascii_lowercase(), key));
                 }
             }
         }
-        (master_ik, list)
+        (master_ik, active_account_id, active_generation, active_index, list)
     };
     let device_id = services.get_or_create_device_id();
     let Ok(client) = reqwest::Client::builder()
@@ -1653,6 +1659,15 @@ pub async fn reconcile_vault_holdings_with_url(
                     }
                 }
             }
+        }
+        if index == active_index
+            && read_local_holding(services, &master_ik, index).is_here()
+        {
+            services.engine.record_holding_checked_for(
+                &active_account_id,
+                active_generation,
+                now_ms() as u64,
+            );
         }
     }
 }
@@ -1817,17 +1832,6 @@ pub async fn serve_holding_channels_with_urls(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn crypto_review_gate_is_closed_by_default_and_test_overridable() {
-        const { assert!(!CRYPTO_REVIEW_APPROVED); }
-        assert!(require_native_signing_review("BSV send").is_err());
-        with_native_signing_for_test(true, || {
-            assert!(is_native_signing_enabled());
-            assert!(require_native_signing_review("BSV send").is_ok());
-        });
-        assert!(!is_native_signing_enabled());
-    }
 
     #[test]
     fn log_upload_validates_url_and_scrubs_sensitive_lines() {

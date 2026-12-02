@@ -37,6 +37,21 @@ impl Broadcaster {
         }
     }
 
+    pub fn is_testnet(&self) -> bool {
+        self.testnet
+    }
+
+    pub fn with_testnet(&self, testnet: bool) -> Self {
+        if self.testnet == testnet {
+            return self.clone();
+        }
+        Self {
+            client: self.client.clone(),
+            limiter: self.limiter.clone(),
+            testnet,
+        }
+    }
+
     /// Broadcast the subject transaction of an AtomicBEEF/BEEF payload.
     ///
     /// Arcade first (EF at `/tx`, as TS `Arcade.postBeef`), then Bitails raw hex on mainnet;

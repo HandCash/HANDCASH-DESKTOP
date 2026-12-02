@@ -859,6 +859,7 @@ fn seed_demo_services(
             direction: "in".into(),
             text: "Hey Nova! Just uploaded the final Genesis Relic shaders — the gold sheen looks unreal on dark mode.".into(),
             at: now - 3_600_000 * 3,
+            attachment: None,
         },
         ChatMessageEntry {
             id: "m-maya-2".into(),
@@ -866,6 +867,7 @@ fn seed_demo_services(
             direction: "out".into(),
             text: "Saw them in Collectables already! BRC-150 provenance verified in under a second too.".into(),
             at: now - 3_600_000 * 2 - 1_800_000,
+            attachment: None,
         },
         ChatMessageEntry {
             id: "m-maya-3".into(),
@@ -873,6 +875,7 @@ fn seed_demo_services(
             direction: "in".into(),
             text: "Just sent over the sprint milestone split (0.85 BSV). Are we still on for the Friday drop review?".into(),
             at: now - 42 * 60_000,
+            attachment: None,
         },
         ChatMessageEntry {
             id: "m-maya-4".into(),
@@ -880,6 +883,7 @@ fn seed_demo_services(
             direction: "out".into(),
             text: "Got it, thank you! Yep — 2pm UTC works great.".into(),
             at: now - 35 * 60_000,
+            attachment: None,
         },
         ChatMessageEntry {
             id: "m-kai-1".into(),
@@ -887,6 +891,7 @@ fn seed_demo_services(
             direction: "in".into(),
             text: "The pure-Rust aeon-native renderer is flying now — 0Hz idle and instant tab switches.".into(),
             at: now - 3_600_000 * 10,
+            attachment: None,
         },
         ChatMessageEntry {
             id: "m-kai-2".into(),
@@ -894,6 +899,7 @@ fn seed_demo_services(
             direction: "out".into(),
             text: "Seriously crisp. Sent you 0.15 BSV for ramen & espresso earlier!".into(),
             at: now - 3_600_000 * 9,
+            attachment: None,
         },
         ChatMessageEntry {
             id: "m-kai-3".into(),
@@ -901,6 +907,7 @@ fn seed_demo_services(
             direction: "in".into(),
             text: "Received! Let me know when you want to test multi-device account holding.".into(),
             at: now - 3_600_000 * 8,
+            attachment: None,
         },
         ChatMessageEntry {
             id: "m-soren-1".into(),
@@ -908,6 +915,7 @@ fn seed_demo_services(
             direction: "in".into(),
             text: "GGs in Season 4 Arena! You finished top 3 with Cyber Scout Unit-09.".into(),
             at: now - 20 * 60_000,
+            attachment: None,
         },
         ChatMessageEntry {
             id: "m-soren-2".into(),
@@ -915,6 +923,7 @@ fn seed_demo_services(
             direction: "in".into(),
             text: "Broadcasting your 1.25 BSV prize payout now — should show as pending in Activity.".into(),
             at: now - 3 * 60_000,
+            attachment: None,
         },
         ChatMessageEntry {
             id: "m-aether-1".into(),
@@ -922,6 +931,7 @@ fn seed_demo_services(
             direction: "in".into(),
             text: "Your Relics of Genesis Collector Pack (3 verified 1Sat artifacts) has been delivered.".into(),
             at: now - 3_600_000 * 2,
+            attachment: None,
         },
     ];
     if let Ok(raw) = serde_json::to_string(&chats) {

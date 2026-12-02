@@ -5,6 +5,7 @@
 
 pub mod brc38_export;
 pub mod brc38_import;
+pub mod history_guards;
 pub mod schema;
 pub mod store;
 pub mod toolbox_db;
@@ -12,8 +13,8 @@ pub mod toolbox_db;
 pub use brc38_export::{export_brc38_from_toolbox, export_brc38_json};
 pub use brc38_import::{import_brc38_json, Brc38ImportStats};
 pub use store::{
-    AccountStore, ActivityPage, ActivityRow, BalanceBreakdown, BlockHeaderRow, CommitSignedTx,
-    FactRecord, FactSegment, ItemCardPage, ItemCardRow, NewOutputSpec, OutboxEntry,
+    AccountStore, ActivityPage, ActivityRow, ActivityTxAsset, BalanceBreakdown, BlockHeaderRow,
+    CommitSignedTx, FactRecord, FactSegment, ItemCardPage, ItemCardRow, NewOutputSpec, OutboxEntry,
     ProofRequestRow, StorageError, UtxoRecord, UtxoState, MAX_PAGE_SLICE,
 };
 pub use toolbox_db::{ToolboxDb, ToolboxDbManager};

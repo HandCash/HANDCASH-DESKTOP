@@ -107,18 +107,28 @@ const MESH_VIEW_H: f32 = 800.0;
 const MESH_PAN_PAD: f32 = 180.0;
 const MESH_NODE_COUNT: usize = 96;
 const MESH_MAX_DIST: f32 = 140.0;
+#[allow(dead_code)]
 const MESH_NODE_DAMPING: f32 = 0.9982;
+#[allow(dead_code)]
 const MESH_NODE_DRIFT: f32 = 0.055;
+#[allow(dead_code)]
 const MESH_NODE_MAX_SPEED: f32 = 1.35;
+#[allow(dead_code)]
 const MESH_PULSE_SPEED_MIN: f32 = 0.01;
+#[allow(dead_code)]
 const MESH_PULSE_SPEED_MAX: f32 = 0.035;
 const MESH_MAX_PULSES: usize = 18;
+#[allow(dead_code)]
 const MESH_PULSE_SPAWN_INTERVAL: u32 = 10;
+#[allow(dead_code)]
 const MESH_SPLIT_CHANCE: f32 = 0.28;
+#[allow(dead_code)]
 const MESH_SPLIT_COUNT_MIN: usize = 3;
+#[allow(dead_code)]
 const MESH_SPLIT_COUNT_MAX: usize = 6;
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 struct MeshNode {
     x: f32,
     y: f32,
@@ -128,6 +138,7 @@ struct MeshNode {
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 struct MeshPulse {
     from_idx: usize,
     to_idx: usize,
@@ -136,6 +147,7 @@ struct MeshPulse {
     ease_kind: u8,
 }
 
+#[allow(dead_code)]
 struct AuthMeshState {
     nodes: Vec<MeshNode>,
     pulses: Vec<MeshPulse>,
@@ -143,6 +155,7 @@ struct AuthMeshState {
     rng: u64,
 }
 
+#[allow(dead_code)]
 impl AuthMeshState {
     fn new() -> Self {
         let seed = std::time::SystemTime::now()
@@ -240,7 +253,9 @@ impl AuthMeshState {
         }
 
         self.frame_count = self.frame_count.wrapping_add(1);
-        if self.frame_count % MESH_PULSE_SPAWN_INTERVAL == 0 && self.pulses.len() < MESH_MAX_PULSES {
+        if self.frame_count.is_multiple_of(MESH_PULSE_SPAWN_INTERVAL)
+            && self.pulses.len() < MESH_MAX_PULSES
+        {
             let from_idx = self.next_usize(self.nodes.len());
             let from = self.nodes[from_idx];
             let is_split = self.next_f32() < MESH_SPLIT_CHANCE;
@@ -301,7 +316,13 @@ pub fn AuthShell(
     #[props(default = true)] dark_mode: bool,
     children: Element,
 ) -> Element {
+    #[allow(unused_mut)]
     let mut mesh = use_hook(|| Signal::new(AuthMeshState::new()));
+    // On aeon-native, mutating a Signal every 33ms triggers TreeMutationWriter ->
+    // dirty_layout = true -> full CSS cascade + TaffyTree rebuild + Parley shaping
+    // at 30Hz, stalling the Auth/Lock/Onboarding UI thread. Keep the static initial
+    // mesh at 0Hz on aeon until compositor-only animation exists.
+    #[cfg(not(feature = "aeon"))]
     use_future(move || async move {
         if tokio::runtime::Handle::try_current().is_err() {
             return;

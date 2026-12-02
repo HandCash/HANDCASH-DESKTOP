@@ -269,4 +269,29 @@ mod tests {
         ))
         .is_err());
     }
+
+    // Ported 1:1 from `src/wallet/brc29Uri.test.ts`
+    #[test]
+    fn ts_brc29_uri_roundtrips_remittance_and_rejects_peerpay() {
+        let payee = pubkey_hex(7);
+        let sender = pubkey_hex(9);
+        let txid = "ab".repeat(32);
+        let rem = Brc29UriRemittance {
+            derivation_prefix: "pre==".into(),
+            derivation_suffix: "suf==".into(),
+            output_index: 0,
+        };
+        let uri = build_brc29_settlement_uri(&payee, &sender, &txid, &rem, Some(500)).unwrap();
+        assert!(uri.starts_with("brc29:"));
+        assert!(!uri.to_ascii_lowercase().starts_with("peerpay:"));
+
+        let parsed = parse_brc29_settlement_uri(&uri).unwrap();
+        assert_eq!(parsed.payee_identity_key, payee);
+        assert_eq!(parsed.sender_identity_key, sender);
+        assert_eq!(parsed.txid, txid);
+        assert_eq!(parsed.remittance, rem);
+        assert_eq!(parsed.sats, Some(500));
+
+        assert!(try_parse_brc29_settlement_uri(&format!("peerpay:{payee}?sats=1")).is_none());
+    }
 }

@@ -339,7 +339,23 @@ impl WalletEngine {
             .map_err(EngineError::Storage)
     }
 
-    /// Lane 1 interactive WAL read: fetch one content-addressed blob (e.g. item art) by SHA-256 hex.
+    /// Lane 1 interactive WAL read: fetch all `1sat`, `bsv21`, and `bnt` assets
+    /// created or spent by a set of activity transaction IDs.
+    pub async fn read_activity_tx_assets(
+        &self,
+        account_id: &str,
+        generation: u64,
+        txids: Vec<String>,
+    ) -> Result<Vec<handcash_storage::ActivityTxAsset>, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        self.scheduler
+            .run_read(move || store.read_activity_tx_assets(&txids))
+            .await
+            .map_err(EngineError::InvalidParam)?
+            .map_err(EngineError::Storage)
+    }
+
+    /// Lane 1 interactive WAL read: fetch one content-addressed blob (e.g. item art or chat file) by SHA-256 hex.
     pub async fn read_blob(
         &self,
         account_id: &str,
@@ -349,6 +365,24 @@ impl WalletEngine {
         let store = self.fenced_store(account_id, generation)?;
         self.scheduler
             .run_read(move || store.get_blob(&sha256_hex))
+            .await
+            .map_err(EngineError::InvalidParam)?
+            .map_err(EngineError::Storage)
+    }
+
+    /// Store an arbitrary content-addressed blob (e.g. chat attachment, item art, BEEF) in
+    /// the active account's SQLite cold blob store and return its lowercase SHA-256 hex key.
+    pub async fn write_blob(
+        &self,
+        account_id: &str,
+        generation: u64,
+        kind: String,
+        data: Vec<u8>,
+    ) -> Result<String, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        let now = now_ms();
+        self.scheduler
+            .run_maintenance_blocking(move || store.put_blob(&kind, &data, now))
             .await
             .map_err(EngineError::InvalidParam)?
             .map_err(EngineError::Storage)
@@ -764,11 +798,41 @@ impl WalletEngine {
         Ok(sealed.map(|(seg, _)| seg))
     }
 
+    pub fn holding_needs_check_for(&self, account_id: &str, generation: u64) -> bool {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        match active.as_ref() {
+            Some(rt) if rt.account_id == account_id && rt.generation == generation => rt
+                .holding
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .needs_check(),
+            _ => true,
+        }
+    }
+
     pub fn record_holding_checked(&self, now_ms: u64) {
         let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rt) = active.as_ref() {
             let mut h = rt.holding.lock().unwrap_or_else(|e| e.into_inner());
             h.mark_checked(now_ms);
+        }
+    }
+
+    pub fn record_holding_checked_for(&self, account_id: &str, generation: u64, now_ms: u64) {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rt) = active.as_ref() {
+            if rt.account_id == account_id && rt.generation == generation {
+                let mut h = rt.holding.lock().unwrap_or_else(|e| e.into_inner());
+                h.mark_checked(now_ms);
+            }
+        }
+    }
+
+    pub fn record_holding_gap(&self, gap: FreshnessGap) {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rt) = active.as_ref() {
+            let mut h = rt.holding.lock().unwrap_or_else(|e| e.into_inner());
+            h.record_gap(gap);
         }
     }
 
@@ -966,6 +1030,37 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(seg.fact_count, 1);
+
+        engine.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn holding_freshness_helpers_fence_by_account_and_generation() {
+        let dir = std::env::temp_dir().join(format!("hc-engine-fresh-fence-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = WalletEngine::open(&dir, false).unwrap();
+        let a1 = engine.activate_account("acct-a").unwrap();
+        assert!(engine.holding_needs_check_for("acct-a", a1.generation));
+
+        // Stale generation or wrong account must not mark the active account checked.
+        engine.record_holding_checked_for("acct-b", a1.generation, 1_000);
+        engine.record_holding_checked_for("acct-a", a1.generation + 1, 1_000);
+        assert!(engine.holding_needs_check_for("acct-a", a1.generation));
+
+        // Matching account + generation marks fresh.
+        engine.record_holding_checked_for("acct-a", a1.generation, 1_000);
+        assert!(!engine.holding_needs_check_for("acct-a", a1.generation));
+
+        // Recording a gap requires a check again.
+        engine.record_holding_gap(FreshnessGap::ServePause);
+        assert!(engine.holding_needs_check_for("acct-a", a1.generation));
+
+        // Switching accounts starts with a fresh gap; old generation cannot clear it.
+        let a2 = engine.activate_account("acct-b").unwrap();
+        assert!(engine.holding_needs_check_for("acct-b", a2.generation));
+        engine.record_holding_checked_for("acct-a", a1.generation, 2_000);
+        assert!(engine.holding_needs_check_for("acct-b", a2.generation));
 
         engine.lock();
         let _ = std::fs::remove_dir_all(&dir);

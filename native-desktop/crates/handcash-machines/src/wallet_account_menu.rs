@@ -1,7 +1,11 @@
 // Copyright HandCash. Licensed under the Apache License, Version 2.0.
-//! Lossless port of `src/machines/walletAccountMenuMachine.ts`.
+//! Lossless port of `src/machines/walletAccountMenuMachine.ts` (2026-11-27 VIEW semantics).
+//!
+//! Choosing an account another install holds only views it (`View`): the
+//! projection shows its cached balance read-only and never moves it. Viewing
+//! and selecting never move an account; a spend from a viewed account moves it
+//! in the background first and fails closed when the move does not succeed.
 
-use crate::account_move::AccountMovePhase;
 use crate::{HandCashChart, Snapshot, StateValue, Statechart};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -11,10 +15,14 @@ pub enum AfterSwitch {
     Profile,
 }
 
+#[allow(clippy::manual_non_exhaustive)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalletAccountMenuState {
     Closed,
     Open,
+    /// Unreachable legacy variant retained only so Dioxus `ui/chrome.rs` compiles
+    /// until Dioxus removal lands; never entered and excluded from `TOP_LEVEL_STATES`.
+    #[doc(hidden)]
     Moving,
     Switching,
     Creating,
@@ -26,7 +34,6 @@ pub struct WalletAccountMenuContext {
     /// Display-only selection; never activates an account or requests a move.
     pub viewed_account_index: Option<u32>,
     pub after_switch: AfterSwitch,
-    pub move_phase: Option<AccountMovePhase>,
     pub error: Option<String>,
     pub displaced_while_busy: bool,
 }
@@ -36,14 +43,13 @@ pub enum WalletAccountMenuEvent {
     Toggle,
     Close,
     Choose { account_index: u32 },
-    View { account_index: Option<u32> },
     EditProfile { account_index: u32, active: bool },
     Switched,
     Create,
     Created,
-    Move { account_index: u32 },
-    MovePhase { phase: AccountMovePhase },
-    Moved,
+    /// View an account held on another device (or `None` to return to the active local account).
+    /// Never switches or moves an account.
+    View { account_index: Option<u32> },
     Displaced { next_account_index: Option<u32> },
     Fail { error: String },
 }
@@ -51,6 +57,7 @@ pub enum WalletAccountMenuEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalletAccountMenuEffect {
     OpenProfile,
+    ViewAccount,
     RecheckDisplacement,
 }
 
@@ -92,9 +99,10 @@ impl Statechart for WalletAccountMenuMachine {
 
     fn state_value(state: &Self::State) -> StateValue {
         match state {
-            WalletAccountMenuState::Closed => StateValue::leaf("closed"),
+            WalletAccountMenuState::Closed | WalletAccountMenuState::Moving => {
+                StateValue::leaf("closed")
+            }
             WalletAccountMenuState::Open => StateValue::leaf("open"),
-            WalletAccountMenuState::Moving => StateValue::leaf("moving"),
             WalletAccountMenuState::Switching => StateValue::leaf("switching"),
             WalletAccountMenuState::Creating => StateValue::leaf("creating"),
         }
@@ -103,14 +111,10 @@ impl Statechart for WalletAccountMenuMachine {
 
 impl HandCashChart for WalletAccountMenuMachine {
     const MANIFEST_ID: &'static str = "walletAccountMenu";
-    const TOP_LEVEL_STATES: &'static [&'static str] =
-        &["closed", "open", "moving", "switching", "creating"];
+    const TOP_LEVEL_STATES: &'static [&'static str] = &["closed", "open", "switching", "creating"];
     type Effect = WalletAccountMenuEffect;
 
-    fn can(
-        snapshot: &Snapshot<Self::State, Self::Context>,
-        event: &Self::Event,
-    ) -> bool {
+    fn can(snapshot: &Snapshot<Self::State, Self::Context>, event: &Self::Event) -> bool {
         matches!(
             (snapshot.value, event),
             (
@@ -125,13 +129,6 @@ impl HandCashChart for WalletAccountMenuMachine {
                     | WalletAccountMenuEvent::View { .. }
                     | WalletAccountMenuEvent::EditProfile { .. }
                     | WalletAccountMenuEvent::Create
-                    | WalletAccountMenuEvent::Move { .. }
-            ) | (
-                WalletAccountMenuState::Moving,
-                WalletAccountMenuEvent::Displaced { .. }
-                    | WalletAccountMenuEvent::MovePhase { .. }
-                    | WalletAccountMenuEvent::Moved
-                    | WalletAccountMenuEvent::Fail { .. }
             ) | (
                 WalletAccountMenuState::Switching,
                 WalletAccountMenuEvent::Displaced { .. }
@@ -161,7 +158,6 @@ impl HandCashChart for WalletAccountMenuMachine {
                 WalletAccountMenuState::Closed | WalletAccountMenuState::Open,
                 WalletAccountMenuEvent::Displaced { .. },
             ) => {
-                ctx.move_phase = None;
                 ctx.error = None;
                 ctx.displaced_while_busy = false;
                 snapshot.value
@@ -175,7 +171,10 @@ impl HandCashChart for WalletAccountMenuMachine {
             }
             (WalletAccountMenuState::Open, WalletAccountMenuEvent::View { account_index }) => {
                 ctx.viewed_account_index = account_index;
+                ctx.target_account_index = None;
                 ctx.error = None;
+                effects.push(WalletAccountMenuEffect::ViewAccount);
+                Self::settle_displacement(&mut ctx, &mut effects);
                 WalletAccountMenuState::Closed
             }
             (WalletAccountMenuState::Open, WalletAccountMenuEvent::Choose { account_index }) => {
@@ -207,32 +206,6 @@ impl HandCashChart for WalletAccountMenuMachine {
             (WalletAccountMenuState::Open, WalletAccountMenuEvent::Create) => {
                 ctx.error = None;
                 WalletAccountMenuState::Creating
-            }
-            (WalletAccountMenuState::Open, WalletAccountMenuEvent::Move { account_index }) => {
-                ctx.target_account_index = Some(account_index);
-                ctx.move_phase = Some(AccountMovePhase::Reading);
-                ctx.error = None;
-                WalletAccountMenuState::Moving
-            }
-            (WalletAccountMenuState::Moving, WalletAccountMenuEvent::Displaced { .. }) => {
-                ctx.displaced_while_busy = true;
-                WalletAccountMenuState::Moving
-            }
-            (WalletAccountMenuState::Moving, WalletAccountMenuEvent::MovePhase { phase }) => {
-                ctx.move_phase = Some(phase);
-                WalletAccountMenuState::Moving
-            }
-            (WalletAccountMenuState::Moving, WalletAccountMenuEvent::Moved) => {
-                ctx.after_switch = AfterSwitch::Stay;
-                ctx.move_phase = None;
-                WalletAccountMenuState::Switching
-            }
-            (WalletAccountMenuState::Moving, WalletAccountMenuEvent::Fail { error }) => {
-                ctx.target_account_index = None;
-                ctx.move_phase = None;
-                ctx.error = Some(error);
-                Self::settle_displacement(&mut ctx, &mut effects);
-                WalletAccountMenuState::Open
             }
             (WalletAccountMenuState::Switching, WalletAccountMenuEvent::Displaced { .. }) => {
                 ctx.displaced_while_busy = true;
@@ -304,32 +277,9 @@ mod tests {
         assert!(dashboard.contains("start_spend_from_view"));
         assert!(!dashboard.contains("On another device · Read only"));
         let css = include_str!("../../handcash-app/assets/styles/handcash.css");
-        assert!(css.contains("max-height: 34px;\n  align-self: center;\n  grid-template-rows: 1fr;"));
-    }
-
-    #[test]
-    fn viewing_never_switches_or_moves_and_can_return_to_active() {
-        let mut actor = start();
-        actor.send(WalletAccountMenuEvent::View { account_index: Some(2) });
-        assert_eq!(actor.state_attr(), "closed");
-        assert_eq!(actor.context().viewed_account_index, Some(2));
-        assert_eq!(actor.context().target_account_index, None);
-        assert!(actor.effects().is_empty());
-        actor.send(WalletAccountMenuEvent::Toggle);
-        assert_eq!(actor.context().viewed_account_index, Some(2));
-        actor.send(WalletAccountMenuEvent::View { account_index: None });
-        assert_eq!(actor.context().viewed_account_index, None);
-        assert_eq!(actor.context().target_account_index, None);
-    }
-
-    #[test]
-    fn choosing_local_account_clears_display_only_selection() {
-        let mut actor = start();
-        actor.send(WalletAccountMenuEvent::View { account_index: Some(2) });
-        actor.send(WalletAccountMenuEvent::Toggle);
-        actor.send(WalletAccountMenuEvent::Choose { account_index: 1 });
-        assert_eq!(actor.context().viewed_account_index, None);
-        assert_eq!(actor.state_attr(), "switching");
+        assert!(css.contains(
+            "max-height: 34px;\n  align-self: center;\n  grid-template-rows: 1fr;"
+        ));
     }
 
     #[test]
@@ -376,45 +326,61 @@ mod tests {
     }
 
     #[test]
-    fn moving_an_account_here_reports_each_phase_then_switches_to_it() {
+    fn choosing_account_held_on_another_device_only_views_it_no_switch_no_move() {
         let mut actor = start();
-        actor.send(WalletAccountMenuEvent::Move { account_index: 3 });
-        assert_eq!(actor.state_attr(), "moving");
-        assert_eq!(actor.context().target_account_index, Some(3));
-        assert_eq!(actor.context().move_phase, Some(AccountMovePhase::Reading));
-        actor.send(WalletAccountMenuEvent::MovePhase {
-            phase: AccountMovePhase::AwaitingAccept,
+        actor.send(WalletAccountMenuEvent::View {
+            account_index: Some(3),
         });
-        assert_eq!(
-            actor.context().move_phase,
-            Some(AccountMovePhase::AwaitingAccept)
-        );
-        actor.send(WalletAccountMenuEvent::MovePhase {
-            phase: AccountMovePhase::Forcing,
-        });
-        actor.send(WalletAccountMenuEvent::Moved);
-        assert_eq!(actor.state_attr(), "switching");
-        assert_eq!(actor.context().target_account_index, Some(3));
-        assert_eq!(actor.context().move_phase, None);
-        actor.send(WalletAccountMenuEvent::Switched);
         assert_eq!(actor.state_attr(), "closed");
-    }
-
-    #[test]
-    fn failed_move_returns_to_open_menu_with_reason_and_no_target() {
-        let mut actor = start();
-        actor.send(WalletAccountMenuEvent::Move { account_index: 3 });
-        actor.send(WalletAccountMenuEvent::Fail {
-            error: "offline".into(),
-        });
-        assert_eq!(actor.state_attr(), "open");
         assert_eq!(actor.context().target_account_index, None);
-        assert_eq!(actor.context().move_phase, None);
-        assert_eq!(actor.context().error.as_deref(), Some("offline"));
+        assert_eq!(actor.context().viewed_account_index, Some(3));
+        assert_eq!(count(&actor, WalletAccountMenuEffect::ViewAccount), 1);
+        assert_eq!(count(&actor, WalletAccountMenuEffect::OpenProfile), 0);
     }
 
     #[test]
-    fn keeps_a_displaced_wallet_visible_whether_another_local_wallet_exists_or_not() {
+    fn has_no_move_state_in_top_level_states() {
+        assert!(!WalletAccountMenuMachine::TOP_LEVEL_STATES.contains(&"moving"));
+        assert_eq!(
+            WalletAccountMenuMachine::TOP_LEVEL_STATES,
+            &["closed", "open", "switching", "creating"]
+        );
+    }
+
+    #[test]
+    fn viewing_never_switches_or_moves_and_can_return_to_active() {
+        let mut actor = start();
+        actor.send(WalletAccountMenuEvent::View {
+            account_index: Some(2),
+        });
+        assert_eq!(actor.state_attr(), "closed");
+        assert_eq!(actor.context().viewed_account_index, Some(2));
+        assert_eq!(actor.context().target_account_index, None);
+        assert_eq!(count(&actor, WalletAccountMenuEffect::ViewAccount), 1);
+        actor.send(WalletAccountMenuEvent::Toggle);
+        assert_eq!(actor.context().viewed_account_index, Some(2));
+        actor.send(WalletAccountMenuEvent::View {
+            account_index: None,
+        });
+        assert_eq!(actor.context().viewed_account_index, None);
+        assert_eq!(actor.context().target_account_index, None);
+        assert_eq!(count(&actor, WalletAccountMenuEffect::ViewAccount), 2);
+    }
+
+    #[test]
+    fn choosing_local_account_clears_display_only_selection() {
+        let mut actor = start();
+        actor.send(WalletAccountMenuEvent::View {
+            account_index: Some(2),
+        });
+        actor.send(WalletAccountMenuEvent::Toggle);
+        actor.send(WalletAccountMenuEvent::Choose { account_index: 1 });
+        assert_eq!(actor.context().viewed_account_index, None);
+        assert_eq!(actor.state_attr(), "switching");
+    }
+
+    #[test]
+    fn keeps_displaced_wallet_visible_whether_another_local_wallet_exists_or_not() {
         for next_account_index in [Some(2), None] {
             let mut actor = start();
             actor.send(WalletAccountMenuEvent::Displaced { next_account_index });
@@ -424,7 +390,10 @@ mod tests {
             actor.send(WalletAccountMenuEvent::Displaced { next_account_index });
             assert_eq!(actor.state_attr(), "closed");
             assert_eq!(actor.context().target_account_index, None);
-            assert_eq!(count(&actor, WalletAccountMenuEffect::RecheckDisplacement), 0);
+            assert_eq!(
+                count(&actor, WalletAccountMenuEffect::RecheckDisplacement),
+                0
+            );
         }
     }
 
@@ -445,39 +414,18 @@ mod tests {
                 next_account_index: Some(2),
             });
             assert_eq!(actor.state_attr(), "switching");
-            assert_eq!(count(&actor, WalletAccountMenuEffect::RecheckDisplacement), 0);
+            assert_eq!(
+                count(&actor, WalletAccountMenuEffect::RecheckDisplacement),
+                0
+            );
             actor.send(settle);
             assert_eq!(actor.state_attr(), expected);
             assert!(!actor.context().displaced_while_busy);
-            assert_eq!(count(&actor, WalletAccountMenuEffect::RecheckDisplacement), 1);
+            assert_eq!(
+                count(&actor, WalletAccountMenuEffect::RecheckDisplacement),
+                1
+            );
         }
-    }
-
-    #[test]
-    fn displacement_during_move_survives_into_switch_and_is_checked_when_it_settles() {
-        let mut actor = start();
-        actor.send(WalletAccountMenuEvent::Move { account_index: 3 });
-        actor.send(WalletAccountMenuEvent::Displaced {
-            next_account_index: None,
-        });
-        assert_eq!(actor.state_attr(), "moving");
-        actor.send(WalletAccountMenuEvent::Moved);
-        assert_eq!(actor.state_attr(), "switching");
-        assert!(actor.context().displaced_while_busy);
-        assert_eq!(count(&actor, WalletAccountMenuEffect::RecheckDisplacement), 0);
-        actor.send(WalletAccountMenuEvent::Switched);
-        assert_eq!(count(&actor, WalletAccountMenuEffect::RecheckDisplacement), 1);
-
-        let mut failed = start();
-        failed.send(WalletAccountMenuEvent::Move { account_index: 3 });
-        failed.send(WalletAccountMenuEvent::Displaced {
-            next_account_index: Some(1),
-        });
-        failed.send(WalletAccountMenuEvent::Fail {
-            error: "offline".into(),
-        });
-        assert_eq!(failed.state_attr(), "open");
-        assert_eq!(count(&failed, WalletAccountMenuEffect::RecheckDisplacement), 1);
     }
 
     #[test]
@@ -499,7 +447,10 @@ mod tests {
             assert_eq!(actor.state_attr(), "creating");
             actor.send(settle);
             assert_eq!(actor.state_attr(), expected);
-            assert_eq!(count(&actor, WalletAccountMenuEffect::RecheckDisplacement), 1);
+            assert_eq!(
+                count(&actor, WalletAccountMenuEffect::RecheckDisplacement),
+                1
+            );
         }
     }
 
@@ -520,6 +471,9 @@ mod tests {
             }));
             actor.send(step);
         }
-        assert_eq!(count(&actor, WalletAccountMenuEffect::RecheckDisplacement), 0);
+        assert_eq!(
+            count(&actor, WalletAccountMenuEffect::RecheckDisplacement),
+            0
+        );
     }
 }

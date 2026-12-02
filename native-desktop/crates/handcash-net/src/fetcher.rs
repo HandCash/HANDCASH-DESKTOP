@@ -77,6 +77,19 @@ impl ChainFetcher {
         })
     }
 
+    pub fn with_testnet(&self, testnet: bool) -> Self {
+        let want = if testnet { "test" } else { "main" };
+        if self.chain == want {
+            return self.clone();
+        }
+        Self {
+            client: self.client.clone(),
+            limiter: self.limiter.clone(),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+            chain: want,
+        }
+    }
+
     pub fn limiter(&self) -> &HostRateLimiter {
         &self.limiter
     }

@@ -10,7 +10,7 @@
 use crate::icons::{FileIcon, KeyIcon};
 use crate::ui::primitives::{DeferredImage, SearchField, SettingsSection};
 use aeon_dioxus::use_aeon_machine;
-use aeon_ui::{button, field, status_banner};
+use aeon_ui::{button, field};
 use dioxus::prelude::*;
 use handcash_machines::legacy_import::{
     LegacyImportEvent, LegacyImportMachine, LegacyImportSourceState, LegacyImportState,
@@ -134,7 +134,6 @@ pub fn ImportSecretForm(
     kind: ImportSourceKind,
     #[props(default)] saving: bool,
     #[props(default)] error: Option<String>,
-    #[props(default)] scan_gated: bool,
     on_submit: EventHandler<SecretFields>,
     on_back: EventHandler<()>,
 ) -> Element {
@@ -156,7 +155,7 @@ pub fn ImportSecretForm(
         div {
             class: "settings-form",
             "data-aeon-part": "secret-form",
-            "data-aeon-state": if scan_gated { "review-pending" } else { kind.as_str() },
+            "data-aeon-state": kind.as_str(),
             header { class: "import-source-head", "data-aeon-part": "head",
                 ImportSourceIcon { kind, size: "lg".to_string() }
                 div {
@@ -256,14 +255,6 @@ pub fn ImportSecretForm(
             p { class: "settings-row-desc",
                 "Saved encrypted on this device. It never becomes your HandCash identity or signs in to apps, and nothing moves until you choose Import."
             }
-            if scan_gated {
-                status_banner::Root { tone: status_banner::StatusTone::Warning, status: Some("review-pending".to_string()),
-                    status_banner::Copy {
-                        status_banner::Title { "Legacy sweep awaits independent crypto review" }
-                        status_banner::Body { "Read-only source scan and BRC-39/BRC-38 merge are live; sweeping awaits review sign-off." }
-                    }
-                }
-            }
             if let Some(err) = error {
                 p { class: "error", role: "alert", "{err}" }
             }
@@ -271,7 +262,7 @@ pub fn ImportSecretForm(
                 button::Root {
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary",
-                    disabled: !ready || saving || scan_gated,
+                    disabled: !ready || saving,
                     onclick: move |_| on_submit.call(submit_fields.clone()),
                     button::Label { if saving { "Saving…" } else { "Save and scan" } }
                 }
@@ -300,7 +291,6 @@ pub struct ImportBrowserItem {
 pub fn ImportItemBrowser(
     source_label: String,
     items: Vec<ImportBrowserItem>,
-    #[props(default)] sweep_gated: bool,
     on_back: EventHandler<()>,
 ) -> Element {
     let mut query = use_signal(String::new);
@@ -318,7 +308,7 @@ pub fn ImportItemBrowser(
         div {
             class: "nav-child-panel import-item-browser",
             "data-aeon-scope": "import-item-browser",
-            "data-aeon-state": if sweep_gated { "review-pending" } else { "ready" },
+            "data-aeon-state": "ready",
             div { class: "connected-panel-head",
                 h3 { "{source_label}" }
                 span { class: "settings-row-desc", "{filtered.len()} items" }
@@ -353,7 +343,6 @@ pub fn ImportItemBrowser(
                 button::Root {
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary",
-                    disabled: sweep_gated,
                     button::Label { "Import selected" }
                 }
                 button::Root {
@@ -382,7 +371,6 @@ pub struct ImportedSourceView {
 #[component]
 pub fn ImportSourceView(
     source: ImportedSourceView,
-    #[props(default)] sweep_gated: bool,
     on_open_items: EventHandler<()>,
     on_back: EventHandler<()>,
 ) -> Element {
@@ -390,7 +378,7 @@ pub fn ImportSourceView(
         div {
             class: "nav-child-panel import-source-view",
             "data-aeon-scope": "import-source",
-            "data-aeon-state": if sweep_gated { "review-pending" } else { "viewing" },
+            "data-aeon-state": "viewing",
             header { class: "import-source-head", "data-aeon-part": "head",
                 ImportSourceIcon { kind: source.kind, size: "lg".to_string() }
                 div {
@@ -408,19 +396,11 @@ pub fn ImportSourceView(
                     span { class: "wallet-detail-value", "{source.item_count}" }
                 }
             }
-            if sweep_gated {
-                status_banner::Root { tone: status_banner::StatusTone::Warning, status: Some("review-pending".to_string()),
-                    status_banner::Copy {
-                        status_banner::Title { "Legacy sweep awaits independent crypto review" }
-                        status_banner::Body { "Coins and items remain untouched on the source keys until review sign-off." }
-                    }
-                }
-            }
             div { class: "actions",
                 button::Root {
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary",
-                    disabled: sweep_gated || source.cash_sats == 0,
+                    disabled: source.cash_sats == 0,
                     button::Label { "Import coins" }
                 }
                 button::Root {

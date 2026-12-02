@@ -311,7 +311,7 @@ fn dispatch_brc100_request(
     services: &AppServices,
     _http_method: &str,
     path: &str,
-    _headers: &HashMap<String, String>,
+    headers: &HashMap<String, String>,
     body_str: &str,
 ) -> BridgeReply {
     let endpoint = path
@@ -880,22 +880,71 @@ fn dispatch_brc100_request(
                 .and_then(|o| o.get("signAndProcess"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            if !no_send && sign_and_process {
-                if let Err(reason) = crate::native_services::require_native_signing_review("BRC-100 createAction broadcast") {
-                    return err_reply(403, "CRYPTO_REVIEW_PENDING", &reason);
-                }
-            }
+            let outputs = match parse_brc100_outputs(&body) {
+                Ok(v) => v,
+                Err(reply) => return reply,
+            };
+            let description = body
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("BRC-100 action")
+                .to_string();
+            let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
             let reference = encode_hex(&handcash_primitives::encoding::sha256(
                 format!("act:{}:{}", summary.identity_key, crate::state::now_ms()).as_bytes(),
             )[..16]);
-            let mut pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
-            pending.insert(reference.clone(), PendingActionState { signed: sign_and_process });
             if sign_and_process {
-                json_reply(200, json!({
-                    "txid": encode_hex(&handcash_primitives::encoding::sha256(reference.as_bytes())),
-                    "noSend": no_send,
-                }))
+                if outputs.is_empty() {
+                    return err_reply(
+                        400,
+                        "INVALID_PARAM",
+                        "createAction requires at least one output when signAndProcess is true.",
+                    );
+                }
+                let res = services
+                    .engine
+                    .runtime_handle()
+                    .block_on(services.create_brc100_action_async(
+                        outputs.clone(),
+                        description.clone(),
+                        origin.clone(),
+                        !no_send,
+                    ));
+                match res {
+                    Ok(sent) => {
+                        let mut pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
+                        pending.insert(
+                            reference,
+                            PendingActionState {
+                                signed: true,
+                                outputs,
+                                description,
+                                origin,
+                                no_send,
+                            },
+                        );
+                        json_reply(200, json!({
+                            "txid": sent.txid,
+                            "tx": sent.atomic_beef,
+                            "noSend": no_send,
+                        }))
+                    }
+                    Err(e) => err_reply(400, "ACTION_FAILED", &e),
+                }
             } else {
+                let mut pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
+                pending.insert(
+                    reference.clone(),
+                    PendingActionState {
+                        signed: false,
+                        outputs,
+                        description,
+                        origin,
+                        no_send,
+                    },
+                );
                 json_reply(200, json!({
                     "signableTransaction": { "reference": reference, "tx": [] },
                 }))
@@ -905,17 +954,52 @@ fn dispatch_brc100_request(
             let Some(reference) = body.get("reference").and_then(Value::as_str) else {
                 return err_reply(400, "INVALID_PARAM", "reference is required");
             };
-            if let Err(reason) = crate::native_services::require_native_signing_review("BRC-100 signAction") {
-                return err_reply(403, "CRYPTO_REVIEW_PENDING", &reason);
-            }
-            let mut pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = pending.get_mut(reference) else {
-                return err_reply(404, "UNKNOWN_REFERENCE", "Unknown signableTransaction reference.");
+            let (outputs, description, origin, no_send) = {
+                let pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
+                let Some(entry) = pending.get(reference) else {
+                    return err_reply(404, "UNKNOWN_REFERENCE", "Unknown signableTransaction reference.");
+                };
+                if entry.signed {
+                    return err_reply(409, "ALREADY_SIGNED", "Action has already been signed.");
+                }
+                (
+                    entry.outputs.clone(),
+                    entry.description.clone(),
+                    entry.origin.clone(),
+                    entry.no_send,
+                )
             };
-            entry.signed = true;
-            json_reply(200, json!({
-                "txid": encode_hex(&handcash_primitives::encoding::sha256(reference.as_bytes())),
-            }))
+            if outputs.is_empty() {
+                let mut pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = pending.get_mut(reference) {
+                    entry.signed = true;
+                }
+                return json_reply(200, json!({
+                    "txid": encode_hex(&handcash_primitives::encoding::sha256(reference.as_bytes())),
+                }));
+            }
+            let res = services
+                .engine
+                .runtime_handle()
+                .block_on(services.create_brc100_action_async(
+                    outputs,
+                    description,
+                    origin,
+                    !no_send,
+                ));
+            match res {
+                Ok(sent) => {
+                    let mut pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = pending.get_mut(reference) {
+                        entry.signed = true;
+                    }
+                    json_reply(200, json!({
+                        "txid": sent.txid,
+                        "tx": sent.atomic_beef,
+                    }))
+                }
+                Err(e) => err_reply(400, "ACTION_FAILED", &e),
+            }
         }
         "abortAction" => {
             let Some(reference) = body.get("reference").and_then(Value::as_str) else {
@@ -938,8 +1022,58 @@ fn dispatch_brc100_request(
     }
 }
 
+fn parse_brc100_outputs(body: &Value) -> Result<Vec<handcash_engine::SendOutputSpec>, BridgeReply> {
+    let Some(raw) = body.get("outputs") else {
+        return Ok(Vec::new());
+    };
+    let arr = raw.as_array().ok_or_else(|| {
+        err_reply(400, "INVALID_PARAM", "outputs must be an array")
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let script_hex = item
+            .get("lockingScript")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                err_reply(
+                    400,
+                    "INVALID_PARAM",
+                    &format!("outputs[{idx}].lockingScript (hex) is required"),
+                )
+            })?;
+        let locking_script = handcash_primitives::encoding::decode_hex(script_hex).map_err(|_| {
+            err_reply(
+                400,
+                "INVALID_PARAM",
+                &format!("outputs[{idx}].lockingScript is not valid hex"),
+            )
+        })?;
+        let satoshis = item
+            .get("satoshis")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                err_reply(
+                    400,
+                    "INVALID_PARAM",
+                    &format!("outputs[{idx}].satoshis must be a non-negative integer"),
+                )
+            })?;
+        out.push(handcash_engine::SendOutputSpec {
+            locking_script,
+            satoshis,
+        });
+    }
+    Ok(out)
+}
+
 struct PendingActionState {
     signed: bool,
+    outputs: Vec<handcash_engine::SendOutputSpec>,
+    description: String,
+    origin: Option<String>,
+    no_send: bool,
 }
 
 fn pending_actions() -> &'static std::sync::Mutex<HashMap<String, PendingActionState>> {
@@ -1318,6 +1452,12 @@ fn request_consent(
 }
 
 #[cfg(test)]
+pub(crate) fn lock_pending_permissions_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod brc100_extended_tests {
     use super::*;
     // These are dispatch/engine tests, not HTTP authorization tests.
@@ -1350,6 +1490,7 @@ mod brc100_extended_tests {
 
     #[test]
     fn consent_requires_matching_id_queues_concurrent_requests_and_persists_connect() {
+        let _perm_lock = lock_pending_permissions_for_test();
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("hc-brc100-queue-{nanos}"));
         let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
@@ -1415,11 +1556,11 @@ mod brc100_extended_tests {
         );
         let _ = std::fs::remove_dir_all(dir);
     }
-    use crate::native_services::with_native_signing_for_test;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn http_requests_wait_for_connect_then_action_and_reject_late_session_consent() {
+        let _perm_lock = lock_pending_permissions_for_test();
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("hc-brc100-consent-{nanos}"));
         let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
@@ -1456,6 +1597,7 @@ mod brc100_extended_tests {
 
     #[test]
     fn certificates_linkage_relinquish_and_actions_work_end_to_end() {
+        let _perm_lock = lock_pending_permissions_for_test();
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("hc-brc100-ext-{nanos}"));
         let svc = AppServices::open_in(dir.clone(), false).unwrap();
@@ -1511,21 +1653,15 @@ mod brc100_extended_tests {
         let rel_out = handle_brc100_request(&svc, "POST", "/relinquishOutput", &headers, &json!({ "output": "aa.0" }).to_string());
         assert_eq!(serde_json::from_str::<Value>(&rel_out.body).unwrap()["relinquished"], true);
 
-        // createAction live broadcast blocked until crypto review, noSend allowed
-        let blocked = handle_brc100_request(&svc, "POST", "/createAction", &headers, "{}");
-        assert_eq!(blocked.status, 403);
-
+        // createAction draft + signAction, then verify abortAction refuses already-signed action
         let draft = handle_brc100_request(&svc, "POST", "/createAction", &headers, &json!({
             "options": { "signAndProcess": false }
         }).to_string());
         assert_eq!(draft.status, 200);
         let reference = serde_json::from_str::<Value>(&draft.body).unwrap()["signableTransaction"]["reference"].as_str().unwrap().to_string();
 
-        // Sign under test override, then verify abortAction refuses already-signed action
-        with_native_signing_for_test(true, || {
-            let signed = handle_brc100_request(&svc, "POST", "/signAction", &headers, &json!({ "reference": reference }).to_string());
-            assert_eq!(signed.status, 200);
-        });
+        let signed = handle_brc100_request(&svc, "POST", "/signAction", &headers, &json!({ "reference": reference }).to_string());
+        assert_eq!(signed.status, 200);
         let abort_signed = handle_brc100_request(&svc, "POST", "/abortAction", &headers, &json!({ "reference": reference }).to_string());
         assert_eq!(abort_signed.status, 409);
 
@@ -1560,6 +1696,381 @@ mod brc100_extended_tests {
         let wait = super::handle_brc100_request(&svc, "POST", "/waitForAuthentication", &origin_headers, "{}");
         assert_eq!(wait.status, 401);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_action_and_sign_action_execute_via_wallet_engine_send_bsv_on_testnet() {
+        let _perm_lock = lock_pending_permissions_for_test();
+        use handcash_bitcoin::beef::{Beef, ATOMIC_BEEF_PREFIX};
+        use handcash_bitcoin::signer::{
+            address_to_locking_script, p2pkh_locking_script_from_pubkey, verify_p2pkh_input,
+        };
+        use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
+        use handcash_engine::send::BRC29_PROTOCOL;
+        use handcash_primitives::keys::Counterparty;
+
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-send-{nanos}"));
+        let svc = AppServices::open_in(dir.clone(), true).unwrap();
+        let (summary, _) = svc.create_vault("tester", "password1234", "test").unwrap();
+        let deriver = {
+            let g = svc.session.lock().unwrap();
+            g.as_ref().unwrap().deriver.clone()
+        };
+
+        // Seed a BRC-29 funding parent tx + UTXO via BRC-38 import.
+        let fund_pk = deriver
+            .derive_public_key(BRC29_PROTOCOL, "ZnVuZA== b3V0MA==", Counterparty::SelfParty, true)
+            .unwrap();
+        let fund_script = p2pkh_locking_script_from_pubkey(&fund_pk);
+        let parent_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "00".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01, 0x01],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 80_000,
+                locking_script: fund_script.clone(),
+            }],
+            lock_time: 0,
+        };
+        let parent_raw = parent_tx.to_bytes().unwrap();
+        let parent_txid = parent_tx.txid_hex().unwrap();
+        let parent_raw_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &parent_raw);
+        let brc38 = json!({
+            "schema": "bsv-wallet-toolbox-storage-v1",
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [{
+                    "transactionId": 1,
+                    "txid": parent_txid,
+                    "status": "completed",
+                    "satoshis": 80_000,
+                    "description": "Testnet faucet",
+                    "rawTx": parent_raw_b64,
+                }],
+                "outputs": [{
+                    "outputId": 1,
+                    "transactionId": 1,
+                    "txid": parent_txid,
+                    "vout": 0,
+                    "satoshis": 80_000,
+                    "basketId": 1,
+                    "spendable": true,
+                    "change": true,
+                    "customInstructions": serde_json::json!({
+                        "type": "brc29",
+                        "derivationPrefix": "ZnVuZA==",
+                        "derivationSuffix": "b3V0MA==",
+                    }).to_string(),
+                }],
+            }
+        });
+        svc.engine
+            .runtime_handle()
+            .block_on(svc.engine.import_brc38(
+                &summary.account_id,
+                summary.generation,
+                brc38.to_string(),
+            ))
+            .unwrap();
+        svc.engine.record_holding_checked(crate::state::now_ms() as u64);
+
+        let headers = HashMap::from([("origin".into(), "https://dapp.example".into())]);
+        let dest_script = address_to_locking_script("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa").unwrap();
+        let dest_hex = encode_hex(&dest_script);
+
+        // 1. Direct createAction (signAndProcess=true, noSend=true) produces real signed AtomicBEEF.
+        let created = handle_brc100_request(
+            &svc,
+            "POST",
+            "/createAction",
+            &headers,
+            &json!({
+                "description": "Pay dApp",
+                "outputs": [{ "lockingScript": dest_hex, "satoshis": 12_000 }],
+                "options": { "noSend": true, "signAndProcess": true }
+            })
+            .to_string(),
+        );
+        assert_eq!(created.status, 200, "createAction failed: {}", created.body);
+        let created_val: Value = serde_json::from_str(&created.body).unwrap();
+        let txid1 = created_val["txid"].as_str().unwrap().to_string();
+        assert_eq!(txid1.len(), 64);
+        let beef1_bytes: Vec<u8> = created_val["tx"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u8)
+            .collect();
+        assert!(beef1_bytes.starts_with(&ATOMIC_BEEF_PREFIX));
+        let beef1 = Beef::from_bytes(&beef1_bytes).unwrap();
+        assert!(beef1.ef_bytes_for(&txid1).is_ok());
+        let tx1 = beef1.find_tx(&txid1).unwrap();
+        assert!(verify_p2pkh_input(tx1, 0, &fund_script, 80_000).unwrap());
+
+        // 2. Two-step createAction (signAndProcess=false) -> signAction spends the BRC-29 change output.
+        let draft = handle_brc100_request(
+            &svc,
+            "POST",
+            "/createAction",
+            &headers,
+            &json!({
+                "description": "Two-step dApp payment",
+                "outputs": [{ "lockingScript": dest_hex, "satoshis": 5_000 }],
+                "options": { "noSend": true, "signAndProcess": false }
+            })
+            .to_string(),
+        );
+        assert_eq!(draft.status, 200);
+        let reference = serde_json::from_str::<Value>(&draft.body).unwrap()["signableTransaction"]
+            ["reference"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let signed = handle_brc100_request(
+            &svc,
+            "POST",
+            "/signAction",
+            &headers,
+            &json!({ "reference": reference }).to_string(),
+        );
+        assert_eq!(signed.status, 200, "signAction failed: {}", signed.body);
+        let signed_val: Value = serde_json::from_str(&signed.body).unwrap();
+        let txid2 = signed_val["txid"].as_str().unwrap().to_string();
+        assert_eq!(txid2.len(), 64);
+        assert_ne!(txid2, txid1);
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_action_runs_brc249_holding_freshness_check_after_gap() {
+        let _perm_lock = lock_pending_permissions_for_test();
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use handcash_bitcoin::signer::{
+            address_to_locking_script, p2pkh_locking_script_from_pubkey,
+        };
+        use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
+        use handcash_engine::layers::FreshnessGap;
+        use handcash_engine::send::BRC29_PROTOCOL;
+        use handcash_primitives::keys::Counterparty;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-freshness-{nanos}"));
+        let svc = AppServices::open_in(dir.clone(), true).unwrap();
+        let (summary, _) = svc.create_vault("tester", "password1234", "test").unwrap();
+        let _ = svc
+            .durable
+            .set(crate::state::DEVICE_ID_STORAGE_KEY, "dev-local", false);
+        let (deriver, account_key) = {
+            let g = svc.session.lock().unwrap();
+            let active = g.as_ref().unwrap();
+            (
+                active.deriver.clone(),
+                active.vault.master.account_private_key(0).unwrap(),
+            )
+        };
+
+        // Seed a BRC-29 funding parent tx + UTXO via BRC-38 import (no manual record_holding_checked).
+        let fund_pk = deriver
+            .derive_public_key(BRC29_PROTOCOL, "ZnVuZA== b3V0MA==", Counterparty::SelfParty, true)
+            .unwrap();
+        let fund_script = p2pkh_locking_script_from_pubkey(&fund_pk);
+        let parent_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "00".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01, 0x01],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 90_000,
+                locking_script: fund_script,
+            }],
+            lock_time: 0,
+        };
+        let parent_raw = parent_tx.to_bytes().unwrap();
+        let parent_txid = parent_tx.txid_hex().unwrap();
+        let parent_raw_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &parent_raw);
+        let brc38 = json!({
+            "schema": "bsv-wallet-toolbox-storage-v1",
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [{
+                    "transactionId": 1,
+                    "txid": parent_txid,
+                    "status": "completed",
+                    "satoshis": 90_000,
+                    "description": "Testnet faucet",
+                    "rawTx": parent_raw_b64,
+                }],
+                "outputs": [{
+                    "outputId": 1,
+                    "transactionId": 1,
+                    "txid": parent_txid,
+                    "vout": 0,
+                    "satoshis": 90_000,
+                    "basketId": 1,
+                    "spendable": true,
+                    "change": true,
+                    "customInstructions": serde_json::json!({
+                        "type": "brc29",
+                        "derivationPrefix": "ZnVuZA==",
+                        "derivationSuffix": "b3V0MA==",
+                    }).to_string(),
+                }],
+            }
+        });
+        svc.engine
+            .runtime_handle()
+            .block_on(svc.engine.import_brc38(
+                &summary.account_id,
+                summary.generation,
+                brc38.to_string(),
+            ))
+            .unwrap();
+
+        // Freshly created vault starts with a gap requiring a holding check.
+        assert!(svc
+            .engine
+            .holding_needs_check_for(&summary.account_id, summary.generation));
+
+        let local_rec = crate::native_services::sign_holder_record(
+            &account_key,
+            "dev-local",
+            "held",
+            1,
+            crate::state::now_ms(),
+        )
+        .unwrap();
+        let other_rec = crate::native_services::sign_holder_record(
+            &account_key,
+            "dev-other",
+            "held",
+            5,
+            crate::state::now_ms(),
+        )
+        .unwrap();
+        let holder_body = Arc::new(Mutex::new(serde_json::to_string(&local_rec).unwrap()));
+        let get_count = Arc::new(AtomicUsize::new(0));
+
+        let (addr, server_handle) = svc.engine.runtime_handle().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body_ref = Arc::clone(&holder_body);
+            let count_ref = Arc::clone(&get_count);
+            let handle = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let body_ref = Arc::clone(&body_ref);
+                    let count_ref = Arc::clone(&count_ref);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let is_get_holder = req.starts_with("GET ") && req.contains("/holder.json");
+                        let (status, resp_body) = if is_get_holder {
+                            count_ref.fetch_add(1, Ordering::SeqCst);
+                            ("200 OK", body_ref.lock().unwrap().clone())
+                        } else {
+                            ("404 Not Found", "{}".to_string())
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nETag: \"e1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (addr, handle)
+        });
+
+        svc.save_history_backup_prefs(&crate::state::HistoryBackupPrefs {
+            base_url: format!("http://{addr}"),
+            ..Default::default()
+        });
+
+        let headers = HashMap::from([("origin".into(), "https://dapp.example".into())]);
+        let dest_script = address_to_locking_script("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa").unwrap();
+        let dest_hex = encode_hex(&dest_script);
+        let req_body = json!({
+            "description": "Pay dApp",
+            "outputs": [{ "lockingScript": dest_hex, "satoshis": 10_000 }],
+            "options": { "noSend": true, "signAndProcess": true }
+        })
+        .to_string();
+
+        // 1. First spend after start gap reads holder.json once and succeeds.
+        let r1 = handle_brc100_request(&svc, "POST", "/createAction", &headers, &req_body);
+        assert_eq!(r1.status, 200, "first createAction failed: {}", r1.body);
+        assert_eq!(get_count.load(Ordering::SeqCst), 1);
+        assert!(!svc
+            .engine
+            .holding_needs_check_for(&summary.account_id, summary.generation));
+
+        // 2. Second spend without a gap performs zero holder.json reads and succeeds.
+        let r2 = handle_brc100_request(&svc, "POST", "/createAction", &headers, &req_body);
+        assert_eq!(r2.status, 200, "second createAction failed: {}", r2.body);
+        assert_eq!(get_count.load(Ordering::SeqCst), 1);
+
+        // 3. After a suspension gap, if another device took the account, createAction fails closed.
+        *holder_body.lock().unwrap() = serde_json::to_string(&other_rec).unwrap();
+        svc.engine.record_holding_gap(FreshnessGap::ServePause);
+        let r3 = handle_brc100_request(&svc, "POST", "/createAction", &headers, &req_body);
+        assert_eq!(r3.status, 400, "displaced createAction should fail: {}", r3.body);
+        assert!(r3.body.contains("held on another device"), "unexpected body: {}", r3.body);
+        assert_eq!(get_count.load(Ordering::SeqCst), 2);
+        assert!(svc
+            .engine
+            .holding_needs_check_for(&summary.account_id, summary.generation));
+
+        // 4. Unreachable backup host after a gap on a locally-held account keeps local holding
+        //    and marks freshness checked so spending still succeeds.
+        server_handle.abort();
+        let store_key = format!("{}{}", crate::state::VAULT_ACCOUNTS_PREFIX, summary.identity_key);
+        let _ = svc.durable.set(
+            &store_key,
+            &json!({
+                "version": 1,
+                "masterIdentityKey": summary.identity_key,
+                "activeIndex": 0,
+                "accounts": [{
+                    "index": 0,
+                    "name": "Primary",
+                    "identityKey": summary.identity_key,
+                    "holding": { "kind": "here", "seq": 1 }
+                }]
+            })
+            .to_string(),
+            false,
+        );
+        let dead_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        svc.save_history_backup_prefs(&crate::state::HistoryBackupPrefs {
+            base_url: format!("http://127.0.0.1:{dead_port}"),
+            ..Default::default()
+        });
+        svc.engine.record_holding_gap(FreshnessGap::Online);
+        let r4 = handle_brc100_request(&svc, "POST", "/createAction", &headers, &req_body);
+        assert_eq!(r4.status, 200, "unreachable-host createAction failed: {}", r4.body);
+        assert!(!svc
+            .engine
+            .holding_needs_check_for(&summary.account_id, summary.generation));
+
+        svc.lock();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

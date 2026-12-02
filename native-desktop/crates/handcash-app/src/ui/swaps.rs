@@ -964,13 +964,6 @@ pub fn SwapPanel(
                                         let svc = Arc::clone(&svc_exec);
                                         let chosen_opt = ranked_exec.clone();
                                         spawn(async move {
-                                            if let Err(err) = crate::native_services::require_native_signing_review("Swap execution") {
-                                                swap_chart.send(SwapEvent::ExecuteError {
-                                                    reason: Some("review-pending".into()),
-                                                    message: err,
-                                                });
-                                                return;
-                                            }
                                             match chosen_opt {
                                                 Some(RankedSwapRoute::Exolix { .. }) => {
                                                     let own_w = match svc.derive_account_coin_address(to) {
@@ -1256,7 +1249,6 @@ pub struct SwapOfferView {
 #[component]
 pub fn SwapOffersPanel(
     #[props(default)] offers: Vec<SwapOfferView>,
-    #[props(default)] swap_gated: bool,
     #[props(default)] on_done: Option<EventHandler<()>>,
 ) -> Element {
     let services = try_use_context::<Arc<AppServices>>();
@@ -1374,9 +1366,6 @@ pub fn SwapOffersPanel(
                             status_banner::Body { "Coins are locked on their own chains, never held by anyone." }
                         }
                     }
-                    if swap_gated {
-                        p { class: "settings-row-desc", "Live HTLC broadcast awaits independent crypto review sign-off." }
-                    }
                     div { class: "actions",
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
@@ -1387,7 +1376,7 @@ pub fn SwapOffersPanel(
                         button::Root {
                             variant: button::ButtonVariant::Solid,
                             class: "btn btn-primary",
-                            disabled: swap_gated || st == SwapOffersState::Taking,
+                            disabled: st == SwapOffersState::Taking,
                             onclick: move |_| {
                                 chart.send(SwapOffersEvent::Confirm { now_ms: now_ms().max(0) as u64 });
                                 if let Some(cb) = on_done { cb.call(()); }

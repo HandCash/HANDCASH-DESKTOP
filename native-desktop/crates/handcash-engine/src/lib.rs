@@ -11,7 +11,9 @@ pub mod background;
 pub mod contract;
 pub mod collectables;
 pub mod collectable_send_run;
+pub mod domain_parity;
 pub mod engine;
+pub mod kernel_fates;
 pub mod layers;
 pub mod projector;
 pub mod scheduler;
@@ -24,7 +26,10 @@ pub use engine::{
 };
 pub use projector::{DirtySlices, EngineViewPatch, ViewProjector};
 pub use scheduler::{Lane, WorkScheduler};
-pub use send::{CoinSelection, SendBsvRequest, SendBsvResult, SendOutputSpec};
+pub use send::{
+    BurnCollectablesRequest, CoinSelection, SendBsvRequest, SendBsvResult, SendOutputSpec,
+    TransferCollectablesRequest,
+};
 pub use spend_pipeline::{
     DraftPlan, HydratedPlan, SignedTx, SpendInput, SpendPipelineError, VerifiedPlan,
 };

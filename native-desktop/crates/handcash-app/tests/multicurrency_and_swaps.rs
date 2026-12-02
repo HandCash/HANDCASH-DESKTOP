@@ -209,7 +209,7 @@ fn swap_panel_offers_and_detail_ssr_and_durable_records_roundtrip() {
                     nav_child,
                     toast,
                 }
-                SwapOffersPanel { swap_gated: false }
+                SwapOffersPanel {}
                 SwapDetailPanel { view: Some(detail) }
             }
         }

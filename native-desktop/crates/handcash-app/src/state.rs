@@ -625,8 +625,25 @@ impl<'a> IssuerDisplayContext<'a> {
     }
 }
 
-/// Per-activity display metadata for the 4 corner subscripts and subject artwork
-/// in `HistoryIconCluster` (action mark, app/profile badge, verify/pending mark, batch count).
+/// One NFT or token asset moved by an activity transaction (shown in `PaymentDetailsPanel` breakdown).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActivityAssetDetail {
+    pub name: String,
+    pub outpoint: Option<String>,
+    pub origin: Option<String>,
+    pub image: Option<String>,
+    pub app: Option<String>,
+    pub is_token: bool,
+    pub token_id: Option<String>,
+    pub token_symbol: Option<String>,
+    pub token_amount_display: Option<String>,
+    pub proven: bool,
+    pub role: Option<String>,
+}
+
+/// Per-activity display metadata for the 4 corner subscripts, subject artwork,
+/// token amounts, and rich detail context in `HistoryIconCluster`, `ActivityFeed`,
+/// and `PaymentDetailsPanel`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ActivityDisplayMeta {
     pub method: Option<String>,
@@ -634,11 +651,20 @@ pub struct ActivityDisplayMeta {
     pub sender_avatar: Option<String>,
     pub is_item: bool,
     pub is_token: bool,
+    pub item_name: Option<String>,
+    pub item_app: Option<String>,
     pub item_outpoint: Option<String>,
+    pub item_origin: Option<String>,
     pub item_image: Option<String>,
     pub item_proven: bool,
+    pub token_id: Option<String>,
+    pub token_symbol: Option<String>,
+    pub token_amount_display: Option<String>,
+    pub note: Option<String>,
+    pub failure_reason: Option<String>,
     pub batch_count: u32,
     pub stack_images: Vec<String>,
+    pub assets: Vec<ActivityAssetDetail>,
 }
 
 #[derive(Clone, Debug, Default, Eq)]
@@ -652,6 +678,7 @@ pub struct WalletSnapshot {
     pub activity: Arc<Vec<ActivityRow>>,
     pub activity_meta: Arc<HashMap<String, ActivityDisplayMeta>>,
     pub activity_total: u64,
+    pub activity_next_cursor: Option<(i64, String)>,
     pub own_profile: Option<AccountProfileView>,
     pub bridge_online: bool,
     pub bridge_http_url: String,
@@ -666,6 +693,7 @@ impl PartialEq for WalletSnapshot {
             && self.items_total == other.items_total
             && self.held_coins == other.held_coins
             && self.activity_total == other.activity_total
+            && self.activity_next_cursor == other.activity_next_cursor
             && self.own_profile == other.own_profile
             && self.bridge_online == other.bridge_online
             && self.bridge_http_url == other.bridge_http_url
@@ -1014,6 +1042,59 @@ pub fn apply_inscription_resolutions(
     }
 }
 
+fn detect_raw_image_mime(bytes: &[u8], mime_hint: Option<&str>) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg")) {
+            return Some("image/svg+xml");
+        }
+    }
+    if let Some(hint) = mime_hint {
+        match hint.trim().to_ascii_lowercase().as_str() {
+            "image/png" => return Some("image/png"),
+            "image/jpeg" | "image/jpg" => return Some("image/jpeg"),
+            "image/gif" => return Some("image/gif"),
+            "image/webp" => return Some("image/webp"),
+            "image/svg+xml" => return Some("image/svg+xml"),
+            "image/avif" => return Some("image/avif"),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Decode an engine `art_blob_hash` blob into a bounded `data:image/*;base64,...` URI.
+/// Accepts both full locking scripts carrying an `ord` envelope and raw image bytes
+/// persisted by `mark_item_proven_brc150`.
+fn decode_engine_art_blob(bytes: &[u8], mime_hint: Option<&str>) -> Option<String> {
+    if let Some(ord) = parse_ord_envelope(bytes) {
+        let ct = ord.content_type.to_ascii_lowercase();
+        if ct.starts_with("image/") && !ord.body.is_empty() && ord.body.len() <= 262_144 {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&ord.body);
+            return Some(format!("data:{};base64,{b64}", ord.content_type));
+        }
+        return None;
+    }
+    if bytes.is_empty() || bytes.len() > 262_144 {
+        return None;
+    }
+    let mime = detect_raw_image_mime(bytes, mime_hint)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some(format!("data:{mime};base64,{b64}"))
+}
+
 /// Fill `item_art` (keyed by outpoint) for items missing art from the shared
 /// `handcash.itemArt.v1` cache (`{ originKey: { mime, b64 } }`), checking derivative
 /// `media_origin`, `origin_outpoint`, and `outpoint`. Only `image/*` entries.
@@ -1110,6 +1191,236 @@ fn fill_item_art_remote_with_meta(
             continue;
         }
         item_art.insert(item.outpoint.clone(), format!("{base}/content/{origin}"));
+    }
+}
+
+/// Format an integer token amount string with `dec` decimals and optional symbol
+/// (e.g. `"100000"`, `dec=2`, `Some("REF")` -> `"1,000 REF"`).
+pub fn format_token_amount_str(raw_amt: &str, dec: u32, symbol: Option<&str>) -> String {
+    let digits: String = raw_amt.trim().chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return symbol.map(ToString::to_string).unwrap_or_default();
+    }
+    let d = dec as usize;
+    let (int_part, frac_part) = if d == 0 {
+        (digits.trim_start_matches('0').to_string(), String::new())
+    } else if digits.len() <= d {
+        let padded = format!("{}{digits}", "0".repeat(d - digits.len()));
+        ("0".to_string(), padded.trim_end_matches('0').to_string())
+    } else {
+        let split = digits.len() - d;
+        (
+            digits[..split].trim_start_matches('0').to_string(),
+            digits[split..].trim_end_matches('0').to_string(),
+        )
+    };
+    let int_clean = if int_part.is_empty() { "0" } else { int_part.as_str() };
+    // Add thousands commas to integer part.
+    let mut grouped = String::with_capacity(int_clean.len() + int_clean.len() / 3);
+    let rem = int_clean.len() % 3;
+    for (i, ch) in int_clean.chars().enumerate() {
+        if i > 0 && (i == rem || (i > rem && (i - rem) % 3 == 0)) {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    let num = if frac_part.is_empty() {
+        grouped
+    } else {
+        format!("{grouped}.{frac_part}")
+    };
+    match symbol.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sym) => format!("{num} {sym}"),
+        None => num,
+    }
+}
+
+/// Build a GorillaPool `/content/{origin}` URL for a valid `txid_vout` / `txid.vout` outpoint.
+pub fn content_url_for_origin(chain: &str, raw_origin: &str) -> Option<String> {
+    let origin = origin_art_key(raw_origin);
+    let (txid, vout) = origin.rsplit_once('_')?;
+    if txid.len() != 64
+        || !txid.bytes().all(|b| b.is_ascii_hexdigit())
+        || vout.is_empty()
+        || !vout.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let base = if chain == "main" {
+        "https://ordinals.gorillapool.io"
+    } else {
+        "https://testnet.ordinals.gorillapool.io"
+    };
+    Some(format!("{base}/content/{origin}"))
+}
+
+/// Look up cached inscription resolution (`origin`, `name`, `app`, `media_origin`)
+/// from `handcash.inscriptionResolution.v1` by outpoint or origin (normalizing `.` / `_`).
+fn lookup_inscription_meta(
+    cache: Option<&serde_json::Map<String, Value>>,
+    outpoint: Option<&str>,
+    origin: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    let Some(cache) = cache else {
+        return (None, None, None, None);
+    };
+    let mut keys: Vec<String> = Vec::with_capacity(6);
+    for raw in [outpoint, origin].into_iter().flatten() {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        keys.push(t.to_string());
+        keys.push(t.to_ascii_lowercase().replace('_', "."));
+        keys.push(origin_art_key(t));
+    }
+    let Some(rec) = keys
+        .iter()
+        .find_map(|k| cache.get(k.as_str()).and_then(Value::as_object))
+    else {
+        return (None, None, None, None);
+    };
+    let rec_origin = rec
+        .get("origin")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let rec_name = rec
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("collectable"))
+        .map(ToString::to_string);
+    let rec_app = rec
+        .get("app")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let rec_media = rec
+        .get("content")
+        .or_else(|| rec.get("mediaOrigin"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    (rec_origin, rec_name, rec_app, rec_media)
+}
+
+/// Resolve an activity item/token image across explicit URL, local snapshot art map,
+/// in-memory art cache, durable `handcash.itemArt.v1`, and GorillaPool `/content/{origin}`.
+fn resolve_activity_image(
+    explicit: Option<&str>,
+    candidate_keys: &[Option<&str>],
+    art_by_key: &HashMap<String, String>,
+    mem_art: Option<&HashMap<String, Option<String>>>,
+    durable_art: Option<&serde_json::Map<String, Value>>,
+    chain: &str,
+) -> Option<String> {
+    if let Some(url) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(url.to_string());
+    }
+    let norm_keys: Vec<String> = candidate_keys
+        .iter()
+        .filter_map(|k| *k)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(origin_art_key)
+        .collect();
+    // 1. Local snapshot art map (already includes engine blob data URIs).
+    for k in &norm_keys {
+        if let Some(uri) = art_by_key.get(k) {
+            return Some(uri.clone());
+        }
+    }
+    // 2. Session memory art cache.
+    if let Some(mem) = mem_art {
+        for k in &norm_keys {
+            if let Some(Some(uri)) = mem.get(k) {
+                return Some(uri.clone());
+            }
+        }
+    }
+    // 3. Durable `handcash.itemArt.v1` cache.
+    if let Some(cache) = durable_art {
+        for k in &norm_keys {
+            if let Some(entry) = cache.get(k) {
+                let mime = entry.get("mime").and_then(Value::as_str).unwrap_or_default();
+                let b64 = entry.get("b64").and_then(Value::as_str).unwrap_or_default();
+                if mime.to_ascii_lowercase().starts_with("image/") && !b64.is_empty() {
+                    return Some(format!("data:{mime};base64,{b64}"));
+                }
+            }
+        }
+    }
+    // 4. Remote GorillaPool `/content/{origin}` fallback.
+    for k in &norm_keys {
+        if let Some(url) = content_url_for_origin(chain, k) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn is_generic_activity_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let low = t.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "tx" | "payment" | "collectable" | "sent bsv" | "received bsv"
+            | "wallet action" | "import 1sat ordinal" | "sent collectable" | "received collectable"
+    ) || low.starts_with("migrate ordinal ")
+        || (low.starts_with("migrate ") && low.contains(" ordinal"))
+}
+
+/// Mirror TS `activityRecords.ts` `seriesOf` + `pluralOf`: if all named collectables
+/// in a batch share a series prefix (e.g. `"Pixel Fox #1"`, `"Pixel Fox #2"`), return
+/// the pluralized series name (`"Pixel Foxes"`).
+fn series_batch_label(names: &[String]) -> Option<String> {
+    let mut shared: Option<String> = None;
+    for raw in names {
+        let t = raw.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("collectable") {
+            return None;
+        }
+        // Strip trailing edition marker: `#123`, ` 12`, `_003`, `-4`.
+        let mut end = t.len();
+        let bytes = t.as_bytes();
+        while end > 0 && (bytes[end - 1].is_ascii_digit() || bytes[end - 1] == b',') {
+            end -= 1;
+        }
+        if end < t.len() {
+            if end > 0 && bytes[end - 1] == b'#' {
+                end -= 1;
+            }
+            while end > 0 && matches!(bytes[end - 1], b' ' | b'.' | b'_' | b'-') {
+                end -= 1;
+            }
+        }
+        let series = t[..end].trim();
+        if series.is_empty() {
+            return None;
+        }
+        match &shared {
+            None => shared = Some(series.to_string()),
+            Some(prev) if prev.eq_ignore_ascii_case(series) => {}
+            Some(_) => return None,
+        }
+    }
+    let s = shared?;
+    let low = s.to_ascii_lowercase();
+    if low.ends_with('s') {
+        Some(s)
+    } else if low.ends_with('x') || low.ends_with('z') || low.ends_with("ch") || low.ends_with("sh") {
+        Some(format!("{s}es"))
+    } else if low.ends_with('y') && s.len() >= 2 && !matches!(low.as_bytes()[low.len() - 2], b'a' | b'e' | b'i' | b'o' | b'u') {
+        Some(format!("{}ies", &s[..s.len() - 1]))
+    } else {
+        Some(format!("{s}s"))
     }
 }
 
@@ -1399,6 +1710,8 @@ pub struct AppServices {
     toolbox_item_cache: Mutex<HashMap<(String, Option<String>), CachedToolboxItem>>,
     /// In-memory session cache of engine-store art blobs (`art_blob_hash -> Option<data_uri>`).
     engine_blob_art_cache: Mutex<HashMap<String, Option<String>>>,
+    /// Number of 100-row activity pages loaded per account (incremented by `load_more_activity`).
+    activity_pages_loaded: Mutex<HashMap<String, usize>>,
     /// Origins currently being fetched in the background so we never storm indexers.
     item_art_inflight: Mutex<HashSet<String>>,
     /// Origins already queried against GorillaPool `/api/txos/outpoints` this session.
@@ -1507,6 +1820,7 @@ impl AppServices {
             item_art_mem: Mutex::new(HashMap::new()),
             toolbox_item_cache: Mutex::new(HashMap::new()),
             engine_blob_art_cache: Mutex::new(HashMap::new()),
+            activity_pages_loaded: Mutex::new(HashMap::new()),
             item_art_inflight: Mutex::new(HashSet::new()),
             meta_backfill_asked: Mutex::new(HashSet::new()),
             viewed_cloud_snapshots: Mutex::new(HashMap::new()),
@@ -3487,49 +3801,47 @@ impl AppServices {
                 let Some(ref hash) = item.art_blob_hash else {
                     continue;
                 };
-                if let Ok(cache) = self.engine_blob_art_cache.lock() {
-                    if let Some(cached) = cache.get(hash) {
-                        if let Some(uri) = cached {
-                            item_art.insert(item.outpoint.clone(), uri.clone());
-                        }
-                        continue;
-                    }
-                }
-                let resolved = rt
-                    .block_on(self.engine.read_blob(
-                        &summary.account_id,
-                        summary.generation,
-                        hash.clone(),
-                    ))
-                    .ok()
-                    .flatten()
-                    .and_then(|script_bytes| parse_ord_envelope(&script_bytes))
-                    .and_then(|ord| {
-                        let ct = ord.content_type.to_ascii_lowercase();
-                        if ct.starts_with("image/") && !ord.body.is_empty() && ord.body.len() <= 262_144 {
-                            let b64 = base64::engine::general_purpose::STANDARD.encode(&ord.body);
-                            Some(format!("data:{};base64,{b64}", ord.content_type))
-                        } else {
-                            None
-                        }
-                    });
-                if let Ok(mut cache) = self.engine_blob_art_cache.lock() {
-                    cache.insert(hash.clone(), resolved.clone());
-                }
-                if let Some(uri) = resolved {
+                if let Some(uri) = self.resolve_blob_art_cached(
+                    &summary.account_id,
+                    summary.generation,
+                    hash,
+                    Some(item.mime.as_str()),
+                ) {
                     item_art.insert(item.outpoint.clone(), uri);
                 }
             }
             snap.item_art = Arc::new(item_art);
-            if let Ok(activity) = rt.block_on(self.engine.read_activity_page(
-                &summary.account_id,
-                summary.generation,
-                None,
-                100,
-            )) {
-                snap.activity = Arc::new(activity.rows);
-                snap.activity_total = activity.total;
+            let pages_to_load = self
+                .activity_pages_loaded
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&summary.account_id).copied())
+                .unwrap_or(1)
+                .clamp(1, 20);
+            let mut all_activity = Vec::new();
+            let mut cursor: Option<(i64, String)> = None;
+            let mut total_activity = 0u64;
+            for _ in 0..pages_to_load {
+                match rt.block_on(self.engine.read_activity_page(
+                    &summary.account_id,
+                    summary.generation,
+                    cursor.clone(),
+                    100,
+                )) {
+                    Ok(page) => {
+                        total_activity = page.total;
+                        all_activity.extend(page.rows);
+                        cursor = page.next_cursor;
+                        if cursor.is_none() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
             }
+            snap.activity = Arc::new(all_activity);
+            snap.activity_total = total_activity;
+            snap.activity_next_cursor = cursor;
         }
 
         // 2b. Upgrade item authenticity & verified origins from local BRC-150 proven cache,
@@ -3583,7 +3895,9 @@ impl AppServices {
 
         // 3. Proven collectables already applied in step 2b before art lookup.
 
-        // 4. Merge rich appActivity entries from durable store (`handcash.brc100.appActivity:*`).
+        // 4. Merge rich appActivity entries from durable store (`handcash.brc100.appActivity:*`)
+        //    and enrich all loaded ledger rows (including older history items & BSV-21 tokens)
+        //    from SQLite `utxos`/`items` + inscription/art caches.
         snap.own_profile =
             self.account_profile_for(&summary.chain, summary.account_index, &summary.identity_key);
         self.merge_durable_app_activity(
@@ -3593,6 +3907,16 @@ impl AppServices {
             &snap.items,
             &snap.item_art,
         );
+        if engine_has_state {
+            self.enrich_activity_from_ledger_assets(
+                &summary,
+                Arc::make_mut(&mut snap.activity).as_mut_slice(),
+                Arc::make_mut(&mut snap.activity_meta),
+                &snap.items,
+                &snap.item_meta,
+                &snap.item_art,
+            );
+        }
         snap.activity_total = snap.activity_total.max(snap.activity.len() as u64);
 
         // 5. Hydrate displayed balance from account-scoped `lastTrusted` durable cache ONLY when
@@ -4718,6 +5042,18 @@ impl AppServices {
             return;
         };
 
+        let res_cache_val = self
+            .durable
+            .get(INSCRIPTION_RESOLUTION_KEY)
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        let res_cache = res_cache_val.as_ref().and_then(Value::as_object);
+        let art_cache_val = self
+            .durable
+            .get(ITEM_ART_CACHE_KEY)
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        let art_cache = art_cache_val.as_ref().and_then(Value::as_object);
+        let mem_art_guard = self.item_art_mem.lock().ok();
+
         let mut by_txid: HashMap<String, usize> = HashMap::new();
         for (idx, r) in rows.iter().enumerate() {
             if let Some(ref tx) = r.txid {
@@ -4725,16 +5061,22 @@ impl AppServices {
             }
         }
         let mut proven_outpoints: HashSet<String> = HashSet::new();
-        let mut art_by_origin: HashMap<String, String> = HashMap::new();
+        let mut art_by_key: HashMap<String, String> = HashMap::new();
+        let mut item_name_by_key: HashMap<String, String> = HashMap::new();
         for item in items {
-            if item.authenticity_status == "brc150" {
-                proven_outpoints.insert(item.outpoint.to_ascii_lowercase());
-                proven_outpoints.insert(item.origin_outpoint.to_ascii_lowercase());
+            let op_us = origin_art_key(&item.outpoint);
+            let orig_us = origin_art_key(&item.origin_outpoint);
+            if item.authenticity_status == "brc150" || item.authenticity_status == "proven_brc150" {
+                proven_outpoints.insert(op_us.clone());
+                proven_outpoints.insert(orig_us.clone());
             }
             if let Some(uri) = item_art.get(&item.outpoint) {
-                art_by_origin
-                    .entry(item.origin_outpoint.to_ascii_lowercase())
-                    .or_insert_with(|| uri.clone());
+                art_by_key.entry(op_us.clone()).or_insert_with(|| uri.clone());
+                art_by_key.entry(orig_us.clone()).or_insert_with(|| uri.clone());
+            }
+            if !item.name.trim().is_empty() {
+                item_name_by_key.entry(op_us).or_insert_with(|| item.name.clone());
+                item_name_by_key.entry(orig_us).or_insert_with(|| item.name.clone());
             }
         }
         let mut peer_cache: HashMap<String, Option<AccountProfileView>> = HashMap::new();
@@ -4787,6 +5129,7 @@ impl AppServices {
                 .get("friendLabel")
                 .or_else(|| entry.get("counterparty"))
                 .or_else(|| entry.get("recipient"))
+                .or_else(|| entry.get("retry").and_then(|r| r.get("friendLabel").or_else(|| r.get("toAddress"))))
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(ToString::to_string);
@@ -4803,26 +5146,107 @@ impl AppServices {
                     .or_insert_with(|| self.identity_profile_for(&summary.chain, ik))
                     .clone()
             });
+            let note = entry
+                .get("note")
+                .or_else(|| entry.get("description"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let failure_reason = entry
+                .get("failureReason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
 
             let item_obj = entry.get("item").and_then(Value::as_object);
             let is_item = item_obj.is_some();
-            let is_token = item_obj
-                .and_then(|o| o.get("isToken").and_then(Value::as_bool))
-                .unwrap_or(false)
+            let token_id = item_obj
+                .and_then(|o| o.get("tokenId").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let token_amt_raw = item_obj
+                .and_then(|o| o.get("amt").or_else(|| o.get("amount")))
+                .and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_u64().map(|n| n.to_string())));
+            let token_dec = item_obj
+                .and_then(|o| o.get("dec").or_else(|| o.get("decimals")).and_then(Value::as_u64))
+                .unwrap_or(0) as u32;
+            let is_token = token_id.is_some()
+                || token_amt_raw.is_some()
                 || item_obj
-                    .and_then(|o| o.get("token"))
-                    .is_some();
+                    .and_then(|o| o.get("isToken").and_then(Value::as_bool))
+                    .unwrap_or(false)
+                || item_obj.and_then(|o| o.get("token")).is_some();
             let item_outpoint = item_obj
                 .and_then(|o| o.get("outpoint").and_then(Value::as_str))
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let item_origin = item_obj
+            let raw_item_origin = item_obj
                 .and_then(|o| o.get("origin").and_then(Value::as_str))
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let item_image = item_obj
+            let item_icon = item_obj
+                .and_then(|o| o.get("icon").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let raw_item_name = item_obj
+                .and_then(|o| o.get("name").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let raw_item_app = item_obj
+                .and_then(|o| o.get("app").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            let (res_origin, res_name, res_app, res_media) = if is_item && !is_token {
+                lookup_inscription_meta(
+                    res_cache,
+                    item_outpoint.as_deref(),
+                    raw_item_origin.as_deref(),
+                )
+            } else {
+                (None, None, None, None)
+            };
+            let item_origin = res_origin.or(raw_item_origin);
+            let item_name = raw_item_name
+                .filter(|n| !n.eq_ignore_ascii_case("collectable"))
+                .or(res_name)
+                .or_else(|| {
+                    item_outpoint
+                        .as_deref()
+                        .and_then(|op| item_name_by_key.get(&origin_art_key(op)).cloned())
+                })
+                .or_else(|| {
+                    item_origin
+                        .as_deref()
+                        .and_then(|o| item_name_by_key.get(&origin_art_key(o)).cloned())
+                });
+            let item_app = raw_item_app.or(res_app);
+            let token_symbol = if is_token {
+                item_obj
+                    .and_then(|o| o.get("symbol").or_else(|| o.get("sym")).and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| item_name.clone())
+            } else {
+                None
+            };
+            let token_amount_display = if is_token {
+                token_amt_raw
+                    .as_deref()
+                    .map(|a| format_token_amount_str(a, token_dec, token_symbol.as_deref()))
+            } else {
+                None
+            };
+            let explicit_image = item_obj
                 .and_then(|o| {
                     o.get("imageUrl")
                         .or_else(|| o.get("image"))
@@ -4830,34 +5254,57 @@ impl AppServices {
                 })
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .or_else(|| item_outpoint.as_deref().and_then(|op| item_art.get(op).cloned()))
-                .or_else(|| {
-                    item_origin
-                        .as_deref()
-                        .and_then(|o| art_by_origin.get(&o.to_ascii_lowercase()).cloned())
-                });
+                .map(ToString::to_string);
+            let item_image = resolve_activity_image(
+                explicit_image.as_deref(),
+                &[
+                    item_icon.as_deref(),
+                    res_media.as_deref(),
+                    item_origin.as_deref(),
+                    item_outpoint.as_deref(),
+                ],
+                &art_by_key,
+                mem_art_guard.as_deref(),
+                art_cache,
+                &summary.chain,
+            );
             let item_proven = item_outpoint
                 .as_deref()
-                .is_some_and(|op| proven_outpoints.contains(&op.to_ascii_lowercase()))
+                .is_some_and(|op| proven_outpoints.contains(&origin_art_key(op)))
                 || item_origin
                     .as_deref()
-                    .is_some_and(|o| proven_outpoints.contains(&o.to_ascii_lowercase()))
+                    .is_some_and(|o| proven_outpoints.contains(&origin_art_key(o)))
                 || item_obj
                     .and_then(|o| o.get("verified").and_then(Value::as_bool))
                     .unwrap_or(false);
 
             let title = entry
                 .get("title")
-                .or_else(|| entry.get("description"))
                 .or_else(|| entry.get("label"))
-                .or_else(|| entry.get("item").and_then(|i| i.get("name")))
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
+                .or_else(|| {
+                    if is_token {
+                        if let Some(ref sym) = token_symbol {
+                            let m_low = method.as_deref().unwrap_or("").to_ascii_lowercase();
+                            if m_low.contains("mint") {
+                                return Some(format!("Minted {sym}"));
+                            }
+                            return Some(if kind == "spent" {
+                                format!("Sent {sym}")
+                            } else {
+                                format!("Received {sym}")
+                            });
+                        }
+                    }
+                    item_name.clone()
+                })
+                .or_else(|| note.clone())
                 .unwrap_or_else(|| match kind.as_str() {
-                    "spent" => "Sent BSV".into(),
-                    "earned" => "Received BSV".into(),
+                    "spent" => if is_item { "Sent collectable".into() } else { "Sent BSV".into() },
+                    "earned" => if is_item { "Received collectable".into() } else { "Received BSV".into() },
                     _ => "Wallet action".into(),
                 });
             let direction = match kind.as_str() {
@@ -4867,28 +5314,59 @@ impl AppServices {
             }
             .to_string();
 
+            let asset_detail = if is_item {
+                Some(ActivityAssetDetail {
+                    name: item_name
+                        .clone()
+                        .or_else(|| token_symbol.clone())
+                        .unwrap_or_else(|| if is_token { "Token".into() } else { "Collectable".into() }),
+                    outpoint: item_outpoint.clone(),
+                    origin: item_origin.clone(),
+                    image: item_image.clone(),
+                    app: item_app.clone(),
+                    is_token,
+                    token_id: token_id.clone(),
+                    token_symbol: token_symbol.clone(),
+                    token_amount_display: token_amount_display.clone(),
+                    proven: item_proven,
+                    role: Some(if direction == "out" { "spent".into() } else { "created".into() }),
+                })
+            } else {
+                None
+            };
+
             let meta = ActivityDisplayMeta {
                 method: method.clone(),
                 sender_name: sender_profile.as_ref().map(|p| p.name.clone()),
                 sender_avatar: sender_profile.and_then(|p| p.image_data_url),
                 is_item,
                 is_token,
+                item_name: item_name.clone(),
+                item_app: item_app.clone(),
                 item_outpoint,
+                item_origin,
                 item_image: item_image.clone(),
                 item_proven,
-                batch_count: if is_item { 1 } else { 0 },
+                token_id,
+                token_symbol,
+                token_amount_display,
+                note: note.clone(),
+                failure_reason,
+                batch_count: if is_item && !is_token { 1 } else { 0 },
                 stack_images: Vec::new(),
+                assets: asset_detail.into_iter().collect(),
             };
 
             // Fold batch collectable rows sharing the same txid + direction into one record
             // (mirroring TS `activityRecords.ts` batch folding).
-            if is_item {
+            if is_item && !is_token {
                 let batch_key = txid
                     .as_deref()
                     .map(|tx| format!("{}:{}", tx.to_ascii_lowercase(), direction))
                     .or_else(|| {
                         entry
-                            .get("groupId")
+                            .get("sendGroupId")
+                            .or_else(|| entry.get("groupId"))
                             .or_else(|| entry.get("sendGroup"))
                             .and_then(Value::as_str)
                             .map(|g| format!("grp:{g}:{direction}"))
@@ -4899,12 +5377,19 @@ impl AppServices {
                         let existing_meta = activity_meta.entry(existing_id).or_default();
                         existing_meta.batch_count = existing_meta.batch_count.max(1) + 1;
                         if let Some(ref img) = item_image {
-                            if existing_meta.stack_images.len() < 2
+                            if existing_meta.item_image.is_none() {
+                                existing_meta.item_image = Some(img.clone());
+                            } else if existing_meta.stack_images.len() < 2
                                 && existing_meta.item_image.as_deref() != Some(img.as_str())
                                 && !existing_meta.stack_images.iter().any(|u| u == img)
                             {
                                 existing_meta.stack_images.push(img.clone());
                             }
+                        }
+                        existing_meta.assets.extend(meta.assets);
+                        let names: Vec<String> = existing_meta.assets.iter().map(|a| a.name.clone()).collect();
+                        if let Some(series) = series_batch_label(&names) {
+                            rows[existing_idx].title = format!("{} {series}", existing_meta.batch_count);
                         }
                         continue;
                     }
@@ -4919,7 +5404,7 @@ impl AppServices {
             if let Some(ref tx) = txid {
                 if let Some(&existing_idx) = by_txid.get(&tx.to_ascii_lowercase()) {
                     let row = &mut rows[existing_idx];
-                    if !title.is_empty() {
+                    if !title.is_empty() && (!is_generic_activity_title(&title) || is_generic_activity_title(&row.title)) {
                         row.title = title;
                     }
                     if counterparty.is_some() {
@@ -4929,7 +5414,7 @@ impl AppServices {
                         row.app_origin = origin;
                     }
                     if let Some(ref m) = method {
-                        if row.kind.is_empty() || row.kind == "payment" || row.kind == "spent" || row.kind == "earned" {
+                        if row.kind.is_empty() || row.kind == "payment" || row.kind == "tx" || row.kind == "spent" || row.kind == "earned" {
                             row.kind = m.clone();
                         }
                     }
@@ -4938,26 +5423,38 @@ impl AppServices {
                     }
                     let target_id = row.activity_id.clone();
                     if let Some(prev) = activity_meta.get_mut(&target_id) {
-                        if meta.is_item && prev.is_item {
+                        if meta.is_item && !meta.is_token && prev.is_item && !prev.is_token {
                             prev.batch_count = prev.batch_count.max(1) + 1;
                             if let Some(ref img) = meta.item_image {
-                                if prev.stack_images.len() < 2
+                                if prev.item_image.is_none() {
+                                    prev.item_image = Some(img.clone());
+                                } else if prev.stack_images.len() < 2
                                     && prev.item_image.as_deref() != Some(img.as_str())
                                 {
                                     prev.stack_images.push(img.clone());
                                 }
                             }
+                            prev.assets.extend(meta.assets);
                         } else {
                             if prev.method.is_none() { prev.method = meta.method; }
                             if prev.sender_name.is_none() { prev.sender_name = meta.sender_name; }
                             if prev.sender_avatar.is_none() { prev.sender_avatar = meta.sender_avatar; }
+                            if prev.note.is_none() { prev.note = meta.note; }
+                            if prev.failure_reason.is_none() { prev.failure_reason = meta.failure_reason; }
                             if !prev.is_item && meta.is_item {
                                 prev.is_item = true;
                                 prev.is_token = meta.is_token;
+                                prev.item_name = meta.item_name;
+                                prev.item_app = meta.item_app;
                                 prev.item_outpoint = meta.item_outpoint;
+                                prev.item_origin = meta.item_origin;
                                 prev.item_image = meta.item_image;
                                 prev.item_proven = meta.item_proven;
+                                prev.token_id = meta.token_id;
+                                prev.token_symbol = meta.token_symbol;
+                                prev.token_amount_display = meta.token_amount_display;
                                 prev.batch_count = meta.batch_count;
+                                prev.assets = meta.assets;
                             }
                         }
                     } else {
@@ -4971,12 +5468,13 @@ impl AppServices {
                 let new_idx = rows.len();
                 if let Some(ref tx) = txid {
                     by_txid.insert(tx.to_ascii_lowercase(), new_idx);
-                    if is_item {
+                    if is_item && !is_token {
                         batch_by_key.insert(format!("{}:{}", tx.to_ascii_lowercase(), direction), new_idx);
                     }
-                } else if is_item {
+                } else if is_item && !is_token {
                     if let Some(g) = entry
-                        .get("groupId")
+                        .get("sendGroupId")
+                        .or_else(|| entry.get("groupId"))
                         .or_else(|| entry.get("sendGroup"))
                         .and_then(Value::as_str)
                     {
@@ -5000,6 +5498,447 @@ impl AppServices {
             }
         }
         rows.sort_by_key(|r| std::cmp::Reverse(r.sort_ts_ms));
+    }
+
+    /// Enrich Activity rows (including older history items from `activity_view`) with
+    /// `1sat` NFT and `bsv21`/`bnt` token metadata, images, batch counts, and asset
+    /// breakdowns from SQLite `utxos`/`items` and local inscription/art caches.
+    fn enrich_activity_from_ledger_assets(
+        &self,
+        summary: &SessionSummary,
+        rows: &mut [ActivityRow],
+        activity_meta: &mut HashMap<String, ActivityDisplayMeta>,
+        items: &[ItemCardRow],
+        item_meta: &HashMap<String, ItemDisplayMeta>,
+        item_art: &HashMap<String, String>,
+    ) {
+        let txids: Vec<String> = rows
+            .iter()
+            .filter_map(|r| r.txid.as_deref())
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if txids.is_empty() {
+            return;
+        }
+        let rt = self.engine.runtime_handle();
+        let Ok(ledger_assets) = rt.block_on(self.engine.read_activity_tx_assets(
+            &summary.account_id,
+            summary.generation,
+            txids,
+        )) else {
+            return;
+        };
+        if ledger_assets.is_empty() {
+            return;
+        }
+
+        let mut by_txid: HashMap<String, Vec<handcash_storage::ActivityTxAsset>> = HashMap::new();
+        for asset in ledger_assets {
+            by_txid.entry(asset.txid.clone()).or_default().push(asset);
+        }
+
+        let res_cache_val = self
+            .durable
+            .get(INSCRIPTION_RESOLUTION_KEY)
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        let res_cache = res_cache_val.as_ref().and_then(Value::as_object);
+        let art_cache_val = self
+            .durable
+            .get(ITEM_ART_CACHE_KEY)
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        let art_cache = art_cache_val.as_ref().and_then(Value::as_object);
+        let mem_art_guard = self.item_art_mem.lock().ok();
+
+        let mut art_by_key: HashMap<String, String> = HashMap::new();
+        let mut proven_keys: HashSet<String> = HashSet::new();
+        let mut held_name_by_key: HashMap<String, String> = HashMap::new();
+        let mut held_app_by_key: HashMap<String, String> = HashMap::new();
+        let mut held_media_by_key: HashMap<String, String> = HashMap::new();
+        for item in items {
+            let op_us = origin_art_key(&item.outpoint);
+            let orig_us = origin_art_key(&item.origin_outpoint);
+            if item.authenticity_status == "brc150" || item.authenticity_status == "proven_brc150" {
+                proven_keys.insert(op_us.clone());
+                proven_keys.insert(orig_us.clone());
+            }
+            if let Some(uri) = item_art.get(&item.outpoint) {
+                art_by_key.entry(op_us.clone()).or_insert_with(|| uri.clone());
+                art_by_key.entry(orig_us.clone()).or_insert_with(|| uri.clone());
+            }
+            if !item.name.trim().is_empty() {
+                held_name_by_key.entry(op_us.clone()).or_insert_with(|| item.name.clone());
+                held_name_by_key.entry(orig_us.clone()).or_insert_with(|| item.name.clone());
+            }
+            if let Some(im) = item_meta.get(&item.outpoint) {
+                if let Some(ref app) = im.app {
+                    held_app_by_key.entry(op_us.clone()).or_insert_with(|| app.clone());
+                    held_app_by_key.entry(orig_us.clone()).or_insert_with(|| app.clone());
+                }
+                if let Some(ref media) = im.media_origin {
+                    held_media_by_key.entry(op_us.clone()).or_insert_with(|| media.clone());
+                    held_media_by_key.entry(orig_us.clone()).or_insert_with(|| media.clone());
+                }
+            }
+        }
+
+        for row in rows.iter_mut() {
+            let Some(ref tx_raw) = row.txid else {
+                continue;
+            };
+            let tx_low = tx_raw.trim().to_ascii_lowercase();
+            let Some(tx_assets) = by_txid.get(&tx_low) else {
+                continue;
+            };
+
+            let meta = activity_meta.entry(row.activity_id.clone()).or_default();
+            if meta.note.is_none() && !row.title.trim().is_empty() {
+                meta.note = Some(row.title.clone());
+            }
+
+            // Partition into token (`bsv21`/`bnt`) vs 1Sat NFT (`1sat`) assets.
+            let token_assets: Vec<&handcash_storage::ActivityTxAsset> = tx_assets
+                .iter()
+                .filter(|a| a.basket == "bsv21" || a.basket == "bnt")
+                .collect();
+            let nft_assets: Vec<&handcash_storage::ActivityTxAsset> = tx_assets
+                .iter()
+                .filter(|a| a.basket == "1sat")
+                .collect();
+
+            if !token_assets.is_empty() {
+                // Aggregate token movement from derivation_json (`{"p":"bsv-20","op":...,"id":...,"amt":...,"sym":...,"dec":...,"icon":...}`).
+                let mut primary_token_id: Option<String> = meta.token_id.clone();
+                let mut primary_symbol: Option<String> = meta.token_symbol.clone();
+                let mut primary_dec: u32 = 0;
+                let mut primary_icon: Option<String> = None;
+                let mut is_mint = false;
+                let mut created_sum: u128 = 0;
+                let mut spent_sum: u128 = 0;
+                let mut tok_details: Vec<ActivityAssetDetail> = Vec::new();
+
+                for a in &token_assets {
+                    let parsed = a
+                        .derivation_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                    let obj = parsed.as_ref().and_then(Value::as_object);
+                    let op = obj.and_then(|o| o.get("op").and_then(Value::as_str)).unwrap_or("");
+                    if op.to_ascii_lowercase().contains("mint") || op.to_ascii_lowercase().contains("deploy") {
+                        is_mint = true;
+                    }
+                    let tid = obj
+                        .and_then(|o| o.get("id").or_else(|| o.get("tokenId")).and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| origin_art_key(&a.origin_outpoint));
+                    let sym = obj
+                        .and_then(|o| o.get("sym").or_else(|| o.get("symbol")).and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let dec = obj
+                        .and_then(|o| o.get("dec").or_else(|| o.get("decimals")).and_then(Value::as_u64))
+                        .unwrap_or(0) as u32;
+                    let amt_u = obj
+                        .and_then(|o| o.get("amt").or_else(|| o.get("amount")))
+                        .and_then(|v| v.as_str().and_then(|s| s.parse::<u128>().ok()).or_else(|| v.as_u64().map(|n| n as u128)))
+                        .unwrap_or(0);
+                    let icon = obj
+                        .and_then(|o| o.get("icon").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+
+                    if primary_token_id.is_none() { primary_token_id = Some(tid.clone()); }
+                    if primary_symbol.is_none() { primary_symbol = sym.clone(); }
+                    if primary_dec == 0 && dec > 0 { primary_dec = dec; }
+                    if primary_icon.is_none() { primary_icon = icon.clone(); }
+
+                    if a.role == "spent" {
+                        spent_sum = spent_sum.saturating_add(amt_u);
+                    } else {
+                        created_sum = created_sum.saturating_add(amt_u);
+                    }
+
+                    let img = resolve_activity_image(
+                        None,
+                        &[icon.as_deref(), Some(tid.as_str()), Some(a.origin_outpoint.as_str())],
+                        &art_by_key,
+                        mem_art_guard.as_deref(),
+                        art_cache,
+                        &summary.chain,
+                    );
+                    let amt_disp = if amt_u > 0 {
+                        Some(format_token_amount_str(&amt_u.to_string(), dec, sym.as_deref()))
+                    } else {
+                        None
+                    };
+                    tok_details.push(ActivityAssetDetail {
+                        name: sym.clone().unwrap_or_else(|| "Token".into()),
+                        outpoint: Some(a.outpoint.clone()),
+                        origin: Some(tid.clone()),
+                        image: img,
+                        app: Some("BSV-21".into()),
+                        is_token: true,
+                        token_id: Some(tid),
+                        token_symbol: sym,
+                        token_amount_display: amt_disp,
+                        proven: a.authenticity_status == "brc150" || a.authenticity_status == "proven_brc150",
+                        role: Some(a.role.clone()),
+                    });
+                }
+
+                let net_amt = if spent_sum > created_sum {
+                    spent_sum - created_sum
+                } else if created_sum > 0 {
+                    created_sum
+                } else {
+                    spent_sum
+                };
+                let is_out = spent_sum > created_sum || row.direction == "out" || row.direction == "outgoing";
+                meta.is_item = true;
+                meta.is_token = true;
+                if meta.token_id.is_none() { meta.token_id = primary_token_id.clone(); }
+                if meta.token_symbol.is_none() { meta.token_symbol = primary_symbol.clone(); }
+                if meta.token_amount_display.is_none() && net_amt > 0 {
+                    meta.token_amount_display = Some(format_token_amount_str(
+                        &net_amt.to_string(),
+                        primary_dec,
+                        meta.token_symbol.as_deref(),
+                    ));
+                }
+                if meta.item_name.is_none() {
+                    meta.item_name = meta.token_symbol.clone();
+                }
+                if meta.item_image.is_none() {
+                    meta.item_image = resolve_activity_image(
+                        None,
+                        &[
+                            primary_icon.as_deref(),
+                            meta.token_id.as_deref(),
+                        ],
+                        &art_by_key,
+                        mem_art_guard.as_deref(),
+                        art_cache,
+                        &summary.chain,
+                    );
+                }
+                if meta.method.is_none() {
+                    meta.method = Some(if is_mint {
+                        "mint-token".into()
+                    } else if is_out {
+                        "send-token".into()
+                    } else {
+                        "receive-token".into()
+                    });
+                }
+                if meta.assets.is_empty() {
+                    meta.assets = tok_details;
+                }
+                if is_generic_activity_title(&row.title) {
+                    let sym = meta.token_symbol.as_deref().unwrap_or("token");
+                    row.title = if is_mint {
+                        format!("Minted {sym}")
+                    } else if is_out {
+                        format!("Sent {sym}")
+                    } else {
+                        format!("Received {sym}")
+                    };
+                }
+            }
+
+            if !nft_assets.is_empty() && !meta.is_token {
+                // Deduplicate by outpoint so a self-transfer doesn't double-count in the same row.
+                let mut seen_ops: HashSet<String> = HashSet::new();
+                let mut built_assets: Vec<ActivityAssetDetail> = Vec::new();
+                let mut all_spent = true;
+                let mut any_proven = meta.item_proven;
+
+                for a in &nft_assets {
+                    let op_us = origin_art_key(&a.outpoint);
+                    if !seen_ops.insert(op_us.clone()) {
+                        continue;
+                    }
+                    if a.role != "spent" {
+                        all_spent = false;
+                    }
+                    let orig_us = origin_art_key(&a.origin_outpoint);
+                    let (res_orig, res_name, res_app, res_media) =
+                        lookup_inscription_meta(res_cache, Some(&a.outpoint), Some(&a.origin_outpoint));
+                    let resolved_origin = res_orig
+                        .filter(|o| origin_art_key(o) != op_us || orig_us == op_us)
+                        .unwrap_or_else(|| a.origin_outpoint.clone());
+                    let resolved_orig_us = origin_art_key(&resolved_origin);
+                    let media_orig = res_media
+                        .or_else(|| held_media_by_key.get(&op_us).cloned())
+                        .or_else(|| held_media_by_key.get(&resolved_orig_us).cloned());
+
+                    let name = Some(a.name.trim().to_string())
+                        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("collectable"))
+                        .or(res_name)
+                        .or_else(|| held_name_by_key.get(&op_us).cloned())
+                        .or_else(|| held_name_by_key.get(&resolved_orig_us).cloned())
+                        .unwrap_or_else(|| "Collectable".into());
+                    let app = res_app
+                        .or_else(|| held_app_by_key.get(&op_us).cloned())
+                        .or_else(|| held_app_by_key.get(&resolved_orig_us).cloned());
+                    let proven = a.authenticity_status == "brc150"
+                        || a.authenticity_status == "proven_brc150"
+                        || proven_keys.contains(&op_us)
+                        || proven_keys.contains(&resolved_orig_us);
+                    if proven {
+                        any_proven = true;
+                    }
+
+                    // Resolve image: local art map -> engine blob cache -> item_art_mem -> durable cache -> GorillaPool content URL.
+                    let mut img = resolve_activity_image(
+                        None,
+                        &[
+                            media_orig.as_deref(),
+                            Some(resolved_origin.as_str()),
+                            Some(a.outpoint.as_str()),
+                        ],
+                        &art_by_key,
+                        mem_art_guard.as_deref(),
+                        art_cache,
+                        &summary.chain,
+                    );
+                    // If we only got a remote fallback URL (or None), check the local inscription blob hash if present.
+                    if img.as_deref().is_none_or(|s| !s.starts_with("data:")) {
+                        if let Some(ref hash) = a.art_blob_hash {
+                            if let Some(data_uri) = self.resolve_blob_art_cached(&summary.account_id, summary.generation, hash, None) {
+                                img = Some(data_uri);
+                            }
+                        }
+                    }
+
+                    built_assets.push(ActivityAssetDetail {
+                        name,
+                        outpoint: Some(a.outpoint.clone()),
+                        origin: Some(resolved_origin),
+                        image: img,
+                        app,
+                        is_token: false,
+                        token_id: None,
+                        token_symbol: None,
+                        token_amount_display: None,
+                        proven,
+                        role: Some(a.role.clone()),
+                    });
+                }
+
+                if !built_assets.is_empty() {
+                    meta.is_item = true;
+                    meta.item_proven = any_proven;
+                    let count = built_assets.len() as u32;
+                    if meta.batch_count < count {
+                        meta.batch_count = count;
+                    }
+                    if let Some(first) = built_assets.first() {
+                        if meta.item_name.is_none() || meta.item_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("collectable")) {
+                            if !first.name.eq_ignore_ascii_case("collectable") {
+                                meta.item_name = Some(first.name.clone());
+                            }
+                        }
+                        if meta.item_app.is_none() {
+                            meta.item_app = first.app.clone();
+                        }
+                        if meta.item_outpoint.is_none() {
+                            meta.item_outpoint = first.outpoint.clone();
+                        }
+                        if meta.item_origin.is_none() {
+                            meta.item_origin = first.origin.clone();
+                        }
+                        if meta.item_image.is_none() {
+                            meta.item_image = first.image.clone();
+                        }
+                    }
+                    for a in built_assets.iter().skip(1) {
+                        if meta.stack_images.len() >= 2 {
+                            break;
+                        }
+                        if let Some(ref img) = a.image {
+                            if meta.item_image.as_deref() != Some(img.as_str())
+                                && !meta.stack_images.iter().any(|u| u == img)
+                            {
+                                meta.stack_images.push(img.clone());
+                            }
+                        }
+                    }
+                    if meta.method.is_none() {
+                        meta.method = Some(if all_spent {
+                            "send-collectable".into()
+                        } else {
+                            "receive-collectable".into()
+                        });
+                    }
+                    if is_generic_activity_title(&row.title) {
+                        if count > 1 {
+                            let names: Vec<String> = built_assets.iter().map(|a| a.name.clone()).collect();
+                            if let Some(series) = series_batch_label(&names) {
+                                row.title = format!("{count} {series}");
+                            } else {
+                                row.title = format!("{count} collectables");
+                            }
+                        } else if let Some(ref name) = meta.item_name {
+                            row.title = name.clone();
+                        }
+                    }
+                    if meta.assets.len() < built_assets.len() {
+                        meta.assets = built_assets;
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_blob_art_cached(
+        &self,
+        account_id: &str,
+        generation: u64,
+        hash: &str,
+        mime_hint: Option<&str>,
+    ) -> Option<String> {
+        if let Ok(cache) = self.engine_blob_art_cache.lock() {
+            if let Some(cached) = cache.get(hash) {
+                return cached.clone();
+            }
+        }
+        let resolved = self
+            .engine
+            .runtime_handle()
+            .block_on(self.engine.read_blob(account_id, generation, hash.to_string()))
+            .ok()
+            .flatten()
+            .and_then(|bytes| decode_engine_art_blob(&bytes, mime_hint));
+        if let Ok(mut cache) = self.engine_blob_art_cache.lock() {
+            cache.insert(hash.to_string(), resolved.clone());
+        }
+        resolved
+    }
+
+    /// Request the next 100-row page of older activity rows from SQLite `activity_view`
+    /// and trigger a snapshot refresh so the UI renders them with full NFT/token enrichment.
+    pub fn load_more_activity(&self) -> Result<usize, String> {
+        let summary = self
+            .current_session_summary()
+            .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+        let next_pages = {
+            let mut map = self
+                .activity_pages_loaded
+                .lock()
+                .map_err(|_| "Activity page lock poisoned".to_string())?;
+            let entry = map.entry(summary.account_id.clone()).or_insert(1);
+            *entry = (*entry + 1).min(20);
+            *entry
+        };
+        let next = self.patch_tx.borrow().wrapping_add(1);
+        let _ = self.patch_tx.send(next);
+        Ok(next_pages)
     }
 
     pub fn import_brc38_json(&self, json: String) -> Result<String, String> {
@@ -5132,19 +6071,6 @@ impl AppServices {
         self.engine.runtime_handle().block_on(self.sync_now_async())
     }
 
-    pub fn verify_brc150_batch(&self) -> Result<u64, String> {
-        let summary = self
-            .current_session_summary()
-            .ok_or_else(|| "Unlock your wallet first.".to_string())?;
-        self.engine
-            .runtime_handle()
-            .block_on(
-                self.engine
-                    .run_brc150_pass(&summary.account_id, summary.generation, 10),
-            )
-            .map_err(|e| e.to_string())
-    }
-
     /// Active account root secret key (zeroized on drop), if unlocked.
     pub fn active_root_secret(&self) -> Option<handcash_primitives::keys::SecretKeyBytes> {
         let hex = self.current_root_key_hex()?;
@@ -5235,7 +6161,7 @@ impl AppServices {
         Ok((total, fee))
     }
 
-    /// Execute a multi-coin send (enforces `require_native_signing_review` for non-BSV live broadcast).
+    /// Execute a multi-coin send.
     pub fn execute_coin_send(
         &self,
         coin: MarketCoin,
@@ -5243,7 +6169,6 @@ impl AppServices {
         units: u64,
     ) -> Result<String, String> {
         let (total, fee) = self.preview_coin_send(coin, recipient, units)?;
-        crate::native_services::require_native_signing_review(&format!("{} send broadcast", coin.code()))?;
         let normalized = crate::multicoin::validate_coin_address(coin, recipient)?;
         let amt_str = crate::multicoin::format_coin_units(coin, units as u128);
         Ok(format!(
@@ -5360,6 +6285,7 @@ impl AppServices {
             );
         }
         let (locking_script, counterparty) = self.resolve_send_recipient(recipient, &deriver)?;
+        crate::native_services::ensure_holding_fresh(self).await?;
         let description = if memo.trim().is_empty() {
             format!("Send {} sats", satoshis)
         } else {
@@ -5375,6 +6301,82 @@ impl AppServices {
                         locking_script,
                         satoshis,
                     }],
+                    description,
+                    counterparty,
+                    app_origin: None,
+                    sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
+                    broadcast: true,
+                    extra_inputs: Vec::new(),
+                    extra_new_outputs: Vec::new(),
+                    tx_type: None,
+                    mark_items_dirty: false,
+                },
+                &deriver,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Ok(bal) = self
+            .engine
+            .read_balance(&summary.account_id, summary.generation)
+            .await
+        {
+            self.persist_last_trusted_balance(&summary, bal.displayed_sats);
+        }
+        self.notify_snapshot_changed();
+        match res.broadcast_verdict {
+            Some(handcash_net::BroadcastVerdict::ProvenRejected { reason, .. }) => {
+                Err(format!("Broadcast rejected by miner: {reason}"))
+            }
+            _ => Ok(res.txid),
+        }
+    }
+
+    /// Transfer one or more held 1Sat collectables through `WalletEngine::transfer_collectables`
+    /// (backed by `WalletEngine::send_bsv`). Mainnet remains gated until testnet txid verification.
+    pub async fn transfer_collectables_async(
+        &self,
+        outpoints: &[String],
+        recipient: &str,
+        memo: &str,
+    ) -> Result<String, String> {
+        let (summary, account_id, generation, chain, deriver) = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard
+                .as_ref()
+                .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+            (
+                active.summary.clone(),
+                active.summary.account_id.clone(),
+                active.summary.generation,
+                active.summary.chain.clone(),
+                active.deriver.clone(),
+            )
+        };
+        let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
+        if chain != "test"
+            && std::env::var("HANDCASH_ALLOW_MAINNET_NATIVE_SEND").as_deref() != Ok("1")
+        {
+            return Err(
+                "Mainnet native collectable transfer is gated until a testnet send txid is verified. Switch to testnet to test broadcast."
+                    .into(),
+            );
+        }
+        let (recipient_locking_script, counterparty) =
+            self.resolve_send_recipient(recipient, &deriver)?;
+        crate::native_services::ensure_holding_fresh(self).await?;
+        let description = if memo.trim().is_empty() {
+            format!("Transfer {} collectable(s)", outpoints.len())
+        } else {
+            memo.trim().to_string()
+        };
+        let res = self
+            .engine
+            .transfer_collectables(
+                handcash_engine::TransferCollectablesRequest {
+                    account_id,
+                    generation,
+                    outpoints: outpoints.to_vec(),
+                    recipient_locking_script,
                     description,
                     counterparty,
                     app_origin: None,
@@ -5399,6 +6401,131 @@ impl AppServices {
             }
             _ => Ok(res.txid),
         }
+    }
+
+    /// Burn one or more held 1Sat collectables through `WalletEngine::burn_collectables`
+    /// (backed by `WalletEngine::send_bsv`). Mainnet remains gated until testnet txid verification.
+    pub async fn burn_collectables_async(
+        &self,
+        outpoints: &[String],
+        memo: &str,
+    ) -> Result<String, String> {
+        let (summary, account_id, generation, chain, deriver) = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard
+                .as_ref()
+                .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+            (
+                active.summary.clone(),
+                active.summary.account_id.clone(),
+                active.summary.generation,
+                active.summary.chain.clone(),
+                active.deriver.clone(),
+            )
+        };
+        let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
+        if chain != "test"
+            && std::env::var("HANDCASH_ALLOW_MAINNET_NATIVE_SEND").as_deref() != Ok("1")
+        {
+            return Err(
+                "Mainnet native collectable burn is gated until a testnet send txid is verified. Switch to testnet to test broadcast."
+                    .into(),
+            );
+        }
+        crate::native_services::ensure_holding_fresh(self).await?;
+        let description = if memo.trim().is_empty() {
+            format!("Burn {} collectable(s)", outpoints.len())
+        } else {
+            memo.trim().to_string()
+        };
+        let res = self
+            .engine
+            .burn_collectables(
+                handcash_engine::BurnCollectablesRequest {
+                    account_id,
+                    generation,
+                    outpoints: outpoints.to_vec(),
+                    description,
+                    sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
+                    broadcast: true,
+                },
+                &deriver,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Ok(bal) = self
+            .engine
+            .read_balance(&summary.account_id, summary.generation)
+            .await
+        {
+            self.persist_last_trusted_balance(&summary, bal.displayed_sats);
+        }
+        self.notify_snapshot_changed();
+        match res.broadcast_verdict {
+            Some(handcash_net::BroadcastVerdict::ProvenRejected { reason, .. }) => {
+                Err(format!("Broadcast rejected by miner: {reason}"))
+            }
+            _ => Ok(res.txid),
+        }
+    }
+
+    /// Execute a BRC-100 `createAction` / `signAction` spend through `WalletEngine::send_bsv`.
+    pub async fn create_brc100_action_async(
+        &self,
+        outputs: Vec<handcash_engine::SendOutputSpec>,
+        description: String,
+        app_origin: Option<String>,
+        broadcast: bool,
+    ) -> Result<handcash_engine::SendBsvResult, String> {
+        let (summary, account_id, generation, deriver) = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard
+                .as_ref()
+                .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+            (
+                active.summary.clone(),
+                active.summary.account_id.clone(),
+                active.summary.generation,
+                active.deriver.clone(),
+            )
+        };
+        let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
+        crate::native_services::ensure_holding_fresh(self).await?;
+        let res = self
+            .engine
+            .send_bsv(
+                handcash_engine::SendBsvRequest {
+                    account_id,
+                    generation,
+                    outputs,
+                    description,
+                    counterparty: None,
+                    app_origin,
+                    sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
+                    broadcast,
+                    extra_inputs: Vec::new(),
+                    extra_new_outputs: Vec::new(),
+                    tx_type: Some("action".into()),
+                    mark_items_dirty: false,
+                },
+                &deriver,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Ok(bal) = self
+            .engine
+            .read_balance(&summary.account_id, summary.generation)
+            .await
+        {
+            self.persist_last_trusted_balance(&summary, bal.displayed_sats);
+        }
+        self.notify_snapshot_changed();
+        if let Some(handcash_net::BroadcastVerdict::ProvenRejected { reason, .. }) =
+            &res.broadcast_verdict
+        {
+            return Err(format!("Broadcast rejected by miner: {reason}"));
+        }
+        Ok(res)
     }
 
     // ── BRC-140 Key Slices & Backup Formats (`src/wallet/brc140Backup.ts`, `brc140IssuedSet.ts`) ──
@@ -7815,15 +8942,83 @@ impl AppServices {
         filtered
     }
 
+    /// Persist a chat file attachment (including large files) into the active account's
+    /// content-addressed SQLite cold blob store (`kind = "chat_attachment"`).
+    pub fn store_chat_attachment(
+        &self,
+        filename: &str,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> Result<ChatAttachmentMeta, String> {
+        if bytes.is_empty() {
+            return Err("Cannot attach an empty file.".into());
+        }
+        let (account_id, generation) = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard
+                .as_ref()
+                .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+            (active.summary.account_id.clone(), active.summary.generation)
+        };
+        let blob_hash = self
+            .engine
+            .runtime_handle()
+            .block_on(self.engine.write_blob(
+                &account_id,
+                generation,
+                "chat_attachment".to_string(),
+                bytes.to_vec(),
+            ))
+            .map_err(|e| format!("Failed to persist chat attachment: {e}"))?;
+        Ok(ChatAttachmentMeta {
+            filename: filename.to_string(),
+            mime_type: mime_type.to_string(),
+            size_bytes: bytes.len() as u64,
+            blob_hash,
+        })
+    }
+
+    /// Read a persisted chat file attachment back from the active account's SQLite cold blob store.
+    pub fn read_chat_attachment(&self, blob_hash: &str) -> Result<Option<Vec<u8>>, String> {
+        let (account_id, generation) = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard
+                .as_ref()
+                .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+            (active.summary.account_id.clone(), active.summary.generation)
+        };
+        self.engine
+            .runtime_handle()
+            .block_on(self.engine.read_blob(&account_id, generation, blob_hash.to_string()))
+            .map_err(|e| format!("Failed to read chat attachment: {e}"))
+    }
+
     pub fn send_chat_message(
         &self,
         peer_id: &str,
         text: &str,
     ) -> Result<ChatMessageEntry, String> {
+        self.send_chat_message_with_attachment(peer_id, text, None)
+    }
+
+    /// Persist a chat message and optional file attachment (stored in SQLite cold blobs)
+    /// to wallet storage.
+    pub fn send_chat_message_with_attachment(
+        &self,
+        peer_id: &str,
+        text: &str,
+        attachment: Option<(&str, &str, &[u8])>,
+    ) -> Result<ChatMessageEntry, String> {
         let trimmed = text.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && attachment.is_none() {
             return Err("Message cannot be empty.".into());
         }
+        let attachment_meta = match attachment {
+            Some((filename, mime_type, bytes)) => {
+                Some(self.store_chat_attachment(filename, mime_type, bytes)?)
+            }
+            None => None,
+        };
         let key = self.messages_storage_key();
         let mut all: Vec<ChatMessageEntry> = self
             .durable
@@ -7837,6 +9032,7 @@ impl AppServices {
             direction: "out".into(),
             text: trimmed.to_string(),
             at: now,
+            attachment: attachment_meta,
         };
         all.push(entry.clone());
         let json = serde_json::to_string(&all).map_err(|e| e.to_string())?;
@@ -7984,12 +9180,23 @@ pub fn note_title(body: &str) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ChatAttachmentMeta {
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub blob_hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChatMessageEntry {
     pub id: String,
     pub peer_id: String,
     pub direction: String,
     pub text: String,
     pub at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<ChatAttachmentMeta>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -8773,6 +9980,79 @@ mod tests {
     }
 
     #[test]
+    fn mainnet_native_send_transfer_and_burn_remain_gated_off() {
+        let tmp = std::env::temp_dir().join(format!("hc-mainnet-gate-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let svc = AppServices::open_in(tmp.clone(), false).expect("open services");
+        svc.create_vault("alice", "TestPass123!", "main")
+            .expect("create mainnet vault");
+        let rt = svc.engine.runtime_handle();
+        let send_err = rt
+            .block_on(svc.send_bsv_async("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000, ""))
+            .unwrap_err();
+        assert!(send_err.contains("Mainnet native BSV send is gated"));
+        let xfer_err = rt
+            .block_on(svc.transfer_collectables_async(
+                &[format!("{}.0", "aa".repeat(32))],
+                "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
+                "",
+            ))
+            .unwrap_err();
+        assert!(xfer_err.contains("Mainnet native collectable transfer is gated"));
+        let burn_err = rt
+            .block_on(svc.burn_collectables_async(&[format!("{}.0", "aa".repeat(32))], ""))
+            .unwrap_err();
+        assert!(burn_err.contains("Mainnet native collectable burn is gated"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn large_chat_attachment_persists_to_wallet_storage_across_reopen() {
+        let tmp = std::env::temp_dir().join(format!("hc-chat-attach-persist-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let large_len = 10 * 1024 * 1024 + 19; // > 10 MB file
+        let mut payload = vec![0u8; large_len];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 17 + 3) & 0xff) as u8;
+        }
+
+        let blob_hash = {
+            let svc = AppServices::open_in(tmp.clone(), false).expect("open services");
+            svc.create_vault("alice", "TestPass123!", "main")
+                .expect("create vault");
+            let entry = svc
+                .send_chat_message_with_attachment(
+                    "peer-bob",
+                    "Big archive attached",
+                    Some(("archive.bin", "application/octet-stream", &payload)),
+                )
+                .expect("persist large chat attachment");
+            let meta = entry.attachment.expect("attachment metadata present");
+            assert_eq!(meta.filename, "archive.bin");
+            assert_eq!(meta.size_bytes, large_len as u64);
+            assert_eq!(meta.blob_hash.len(), 64);
+            meta.blob_hash
+        };
+
+        // Reopen wallet storage from disk and verify both metadata and full 10 MB blob survived.
+        let svc2 = AppServices::open_in(tmp.clone(), false).expect("reopen services");
+        svc2.unlock_with_password("TestPass123!").expect("unlock vault");
+        let msgs = svc2.list_chat_messages("peer-bob");
+        assert_eq!(msgs.len(), 1);
+        let meta2 = msgs[0].attachment.as_ref().expect("persisted attachment meta");
+        assert_eq!(meta2.blob_hash, blob_hash);
+        assert_eq!(meta2.size_bytes, large_len as u64);
+        let restored = svc2
+            .read_chat_attachment(&meta2.blob_hash)
+            .expect("read chat attachment")
+            .expect("blob present after reopen");
+        assert_eq!(restored.len(), payload.len());
+        assert_eq!(restored, payload);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn wallet_selection_and_local_state_persist_across_restarts() {
         let tmp = std::env::temp_dir().join(format!("hc-persist-sel-{}", now_ms()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -8854,5 +10134,90 @@ mod tests {
         assert_eq!(svc2.persisted_viewed_account_index(), None);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn activity_token_and_batch_helpers_format_accurately() {
+        assert_eq!(format_token_amount_str("1000", 0, Some("REF")), "1,000 REF");
+        assert_eq!(format_token_amount_str("12500000", 6, Some("USDC")), "12.5 USDC");
+        assert_eq!(format_token_amount_str("50", 4, Some("TOK")), "0.005 TOK");
+        let tx = "aa".repeat(32);
+        assert_eq!(
+            content_url_for_origin("main", &format!("{tx}.0")).as_deref(),
+            Some(format!("https://ordinals.gorillapool.io/content/{tx}_0").as_str())
+        );
+        assert_eq!(
+            series_batch_label(&["Pixel Fox #1".into(), "Pixel Fox #42".into()]).as_deref(),
+            Some("Pixel Foxes")
+        );
+        assert!(is_generic_activity_title("Import 1Sat ordinal"));
+        assert!(is_generic_activity_title("Migrate ordinal c574cae1dbe4…"));
+        assert!(!is_generic_activity_title("Pixel Fox #42"));
+    }
+
+    #[test]
+    fn activity_enrichment_hydrates_ts_tokens_and_older_ledger_nfts() {
+        let tmp = std::env::temp_dir().join(format!("hc-act-enrich-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let svc = AppServices::open_in(tmp.clone(), false).expect("open");
+        svc.create_vault("Alice", "pw-test-123", "main").expect("create vault");
+        let summary = svc.current_session_summary().expect("session");
+
+        // 1. Seed durable appActivity with a TS ActivityItem carrying tokenId/amt/dec/icon.
+        let icon_tx = "11".repeat(32);
+        let tok_tx = "22".repeat(32);
+        let scoped_key = format!("{APP_ACTIVITY_STORAGE_KEY}:{}:{}", summary.chain, summary.identity_key);
+        let entries = serde_json::json!([{
+            "id": "act-tok-1",
+            "origin": "handcash",
+            "kind": "earned",
+            "sats": 1,
+            "at": 1700000000000_i64,
+            "method": "mint-token",
+            "txid": tok_tx,
+            "item": {
+                "name": "REF",
+                "origin": format!("{tok_tx}_0"),
+                "tokenId": format!("{tok_tx}_0"),
+                "amt": "1000",
+                "dec": 0,
+                "icon": format!("{icon_tx}_0")
+            }
+        }]);
+        assert!(svc.durable.set(&scoped_key, &entries.to_string(), false));
+
+        let snap = svc.read_snapshot();
+        let tok_meta = snap.activity_meta.get("act-tok-1").expect("token meta");
+        assert!(tok_meta.is_item);
+        assert!(tok_meta.is_token);
+        assert_eq!(tok_meta.token_symbol.as_deref(), Some("REF"));
+        assert_eq!(tok_meta.token_amount_display.as_deref(), Some("1,000 REF"));
+        assert_eq!(
+            tok_meta.item_image.as_deref(),
+            Some(format!("https://ordinals.gorillapool.io/content/{icon_tx}_0").as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn decode_engine_art_blob_handles_ord_scripts_and_raw_brc150_art_blobs() {
+        let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01];
+        let raw_uri = decode_engine_art_blob(&png, None).expect("raw png art blob");
+        assert!(raw_uri.starts_with("data:image/png;base64,"));
+
+        let mut ord_script = vec![0x00, 0x63, 3];
+        ord_script.extend_from_slice(b"ord");
+        ord_script.push(0x51);
+        ord_script.push(9);
+        ord_script.extend_from_slice(b"image/png");
+        ord_script.push(0x00);
+        ord_script.push(png.len() as u8);
+        ord_script.extend_from_slice(&png);
+        ord_script.push(0x68);
+        let ord_uri = decode_engine_art_blob(&ord_script, None).expect("ord script art blob");
+        assert_eq!(ord_uri, raw_uri);
+
+        assert!(decode_engine_art_blob(b"{\"p\":\"bsv-20\"}", Some("application/json")).is_none());
     }
 }

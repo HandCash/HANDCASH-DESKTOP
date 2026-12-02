@@ -2098,8 +2098,7 @@ html, body {{
   text-overflow: ellipsis;
 }}
 [data-aeon-scope="connect-permission"][data-aeon-state="pending"],
-[data-aeon-scope="action-permission"][data-aeon-state="pending"],
-[data-aeon-scope="action-permission"][data-aeon-state="review-pending"] {{
+[data-aeon-scope="action-permission"][data-aeon-state="pending"] {{
   position: absolute;
   top: 0;
   right: 0;

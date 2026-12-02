@@ -206,9 +206,7 @@ pub fn WalletRequestTemplate(
                         onclick: move |_| {
                             if let Some(cb) = on_primary { cb.call(()); }
                         },
-                        if actions.primary_label != "Review pending" {
-                            CheckIcon { size: 18 }
-                        }
+                        CheckIcon { size: 18 }
                         button::Label { "{actions.primary_label}" }
                     }
                 }
@@ -439,7 +437,6 @@ pub fn IdentityPublishReview(
     #[props(default)] pending_kind: Option<String>,
     #[props(default)] plan: Option<IdentityPublishPlanView>,
     #[props(default)] error: Option<String>,
-    #[props(default = true)] signing_gated: bool,
     #[props(default)] on_approve: Option<EventHandler<()>>,
     #[props(default)] on_cancel: Option<EventHandler<()>>,
     #[props(default)] on_dismiss: Option<EventHandler<()>>,
@@ -479,11 +476,7 @@ pub fn IdentityPublishReview(
     } else {
         prompt::PromptStatus::Pending
     };
-    let effective_state = if signing_gated && stage_str == "reviewing" {
-        "review-pending"
-    } else {
-        stage_str.as_str()
-    };
+    let effective_state = stage_str.as_str();
     rsx! {
         div { class: "permission-backdrop",
             prompt::Root {
@@ -523,9 +516,6 @@ pub fn IdentityPublishReview(
                 } else if stage_str == "quoting" {
                     p { class: "lede", "Preparing…" }
                 }
-                if signing_gated {
-                    p { class: "settings-row-desc", "On-chain BAP signing is not enabled in this build yet." }
-                }
                 prompt::Actions { class: "actions",
                     if stage_str == "refused" {
                         prompt::Primary {
@@ -546,7 +536,7 @@ pub fn IdentityPublishReview(
                         }
                         prompt::Primary {
                             class: "btn btn-primary",
-                            disabled: stage_str != "reviewing" || signing_gated,
+                            disabled: stage_str != "reviewing",
                             onclick: move |_| {
                                 if let Some(cb) = on_approve { cb.call(()); }
                             },
@@ -860,7 +850,6 @@ pub fn use_permission_nav_bridge() -> (
 pub fn PermissionRequestPanel(
     pending: PendingPromptView,
     #[props(default = "nav".to_string())] placement: String,
-    #[props(default = true)] signing_gated: bool,
     #[props(default)] secondary_label: Option<String>,
     #[props(default)] on_duration_change: Option<EventHandler<String>>,
     #[props(default)] on_allow: Option<Callback<Option<AutoPayChoice>, bool>>,
@@ -899,17 +888,14 @@ pub fn PermissionRequestPanel(
     let show_accept_incoming = !is_connect && pending.title == "Accept incoming funds";
     let draft = draft_sig.read().clone();
     let limits_bad = auto_pay_limits_invalid(draft.enabled, &draft.max_usd, &draft.window_hours);
-    let gated = !is_connect && pending.signing_required && signing_gated;
     let allow_disabled =
-        committing || gated || (show_auto_pay && pending.monthly_cap.is_none() && limits_bad);
+        committing || (show_auto_pay && pending.monthly_cap.is_none() && limits_bad);
 
     let actions = WalletRequestActions {
         aria_label: "Permission decision".to_string(),
         secondary_label: secondary_label.unwrap_or_else(|| "Deny".to_string()),
         secondary_disabled: committing,
-        primary_label: if gated {
-            "Review pending".to_string()
-        } else if committing {
+        primary_label: if committing {
             "Approving…".to_string()
         } else {
             "Approve".to_string()
@@ -921,11 +907,7 @@ pub fn PermissionRequestPanel(
     } else {
         "action-permission-inline"
     };
-    let state = if gated {
-        "review-pending".to_string()
-    } else {
-        decision.state_attr()
-    };
+    let state = decision.state_attr();
     let origin_for_allow = pending.origin.clone();
 
     let on_primary = EventHandler::new(move |_| {
@@ -1123,9 +1105,6 @@ pub fn PermissionRequestPanel(
                         div { key: "{line}", dt { "Detail" } dd { "{line}" } }
                     }
                 }
-                if gated {
-                    p { class: "settings-row-desc", "Signing BRC-100 actions is not enabled in this build yet." }
-                }
                 if show_auto_pay {
                     AutoPayControls {
                         app_name: pending.app_name.clone(),
@@ -1146,7 +1125,6 @@ pub fn PermissionRequestPanel(
 #[component]
 pub fn CompactPermissionNavFooter(
     modal: crate::brc100_native::PendingPermissionModal,
-    signing_gated: bool,
     #[props(default)] toast: Option<Signal<Option<crate::machines::ToastNotice>>>,
     #[props(default)] nav_dock: Option<Signal<Option<PermissionNavDockState>>>,
     #[props(default)] nav_trigger: Option<Signal<Option<(u64, bool)>>>,
@@ -1156,19 +1134,18 @@ pub fn CompactPermissionNavFooter(
         crate::brc100_native::PendingPermissionModal::Action(v) => (false, v),
     };
     let request_id = view.id;
-    let gated = !is_connect && view.signing_required && signing_gated;
     let origin = view.origin.clone();
     let app_name = view.app_name.clone();
     let title = view.title.clone();
     let dock = nav_dock
         .and_then(|s| s.read().clone())
         .filter(|d| d.request_id == request_id);
-    let primary_disabled = dock.as_ref().map(|d| d.primary_disabled).unwrap_or(gated);
+    let primary_disabled = dock.as_ref().map(|d| d.primary_disabled).unwrap_or(false);
     let secondary_disabled = dock.as_ref().map(|d| d.secondary_disabled).unwrap_or(false);
     let primary_label = dock
         .as_ref()
         .map(|d| d.primary_label.clone())
-        .unwrap_or_else(|| if gated { "Review pending".into() } else { "Approve".into() });
+        .unwrap_or_else(|| "Approve".into());
     let secondary_label = dock
         .as_ref()
         .map(|d| d.secondary_label.clone())
@@ -1245,7 +1222,6 @@ pub fn ConnectPermissionDialog(
                         PermissionRequestPanel {
                             pending: p,
                             placement: "inline".to_string(),
-                            signing_gated: false,
                             on_duration_change,
                             on_allow,
                             on_deny,
@@ -1261,19 +1237,10 @@ pub fn ConnectPermissionDialog(
 #[component]
 pub fn ActionPermissionDialog(
     #[props(default)] pending: Option<PendingPromptView>,
-    #[props(default = true)] signing_gated: bool,
     #[props(default)] on_allow: Option<Callback<Option<AutoPayChoice>, bool>>,
     #[props(default)] on_deny: Option<Callback<(), bool>>,
 ) -> Element {
-    let open = pending.is_some();
-    let gated = pending.as_ref().is_some_and(|p| p.signing_required && signing_gated);
-    let state = if !open {
-        "idle"
-    } else if gated {
-        "review-pending"
-    } else {
-        "pending"
-    };
+    let state = if pending.is_some() { "pending" } else { "idle" };
     rsx! {
         div {
             "data-aeon-scope": "action-permission",
@@ -1286,7 +1253,6 @@ pub fn ActionPermissionDialog(
                         PermissionRequestPanel {
                             pending: p,
                             placement: "inline".to_string(),
-                            signing_gated,
                             secondary_label: Some("Cancel".to_string()),
                             on_allow,
                             on_deny,
@@ -1310,7 +1276,6 @@ pub fn PermissionModalHost(
     if wallet_unlocked {
         return rsx! {};
     }
-    let signing_enabled = crate::native_services::is_native_signing_enabled();
     rsx! {
         if let Some(modal) = pending_perm {
             match modal {
@@ -1342,7 +1307,6 @@ pub fn PermissionModalHost(
                     rsx! {
                         ActionPermissionDialog {
                             pending: Some(view),
-                            signing_gated: !signing_enabled,
                             on_allow: Some(Callback::new(move |choice| {
                                 resolve_permission_allow(request_id, false, &origin, &app_name, &title, choice, toast)
                             })),
@@ -1449,8 +1413,8 @@ mod tests {
             };
             rsx! {
                 div {
-                    PermissionRequestPanel { pending: connect, placement: "inline".to_string(), signing_gated: false }
-                    PermissionRequestPanel { pending: mint, placement: "inline".to_string(), signing_gated: true }
+                    PermissionRequestPanel { pending: connect, placement: "inline".to_string() }
+                    PermissionRequestPanel { pending: mint, placement: "inline".to_string() }
                     PermissionModalHost { wallet_unlocked: true }
                 }
             }
@@ -1462,7 +1426,7 @@ mod tests {
         assert!(html.contains("Extra transaction"), "Mint token should render Extra transaction row");
         assert!(html.contains("100 sats"), "action prompt should fall back to amount_label");
         assert!(html.contains("plus fee"), "action prompt should render amount_note when amount_primary is None");
-        assert!(html.contains("Review pending"), "gated signing action should show Review pending");
+        assert!(html.contains("Approve"), "action prompt should show Approve");
         assert!(!html.to_ascii_lowercase().contains("autofocus"), "approval UI must never set autofocus on decision buttons");
         assert_eq!(DEFAULT_AUTO_PAY_MAX_USD, 10.0, "default auto-pay max USD must match TS ($10)");
     }
@@ -1516,8 +1480,8 @@ mod tests {
             });
             rsx! {
                 div {
-                    section { id: "connect-footer", CompactPermissionNavFooter { modal: connect, signing_gated: false } }
-                    section { id: "gated-footer", CompactPermissionNavFooter { modal: gated, signing_gated: true } }
+                    section { id: "connect-footer", CompactPermissionNavFooter { modal: connect } }
+                    section { id: "action-footer", CompactPermissionNavFooter { modal: gated } }
                 }
             }
         }
@@ -1543,9 +1507,9 @@ mod tests {
             };
             rsx! {
                 div {
-                    IdentityPublishReview { stage: Some("quoting".into()), signing_gated: false }
-                    IdentityPublishReview { stage: Some("publishing".into()), plan: Some(plan.clone()), signing_gated: false }
-                    IdentityPublishReview { stage: Some("refused".into()), error: Some("Insufficient balance for BAP publish".into()), signing_gated: false }
+                    IdentityPublishReview { stage: Some("quoting".into()) }
+                    IdentityPublishReview { stage: Some("publishing".into()), plan: Some(plan.clone()) }
+                    IdentityPublishReview { stage: Some("refused".into()), error: Some("Insufficient balance for BAP publish".into()) }
                 }
             }
         }

@@ -5,6 +5,8 @@
 pub mod beef;
 pub mod brc150;
 pub mod bump;
+pub mod burn_plan;
+pub mod chain_proof_kind;
 pub mod header;
 pub mod issuer;
 pub mod ord;

@@ -760,4 +760,90 @@ mod tests {
             "unexpected extend error: {ext_err}"
         );
     }
+
+    // Ported 1:1 from `src/wallet/brc140IssuedSet.test.ts`
+    #[test]
+    fn issued_slice_set_seals_without_cleartext_isolates_wallets_and_adopts_restored_split() {
+        let root_a = SecretKeyBytes::random().to_hex().to_string();
+        let root_b = SecretKeyBytes::random().to_hex().to_string();
+
+        // 1. Same set on every reveal until rotated; no slice x-coordinate in the clear.
+        let set_a = create_brc140_shares(&root_a, 2, 3).unwrap();
+        let issued_a = Brc140IssuedSet {
+            threshold: set_a.threshold,
+            total_shares: set_a.total_shares,
+            shares: set_a.shares.clone(),
+            integrity: set_a.integrity.clone(),
+            issued_at: 1_700_000_000_001,
+            origin: "issued".into(),
+        };
+        let (key_a, sealed_a) = seal_brc140_issued_set(&root_a, &issued_a).unwrap();
+        for share in &issued_a.shares {
+            assert!(!sealed_a.contains(share.split('.').next().unwrap()));
+        }
+        let unsealed_a = unseal_brc140_issued_set(&root_a, &sealed_a).unwrap();
+        assert_eq!(unsealed_a.shares, issued_a.shares);
+        let rec = recover_root_key_from_brc140_shares(&[
+            issued_a.shares[0].clone(),
+            unsealed_a.shares[2].clone(),
+        ])
+        .unwrap();
+        assert_eq!(rec.root_key_hex, root_a);
+
+        // Rotation replaces the sealed set with fresh shares.
+        let rotated = create_brc140_shares(&root_a, 2, 3).unwrap();
+        assert_ne!(rotated.shares, issued_a.shares);
+        let rotated_issued = Brc140IssuedSet {
+            threshold: rotated.threshold,
+            total_shares: rotated.total_shares,
+            shares: rotated.shares.clone(),
+            integrity: rotated.integrity.clone(),
+            issued_at: 1_700_000_000_002,
+            origin: "issued".into(),
+        };
+        let (_, sealed_rot) = seal_brc140_issued_set(&root_a, &rotated_issued).unwrap();
+        assert_eq!(
+            unseal_brc140_issued_set(&root_a, &sealed_rot).unwrap().shares,
+            rotated.shares
+        );
+
+        // 2. Keeps each wallet's sealed set apart (key prefix + AEAD key isolation).
+        let set_b = create_brc140_shares(&root_b, 2, 3).unwrap();
+        let issued_b = Brc140IssuedSet {
+            threshold: set_b.threshold,
+            total_shares: set_b.total_shares,
+            shares: set_b.shares.clone(),
+            integrity: set_b.integrity.clone(),
+            issued_at: 1_700_000_000_003,
+            origin: "issued".into(),
+        };
+        let (key_b, sealed_b) = seal_brc140_issued_set(&root_b, &issued_b).unwrap();
+        assert_ne!(key_a, key_b);
+        assert!(unseal_brc140_issued_set(&root_b, &sealed_a).is_none());
+        assert!(unseal_brc140_issued_set(&root_a, &sealed_b).is_none());
+
+        // 3. After a slice restore, adopting the holder's split extends on the same polynomial.
+        let held = create_brc140_shares(&root_a, 2, 3).unwrap().shares;
+        let recovered = recover_root_key_from_brc140_shares(&[held[0].clone(), held[1].clone()])
+            .unwrap();
+        let extended = extend_brc140_shares(&root_a, &recovered.shares_used, 3).unwrap();
+        let restored_set = Brc140IssuedSet {
+            threshold: extended.threshold,
+            total_shares: extended.total_shares,
+            shares: extended.shares.clone(),
+            integrity: extended.integrity.clone(),
+            issued_at: 1_700_000_000_004,
+            origin: "restored".into(),
+        };
+        let (_, sealed_restored) = seal_brc140_issued_set(&root_a, &restored_set).unwrap();
+        let shown = unseal_brc140_issued_set(&root_a, &sealed_restored).unwrap();
+        assert_eq!(shown.origin, "restored");
+        assert_eq!(&shown.shares[..2], &[held[0].clone(), held[1].clone()]);
+        let rec_cross = recover_root_key_from_brc140_shares(&[
+            held[2].clone(),
+            shown.shares[2].clone(),
+        ])
+        .unwrap();
+        assert_eq!(rec_cross.root_key_hex, root_a);
+    }
 }

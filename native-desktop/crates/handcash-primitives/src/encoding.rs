@@ -215,4 +215,26 @@ mod tests {
         assert_eq!(encode_hex(&back), txid);
         assert_eq!(encode_hex(&decode_hex("deadbeef").unwrap()), "deadbeef");
     }
+
+    // Ported 1:1 from `src/meridian/encoding.test.ts` (Wave T6)
+    #[test]
+    fn meridian_strict_hex_rejects_unicode_newlines_and_isolates_buffers() {
+        assert_eq!(
+            encode_hex(&[0, 1, 15, 16, 127, 128, 255]),
+            "00010f107f80ff"
+        );
+        assert_eq!(
+            decode_hex("00010F107F80fF").unwrap(),
+            vec![0, 1, 15, 16, 127, 128, 255]
+        );
+        for invalid in [
+            "0", "abc", "gg", "0x00", " 00", "00 ", "00\n", "0g", "ＦＦ", "💰",
+        ] {
+            assert!(decode_hex(invalid).is_err(), "expected error for {invalid:?}");
+        }
+        let mut a = decode_hex("0001").unwrap();
+        let b = decode_hex("0001").unwrap();
+        a.fill(255);
+        assert_eq!(b, vec![0, 1]);
+    }
 }

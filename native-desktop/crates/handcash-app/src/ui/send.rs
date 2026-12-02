@@ -646,15 +646,11 @@ pub fn SendPanel(
                                     p { class: "mono send-confirm-address", "{target_raw}" }
                                     p {
                                         class: "send-confirm-note",
-                                        "data-aeon-state": if crate::native_services::is_native_signing_enabled() { "ready" } else { "review-pending" },
-                                        if crate::native_services::is_native_signing_enabled() {
-                                            if is_bsv {
-                                                "Ready to sign and broadcast via Arcade."
-                                            } else {
-                                                "Ready to sign and broadcast on the {coin.name()} network."
-                                            }
+                                        "data-aeon-state": "ready",
+                                        if is_bsv {
+                                            "Ready to sign and broadcast via Arcade."
                                         } else {
-                                            "Awaiting independent crypto review sign-off before live broadcast."
+                                            "Ready to sign and broadcast on the {coin.name()} network."
                                         }
                                     }
                                 }

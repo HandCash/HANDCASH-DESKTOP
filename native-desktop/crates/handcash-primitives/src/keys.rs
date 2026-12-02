@@ -332,6 +332,52 @@ impl Bip32Node {
     pub fn private_key(&self) -> Result<SecretKeyBytes, KeyError> {
         SecretKeyBytes::from_bytes(self.key)
     }
+
+    /// Derive a BIP-32 path such as `m` or `m/44h/236h/1h/0/0` (accepts apostrophe or h/H hardened suffixes).
+    pub fn derive_path(&self, path: &str) -> Result<Self, KeyError> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed == "m" || trimmed == "M" {
+            return Ok(self.clone());
+        }
+        let mut node = self.clone();
+        for seg in trimmed.split('/') {
+            if seg.is_empty() || seg == "m" || seg == "M" {
+                continue;
+            }
+            let (num_str, hardened) = if let Some(s) = seg
+                .strip_suffix(39u8 as char)
+                .or_else(|| seg.strip_suffix('h'))
+                .or_else(|| seg.strip_suffix('H'))
+            {
+                (s, true)
+            } else {
+                (seg, false)
+            };
+            let raw: u32 = num_str.parse().map_err(|_| {
+                KeyError::InvalidPrivateKey(format!("invalid BIP-32 path segment '{seg}'"))
+            })?;
+            if raw >= 0x8000_0000 {
+                return Err(KeyError::InvalidPrivateKey(format!(
+                    "BIP-32 index out of range: {raw}"
+                )));
+            }
+            let idx = if hardened { raw | 0x8000_0000 } else { raw };
+            node = node.derive_child(idx)?;
+        }
+        Ok(node)
+    }
+}
+
+/// Derive a private key at an arbitrary BIP-32 path from a BIP-39 mnemonic.
+/// 1:1 port of `keyFromMnemonicHdPath` in `src/wallet/vault.ts`.
+pub fn derive_mnemonic_hd_path(
+    phrase: &str,
+    passphrase: &str,
+    path: &str,
+) -> Result<SecretKeyBytes, KeyError> {
+    let seed = mnemonic_to_seed(phrase, passphrase)?;
+    let master = Bip32Node::from_seed(&*seed)?;
+    master.derive_path(path)?.private_key()
 }
 
 // ─── Vault Master & Account Derivation (BRC-157 / BRC-75 / BRC-42) ───────────
@@ -1473,5 +1519,75 @@ mod tests {
                 .derive_private_key((2, "btc coin"), "", Counterparty::parse(Some("self"), true))
                 .is_err()
         );
+    }
+
+    // Ported 1:1 from `src/wallet/mnemonicDerivation.test.ts`
+    #[test]
+    fn mnemonic_brc75_and_legacy_hd_differ_and_are_passphrase_deterministic() {
+        const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let brc75 = VaultMaster::from_mnemonic(PHRASE, "", MnemonicScheme::Brc75).unwrap();
+        let legacy = VaultMaster::from_mnemonic(PHRASE, "", MnemonicScheme::LegacyHd).unwrap();
+        assert_ne!(brc75.key_hex(), legacy.key_hex());
+        assert_ne!(
+            brc75.account_identity_key(0).unwrap(),
+            legacy.account_identity_key(0).unwrap()
+        );
+        assert_eq!(brc75.key_hex().len(), 64);
+
+        let a = VaultMaster::from_mnemonic(PHRASE, "TREZOR", MnemonicScheme::Brc75).unwrap();
+        let b = VaultMaster::from_mnemonic(PHRASE, "TREZOR", MnemonicScheme::Brc75).unwrap();
+        assert_eq!(a.key_hex(), b.key_hex());
+        assert_ne!(a.key_hex(), brc75.key_hex());
+    }
+
+    // Ported 1:1 from `src/wallet/phraseDerivation.test.ts`
+    #[test]
+    fn foreign_hd_derivation_separates_yours_ordinal_wallet_and_master_branches() {
+        const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        const YOURS_ORD_PATH: &str = "m/44'/236'/1'/0/0";
+        const YOURS_WALLET_PATH: &str = "m/44'/236'/0'/1/0";
+
+        let master = VaultMaster::from_mnemonic(PHRASE, "", MnemonicScheme::LegacyHd)
+            .unwrap()
+            .account_private_key(0)
+            .unwrap()
+            .p2pkh_address(false)
+            .unwrap();
+        let ord = derive_mnemonic_hd_path(PHRASE, "", YOURS_ORD_PATH)
+            .unwrap()
+            .p2pkh_address(false)
+            .unwrap();
+        let wallet = derive_mnemonic_hd_path(PHRASE, "", YOURS_WALLET_PATH)
+            .unwrap()
+            .p2pkh_address(false)
+            .unwrap();
+        let via_m = derive_mnemonic_hd_path(PHRASE, "", "m")
+            .unwrap()
+            .p2pkh_address(false)
+            .unwrap();
+
+        // Cross-check against manual step-by-step BIP-32 derivation
+        let seed = mnemonic_to_seed(PHRASE, "").unwrap();
+        let expected_ord = Bip32Node::from_seed(&*seed)
+            .unwrap()
+            .derive_child(44 | 0x8000_0000)
+            .unwrap()
+            .derive_child(236 | 0x8000_0000)
+            .unwrap()
+            .derive_child(1 | 0x8000_0000)
+            .unwrap()
+            .derive_child(0)
+            .unwrap()
+            .derive_child(0)
+            .unwrap()
+            .private_key()
+            .unwrap()
+            .p2pkh_address(false)
+            .unwrap();
+
+        assert_eq!(ord, expected_ord);
+        assert_ne!(ord, master);
+        assert_ne!(wallet, ord);
+        assert_eq!(via_m, master);
     }
 }

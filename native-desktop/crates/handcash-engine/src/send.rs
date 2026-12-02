@@ -17,9 +17,10 @@ use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
 use handcash_net::{BroadcastVerdict, TxSourceKind};
 use handcash_primitives::encoding::sha256;
 use handcash_primitives::keys::{Counterparty, KeyDeriver, SecretKeyBytes};
-use handcash_storage::{NewOutputSpec, UtxoRecord};
+use handcash_storage::{AccountStore, NewOutputSpec, UtxoRecord, UtxoState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -49,6 +50,39 @@ pub struct SendBsvRequest {
     /// When `true`, immediately submits the committed AtomicBEEF through
     /// `Broadcaster::post_beef` (Arcade -> Bitails fallback) and updates outbox status.
     pub broadcast: bool,
+    /// Optional mandatory pre-selected inputs placed before funding UTXOs
+    /// (e.g. 1-sat collectable tip UTXOs for transfer or burn).
+    pub extra_inputs: Vec<UtxoRecord>,
+    /// Optional wallet-owned output specs among `outputs` (e.g. burn recovery output)
+    /// that must be persisted into `utxos` upon commit.
+    pub extra_new_outputs: Vec<NewOutputSpec>,
+    /// Optional transaction type label for local activity (`"send"`, `"transfer"`, `"burn"`, `"action"`).
+    pub tx_type: Option<String>,
+    /// Mark the `items` view projection slice dirty after commit.
+    pub mark_items_dirty: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferCollectablesRequest {
+    pub account_id: String,
+    pub generation: u64,
+    pub outpoints: Vec<String>,
+    pub recipient_locking_script: Vec<u8>,
+    pub description: String,
+    pub counterparty: Option<String>,
+    pub app_origin: Option<String>,
+    pub sat_per_kb: u64,
+    pub broadcast: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BurnCollectablesRequest {
+    pub account_id: String,
+    pub generation: u64,
+    pub outpoints: Vec<String>,
+    pub description: String,
+    pub sat_per_kb: u64,
+    pub broadcast: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +107,17 @@ pub struct CoinSelection {
 /// Deterministically select funding UTXOs (largest-first input order) to cover
 /// `outputs` plus BIP-143 P2PKH network fee at `sat_per_kb`.
 pub fn select_coins_for_outputs(
+    candidates: &[UtxoRecord],
+    outputs: &[SendOutputSpec],
+    sat_per_kb: u64,
+) -> Result<CoinSelection, EngineError> {
+    select_coins_with_extra_inputs(&[], candidates, outputs, sat_per_kb)
+}
+
+/// Deterministically select funding UTXOs on top of mandatory `extra_inputs`
+/// (e.g. 1-sat collectable tip UTXOs) to cover `outputs` plus BIP-143 P2PKH fee.
+pub fn select_coins_with_extra_inputs(
+    extra_inputs: &[UtxoRecord],
     candidates: &[UtxoRecord],
     outputs: &[SendOutputSpec],
     sat_per_kb: u64,
@@ -109,38 +154,57 @@ pub fn select_coins_for_outputs(
         locking_script: vec![0u8; P2PKH_SCRIPT_LEN],
     });
 
-    let mut selected: Vec<UtxoRecord> = Vec::new();
+    let mut selected: Vec<UtxoRecord> = Vec::with_capacity(extra_inputs.len() + 2);
+    let mut seen_outpoints: HashSet<String> = HashSet::with_capacity(extra_inputs.len());
     let mut total_in: u64 = 0;
-    for utxo in candidates {
-        if utxo.satoshis == 0 {
-            continue;
+    for utxo in extra_inputs {
+        if seen_outpoints.insert(utxo.outpoint.clone()) {
+            total_in = total_in.saturating_add(utxo.satoshis);
+            selected.push(utxo.clone());
         }
-        selected.push(utxo.clone());
-        total_in = total_in.saturating_add(utxo.satoshis);
+    }
 
+    let check_ready = |selected: &[UtxoRecord], total_in: u64| -> Option<CoinSelection> {
+        if selected.is_empty() {
+            return None;
+        }
         let fee_no_change = estimate_p2pkh_fee(selected.len(), &tx_outs, rate);
         if total_in < total_out.saturating_add(fee_no_change) {
-            continue;
+            return None;
         }
         let fee_with_change = estimate_p2pkh_fee(selected.len(), &tx_outs_with_change, rate);
         if total_in > total_out.saturating_add(fee_with_change) {
             let change = total_in - total_out - fee_with_change;
-            return Ok(CoinSelection {
-                selected,
+            return Some(CoinSelection {
+                selected: selected.to_vec(),
                 total_in,
                 total_out,
                 fee_sats: fee_with_change,
                 change_sats: Some(change),
             });
         }
-        // Remainder is zero or smaller than the extra change-output fee: absorb into fee.
-        return Ok(CoinSelection {
-            selected,
+        Some(CoinSelection {
+            selected: selected.to_vec(),
             total_in,
             total_out,
             fee_sats: total_in - total_out,
             change_sats: None,
-        });
+        })
+    };
+
+    if let Some(sel) = check_ready(&selected, total_in) {
+        return Ok(sel);
+    }
+
+    for utxo in candidates {
+        if utxo.satoshis == 0 || !seen_outpoints.insert(utxo.outpoint.clone()) {
+            continue;
+        }
+        selected.push(utxo.clone());
+        total_in = total_in.saturating_add(utxo.satoshis);
+        if let Some(sel) = check_ready(&selected, total_in) {
+            return Ok(sel);
+        }
     }
 
     let needed = total_out.saturating_add(estimate_p2pkh_fee(selected.len().max(1), &tx_outs, rate));
@@ -291,7 +355,15 @@ impl WalletEngine {
         };
 
         let candidates = store.list_spendable_funding_utxos()?;
-        let selection = select_coins_for_outputs(&candidates, &req.outputs, req.sat_per_kb)?;
+        let selection = select_coins_with_extra_inputs(
+            &req.extra_inputs,
+            &candidates,
+            &req.outputs,
+            req.sat_per_kb,
+        )?;
+        let is_testnet = req.account_id.starts_with("test:") || self.broadcaster.is_testnet();
+        let fetcher = self.fetcher.with_testnet(is_testnet);
+        let broadcaster = self.broadcaster.with_testnet(is_testnet);
         let outpoints: Vec<String> = selection
             .selected
             .iter()
@@ -306,7 +378,7 @@ impl WalletEngine {
 
         // 2. Hydrate 100% of input source transactions (local blobs first, then ChainFetcher).
         let hydrated = draft
-            .hydrate(Some(&self.fetcher), true, ts)
+            .hydrate(Some(&fetcher), true, ts)
             .await
             .map_err(map_spend_err)?;
 
@@ -325,7 +397,7 @@ impl WalletEngine {
                 locking_script: o.locking_script.clone(),
             })
             .collect();
-        let mut new_outputs: Vec<NewOutputSpec> = Vec::new();
+        let mut new_outputs: Vec<NewOutputSpec> = req.extra_new_outputs.clone();
         if let Some(change_sats) = selection.change_sats {
             let change_vout = tx_outputs.len() as u32;
             let (change_out, change_spec) =
@@ -414,12 +486,17 @@ impl WalletEngine {
             .map_err(|e| EngineError::InvalidParam(format!("AtomicBEEF build failed: {e}")))?;
 
         // 8. Commit atomically to SQLite (point of no return; outbox row enqueued).
-        let net_satoshis = -((selection.total_out.saturating_add(selection.fee_sats)) as i64);
+        let owned_out_sats: u64 = req.extra_new_outputs.iter().map(|o| o.satoshis).sum();
+        let net_satoshis = -((selection
+            .total_out
+            .saturating_sub(owned_out_sats)
+            .saturating_add(selection.fee_sats)) as i64);
+        let tx_type = req.tx_type.unwrap_or_else(|| "send".to_string());
         let signed = verified
             .commit_signed(
                 txid.clone(),
                 req.description,
-                "send".to_string(),
+                tx_type,
                 net_satoshis,
                 selection.fee_sats,
                 req.counterparty,
@@ -433,7 +510,7 @@ impl WalletEngine {
 
         // 9. Optionally drain immediately through Broadcaster::post_beef (Arcade -> Bitails).
         let broadcast_verdict = if req.broadcast {
-            let verdict = self.broadcaster.post_beef(&atomic_beef).await;
+            let verdict = broadcaster.post_beef(&atomic_beef).await;
             let drain_ts = now_ms();
             if let Ok(due) = store.list_due_outbox(drain_ts + 60_000, 32) {
                 for entry in due
@@ -466,7 +543,7 @@ impl WalletEngine {
             req.generation,
             DirtySlices {
                 balance: true,
-                items: false,
+                items: req.mark_items_dirty || !req.extra_inputs.is_empty(),
                 activity: true,
                 sync: false,
             },
@@ -481,6 +558,151 @@ impl WalletEngine {
             broadcast_verdict,
         })
     }
+
+    /// Transfer one or more held 1Sat collectables to `recipient_locking_script` via `send_bsv`.
+    /// Reads exact held tip rows by indexed outpoint (never scans the whole `1sat` basket)
+    /// and refuses tips missing BRC-29 custody metadata (never guesses the root key).
+    pub async fn transfer_collectables(
+        &self,
+        req: TransferCollectablesRequest,
+        deriver: &KeyDeriver,
+    ) -> Result<SendBsvResult, EngineError> {
+        if req.recipient_locking_script.is_empty() {
+            return Err(EngineError::InvalidParam(
+                "Invalid recipient locking script.".into(),
+            ));
+        }
+        let store = self.active_store_for(&req.account_id, req.generation)?;
+        let tips = load_and_validate_collectable_tips(&store, &req.outpoints)?;
+        let outputs: Vec<SendOutputSpec> = tips
+            .iter()
+            .map(|_| SendOutputSpec {
+                locking_script: req.recipient_locking_script.clone(),
+                satoshis: 1,
+            })
+            .collect();
+        self.send_bsv(
+            SendBsvRequest {
+                account_id: req.account_id,
+                generation: req.generation,
+                outputs,
+                description: req.description,
+                counterparty: req.counterparty,
+                app_origin: req.app_origin,
+                sat_per_kb: req.sat_per_kb,
+                broadcast: req.broadcast,
+                extra_inputs: tips,
+                extra_new_outputs: Vec::new(),
+                tx_type: Some("transfer".into()),
+                mark_items_dirty: true,
+            },
+            deriver,
+        )
+        .await
+    }
+
+    /// Burn one or more held 1Sat collectables via `send_bsv`, packing the recovered
+    /// physical satoshis into a single self-owned BRC-29 output (`max(2, count)` sats)
+    /// so ordinal identity is terminated while preserving value.
+    pub async fn burn_collectables(
+        &self,
+        req: BurnCollectablesRequest,
+        deriver: &KeyDeriver,
+    ) -> Result<SendBsvResult, EngineError> {
+        let store = self.active_store_for(&req.account_id, req.generation)?;
+        let tips = load_and_validate_collectable_tips(&store, &req.outpoints)?;
+        let recover_sats = (tips.len() as u64).max(2);
+        let tag = format!("burn-{}-{}", now_ms(), tips.len());
+        let (recovery_out, recovery_spec) =
+            build_brc29_change_output(deriver, &tag, 0, recover_sats)?;
+        self.send_bsv(
+            SendBsvRequest {
+                account_id: req.account_id,
+                generation: req.generation,
+                outputs: vec![SendOutputSpec {
+                    locking_script: recovery_out.locking_script,
+                    satoshis: recover_sats,
+                }],
+                description: req.description,
+                counterparty: None,
+                app_origin: None,
+                sat_per_kb: req.sat_per_kb,
+                broadcast: req.broadcast,
+                extra_inputs: tips,
+                extra_new_outputs: vec![recovery_spec],
+                tx_type: Some("burn".into()),
+                mark_items_dirty: true,
+            },
+            deriver,
+        )
+        .await
+    }
+
+    fn active_store_for(
+        &self,
+        account_id: &str,
+        generation: u64,
+    ) -> Result<Arc<AccountStore>, EngineError> {
+        let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let active = guard.as_ref().ok_or(EngineError::NoActiveAccount)?;
+        if active.account_id != account_id {
+            return Err(EngineError::WrongAccount);
+        }
+        if active.generation != generation {
+            return Err(EngineError::StaleGeneration {
+                expected: active.generation,
+                got: generation,
+            });
+        }
+        Ok(Arc::clone(&active.store))
+    }
+}
+
+fn load_and_validate_collectable_tips(
+    store: &AccountStore,
+    raw_outpoints: &[String],
+) -> Result<Vec<UtxoRecord>, EngineError> {
+    let normalized = crate::collectable_send_run::normalize_outpoints(raw_outpoints);
+    if normalized.is_empty() {
+        return Err(EngineError::InvalidParam(
+            "Select at least one collectable first.".into(),
+        ));
+    }
+    let rows = store.get_utxos_by_outpoints(&normalized)?;
+    let by_op: HashMap<String, UtxoRecord> = rows
+        .into_iter()
+        .map(|r| (r.outpoint.clone(), r))
+        .collect();
+    let mut tips = Vec::with_capacity(normalized.len());
+    for op in &normalized {
+        let Some(rec) = by_op.get(op) else {
+            return Err(EngineError::InvalidParam(format!(
+                "Collectable is no longer in this wallet: {op}"
+            )));
+        };
+        if rec.state != UtxoState::Spendable {
+            return Err(EngineError::InvalidParam(format!(
+                "Collectable is no longer unspent: {op}"
+            )));
+        }
+        if rec.basket != "1sat" || rec.satoshis != 1 {
+            return Err(EngineError::InvalidParam(format!(
+                "Collectable UTXO is not a 1-sat ordinal: {op}"
+            )));
+        }
+        let has_custody = rec
+            .derivation_json
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !has_custody {
+            return Err(EngineError::InvalidParam(format!(
+                "Collectable missing BRC-29 custody metadata: {op}"
+            )));
+        }
+        tips.push(rec.clone());
+    }
+    Ok(tips)
 }
 
 #[cfg(test)]
@@ -523,7 +745,7 @@ mod tests {
         }];
         // Single UTXO with change
         let u1 = make_utxo(&"11".repeat(32), 0, 50_000, None);
-        let sel = select_coins_for_outputs(&[u1.clone()], &out, 100).unwrap();
+        let sel = select_coins_for_outputs(std::slice::from_ref(&u1), &out, 100).unwrap();
         assert_eq!(sel.selected.len(), 1);
         assert_eq!(sel.fee_sats, 23); // (10 + 148 + 34 + 34) = 226 bytes @ 100 sat/kB -> ceil(22.6) = 23
         assert_eq!(sel.change_sats, Some(50_000 - 10_000 - 23));
@@ -647,6 +869,10 @@ mod tests {
                     app_origin: None,
                     sat_per_kb: 100,
                     broadcast: false,
+                    extra_inputs: Vec::new(),
+                    extra_new_outputs: Vec::new(),
+                    tx_type: None,
+                    mark_items_dirty: false,
                 },
                 &deriver,
             ))
@@ -657,9 +883,11 @@ mod tests {
         assert_eq!(res.change_sats, Some(100_000 - 40_000 - 23));
         assert!(res.atomic_beef.starts_with(&ATOMIC_BEEF_PREFIX));
 
-        // Parse AtomicBEEF back and verify signed input.
+        // Parse AtomicBEEF back, verify Arcade EF extraction succeeds, and verify signed input.
         let parsed_beef = Beef::from_bytes(&res.atomic_beef).unwrap();
         assert_eq!(parsed_beef.atomic_txid.as_deref(), Some(res.txid.as_str()));
+        let ef = parsed_beef.ef_bytes_for(&res.txid).unwrap();
+        assert!(!ef.is_empty());
         let signed_tx = parsed_beef.find_tx(&res.txid).unwrap();
         assert!(verify_p2pkh_input(signed_tx, 0, &fund_script, 100_000).unwrap());
 
@@ -669,6 +897,243 @@ mod tests {
             .block_on(engine.read_balance(&account_id, act.generation))
             .unwrap();
         assert_eq!(bal.displayed_sats, 100_000 - 40_000 - 23);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn seed_funding_and_1sat_items(
+        engine: &WalletEngine,
+        deriver: &KeyDeriver,
+        item_count: usize,
+        with_custody: bool,
+    ) -> (Vec<String>, Vec<Vec<u8>>, Vec<u8>) {
+        let fund_deriv = serde_json::json!({
+            "type": "brc29",
+            "derivationPrefix": "ZnVuZA==",
+            "derivationSuffix": "b3V0MA==",
+        })
+        .to_string();
+        let fund_pk = deriver
+            .derive_public_key(BRC29_PROTOCOL, "ZnVuZA== b3V0MA==", Counterparty::SelfParty, true)
+            .unwrap();
+        let fund_script = p2pkh_locking_script_from_pubkey(&fund_pk);
+        let fund_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "00".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01, 0x01],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 50_000,
+                locking_script: fund_script.clone(),
+            }],
+            lock_time: 0,
+        };
+        let fund_raw = fund_tx.to_bytes().unwrap();
+        let fund_txid = fund_tx.txid_hex().unwrap();
+
+        let mut item_outpoints = Vec::new();
+        let mut item_scripts = Vec::new();
+        {
+            let guard = engine.active.lock().unwrap();
+            let rt = guard.as_ref().unwrap();
+            rt.store
+                .upsert_tx_blob(&fund_txid, "raw_tx", &fund_raw, 1_000)
+                .unwrap();
+            rt.store
+                .upsert_utxo(&make_utxo(&fund_txid, 0, 50_000, Some(fund_deriv)), 1_000)
+                .unwrap();
+            for i in 0..item_count {
+                let prefix = BASE64.encode(format!("item-p-{i}"));
+                let suffix = BASE64.encode(format!("item-s-{i}"));
+                let key_id = format!("{prefix} {suffix}");
+                let item_pk = deriver
+                    .derive_public_key(BRC29_PROTOCOL, &key_id, Counterparty::SelfParty, true)
+                    .unwrap();
+                let item_script = p2pkh_locking_script_from_pubkey(&item_pk);
+                let item_tx = Transaction {
+                    version: 1,
+                    inputs: vec![TxInput {
+                        prev_txid: format!("{:02x}", i + 1).repeat(32),
+                        prev_vout: 0,
+                        unlocking_script: vec![0x01, 0x02],
+                        sequence: 0xffff_ffff,
+                    }],
+                    outputs: vec![TxOutput {
+                        satoshis: 1,
+                        locking_script: item_script.clone(),
+                    }],
+                    lock_time: 0,
+                };
+                let item_raw = item_tx.to_bytes().unwrap();
+                let item_txid = item_tx.txid_hex().unwrap();
+                let deriv_json = with_custody.then(|| {
+                    serde_json::json!({
+                        "type": "brc29",
+                        "derivationPrefix": prefix,
+                        "derivationSuffix": suffix,
+                    })
+                    .to_string()
+                });
+                let outpoint = format!("{item_txid}.0");
+                rt.store
+                    .upsert_tx_blob(&item_txid, "raw_tx", &item_raw, 1_000)
+                    .unwrap();
+                rt.store
+                    .upsert_utxo(
+                        &UtxoRecord {
+                            outpoint: outpoint.clone(),
+                            txid: item_txid,
+                            vout: 0,
+                            satoshis: 1,
+                            basket: "1sat".into(),
+                            state: UtxoState::Spendable,
+                            is_change: false,
+                            derivation_json: deriv_json,
+                            script_blob_hash: None,
+                            spent_by_txid: None,
+                        },
+                        1_000,
+                    )
+                    .unwrap();
+                item_outpoints.push(outpoint);
+                item_scripts.push(item_script);
+            }
+            rt.holding.lock().unwrap().mark_checked(1_000);
+        }
+        (item_outpoints, item_scripts, fund_script)
+    }
+
+    #[test]
+    fn transfer_collectables_transfers_1sat_items_and_refuses_missing_custody() {
+        let dir = temp_dir("xfer");
+        let engine = WalletEngine::open(&dir, true).unwrap();
+        let root = SecretKeyBytes::from_hex(&"33".repeat(32)).unwrap();
+        let deriver = KeyDeriver::new(root);
+        let account_id = format!("test:{}", deriver.identity_key_hex().unwrap());
+        let act = engine.activate_account(&account_id).unwrap();
+
+        let (ops, item_scripts, fund_script) = seed_funding_and_1sat_items(&engine, &deriver, 2, true);
+        let dest_script = address_to_locking_script("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa").unwrap();
+        // Pass underscore-formatted outpoint for the second item to verify normalization.
+        let input_ops = vec![ops[0].clone(), ops[1].replace('.', "_")];
+        let res = engine
+            .runtime_handle()
+            .block_on(engine.transfer_collectables(
+                TransferCollectablesRequest {
+                    account_id: account_id.clone(),
+                    generation: act.generation,
+                    outpoints: input_ops,
+                    recipient_locking_script: dest_script.clone(),
+                    description: "Transfer 2 items".into(),
+                    counterparty: Some("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".into()),
+                    app_origin: None,
+                    sat_per_kb: 100,
+                    broadcast: false,
+                },
+                &deriver,
+            ))
+            .unwrap();
+
+        let parsed = Beef::from_bytes(&res.atomic_beef).unwrap();
+        assert!(parsed.ef_bytes_for(&res.txid).is_ok());
+        let tx = parsed.find_tx(&res.txid).unwrap();
+        assert_eq!(tx.inputs.len(), 3); // 2 items + 1 funding
+        assert_eq!(tx.outputs.len(), 3); // 2x 1-sat recipient + 1 change
+        assert_eq!(tx.outputs[0].satoshis, 1);
+        assert_eq!(tx.outputs[0].locking_script, dest_script);
+        assert_eq!(tx.outputs[1].satoshis, 1);
+        assert_eq!(tx.outputs[1].locking_script, dest_script);
+        assert!(verify_p2pkh_input(tx, 0, &item_scripts[0], 1).unwrap());
+        assert!(verify_p2pkh_input(tx, 1, &item_scripts[1], 1).unwrap());
+        assert!(verify_p2pkh_input(tx, 2, &fund_script, 50_000).unwrap());
+
+        // Refuses missing BRC-29 custody metadata (never guesses root key).
+        let dir2 = temp_dir("xfer-nocustody");
+        let engine2 = WalletEngine::open(&dir2, true).unwrap();
+        let act2 = engine2.activate_account(&account_id).unwrap();
+        let (ops2, _, _) = seed_funding_and_1sat_items(&engine2, &deriver, 1, false);
+        let err = engine2
+            .runtime_handle()
+            .block_on(engine2.transfer_collectables(
+                TransferCollectablesRequest {
+                    account_id: account_id.clone(),
+                    generation: act2.generation,
+                    outpoints: ops2,
+                    recipient_locking_script: dest_script,
+                    description: "Transfer".into(),
+                    counterparty: None,
+                    app_origin: None,
+                    sat_per_kb: 100,
+                    broadcast: false,
+                },
+                &deriver,
+            ))
+            .unwrap_err();
+        assert!(err.to_string().contains("custody metadata"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn burn_collectables_destroys_1sat_identity_and_recovers_sats() {
+        let dir = temp_dir("burn");
+        let engine = WalletEngine::open(&dir, true).unwrap();
+        let root = SecretKeyBytes::from_hex(&"44".repeat(32)).unwrap();
+        let deriver = KeyDeriver::new(root);
+        let account_id = format!("test:{}", deriver.identity_key_hex().unwrap());
+        let act = engine.activate_account(&account_id).unwrap();
+
+        let (ops, item_scripts, fund_script) = seed_funding_and_1sat_items(&engine, &deriver, 1, true);
+        let res = engine
+            .runtime_handle()
+            .block_on(engine.burn_collectables(
+                BurnCollectablesRequest {
+                    account_id: account_id.clone(),
+                    generation: act.generation,
+                    outpoints: ops.clone(),
+                    description: "Burn 1 item".into(),
+                    sat_per_kb: 100,
+                    broadcast: false,
+                },
+                &deriver,
+            ))
+            .unwrap();
+
+        let parsed = Beef::from_bytes(&res.atomic_beef).unwrap();
+        assert!(parsed.ef_bytes_for(&res.txid).is_ok());
+        let tx = parsed.find_tx(&res.txid).unwrap();
+        assert_eq!(tx.inputs.len(), 2); // 1 item + 1 funding
+        assert_eq!(tx.outputs[0].satoshis, 2); // max(2, 1) recovery output terminates 1-sat identity
+        assert!(verify_p2pkh_input(tx, 0, &item_scripts[0], 1).unwrap());
+        assert!(verify_p2pkh_input(tx, 1, &fund_script, 50_000).unwrap());
+
+        // Spendable balance = 50_000 (funding) + 1 (burned item) - fee.
+        let bal = engine
+            .runtime_handle()
+            .block_on(engine.read_balance(&account_id, act.generation))
+            .unwrap();
+        assert_eq!(bal.displayed_sats, 50_000 + 1 - res.fee_sats);
+
+        // Re-burning the same outpoint fails as no longer unspent.
+        let err = engine
+            .runtime_handle()
+            .block_on(engine.burn_collectables(
+                BurnCollectablesRequest {
+                    account_id: account_id.clone(),
+                    generation: act.generation,
+                    outpoints: ops,
+                    description: "Burn again".into(),
+                    sat_per_kb: 100,
+                    broadcast: false,
+                },
+                &deriver,
+            ))
+            .unwrap_err();
+        assert!(err.to_string().contains("no longer unspent"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

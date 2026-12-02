@@ -152,6 +152,23 @@ pub struct ActivityPage {
     pub total: u64,
 }
 
+/// NFT (`1sat`) or token (`bsv21`/`bnt`) asset created or spent by an activity transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityTxAsset {
+    pub txid: String,
+    pub outpoint: String,
+    pub origin_outpoint: String,
+    pub basket: String,
+    /// `"created"` (incoming/minted/imported) or `"spent"` (outgoing/sent/burned).
+    pub role: String,
+    pub name: String,
+    pub mime: String,
+    pub authenticity_status: String,
+    pub art_blob_hash: Option<String>,
+    pub derivation_json: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewOutputSpec {
@@ -376,16 +393,59 @@ impl AccountStore {
         })
     }
 
-    /// List spendable funding UTXOs (`is_change = 1`, `state = 'spendable'`),
-    /// ordered largest-first for deterministic coin selection.
+    /// Look up exact UTXO rows by outpoint using the primary key index (no full-basket scan).
+    pub fn get_utxos_by_outpoints(
+        &self,
+        outpoints: &[String],
+    ) -> Result<Vec<UtxoRecord>, StorageError> {
+        if outpoints.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT outpoint, txid, vout, satoshis, basket, state, is_change,
+                        derivation_json, script_blob_hash, spent_by_txid
+                 FROM utxos
+                 WHERE outpoint = ?1",
+            )?;
+            let mut out = Vec::with_capacity(outpoints.len());
+            for op in outpoints {
+                let row = stmt
+                    .query_row([op.as_str()], |r| {
+                        let state_str: String = r.get(5)?;
+                        let is_change_i: i64 = r.get(6)?;
+                        Ok(UtxoRecord {
+                            outpoint: r.get(0)?,
+                            txid: r.get(1)?,
+                            vout: r.get::<_, i64>(2)? as u32,
+                            satoshis: r.get::<_, i64>(3)?.max(0) as u64,
+                            basket: r.get(4)?,
+                            state: UtxoState::parse(&state_str).unwrap_or(UtxoState::Spendable),
+                            is_change: is_change_i != 0,
+                            derivation_json: r.get(7)?,
+                            script_blob_hash: r.get(8)?,
+                            spent_by_txid: r.get(9)?,
+                        })
+                    })
+                    .optional()?;
+                if let Some(rec) = row {
+                    out.push(rec);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// List spendable funding UTXOs (`is_change = 1`, `state IN ('spendable', 'unconfirmed_change')`),
+    /// preferring confirmed spendable UTXOs first, then ordered largest-first for deterministic coin selection.
     pub fn list_spendable_funding_utxos(&self) -> Result<Vec<UtxoRecord>, StorageError> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT outpoint, txid, vout, satoshis, basket, state, is_change,
                         derivation_json, script_blob_hash, spent_by_txid
                  FROM utxos
-                 WHERE is_change = 1 AND state = 'spendable' AND satoshis > 0
-                 ORDER BY satoshis DESC, outpoint ASC",
+                 WHERE is_change = 1 AND state IN ('spendable', 'unconfirmed_change') AND satoshis > 0
+                 ORDER BY CASE WHEN state = 'spendable' THEN 0 ELSE 1 END, satoshis DESC, outpoint ASC",
             )?;
             let rows = stmt.query_map([], |r| {
                 let state_str: String = r.get(5)?;
@@ -647,6 +707,110 @@ impl AccountStore {
                 next_cursor,
                 total: total.max(0) as u64,
             })
+        })
+    }
+
+    /// Fetch all `1sat`, `bsv21`, and `bnt` assets created or spent by the given transaction IDs.
+    /// Used to enrich Activity rows (including older history items not in the first items page)
+    /// with NFT names, origins, images, batch counts, and token amounts/symbols/icons.
+    pub fn read_activity_tx_assets(
+        &self,
+        txids: &[String],
+    ) -> Result<Vec<ActivityTxAsset>, StorageError> {
+        let normalized: Vec<String> = txids
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if normalized.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: std::collections::HashSet<String> = normalized.iter().cloned().collect();
+        self.with_reader(|conn| {
+            let mut out = Vec::new();
+            for chunk in normalized.chunks(200) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT u.txid, u.spent_by_txid, u.outpoint, u.basket, u.derivation_json,
+                            COALESCE(i.origin_outpoint, u.outpoint),
+                            COALESCE(i.name, ''),
+                            COALESCE(i.mime, ''),
+                            COALESCE(i.authenticity_status, 'unproven'),
+                            i.art_blob_hash
+                     FROM utxos u
+                     LEFT JOIN items i ON i.outpoint = u.outpoint
+                     WHERE u.basket IN ('1sat', 'bsv21', 'bnt')
+                       AND (LOWER(u.txid) IN ({placeholders}) OR LOWER(u.spent_by_txid) IN ({placeholders}))
+                     ORDER BY u.created_at_ms ASC, u.vout ASC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let params_refs: Vec<&dyn rusqlite::ToSql> =
+                    chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+                let rows = stmt.query_map(params_refs.as_slice(), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (
+                        created_txid,
+                        spent_by_txid,
+                        outpoint,
+                        basket,
+                        derivation_json,
+                        origin_outpoint,
+                        name,
+                        mime,
+                        authenticity_status,
+                        art_blob_hash,
+                    ) = row?;
+                    let c_low = created_txid.trim().to_ascii_lowercase();
+                    if wanted.contains(&c_low) {
+                        out.push(ActivityTxAsset {
+                            txid: c_low,
+                            outpoint: outpoint.clone(),
+                            origin_outpoint: origin_outpoint.clone(),
+                            basket: basket.clone(),
+                            role: "created".into(),
+                            name: name.clone(),
+                            mime: mime.clone(),
+                            authenticity_status: authenticity_status.clone(),
+                            art_blob_hash: art_blob_hash.clone(),
+                            derivation_json: derivation_json.clone(),
+                        });
+                    }
+                    if let Some(sp) = spent_by_txid {
+                        let s_low = sp.trim().to_ascii_lowercase();
+                        if wanted.contains(&s_low) {
+                            out.push(ActivityTxAsset {
+                                txid: s_low,
+                                outpoint,
+                                origin_outpoint,
+                                basket,
+                                role: "spent".into(),
+                                name,
+                                mime,
+                                authenticity_status,
+                                art_blob_hash,
+                                derivation_json,
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -1416,7 +1580,8 @@ impl AccountStore {
     ) -> Result<(), StorageError> {
         self.with_writer(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let art_hash = if let Some(bytes) = art_bytes.filter(|b| !b.is_empty()) {
+            let is_image = content_type.trim().to_ascii_lowercase().starts_with("image/");
+            let art_hash = if let Some(bytes) = art_bytes.filter(|b| is_image && !b.is_empty()) {
                 let h = encode_hex(&sha256(bytes));
                 tx.execute(
                     "INSERT OR IGNORE INTO blobs (sha256, kind, byte_len, data, created_at_ms)
@@ -1668,5 +1833,108 @@ mod tests {
         assert_eq!(store.merge_facts(&facts).unwrap(), 0);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn large_blobs_and_wallet_rows_survive_reopen() {
+        let path = temp_db("large-blob-reopen");
+        let large_len = 12 * 1024 * 1024 + 37; // > 12 MB chat attachment payload
+        let mut large_bytes = vec![0u8; large_len];
+        for (i, b) in large_bytes.iter_mut().enumerate() {
+            *b = ((i * 31 + 7) & 0xff) as u8;
+        }
+        let blob_hash = {
+            let store = AccountStore::open(&path, 2).unwrap();
+            let h1 = store.put_blob("chat_attachment", &large_bytes, 1_000).unwrap();
+            // Content-addressed dedup: storing again returns identical SHA-256 hash.
+            let h2 = store.put_blob("chat_attachment", &large_bytes, 2_000).unwrap();
+            assert_eq!(h1, h2);
+            store
+                .upsert_utxo(
+                    &UtxoRecord {
+                        outpoint: format!("{}.0", "33".repeat(32)),
+                        txid: "33".repeat(32),
+                        vout: 0,
+                        satoshis: 12_345,
+                        basket: "default".into(),
+                        state: UtxoState::Spendable,
+                        is_change: true,
+                        derivation_json: None,
+                        script_blob_hash: None,
+                        spent_by_txid: None,
+                    },
+                    1_000,
+                )
+                .unwrap();
+            h1
+        };
+
+        // Reopen from disk and verify exact byte-for-byte persistence.
+        let reopened = AccountStore::open(&path, 2).unwrap();
+        assert_eq!(reopened.balance_summary().unwrap().spendable_sats, 12_345);
+        let got = reopened.get_blob(&blob_hash).unwrap().expect("large blob must persist across reopen");
+        assert_eq!(got.len(), large_bytes.len());
+        assert_eq!(got, large_bytes);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn read_activity_tx_assets_returns_created_and_spent_nfts_and_tokens() {
+        let path = temp_db("act-assets");
+        let store = AccountStore::open(&path, 2).unwrap();
+        let nft_tx = "aa".repeat(32);
+        let spend_tx = "bb".repeat(32);
+        let tok_tx = "cc".repeat(32);
+
+        store.upsert_utxo(&UtxoRecord {
+            outpoint: format!("{nft_tx}.0"),
+            txid: nft_tx.clone(),
+            vout: 0,
+            satoshis: 1,
+            basket: "1sat".into(),
+            state: UtxoState::Spent,
+            is_change: false,
+            derivation_json: None,
+            script_blob_hash: None,
+            spent_by_txid: Some(spend_tx.clone()),
+        }, 1_000).unwrap();
+        store.upsert_item(&ItemCardRow {
+            outpoint: format!("{nft_tx}.0"),
+            origin_outpoint: format!("{nft_tx}.0"),
+            basket: "1sat".into(),
+            authenticity_status: "proven_brc150".into(),
+            authenticity_reason: None,
+            verified_at_ms: Some(1_000),
+            issuer_key: None,
+            name: "Pixel Fox #7".into(),
+            mime: "image/png".into(),
+            art_blob_hash: None,
+            sort_key: 1,
+        }, 1_000).unwrap();
+        store.upsert_utxo(&UtxoRecord {
+            outpoint: format!("{tok_tx}.0"),
+            txid: tok_tx.clone(),
+            vout: 0,
+            satoshis: 1,
+            basket: "bsv21".into(),
+            state: UtxoState::Spendable,
+            is_change: false,
+            derivation_json: Some(r#"{"p":"bsv-20","op":"deploy+mint","amt":"1000","sym":"REF"}"# .into()),
+            script_blob_hash: None,
+            spent_by_txid: None,
+        }, 2_000).unwrap();
+
+        let assets = store.read_activity_tx_assets(&[nft_tx.clone(), spend_tx.clone(), tok_tx.clone()]).unwrap();
+        assert_eq!(assets.len(), 3);
+        assert!(assets.iter().any(|a| a.txid == nft_tx && a.role == "created" && a.name == "Pixel Fox #7" && a.authenticity_status == "proven_brc150"));
+        assert!(assets.iter().any(|a| a.txid == spend_tx && a.role == "spent" && a.name == "Pixel Fox #7"));
+        assert!(assets.iter().any(|a| a.txid == tok_tx && a.basket == "bsv21" && a.derivation_json.as_deref().is_some_and(|j| j.contains("REF"))));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 }

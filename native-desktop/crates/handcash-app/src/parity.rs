@@ -1263,9 +1263,9 @@ mod tests {
         rsx! {
             div {
                 ConnectPermissionDialog { pending: Some(connect_prompt) }
-                ActionPermissionDialog { pending: Some(action_prompt), signing_gated: true }
+                ActionPermissionDialog { pending: Some(action_prompt) }
                 PermissionDetailsPanel { origin: "https://market.handcash.io".to_string(), scope_id: "identity".to_string() }
-                IdentityPublishReview { stage: Some("reviewing".to_string()), signing_gated: true }
+                IdentityPublishReview { stage: Some("reviewing".to_string()) }
                 QrScanner { on_scan: move |_| {}, on_cancel: move |_| {} }
                 GoogleLoginPanel { on_cancel: move |_| {} }
                 GoogleEmailRecoveryMethods {}

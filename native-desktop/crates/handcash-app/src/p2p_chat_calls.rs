@@ -58,7 +58,8 @@ pub fn parse_chat_command(raw: &str) -> Option<ChatSlashCommand> {
     }
 }
 
-/// Validate and encode raw bytes into a `ChatAttachment` (enforces 8 MB limit).
+/// Validate and encode raw bytes into a `ChatAttachment`.
+/// Oversize/quota limits are deferred for now so large chat files persist and encode cleanly.
 pub fn encode_chat_attachment(
     filename: &str,
     mime_type: &str,
@@ -66,12 +67,6 @@ pub fn encode_chat_attachment(
 ) -> Result<ChatAttachment, String> {
     if bytes.is_empty() {
         return Err("Cannot attach an empty file.".into());
-    }
-    if bytes.len() > MAX_CHAT_ATTACHMENT_BYTES {
-        return Err(format!(
-            "File exceeds the {} MB attachment limit.",
-            MAX_CHAT_ATTACHMENT_BYTES / (1024 * 1024)
-        ));
     }
     Ok(ChatAttachment {
         filename: filename.to_string(),
@@ -341,10 +336,12 @@ mod tests {
     }
 
     #[test]
-    fn attachment_enforces_size_limit_and_roundtrips_brc78_chat() {
+    fn attachment_accepts_large_files_and_roundtrips_brc78_chat() {
         assert!(encode_chat_attachment("empty.txt", "text/plain", &[]).is_err());
-        let big = vec![0u8; MAX_CHAT_ATTACHMENT_BYTES + 1];
-        assert!(encode_chat_attachment("huge.bin", "application/octet-stream", &big).is_err());
+        let big = vec![0x5au8; MAX_CHAT_ATTACHMENT_BYTES + 1024];
+        let encoded_big =
+            encode_chat_attachment("large.bin", "application/octet-stream", &big).unwrap();
+        assert_eq!(encoded_big.size_bytes, big.len());
         let ok = encode_chat_attachment("hi.txt", "text/plain", b"hello").unwrap();
         assert_eq!(ok.size_bytes, 5);
 

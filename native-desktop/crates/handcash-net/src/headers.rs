@@ -192,8 +192,25 @@ mod tests {
         });
         assert!(parse_and_verify_header(&valid, Some(0)).is_some());
 
-        let mut forged = valid;
+        let mut forged = valid.clone();
         forged["nonce"] = json!(1);
         assert!(parse_and_verify_header(&forged, Some(0)).is_none());
+
+        // Rejects height mismatch
+        assert!(parse_and_verify_header(&valid, Some(1)).is_none());
+
+        // Accepts wrapped `{ header: ... }` and `{ value: ... }` payloads + numeric bits
+        let wrapped_header = json!({ "header": valid });
+        assert!(parse_and_verify_header(&wrapped_header, Some(0)).is_some());
+
+        let mut numeric_bits = valid.clone();
+        numeric_bits["bits"] = json!(0x1d00ffffu64);
+        let wrapped_value = json!({ "value": numeric_bits });
+        assert!(parse_and_verify_header(&wrapped_value, Some(0)).is_some());
+
+        // Rejects malformed 32-byte hex fields
+        let mut bad_hex = valid;
+        bad_hex["merkleroot"] = json!("not-a-hash");
+        assert!(parse_and_verify_header(&bad_hex, Some(0)).is_none());
     }
 }
