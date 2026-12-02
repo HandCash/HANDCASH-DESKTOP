@@ -17,10 +17,10 @@ use std::process::Command;
 /// Attempt to decode a QR payload from a local image file via `zbarimg`,
 /// or fall back to reading a QR payload directly from the system clipboard.
 pub fn scan_qr_from_file_or_clipboard() -> Result<String, String> {
-    if let Some(path) = rfd::FileDialog::new()
-        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"])
-        .pick_file()
-    {
+    if let Some(path) = crate::platform::pick_file(
+        Some("Images"),
+        &["png", "jpg", "jpeg", "webp", "bmp"],
+    ) {
         let path_str = path.to_string_lossy().to_string();
         if let Ok(out) = Command::new("zbarimg").args(["--quiet", "--raw", &path_str]).output() {
             if out.status.success() {
@@ -32,8 +32,7 @@ pub fn scan_qr_from_file_or_clipboard() -> Result<String, String> {
         }
         return Err("Could not decode QR from image (install zbar-tools or paste payload below).".into());
     }
-    let mut cb = arboard::Clipboard::new().map_err(|e| format!("Clipboard error: {e}"))?;
-    let text = cb.get_text().map_err(|e| format!("Clipboard read failed: {e}"))?;
+    let text = crate::platform::read_clipboard_text()?;
     let trimmed = text.trim().to_string();
     if trimmed.is_empty() {
         return Err("No QR payload found in clipboard.".into());
@@ -142,7 +141,8 @@ pub fn prepare_google_oauth_session(client_id: &str) -> Result<GoogleOAuthSessio
 
 pub fn launch_google_oauth_recovery() -> Result<GoogleOAuthSession, String> {
     let session = prepare_google_oauth_session("handcash-desktop-brc250")?;
-    open::that(&session.auth_url).map_err(|e| format!("Could not open browser for Google OAuth: {e}"))?;
+    crate::platform::open_external_url(&session.auth_url)
+        .map_err(|e| format!("Could not open browser for Google OAuth: {e}"))?;
     Ok(session)
 }
 

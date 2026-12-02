@@ -3,8 +3,8 @@
 
 use crate::HandCashChart;
 
-/// All 62 manifest IDs from `src/machines/machineManifest.ts`.
-pub const TS_MANIFEST_IDS: [&str; 62] = [
+/// All 61 manifest IDs from `src/machines/machineManifest.ts`.
+pub const TS_MANIFEST_IDS: [&str; 61] = [
     "settingsPreferences",
     "actionLifecycle",
     "asyncAction",
@@ -55,7 +55,6 @@ pub const TS_MANIFEST_IDS: [&str; 62] = [
     "txLifecycle",
     "walletCoordinator",
     "accountMove",
-    "emailRecovery",
     "relaySignin",
     "pairingCode",
     "onboardEmail",
@@ -85,7 +84,7 @@ const fn entry<M: HandCashChart>() -> ChartEntry {
 }
 
 /// All statecharts migrated into `handcash-machines` so far.
-/// Every wave appends here until all 62 entries of [`TS_MANIFEST_IDS`] are present.
+/// Every wave appends here until all 61 entries of [`TS_MANIFEST_IDS`] are present.
 pub fn migrated_charts() -> Vec<ChartEntry> {
     vec![
         // Wave 1 (15 / 15)
@@ -118,10 +117,9 @@ pub fn migrated_charts() -> Vec<ChartEntry> {
         entry::<crate::device_backup::DeviceBackupMachine>(),
         entry::<crate::wallet_job::WalletJobMachine>(),
         entry::<crate::model_viewer::ModelViewerMachine>(),
-        // Wave 3 (12 / 12)
+        // Wave 3 (11 / 11)
         entry::<crate::entry_mesh::EntryMeshMachine>(),
         entry::<crate::onboard_email::OnboardEmailMachine>(),
-        entry::<crate::email_recovery::EmailRecoveryMachine>(),
         entry::<crate::relay_signin::RelaySigninMachine>(),
         entry::<crate::pairing_code::PairingCodeMachine>(),
         entry::<crate::qr_reveal::QrRevealMachine>(),
@@ -164,13 +162,13 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn ts_manifest_has_62_unique_ids() {
+    fn ts_manifest_has_61_unique_ids() {
         let unique: BTreeSet<&str> = TS_MANIFEST_IDS.iter().copied().collect();
-        assert_eq!(unique.len(), 62);
+        assert_eq!(unique.len(), 61);
     }
 
     #[test]
-    fn every_migrated_chart_matches_ts_manifest_and_all_62_are_present() {
+    fn every_migrated_chart_matches_ts_manifest_and_all_61_are_present() {
         let allowed: BTreeSet<&str> = TS_MANIFEST_IDS.iter().copied().collect();
         let mut seen = BTreeSet::new();
         for chart in migrated_charts() {
@@ -190,7 +188,7 @@ mod tests {
         assert_eq!(
             seen,
             allowed,
-            "all 62 TS statecharts must be registered in handcash-machines"
+            "all 61 TS statecharts must be registered in handcash-machines"
         );
     }
 

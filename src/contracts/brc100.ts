@@ -19,10 +19,12 @@ export const CONNECT_BRC100_METHODS = ['waitForAuthentication'] as const
 export const ACTION_BRC100_METHODS = [
   'createAction',
   'signAction',
+  'abortAction',
   'internalizeAction',
   'relinquishOutput',
   'relinquishCertificate',
   'createSignature',
+  'createHmac',
   'createAdminIdentityProof',
   'createMarketListingAdvert',
   'createMarketPurchaseIntent',

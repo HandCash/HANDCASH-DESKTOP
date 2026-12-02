@@ -172,12 +172,20 @@ impl DraftPlan {
 
         for txid in &required {
             if let Some((kind_str, bytes)) = self.lease.store.get_tx_source_bytes(txid)? {
-                let kind = if kind_str == "beef" {
-                    TxSourceKind::Beef
+                if kind_str == "beef" {
+                    let beef_has_tx = handcash_bitcoin::beef::Beef::from_bytes(&bytes)
+                        .ok()
+                        .is_some_and(|b| b.find_tx(txid).is_some());
+                    if beef_has_tx {
+                        sources.insert(txid.clone(), (TxSourceKind::Beef, bytes));
+                    } else if let Some(raw_bytes) = self.lease.store.get_tx_raw_bytes(txid)? {
+                        sources.insert(txid.clone(), (TxSourceKind::RawTx, raw_bytes));
+                    } else {
+                        missing.push(txid.clone());
+                    }
                 } else {
-                    TxSourceKind::RawTx
-                };
-                sources.insert(txid.clone(), (kind, bytes));
+                    sources.insert(txid.clone(), (TxSourceKind::RawTx, bytes));
+                }
             } else {
                 missing.push(txid.clone());
             }
@@ -187,12 +195,15 @@ impl DraftPlan {
             if let Some(net) = fetcher {
                 let (fetched, still_missing) = net.fetch_batch(&missing, allow_raw).await;
                 for (txid, src) in fetched {
-                    // Cache fetched blob locally so future spends hit SQLite cold storage instantly.
+                    // Cache fetched blob locally and link it on `transactions` so future spends hit SQLite instantly.
                     let kind_label = match src.kind {
                         TxSourceKind::Beef => "beef",
                         TxSourceKind::RawTx => "raw_tx",
                     };
-                    let _ = self.lease.store.put_blob(kind_label, &src.bytes, now_ms);
+                    let _ = self
+                        .lease
+                        .store
+                        .upsert_tx_blob(&txid, kind_label, &src.bytes, now_ms);
                     sources.insert(txid, (src.kind, src.bytes));
                 }
                 missing = still_missing;
@@ -528,6 +539,28 @@ mod tests {
             .unwrap();
         assert_eq!(signed.txid, "cc".repeat(32));
         assert_eq!(store.balance_summary().unwrap().displayed_sats, 9_900);
+        let _ = std::fs::remove_file(store.path());
+    }
+
+    #[tokio::test]
+    async fn hydrate_falls_back_to_raw_blob_when_beef_blob_omits_subject_tx() {
+        let store = temp_store("beef-fallback");
+        let parent_txid = "dd".repeat(32);
+        let op = format!("{parent_txid}.0");
+        // Seed both an inputBEEF (not containing parent_txid) and a rawTx on the same tx.
+        let doc = serde_json::json!({
+            "brc": 38,
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [{ "transactionId": 1, "txid": parent_txid, "status": "completed", "isOutgoing": false, "satoshis": 5000, "inputBEEF": "AQID", "rawTx": "BAUGBw==" }],
+                "outputs": [{ "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 5000, "basketId": 1, "spendable": true, "change": true }]
+            }
+        });
+        handcash_storage::import_brc38_json(&store, &doc.to_string(), 1_000).unwrap();
+
+        let draft = DraftPlan::reserve(Arc::clone(&store), "pay-beef-fb", std::slice::from_ref(&op), 2_000, 30_000).unwrap();
+        let hydrated = draft.hydrate(None, false, 2_000).await.unwrap();
+        assert_eq!(hydrated.source_for(&parent_txid), &(TxSourceKind::RawTx, vec![4, 5, 6, 7]));
         let _ = std::fs::remove_file(store.path());
     }
 }

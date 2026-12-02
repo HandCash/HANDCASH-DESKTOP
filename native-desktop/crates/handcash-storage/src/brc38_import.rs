@@ -32,19 +32,7 @@ fn decode_b64(val: Option<&Value>) -> Option<Vec<u8>> {
 }
 
 fn parse_ts_ms(val: Option<&Value>, fallback: i64) -> i64 {
-    let Some(v) = val else {
-        return fallback;
-    };
-    if let Some(n) = v.as_i64() {
-        return n;
-    }
-    if let Some(s) = v.as_str() {
-        // Lightweight ISO-8601 prefix parse fallback to monotonic hash/fallback if non-numeric.
-        if let Ok(n) = s.parse::<i64>() {
-            return n;
-        }
-    }
-    fallback
+    crate::parse_timestamp_ms(val).unwrap_or(fallback)
 }
 
 struct ProvenMeta {
@@ -181,7 +169,13 @@ pub fn import_brc38_json(
                     .get("description")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let ts = parse_ts_ms(row.get("created_at"), now_ms - (rows.len() - idx) as i64);
+                let ts = parse_ts_ms(
+                    row.get("created_at")
+                        .or_else(|| row.get("createdAt"))
+                        .or_else(|| row.get("updated_at"))
+                        .or_else(|| row.get("updatedAt")),
+                    now_ms - (rows.len() - idx) as i64,
+                );
 
                 let raw_hash = proven
                     .and_then(|p| p.raw_hash.clone())
@@ -277,11 +271,34 @@ pub fn import_brc38_json(
                 }
                 if let Some(txid) = row.get("txid").and_then(|v| v.as_str()) {
                     let txid_lc = txid.trim().to_ascii_lowercase();
-                    tx.execute(
-                        "INSERT OR IGNORE INTO proof_requests (txid, state, attempts, next_retry_at_ms, notified, updated_at_ms)
-                         VALUES (?1, ?2, 0, ?3, ?4, ?3)",
-                        params![txid_lc, if status == "completed" { "completed" } else { "pending" }, now_ms, if notified { 1 } else { 0 }],
-                    )?;
+                    if !txid_lc.is_empty() {
+                        if let Some(raw_bytes) = decode_b64(row.get("rawTx")) {
+                            let h = encode_hex(&sha256(&raw_bytes));
+                            if tx
+                                .execute(
+                                    "INSERT OR IGNORE INTO blobs (sha256, kind, byte_len, data, created_at_ms)
+                                     VALUES (?1, 'raw_tx', ?2, ?3, ?4)",
+                                    params![h, raw_bytes.len() as i64, raw_bytes, now_ms],
+                                )
+                                .unwrap_or(0)
+                                > 0
+                            {
+                                stats.blobs_written += 1;
+                            }
+                            let _ = tx.execute(
+                                "UPDATE transactions
+                                 SET raw_blob_hash = COALESCE(raw_blob_hash, ?1),
+                                     updated_at_ms = ?2
+                                 WHERE txid = ?3",
+                                params![h, now_ms, txid_lc],
+                            );
+                        }
+                        tx.execute(
+                            "INSERT OR IGNORE INTO proof_requests (txid, state, attempts, next_retry_at_ms, notified, updated_at_ms)
+                             VALUES (?1, ?2, 0, ?3, ?4, ?3)",
+                            params![txid_lc, if status == "completed" { "completed" } else { "pending" }, now_ms, if notified { 1 } else { 0 }],
+                        )?;
+                    }
                 }
             }
         }
@@ -450,6 +467,68 @@ mod tests {
             Some(("raw".into(), b"fake-raw-tx-bytes".to_vec()))
         );
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn imports_raw_tx_from_proven_tx_reqs_for_unproven_transactions() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hc-brc38-req-raw-{nanos}.sqlite3"));
+        let store = AccountStore::open(&path, 2).unwrap();
+
+        let txid = "cc".repeat(32);
+        let raw_b64 = BASE64.encode(b"unproven-req-raw-tx");
+        let doc = serde_json::json!({
+            "brc": 38,
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [
+                    { "transactionId": 1, "txid": txid, "status": "unproven", "isOutgoing": true, "satoshis": 55319, "description": "Import P2PKH" }
+                ],
+                "provenTxReqs": [
+                    { "provenTxReqId": 1, "txid": txid, "status": "unmined", "notified": false, "rawTx": raw_b64 }
+                ],
+                "outputs": [
+                    { "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 55319, "basketId": 1, "spendable": true, "change": true }
+                ]
+            }
+        });
+
+        import_brc38_json(&store, &doc.to_string(), 10_000).unwrap();
+        assert_eq!(
+            store.get_tx_source_bytes(&txid).unwrap(),
+            Some(("raw".into(), b"unproven-req-raw-tx".to_vec()))
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn import_parses_iso8601_and_epoch_second_timestamps() {
+        let path = std::env::temp_dir().join(format!("hc-brc38-ts-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = AccountStore::open(&path, 2).unwrap();
+        let tx1 = "11".repeat(32);
+        let tx2 = "22".repeat(32);
+        let doc = serde_json::json!({
+            "brc": 38,
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [
+                    { "transactionId": 1, "txid": tx1, "status": "completed", "isOutgoing": false, "satoshis": 500, "description": "ISO UTC", "created_at": "2026-01-15T12:34:56.789Z" },
+                    { "transactionId": 2, "txid": tx2, "status": "completed", "isOutgoing": true, "satoshis": -100, "description": "ISO Offset", "created_at": "2026-01-15T14:34:56+02:00" }
+                ],
+                "outputs": []
+            }
+        });
+        import_brc38_json(&store, &doc.to_string(), 999).unwrap();
+        let page = store.read_activity_page(None, 10).unwrap();
+        assert_eq!(page.rows.len(), 2);
+        // 2026-01-15T12:34:56.789Z = 1768480496789 ms; 2026-01-15T14:34:56+02:00 = 1768480496000 ms
+        assert_eq!(page.rows[0].sort_ts_ms, 1_768_480_496_789);
+        assert_eq!(page.rows[1].sort_ts_ms, 1_768_480_496_000);
         let _ = std::fs::remove_file(&path);
     }
 }

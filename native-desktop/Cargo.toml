@@ -2,6 +2,7 @@
 members = [
     ".",
     "crates/handcash-primitives",
+    "crates/handcash-platform",
     "crates/handcash-bitcoin",
     "crates/handcash-storage",
     "crates/handcash-net",
@@ -11,36 +12,116 @@ members = [
 ]
 resolver = "2"
 
-[package]
-name = "handcash-shell"
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
-description = "Pure-Rust HandCash Desktop host, headless sidecar, and platform-neutral wallet core foundation (zero Node)"
+rust-version = "1.85"
 license = "Apache-2.0"
 publish = false
+
+[workspace.dependencies]
+# Internal workspace crates
+handcash-primitives = { path = "crates/handcash-primitives" }
+handcash-platform = { path = "crates/handcash-platform" }
+handcash-bitcoin = { path = "crates/handcash-bitcoin" }
+handcash-storage = { path = "crates/handcash-storage" }
+handcash-net = { path = "crates/handcash-net" }
+handcash-engine = { path = "crates/handcash-engine" }
+handcash-machines = { path = "crates/handcash-machines" }
+handcash-shell = { path = ".", default-features = false }
+
+# Aeon UI & Dioxus
+aeon-core = "0.4.0"
+aeon-dioxus = "0.5.0"
+aeon-native = "0.2.0"
+aeon-primitives = "0.4.0"
+aeon-ui = "0.5.0"
+dioxus = { version = "0.7.10", default-features = false, features = ["macro", "html", "signals", "hooks"] }
+dioxus-ssr = "0.7.10"
+
+# Crypto, encoding, storage & serialization
+aes = "0.8"
+aes-gcm = "0.10"
+argon2 = "0.5"
+base64 = "0.22"
+bip39 = "2"
+bs58 = "0.5"
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+icu_collator = "2"
+k256 = { version = "0.13", features = ["ecdsa", "ecdh", "arithmetic", "expose-field"] }
+rand = "0.8"
+ring = "0.17"
+ripemd = "0.1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+unicode-normalization = "0.1"
+zeroize = { version = "1", features = ["derive"] }
+
+# Networking, runtime & media
+if-addrs = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+png = "0.17"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+resvg = { version = "0.45", default-features = false, features = ["text"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+tiny_http = "0.12"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+# OS integration (desktop/target-gated where appropriate)
+arboard = "3"
+ctrlc = "3"
+directories = "5"
+keyring = "3"
+open = "5"
+rfd = "0.17"
+
+[package]
+name = "handcash-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust HandCash Desktop host, headless sidecar, and platform-neutral wallet core foundation (zero Node)"
+license.workspace = true
+publish.workspace = true
 
 [[bin]]
 name = "handcash-sidecar"
 path = "src/bin/handcash-sidecar.rs"
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-directories = "5"
-sha2 = "0.10"
-hex = "0.4"
-aes-gcm = "0.10"
-rand = "0.8"
-base64 = "0.22"
-keyring = "3"
-open = "5"
-tiny_http = "0.12"
-ctrlc = "3"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pki-types = "1"
-ring = "0.17"
-if-addrs = "0.15"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+aes-gcm.workspace = true
+base64.workspace = true
+directories.workspace = true
+hex.workspace = true
+if-addrs.workspace = true
+rand.workspace = true
+reqwest = { workspace = true, features = ["blocking"] }
+ring.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tiny_http.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+ctrlc.workspace = true
+open.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+keyring = { workspace = true, features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { workspace = true, features = ["windows-native"] }
 
 # Keep CSS parsing and Taffy layout fast in dev builds (handcash-aeon / handcash-rsi).
 [profile.dev.package.aeon-native]
@@ -62,3 +143,11 @@ strip = true
 inherits = "release"
 lto = "thin"
 codegen-units = 16
+
+# Size-optimized profile for mobile (Android / iOS) static/dynamic library builds.
+[profile.mobile-release]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -3,22 +3,16 @@
  * with a password does not block the UI thread. Parameters are untouched:
  * output is byte-identical to the portable path.
  */
+import {
+  readyArgon2idBackend,
+  registerArgon2idBackend,
+  unregisterArgon2idBackend,
+  type AsyncArgon2idBackend,
+} from '@handcash/wallet-engine'
+
 type Pending = { resolve: (v: Uint8Array) => void; reject: (e: Error) => void }
 
-interface Backend {
-  preload: () => Promise<void>
-  isReady: () => boolean
-  deriveKey: (o: {
-    password: Uint8Array
-    salt: Uint8Array
-    iterations: number
-    parallelism: number
-    memorySize: number
-    hashLength: number
-  }) => Promise<Uint8Array>
-}
-
-export function createArgon2WorkerBackend(spawn?: () => Worker): Backend {
+export function createArgon2WorkerBackend(spawn?: () => Worker): AsyncArgon2idBackend {
   let worker: Worker | null = null
   let ready = false
   let seq = 0
@@ -74,15 +68,18 @@ export function createArgon2WorkerBackend(spawn?: () => Worker): Backend {
   }
 }
 
-/** Installs the worker backend globally (same registry as `registerArgon2idBackend`). */
+let installed = false
+
+/** Installs the worker backend globally via `@handcash/wallet-engine`. */
 export function installArgon2WorkerBackend(): void {
-  if (typeof Worker === 'undefined' || typeof WebAssembly === 'undefined') return
-  const g = globalThis as { __bsvWalletToolboxArgon2idBackendV1?: Backend }
-  if (g.__bsvWalletToolboxArgon2idBackendV1) return
+  if (installed || typeof Worker === 'undefined' || typeof WebAssembly === 'undefined') return
+  if (readyArgon2idBackend()) return
+  installed = true
   const backend = createArgon2WorkerBackend()
-  g.__bsvWalletToolboxArgon2idBackendV1 = backend
+  registerArgon2idBackend(backend)
   // Warm up now so the first password unlock already uses the worker.
   void backend.preload().catch(() => {
-    delete g.__bsvWalletToolboxArgon2idBackendV1
+    installed = false
+    unregisterArgon2idBackend(backend)
   })
 }

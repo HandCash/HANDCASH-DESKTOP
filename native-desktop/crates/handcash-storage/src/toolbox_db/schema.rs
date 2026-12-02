@@ -380,15 +380,34 @@ pub fn parse_optional_iso(val: Option<&Value>) -> Option<String> {
         if trimmed.is_empty() {
             return None;
         }
+        if let Ok(n) = trimmed.parse::<i64>() {
+            return crate::parse_timestamp_ms(Some(&Value::from(n))).map(epoch_ms_to_iso);
+        }
         return Some(trimmed.to_string());
     }
-    if let Some(ms) = v.as_i64() {
-        return Some(epoch_ms_to_iso(ms));
+    crate::parse_timestamp_ms(Some(v)).map(epoch_ms_to_iso)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_optional_iso_normalizes_seconds_and_rejects_epoch_zero() {
+        assert_eq!(parse_optional_iso(Some(&Value::from(0))), None);
+        assert_eq!(parse_optional_iso(Some(&Value::from(-100))), None);
+        // Unix seconds (2023-11-14T22:13:20.000Z) must NOT become 1970-01-20.
+        assert_eq!(
+            parse_optional_iso(Some(&Value::from(1_700_000_000i64))).as_deref(),
+            Some("2023-11-14T22:13:20.000Z")
+        );
+        assert_eq!(
+            parse_optional_iso(Some(&Value::from("1700000000"))).as_deref(),
+            Some("2023-11-14T22:13:20.000Z")
+        );
+        assert_eq!(
+            parse_optional_iso(Some(&Value::from(1_700_000_000_000i64))).as_deref(),
+            Some("2023-11-14T22:13:20.000Z")
+        );
     }
-    if let Some(ms) = v.as_f64() {
-        if ms.is_finite() {
-            return Some(epoch_ms_to_iso(ms.trunc() as i64));
-        }
-    }
-    None
 }

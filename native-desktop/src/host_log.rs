@@ -116,15 +116,26 @@ impl HostLog {
         } else {
             &self.file
         };
-        match open::that(target) {
-            Ok(()) => json!({
-                "ok": true,
-                "file": self.file.to_string_lossy(),
-            }),
-            Err(e) => json!({
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            match open::that(target) {
+                Ok(()) => json!({
+                    "ok": true,
+                    "file": self.file.to_string_lossy(),
+                }),
+                Err(e) => json!({
+                    "ok": false,
+                    "error": e.to_string(),
+                }),
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = target;
+            json!({
                 "ok": false,
-                "error": e.to_string(),
-            }),
+                "error": "Opening local log folders is not supported on this platform",
+            })
         }
     }
 

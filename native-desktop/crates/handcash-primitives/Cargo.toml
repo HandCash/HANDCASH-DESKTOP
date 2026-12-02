@@ -1,27 +1,28 @@
 # Copyright HandCash. Licensed under the Apache License, Version 2.0.
 [package]
 name = "handcash-primitives"
-version = "0.1.0"
-edition = "2021"
-license = "Apache-2.0"
-publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
 
 [dependencies]
-aes = "0.8"
-aes-gcm = "0.10"
-argon2 = "0.5"
-base64 = "0.22"
-bip39 = "2"
-bs58 = { version = "0.5", features = ["check"] }
-hex = "0.4"
-hkdf = "0.12"
-hmac = "0.12"
-k256 = { version = "0.13", features = ["ecdsa", "ecdh", "arithmetic", "expose-field"] }
-rand = "0.8"
-ring = "0.17"
-ripemd = "0.1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-unicode-normalization = "0.1"
-zeroize = { version = "1", features = ["derive"] }
+aes.workspace = true
+aes-gcm.workspace = true
+argon2.workspace = true
+base64.workspace = true
+bip39.workspace = true
+bs58 = { workspace = true, features = ["check"] }
+hex.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+k256.workspace = true
+rand.workspace = true
+ring.workspace = true
+ripemd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+unicode-normalization.workspace = true
+zeroize.workspace = true

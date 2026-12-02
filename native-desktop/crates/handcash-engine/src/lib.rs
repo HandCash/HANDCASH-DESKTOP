@@ -27,8 +27,8 @@ pub use engine::{
 pub use projector::{DirtySlices, EngineViewPatch, ViewProjector};
 pub use scheduler::{Lane, WorkScheduler};
 pub use send::{
-    BurnCollectablesRequest, CoinSelection, SendBsvRequest, SendBsvResult, SendOutputSpec,
-    TransferCollectablesRequest,
+    BurnCollectablesRequest, CoinSelection, PurchaseMarketListingRequest, SendBsvRequest,
+    SendBsvResult, SendOutputSpec, TransferCollectablesRequest,
 };
 pub use spend_pipeline::{
     DraftPlan, HydratedPlan, SignedTx, SpendInput, SpendPipelineError, VerifiedPlan,

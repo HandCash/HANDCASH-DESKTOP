@@ -26,9 +26,11 @@ export function buildPeerPayUri(identityKey: string, sats?: number | null): stri
   }
   // Validate curve point.
   PublicKey.fromString(key)
+  const truncated =
+    sats != null && Number.isFinite(sats) ? Math.trunc(sats) : null
   const amount =
-    sats != null && Number.isFinite(sats) && Math.trunc(sats) > 0
-      ? Math.trunc(sats)
+    truncated != null && Number.isSafeInteger(truncated) && truncated > 0
+      ? truncated
       : null
   return amount != null ? `peerpay:${key}?sats=${amount}` : `peerpay:${key}`
 }
@@ -66,6 +68,7 @@ export function parsePeerPayUri(raw: string): PeerPayUri {
       if (name !== 'sats') continue
       if (!/^\d+$/.test(value)) throw new Error('peerpay sats must be a non-negative integer')
       const n = Number.parseInt(value, 10)
+      if (!Number.isSafeInteger(n)) throw new Error('peerpay sats must be a safe integer')
       sats = n > 0 ? n : null
     }
   }

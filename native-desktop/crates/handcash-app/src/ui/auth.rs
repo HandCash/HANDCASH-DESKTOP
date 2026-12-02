@@ -564,10 +564,10 @@ pub fn AuthFlow(
                                                     tone: "success",
                                                 }));
                                             }
-                                        } else if let Some(path) = rfd::FileDialog::new()
-                                            .add_filter("HandCash History Backup", &["brc39", "json"])
-                                            .pick_file()
-                                        {
+                                        } else if let Some(path) = crate::platform::pick_file(
+                                            Some("HandCash History Backup"),
+                                            &["brc39", "json"],
+                                        ) {
                                             let bytes = match std::fs::read(&path) {
                                                 Ok(bytes) => bytes,
                                                 Err(e) => {
@@ -2055,13 +2055,7 @@ pub fn OnboardProtectPanel(
 }
 
 fn local_device_label() -> String {
-    if cfg!(target_os = "macos") {
-        "HandCash (macOS)".to_string()
-    } else if cfg!(target_os = "windows") {
-        "HandCash (Windows)".to_string()
-    } else {
-        "HandCash (Linux)".to_string()
-    }
+    crate::platform::app_device_label().to_string()
 }
 
 fn start_scan_login_for(services: &Arc<AppServices>) {
@@ -2465,10 +2459,11 @@ pub fn KeySliceList(
                                                     let content = format!(
                                                         "# {destination}\n# integrity {integrity_save}\n# {issued_save}\n{share_save}\n"
                                                     );
-                                                    if let Some(path) = rfd::FileDialog::new()
-                                                        .set_file_name(&fname)
-                                                        .save_file()
-                                                    {
+                                                    if let Some(path) = crate::platform::save_file(
+                                                        &fname,
+                                                        None,
+                                                        &[],
+                                                    ) {
                                                         if std::fs::write(&path, content).is_ok() {
                                                             let mut next = saved_indices.read().clone();
                                                             next.insert(index);

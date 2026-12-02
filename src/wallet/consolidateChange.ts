@@ -34,6 +34,7 @@ import {
 import { beginSelfFundsRewrite } from './selfFundsRewrite'
 import { assertOnlineForPayment } from './paymentPolicy'
 import { runExclusiveSpend } from './spendGuard'
+import { activeAccountSpendRefusal } from './vaultAccountHolding'
 import {
   getSpendPriorityDepth,
   getWalletCoordinatorSnapshot,
@@ -81,6 +82,7 @@ export type ConsolidationOutcome =
         | 'cooldown'
         | 'spendPending'
         | 'locked'
+        | 'heldElsewhere'
         | 'offline'
         | 'noStorage'
         | 'tooFewFragments'
@@ -311,7 +313,7 @@ async function runSelfConsolidation(): Promise<string> {
       invalidateBalanceReads(active.wallet)
       bumpBalanceAfterHeal()
     }
-  })
+  }, undefined, { background: true })
 }
 
 /**
@@ -407,6 +409,7 @@ export async function maybeConsolidateChange(): Promise<ConsolidationOutcome> {
 
   const active = getActiveWallet()
   if (!active) return { ran: false, reason: 'locked' }
+  if (activeAccountSpendRefusal(active)) return { ran: false, reason: 'heldElsewhere' }
   try {
     assertOnlineForPayment()
   } catch {

@@ -64,7 +64,7 @@ if (process.platform === 'darwin' && !process.env.HANDCASH_ALLOW_CROSS) {
 
 const useWebview =
   process.argv.includes('--webview') || process.env.HANDCASH_USE_WEBVIEW === '1'
-const useDioxusNative = target === 'linux' && !useWebview
+const useDioxusNative = !useWebview
 
 if (!useDioxusNative && process.env.HANDCASH_SKIP_RENDERER !== '1') {
   console.log('==> build:renderer')
@@ -93,7 +93,9 @@ if (useDioxusNative) {
 }
 
 const binName = useDioxusNative
-  ? 'handcash-aeon'
+  ? target === 'win'
+    ? 'handcash-aeon.exe'
+    : 'handcash-aeon'
   : target === 'win'
     ? 'handcash-shell.exe'
     : 'handcash-shell'
@@ -113,7 +115,15 @@ if (!useDioxusNative) {
   copyDir(path.join(root, 'dist'), path.join(outDir, 'app'))
 }
 
-if (target === 'win') {
+if (target === 'win' && useDioxusNative) {
+  const cmd = `@echo off
+setlocal
+set "DIR=%~dp0"
+set "HANDCASH_APP_VERSION=${version}"
+"%DIR%${binName}" %*
+`
+  fs.writeFileSync(path.join(outDir, 'HandCash.cmd'), cmd)
+} else if (target === 'win') {
   const cmd = `@echo off
 setlocal
 set "DIR=%~dp0"

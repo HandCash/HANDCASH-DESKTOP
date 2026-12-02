@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master, main]
+    branches: [master, main, rust]
   pull_request:
 
 jobs:
@@ -34,6 +34,13 @@ jobs:
           src/wallet/sendPayment.test.ts
           src/wallet/utxoHealFromHistory.test.ts
 
+      - name: Script tests
+        run: >-
+          node --test
+          scripts/desktop-renderer.test.mjs
+          scripts/audit-license-evidence.test.mjs
+          scripts/generate-sbom-notices.test.mjs
+
       - name: Full hermetic test suite
         env:
           NODE_OPTIONS: --max-old-space-size=4096
@@ -55,19 +62,23 @@ jobs:
       - name: Install
         run: npm ci
 
-      - name: Install native shell deps (WebKitGTK)
+      - name: Install native build deps
         run: bash scripts/ci-linux-native-deps.sh
 
       - name: Renderer build
         run: npm run build:renderer
 
-      - name: Native shell cargo test + build
+      - name: Rust workspace test + build
         working-directory: native-desktop
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/native-desktop/target
         run: |
-          cargo test
-          cargo build
+          cargo test --workspace
+          cargo build -p handcash-app --no-default-features --features aeon --bin handcash-aeon
+          cargo build -p handcash-shell --bin handcash-sidecar
+
+      - name: Desktop renderer & Rust build script tests
+        run: node --test scripts/desktop-renderer.test.mjs
 
       - name: Package Linux zip (smoke)
         env:
@@ -81,3 +92,32 @@ jobs:
           name: handcash-linux-zip
           path: release/HandCash-*-linux.zip
           if-no-files-found: error
+
+  mobile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            mobile/package-lock.json
+
+      - name: Install root deps
+        run: npm ci
+
+      - name: Install Mobile deps
+        working-directory: mobile
+        run: npm ci
+
+      - name: Run Mobile tests
+        working-directory: mobile
+        run: npm test
+
+      - name: Build Mobile bundle
+        working-directory: mobile
+        run: npm run build

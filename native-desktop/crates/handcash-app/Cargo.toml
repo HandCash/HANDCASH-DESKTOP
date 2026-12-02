@@ -1,16 +1,19 @@
 # Copyright HandCash. Licensed under the Apache License, Version 2.0.
 [package]
 name = "handcash-app"
-version = "0.1.0"
-edition = "2021"
-description = "100% Pure-Rust HandCash Desktop wallet built on Aeon UI (aeon-ui / aeon-dioxus / aeon-native: Taffy + Parley + Vello, zero Blitz, zero WebKitGTK, zero Node/TS)"
-license = "Apache-2.0"
-publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "100% Pure-Rust HandCash wallet built on Aeon UI (aeon-ui / aeon-dioxus / aeon-native: Taffy + Parley + Vello, zero Blitz, zero WebKitGTK, zero Node/TS)"
+license.workspace = true
+publish.workspace = true
 
 [features]
 default = ["aeon"]
 # Native renderer (aeon-native: Taffy + Parley + Vello). Enabled by default.
 aeon = ["dep:aeon-native", "dep:png", "dep:image", "dep:resvg"]
+# Mobile runtime/platform opt-in for Android and iOS builds.
+mobile = []
 
 [[bin]]
 name = "handcash-aeon"
@@ -28,36 +31,42 @@ path = "src/bin/handcash-demo.rs"
 required-features = ["aeon"]
 
 [dependencies]
-aeon-core = "0.4.0"
-aeon-dioxus = "0.5.0"
-aeon-primitives = "0.4.0"
-aeon-ui = "0.5.0"
-arboard = { version = "3", features = ["wayland-data-control"] }
-base64 = "0.22"
-bs58 = "0.5"
-dioxus = { version = "0.7.10", default-features = false, features = ["macro", "html", "signals", "hooks"] }
-aeon-native = { version = "0.2.0", optional = true }
+aeon-core.workspace = true
+aeon-dioxus.workspace = true
+aeon-native = { workspace = true, optional = true }
+aeon-primitives.workspace = true
+aeon-ui.workspace = true
+base64.workspace = true
+bs58.workspace = true
+dioxus.workspace = true
+handcash-bitcoin.workspace = true
+handcash-engine.workspace = true
+handcash-machines.workspace = true
+handcash-net.workspace = true
+handcash-platform.workspace = true
+handcash-primitives.workspace = true
+handcash-shell.workspace = true
+handcash-storage.workspace = true
+hex.workspace = true
 # aeon-native paints predecoded pixels only; bundled brand PNGs are decoded here.
-png = { version = "0.17", optional = true }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }
-resvg = { version = "0.45", default-features = false, features = ["text"], optional = true }
-handcash-bitcoin = { path = "../handcash-bitcoin" }
-handcash-engine = { path = "../handcash-engine" }
-handcash-machines = { path = "../handcash-machines" }
-handcash-net = { path = "../handcash-net" }
-handcash-primitives = { path = "../handcash-primitives" }
-handcash-shell = { path = "../..", default-features = false }
-handcash-storage = { path = "../handcash-storage" }
-hex = "0.4"
-open = "5"
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rfd = "0.17"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
-zeroize = { version = "1", features = ["derive"] }
+image = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
+qrcode.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+resvg = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+arboard.workspace = true
+open.workspace = true
+rfd.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { workspace = true, features = ["wayland-data-control"] }
 
 [dev-dependencies]
-dioxus-ssr = "0.7.10"
+dioxus-ssr.workspace = true

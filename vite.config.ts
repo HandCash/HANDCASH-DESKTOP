@@ -62,10 +62,6 @@ export default defineConfig({
   resolve: {
     alias: [
       ...aeonUiViteAliases(),
-      {
-        find: '@aeon-ui/tree',
-        replacement: path.resolve(__dirname, 'vendor/aeon-ui-engine/packages/tree/src/index.ts'),
-      },
       { find: '@', replacement: path.resolve(__dirname, 'src') },
       // `<Profiler onRender>` is a no-op in the plain production build; the
       // profiling build keeps it so `[render]` lines name the slow surface.

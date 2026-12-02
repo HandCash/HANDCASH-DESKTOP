@@ -177,7 +177,7 @@ impl ChainFetcher {
                         }
                     }
                     if allow_raw {
-                        if let Ok(raw) = self.fetch_bitails_raw(txid).await {
+                        if let Ok(raw) = self.fetch_raw_fallback(txid).await {
                             return Ok(raw);
                         }
                     }
@@ -191,14 +191,26 @@ impl ChainFetcher {
             return Ok(found);
         }
 
-        // 3. Optional raw fallback via Bitails.
+        // 3. Optional raw fallback: Bitails -> JungleBus (main) -> WhatsOnChain /hex.
         if allow_raw {
-            if let Ok(raw) = self.fetch_bitails_raw(txid).await {
+            if let Ok(raw) = self.fetch_raw_fallback(txid).await {
                 return Ok(raw);
             }
         }
 
         Err(FetchError::NotFound(txid.to_string()))
+    }
+
+    async fn fetch_raw_fallback(&self, txid: &str) -> Result<FetchedTxSource, FetchError> {
+        if let Ok(raw) = self.fetch_bitails_raw(txid).await {
+            return Ok(raw);
+        }
+        if self.chain == "main" {
+            if let Ok(raw) = self.fetch_junglebus_raw(txid).await {
+                return Ok(raw);
+            }
+        }
+        self.fetch_woc_raw(txid).await
     }
 
     async fn fetch_gorillapool_beef(&self, txid: &str) -> Result<FetchedTxSource, FetchError> {
@@ -326,6 +338,93 @@ impl ChainFetcher {
             kind: TxSourceKind::RawTx,
             bytes,
             provider: "bitails",
+        })
+    }
+
+    async fn fetch_junglebus_raw(&self, txid: &str) -> Result<FetchedTxSource, FetchError> {
+        let host = "junglebus.gorillapool.io";
+        let _permit = self
+            .limiter
+            .acquire(host, Duration::from_secs(8))
+            .await
+            .map_err(|_| FetchError::Transport("junglebus rate-limited".into()))?;
+        let url = format!("https://{host}/v1/transaction/get/{txid}");
+        let resp = self
+            .client
+            .get(&url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| FetchError::Transport(e.to_string()))?;
+        if resp.status().as_u16() == 429 || resp.status().is_server_error() {
+            self.limiter.note_rate_limited(host, None).await;
+            return Err(FetchError::Transport(format!("junglebus {}", resp.status())));
+        }
+        if !resp.status().is_success() {
+            return Err(FetchError::NotFound(txid.to_string()));
+        }
+        self.limiter.note_success(host).await;
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| FetchError::Transport(e.to_string()))?;
+        let b64 = body
+            .get("transaction")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| FetchError::NotFound(txid.to_string()))?;
+        let bytes = BASE64
+            .decode(b64)
+            .map_err(|e| FetchError::Transport(e.to_string()))?;
+        if bytes.is_empty() {
+            return Err(FetchError::NotFound(txid.to_string()));
+        }
+        Ok(FetchedTxSource {
+            txid: txid.to_string(),
+            kind: TxSourceKind::RawTx,
+            bytes,
+            provider: "junglebus",
+        })
+    }
+
+    async fn fetch_woc_raw(&self, txid: &str) -> Result<FetchedTxSource, FetchError> {
+        let host = "api.whatsonchain.com";
+        let _permit = self
+            .limiter
+            .acquire(host, Duration::from_secs(8))
+            .await
+            .map_err(|_| FetchError::Transport("whatsonchain rate-limited".into()))?;
+        let url = format!("https://{host}/v1/bsv/{}/tx/{txid}/hex", self.chain);
+        let resp = self
+            .client
+            .get(&url)
+            .header("Accept", "text/plain")
+            .send()
+            .await
+            .map_err(|e| FetchError::Transport(e.to_string()))?;
+        if resp.status().as_u16() == 429 || resp.status().is_server_error() {
+            self.limiter.note_rate_limited(host, None).await;
+            return Err(FetchError::Transport(format!("woc hex {}", resp.status())));
+        }
+        if !resp.status().is_success() {
+            return Err(FetchError::NotFound(txid.to_string()));
+        }
+        self.limiter.note_success(host).await;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| FetchError::Transport(e.to_string()))?;
+        let bytes =
+            decode_hex(text.trim()).map_err(|e| FetchError::Transport(e.to_string()))?;
+        if bytes.is_empty() {
+            return Err(FetchError::NotFound(txid.to_string()));
+        }
+        Ok(FetchedTxSource {
+            txid: txid.to_string(),
+            kind: TxSourceKind::RawTx,
+            bytes,
+            provider: "whatsonchain-raw",
         })
     }
 

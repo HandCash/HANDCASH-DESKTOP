@@ -1,51 +1,64 @@
-# HandCash pure-Rust desktop shell (Windows / Linux)
+# HandCash Unified Rust Workspace (Linux / macOS / Windows / Android / iOS)
 
-OS WebView host (`tao` + `wry`) and full native host runtime for the HandCash Desktop
-wallet UI — **no Electron, no Node runtime, no sidecar processes.**
+Pure-Rust HandCash wallet workspace built on Aeon UI (`aeon-ui` / `aeon-dioxus` / `aeon-native`: Taffy + Parley + Vello — zero Electron, zero Blitz, zero WebKitGTK, zero Node runtime).
 
-Pattern and cutover notes: [`../docs/thin-desktop-shell.md`](../docs/thin-desktop-shell.md).
+## Workspace Crates
 
-| Piece | Where |
+All crates inherit package metadata (`edition = 2021`, `rust-version = 1.85`, `Apache-2.0`) and shared dependency versions from the root `[workspace.package]` and `[workspace.dependencies]` in `native-desktop/Cargo.toml`.
+
+| Crate | Role | Targets |
+| --- | --- | --- |
+| `handcash-primitives` | Crypto, BIP-39/BRC-42/BRC-43 keys, vault, BRC-39/140 encoding | Linux, macOS, Windows, Android, iOS |
+| `handcash-bitcoin` | Transactions, BEEF/BUMP, BRC-150 provenance, script & signing | Linux, macOS, Windows, Android, iOS |
+| `handcash-storage` | Bundled SQLite WAL toolbox store, BRC-38 import/export | Linux, macOS, Windows, Android, iOS |
+| `handcash-net` | Rustls HTTP/ARC/WhatsOnChain/header fetchers & rate limiting | Linux, macOS, Windows, Android, iOS |
+| `handcash-engine` | Wallet layers, spend pipeline, coin selection, projections | Linux, macOS, Windows, Android, iOS |
+| `handcash-machines` | Pure-Rust Aeon statecharts (62-chart manifest) | Linux, macOS, Windows, Android, iOS |
+| `handcash-shell` | BRC-100 HTTP/HTTPS bridge, LAN peer, durable store, OS seal, `handcash-sidecar` | Linux, macOS, Windows, Android (lib), iOS (lib) |
+| `handcash-app` | Shared `HandCashApp` UI (`aeon-native` desktop binary `handcash-aeon`, mobile lib) | Linux, macOS, Windows, Android (lib), iOS (lib) |
+
+## Target-Specific Dependencies & Feature Gates
+
+- **Desktop-only OS crates** (`arboard`, `rfd`, `open`, `ctrlc`) are gated under `cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))` and accessed through `handcash_app::platform`.
+- **Linux Wayland clipboard** (`arboard/wayland-data-control`) is gated strictly under `cfg(target_os = "linux")`.
+- **OS Credential Store (`keyring`)**:
+  - macOS & iOS: `apple-native` (Keychain)
+  - Windows: `windows-native` (Credential Manager)
+  - Linux: default workspace `keyring` config
+  - Android: gated out in `seal.rs` (fails closed until Android Keystore JNI adapter is wired)
+- **Profiles**: `dev` (opt-level 2 for `aeon-native`/`taffy`/`cssparser`/`selectors`), `release` (full LTO), `local-install` (thin LTO, 16 CGUs), and `mobile-release` (`opt-level = "z"`, thin LTO).
+
+## Toolchain & Cross-Platform Targets
+
+Toolchain is pinned via `native-desktop/rust-toolchain.toml` (`stable`, `rustfmt`, `clippy`) and target flags/aliases live in `native-desktop/.cargo/config.toml`.
+
+| Platform | Target Triples |
 | --- | --- |
-| Window + WebView + frameless drag | this crate (`handcash-shell`) |
-| `window.handcash` | `handcash-page.js` via wry `window.ipc` |
-| BRC-100 HTTP `:3321` + HTTPS `:2121` | built-in Rust server (`src/brc100_server.rs`, `src/tls_cert.rs`, `src/spend_ledger.rs`, `src/bridge_protocol.rs`) |
-| LAN device-peer `:3340` | built-in Rust server (`src/brc100_server.rs` + `if-addrs`) |
-| Packaged UI server `:5173` | built-in Rust static server (`src/ui_server.rs`) |
-| Sync durable store | loopback HTTP + OS keyring AES-GCM (`sealed:native:v1:`, `src/durable.rs`, `src/seal.rs`) |
-| Embedded app-browser tabs | isolated child WebViews (`src/app_browser.rs`, `appBrowserGuest`) |
-| BRC-39 local UTXO archive | write-once snapshots under `<userData>/brc39-archive` (`src/brc39_archive.rs`) |
-| Call recordings | write-once sealed parts under `<userData>/call-recordings` (`src/call_recordings.rs`) |
-| Save dialogs & file upload | GTK `FileChooserNative` / Win32 `GetSaveFileNameW` (`src/dialogs.rs`, `src/file_chooser.rs`) |
-| Clipboard & screenshot | `wl-copy` / `arboard` text + image, WebKitGTK snapshot (`src/clipboard.rs`) |
-| Host logs & Omarchy theme | rotating `<userData>/logs/main.log` (`src/host_log.rs`), live `colors.toml` watcher (`src/omarchy_theme.rs`) |
-| Release updates | GitHub releases check/download via `src/wallet/desktopReleaseUpdate.ts` |
+| Linux | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` |
+| macOS | `aarch64-apple-darwin`, `x86_64-apple-darwin` |
+| Windows | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` |
+| Android | `aarch64-linux-android`, `x86_64-linux-android` |
+| iOS | `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios` |
 
-## Run (on Windows or Linux)
+## Build, Test & Package
 
 ```bash
-# from HANDCASH-DESKTOP
-npm run dev              # win32/linux → vite + this pure-Rust shell
-# or split:
-npm run dev:vite         # terminal A
-npm run dev:native       # terminal B (cargo build + launch)
+# From repo root (unified helper)
+npm run rust:check
+npm run rust:test
+npm run rust:clippy
+npm run rust:build
+node scripts/rust-build.mjs --list-targets
+
+# Direct Cargo aliases (from native-desktop/)
+cargo check-all
+cargo test-all
+cargo clippy-all
+cargo build-aeon
+cargo build-sidecar
+
+# Package desktop releases
+npm run package:linux   # release/HandCash-*-linux.zip (handcash-aeon)
+npm run package:win     # release/HandCash-*-win.zip (handcash-aeon.exe)
+npm run package:mac     # release/HandCash-*-mac.{dmg,zip}
 ```
-
-Requires: Rust toolchain, platform WebView (WebView2 Evergreen on Windows;
-WebKitGTK 4.1 + GTK on Linux).
-
-## Test & Package
-
-```bash
-cd native-desktop && cargo test
-# from HANDCASH-DESKTOP:
-npm run package:win    # or package:linux → release/HandCash-*-{win|linux}.zip
-npm run launch         # Linux: package + launch pure-Rust shell
-```
-
-## Platform notes
-
-- **Device unlock (biometrics)** — `available: false` on Linux/Windows (exact parity with Electron, which enables Touch ID on macOS only).
-- **Screen share picker** (`listScreenSources` / `chooseScreenSource`) — omitted so `screenShareAvailable()` stays `false` until OS capture portals are wired.
-- **Installers** — shipped as a self-contained portable zip (zero Node binary bundled).
-- Vault **OS seal** (keyring-backed AES-GCM) is real when the OS credential store works.

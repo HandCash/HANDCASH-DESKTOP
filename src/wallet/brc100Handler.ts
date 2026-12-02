@@ -14,7 +14,9 @@ import {
   runtimeIsCurrent,
   type WalletRuntime,
 } from './walletRuntime'
-import type { WalletInterface } from '@bsv/sdk'
+import { Utils, type WalletInterface } from '@bsv/sdk'
+import { fetchBlockHeaderForHeight } from './blockHeaders'
+import { createFallbackChainTracker } from './chainTrackerFallback'
 import { brc100HandlerOwner } from '../contracts/brc100Handlers'
 import { bumpBalanceAfterHeal, fetchFastBalanceSats, getActiveWallet } from './session'
 import {
@@ -944,6 +946,13 @@ async function handleCoinAliasOrInner(
   args: unknown,
 ): Promise<{ status: number; body: string }> {
   if (method !== 'withdrawLtc') return handleBrc100RequestInner(event, runtime)
+  if (event.body && event.body.trim().length > 0) {
+    try {
+      JSON.parse(event.body)
+    } catch {
+      return handleBrc100RequestInner(event, runtime)
+    }
+  }
   const response = await handleBrc100RequestInner({ ...event, path: '/sendCoins', body: JSON.stringify(withdrawLtcAsSendCoins(args)) }, runtime)
   return sendCoinsResponseAsWithdrawLtc(response)
 }
@@ -1128,6 +1137,22 @@ async function handleBrc100RequestInner(
   const originator = bridgeCallerHost(caller)
   const channel: BridgeChannel = event.channel === 'in-app' ? 'in-app' : 'socket'
 
+  let args: unknown = undefined
+  if (event.body && event.body.trim().length > 0) {
+    try {
+      args = JSON.parse(event.body)
+    } catch {
+      return {
+        status: 400,
+        body: JSON.stringify({
+          status: 'error',
+          code: 'BAD_REQUEST',
+          description: 'Request body must be valid JSON.',
+        }),
+      }
+    }
+  }
+
   // Grants live in account storage, which a locked wallet has not bound.
   const active = runtime?.instance ?? null
   if (!active) {
@@ -1139,6 +1164,56 @@ async function handleBrc100RequestInner(
     }
     if (method === 'getNetwork') {
       return { status: 200, body: JSON.stringify({ network: 'mainnet' }) }
+    }
+    if (method === 'getHeight') {
+      try {
+        const height = await createFallbackChainTracker('main', null).currentHeight()
+        return { status: 200, body: JSON.stringify({ height }) }
+      } catch (err) {
+        return {
+          status: 503,
+          body: JSON.stringify({
+            status: 'error',
+            code: 'CHAIN_UNAVAILABLE',
+            description: errorText(err),
+          }),
+        }
+      }
+    }
+    if (method === 'getHeaderForHeight') {
+      const height =
+        args && typeof args === 'object' && !Array.isArray(args)
+          ? (args as { height?: unknown }).height
+          : undefined
+      if (typeof height !== 'number' || !Number.isInteger(height) || height < 0) {
+        return {
+          status: 400,
+          body: JSON.stringify({
+            status: 'error',
+            code: 'BAD_REQUEST',
+            description: 'getHeaderForHeight requires a non-negative integer height.',
+          }),
+        }
+      }
+      const fetched = await fetchBlockHeaderForHeight('main', height)
+      if (!fetched) {
+        return {
+          status: 503,
+          body: JSON.stringify({
+            status: 'error',
+            code: 'CHAIN_UNAVAILABLE',
+            description: `Block header for height ${height} is currently unavailable.`,
+          }),
+        }
+      }
+      const writer = new Utils.Writer()
+      writer.writeUInt32LE(fetched.version)
+      writer.writeReverse(Utils.toArray(fetched.previousHash, 'hex'))
+      writer.writeReverse(Utils.toArray(fetched.merkleRoot, 'hex'))
+      writer.writeUInt32LE(fetched.time)
+      writer.writeUInt32LE(fetched.bits)
+      writer.writeUInt32LE(fetched.nonce)
+      return { status: 200, body: JSON.stringify({ header: Utils.toHex(writer.toArray()) }) }
     }
     if (method === 'health') {
       return { status: 200, body: JSON.stringify({ ok: true, service: 'handcash-brc100' }) }
@@ -1174,17 +1249,9 @@ async function handleBrc100RequestInner(
     }
   }
 
-  let args: unknown = undefined
   let itemViewRequest: ItemViewRequest | undefined
   let tokenViewRequest: TokenViewRequest | undefined
   let countersignedViewRequest: CountersignedViewRequest | undefined
-  if (event.body) {
-    try {
-      args = JSON.parse(event.body)
-    } catch {
-      args = event.body
-    }
-  }
 
   if (
     method !== 'listOutputs' &&

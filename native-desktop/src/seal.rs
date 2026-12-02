@@ -4,6 +4,7 @@
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+#[cfg(not(target_os = "android"))]
 use keyring::Entry;
 use rand::RngCore;
 use std::sync::Mutex;
@@ -68,19 +69,26 @@ fn load_existing_key() -> Result<Option<[u8; 32]>, String> {
             return Ok(Some(k));
         }
     }
-    let entry = Entry::new(SERVICE, ACCOUNT).map_err(|e| e.to_string())?;
-    match entry.get_password() {
-        Ok(existing) => {
-            let bytes = B64.decode(existing.as_bytes()).map_err(|e| e.to_string())?;
-            if bytes.len() != 32 {
-                return Err("stored seal key has wrong length".into());
+    #[cfg(not(target_os = "android"))]
+    {
+        let entry = Entry::new(SERVICE, ACCOUNT).map_err(|e| e.to_string())?;
+        match entry.get_password() {
+            Ok(existing) => {
+                let bytes = B64.decode(existing.as_bytes()).map_err(|e| e.to_string())?;
+                if bytes.len() != 32 {
+                    return Err("stored seal key has wrong length".into());
+                }
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&bytes);
+                Ok(Some(out))
             }
-            let mut out = [0u8; 32];
-            out.copy_from_slice(&bytes);
-            Ok(Some(out))
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(format!("OS credential store unavailable: {e}")),
         }
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(format!("OS credential store unavailable: {e}")),
+    }
+    #[cfg(target_os = "android")]
+    {
+        Err("OS credential store requires Android Keystore adapter".into())
     }
 }
 
@@ -88,13 +96,20 @@ fn load_or_create_key() -> Result<[u8; 32], String> {
     if let Some(existing) = load_existing_key()? {
         return Ok(existing);
     }
-    let entry = Entry::new(SERVICE, ACCOUNT).map_err(|e| e.to_string())?;
-    let mut key = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut key);
-    entry
-        .set_password(&B64.encode(key))
-        .map_err(|e| format!("OS credential store unavailable: {e}"))?;
-    Ok(key)
+    #[cfg(not(target_os = "android"))]
+    {
+        let entry = Entry::new(SERVICE, ACCOUNT).map_err(|e| e.to_string())?;
+        let mut key = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut key);
+        entry
+            .set_password(&B64.encode(key))
+            .map_err(|e| format!("OS credential store unavailable: {e}"))?;
+        Ok(key)
+    }
+    #[cfg(target_os = "android")]
+    {
+        Err("OS credential store requires Android Keystore adapter".into())
+    }
 }
 
 #[cfg(test)]

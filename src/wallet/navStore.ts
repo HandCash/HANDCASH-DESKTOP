@@ -17,7 +17,6 @@ export type SettingId =
   | 'backup-phrase'
   | 'split-backup'
   | 'handcash-recovery'
-  | 'signin-email'
   | 'device-handoff'
   | 'history-backup'
   | 'import'

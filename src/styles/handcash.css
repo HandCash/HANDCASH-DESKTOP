@@ -12616,7 +12616,6 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
   line-height: 1.2;
 }
 
-.collectable-authenticity-brc156,
 .collectable-authenticity-brc150 {
   color: var(--hc-positive);
   border-color: color-mix(in srgb, var(--hc-positive) 36%, var(--hc-border));

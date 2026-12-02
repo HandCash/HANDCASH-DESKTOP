@@ -46,6 +46,25 @@ function atomicFixture(): { txid: string; atomic: number[] } {
   }
 }
 
+function legacyBeefFixture(): { txid: string; legacy: number[]; atomic: number[] } {
+  const transaction = new Transaction()
+  transaction.addInput({
+    sourceTXID: 'e'.repeat(64),
+    sourceOutputIndex: 0,
+    unlockingScript: new UnlockingScript(),
+    sequence: 0xffffffff,
+  })
+  transaction.addP2PKHOutput(
+    PrivateKey.fromHex('2'.padStart(64, '0')).toAddress(),
+    2_500,
+  )
+  return {
+    txid: transaction.id('hex'),
+    legacy: Array.from(transaction.toBEEF()),
+    atomic: Array.from(transaction.toAtomicBEEF()),
+  }
+}
+
 describe('internalizeActionWithBroadcast', () => {
   beforeEach(() => {
     calls.length = 0
@@ -146,5 +165,83 @@ describe('internalizeActionWithBroadcast', () => {
       fixture.txid,
       fixture.atomic,
     )
+  })
+
+  it('accepts Uint8Array AtomicBEEF and normalizes tx to number[]', async () => {
+    const { internalizeActionWithBroadcast } = await import(
+      './internalizeBroadcast'
+    )
+    const fixture = atomicFixture()
+    const internalizeAction = vi.fn(async () => ({ accepted: true }))
+    const wallet = { internalizeAction } as unknown as WalletInterface
+
+    await expect(
+      internalizeActionWithBroadcast(
+        wallet,
+        { tx: Uint8Array.from(fixture.atomic), outputs: [{ outputIndex: 0 }] },
+        'example.com',
+      ),
+    ).resolves.toEqual({
+      accepted: true,
+      txid: fixture.txid,
+      satoshis: 1_000,
+    })
+
+    expect(internalizeAction).toHaveBeenCalledWith(
+      { tx: fixture.atomic, outputs: [{ outputIndex: 0 }] },
+      'example.com',
+    )
+    expect(broadcastAtomicBeef).toHaveBeenCalledWith(
+      fixture.txid,
+      fixture.atomic,
+    )
+  })
+
+  it('accepts legacy BEEF (number[] and Uint8Array) and promotes it to AtomicBEEF', async () => {
+    const { internalizeActionWithBroadcast } = await import(
+      './internalizeBroadcast'
+    )
+    const fixture = legacyBeefFixture()
+
+    for (const txInput of [fixture.legacy, Uint8Array.from(fixture.legacy)]) {
+      broadcastAtomicBeef.mockClear()
+      const internalizeAction = vi.fn(async () => ({ accepted: true }))
+      const wallet = { internalizeAction } as unknown as WalletInterface
+
+      await expect(
+        internalizeActionWithBroadcast(
+          wallet,
+          { tx: txInput, outputs: [{ outputIndex: 0 }] },
+          'example.com',
+        ),
+      ).resolves.toEqual({
+        accepted: true,
+        txid: fixture.txid,
+        satoshis: 2_500,
+      })
+
+      const forwarded = internalizeAction.mock.calls[0]?.[0] as { tx: number[] }
+      expect(Array.isArray(forwarded.tx)).toBe(true)
+      expect(Transaction.fromAtomicBEEF(Uint8Array.from(forwarded.tx)).id('hex')).toBe(
+        fixture.txid,
+      )
+      expect(broadcastAtomicBeef).toHaveBeenCalledWith(fixture.txid, forwarded.tx)
+    }
+  })
+
+  it('refuses empty or malformed Uint8Array before wallet mutation or broadcast', async () => {
+    const { internalizeActionWithBroadcast } = await import(
+      './internalizeBroadcast'
+    )
+    const internalizeAction = vi.fn()
+    const wallet = { internalizeAction } as unknown as WalletInterface
+
+    for (const bad of [new Uint8Array(), new Uint8Array([1, 2, 3])]) {
+      await expect(
+        internalizeActionWithBroadcast(wallet, { tx: bad }),
+      ).rejects.toThrow(/valid AtomicBEEF/)
+    }
+    expect(internalizeAction).not.toHaveBeenCalled()
+    expect(broadcastAtomicBeef).not.toHaveBeenCalled()
   })
 })

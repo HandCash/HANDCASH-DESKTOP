@@ -17,4 +17,4 @@ pub use store::{
     CommitSignedTx, FactRecord, FactSegment, ItemCardPage, ItemCardRow, NewOutputSpec, OutboxEntry,
     ProofRequestRow, StorageError, UtxoRecord, UtxoState, MAX_PAGE_SLICE,
 };
-pub use toolbox_db::{ToolboxDb, ToolboxDbManager};
+pub use toolbox_db::{parse_iso8601_utc_ms, parse_timestamp_ms, ToolboxDb, ToolboxDbManager};

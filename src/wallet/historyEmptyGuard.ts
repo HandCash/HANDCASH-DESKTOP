@@ -182,6 +182,7 @@ export function allowEmptyLocalHistoryPull(reason: string): boolean {
     reason === 'create' ||
     reason === 'restore' ||
     reason === 'recompose' ||
+    reason === 'account-switch' ||
     reason === 'restore-url' ||
     reason === 'import-file' ||
     reason === 'pair-sync'

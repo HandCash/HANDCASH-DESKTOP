@@ -78,7 +78,7 @@ pub fn encode_chat_attachment(
 
 /// Open native file picker and load an attachment (<= 8 MB).
 pub fn pick_chat_attachment() -> Result<Option<ChatAttachment>, String> {
-    let Some(path) = rfd::FileDialog::new().pick_file() else {
+    let Some(path) = crate::platform::pick_file(None, &[]) else {
         return Ok(None);
     };
     let bytes = std::fs::read(&path).map_err(|e| format!("Could not read file: {e}"))?;

@@ -75,7 +75,13 @@ impl ReleaseUpdater {
                 pending: None, checking: false, generation: 0 }),
             push: Mutex::new(None), store, fetch: Arc::new(fetch),
             started: std::sync::atomic::AtomicBool::new(false),
-            os: if platform == "win32" { "win" } else { "linux" }.into(),
+            os: match platform {
+                "win32" => "win",
+                "darwin" => "mac",
+                "android" => "android",
+                "ios" => "ios",
+                _ => "linux",
+            }.into(),
             arch: if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" }.into(),
         })
     }
@@ -144,8 +150,12 @@ impl ReleaseUpdater {
         let generation = s.generation;
         let url = if s.status["mode"] == "none" { None } else { s.pending.clone() };
         drop(s);
-        let result = if let Some(url) = url { open::that(url).map_err(|_| "Download could not be opened.".to_string()) }
-            else { Err("Check for updates first.".into()) };
+        let result = if let Some(url) = url {
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            { open::that(url).map_err(|_| "Download could not be opened.".to_string()) }
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+            { let _ = url; Err("Opening external downloads is not supported on this platform.".to_string()) }
+        } else { Err("Check for updates first.".into()) };
         let mut s = self.state.lock().unwrap();
         if generation != s.generation { return s.status.clone(); }
         s.status["error"] = json!(result.err().unwrap_or("Download opened — unzip it over this install, then reopen HandCash.".into()));

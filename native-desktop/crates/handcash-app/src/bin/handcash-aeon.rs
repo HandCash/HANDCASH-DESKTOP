@@ -1,5 +1,6 @@
 // Copyright HandCash. Licensed under the Apache License, Version 2.0.
-//! Linux development and packaging entrypoint: the shared `HandCashApp` component
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+//! Cross-platform desktop entrypoint: the shared `HandCashApp` component
 //! and service tree rendered by aeon-native (Taffy + Parley + Vello, no Blitz/Stylo).
 //! Scripts explicitly select `--no-default-features --features aeon` so Cargo's
 //! legacy Blitz default cannot silently select the renderer. Screen parity remains
@@ -13,10 +14,14 @@ use std::time::Instant;
 fn install_crash_log() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let dir = std::env::var_os("XDG_STATE_HOME")
-            .map(std::path::PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state")))
-            .map(|base| base.join("handcash"));
+        let dir = if cfg!(target_os = "linux") {
+            std::env::var_os("XDG_STATE_HOME")
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state")))
+                .map(|base| base.join("handcash"))
+        } else {
+            Some(handcash_shell::paths::user_data_dir().join("logs"))
+        };
         if let Some(dir) = dir {
             let _ = std::fs::create_dir_all(&dir);
             if let Ok(mut file) = std::fs::OpenOptions::new()

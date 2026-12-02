@@ -8,11 +8,14 @@
 import { assign, setup, type SnapshotFrom } from 'xstate'
 import type { Brc29SettlePath } from './brc29SettlePath'
 
+export type Brc29DeliveryOutcome = 'delivered' | 'queued' | null
+
 export type Brc29SendContext = {
   payee: string
   satoshis: number
   settlePath: Brc29SettlePath | null
   txid: string | null
+  deliveryOutcome: Brc29DeliveryOutcome
   error: string | null
 }
 
@@ -41,6 +44,7 @@ export const brc29SendMachine = setup({
             satoshis: event.satoshis,
             settlePath: event.settlePath,
             txid: null,
+            deliveryOutcome: null,
             error: null,
           }
         : {},
@@ -48,6 +52,12 @@ export const brc29SendMachine = setup({
     setTxid: assign(({ event }) =>
       event.type === 'SIGNED' ? { txid: event.txid, error: null } : {},
     ),
+    markDelivered: assign({
+      deliveryOutcome: 'delivered' as Brc29DeliveryOutcome,
+    }),
+    markQueued: assign({
+      deliveryOutcome: 'queued' as Brc29DeliveryOutcome,
+    }),
     setError: assign(({ event }) =>
       event.type === 'FAIL' ? { error: event.error } : {},
     ),
@@ -56,6 +66,7 @@ export const brc29SendMachine = setup({
       satoshis: 0,
       settlePath: null,
       txid: null,
+      deliveryOutcome: null,
       error: null,
     }),
   },
@@ -71,6 +82,7 @@ export const brc29SendMachine = setup({
     satoshis: 0,
     settlePath: null,
     txid: null,
+    deliveryOutcome: null,
     error: null,
   },
   states: {
@@ -102,21 +114,26 @@ export const brc29SendMachine = setup({
     /** Remittance carries the same signed BEEF; miner submission is parallel. */
     peerNotify: {
       on: {
-        BEEF_IN_BOX: 'done',
-        REMIT_IN_BOX: 'done',
-        DIRECT: 'done',
-        BOX_UNREACHABLE: 'done',
+        BEEF_IN_BOX: { target: 'done.delivered', actions: 'markDelivered' },
+        REMIT_IN_BOX: { target: 'done.delivered', actions: 'markDelivered' },
+        DIRECT: { target: 'done.delivered', actions: 'markDelivered' },
+        BOX_UNREACHABLE: { target: 'done.queued', actions: 'markQueued' },
         FAIL: { target: 'failed', actions: 'setError' },
       },
     },
     selfReceive: {
       on: {
-        SETTLED: 'done',
+        SETTLED: { target: 'done.delivered', actions: 'markDelivered' },
         FAIL: { target: 'failed', actions: 'setError' },
       },
     },
     done: {
+      initial: 'delivered',
       on: { RESET: { target: 'idle', actions: 'clear' } },
+      states: {
+        delivered: {},
+        queued: {},
+      },
     },
     failed: {
       on: { RESET: { target: 'idle', actions: 'clear' } },
@@ -132,4 +149,12 @@ export function mustBrc29DeliverToPeer(snapshot: Brc29SendSnapshot): boolean {
 
 export function mustBrc29SelfReceive(snapshot: Brc29SendSnapshot): boolean {
   return snapshot.matches('selfReceive')
+}
+
+export function isBrc29Delivered(snapshot: Brc29SendSnapshot): boolean {
+  return snapshot.matches({ done: 'delivered' })
+}
+
+export function isBrc29DeliveryQueued(snapshot: Brc29SendSnapshot): boolean {
+  return snapshot.matches({ done: 'queued' })
 }

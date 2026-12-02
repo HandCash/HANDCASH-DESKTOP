@@ -179,13 +179,7 @@ fn local_device_id(services: &AppServices) -> String {
 }
 
 fn local_platform() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "darwin"
-    } else if cfg!(target_os = "windows") {
-        "win32"
-    } else {
-        "linux"
-    }
+    crate::platform::PLATFORM
 }
 
 /// Export this device's verified identity profiles, BAP issuer packages, identity card links,

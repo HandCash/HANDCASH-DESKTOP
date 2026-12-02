@@ -28,14 +28,21 @@ pub fn user_data_dir() -> PathBuf {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     if let Ok(home) = std::env::var("HOME") {
         if !home.trim().is_empty() {
             return PathBuf::from(home).join("Library/Application Support/HandCashDesktopNative");
         }
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home).join("HandCashDesktopNative");
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios", target_os = "android")))]
     {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
             let trimmed = xdg.trim();

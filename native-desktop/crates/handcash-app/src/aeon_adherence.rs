@@ -2,10 +2,10 @@
 //! Rust Aeon UI adherence ratchet mirroring `src/machines/aeonAdherence.test.ts`.
 //!
 //! Enforces:
-//! 1. All 62 TypeScript statecharts in `src/machines/machineManifest.ts` exist in `handcash-machines`.
+//! 1. All 61 TypeScript statecharts in `src/machines/machineManifest.ts` exist in `handcash-machines`.
 //! 2. Per-file `use_signal(` ceilings across `handcash-app/src/ui/*.rs` never grow (only ratchet down).
 //! 3. Migrated UI panels bind directly to `aeon_dioxus::use_aeon_machine` / `handcash_machines`.
-//! 4. `StatechartsPanel` SSR renders the live 62-chart catalog.
+//! 4. `StatechartsPanel` SSR renders the live 61-chart catalog.
 
 use dioxus::prelude::*;
 use std::path::Path;
@@ -44,14 +44,14 @@ fn count_use_signals(src: &str) -> usize {
 }
 
 #[test]
-fn all_62_ts_statecharts_are_present_in_handcash_machines() {
+fn all_61_ts_statecharts_are_present_in_handcash_machines() {
     let migrated = handcash_machines::manifest::migrated_charts();
     assert_eq!(
         migrated.len(),
         handcash_machines::manifest::TS_MANIFEST_IDS.len(),
-        "handcash-machines must cover all 62 TS statecharts"
+        "handcash-machines must cover all 61 TS statecharts"
     );
-    assert_eq!(migrated.len(), 62);
+    assert_eq!(migrated.len(), 61);
 }
 
 #[test]
@@ -261,7 +261,7 @@ fn statecharts_panel_ssr_renders_all_62_migrated_charts() {
     let mut dom = VirtualDom::new(host);
     dom.rebuild_in_place();
     let html = dioxus_ssr::render(&dom);
-    assert!(html.contains("62 / 62"), "expected 62 / 62 badge in StatechartsPanel HTML");
+    assert!(html.contains("61 / 61"), "expected 61 / 61 badge in StatechartsPanel HTML");
     for id in handcash_machines::manifest::TS_MANIFEST_IDS {
         assert!(
             html.contains(id),

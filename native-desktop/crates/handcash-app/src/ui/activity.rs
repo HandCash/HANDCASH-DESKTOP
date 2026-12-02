@@ -250,6 +250,7 @@ pub fn HistoryIconCluster(
                     img {
                         class: "history-asset-logo",
                         src: "{bsv}",
+                        "aeon-image": crate::icons::bsv_logo_image_attr(),
                         alt: "",
                         width: "32",
                         height: "32",
@@ -584,7 +585,7 @@ pub fn ActivityFeed(
                         let row_meta = snap.activity_meta.get(&row.activity_id).cloned();
                         let amount_str = signed_amount_label(row, row_meta.as_ref(), currency, fiat_code, &fx_rates);
                         let rel_time = format_relative_time(row.sort_ts_ms, now);
-                        let when_str = if row.sort_ts_ms > 0 {
+                        let when_str = if rel_time != "—" {
                             rel_time
                         } else if !row.status.trim().is_empty() {
                             row.status.clone()

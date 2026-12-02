@@ -90,11 +90,14 @@ fn run() -> Result<(), String> {
     bridge.set_push_handler(|channel, payload| {
         stdout(&json!({"v":1,"type":"to-renderer","channel":channel,"payload":payload}));
     });
-    let signal_bridge = Arc::clone(&bridge);
-    ctrlc::set_handler(move || {
-        signal_bridge.stop();
-        std::process::exit(0);
-    }).map_err(|e| e.to_string())?;
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        let signal_bridge = Arc::clone(&bridge);
+        ctrlc::set_handler(move || {
+            signal_bridge.stop();
+            std::process::exit(0);
+        }).map_err(|e| e.to_string())?;
+    }
     bridge.start_if_needed();
     let mut status = bridge.status_snapshot();
     if status["online"] != true {

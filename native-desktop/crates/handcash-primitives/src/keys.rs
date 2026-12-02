@@ -808,6 +808,66 @@ impl KeyDeriver {
         let sym = self.derive_symmetric_key(protocol, key_id, counterparty)?;
         decrypt_brc2(&sym, ciphertext)
     }
+
+    /// BRC-69 `revealCounterpartySecret`: compressed 33-byte ECDH shared secret `counterparty * root`.
+    pub fn reveal_counterparty_secret(
+        &self,
+        counterparty: Counterparty,
+    ) -> Result<[u8; 33], KeyError> {
+        if counterparty == Counterparty::SelfParty {
+            return Err(KeyError::InvalidPublicKey(
+                "cannot reveal counterparty secret for self".into(),
+            ));
+        }
+        let cp_pt = self.normalize_counterparty(&counterparty)?;
+        let shared = cp_pt * self.root.scalar()?;
+        compress_point(&shared)
+    }
+
+    /// BRC-72 Schnorr ZKP proving `S = a * B` and `A = a * G`: `R(33) || S'(33) || z(32)` (98 bytes).
+    pub fn generate_counterparty_linkage_proof(
+        &self,
+        counterparty: &Counterparty,
+    ) -> Result<[u8; 98], KeyError> {
+        let a = self.root.scalar()?;
+        let a_compressed = self.root.public_key_compressed()?;
+        let b_pt = self.normalize_counterparty(counterparty)?;
+        let b_compressed = compress_point(&b_pt)?;
+        let s_pt = b_pt * a;
+        let s_compressed = compress_point(&s_pt)?;
+        let r = SecretKeyBytes::random().scalar()?;
+        let r_pt = ProjectivePoint::GENERATOR * r;
+        let r_compressed = compress_point(&r_pt)?;
+        let s_prime_pt = b_pt * r;
+        let s_prime_compressed = compress_point(&s_prime_pt)?;
+        let mut challenge_input = Vec::with_capacity(33 * 5);
+        challenge_input.extend_from_slice(&a_compressed);
+        challenge_input.extend_from_slice(&b_compressed);
+        challenge_input.extend_from_slice(&s_compressed);
+        challenge_input.extend_from_slice(&s_prime_compressed);
+        challenge_input.extend_from_slice(&r_compressed);
+        let e = <Scalar as Reduce<U256>>::reduce(U256::from_be_slice(&sha256(&challenge_input)));
+        let z = r + e * a;
+        let mut out = [0u8; 98];
+        out[0..33].copy_from_slice(&r_compressed);
+        out[33..66].copy_from_slice(&s_prime_compressed);
+        out[66..98].copy_from_slice(&z.to_bytes());
+        Ok(out)
+    }
+
+    /// BRC-69 `revealSpecificSecret`: 32-byte `HMAC-SHA256(compress(counterparty * root), invoice)`.
+    pub fn reveal_specific_secret(
+        &self,
+        protocol: (u8, &str),
+        key_id: &str,
+        counterparty: Counterparty,
+    ) -> Result<[u8; 32], KeyError> {
+        let invoice = compute_invoice_number(protocol.0, protocol.1, key_id)?;
+        let cp_pt = self.normalize_counterparty(&counterparty)?;
+        let shared = cp_pt * self.root.scalar()?;
+        let shared_compressed = compress_point(&shared)?;
+        Ok(hmac_sha256(&shared_compressed, invoice.as_bytes()))
+    }
 }
 
 fn resolve_signing_digest(

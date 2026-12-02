@@ -16,7 +16,6 @@ use handcash_primitives::keys::{sign_ecdsa_compact, verify_ecdsa_der, SecretKeyB
 use handcash_shell::log_privacy::LogScrubber;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
@@ -104,49 +103,6 @@ pub async fn upload_support_logs(
 }
 
 // ---------------------------------------------------------------------------
-// Native Screenshot Capture (`ScreenshotToast` parity)
-// ---------------------------------------------------------------------------
-
-/// Capture a desktop screenshot and place it on the system clipboard.
-pub fn capture_screenshot_to_clipboard() -> Result<String, String> {
-    let tmp_path = std::env::temp_dir().join(format!("handcash-shot-{}.png", now_ms()));
-    let path_str = tmp_path.to_string_lossy().to_string();
-    let captured = if cfg!(target_os = "macos") {
-        Command::new("screencapture")
-            .args(["-x", &path_str])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    } else if cfg!(target_os = "windows") {
-        false
-    } else {
-        // Linux Wayland/X11 capture fallbacks
-        let candidates: &[(&str, &[&str])] = &[
-            ("grim", &[&path_str]),
-            ("scrot", &[&path_str]),
-            ("spectacle", &["-b", "-n", "-o", &path_str]),
-        ];
-        candidates.iter().any(|(bin, args)| {
-            Command::new(bin)
-                .args(*args)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-        })
-    };
-    if !captured || !tmp_path.exists() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err("No desktop screenshot tool (grim/scrot/spectacle) responded on this host.".into());
-    }
-    let bytes = std::fs::read(&tmp_path).map_err(|e| format!("Read screenshot: {e}"))?;
-    let _ = std::fs::remove_file(&tmp_path);
-    if bytes.is_empty() {
-        return Err("Captured screenshot was empty.".into());
-    }
-    Ok(format!("Captured {} KB screenshot", bytes.len().div_ceil(1024)))
-}
-
-// ---------------------------------------------------------------------------
 // Native App Browser Window Launcher (`AppBrowserPanel` parity)
 // ---------------------------------------------------------------------------
 
@@ -159,7 +115,7 @@ pub fn launch_app_browser_window(url: &str) -> Result<String, String> {
     if !ok_scheme {
         return Err("Only https:// or localhost URLs may be opened.".into());
     }
-    open::that(trimmed).map_err(|e| format!("Could not open browser: {e}"))?;
+    crate::platform::open_external_url(trimmed)?;
     Ok("Opened in browser".into())
 }
 

@@ -288,6 +288,12 @@ pub fn FiatCurrencyMenu(
             class: "wallet-nav-actions-pill wallet-hero-metric fiat-currency-menu",
             "data-aeon-scope": "fiat-currency",
             "data-aeon-state": if open { "open" } else { "closed" },
+            onclick: move |e| e.stop_propagation(),
+            onkeydown: move |e: KeyboardEvent| {
+                if e.key() == Key::Escape && *open_menu.read() == Some("fiat") {
+                    open_menu.set(None);
+                }
+            },
             button {
                 r#type: "button",
                 class: "fiat-currency-trigger",
@@ -457,6 +463,12 @@ pub fn WalletAccountMenu(
             | WalletAccountMenuState::Creating
     );
     let open = *open_menu.read() == Some("account") || is_busy;
+    use_effect(move || {
+        let is_account_open = *open_menu.read() == Some("account");
+        if !is_account_open && matches!(menu_chart.state(), WalletAccountMenuState::Open) {
+            menu_chart.send(WalletAccountMenuEvent::Close);
+        }
+    });
     let state_attr = if is_busy {
         menu_chart.state_attr()
     } else if open {
@@ -506,6 +518,7 @@ pub fn WalletAccountMenu(
             class: "wallet-account-menu",
                 "data-aeon-scope": "wallet-account-menu",
                 "data-aeon-state": "{state_attr}",
+                onclick: move |e| e.stop_propagation(),
                 onkeydown: move |e: KeyboardEvent| {
                     if e.key() == Key::Escape && *open_menu.read() == Some("account") {
                         menu_chart.send(WalletAccountMenuEvent::Close);
@@ -713,6 +726,9 @@ pub fn WalletAccountMenu(
                                                             }
                                                             nav_section.set(NavSection::Identity);
                                                             nav_child.set(None);
+                                                            if matches!(menu_chart.state(), WalletAccountMenuState::Open) {
+                                                                menu_chart.send(WalletAccountMenuEvent::Close);
+                                                            }
                                                             open_menu.set(None);
                                                         },
                                                         EditIcon { size: 16 }
@@ -798,6 +814,12 @@ pub fn TickerCoinSelector(
             class: "wallet-nav-actions-pill wallet-hero-metric ticker-coin-selector",
             "data-aeon-scope": "ticker-coin",
             "data-aeon-state": if open { "open" } else { "closed" },
+            onclick: move |e| e.stop_propagation(),
+            onkeydown: move |e: KeyboardEvent| {
+                if e.key() == Key::Escape && *open_menu.read() == Some("coin") {
+                    open_menu.set(None);
+                }
+            },
             button {
                 r#type: "button",
                 class: "ticker-coin-trigger",

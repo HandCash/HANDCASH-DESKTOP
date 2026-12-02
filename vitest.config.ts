@@ -20,10 +20,6 @@ export default defineConfig({
     alias: [
       ...aeonUiViteAliases(),
       { find: '@handcash/wallet-engine', replacement: path.resolve(root, 'packages/wallet-engine/src/index.ts') },
-      { find: '@aeon-ui/tree', replacement: path.resolve(root, 'vendor/aeon-ui-engine/packages/tree/src/index.ts') },
-      { find: '@aeon-ui/core', replacement: path.resolve(root, 'vendor/aeon-ui-engine/packages/core/src/index.ts') },
-      { find: '@aeon-ui/primitives', replacement: path.resolve(root, 'vendor/aeon-ui-engine/packages/primitives/src/index.ts') },
-      { find: '@aeon-ui/react', replacement: path.resolve(root, 'vendor/aeon-ui-engine/packages/react/src/index.ts') },
     ],
   },
   test: {

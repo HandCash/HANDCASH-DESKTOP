@@ -1,14 +1,20 @@
 import { errorText } from './errorText'
-import { Transaction, type WalletInterface } from '@bsv/sdk'
+import { Beef, Transaction, type WalletInterface } from '@bsv/sdk'
 import { withVisibleOnChainBeef } from './legacyBeef'
 import { alreadyInternalizedError } from './peerIngestHelpers'
 import { broadcastAtomicBeef } from './sendBrc29Payment'
 
-function atomicBytes(args: unknown): number[] {
+function rawTxBytes(args: unknown): { bytes: number[]; isPlainArray: boolean } {
   const value =
     args && typeof args === 'object' && !Array.isArray(args)
       ? (args as { tx?: unknown }).tx
       : undefined
+  if (value instanceof Uint8Array) {
+    if (value.length === 0) {
+      throw new Error('The tx parameter must be valid AtomicBEEF')
+    }
+    return { bytes: Array.from(value), isPlainArray: false }
+  }
   if (
     !Array.isArray(value) ||
     value.length === 0 ||
@@ -21,7 +27,38 @@ function atomicBytes(args: unknown): number[] {
   ) {
     throw new Error('The tx parameter must be valid AtomicBEEF')
   }
-  return value.map(Number)
+  return { bytes: value.map(Number), isPlainArray: true }
+}
+
+function parseTransactionAndAtomicBeef(bytes: number[]): {
+  transaction: Transaction
+  atomic: number[]
+  upgradedFromLegacy: boolean
+} {
+  try {
+    const transaction = Transaction.fromAtomicBEEF(Uint8Array.from(bytes))
+    return { transaction, atomic: bytes, upgradedFromLegacy: false }
+  } catch {
+    let beef: Beef
+    try {
+      beef = Beef.fromBinary(bytes)
+    } catch {
+      throw new Error('The tx parameter must be valid AtomicBEEF')
+    }
+    if (beef.atomicTxid != null) {
+      throw new Error('The tx parameter must be valid AtomicBEEF')
+    }
+    const subject = beef.txs[beef.txs.length - 1]?.tx
+    if (!subject) {
+      throw new Error('The tx parameter must be valid AtomicBEEF')
+    }
+    const txid = subject.id('hex')
+    return {
+      transaction: subject,
+      atomic: beef.toBinaryAtomic(txid),
+      upgradedFromLegacy: true,
+    }
+  }
 }
 
 /** What this call credits: the requested output indexes, priced from the BEEF. */
@@ -49,9 +86,14 @@ export async function internalizeActionWithBroadcast(
   args: unknown,
   originator?: string,
 ): Promise<unknown> {
-  const atomic = atomicBytes(args)
-  const transaction = Transaction.fromAtomicBEEF(Uint8Array.from(atomic))
+  const { bytes, isPlainArray } = rawTxBytes(args)
+  const { transaction, atomic, upgradedFromLegacy } =
+    parseTransactionAndAtomicBeef(bytes)
   const txid = transaction.id('hex')
+  const walletArgs =
+    isPlainArray && !upgradedFromLegacy
+      ? args
+      : { ...(args as Record<string, unknown>), tx: atomic }
   // A BRC-29 remittance names the output but not its value, and the toolbox
   // answers a bare `{ accepted: true }`. Activity, the receive sound and the
   // mobile notification are all driven off the credited amount, so a reply
@@ -64,7 +106,7 @@ export async function internalizeActionWithBroadcast(
   try {
     const started = Date.now()
     const accepted = await withVisibleOnChainBeef(() =>
-      wallet.internalizeAction(args as never, originator),
+      wallet.internalizeAction(walletArgs as never, originator),
     )
     const ms = Date.now() - started
     if (ms >= 250) console.info(`[spend] internalize done ${ms}ms`)

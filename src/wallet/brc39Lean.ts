@@ -135,8 +135,8 @@ export async function decryptBrc39Lean(bytes: Uint8Array, password: string): Pro
   const parallelism = file[19]!
   if (file[20] !== HASH_LENGTH) throw new Error('Invalid BRC-39 Argon2id hashLength')
   if (iterations <= 0 || iterations > ARGON2ID_MAX_ITERATIONS) throw new Error('Invalid BRC-39 Argon2id iterations')
-  if (memoryKiB <= 0 || memoryKiB > ARGON2ID_MAX_MEMORY_KIB) throw new Error('Invalid BRC-39 Argon2id memoryKiB')
   if (parallelism <= 0 || parallelism > ARGON2ID_MAX_PARALLELISM) throw new Error('Invalid BRC-39 Argon2id parallelism')
+  if (memoryKiB < 8 * parallelism || memoryKiB > ARGON2ID_MAX_MEMORY_KIB) throw new Error('Invalid BRC-39 Argon2id memoryKiB')
   const payloadStart = HEADER_LENGTH + saltLength + nonceLength
   if (file.length <= payloadStart + TAG_LENGTH) throw new Error('Invalid BRC-39 ciphertext')
   const salt = file.slice(HEADER_LENGTH, HEADER_LENGTH + saltLength)
@@ -152,5 +152,5 @@ export async function decryptBrc39Lean(bytes: Uint8Array, password: string): Pro
   } catch {
     throw new Error('BRC-39 authentication failed')
   }
-  return parseBRC38Json(new TextDecoder().decode(plaintext))
+  return parseBRC38Json(new TextDecoder('utf-8', { fatal: true }).decode(plaintext))
 }

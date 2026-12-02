@@ -571,10 +571,10 @@ pub fn FriendDetailsPanel(
                         r#type: "button",
                         class: "friend-copy-action",
                         onclick: move |_| {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("HandCash Identity Card (.json)", &["json"])
-                                .pick_file()
-                            {
+                            if let Some(path) = crate::platform::pick_file(
+                                Some("HandCash Identity Card (.json)"),
+                                &["json"],
+                            ) {
                                 match std::fs::read_to_string(&path)
                                     .map_err(|e| e.to_string())
                                     .and_then(|raw| svc_import.import_peer_identity_card_json(&chain_import, &friend_ik_import, &raw))

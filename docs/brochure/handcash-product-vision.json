@@ -1,0 +1,250 @@
+{
+  "format": "a4",
+  "layout": "full_product",
+  "eyebrow": "HANDCASH · UNIFIED PRODUCT VISION & ROADMAP",
+  "title": "Your keys, your assets, open to every app",
+  "lead": "HandCash is a self-custodial desktop and mobile Bitcoin wallet built on open BRC-100 standards. Hold BSV, native multi-chain coins, 1Sat collectables, and compact BNT/IPT tokens in an on-device encrypted vault — with cooperative multi-device accounts, zero-custody cloud backup, and a unified statechart-driven Aeon UI converging on pure Rust.",
+  "metrics": [
+    {
+      "value": "100%",
+      "label": "self-custodial keys encrypted locally on device"
+    },
+    {
+      "value": "64 B",
+      "label": "compact BNT token lock with zero-trust verification"
+    },
+    {
+      "value": "BRC-100",
+      "label": "open local bridge across Desktop and Mobile"
+    }
+  ],
+  "features": [],
+  "sections": [
+    {
+      "eyebrow": "CUSTODY, PAYMENTS & MULTI-DEVICE · BY USE CASE",
+      "title": "Hold your own keys, pay directly, and move seamlessly across devices",
+      "body": {
+        "kind": "use_case_catalog",
+        "items": [
+          {
+            "use_case": "Keep full control of funds without trusting a custodian or server",
+            "feature": "On-Device Encrypted Vault & Strict Layer Separation",
+            "summary": "Private keys live strictly inside an AES-GCM + PBKDF2 local vault with recovery phrase and key-slice backups. Custody, local state, chain ingest, BRC-39 history backup, and display views remain strictly isolated so refresh never clobbers history and display caches never authorize spends.",
+            "outcome": "Only your device signs a transaction; optional BRC-CLOUD services never hold custody.",
+            "proof_points": [
+              "AES-GCM + PBKDF2 vault",
+              "5 isolated wallet layers",
+              "BRC-39 encrypted backup"
+            ]
+          },
+          {
+            "use_case": "Use the same wallet vault across desktop and phone without double-spend risk",
+            "feature": "Cooperative Multi-Device Accounts (BRC-208 / BRC-249)",
+            "summary": "Each install holds specific accounts cooperatively. Selecting an account held on another device opens a read-only view; initiating a spend automatically moves it device-to-device over an authenticated BRC-246 v2 vault link with BRC-38 delta handover and freshness checks after pauses.",
+            "outcome": "Automatic, prompt-free account handoff when you spend — never overwriting history.",
+            "proof_points": [
+              "BRC-246 v2 vault link",
+              "15 s gap freshness check",
+              "BRC-38 delta handover"
+            ]
+          },
+          {
+            "use_case": "Send BSV and hold major UTXO coins directly without forced wrapping",
+            "feature": "Direct BSV Payments & Native Multi-Chain Coins (BRC-213)",
+            "summary": "Pay addresses, $handles, or BRC-29 identities via Atomic BEEF with 12-currency live FX. Hold and send native Litecoin, Bitcoin Cash, Bitcoin, and Dogecoin directly on their own chains using dedicated reserved keys — keeping wrapping optional and explicit.",
+            "outcome": "Peer-to-peer BSV settlement alongside native LTC, BCH, BTC, and DOGE custody.",
+            "proof_points": [
+              "BRC-29 + Atomic BEEF",
+              "Native LTC / BCH / BTC / DOGE",
+              "12-currency live FX"
+            ]
+          },
+          {
+            "use_case": "Connect web and native apps without API keys or shared secrets",
+            "feature": "Local BRC-100 Bridge, Auto-Pay & Scoped Identity",
+            "summary": "Any conforming BRC-100 app discovers HandCash on loopback (HTTPS :2121 / HTTP :3321), authenticates by origin, and requests explicit per-capability grants. Sign origin-bound BRC-138 identity proofs, BRC-42 protocol messages, and user-capped BRC-73 micro-payments.",
+            "outcome": "One open standard replaces custom SDK tokens; revoke any origin cleanly.",
+            "proof_points": [
+              "Loopback HTTPS :2121",
+              "BRC-73 spending caps",
+              "BRC-138 identity proofs"
+            ]
+          }
+        ]
+      },
+      "page_break_before": false
+    },
+    {
+      "eyebrow": "COLLECTABLES, TOKENS, MIGRATION & PLATFORM · BY USE CASE",
+      "title": "Verifiable digital assets, safe cloud migration, and one unified native core",
+      "body": {
+        "kind": "use_case_catalog",
+        "items": [
+          {
+            "use_case": "Collect and trade digital items with cryptographic authenticity",
+            "feature": "1Sat Ordinals & Strict BRC-150 Provenance",
+            "summary": "Receive, hold, inspect, send, and trade 1Sat ordinals on BRC-MARKET with offline BRC-150 ancestry verification. Proven items display cryptographic verification; indexer-only metadata stays transparently marked unproven so counterfeits are never promoted.",
+            "outcome": "Honest provenance for every collectable, with 1-sat outputs shielded from coin sweeps.",
+            "proof_points": [
+              "Full BRC-150 ancestry check",
+              "ordinal-v2 market settle",
+              "Protected 1sat basket"
+            ]
+          },
+          {
+            "use_case": "Issue and transfer fungible tokens and items at minimal on-chain cost",
+            "feature": "BNT Open Tokens (BRC-255) & IPT Countersigned Assets (BRC-253)",
+            "summary": "BNT powers all new HandCash tokens (bntft) and supply-1 items (bntnft) with 64-byte locks, 452-byte transfers, and zero-trust walk-to-deploy validation. IPT adds optional issuer-accepted transfers (~0.8 KB proofs) backed by a liveness beacon and custodian release if an issuer retires.",
+            "outcome": "Compact native tokens for open markets and compliant issuer-permissioned assets.",
+            "proof_points": [
+              "Fixed / open / capped supply",
+              "64 B open · 125 B IPT locks",
+              "Custodian release safety net"
+            ]
+          },
+          {
+            "use_case": "Move legacy HandCash Cloud balances and items safely into self-custody",
+            "feature": "Permission-Gated Cloud Migration (/migrate)",
+            "summary": "Dedicated key-recovery and saved-source import flows bring legacy HandCash Cloud P2PKH funds and 1-sat collectables into your self-custodial vault with explicit write permissions, restart-durable checkpoints, and automatic BRC-150 verification.",
+            "outcome": "Clean, auditable transition from legacy cloud accounts without risking 1-sat items.",
+            "proof_points": [
+              "Durable import checkpoints",
+              "Safe 1-sat classification",
+              "Explicit write consent"
+            ]
+          },
+          {
+            "use_case": "Run one consistent, responsive wallet across Desktop and Mobile",
+            "feature": "Unified Aeon UI Core Converging on Pure Rust (handcash-aeon)",
+            "summary": "Desktop and Mobile mount one shared statechart-driven UI core with pinned release verification. Newly authored Rust crates (handcash-machines, handcash-engine, handcash-aeon) carry Apache-2.0 licensing and bring deterministic Aeon-native rendering to Linux and beyond.",
+            "outcome": "Zero UI drift between platforms and a direct path to a native Rust wallet runtime.",
+            "proof_points": [
+              "62-chart Rust manifest",
+              "Apache-2.0 Rust crates",
+              "Pinned Desktop + Mobile core"
+            ]
+          }
+        ]
+      },
+      "page_break_before": true
+    },
+    {
+      "eyebrow": "ARCHITECTURE FLOW",
+      "title": "From local vault to verifiable on-chain and P2P settlement",
+      "body": {
+        "kind": "step_flow",
+        "steps": [
+          {
+            "label": "1. LOCAL VAULT",
+            "tag": "Custody",
+            "lines": [
+              "AES-GCM + PBKDF2",
+              "BRC-42 / BRC-29 keys"
+            ],
+            "caption": "Keys stay on device; never exported to apps or cloud"
+          },
+          {
+            "label": "2. ORIGIN BRIDGE",
+            "tag": "BRC-100",
+            "lines": [
+              "HTTPS :2121 / HTTP :3321",
+              "Scoped grants & caps"
+            ],
+            "caption": "Apps request explicit origin-bound capabilities"
+          },
+          {
+            "label": "3. WALLET ENGINE",
+            "tag": "Local State",
+            "lines": [
+              "BRC-150 / BNT / IPT",
+              "BRC-249 holding guard"
+            ],
+            "caption": "Verifies proofs, reserves outputs, signs locally"
+          },
+          {
+            "label": "4. SETTLE & SYNC",
+            "tag": "Chain + P2P",
+            "lines": [
+              "Atomic BEEF & ARC",
+              "BRC-33 / BRC-39 / BRC-246"
+            ],
+            "caption": "Broadcasts on chain; seals P2P notices & backups"
+          }
+        ]
+      },
+      "note": "Refresh performs chain ingest only; BRC-39 history replication runs separately via backup, restore, and cooperative device handover.",
+      "page_break_before": true
+    },
+    {
+      "eyebrow": "UNIFIED ROADMAP · 2026–2027",
+      "title": "Phased execution from current beta to pure-Rust native scale",
+      "body": {
+        "kind": "timeline_columns",
+        "nodes": [
+          "NOW · CORE & IPT",
+          "NEXT · RUST CUTOVER",
+          "LATER · ZK & GROUPS",
+          "GATES · VERIFICATION"
+        ],
+        "columns": [
+          {
+            "title": "Stabilize & Ship IPT",
+            "body": "Finalize IPT countersigned runtime (deploy, mint, beacon, custodian release), close high-UTXO migration benchmarks, and complete handcash-aeon UI parity across Settings, Collectables, and BRC-100 sheets."
+          },
+          {
+            "title": "Native Rust & $handle",
+            "body": "Complete independent crypto/security review to unlock mainnet Rust signing, cut over Linux packaging to handcash-aeon, migrate $handle to supply-1 iptnft, and align macOS, Windows, and Mobile host adapters."
+          },
+          {
+            "title": "BNT ZK & Group Chat",
+            "body": "Freeze BRC-252 §4 SP1 Groth16 step proofs for constant-size BNT verification and build equal-member secure group chat with epoch key rotation once membership governance is ratified."
+          },
+          {
+            "title": "Strict Release Gates",
+            "body": "No mainnet Rust signing without independent crypto sign-off, no silent profile moves, no unverified provenance badges, and explicit user decisions before group-chat admission/removal policies."
+          }
+        ]
+      },
+      "page_break_before": false
+    },
+    {
+      "eyebrow": "GETTING STARTED",
+      "title": "From setup to open-standards settlement in three steps",
+      "body": {
+        "kind": "stage_cards",
+        "cards": [
+          {
+            "title": "1. Create or migrate",
+            "badges": [
+              "AES-GCM",
+              "/migrate"
+            ],
+            "body": "Create a fresh encrypted vault on device or import legacy HandCash Cloud balances and 1Sat collectables with durable checkpoints."
+          },
+          {
+            "title": "2. Connect open apps",
+            "badges": [
+              "BRC-100",
+              "BRC-73"
+            ],
+            "body": "Approve per-origin permissions and optional spending caps for any WalletClient app on desktop or mobile."
+          },
+          {
+            "title": "3. Settle & scale",
+            "badges": [
+              "BSV + Multi-Chain",
+              "BNT / IPT"
+            ],
+            "body": "Send peer-to-peer payments, trade verified collectables on BRC-MARKET, and move accounts seamlessly across your devices."
+          }
+        ]
+      },
+      "note": "Built on open BSV Association BRC-100 standards. Desktop v1.3.724 baseline · Apache-2.0 newly authored Rust crates.",
+      "page_break_before": false
+    }
+  ],
+  "footer": {
+    "left": "HANDCASH · SELF-CUSTODIAL BRC-100 WALLET",
+    "right": "PRODUCT VISION & ROADMAP · DECEMBER 2026"
+  }
+}

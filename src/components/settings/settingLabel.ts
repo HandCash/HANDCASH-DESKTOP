@@ -4,7 +4,6 @@ const SECURITY_LABELS: Partial<Record<SettingId, string>> = {
   backup: 'Recovery backup',
   'history-backup': 'History',
   'device-handoff': 'Device backup',
-  'signin-email': 'Sign-in email',
   import: 'Import',
   'change-password': 'Unlock',
   'wipe-wallet': 'Wipe wallet',

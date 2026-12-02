@@ -1001,6 +1001,83 @@ mod tests {
         assert_parity("settings-fiat-dropdown/closed.html", settings_fiat_dropdown_closed);
     }
 
+    #[cfg(feature = "aeon")]
+    fn settings_fiat_dropdown_open_native() -> Element {
+        use handcash_machines::fiat_currency_menu::{
+            FiatCurrencyMenuEvent, FiatCurrencyMenuMachine, FiatCurrencyMenuState,
+        };
+        let fiat_code = use_signal(|| crate::machines::FiatCode::Usd);
+        let fiat_menu = aeon_dioxus::use_aeon_machine::<FiatCurrencyMenuMachine>();
+        if matches!(fiat_menu.state(), FiatCurrencyMenuState::Closed) {
+            fiat_menu.send(FiatCurrencyMenuEvent::Toggle);
+        }
+        let fiat_open = matches!(fiat_menu.state(), FiatCurrencyMenuState::Open);
+        let css = &*crate::css_scope::SCOPED_SHEETS;
+        let theme = crate::theme::build_theme_override_css(&crate::theme::ResolvedTheme::dark_handcash());
+        rsx! {
+            style { "{css}" }
+            style { "{theme}" }
+            div { class: "hc-root", "data-hc": "", "data-aeon-mode": "dark",
+                div { class: "app-shell", style: "width: 720px; height: 640px; padding: 24px;",
+                    section { class: "panel settings-panel", style: "width: 100%;",
+                        ul { class: "settings-list", style: "width: 100%;",
+                    li {
+                        style: if fiat_open { "position: relative; z-index: 50;" } else { "position: relative;" },
+                        aeon_ui::list_row::Root { "data-aeon-layout": "control",
+                            aeon_ui::list_row::Leading { span { class: "settings-row-icon", "$" } }
+                            aeon_ui::list_row::Label { "Currency" }
+                            aeon_ui::list_row::Description { "Currency for balances and totals." }
+                            aeon_ui::list_row::Trailing {
+                                crate::ui::panels::SettingsFiatDropdown { fiat_code, menu: Some(fiat_menu) }
+                            }
+                        }
+                    }
+                    li {
+                        style: "position: relative; height: 64px;",
+                        button { id: "following-row-btn", style: "width: 100%; height: 64px;", "Sound effects" }
+                    }
+                }
+                }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "aeon")]
+    #[test]
+    fn native_settings_fiat_dropdown_hit_tests_above_following_rows() {
+        use aeon_native::{layout::LayoutEngine, mutations::TreeMutationWriter, tree::AeonTree};
+        let dir = std::env::temp_dir().join(format!("hc-settings-fiat-layout-{}", std::process::id()));
+        let services = crate::state::AppServices::open_in(dir, false).unwrap();
+        let mut dom = VirtualDom::new(settings_fiat_dropdown_open_native);
+        dom.provide_root_context(services);
+        let mut tree = AeonTree::new();
+        dom.rebuild(&mut TreeMutationWriter::new(&mut tree));
+        let mut engine = LayoutEngine::new();
+        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+        let layout = engine.compute(&tree.nodes, tree.root, 720.0, 640.0, &tokens);
+        let trigger = tree.nodes.iter().flatten()
+            .find(|n| n.attr("aria-controls") == Some("settings-fiat-dropdown")).unwrap();
+        let dropdown = tree.nodes.iter().flatten()
+            .find(|n| n.attr("id") == Some("settings-fiat-dropdown")).unwrap();
+        let trig_rect = layout.get(trigger.id).unwrap().abs_rect;
+        let drop_rect = layout.get(dropdown.id).unwrap().abs_rect;
+        assert!(drop_rect.y >= trig_rect.y + trig_rect.height, "dropdown should sit below trigger: trig={trig_rect:?} drop={drop_rect:?}");
+        assert!(drop_rect.x >= 0.0 && drop_rect.x + drop_rect.width <= 720.0, "dropdown outside viewport: {drop_rect:?}");
+        let options: Vec<_> = tree.nodes.iter().flatten()
+            .filter(|n| n.attr("role") == Some("option")).map(|n| n.id).collect();
+        assert!(!options.is_empty());
+        let first_opt = options[0];
+        let opt_rect = layout.get(first_opt).unwrap().abs_rect;
+        let hit = aeon_native::hit_test(&tree.nodes, &layout, tree.root,
+            opt_rect.x + opt_rect.width / 2.0, opt_rect.y + opt_rect.height / 2.0);
+        let mut target = hit;
+        while target.is_some() && target != Some(first_opt) {
+            target = tree.get(target.unwrap()).and_then(|node| node.parent);
+        }
+        assert_eq!(target, Some(first_opt), "settings fiat option occluded by following row: opt={opt_rect:?} hit={hit:?}");
+    }
+
     fn settings_preferences_appearance_accept() -> Element {
         use crate::icons::{CoinGlyphIcon, DarkModeIcon, LightModeIcon, LtcGlyphIcon, MonitorIcon, PaletteIcon};
         use crate::state::AcceptedCoins;

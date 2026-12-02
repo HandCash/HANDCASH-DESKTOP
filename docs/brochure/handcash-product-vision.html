@@ -1,0 +1,1049 @@
+<!doctype html>
+<html lang="en" data-aeon-theme="handcash" data-aeon-mode="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Your keys, your assets, open to every app</title>
+  <style>
+/* Aeon UI design tokens — emitted from aeon_core::tokens (zero Node/TS build).
+ * Single source of truth for all 13 dual-mode themes, semantic ramps, contrast tokens,
+ * typography scale, spacing ladder, border/opacity, motion, z-index, breakpoints, and regions.
+ */
+
+:root,
+[data-aeon-theme="default"][data-aeon-mode="dark"] {
+  --aeon-bg: #0c0e12;
+  --aeon-surface: #141820;
+  --aeon-surface-raised: #1c2230;
+  --aeon-border: #2a3344;
+  --aeon-text: #e8ecf4;
+  --aeon-muted: #8b95a8;
+  --aeon-accent: #5eead4;
+  --aeon-accent-dim: #2dd4bf33;
+  --aeon-on-accent: #090b0f;
+
+  --aeon-font-display: 'Syne', 'IBM Plex Sans', system-ui, -apple-system, sans-serif;
+  --aeon-font-ui: 'Instrument Sans', 'IBM Plex Sans', system-ui, -apple-system, sans-serif;
+  --aeon-font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
+  --aeon-text-xs: 0.75rem;
+  --aeon-text-sm: 0.8125rem;
+  --aeon-text-md: 0.875rem;
+  --aeon-text-lg: 1.125rem;
+  --aeon-text-xl: 1.375rem;
+  --aeon-text-2xl: 1.75rem;
+  --aeon-leading-tight: 1.2;
+  --aeon-leading-normal: 1.45;
+  --aeon-leading-relaxed: 1.65;
+  --aeon-weight-regular: 400;
+  --aeon-weight-medium: 500;
+  --aeon-weight-semibold: 600;
+  --aeon-weight-bold: 700;
+  --aeon-tracking-tight: -0.015em;
+  --aeon-tracking-normal: 0em;
+  --aeon-tracking-wide: 0.08em;
+
+  --aeon-radius-none: 0px;
+  --aeon-radius-xs: 0.25rem;
+  --aeon-radius-sm: 0.375rem;
+  --aeon-radius-md: 0.5rem;
+  --aeon-radius-lg: 0.625rem;
+  --aeon-radius-xl: 0.875rem;
+  --aeon-radius-full: 9999px;
+
+  --aeon-border-width-thin: 1px;
+  --aeon-border-width: 1px;
+  --aeon-border-width-thick: 2px;
+  --aeon-border-opacity-subtle: 0.55;
+  --aeon-border-opacity: 1;
+  --aeon-border-opacity-strong: 0.85;
+  --aeon-opacity-disabled: 0.45;
+  --aeon-opacity-muted: 0.72;
+  --aeon-opacity-subtle: 0.5;
+  --aeon-opacity-hover: 0.88;
+  --aeon-opacity-scrim: 0.55;
+
+  --aeon-space-0: 0rem;
+  --aeon-space-1: 0.25rem;
+  --aeon-space-2: 0.5rem;
+  --aeon-space-3: 0.75rem;
+  --aeon-space-4: 1rem;
+  --aeon-space-5: 1.25rem;
+  --aeon-space-6: 1.5rem;
+  --aeon-space-8: 2rem;
+  --aeon-space-10: 2.5rem;
+  --aeon-space-12: 3rem;
+  --aeon-space-control-x-sm: 0.625rem;
+  --aeon-space-control-y-sm: 0.3125rem;
+  --aeon-space-control-x: 0.75rem;
+  --aeon-space-control-y: 0.375rem;
+  --aeon-control-min-h-xs: 1.75rem;
+  --aeon-control-min-h-sm: 2rem;
+  --aeon-control-min-h-md: 2.25rem;
+  --aeon-control-min-h-lg: 2.5rem;
+  --aeon-space-inset-x-sm: 1.125rem;
+  --aeon-space-inset-y-sm: 0.75rem;
+  --aeon-space-inset-x: 1.5rem;
+  --aeon-space-inset-y: 0.875rem;
+  --aeon-space-pad-sm: 1.25rem;
+  --aeon-space-pad-md: 1.625rem;
+  --aeon-space-pad-lg: 2rem;
+  --aeon-space-pad-xl: 2.5rem;
+  --aeon-space-gap-sm: 0.75rem;
+  --aeon-space-gap: 1rem;
+  --aeon-space-gap-lg: 1.25rem;
+
+  --aeon-duration-fast: 120ms;
+  --aeon-duration-normal: 180ms;
+  --aeon-duration-slow: 280ms;
+  --aeon-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --aeon-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+
+  --aeon-z-base: 0;
+  --aeon-z-raised: 10;
+  --aeon-z-sticky: 35;
+  --aeon-z-scrim: 45;
+  --aeon-z-header: 50;
+  --aeon-z-dock: 55;
+  --aeon-z-overlay: 100;
+  --aeon-z-popover: 110;
+  --aeon-z-modal: 120;
+  --aeon-z-tooltip: 130;
+  --aeon-z-toast: 140;
+
+  --aeon-bp-sm: 640px;
+  --aeon-bp-md: 768px;
+  --aeon-bp-lg: 1024px;
+  --aeon-bp-xl: 1280px;
+  --aeon-bp-2xl: 1536px;
+
+  --aeon-shell-header-height: 3rem;
+  --aeon-shell-subheader-height: 2.5rem;
+  --aeon-shell-footer-height: 2.5rem;
+  --aeon-shell-dock-height: 3.5rem;
+  --aeon-shell-aside-width: 240px;
+  --aeon-shell-aside-rail-width: 56px;
+  --aeon-shell-content-max-width: 75rem;
+  --aeon-panel-collapsed-size: 2.5rem;
+  --aeon-scrollbar-size: 9px;
+
+  --aeon-shell-header: var(--aeon-shell-header-height);
+  --aeon-shell-subheader: 0px;
+  --aeon-shell-aside: var(--aeon-shell-aside-width);
+  --aeon-shell-rail: var(--aeon-shell-aside-rail-width);
+  --aeon-shell-footer: 0px;
+  --aeon-shell-dock: var(--aeon-shell-dock-height);
+
+  --aeon-safe-top: env(safe-area-inset-top, 0px);
+  --aeon-safe-right: env(safe-area-inset-right, 0px);
+  --aeon-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --aeon-safe-left: env(safe-area-inset-left, 0px);
+
+  --aeon-inset-top: var(--aeon-safe-top);
+  --aeon-inset-right: var(--aeon-safe-right);
+  --aeon-inset-bottom: var(--aeon-safe-bottom);
+  --aeon-inset-left: var(--aeon-safe-left);
+}
+
+/* Derived tokens declared on every themed container so color-mix()/var()
+ * recompute from that container's palette instead of inheriting :root dark values. */
+:root,
+[data-aeon-theme] {
+  --aeon-surface-sunken: color-mix(in srgb, var(--aeon-bg) 65%, var(--aeon-surface));
+  --aeon-surface-overlay: color-mix(in srgb, var(--aeon-surface-raised) 92%, var(--aeon-text));
+  --aeon-surface-glass: color-mix(in srgb, var(--aeon-surface) 82%, transparent);
+  --aeon-border-subtle: color-mix(in srgb, var(--aeon-border) 55%, transparent);
+  --aeon-border-strong: color-mix(in srgb, var(--aeon-border) 68%, var(--aeon-text));
+  --aeon-focus-ring: 0 0 0 2px var(--aeon-bg), 0 0 0 4px var(--aeon-accent);
+  --aeon-elevation-0: none;
+  --aeon-elevation-1: var(--aeon-shadow-sm);
+  --aeon-elevation-2: var(--aeon-shadow-panel);
+  --aeon-elevation-3: var(--aeon-shadow-modal);
+  --aeon-scrollbar-track: var(--aeon-surface);
+  --aeon-scrollbar-thumb: var(--aeon-border);
+  --aeon-scrollbar-thumb-hover: color-mix(in srgb, var(--aeon-border) 55%, var(--aeon-muted));
+}
+
+:root,
+[data-aeon-theme][data-aeon-mode="dark"] {
+  --aeon-success: #34d399;
+  --aeon-success-dim: #34d39920;
+  --aeon-on-success: #090b0f;
+  --aeon-warning: #fbbf24;
+  --aeon-warning-dim: #fbbf2420;
+  --aeon-on-warning: #090b0f;
+  --aeon-info: #38bdf8;
+  --aeon-info-dim: #38bdf820;
+  --aeon-on-info: #090b0f;
+  --aeon-danger: #f87171;
+  --aeon-danger-dim: #f8717118;
+  --aeon-on-danger: #090b0f;
+  --aeon-grid-line: rgba(255, 255, 255, 0.045);
+  --aeon-surface-overlay: color-mix(in srgb, var(--aeon-surface-raised) 92%, var(--aeon-text));
+  --aeon-shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.25);
+  --aeon-shadow-panel: 0 12px 36px rgba(0, 0, 0, 0.48);
+  --aeon-shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.58);
+  color-scheme: dark;
+}
+
+[data-aeon-theme][data-aeon-mode="light"] {
+  --aeon-success: #059669;
+  --aeon-success-dim: #0596691a;
+  --aeon-on-success: #ffffff;
+  --aeon-warning: #d97706;
+  --aeon-warning-dim: #d977061a;
+  --aeon-on-warning: #ffffff;
+  --aeon-info: #0284c7;
+  --aeon-info-dim: #0284c71a;
+  --aeon-on-info: #ffffff;
+  --aeon-danger: #dc2626;
+  --aeon-danger-dim: #dc262618;
+  --aeon-on-danger: #ffffff;
+  --aeon-grid-line: rgba(15, 23, 42, 0.06);
+  --aeon-surface-overlay: var(--aeon-surface);
+  --aeon-shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.08);
+  --aeon-shadow-panel: 0 12px 32px rgba(15, 23, 42, 0.14);
+  --aeon-shadow-modal: 0 24px 60px rgba(15, 23, 42, 0.22);
+  color-scheme: light;
+}
+
+/* ---- Aeon ---- */
+[data-aeon-theme="default"][data-aeon-mode="light"] {
+  --aeon-bg: #f3f5f9;
+  --aeon-surface: #ffffff;
+  --aeon-surface-raised: #eef1f7;
+  --aeon-border: #d5dbe6;
+  --aeon-text: #12151c;
+  --aeon-muted: #5c6578;
+  --aeon-accent: #0d9488;
+  --aeon-accent-dim: #0d94881f;
+  --aeon-on-accent: #ffffff;
+}
+
+/* ---- HandCash ---- */
+[data-aeon-theme="handcash"][data-aeon-mode="dark"] {
+  --aeon-bg: #050607;
+  --aeon-surface: #0c0e11;
+  --aeon-surface-raised: #14181e;
+  --aeon-border: #232933;
+  --aeon-text: #fafafa;
+  --aeon-muted: #98a2b3;
+  --aeon-accent: #57ff97;
+  --aeon-accent-dim: #57ff9724;
+  --aeon-on-accent: #090b0f;
+  --aeon-grid-line: rgba(87, 255, 151, 0.045);
+  color-scheme: dark;
+}
+[data-aeon-theme="handcash"][data-aeon-mode="light"] {
+  --aeon-bg: #f4f7f5;
+  --aeon-surface: #ffffff;
+  --aeon-surface-raised: #e8f1eb;
+  --aeon-border: #cddbd2;
+  --aeon-text: #0c1410;
+  --aeon-muted: #4b5c52;
+  --aeon-accent: #059669;
+  --aeon-accent-dim: #0596691e;
+  --aeon-on-accent: #ffffff;
+}
+
+/* ---- Signal ---- */
+[data-aeon-theme="signal"][data-aeon-mode="dark"] {
+  --aeon-bg: #0f0d0c;
+  --aeon-surface: #1a1614;
+  --aeon-surface-raised: #252019;
+  --aeon-border: #3d342c;
+  --aeon-text: #f5efe8;
+  --aeon-muted: #9a8f84;
+  --aeon-accent: #fb923c;
+  --aeon-accent-dim: #fb923c2e;
+  --aeon-on-accent: #090b0f;
+  color-scheme: dark;
+}
+[data-aeon-theme="signal"][data-aeon-mode="light"] {
+  --aeon-bg: #faf6f2;
+  --aeon-surface: #ffffff;
+  --aeon-surface-raised: #f5ede4;
+  --aeon-border: #e0d5c8;
+  --aeon-text: #1c1510;
+  --aeon-muted: #6b5f52;
+  --aeon-accent: #ea580c;
+  --aeon-accent-dim: #ea580c1a;
+  --aeon-on-accent: #ffffff;
+}
+
+/* ---- Dusk ---- */
+[data-aeon-theme="dusk"][data-aeon-mode="dark"] {
+  --aeon-bg: #0b0a10;
+  --aeon-surface: #14121c;
+  --aeon-surface-raised: #1c1a28;
+  --aeon-border: #2e2a42;
+  --aeon-text: #ece8f4;
+  --aeon-muted: #918aa8;
+  --aeon-accent: #a78bfa;
+  --aeon-accent-dim: #a78bfa33;
+  --aeon-on-accent: #090b0f;
+  --aeon-danger: #f472b6;
+  --aeon-on-danger: #090b0f;
+  --aeon-danger-dim: #f472b618;
+  color-scheme: dark;
+}
+[data-aeon-theme="dusk"][data-aeon-mode="light"] {
+  --aeon-bg: #f6f4fa;
+  --aeon-surface: #ffffff;
+  --aeon-surface-raised: #eeeaf6;
+  --aeon-border: #d8d2e6;
+  --aeon-text: #16131f;
+  --aeon-muted: #5e576e;
+  --aeon-accent: #7c3aed;
+  --aeon-accent-dim: #7c3aed1a;
+  --aeon-on-accent: #ffffff;
+  --aeon-danger: #db2777;
+  --aeon-on-danger: #ffffff;
+  --aeon-danger-dim: #db277714;
+}
+
+/* ---- Calm ---- */
+[data-aeon-theme="calm"][data-aeon-mode="dark"] {
+  --aeon-bg: #0a0f0c;
+  --aeon-surface: #121a15;
+  --aeon-surface-raised: #1a241c;
+  --aeon-border: #2a3d32;
+  --aeon-text: #e2ebe4;
+  --aeon-muted: #8a9d90;
+  --aeon-accent: #86efac;
+  --aeon-accent-dim: #86efac2a;
+  --aeon-on-accent: #090b0f;
+  color-scheme: dark;
+}
+[data-aeon-theme="calm"][data-aeon-mode="light"] {
+  --aeon-bg: #f2f6f3;
+  --aeon-surface: #ffffff;
+  --aeon-surface-raised: #e8f0ea;
+  --aeon-border: #c5d6cb;
+  --aeon-text: #142018;
+  --aeon-muted: #5a6f62;
+  --aeon-accent: #16a34a;
+  --aeon-accent-dim: #16a34a1a;
+  --aeon-on-accent: #ffffff;
+}
+
+/* ---- Ocean ---- */
+[data-aeon-theme="ocean"][data-aeon-mode="dark"] {
+  --aeon-bg: #060c14;
+  --aeon-surface: #0e1824;
+  --aeon-surface-raised: #152433;
+  --aeon-border: #243548;
+  --aeon-text: #e4edf7;
+  --aeon-muted: #7f94ab;
+  --aeon-accent: #38bdf8;
+  --aeon-accent-dim: #38bdf833;
+  --aeon-on-accent: #090b0f;
+  color-scheme: dark;
+}
+[data-aeon-theme="ocean"][data-aeon-mode="light"] {
+  --aeon-bg: #f0f6fc;
+  --aeon-surface: #ffffff;
+  --aeon-surface-raised: #e3eef9;
+  --aeon-border: #c5d4e8;
+  --aeon-text: #0f1c2e;
+  --aeon-muted: #526880;
+  --aeon-accent: #0284c7;
+  --aeon-accent-dim: #0284c71a;
+  --aeon-on-accent: #ffffff;
+}
+
+/* ---- Ember ---- */
+[data-aeon-theme="ember"][data-aeon-mode="dark"] {
+  --aeon-bg: #120808;
+  --aeon-surface: #1e1010;
+  --aeon-surface-raised: #2a1616;
+  --aeon-border: #4a2828;
+  --aeon-text: #f8e8e8;
+  --aeon-muted: #a88a8a;
+  --aeon-accent: #f87171;
+  --aeon-accent-dim: #f8717130;
+  --aeon-on-accent: #090b0f;
+  --aeon-danger: #fb7185;
+  --aeon-on-danger: #090b0f;
+  color-scheme: dark;
+}
+[data-aeon-theme="ember"][data-aeon-mode="light"] {
+  --aeon-bg: #fdf5f5;
+  --aeon-surface: #ffffff;
+  --aeon-surface-raised: #faeaea;
+  --aeon-border: #e8caca;
+  --aeon-text: #1f1010;
+  --aeon-muted: #7a5555;
+  --aeon-accent: #dc2626;
+  --aeon-accent-dim: #dc26261a;
+  --aeon-on-accent: #ffffff;
+}
+
+/* ---- Frost ---- */
+[data-aeon-theme="frost"][data-aeon-mode="dark"] {
+  --aeon-bg: #080c10;
+  --aeon-surface: #101820;
+  --aeon-surface-raised: #182430;
+  --aeon-border: #2a3a4a;
+  --aeon-text: #e8f4fc;
+  --aeon-muted: #8aa4b8;
+  --aeon-accent: #67e8f9;
+  --aeon-accent-dim: #67e8f92e;
+  --aeon-on-accent: #090b0f;
+  color-scheme: dark;
+}
+[data-aeon-theme="frost"][data-aeon-mode="light"] {
+  --aeon-bg: #f4fafc;
+  --aeon-surface: #ffffff;
+  --aeon-surface-raised: #e6f4f8;
+  --aeon-border: #c8e0ea;
+  --aeon-text: #0c1820;
+  --aeon-muted: #5a7280;
+  --aeon-accent: #0891b2;
+  --aeon-accent-dim: #0891b21a;
+  --aeon-on-accent: #ffffff;
+}
+
+/* ---- Dawn ---- */
+[data-aeon-theme="dawn"][data-aeon-mode="dark"] {
+  --aeon-bg: #100c08;
+  --aeon-surface: #1c1610;
+  --aeon-surface-raised: #282018;
+  --aeon-border: #403528;
+  --aeon-text: #f5efe6;
+  --aeon-muted: #a89888;
+  --aeon-accent: #fcd34d;
+  --aeon-accent-dim: #fcd34d33;
+  --aeon-on-accent: #090b0f;
+  color-scheme: dark;
+}
+[data-aeon-theme="dawn"][data-aeon-mode="light"] {
+  --aeon-bg: #fdfaf3;
+  --aeon-surface: #ffffff;
+  --aeon-surface-raised: #f7efe0;
+  --aeon-border: #e5d8c0;
+  --aeon-text: #1c160c;
+  --aeon-muted: #6e604c;
+  --aeon-accent: #d97706;
+  --aeon-accent-dim: #d977061a;
+  --aeon-on-accent: #ffffff;
+}
+
+/* ---- Rose ---- */
+[data-aeon-theme="rose"][data-aeon-mode="dark"] {
+  --aeon-bg: #100c0e;
+  --aeon-surface: #1a1416;
+  --aeon-surface-raised: #261c20;
+  --aeon-border: #3e2c34;
+  --aeon-text: #f6ecee;
+  --aeon-muted: #a89098;
+  --aeon-accent: #fda4af;
+  --aeon-accent-dim: #fda4af33;
+  --aeon-on-accent: #090b0f;
+  color-scheme: dark;
+}
+[data-aeon-theme="rose"][data-aeon-mode="light"] {
+  --aeon-bg: #fff5f6;
+  --aeon-surface: #ffffff;
+  --aeon-surface-raised: #fce8ec;
+  --aeon-border: #e8ccd4;
+  --aeon-text: #1f1014;
+  --aeon-muted: #7a5862;
+  --aeon-accent: #e11d48;
+  --aeon-accent-dim: #e11d481a;
+  --aeon-on-accent: #ffffff;
+}
+
+/* ---- Midnight ---- */
+[data-aeon-theme="midnight"][data-aeon-mode="dark"] {
+  --aeon-bg: #060818;
+  --aeon-surface: #0e1224;
+  --aeon-surface-raised: #161c34;
+  --aeon-border: #283050;
+  --aeon-text: #e8ecfa;
+  --aeon-muted: #8894b8;
+  --aeon-accent: #818cf8;
+  --aeon-accent-dim: #818cf833;
+  --aeon-on-accent: #090b0f;
+  color-scheme: dark;
+}
+[data-aeon-theme="midnight"][data-aeon-mode="light"] {
+  --aeon-bg: #f2f4fc;
+  --aeon-surface: #ffffff;
+  --aeon-surface-raised: #e6eaf8;
+  --aeon-border: #c8d0e8;
+  --aeon-text: #0e1220;
+  --aeon-muted: #566080;
+  --aeon-accent: #4f46e5;
+  --aeon-accent-dim: #4f46e51a;
+  --aeon-on-accent: #ffffff;
+}
+
+/* ---- Copper ---- */
+[data-aeon-theme="copper"][data-aeon-mode="dark"] {
+  --aeon-bg: #0e0a08;
+  --aeon-surface: #181210;
+  --aeon-surface-raised: #241a14;
+  --aeon-border: #3c2c22;
+  --aeon-text: #f2e8e0;
+  --aeon-muted: #a09084;
+  --aeon-accent: #f59e0b;
+  --aeon-accent-dim: #f59e0b33;
+  --aeon-on-accent: #090b0f;
+  color-scheme: dark;
+}
+[data-aeon-theme="copper"][data-aeon-mode="light"] {
+  --aeon-bg: #faf6f2;
+  --aeon-surface: #ffffff;
+  --aeon-surface-raised: #f2e8dc;
+  --aeon-border: #dcc8b4;
+  --aeon-text: #1a1208;
+  --aeon-muted: #786858;
+  --aeon-accent: #b45309;
+  --aeon-accent-dim: #b453091a;
+  --aeon-on-accent: #ffffff;
+}
+
+/* ---- Calc ---- */
+[data-aeon-theme="calc"][data-aeon-mode="dark"] {
+  --aeon-bg: #0f1710;
+  --aeon-surface: #1a2418;
+  --aeon-surface-raised: #243022;
+  --aeon-border: #3a4634;
+  --aeon-text: #9be874;
+  --aeon-muted: #688e5a;
+  --aeon-accent: #e07a20;
+  --aeon-accent-dim: #e07a2033;
+  --aeon-on-accent: #ffffff;
+  --aeon-danger: #ff7b6b;
+  --aeon-on-danger: #090b0f;
+  --aeon-danger-dim: #ff7b6b22;
+  --aeon-grid-line: rgba(143, 216, 106, 0.08);
+  color-scheme: dark;
+}
+[data-aeon-theme="calc"][data-aeon-mode="light"] {
+  --aeon-bg: #c8ccd4;
+  --aeon-surface: #e6dcc8;
+  --aeon-surface-raised: #f3ead8;
+  --aeon-border: #b8ab92;
+  --aeon-text: #3a3428;
+  --aeon-muted: #7a6f5a;
+  --aeon-accent: #e07a20;
+  --aeon-accent-dim: #e07a202e;
+  --aeon-on-accent: #ffffff;
+  --aeon-danger: #d84343;
+  --aeon-on-danger: #ffffff;
+  --aeon-danger-dim: #d843431a;
+  --aeon-grid-line: rgba(58, 52, 40, 0.08);
+}
+
+
+/* Aeon UI chrome layer: root theme surface, keyboard-only focus chrome, selection, and scrollbars. */
+
+[data-aeon-theme] {
+  background-color: var(--aeon-bg);
+  color: var(--aeon-text);
+  font-family: var(--aeon-font-ui);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  transition: background-color 260ms var(--aeon-ease-out), color 260ms var(--aeon-ease-out);
+}
+
+:where([data-aeon-scope], [data-aeon-part]) {
+  -webkit-tap-highlight-color: transparent;
+}
+
+:where(
+  [data-aeon-scope] button,
+  [data-aeon-scope] a,
+  [data-aeon-part="trigger"],
+  [data-aeon-part="control"],
+  [data-aeon-part="item"]
+):focus {
+  outline: none;
+}
+
+:where(
+  [data-aeon-scope] button,
+  [data-aeon-part="trigger"],
+  [data-aeon-part="control"],
+  [data-aeon-part="item"]
+):focus:not(:focus-visible) {
+  box-shadow: none;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--aeon-accent) 26%, transparent);
+  color: inherit;
+}
+
+/* Dark-safe thin themed scrollbars */
+html,
+[data-aeon-scroll],
+[data-aeon-scope="scroll"][data-aeon-part="viewport"],
+[data-aeon-scope="select"][data-aeon-part="content"],
+[data-aeon-scope="combobox"][data-aeon-part="content"],
+[data-aeon-scope="menu"][data-aeon-part="content"],
+[data-aeon-scope="popover"][data-aeon-part="content"],
+[data-aeon-scope="dialog"][data-aeon-part="content"],
+[data-aeon-scope="appShell"][data-aeon-part="aside"],
+[data-aeon-scope="appShell"][data-aeon-part="content"] {
+  scrollbar-width: thin;
+  scrollbar-color: var(--aeon-scrollbar-thumb) var(--aeon-scrollbar-track);
+}
+
+:is(
+  html,
+  [data-aeon-scroll],
+  [data-aeon-scope="scroll"][data-aeon-part="viewport"],
+  [data-aeon-scope="select"][data-aeon-part="content"],
+  [data-aeon-scope="combobox"][data-aeon-part="content"],
+  [data-aeon-scope="menu"][data-aeon-part="content"],
+  [data-aeon-scope="popover"][data-aeon-part="content"],
+  [data-aeon-scope="dialog"][data-aeon-part="content"]
+)::-webkit-scrollbar {
+  width: var(--aeon-scrollbar-size);
+  height: var(--aeon-scrollbar-size);
+}
+
+:is(
+  html,
+  [data-aeon-scroll],
+  [data-aeon-scope="scroll"][data-aeon-part="viewport"],
+  [data-aeon-scope="select"][data-aeon-part="content"],
+  [data-aeon-scope="combobox"][data-aeon-part="content"],
+  [data-aeon-scope="menu"][data-aeon-part="content"],
+  [data-aeon-scope="popover"][data-aeon-part="content"],
+  [data-aeon-scope="dialog"][data-aeon-part="content"]
+)::-webkit-scrollbar-track {
+  background: var(--aeon-scrollbar-track);
+}
+
+:is(
+  html,
+  [data-aeon-scroll],
+  [data-aeon-scope="scroll"][data-aeon-part="viewport"],
+  [data-aeon-scope="select"][data-aeon-part="content"],
+  [data-aeon-scope="combobox"][data-aeon-part="content"],
+  [data-aeon-scope="menu"][data-aeon-part="content"],
+  [data-aeon-scope="popover"][data-aeon-part="content"],
+  [data-aeon-scope="dialog"][data-aeon-part="content"]
+)::-webkit-scrollbar-thumb {
+  background: var(--aeon-scrollbar-thumb);
+  border-radius: var(--aeon-radius-full);
+  border: var(--aeon-border-width-thick) solid var(--aeon-scrollbar-track);
+}
+
+:is(
+  html,
+  [data-aeon-scroll],
+  [data-aeon-scope="scroll"][data-aeon-part="viewport"],
+  [data-aeon-scope="select"][data-aeon-part="content"],
+  [data-aeon-scope="combobox"][data-aeon-part="content"],
+  [data-aeon-scope="menu"][data-aeon-part="content"],
+  [data-aeon-scope="popover"][data-aeon-part="content"],
+  [data-aeon-scope="dialog"][data-aeon-part="content"]
+)::-webkit-scrollbar-thumb:hover {
+  background: var(--aeon-scrollbar-thumb-hover);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-aeon-theme] {
+    transition: none;
+  }
+}
+
+/* Aeon UI editorial brochure layer — pure [data-aeon-scope="brochure"] styling + @page print rules. */
+
+[data-aeon-scope="brochure"][data-aeon-part="root"] {
+  box-sizing: border-box;
+  font-family: var(--aeon-font-ui);
+  color: var(--aeon-text);
+  background-color: var(--aeon-bg);
+  display: flex;
+  justify-content: center;
+  padding: 24px;
+}
+
+[data-aeon-scope="brochure"],
+[data-aeon-scope="brochure"] * {
+  box-sizing: border-box;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="page"] {
+  width: 210mm;
+  min-height: 297mm;
+  padding: 15mm 16mm 13mm;
+  background-color: var(--aeon-bg);
+  color: var(--aeon-text);
+  display: flex;
+  flex-direction: column;
+  gap: 14pt;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.14);
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="page"][data-aeon-state~="letter"] {
+  width: 8.5in;
+  min-height: 11in;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="page"][data-aeon-state~="full-product"] {
+  gap: 16pt;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="header"] {
+  display: flex;
+  flex-direction: column;
+  gap: 6pt;
+  padding-bottom: 10pt;
+  border-bottom: 1px solid var(--aeon-border);
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="eyebrow"],
+[data-aeon-scope="brochure"][data-aeon-part="sectionEyebrow"] {
+  margin: 0;
+  font-size: 7.5pt;
+  font-weight: 700;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+  color: var(--aeon-accent);
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="title"] {
+  margin: 0;
+  font-size: 27pt;
+  font-weight: 700;
+  line-height: 1.08;
+  letter-spacing: -0.025em;
+  color: var(--aeon-text);
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="lead"] {
+  margin: 2pt 0 0;
+  font-size: 10.5pt;
+  line-height: 1.45;
+  color: var(--aeon-muted);
+  max-width: 92%;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="metrics"] {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10pt;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="metric"] {
+  padding: 10pt 12pt;
+  border-radius: var(--aeon-radius-md);
+  background-color: var(--aeon-surface);
+  border: 1px solid var(--aeon-border);
+  display: flex;
+  flex-direction: column;
+  gap: 3pt;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="metricValue"] {
+  font-size: 21pt;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+  color: var(--aeon-text);
+  font-variant-numeric: tabular-nums;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="metricLabel"] {
+  font-size: 8.5pt;
+  line-height: 1.35;
+  color: var(--aeon-muted);
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="features"] {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10pt 14pt;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="feature"] {
+  display: flex;
+  flex-direction: column;
+  gap: 3pt;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="featureTitle"] {
+  margin: 0;
+  font-size: 9.5pt;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--aeon-text);
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="featureBody"] {
+  margin: 0;
+  font-size: 8.5pt;
+  line-height: 1.42;
+  color: var(--aeon-muted);
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="section"] {
+  padding: 11pt 13pt;
+  border-radius: var(--aeon-radius-md);
+  background-color: var(--aeon-surface);
+  border: 1px solid var(--aeon-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8pt;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="sectionTitle"] {
+  margin: 0;
+  font-size: 12.5pt;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+  color: var(--aeon-text);
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="flow"],
+[data-aeon-scope="brochure"][data-aeon-part="stageGrid"] {
+  display: flex;
+  align-items: stretch;
+  gap: 6pt;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="flowStep"],
+[data-aeon-scope="brochure"][data-aeon-part="stageCard"] {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 8pt 9pt;
+  border-radius: var(--aeon-radius-sm);
+  background-color: var(--aeon-bg);
+  border: 1px solid var(--aeon-border);
+  display: flex;
+  flex-direction: column;
+  gap: 4pt;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="flowArrow"] {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13pt;
+  font-weight: 700;
+  color: var(--aeon-accent);
+  padding: 0 2pt;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="ioDiagram"] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: stretch;
+  gap: 8pt;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="ioColumn"] {
+  padding: 8pt 10pt;
+  border-radius: var(--aeon-radius-sm);
+  background-color: var(--aeon-bg);
+  border: 1px solid var(--aeon-border);
+  display: flex;
+  flex-direction: column;
+  gap: 5pt;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="ioRow"] {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5pt;
+  padding: 4pt 6pt;
+  border-radius: var(--aeon-radius-sm);
+  background-color: var(--aeon-surface-raised);
+  font-size: 8.2pt;
+  font-family: var(--aeon-font-mono);
+  color: var(--aeon-text);
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="badge"] {
+  display: inline-flex;
+  align-items: center;
+  padding: 1.5pt 5pt;
+  border-radius: var(--aeon-radius-full);
+  background-color: var(--aeon-surface);
+  border: 1px solid var(--aeon-border);
+  font-family: var(--aeon-font-mono);
+  font-size: 7.2pt;
+  font-weight: 600;
+  color: var(--aeon-accent);
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="checks"] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6pt 12pt;
+  padding-top: 2pt;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="check"] {
+  font-size: 8pt;
+  font-weight: 600;
+  color: var(--aeon-text);
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="timeline"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4pt;
+  padding: 6pt 8pt;
+  border-radius: var(--aeon-radius-sm);
+  background-color: var(--aeon-bg);
+  border: 1px solid var(--aeon-border);
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="timelineNode"] {
+  font-size: 7.8pt;
+  font-weight: 600;
+  color: var(--aeon-text);
+  white-space: nowrap;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="columns"] {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8pt;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="column"] {
+  display: flex;
+  flex-direction: column;
+  gap: 3pt;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="useCaseGrid"] {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10pt;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="useCaseCard"] {
+  padding: 10pt 11pt;
+  border-radius: var(--aeon-radius-sm);
+  background-color: var(--aeon-bg);
+  border: 1px solid var(--aeon-border);
+  border-left: 3px solid var(--aeon-accent);
+  display: flex;
+  flex-direction: column;
+  gap: 5pt;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="useCaseLabel"] {
+  margin: 0;
+  font-size: 7.4pt;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--aeon-accent);
+  line-height: 1.3;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="useCaseOutcome"] {
+  margin: 2pt 0 0;
+  padding: 5pt 7pt;
+  border-radius: var(--aeon-radius-sm);
+  background-color: var(--aeon-surface-raised);
+  font-size: 8pt;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--aeon-text);
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="proofList"] {
+  margin: 2pt 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4pt;
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="proofItem"] {
+  padding: 1.5pt 5.5pt;
+  border-radius: var(--aeon-radius-full);
+  background-color: var(--aeon-surface);
+  border: 1px solid var(--aeon-border);
+  font-size: 7.2pt;
+  font-weight: 600;
+  color: var(--aeon-muted);
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="note"] {
+  margin: 0;
+  font-size: 7.6pt;
+  line-height: 1.4;
+  color: var(--aeon-muted);
+}
+
+[data-aeon-scope="brochure"][data-aeon-part="footer"] {
+  margin-top: auto;
+  padding-top: 8pt;
+  border-top: 1px solid var(--aeon-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 7.5pt;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--aeon-muted);
+}
+
+@media print {
+  @page {
+    size: A4;
+    margin: 0;
+  }
+  html, body {
+    margin: 0;
+    padding: 0;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  [data-aeon-scope="brochure"][data-aeon-part="root"] {
+    padding: 0;
+    display: block;
+  }
+  [data-aeon-scope="brochure"][data-aeon-part="page"] {
+    box-shadow: none;
+    width: 100%;
+    min-height: 297mm;
+    height: 297mm;
+    overflow: hidden;
+  }
+  [data-aeon-scope="brochure"][data-aeon-part="page"][data-aeon-state~="letter"] {
+    min-height: 11in;
+    height: 11in;
+  }
+  [data-aeon-scope="brochure"][data-aeon-part="page"][data-aeon-state~="full-product"] {
+    height: auto;
+    min-height: auto;
+    overflow: visible;
+  }
+  [data-aeon-scope="brochure"][data-aeon-part="section"] {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  [data-aeon-scope="brochure"][data-aeon-part="section"][data-aeon-state="page-break"] {
+    break-before: page;
+    page-break-before: always;
+  }
+}
+
+@page { size: 210mm 297mm; margin: 0; }
+html, body { margin: 0; padding: 0; background: var(--aeon-bg); color: var(--aeon-text); }
+  </style>
+</head>
+<body data-aeon-theme="handcash" data-aeon-mode="light">
+<div data-aeon-scope="brochure" data-aeon-part="root" data-aeon-state="a4 full-product"><article data-aeon-scope="brochure" data-aeon-part="page" data-aeon-state="a4 full-product"><header data-aeon-scope="brochure" data-aeon-part="header"><p data-aeon-scope="brochure" data-aeon-part="eyebrow">HANDCASH · UNIFIED PRODUCT VISION &#38; ROADMAP</p><h1 data-aeon-scope="brochure" data-aeon-part="title">Your keys, your assets, open to every app</h1><p data-aeon-scope="brochure" data-aeon-part="lead">HandCash is a self-custodial desktop and mobile Bitcoin wallet built on open BRC-100 standards. Hold BSV, native multi-chain coins, 1Sat collectables, and compact BNT/IPT tokens in an on-device encrypted vault — with cooperative multi-device accounts, zero-custody cloud backup, and a unified statechart-driven Aeon UI converging on pure Rust.</p></header><section data-aeon-scope="brochure" data-aeon-part="metrics"><div data-aeon-scope="brochure" data-aeon-part="metric"><div data-aeon-scope="brochure" data-aeon-part="metricValue">100%</div><div data-aeon-scope="brochure" data-aeon-part="metricLabel">self-custodial keys encrypted locally on device</div></div><div data-aeon-scope="brochure" data-aeon-part="metric"><div data-aeon-scope="brochure" data-aeon-part="metricValue">64 B</div><div data-aeon-scope="brochure" data-aeon-part="metricLabel">compact BNT token lock with zero-trust verification</div></div><div data-aeon-scope="brochure" data-aeon-part="metric"><div data-aeon-scope="brochure" data-aeon-part="metricValue">BRC-100</div><div data-aeon-scope="brochure" data-aeon-part="metricLabel">open local bridge across Desktop and Mobile</div></div></section><section data-aeon-scope="brochure" data-aeon-part="section"><p data-aeon-scope="brochure" data-aeon-part="sectionEyebrow">CUSTODY, PAYMENTS &#38; MULTI-DEVICE · BY USE CASE</p><h2 data-aeon-scope="brochure" data-aeon-part="sectionTitle">Hold your own keys, pay directly, and move seamlessly across devices</h2><div data-aeon-scope="brochure" data-aeon-part="useCaseGrid"><article data-aeon-scope="brochure" data-aeon-part="useCaseCard"><p data-aeon-scope="brochure" data-aeon-part="useCaseLabel">Keep full control of funds without trusting a custodian or server</p><h3 data-aeon-scope="brochure" data-aeon-part="featureTitle">On-Device Encrypted Vault &#38; Strict Layer Separation</h3><p data-aeon-scope="brochure" data-aeon-part="featureBody">Private keys live strictly inside an AES-GCM + PBKDF2 local vault with recovery phrase and key-slice backups. Custody, local state, chain ingest, BRC-39 history backup, and display views remain strictly isolated so refresh never clobbers history and display caches never authorize spends.</p><p data-aeon-scope="brochure" data-aeon-part="useCaseOutcome">Only your device signs a transaction; optional BRC-CLOUD services never hold custody.</p><ul data-aeon-scope="brochure" data-aeon-part="proofList"><li data-aeon-scope="brochure" data-aeon-part="proofItem">AES-GCM + PBKDF2 vault</li><li data-aeon-scope="brochure" data-aeon-part="proofItem">5 isolated wallet layers</li><li data-aeon-scope="brochure" data-aeon-part="proofItem">BRC-39 encrypted backup</li></ul></article><article data-aeon-scope="brochure" data-aeon-part="useCaseCard"><p data-aeon-scope="brochure" data-aeon-part="useCaseLabel">Use the same wallet vault across desktop and phone without double-spend risk</p><h3 data-aeon-scope="brochure" data-aeon-part="featureTitle">Cooperative Multi-Device Accounts (BRC-208 / BRC-249)</h3><p data-aeon-scope="brochure" data-aeon-part="featureBody">Each install holds specific accounts cooperatively. Selecting an account held on another device opens a read-only view; initiating a spend automatically moves it device-to-device over an authenticated BRC-246 v2 vault link with BRC-38 delta handover and freshness checks after pauses.</p><p data-aeon-scope="brochure" data-aeon-part="useCaseOutcome">Automatic, prompt-free account handoff when you spend — never overwriting history.</p><ul data-aeon-scope="brochure" data-aeon-part="proofList"><li data-aeon-scope="brochure" data-aeon-part="proofItem">BRC-246 v2 vault link</li><li data-aeon-scope="brochure" data-aeon-part="proofItem">15 s gap freshness check</li><li data-aeon-scope="brochure" data-aeon-part="proofItem">BRC-38 delta handover</li></ul></article><article data-aeon-scope="brochure" data-aeon-part="useCaseCard"><p data-aeon-scope="brochure" data-aeon-part="useCaseLabel">Send BSV and hold major UTXO coins directly without forced wrapping</p><h3 data-aeon-scope="brochure" data-aeon-part="featureTitle">Direct BSV Payments &#38; Native Multi-Chain Coins (BRC-213)</h3><p data-aeon-scope="brochure" data-aeon-part="featureBody">Pay addresses, $handles, or BRC-29 identities via Atomic BEEF with 12-currency live FX. Hold and send native Litecoin, Bitcoin Cash, Bitcoin, and Dogecoin directly on their own chains using dedicated reserved keys — keeping wrapping optional and explicit.</p><p data-aeon-scope="brochure" data-aeon-part="useCaseOutcome">Peer-to-peer BSV settlement alongside native LTC, BCH, BTC, and DOGE custody.</p><ul data-aeon-scope="brochure" data-aeon-part="proofList"><li data-aeon-scope="brochure" data-aeon-part="proofItem">BRC-29 + Atomic BEEF</li><li data-aeon-scope="brochure" data-aeon-part="proofItem">Native LTC / BCH / BTC / DOGE</li><li data-aeon-scope="brochure" data-aeon-part="proofItem">12-currency live FX</li></ul></article><article data-aeon-scope="brochure" data-aeon-part="useCaseCard"><p data-aeon-scope="brochure" data-aeon-part="useCaseLabel">Connect web and native apps without API keys or shared secrets</p><h3 data-aeon-scope="brochure" data-aeon-part="featureTitle">Local BRC-100 Bridge, Auto-Pay &#38; Scoped Identity</h3><p data-aeon-scope="brochure" data-aeon-part="featureBody">Any conforming BRC-100 app discovers HandCash on loopback (HTTPS :2121 / HTTP :3321), authenticates by origin, and requests explicit per-capability grants. Sign origin-bound BRC-138 identity proofs, BRC-42 protocol messages, and user-capped BRC-73 micro-payments.</p><p data-aeon-scope="brochure" data-aeon-part="useCaseOutcome">One open standard replaces custom SDK tokens; revoke any origin cleanly.</p><ul data-aeon-scope="brochure" data-aeon-part="proofList"><li data-aeon-scope="brochure" data-aeon-part="proofItem">Loopback HTTPS :2121</li><li data-aeon-scope="brochure" data-aeon-part="proofItem">BRC-73 spending caps</li><li data-aeon-scope="brochure" data-aeon-part="proofItem">BRC-138 identity proofs</li></ul></article></div></section><section data-aeon-scope="brochure" data-aeon-part="section" data-aeon-state="page-break"><p data-aeon-scope="brochure" data-aeon-part="sectionEyebrow">COLLECTABLES, TOKENS, MIGRATION &#38; PLATFORM · BY USE CASE</p><h2 data-aeon-scope="brochure" data-aeon-part="sectionTitle">Verifiable digital assets, safe cloud migration, and one unified native core</h2><div data-aeon-scope="brochure" data-aeon-part="useCaseGrid"><article data-aeon-scope="brochure" data-aeon-part="useCaseCard"><p data-aeon-scope="brochure" data-aeon-part="useCaseLabel">Collect and trade digital items with cryptographic authenticity</p><h3 data-aeon-scope="brochure" data-aeon-part="featureTitle">1Sat Ordinals &#38; Strict BRC-150 Provenance</h3><p data-aeon-scope="brochure" data-aeon-part="featureBody">Receive, hold, inspect, send, and trade 1Sat ordinals on BRC-MARKET with offline BRC-150 ancestry verification. Proven items display cryptographic verification; indexer-only metadata stays transparently marked unproven so counterfeits are never promoted.</p><p data-aeon-scope="brochure" data-aeon-part="useCaseOutcome">Honest provenance for every collectable, with 1-sat outputs shielded from coin sweeps.</p><ul data-aeon-scope="brochure" data-aeon-part="proofList"><li data-aeon-scope="brochure" data-aeon-part="proofItem">Full BRC-150 ancestry check</li><li data-aeon-scope="brochure" data-aeon-part="proofItem">ordinal-v2 market settle</li><li data-aeon-scope="brochure" data-aeon-part="proofItem">Protected 1sat basket</li></ul></article><article data-aeon-scope="brochure" data-aeon-part="useCaseCard"><p data-aeon-scope="brochure" data-aeon-part="useCaseLabel">Issue and transfer fungible tokens and items at minimal on-chain cost</p><h3 data-aeon-scope="brochure" data-aeon-part="featureTitle">BNT Open Tokens (BRC-255) &#38; IPT Countersigned Assets (BRC-253)</h3><p data-aeon-scope="brochure" data-aeon-part="featureBody">BNT powers all new HandCash tokens (bntft) and supply-1 items (bntnft) with 64-byte locks, 452-byte transfers, and zero-trust walk-to-deploy validation. IPT adds optional issuer-accepted transfers (~0.8 KB proofs) backed by a liveness beacon and custodian release if an issuer retires.</p><p data-aeon-scope="brochure" data-aeon-part="useCaseOutcome">Compact native tokens for open markets and compliant issuer-permissioned assets.</p><ul data-aeon-scope="brochure" data-aeon-part="proofList"><li data-aeon-scope="brochure" data-aeon-part="proofItem">Fixed / open / capped supply</li><li data-aeon-scope="brochure" data-aeon-part="proofItem">64 B open · 125 B IPT locks</li><li data-aeon-scope="brochure" data-aeon-part="proofItem">Custodian release safety net</li></ul></article><article data-aeon-scope="brochure" data-aeon-part="useCaseCard"><p data-aeon-scope="brochure" data-aeon-part="useCaseLabel">Move legacy HandCash Cloud balances and items safely into self-custody</p><h3 data-aeon-scope="brochure" data-aeon-part="featureTitle">Permission-Gated Cloud Migration (/migrate)</h3><p data-aeon-scope="brochure" data-aeon-part="featureBody">Dedicated key-recovery and saved-source import flows bring legacy HandCash Cloud P2PKH funds and 1-sat collectables into your self-custodial vault with explicit write permissions, restart-durable checkpoints, and automatic BRC-150 verification.</p><p data-aeon-scope="brochure" data-aeon-part="useCaseOutcome">Clean, auditable transition from legacy cloud accounts without risking 1-sat items.</p><ul data-aeon-scope="brochure" data-aeon-part="proofList"><li data-aeon-scope="brochure" data-aeon-part="proofItem">Durable import checkpoints</li><li data-aeon-scope="brochure" data-aeon-part="proofItem">Safe 1-sat classification</li><li data-aeon-scope="brochure" data-aeon-part="proofItem">Explicit write consent</li></ul></article><article data-aeon-scope="brochure" data-aeon-part="useCaseCard"><p data-aeon-scope="brochure" data-aeon-part="useCaseLabel">Run one consistent, responsive wallet across Desktop and Mobile</p><h3 data-aeon-scope="brochure" data-aeon-part="featureTitle">Unified Aeon UI Core Converging on Pure Rust (handcash-aeon)</h3><p data-aeon-scope="brochure" data-aeon-part="featureBody">Desktop and Mobile mount one shared statechart-driven UI core with pinned release verification. Newly authored Rust crates (handcash-machines, handcash-engine, handcash-aeon) carry Apache-2.0 licensing and bring deterministic Aeon-native rendering to Linux and beyond.</p><p data-aeon-scope="brochure" data-aeon-part="useCaseOutcome">Zero UI drift between platforms and a direct path to a native Rust wallet runtime.</p><ul data-aeon-scope="brochure" data-aeon-part="proofList"><li data-aeon-scope="brochure" data-aeon-part="proofItem">62-chart Rust manifest</li><li data-aeon-scope="brochure" data-aeon-part="proofItem">Apache-2.0 Rust crates</li><li data-aeon-scope="brochure" data-aeon-part="proofItem">Pinned Desktop + Mobile core</li></ul></article></div></section><section data-aeon-scope="brochure" data-aeon-part="section" data-aeon-state="page-break"><p data-aeon-scope="brochure" data-aeon-part="sectionEyebrow">ARCHITECTURE FLOW</p><h2 data-aeon-scope="brochure" data-aeon-part="sectionTitle">From local vault to verifiable on-chain and P2P settlement</h2><div data-aeon-scope="brochure" data-aeon-part="flow"><div data-aeon-scope="brochure" data-aeon-part="flowStep"><div data-aeon-scope="brochure" data-aeon-part="featureTitle">1. LOCAL VAULT</div><code data-aeon-scope="brochure" data-aeon-part="badge">Custody</code><div data-aeon-scope="brochure" data-aeon-part="ioRow">AES-GCM + PBKDF2</div><div data-aeon-scope="brochure" data-aeon-part="ioRow">BRC-42 / BRC-29 keys</div><p data-aeon-scope="brochure" data-aeon-part="featureBody">Keys stay on device; never exported to apps or cloud</p></div><div data-aeon-scope="brochure" data-aeon-part="flowArrow" aria-hidden="true">→</div><div data-aeon-scope="brochure" data-aeon-part="flowStep"><div data-aeon-scope="brochure" data-aeon-part="featureTitle">2. ORIGIN BRIDGE</div><code data-aeon-scope="brochure" data-aeon-part="badge">BRC-100</code><div data-aeon-scope="brochure" data-aeon-part="ioRow">HTTPS :2121 / HTTP :3321</div><div data-aeon-scope="brochure" data-aeon-part="ioRow">Scoped grants &#38; caps</div><p data-aeon-scope="brochure" data-aeon-part="featureBody">Apps request explicit origin-bound capabilities</p></div><div data-aeon-scope="brochure" data-aeon-part="flowArrow" aria-hidden="true">→</div><div data-aeon-scope="brochure" data-aeon-part="flowStep"><div data-aeon-scope="brochure" data-aeon-part="featureTitle">3. WALLET ENGINE</div><code data-aeon-scope="brochure" data-aeon-part="badge">Local State</code><div data-aeon-scope="brochure" data-aeon-part="ioRow">BRC-150 / BNT / IPT</div><div data-aeon-scope="brochure" data-aeon-part="ioRow">BRC-249 holding guard</div><p data-aeon-scope="brochure" data-aeon-part="featureBody">Verifies proofs, reserves outputs, signs locally</p></div><div data-aeon-scope="brochure" data-aeon-part="flowArrow" aria-hidden="true">→</div><div data-aeon-scope="brochure" data-aeon-part="flowStep"><div data-aeon-scope="brochure" data-aeon-part="featureTitle">4. SETTLE &#38; SYNC</div><code data-aeon-scope="brochure" data-aeon-part="badge">Chain + P2P</code><div data-aeon-scope="brochure" data-aeon-part="ioRow">Atomic BEEF &#38; ARC</div><div data-aeon-scope="brochure" data-aeon-part="ioRow">BRC-33 / BRC-39 / BRC-246</div><p data-aeon-scope="brochure" data-aeon-part="featureBody">Broadcasts on chain; seals P2P notices &#38; backups</p></div></div><p data-aeon-scope="brochure" data-aeon-part="note">Refresh performs chain ingest only; BRC-39 history replication runs separately via backup, restore, and cooperative device handover.</p></section><section data-aeon-scope="brochure" data-aeon-part="section"><p data-aeon-scope="brochure" data-aeon-part="sectionEyebrow">UNIFIED ROADMAP · 2026–2027</p><h2 data-aeon-scope="brochure" data-aeon-part="sectionTitle">Phased execution from current beta to pure-Rust native scale</h2><div data-aeon-scope="brochure" data-aeon-part="timeline"><span data-aeon-scope="brochure" data-aeon-part="timelineNode">NOW · CORE &#38; IPT</span><span data-aeon-scope="brochure" data-aeon-part="timelineNode">NEXT · RUST CUTOVER</span><span data-aeon-scope="brochure" data-aeon-part="timelineNode">LATER · ZK &#38; GROUPS</span><span data-aeon-scope="brochure" data-aeon-part="timelineNode">GATES · VERIFICATION</span></div><div data-aeon-scope="brochure" data-aeon-part="columns"><div data-aeon-scope="brochure" data-aeon-part="column"><h3 data-aeon-scope="brochure" data-aeon-part="featureTitle">Stabilize &#38; Ship IPT</h3><p data-aeon-scope="brochure" data-aeon-part="featureBody">Finalize IPT countersigned runtime (deploy, mint, beacon, custodian release), close high-UTXO migration benchmarks, and complete handcash-aeon UI parity across Settings, Collectables, and BRC-100 sheets.</p></div><div data-aeon-scope="brochure" data-aeon-part="column"><h3 data-aeon-scope="brochure" data-aeon-part="featureTitle">Native Rust &#38; $handle</h3><p data-aeon-scope="brochure" data-aeon-part="featureBody">Complete independent crypto/security review to unlock mainnet Rust signing, cut over Linux packaging to handcash-aeon, migrate $handle to supply-1 iptnft, and align macOS, Windows, and Mobile host adapters.</p></div><div data-aeon-scope="brochure" data-aeon-part="column"><h3 data-aeon-scope="brochure" data-aeon-part="featureTitle">BNT ZK &#38; Group Chat</h3><p data-aeon-scope="brochure" data-aeon-part="featureBody">Freeze BRC-252 §4 SP1 Groth16 step proofs for constant-size BNT verification and build equal-member secure group chat with epoch key rotation once membership governance is ratified.</p></div><div data-aeon-scope="brochure" data-aeon-part="column"><h3 data-aeon-scope="brochure" data-aeon-part="featureTitle">Strict Release Gates</h3><p data-aeon-scope="brochure" data-aeon-part="featureBody">No mainnet Rust signing without independent crypto sign-off, no silent profile moves, no unverified provenance badges, and explicit user decisions before group-chat admission/removal policies.</p></div></div></section><section data-aeon-scope="brochure" data-aeon-part="section"><p data-aeon-scope="brochure" data-aeon-part="sectionEyebrow">GETTING STARTED</p><h2 data-aeon-scope="brochure" data-aeon-part="sectionTitle">From setup to open-standards settlement in three steps</h2><div data-aeon-scope="brochure" data-aeon-part="stageGrid"><div data-aeon-scope="brochure" data-aeon-part="stageCard"><h3 data-aeon-scope="brochure" data-aeon-part="featureTitle">1. Create or migrate</h3><div data-aeon-scope="brochure" data-aeon-part="checks"><span data-aeon-scope="brochure" data-aeon-part="badge">AES-GCM</span><span data-aeon-scope="brochure" data-aeon-part="badge">/migrate</span></div><p data-aeon-scope="brochure" data-aeon-part="featureBody">Create a fresh encrypted vault on device or import legacy HandCash Cloud balances and 1Sat collectables with durable checkpoints.</p></div><div data-aeon-scope="brochure" data-aeon-part="flowArrow" aria-hidden="true">→</div><div data-aeon-scope="brochure" data-aeon-part="stageCard"><h3 data-aeon-scope="brochure" data-aeon-part="featureTitle">2. Connect open apps</h3><div data-aeon-scope="brochure" data-aeon-part="checks"><span data-aeon-scope="brochure" data-aeon-part="badge">BRC-100</span><span data-aeon-scope="brochure" data-aeon-part="badge">BRC-73</span></div><p data-aeon-scope="brochure" data-aeon-part="featureBody">Approve per-origin permissions and optional spending caps for any WalletClient app on desktop or mobile.</p></div><div data-aeon-scope="brochure" data-aeon-part="flowArrow" aria-hidden="true">→</div><div data-aeon-scope="brochure" data-aeon-part="stageCard"><h3 data-aeon-scope="brochure" data-aeon-part="featureTitle">3. Settle &#38; scale</h3><div data-aeon-scope="brochure" data-aeon-part="checks"><span data-aeon-scope="brochure" data-aeon-part="badge">BSV + Multi-Chain</span><span data-aeon-scope="brochure" data-aeon-part="badge">BNT / IPT</span></div><p data-aeon-scope="brochure" data-aeon-part="featureBody">Send peer-to-peer payments, trade verified collectables on BRC-MARKET, and move accounts seamlessly across your devices.</p></div></div><p data-aeon-scope="brochure" data-aeon-part="note">Built on open BSV Association BRC-100 standards. Desktop v1.3.724 baseline · Apache-2.0 newly authored Rust crates.</p></section><footer data-aeon-scope="brochure" data-aeon-part="footer"><span data-aeon-scope="brochure" data-aeon-part="footerLeft">HANDCASH · SELF-CUSTODIAL BRC-100 WALLET</span><span data-aeon-scope="brochure" data-aeon-part="footerRight">PRODUCT VISION &#38; ROADMAP · DECEMBER 2026</span></footer></article></div>
+</body>
+</html>

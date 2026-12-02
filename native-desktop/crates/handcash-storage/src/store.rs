@@ -393,6 +393,31 @@ impl AccountStore {
         })
     }
 
+    /// Look up only the local raw transaction bytes for a txid from cold storage.
+    /// Used as a fallback when `beef_blob_hash` holds an `inputBEEF` that omits `txid`.
+    pub fn get_tx_raw_bytes(&self, txid: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        let key = txid.trim().to_ascii_lowercase();
+        self.with_reader(|conn| {
+            let raw_hash: Option<String> = conn
+                .query_row(
+                    "SELECT raw_blob_hash FROM transactions WHERE txid = ?1",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            let Some(h) = raw_hash else {
+                return Ok(None);
+            };
+            let bytes = conn
+                .query_row("SELECT data FROM blobs WHERE sha256 = ?1", [&h], |r| {
+                    r.get::<_, Vec<u8>>(0)
+                })
+                .optional()?;
+            Ok(bytes)
+        })
+    }
+
     /// Look up exact UTXO rows by outpoint using the primary key index (no full-basket scan).
     pub fn get_utxos_by_outpoints(
         &self,
@@ -437,15 +462,26 @@ impl AccountStore {
     }
 
     /// List spendable funding UTXOs (`is_change = 1`, `state IN ('spendable', 'unconfirmed_change')`),
-    /// preferring confirmed spendable UTXOs first, then ordered largest-first for deterministic coin selection.
+    /// preferring locally-hydrated confirmed UTXOs first, then locally-hydrated unconfirmed UTXOs,
+    /// then unhydrated UTXOs, ordered largest-first within each tier for deterministic coin selection.
     pub fn list_spendable_funding_utxos(&self) -> Result<Vec<UtxoRecord>, StorageError> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT outpoint, txid, vout, satoshis, basket, state, is_change,
-                        derivation_json, script_blob_hash, spent_by_txid
-                 FROM utxos
-                 WHERE is_change = 1 AND state IN ('spendable', 'unconfirmed_change') AND satoshis > 0
-                 ORDER BY CASE WHEN state = 'spendable' THEN 0 ELSE 1 END, satoshis DESC, outpoint ASC",
+                "SELECT u.outpoint, u.txid, u.vout, u.satoshis, u.basket, u.state, u.is_change,
+                        u.derivation_json, u.script_blob_hash, u.spent_by_txid
+                 FROM utxos u
+                 LEFT JOIN transactions t ON t.txid = u.txid
+                 WHERE u.is_change = 1 AND u.state IN ('spendable', 'unconfirmed_change') AND u.satoshis > 0
+                 ORDER BY
+                    CASE WHEN (t.raw_blob_hash IS NOT NULL OR t.beef_blob_hash IS NOT NULL) THEN 0 ELSE 1 END,
+                    CASE
+                        WHEN u.state = 'spendable' AND COALESCE(t.status, 'mined') = 'mined' THEN 0
+                        WHEN COALESCE(t.status, '') = 'broadcast' THEN 1
+                        WHEN u.state = 'spendable' THEN 2
+                        ELSE 3
+                    END,
+                    u.satoshis DESC,
+                    u.outpoint ASC",
             )?;
             let rows = stmt.query_map([], |r| {
                 let state_str: String = r.get(5)?;
@@ -1932,6 +1968,38 @@ mod tests {
         assert!(assets.iter().any(|a| a.txid == nft_tx && a.role == "created" && a.name == "Pixel Fox #7" && a.authenticity_status == "proven_brc150"));
         assert!(assets.iter().any(|a| a.txid == spend_tx && a.role == "spent" && a.name == "Pixel Fox #7"));
         assert!(assets.iter().any(|a| a.txid == tok_tx && a.basket == "bsv21" && a.derivation_json.as_deref().is_some_and(|j| j.contains("REF"))));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn list_spendable_funding_utxos_prefers_locally_hydrated_mined_over_larger_unhydrated_signed() {
+        let path = temp_db("funding-order");
+        let store = AccountStore::open(&path, 2).unwrap();
+        let ghost_txid = "90".repeat(32);
+        let mined_txid = "e6".repeat(32);
+        let doc = serde_json::json!({
+            "brc": 38,
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [
+                    { "transactionId": 1, "txid": ghost_txid, "status": "unproven", "isOutgoing": true, "satoshis": 55319 },
+                    { "transactionId": 2, "txid": mined_txid, "status": "completed", "isOutgoing": false, "satoshis": 7627, "rawTx": "AQIDBA==" }
+                ],
+                "outputs": [
+                    { "outputId": 1, "transactionId": 1, "vout": 2, "satoshis": 55319, "basketId": 1, "spendable": true, "change": true },
+                    { "outputId": 2, "transactionId": 2, "vout": 2, "satoshis": 7627, "basketId": 1, "spendable": true, "change": true }
+                ]
+            }
+        });
+        crate::import_brc38_json(&store, &doc.to_string(), 1_000).unwrap();
+
+        let utxos = store.list_spendable_funding_utxos().unwrap();
+        assert_eq!(utxos.len(), 2);
+        assert_eq!(utxos[0].txid, mined_txid);
+        assert_eq!(utxos[1].txid, ghost_txid);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

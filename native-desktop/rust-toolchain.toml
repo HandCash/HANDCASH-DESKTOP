@@ -1,0 +1,5 @@
+# Unified Rust toolchain specification for HandCash Desktop & Mobile targets.
+# Matches CI (dtolnay/rust-toolchain@stable) and workspace rust-version = "1.85".
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]

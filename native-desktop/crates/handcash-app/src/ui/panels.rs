@@ -992,20 +992,29 @@ pub fn PublicIdentitiesPanel(
             "data-aeon-scope": "public-identities",
             "data-aeon-state": "{pub_state_attr}",
             aria_label: "Public identities",
+            onclick: move |_| {
+                if *more_open.read() {
+                    more_open.set(false);
+                }
+                if row_menu_key.read().is_some() {
+                    row_menu_key.set(None);
+                }
+            },
             div {
                 "data-aeon-part": "actions",
                 "data-aeon-state": "idle",
                 style: "display: flex; flex-direction: column; gap: 8px; width: 100%; min-width: 0;",
                 if pub_state == PublicIdentitiesState::Browsing {
                     div { class: "public-identities-head", "data-aeon-part": "head",
-                        style: "position: relative;",
+                        style: if *more_open.read() { "position: relative; z-index: 50;" } else { "position: relative;" },
                         h3 { class: "identity-compose-title", "Public identities" }
                         button {
                             r#type: "button",
                             class: "btn btn-ghost public-identity-more",
                             aria_label: "Identity backup and import",
                             aria_expanded: *more_open.read(),
-                            onclick: move |_| {
+                            onclick: move |e| {
+                                e.stop_propagation();
                                 let next = !*more_open.read();
                                 more_open.set(next);
                                 row_menu_key.set(None);
@@ -1015,8 +1024,9 @@ pub fn PublicIdentitiesPanel(
                         if *more_open.read() {
                             div {
                                 class: "wallet-account-dropdown",
-                                style: "position: absolute; left: auto; right: 0; top: 100%; margin-top: 6px; z-index: 40; width: 220px; min-width: 220px; display: flex; flex-direction: column; align-items: stretch; padding: 6px;",
+                                style: "position: absolute; left: auto; right: 0; top: 100%; margin-top: 6px; z-index: 60; width: 220px; min-width: 220px; display: flex; flex-direction: column; align-items: stretch; padding: 6px;",
                                 role: "menu",
+                                onclick: move |e| e.stop_propagation(),
                                 button {
                                     r#type: "button",
                                     class: "wallet-account-option",
@@ -1025,11 +1035,11 @@ pub fn PublicIdentitiesPanel(
                                         more_open.set(false);
                                         match svc_export.export_public_identities_backup_json(&prof_export) {
                                             Ok(json_str) => {
-                                                if let Some(path) = rfd::FileDialog::new()
-                                                    .set_file_name("handcash-identities-backup.json")
-                                                    .add_filter("JSON", &["json"])
-                                                    .save_file()
-                                                {
+                                                if let Some(path) = crate::platform::save_file(
+                                                    "handcash-identities-backup.json",
+                                                    Some("JSON"),
+                                                    &["json"],
+                                                ) {
                                                     match std::fs::write(&path, json_str) {
                                                         Ok(()) => toast.set(Some(ToastNotice {
                                                             title: "Issuer backup saved".into(),
@@ -1051,10 +1061,10 @@ pub fn PublicIdentitiesPanel(
                                     role: "menuitem",
                                     onclick: move |_| {
                                         more_open.set(false);
-                                        if let Some(path) = rfd::FileDialog::new()
-                                            .add_filter("JSON", &["json"])
-                                            .pick_file()
-                                        {
+                                        if let Some(path) = crate::platform::pick_file(
+                                            Some("JSON"),
+                                            &["json"],
+                                        ) {
                                             match std::fs::read_to_string(&path)
                                                 .map_err(|e| e.to_string())
                                                 .and_then(|raw| svc_restore.restore_public_identities_backup_json(&prof_restore, &raw))
@@ -1198,7 +1208,7 @@ pub fn PublicIdentitiesPanel(
                                         key: "{ik}",
                                         "data-aeon-part": "record",
                                         "data-aeon-state": "{rec_state}",
-                                        style: "position: relative;",
+                                        style: if row_menu_open { "position: relative; z-index: 50;" } else { "position: relative;" },
                                         span { class: "public-identity-avatar", "aria-hidden": "true",
                                             if let Some(ref src) = img_avatar {
                                                 img {
@@ -1278,7 +1288,8 @@ pub fn PublicIdentitiesPanel(
                                                 r#type: "button",
                                                 class: "btn btn-ghost public-identity-more",
                                                 aria_label: "{more_aria}",
-                                                onclick: move |_| {
+                                                onclick: move |e| {
+                                                    e.stop_propagation();
                                                     more_open.set(false);
                                                     let cur = row_menu_key.read().clone();
                                                     if cur.as_deref() == Some(ik_menu.as_str()) {
@@ -1292,8 +1303,9 @@ pub fn PublicIdentitiesPanel(
                                             if row_menu_open {
                                                 div {
                                                     class: "wallet-account-dropdown",
-                                                    style: "position: absolute; left: auto; right: 0; top: 100%; margin-top: 6px; z-index: 40; width: 220px; min-width: 220px; display: flex; flex-direction: column; align-items: stretch; padding: 6px;",
+                                                    style: "position: absolute; left: auto; right: 0; top: 100%; margin-top: 6px; z-index: 60; width: 220px; min-width: 220px; display: flex; flex-direction: column; align-items: stretch; padding: 6px;",
                                                     role: "menu",
+                                                    onclick: move |e| e.stop_propagation(),
                                                     if !is_issuer {
                                                         button {
                                                             r#type: "button",
@@ -1342,11 +1354,11 @@ pub fn PublicIdentitiesPanel(
                                                                 row_menu_key.set(None);
                                                                 match svc_row_card.export_identity_card_json(&prof_row_card, &ik_card) {
                                                                     Ok(card_json) => {
-                                                                        if let Some(path) = rfd::FileDialog::new()
-                                                                            .set_file_name("handcash-identity-card.json")
-                                                                            .add_filter("JSON", &["json"])
-                                                                            .save_file()
-                                                                        {
+                                                                        if let Some(path) = crate::platform::save_file(
+                                                                            "handcash-identity-card.json",
+                                                                            Some("JSON"),
+                                                                            &["json"],
+                                                                        ) {
                                                                             match std::fs::write(&path, card_json) {
                                                                                 Ok(()) => toast.set(Some(ToastNotice {
                                                                                     title: "Identity card saved".into(),
@@ -1492,10 +1504,10 @@ pub fn PublicIdentitiesPanel(
                                         "data-aeon-state": if cur_img.is_some() { "set" } else { "empty" },
                                         aria_label: if cur_img.is_some() { "Change image" } else { "Choose image" },
                                         onclick: move |_| {
-                                            if let Some(path) = rfd::FileDialog::new()
-                                                .add_filter("Image (PNG / JPEG / WebP)", &["png", "jpg", "jpeg", "webp"])
-                                                .pick_file()
-                                            {
+                                            if let Some(path) = crate::platform::pick_file(
+                                                Some("Image (PNG / JPEG / WebP)"),
+                                                &["png", "jpg", "jpeg", "webp"],
+                                            ) {
                                                 match std::fs::read(&path) {
                                                     Ok(bytes) => {
                                                         if bytes.len() > 65_536 {
@@ -1819,17 +1831,24 @@ pub fn SettingsPanel(
                             }
                         }
 
-                        li {
-                            list_row::Root { "data-aeon-layout": "control",
-                                list_row::Leading {
-                                    span { class: "settings-row-icon", "data-tone": "default",
-                                        ArcUsdGlyphIcon { size: 20 }
+                        {
+                            let fiat_menu = use_aeon_machine::<FiatCurrencyMenuMachine>();
+                            let fiat_open = matches!(fiat_menu.state(), FiatCurrencyMenuState::Open);
+                            rsx! {
+                                li {
+                                    style: if fiat_open { "position: relative; z-index: 50;" } else { "position: relative;" },
+                                    list_row::Root { "data-aeon-layout": "control",
+                                        list_row::Leading {
+                                            span { class: "settings-row-icon", "data-tone": "default",
+                                                ArcUsdGlyphIcon { size: 20 }
+                                            }
+                                        }
+                                        list_row::Label { "Currency" }
+                                        list_row::Description { "Currency for balances and totals." }
+                                        list_row::Trailing {
+                                            SettingsFiatDropdown { fiat_code, menu: Some(fiat_menu) }
+                                        }
                                     }
-                                }
-                                list_row::Label { "Currency" }
-                                list_row::Description { "Currency for balances and totals." }
-                                list_row::Trailing {
-                                    SettingsFiatDropdown { fiat_code }
                                 }
                             }
                         }
@@ -2009,9 +2028,13 @@ pub fn SettingsPanel(
 /// 1:1 port of `src/components/settings/SettingsFiatDropdown.tsx`, sharing the
 /// durable `fiat_code` signal with the hero `FiatCurrencyMenu`.
 #[component]
-pub fn SettingsFiatDropdown(mut fiat_code: Signal<FiatCode>) -> Element {
+pub fn SettingsFiatDropdown(
+    mut fiat_code: Signal<FiatCode>,
+    #[props(default)] menu: Option<AeonMachineHandle<FiatCurrencyMenuMachine>>,
+) -> Element {
     let services = use_context::<Arc<AppServices>>();
-    let fiat_menu = use_aeon_machine::<FiatCurrencyMenuMachine>();
+    let local_menu = use_aeon_machine::<FiatCurrencyMenuMachine>();
+    let fiat_menu = menu.unwrap_or(local_menu);
     let is_open = matches!(fiat_menu.state(), FiatCurrencyMenuState::Open);
     let state_attr = fiat_menu.state_attr();
     let current = *fiat_code.read();
@@ -3153,10 +3176,10 @@ pub fn SettingSubpagePanel(
                             variant: button::ButtonVariant::Solid,
                             class: "btn btn-primary",
                             onclick: move |_| {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("History Backup (.brc39 / .json)", &["brc39", "json"])
-                                    .pick_file()
-                                {
+                                if let Some(path) = crate::platform::pick_file(
+                                    Some("History Backup (.brc39 / .json)"),
+                                    &["brc39", "json"],
+                                ) {
                                     match std::fs::read(&path)
                                         .map_err(|e| e.to_string())
                                         .and_then(|bytes| svc_import.restore_brc39_backup_bytes(&bytes, None))
@@ -3430,11 +3453,11 @@ fn HistoryBackupPanel(
                         onclick: move |_| {
                             match svc_download.create_brc39_backup_bytes() {
                                 Ok(bytes) => {
-                                    if let Some(path) = rfd::FileDialog::new()
-                                        .set_file_name(&default_filename)
-                                        .add_filter("BRC-39 History Backup", &["brc39"])
-                                        .save_file()
-                                    {
+                                    if let Some(path) = crate::platform::save_file(
+                                        &default_filename,
+                                        Some("BRC-39 History Backup"),
+                                        &["brc39"],
+                                    ) {
                                         match std::fs::write(&path, &bytes) {
                                             Ok(()) => {
                                                 svc_download.mark_history_backup_confirmed();
@@ -3563,10 +3586,10 @@ fn HistoryBackupPanel(
                         variant: button::ButtonVariant::Ghost,
                         class: "btn btn-ghost",
                         onclick: move |_| {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("History Backup (.brc39 / .json)", &["brc39", "json"])
-                                .pick_file()
-                            {
+                            if let Some(path) = crate::platform::pick_file(
+                                Some("History Backup (.brc39 / .json)"),
+                                &["brc39", "json"],
+                            ) {
                                 match std::fs::read(&path)
                                     .map_err(|e| e.to_string())
                                     .and_then(|bytes| svc_import.restore_brc39_backup_bytes(&bytes, None))

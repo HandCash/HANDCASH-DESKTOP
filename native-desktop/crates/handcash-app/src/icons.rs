@@ -65,7 +65,7 @@ fn handcash_mark_image_attr() -> Option<dioxus::dioxus_core::AttributeValue> {
 }
 
 /// `aeon-image` attribute for the BSV logo (Alpha renderer only; `None` on Blitz).
-fn bsv_logo_image_attr() -> Option<dioxus::dioxus_core::AttributeValue> {
+pub fn bsv_logo_image_attr() -> Option<dioxus::dioxus_core::AttributeValue> {
     #[cfg(feature = "aeon")]
     {
         static PIXELS: OnceLock<Option<aeon_native::ImagePixels>> = OnceLock::new();

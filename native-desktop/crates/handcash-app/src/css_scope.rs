@@ -29,13 +29,7 @@ pub const COMPACT_MEDIA: &str = "(max-width: 820px)";
 pub const WIDE_MEDIA: &str = "(min-width: 821px)";
 
 /// `data-aeon-platform` value the TS shell puts on `<html>` (`src/main.tsx`).
-pub const PLATFORM: &str = if cfg!(target_os = "windows") {
-    "win32"
-} else if cfg!(target_os = "macos") {
-    "darwin"
-} else {
-    "linux"
-};
+pub const PLATFORM: &str = crate::platform::PLATFORM;
 
 /// Root div classes: macOS also gets `platform-darwin` like `main.tsx`.
 pub const ROOT_CLASSES: &str = if cfg!(target_os = "macos") {

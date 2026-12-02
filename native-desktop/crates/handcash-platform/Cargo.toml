@@ -1,0 +1,12 @@
+# Copyright HandCash. Licensed under the Apache License, Version 2.0.
+[package]
+name = "handcash-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Platform-neutral OS capability traits and target metadata shared by HandCash Desktop and Mobile"
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true

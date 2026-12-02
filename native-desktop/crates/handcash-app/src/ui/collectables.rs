@@ -1522,15 +1522,11 @@ fn save_image(art_url: String, name: String, mut toast: Signal<Option<ToastNotic
     let ext = image_extension(&mime);
     let file_name = format!("{}.{ext}", safe_file_stem(&name));
     spawn(async move {
-        let Some(handle) = rfd::AsyncFileDialog::new()
-            .add_filter("Image", &[ext])
-            .set_file_name(&file_name)
-            .save_file()
-            .await
+        let Some(path) = crate::platform::save_file_async(&file_name, "Image", &[ext]).await
         else {
             return;
         };
-        match std::fs::write(handle.path(), &bytes) {
+        match std::fs::write(&path, &bytes) {
             Ok(()) => toast.set(Some(ToastNotice {
                 title: "Image saved".into(),
                 body: Some(file_name),

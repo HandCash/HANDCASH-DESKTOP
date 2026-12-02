@@ -24,10 +24,17 @@ use std::sync::{Arc, Condvar, Mutex};
 
 const READ_POOL_SIZE: usize = 4;
 
-/// Parse an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.sss]Z` or `YYYY-MM-DD HH:MM:SS`)
+/// Parse an ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS[.sss][Z|±HH:MM]` or `YYYY-MM-DD HH:MM:SS`)
 /// into Unix epoch milliseconds without external date crates.
-fn parse_iso8601_utc_ms(s: &str) -> Option<i64> {
-    let clean = s.trim().trim_end_matches('Z');
+pub fn parse_iso8601_utc_ms(s: &str) -> Option<i64> {
+    let trimmed = s.trim();
+    let (clean, tz_offset_secs) = if let Some(body) = trimmed.strip_suffix('Z').or_else(|| trimmed.strip_suffix('z')) {
+        (body, 0i64)
+    } else if let Some((body, off)) = split_iso_tz_offset(trimmed) {
+        (body, off)
+    } else {
+        (trimmed, 0i64)
+    };
     let (date_part, time_part) = clean.split_once('T').or_else(|| clean.split_once(' '))?;
     let mut dp = date_part.split('-');
     let year: i64 = dp.next()?.parse().ok()?;
@@ -64,8 +71,70 @@ fn parse_iso8601_utc_ms(s: &str) -> Option<i64> {
     let doy = (153 * m_adj + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    let secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    let secs = days * 86_400 + hour * 3_600 + minute * 60 + second - tz_offset_secs;
     Some(secs * 1000 + millis)
+}
+
+fn split_iso_tz_offset(s: &str) -> Option<(&str, i64)> {
+    // Expect a trailing `+HH:MM` / `-HH:MM` (6 bytes) or `+HHMM` / `-HHMM` (5 bytes) after the date.
+    let bytes = s.as_bytes();
+    if bytes.len() < 16 {
+        return None;
+    }
+    let (sign_pos, colon) = if bytes.len() >= 19 && (bytes[bytes.len() - 6] == b'+' || bytes[bytes.len() - 6] == b'-') && bytes[bytes.len() - 3] == b':' {
+        (bytes.len() - 6, true)
+    } else if bytes.len() >= 18 && (bytes[bytes.len() - 5] == b'+' || bytes[bytes.len() - 5] == b'-') {
+        (bytes.len() - 5, false)
+    } else {
+        return None;
+    };
+    let sign: i64 = if bytes[sign_pos] == b'-' { -1 } else { 1 };
+    let tail = &s[sign_pos + 1..];
+    let (hh, mm) = if colon {
+        (&tail[..2], &tail[3..5])
+    } else {
+        (&tail[..2], &tail[2..4])
+    };
+    let h: i64 = hh.parse().ok()?;
+    let m: i64 = mm.parse().ok()?;
+    Some((&s[..sign_pos], sign * (h * 3600 + m * 60)))
+}
+
+/// Parse a JSON timestamp value (epoch ms, epoch seconds, numeric string, or ISO-8601 string)
+/// into Unix epoch milliseconds.
+pub fn parse_timestamp_ms(val: Option<&Value>) -> Option<i64> {
+    let v = val?;
+    if let Some(n) = v.as_i64() {
+        return normalize_epoch_ms(n);
+    }
+    if let Some(f) = v.as_f64() {
+        if f.is_finite() {
+            return normalize_epoch_ms(f as i64);
+        }
+    }
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if t.is_empty() {
+            return None;
+        }
+        if let Ok(n) = t.parse::<i64>() {
+            return normalize_epoch_ms(n);
+        }
+        return parse_iso8601_utc_ms(t);
+    }
+    None
+}
+
+fn normalize_epoch_ms(n: i64) -> Option<i64> {
+    if n <= 0 {
+        return None;
+    }
+    // Values below 10^11 are Unix seconds (valid through year 5138); normalize to ms.
+    if n < 100_000_000_000 {
+        Some(n.saturating_mul(1000))
+    } else {
+        Some(n)
+    }
 }
 
 /// Pool of read-only WAL SQLite connections with zero contention against the writer.
@@ -415,7 +484,7 @@ impl ToolboxDb {
                     } else {
                         description
                     };
-                    let sort_ts_ms = parse_iso8601_utc_ms(&created_at).unwrap_or(0);
+                    let sort_ts_ms = parse_timestamp_ms(Some(&Value::String(created_at))).unwrap_or(0);
                     Ok(crate::store::ActivityRow {
                         activity_id: format!("tx:{tx_row_id}"),
                         txid,

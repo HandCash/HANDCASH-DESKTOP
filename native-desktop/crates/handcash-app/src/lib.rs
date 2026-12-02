@@ -3,12 +3,14 @@
 
 #[cfg(test)]
 mod aeon_adherence;
+pub mod bnt_native;
 pub mod brc100_native;
 pub mod css_scope;
 pub mod device_peer;
 pub mod health;
 pub mod icons;
 pub mod machines;
+pub mod market_native;
 pub mod messagebox;
 pub mod multicoin;
 pub mod native_media_auth;
@@ -16,10 +18,10 @@ pub mod native_media_auth;
 pub mod native_ui;
 pub mod swap_service;
 pub mod native_services;
-pub mod native_wallet_ops;
 pub mod p2p_chat_calls;
 #[cfg(test)]
 mod parity;
+pub mod platform;
 pub mod scan_login;
 pub mod shell;
 pub mod startup;

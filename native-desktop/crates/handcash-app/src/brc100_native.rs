@@ -162,6 +162,9 @@ pub fn handle_brc100_request(
                 .insert(session_grant_key);
         }
     }
+    if let Some(refusal_reply) = pre_dispatch_refusal(services, &owner, &origin, endpoint, &body_val) {
+        return refusal_reply;
+    }
     let auto_accept_receive = endpoint == "internalizeAction"
         && services
             .list_connected_apps()
@@ -287,8 +290,76 @@ fn request_origin(headers: &HashMap<String, String>) -> Option<String> {
 fn sensitive_method(method: &str) -> bool {
     // Only explicitly connected reads are silent. New methods fail closed.
     !matches!(method, "waitForAuthentication" | "getPublicKey" | "getBalance"
-        | "listActions" | "verifyHmac" | "verifySignature" | "listCertificates"
+        | "listActions" | "listBntAssets" | "verifyHmac" | "verifySignature" | "listCertificates"
         | "discoverByIdentityKey" | "discoverByAttributes")
+}
+
+/// Refusals that must fail immediately before prompting the user for action consent.
+fn pre_dispatch_refusal(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+    origin: &str,
+    endpoint: &str,
+    body: &Value,
+) -> Option<BridgeReply> {
+    let identity_key = summary.identity_key.as_str();
+    if body.get("privileged").and_then(Value::as_bool) == Some(true)
+        && matches!(
+            endpoint,
+            "getPublicKey"
+                | "createSignature"
+                | "verifySignature"
+                | "createHmac"
+                | "verifyHmac"
+                | "encrypt"
+                | "decrypt"
+                | "revealCounterpartyKeyLinkage"
+                | "revealSpecificKeyLinkage"
+        )
+    {
+        return Some(err_reply(
+            403,
+            "PRIVILEGED_UNSUPPORTED",
+            "Privileged key access is not supported by this wallet.",
+        ));
+    }
+    let proto_name = body
+        .get("protocolID")
+        .and_then(Value::as_array)
+        .and_then(|a| a.get(1))
+        .and_then(Value::as_str);
+    let cp = body.get("counterparty").and_then(Value::as_str);
+    if let Some(reason) = reserved_key_refusal(endpoint, proto_name, cp, Some(identity_key)) {
+        return Some(err_reply(
+            403,
+            "RESERVED_KEY_REFUSED",
+            &format!("Refused access to reserved wallet key ({reason})."),
+        ));
+    }
+    match endpoint {
+        "issueBntAsset" => {
+            if let Err(refusal) = crate::bnt_native::validate_issue_bnt_args(body, identity_key) {
+                return Some(refusal.to_reply());
+            }
+        }
+        "mintBntAsset" => {
+            if let Err(refusal) = crate::bnt_native::preflight_mint_bnt(services, summary, body) {
+                return Some(refusal.to_reply());
+            }
+        }
+        "transferBntAsset" => {
+            if let Err(refusal) = crate::bnt_native::preflight_transfer_bnt(services, summary, body) {
+                return Some(refusal.to_reply());
+            }
+        }
+        "purchaseMarketListing" => {
+            if let Err(reply) = crate::market_native::preflight_purchase_market_listing(services, summary, origin, body) {
+                return Some(reply);
+            }
+        }
+        _ => {}
+    }
+    None
 }
 
 fn connection_grants() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
@@ -399,22 +470,9 @@ fn dispatch_brc100_request(
     let summary = active.summary.clone();
     drop(guard);
 
-    if let Some(proto_name) = body
-        .get("protocolID")
-        .and_then(Value::as_array)
-        .and_then(|a| a.get(1))
-        .and_then(Value::as_str)
-    {
-        let cp = body.get("counterparty").and_then(Value::as_str);
-        if let Some(reason) =
-            reserved_key_refusal(&endpoint, Some(proto_name), cp, Some(&summary.identity_key))
-        {
-            return err_reply(
-                403,
-                "RESERVED_KEY_REFUSED",
-                &format!("Refused access to reserved wallet key ({reason})."),
-            );
-        }
+    let origin_str = request_origin(headers).unwrap_or_default();
+    if let Some(refusal_reply) = pre_dispatch_refusal(services, &summary, &origin_str, &endpoint, &body) {
+        return refusal_reply;
     }
 
     match endpoint.as_str() {
@@ -786,28 +844,40 @@ fn dispatch_brc100_request(
             let cp = Counterparty::parse(Some(counterparty_str), false);
             let verifier = Counterparty::parse(Some(verifier_str), false);
             let rev_time = crate::messagebox::iso_utc_from_ms(crate::state::now_ms());
-            let linkage_raw = deriver
-                .create_hmac((2, "counterparty linkage"), counterparty_str, cp, verifier_str.as_bytes())
-                .map_err(|e| e.to_string());
-            match linkage_raw {
-                Ok(mac) => {
-                    let enc_linkage = deriver
-                        .encrypt((2, "counterparty key linkage revelation"), &rev_time, verifier.clone(), &mac)
-                        .unwrap_or_else(|_| mac.to_vec());
-                    let enc_proof = deriver
-                        .encrypt((2, "counterparty key linkage revelation"), &rev_time, verifier, &[0u8])
-                        .unwrap_or_default();
-                    json_reply(200, json!({
-                        "prover": summary.identity_key,
-                        "verifier": verifier_str,
-                        "counterparty": counterparty_str,
-                        "revelationTime": rev_time,
-                        "encryptedLinkage": enc_linkage,
-                        "encryptedLinkageProof": enc_proof,
-                    }))
-                }
-                Err(e) => err_reply(400, "LINKAGE_ERROR", &e),
-            }
+            let linkage = match deriver.reveal_counterparty_secret(cp.clone()) {
+                Ok(secret) => secret,
+                Err(e) => return err_reply(400, "LINKAGE_ERROR", &e.to_string()),
+            };
+            let proof_bin = match deriver.generate_counterparty_linkage_proof(&cp) {
+                Ok(p) => p,
+                Err(e) => return err_reply(400, "LINKAGE_ERROR", &e.to_string()),
+            };
+            let enc_linkage = match deriver.encrypt(
+                (2, "counterparty linkage revelation"),
+                &rev_time,
+                verifier.clone(),
+                &linkage,
+            ) {
+                Ok(ct) => ct,
+                Err(e) => return err_reply(400, "LINKAGE_ERROR", &e.to_string()),
+            };
+            let enc_proof = match deriver.encrypt(
+                (2, "counterparty linkage revelation"),
+                &rev_time,
+                verifier,
+                &proof_bin,
+            ) {
+                Ok(ct) => ct,
+                Err(e) => return err_reply(400, "LINKAGE_ERROR", &e.to_string()),
+            };
+            json_reply(200, json!({
+                "prover": summary.identity_key,
+                "verifier": verifier_str,
+                "counterparty": counterparty_str,
+                "revelationTime": rev_time,
+                "encryptedLinkage": enc_linkage,
+                "encryptedLinkageProof": enc_proof,
+            }))
         }
         "revealSpecificKeyLinkage" => {
             let (level, proto) = match parse_protocol(&body) {
@@ -819,24 +889,38 @@ fn dispatch_brc100_request(
             let verifier_str = body.get("verifier").and_then(Value::as_str).unwrap_or("anyone");
             let cp = Counterparty::parse(Some(counterparty_str), false);
             let verifier = Counterparty::parse(Some(verifier_str), false);
-            let mac = deriver
-                .create_hmac((level, &proto), key_id, cp, verifier_str.as_bytes())
-                .unwrap_or([0u8; 32]);
-            let enc_linkage = deriver
-                .encrypt((2, "specific key linkage revelation"), key_id, verifier.clone(), &mac)
-                .unwrap_or_else(|_| mac.to_vec());
-            let enc_proof = deriver
-                .encrypt((2, "specific key linkage revelation"), key_id, verifier, &[1u8])
-                .unwrap_or_default();
+            let linkage = match deriver.reveal_specific_secret((level, &proto), key_id, cp) {
+                Ok(mac) => mac,
+                Err(e) => return err_reply(400, "LINKAGE_ERROR", &e.to_string()),
+            };
+            let norm_proto = proto.trim().to_ascii_lowercase();
+            let rev_proto = format!("specific linkage revelation {level} {norm_proto}");
+            let enc_linkage = match deriver.encrypt((2, &rev_proto), key_id, verifier.clone(), &linkage) {
+                Ok(ct) => ct,
+                Err(e) => return err_reply(400, "LINKAGE_ERROR", &e.to_string()),
+            };
+            let enc_proof = match deriver.encrypt((2, &rev_proto), key_id, verifier, &[0u8]) {
+                Ok(ct) => ct,
+                Err(e) => return err_reply(400, "LINKAGE_ERROR", &e.to_string()),
+            };
+            let resolved_cp = match counterparty_str.trim() {
+                "self" => summary.identity_key.clone(),
+                "anyone" => handcash_primitives::keys::compress_point(
+                    &handcash_primitives::keys::anyone_public_key_point(),
+                )
+                .map(|b| encode_hex(&b))
+                .unwrap_or_else(|_| counterparty_str.to_string()),
+                other => other.to_string(),
+            };
             json_reply(200, json!({
                 "prover": summary.identity_key,
                 "verifier": verifier_str,
-                "counterparty": counterparty_str,
+                "counterparty": resolved_cp,
                 "protocolID": [level, proto],
                 "keyID": key_id,
                 "encryptedLinkage": enc_linkage,
                 "encryptedLinkageProof": enc_proof,
-                "proofType": 1,
+                "proofType": 0,
             }))
         }
         "relinquishOutput" => {
@@ -862,10 +946,42 @@ fn dispatch_brc100_request(
                 return err_reply(400, "INVALID_PARAM", "tx (AtomicBEEF byte array) is required");
             };
             match handcash_bitcoin::beef::Beef::from_bytes(&tx_bytes) {
-                Ok(beef) => json_reply(200, json!({
-                    "accepted": true,
-                    "txCount": beef.txs.len(),
-                })),
+                Ok(beef) => {
+                    let txid = beef
+                        .atomic_txid
+                        .clone()
+                        .or_else(|| beef.txs.keys().next().cloned());
+                    let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
+                    let description = body
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Incoming action")
+                        .to_string();
+                    let id = txid
+                        .as_deref()
+                        .map(|t| format!("internalize:{t}"))
+                        .unwrap_or_else(|| format!("internalize:{}", crate::state::now_ms()));
+                    services.record_app_activity(
+                        &summary,
+                        json!({
+                            "id": id,
+                            "kind": "earned",
+                            "method": "internalizeAction",
+                            "origin": origin,
+                            "txid": txid,
+                            "sats": 0,
+                            "status": "complete",
+                            "description": description,
+                            "at": crate::state::now_ms(),
+                        }),
+                    );
+                    json_reply(200, json!({
+                        "accepted": true,
+                        "txCount": beef.txs.len(),
+                    }))
+                }
                 Err(e) => err_reply(400, "INVALID_BEEF", &format!("Invalid AtomicBEEF: {e}")),
             }
         }
@@ -1014,6 +1130,20 @@ fn dispatch_brc100_request(
             let removed = pending.remove(reference).is_some();
             json_reply(200, json!({ "aborted": removed }))
         }
+        "issueBntAsset" => {
+            let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
+            crate::bnt_native::issue_bnt_asset(services, &summary, &deriver, &body, origin)
+        }
+        "mintBntAsset" => {
+            let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
+            crate::bnt_native::mint_bnt_asset(services, &summary, &deriver, &body, origin)
+        }
+        "transferBntAsset" => {
+            let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
+            crate::bnt_native::transfer_bnt_asset(services, &summary, &deriver, &body, origin)
+        }
+        "listBntAssets" => crate::bnt_native::list_bnt_assets(services, &summary),
+        "purchaseMarketListing" => crate::market_native::purchase_market_listing(services, &summary, &deriver, &body),
         other => err_reply(
             404,
             "UNKNOWN_METHOD",
@@ -1305,13 +1435,41 @@ fn build_prompt_view(
         .unwrap_or(true);
     let signing_required = match method {
         "createAction" => !no_send && sign_and_process,
-        "signAction" => true,
+        "signAction" | "issueBntAsset" | "mintBntAsset" | "transferBntAsset" | "purchaseMarketListing" => true,
         _ => false,
     };
     let title = match method {
         "createAction" => if total_sats > 0 { "Pay app" } else { "Create transaction" }.into(),
         "signAction" => "Sign transaction".into(),
         "internalizeAction" => "Accept incoming funds".into(),
+        "issueBntAsset" => {
+            let kind = body.get("kind").and_then(Value::as_str).unwrap_or("token");
+            if kind == "item" {
+                format!("Issue {}", body.get("name").and_then(Value::as_str).unwrap_or("item"))
+            } else {
+                let supply = body.get("supply").and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_u64().map(|n| n.to_string()))).unwrap_or_else(|| "?".into());
+                let sym = body.get("sym").and_then(Value::as_str).unwrap_or("tokens");
+                format!("Issue {supply} {sym}")
+            }
+        }
+        "mintBntAsset" => {
+            let amt = body.get("amount").and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_u64().map(|n| n.to_string()))).unwrap_or_else(|| "?".into());
+            format!("Mint {amt} units")
+        }
+        "transferBntAsset" => {
+            let amt = body.get("amount").and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_u64().map(|n| n.to_string()))).unwrap_or_else(|| "1".into());
+            format!("Send {amt} units")
+        }
+        "purchaseMarketListing" => {
+            let name = body
+                .get("listing")
+                .and_then(|l| l.get("name").and_then(Value::as_str))
+                .or_else(|| body.get("provenance").and_then(|p| p.get("name").and_then(Value::as_str)))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("collectable");
+            format!("Buy {name}")
+        }
         "createSignature" | "createHmac" => "Sign data".into(),
         "encrypt" => "Encrypt data".into(),
         "decrypt" => "Decrypt data".into(),
@@ -1342,10 +1500,37 @@ fn build_prompt_view(
             details.push(format!("Outputs: {}", outs.len()));
         }
     }
-    let amount_primary = if total_sats > 0 {
-        Some(format!("{total_sats} sats"))
+    let market_price_sats = if method == "purchaseMarketListing" {
+        body.get("listing").and_then(|l| l.get("priceSats")).and_then(Value::as_u64).unwrap_or(0)
+    } else {
+        0
+    };
+    let display_sats = if market_price_sats > 0 { market_price_sats } else { total_sats };
+    let amount_primary = if display_sats > 0 {
+        Some(format!("{display_sats} sats"))
     } else {
         None
+    };
+    let (item_outpoint, item_name, item_image_url, preview_kind) = if method == "purchaseMarketListing" {
+        let listing = body.get("listing");
+        let prov = body.get("provenance");
+        let op = listing
+            .and_then(|l| l.get("outpoint").and_then(Value::as_str))
+            .map(|s| s.trim().to_ascii_lowercase().replace('_', "."));
+        let name = listing
+            .and_then(|l| l.get("name").and_then(Value::as_str))
+            .or_else(|| prov.and_then(|p| p.get("name").and_then(Value::as_str)))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some("Collectable".into()));
+        let img = listing
+            .and_then(|l| l.get("contentUrl").and_then(Value::as_str))
+            .or_else(|| prov.and_then(|p| p.get("contentUrl").and_then(Value::as_str)))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        (op, name, img, Some("collectable".into()))
+    } else {
+        (None, None, None, None)
     };
     PendingPromptView {
         id,
@@ -1361,11 +1546,11 @@ fn build_prompt_view(
         amount_secondary: None,
         amount_label: None,
         amount_note: None,
-        item_outpoint: None,
+        item_outpoint,
         token_id: None,
-        item_name: None,
-        item_image_url: None,
-        preview_kind: None,
+        item_name,
+        item_image_url,
+        preview_kind,
         monthly_cap: None,
         signing_required,
     }
@@ -1634,15 +1819,21 @@ mod brc100_extended_tests {
         let rel_cert = handle_brc100_request(&svc, "POST", "/relinquishCertificate", &headers, &json!({ "serialNumber": serial }).to_string());
         assert_eq!(serde_json::from_str::<Value>(&rel_cert.body).unwrap()["relinquished"], true);
 
-        // Linkage revelations
-        let link_cp = handle_brc100_request(&svc, "POST", "/revealCounterpartyKeyLinkage", &headers, &json!({
+        // Linkage revelations (self-linkage is refused per BRC-208)
+        let link_self = handle_brc100_request(&svc, "POST", "/revealCounterpartyKeyLinkage", &headers, &json!({
             "counterparty": "self",
+            "verifier": "anyone"
+        }).to_string());
+        assert_eq!(link_self.status, 403);
+
+        let link_cp = handle_brc100_request(&svc, "POST", "/revealCounterpartyKeyLinkage", &headers, &json!({
+            "counterparty": "anyone",
             "verifier": "anyone"
         }).to_string());
         assert_eq!(link_cp.status, 200);
 
         let link_sp = handle_brc100_request(&svc, "POST", "/revealSpecificKeyLinkage", &headers, &json!({
-            "protocolID": [1, "demo"],
+            "protocolID": [1, "demo app"],
             "keyID": "k1",
             "counterparty": "anyone",
             "verifier": "anyone"
@@ -2069,6 +2260,220 @@ mod brc100_extended_tests {
         assert!(!svc
             .engine
             .holding_needs_check_for(&summary.account_id, summary.generation));
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brc100_conformance_linkage_privileged_and_preconsent_refusals() {
+        let _perm_lock = lock_pending_permissions_for_test();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-conf-{nanos}"));
+        let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        let (summary, _) = svc.create_vault("confuser", "password1234", "main").unwrap();
+        let headers = HashMap::from([("originator".into(), "conformance.localhost".into())]);
+
+        // 1. Privileged requests are refused and never answer with the everyday key.
+        let priv_resp = handle_brc100_request(
+            &svc,
+            "POST",
+            "/getPublicKey",
+            &headers,
+            &json!({
+                "protocolID": [0, "brc conformance"],
+                "keyID": "conformance-1",
+                "counterparty": "anyone",
+                "forSelf": true,
+                "privileged": true,
+                "privilegedReason": "Conformance check"
+            })
+            .to_string(),
+        );
+        assert_eq!(priv_resp.status, 403, "privileged should be refused: {}", priv_resp.body);
+        assert!(priv_resp.body.contains("PRIVILEGED_UNSUPPORTED"));
+
+        // 2. Specific key linkage decrypts with verifier's BRC-72 key to exact BRC-42 HMAC.
+        let peer_sk = handcash_primitives::keys::SecretKeyBytes::from_hex(&"b0".repeat(32)).unwrap();
+        let peer_pk = peer_sk.public_key_hex().unwrap();
+        let verifier_sk = handcash_primitives::keys::SecretKeyBytes::from_hex(&"c1".repeat(32)).unwrap();
+        let verifier_pk = verifier_sk.public_key_hex().unwrap();
+        let verifier_deriver = handcash_primitives::keys::KeyDeriver::new(verifier_sk);
+        let peer_deriver = handcash_primitives::keys::KeyDeriver::new(peer_sk);
+
+        let spec_resp = handle_brc100_request(
+            &svc,
+            "POST",
+            "/revealSpecificKeyLinkage",
+            &headers,
+            &json!({
+                "counterparty": peer_pk,
+                "verifier": verifier_pk,
+                "protocolID": [0, "brc conformance"],
+                "keyID": "conformance-1"
+            })
+            .to_string(),
+        );
+        assert_eq!(spec_resp.status, 200, "specific linkage failed: {}", spec_resp.body);
+        let spec_json: Value = serde_json::from_str(&spec_resp.body).unwrap();
+        assert_eq!(spec_json["prover"], summary.identity_key);
+        assert_eq!(spec_json["proofType"], 0);
+        let enc_spec: Vec<u8> = spec_json["encryptedLinkage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u8)
+            .collect();
+        let opened_spec = verifier_deriver
+            .decrypt(
+                (2, "specific linkage revelation 0 brc conformance"),
+                "conformance-1",
+                Counterparty::PublicKeyHex(summary.identity_key.clone()),
+                &enc_spec,
+            )
+            .unwrap();
+        let expected_spec = peer_deriver
+            .reveal_specific_secret(
+                (0, "brc conformance"),
+                "conformance-1",
+                Counterparty::PublicKeyHex(summary.identity_key.clone()),
+            )
+            .unwrap();
+        assert_eq!(opened_spec.as_slice(), &expected_spec);
+
+        // 3. Counterparty key linkage decrypts to the 33-byte compressed ECDH shared secret + 98-byte proof.
+        let cp_resp = handle_brc100_request(
+            &svc,
+            "POST",
+            "/revealCounterpartyKeyLinkage",
+            &headers,
+            &json!({
+                "counterparty": peer_pk,
+                "verifier": verifier_pk
+            })
+            .to_string(),
+        );
+        assert_eq!(cp_resp.status, 200, "counterparty linkage failed: {}", cp_resp.body);
+        let cp_json: Value = serde_json::from_str(&cp_resp.body).unwrap();
+        let rev_time = cp_json["revelationTime"].as_str().unwrap();
+        let enc_cp: Vec<u8> = cp_json["encryptedLinkage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u8)
+            .collect();
+        let opened_cp = verifier_deriver
+            .decrypt(
+                (2, "counterparty linkage revelation"),
+                rev_time,
+                Counterparty::PublicKeyHex(summary.identity_key.clone()),
+                &enc_cp,
+            )
+            .unwrap();
+        let expected_cp = peer_deriver
+            .reveal_counterparty_secret(Counterparty::PublicKeyHex(summary.identity_key.clone()))
+            .unwrap();
+        assert_eq!(opened_cp.as_slice(), &expected_cp);
+        let enc_proof: Vec<u8> = cp_json["encryptedLinkageProof"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u8)
+            .collect();
+        let opened_proof = verifier_deriver
+            .decrypt(
+                (2, "counterparty linkage revelation"),
+                rev_time,
+                Counterparty::PublicKeyHex(summary.identity_key.clone()),
+                &enc_proof,
+            )
+            .unwrap();
+        assert_eq!(opened_proof.len(), 98);
+
+        // 4. Connected app calling admin/p-scheme action is refused immediately without prompting.
+        let _ = svc.save_connected_app(crate::state::ConnectedAppRecord {
+            origin: "https://conformance.localhost".into(),
+            name: "conformance.localhost".into(),
+            connected_at: crate::state::now_ms(),
+            accept_incoming_funds: Some(true),
+            expires_at: None,
+        });
+        let admin_resp = super::handle_brc100_request(
+            &svc,
+            "POST",
+            "/createSignature",
+            &headers,
+            &json!({
+                "protocolID": [0, "admin conformance"],
+                "keyID": "conformance-1",
+                "counterparty": "self",
+                "data": [1, 2, 3]
+            })
+            .to_string(),
+        );
+        assert_eq!(admin_resp.status, 403);
+        assert!(admin_resp.body.contains("RESERVED_KEY_REFUSED"));
+        assert!(current_pending_permission().is_none());
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn purchase_market_listing_is_wired_and_origin_gated() {
+        let _perm_lock = lock_pending_permissions_for_test();
+        let dir = std::env::temp_dir().join(format!(
+            "hc-brc100-market-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        let _ = svc.create_vault("marketuser", "password1234", "main").unwrap();
+        let _ = svc.save_connected_app(crate::state::ConnectedAppRecord {
+            origin: "https://evil.example".into(),
+            name: "evil.example".into(),
+            connected_at: crate::state::now_ms(),
+            accept_incoming_funds: Some(true),
+            expires_at: None,
+        });
+        let _ = svc.save_connected_app(crate::state::ConnectedAppRecord {
+            origin: "https://market.handcash.io".into(),
+            name: "market.handcash.io".into(),
+            connected_at: crate::state::now_ms(),
+            accept_incoming_funds: Some(true),
+            expires_at: None,
+        });
+
+        // 1. Non-market origin is refused with 403 MARKET_ORIGIN_DENIED before prompting.
+        let evil_headers = HashMap::from([("origin".into(), "https://evil.example".into())]);
+        let denied = super::handle_brc100_request(
+            &svc,
+            "POST",
+            "/purchaseMarketListing",
+            &evil_headers,
+            "{}",
+        );
+        assert_eq!(denied.status, 403);
+        assert!(denied.body.contains("MARKET_ORIGIN_DENIED"));
+        assert!(!denied.body.contains("UNKNOWN_METHOD"));
+
+        // 2. Allowed market origin passes origin check and reaches listing validation (never UNKNOWN_METHOD).
+        let market_headers = HashMap::from([("origin".into(), "https://market.handcash.io".into())]);
+        let invalid = super::handle_brc100_request(
+            &svc,
+            "POST",
+            "/purchaseMarketListing",
+            &market_headers,
+            &json!({ "listing": { "priceSats": 10 } }).to_string(),
+        );
+        assert_eq!(invalid.status, 400);
+        assert!(invalid.body.contains("INVALID_MARKET_PRICE"));
+        assert!(!invalid.body.contains("UNKNOWN_METHOD"));
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);

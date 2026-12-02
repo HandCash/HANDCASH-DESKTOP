@@ -237,6 +237,11 @@ pub fn Dashboard(
             class: "dashboard",
             "data-aeon-scope": "dashboard",
             "data-aeon-state": "ready",
+            onclick: move |_| {
+                if open_menu.read().is_some() {
+                    open_menu.set(None);
+                }
+            },
 
             div { class: "dashboard-main",
                 // ── Wallet Hero Panel (`src/components/Dashboard.tsx` lines 751-869) ──

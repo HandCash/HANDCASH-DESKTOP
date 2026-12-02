@@ -74,7 +74,7 @@ jobs:
           npm run package:win
           VERSION="${{ steps.meta.outputs.version }}"
           DIR=release/win-x64/HandCash
-          for f in handcash-shell.exe handcash-page.js app/index.html HandCash.cmd; do
+          for f in handcash-aeon.exe HandCash.cmd; do
             test -f "$DIR/$f" || { echo "missing $DIR/$f" >&2; exit 1; }
           done
           test -f "release/HandCash-${VERSION}-x64-win.zip"

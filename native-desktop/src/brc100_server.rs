@@ -578,6 +578,22 @@ impl Brc100Bridge {
             let _ = write_http_response(stream, 200, "application/json", &cors, body.as_bytes());
             return;
         }
+        if req.method != "POST" {
+            let body = with_wallet_failure(
+                405,
+                &json!({
+                    "status": "error",
+                    "code": "METHOD_NOT_ALLOWED",
+                    "description": format!("HTTP {} is not allowed for {}; use POST.", req.method, req.path),
+                })
+                .to_string(),
+                &req.path,
+            );
+            let mut headers = cors;
+            headers.push(("Allow", "POST, OPTIONS"));
+            let _ = write_http_response(stream, 405, "application/json", &headers, body.as_bytes());
+            return;
+        }
 
         let reply = self.dispatch_brc100_request(&req);
         let final_body = with_wallet_failure(reply.status, &reply.body, &req.path);
@@ -1047,6 +1063,29 @@ mod tests {
         );
         assert!(ver.contains("200 OK"), "{ver}");
         assert!(ver.contains(r#""echoPath":"/getVersion""#), "{ver}");
+
+        // 3b. OPTIONS CORS preflight succeeds; non-POST BRC-100 verbs return 405 Method Not Allowed.
+        let preflight = raw_http_request(
+            http_addr,
+            "OPTIONS /getVersion HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(preflight.contains("200 OK"), "{preflight}");
+        assert!(preflight.contains("Access-Control-Allow-Origin: *"), "{preflight}");
+
+        let bad_get = raw_http_request(
+            http_addr,
+            "GET /getVersion HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(bad_get.contains("405 Method Not Allowed"), "{bad_get}");
+        assert!(bad_get.contains("Allow: POST, OPTIONS"), "{bad_get}");
+        assert!(bad_get.contains("METHOD_NOT_ALLOWED"), "{bad_get}");
+
+        let bad_put = raw_http_request(
+            http_addr,
+            "PUT /createAction HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        assert!(bad_put.contains("405 Method Not Allowed"), "{bad_put}");
+        assert!(bad_put.contains("METHOD_NOT_ALLOWED"), "{bad_put}");
 
         // 4. Device-peer refuses foreign browser Origin with 403 ORIGIN_REFUSED.
         let refused = raw_http_request(

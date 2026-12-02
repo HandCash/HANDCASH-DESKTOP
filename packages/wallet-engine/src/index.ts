@@ -21,6 +21,12 @@ export * from './storage/WalletStorageManager'
 export * from './storage/remoting/StorageClient'
 export * from './storage/portable/index'
 export * from './utility/ScriptTemplateBRC29'
+export {
+  registerArgon2idBackend,
+  unregisterArgon2idBackend,
+  readyArgon2idBackend,
+  type AsyncArgon2idBackend,
+} from './utility/Argon2idBackend'
 export * from './CWIStyleWalletManager'
 export * from './monitor/Monitor'
 export * from './monitor/tasks/WalletMonitorTask'

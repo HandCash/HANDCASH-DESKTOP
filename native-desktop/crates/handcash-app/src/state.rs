@@ -1456,7 +1456,7 @@ pub fn parse_brc38_readonly_snapshot(json: &str, chain: &str) -> Result<WalletSn
     }
 
     let mut txid_by_row_id: HashMap<i64, String> = HashMap::new();
-    let mut activity: Vec<ActivityRow> = Vec::new();
+    let mut activity = Vec::new();
     if let Some(rows) = tables.get("transactions").and_then(Value::as_array) {
         for (idx, row) in rows.iter().enumerate() {
             let row_id = row.get("transactionId").and_then(Value::as_i64).unwrap_or(0);
@@ -1489,11 +1489,14 @@ pub fn parse_brc38_readonly_snapshot(json: &str, chain: &str) -> Result<WalletSn
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let sort_ts_ms = row
-                .get("created_at")
-                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
-                .unwrap_or(idx as i64);
-            activity.push(ActivityRow {
+            let sort_ts_ms = handcash_storage::parse_timestamp_ms(
+                row.get("created_at")
+                    .or_else(|| row.get("createdAt"))
+                    .or_else(|| row.get("updated_at"))
+                    .or_else(|| row.get("updatedAt")),
+            )
+            .unwrap_or(0);
+            activity.push((idx, ActivityRow {
                 activity_id: format!("tx:{txid}"),
                 txid: Some(txid),
                 kind: "tx".into(),
@@ -1504,10 +1507,11 @@ pub fn parse_brc38_readonly_snapshot(json: &str, chain: &str) -> Result<WalletSn
                 counterparty: None,
                 app_origin: None,
                 sort_ts_ms,
-            });
+            }));
         }
     }
-    activity.sort_by_key(|a| std::cmp::Reverse(a.sort_ts_ms));
+    activity.sort_by_key(|(idx, a)| (std::cmp::Reverse(a.sort_ts_ms), std::cmp::Reverse(*idx)));
+    let mut activity: Vec<ActivityRow> = activity.into_iter().map(|(_, a)| a).collect();
     let activity_total = activity.len() as u64;
     activity.truncate(100);
 
@@ -1781,13 +1785,7 @@ impl AppServices {
         let brc100 = Brc100Bridge::new(user_data_dir.clone(), Arc::clone(&host_log));
         let brc39_archive = Brc39Archive::open(user_data_dir.join("brc39-archive"));
         let _ = brc39_archive.sweep_temps();
-        let platform = if cfg!(target_os = "windows") {
-            "win32"
-        } else if cfg!(target_os = "macos") {
-            "darwin"
-        } else {
-            "linux"
-        };
+        let platform = crate::platform::PLATFORM;
         let updater = ReleaseUpdater::new(Arc::clone(&durable), APP_VERSION, platform);
         let (patch_tx, _) = watch::channel(0u64);
         let (theme_tx, _) = watch::channel(read_resolved_theme());
@@ -5119,12 +5117,13 @@ impl AppServices {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let ts = entry
-                .get("at")
-                .or_else(|| entry.get("timestamp"))
-                .or_else(|| entry.get("createdAt"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
+            let ts = handcash_storage::parse_timestamp_ms(
+                entry
+                    .get("at")
+                    .or_else(|| entry.get("timestamp"))
+                    .or_else(|| entry.get("createdAt")),
+            )
+            .unwrap_or(0);
             let counterparty = entry
                 .get("friendLabel")
                 .or_else(|| entry.get("counterparty"))
@@ -5418,7 +5417,7 @@ impl AppServices {
                             row.kind = m.clone();
                         }
                     }
-                    if ts > 0 && row.sort_ts_ms == 0 {
+                    if ts > 0 && row.sort_ts_ms < MIN_VALID_EPOCH_MS {
                         row.sort_ts_ms = ts;
                     }
                     let target_id = row.activity_id.clone();
@@ -6301,8 +6300,8 @@ impl AppServices {
                         locking_script,
                         satoshis,
                     }],
-                    description,
-                    counterparty,
+                    description: description.clone(),
+                    counterparty: counterparty.clone(),
                     app_origin: None,
                     sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
                     broadcast: true,
@@ -6322,7 +6321,21 @@ impl AppServices {
         {
             self.persist_last_trusted_balance(&summary, bal.displayed_sats);
         }
-        self.notify_snapshot_changed();
+        let rejected = matches!(&res.broadcast_verdict, Some(handcash_net::BroadcastVerdict::ProvenRejected { .. }));
+        self.record_app_activity(
+            &summary,
+            serde_json::json!({
+                "id": format!("send:{}", res.txid),
+                "kind": "spent",
+                "method": "send",
+                "txid": res.txid,
+                "sats": satoshis as i64,
+                "status": if rejected { "failed" } else { "complete" },
+                "description": description,
+                "counterparty": counterparty,
+                "at": now_ms(),
+            }),
+        );
         match res.broadcast_verdict {
             Some(handcash_net::BroadcastVerdict::ProvenRejected { reason, .. }) => {
                 Err(format!("Broadcast rejected by miner: {reason}"))
@@ -6491,6 +6504,7 @@ impl AppServices {
         };
         let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
         crate::native_services::ensure_holding_fresh(self).await?;
+        let total_out_sats: u64 = outputs.iter().map(|o| o.satoshis).sum();
         let res = self
             .engine
             .send_bsv(
@@ -6498,9 +6512,9 @@ impl AppServices {
                     account_id,
                     generation,
                     outputs,
-                    description,
+                    description: description.clone(),
                     counterparty: None,
-                    app_origin,
+                    app_origin: app_origin.clone(),
                     sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
                     broadcast,
                     extra_inputs: Vec::new(),
@@ -6519,7 +6533,21 @@ impl AppServices {
         {
             self.persist_last_trusted_balance(&summary, bal.displayed_sats);
         }
-        self.notify_snapshot_changed();
+        let rejected = matches!(&res.broadcast_verdict, Some(handcash_net::BroadcastVerdict::ProvenRejected { .. }));
+        self.record_app_activity(
+            &summary,
+            serde_json::json!({
+                "id": format!("act:{}", res.txid),
+                "kind": "spent",
+                "method": "createAction",
+                "origin": app_origin,
+                "txid": res.txid,
+                "sats": total_out_sats as i64,
+                "status": if rejected { "failed" } else { "complete" },
+                "description": description,
+                "at": now_ms(),
+            }),
+        );
         if let Some(handcash_net::BroadcastVerdict::ProvenRejected { reason, .. }) =
             &res.broadcast_verdict
         {
@@ -6792,6 +6820,44 @@ impl AppServices {
             .brc39_archive
             .write_snapshot(&summary.identity_key, &b64, Some(now_ms() as u64));
         Ok(bytes)
+    }
+
+    /// Append or update a durable appActivity entry for `summary` and wake live UI listeners.
+    pub fn record_app_activity(&self, summary: &SessionSummary, mut entry: Value) {
+        let scoped = format!(
+            "{APP_ACTIVITY_STORAGE_KEY}:{}:{}",
+            summary.chain, summary.identity_key
+        );
+        let now = now_ms();
+        if let Some(obj) = entry.as_object_mut() {
+            if obj.get("at").is_none() {
+                obj.insert("at".into(), Value::from(now));
+            }
+            if obj.get("id").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty() {
+                obj.insert("id".into(), Value::from(format!("act-{now}")));
+            }
+        }
+        let entry_id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let mut list: Vec<Value> = self
+            .durable
+            .get(&scoped)
+            .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
+            .unwrap_or_default();
+        if !entry_id.is_empty() {
+            list.retain(|e| e.get("id").and_then(Value::as_str) != Some(entry_id.as_str()));
+        }
+        list.insert(0, entry);
+        if list.len() > 500 {
+            list.truncate(500);
+        }
+        if let Ok(serialized) = serde_json::to_string(&list) {
+            let _ = self.durable.set(&scoped, &serialized, false);
+        }
+        self.notify_snapshot_changed();
     }
 
     /// Decrypt and merge a `.brc39` (or plain `.json` BRC-38) backup into the active account's SQLite WAL store.
@@ -7335,13 +7401,7 @@ impl AppServices {
     }
 
     pub fn local_device_label() -> &'static str {
-        if cfg!(target_os = "macos") {
-            "This Mac"
-        } else if cfg!(target_os = "windows") {
-            "This Windows PC"
-        } else {
-            "This Linux PC"
-        }
+        crate::platform::local_device_label()
     }
 
     pub fn list_peer_devices(&self) -> Vec<DeviceWalletRow> {
@@ -7360,18 +7420,8 @@ impl AppServices {
     pub fn build_local_pair_qr_json(&self) -> Option<String> {
         let sum = self.current_session_summary()?;
         let device_id = self.get_or_create_device_id();
-        let platform = if cfg!(target_os = "macos") {
-            "darwin"
-        } else if cfg!(target_os = "windows") {
-            "win32"
-        } else {
-            "linux"
-        };
-        let label = match platform {
-            "darwin" => "Mac",
-            "win32" => "Windows PC",
-            _ => "Linux PC",
-        };
+        let platform = crate::platform::PLATFORM;
+        let label = crate::platform::short_device_label();
         let bridge = self.brc100.status_snapshot();
         let peer_base_url = bridge
             .get("devicePeerLanUrls")
@@ -9485,9 +9535,7 @@ pub fn load_builtin_chart_apps() -> Vec<BuiltinChartApp> {
 }
 
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
-    let mut cb = arboard::Clipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?;
-    cb.set_text(text.to_string())
-        .map_err(|e| format!("Failed to copy: {e}"))
+    crate::platform::copy_to_clipboard(text)
 }
 
 pub fn render_qr_svg(data: &str) -> String {
@@ -9517,7 +9565,7 @@ pub fn truncate_mid(s: &str, keep: usize) -> String {
 }
 
 pub fn open_external_url(url: &str) -> Result<(), String> {
-    open::that(url).map_err(|e| format!("Could not open browser: {e}"))
+    crate::platform::open_external_url(url)
 }
 
 pub fn now_ms() -> i64 {
@@ -9527,11 +9575,22 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+const MIN_VALID_EPOCH_MS: i64 = 946_684_800_000; // 2000-01-01T00:00:00Z
+
 pub fn format_relative_time(ts_ms: i64, now: i64) -> String {
     if ts_ms <= 0 {
         return "—".into();
     }
-    let diff_secs = (now - ts_ms).max(0) / 1000;
+    // Normalize Unix seconds (e.g. 1_700_000_000) to milliseconds; reject pre-2000 / epoch-0 garbage.
+    let normalized_ms = if (1_000_000_000..100_000_000_000).contains(&ts_ms) {
+        ts_ms.saturating_mul(1000)
+    } else {
+        ts_ms
+    };
+    if normalized_ms < MIN_VALID_EPOCH_MS {
+        return "—".into();
+    }
+    let diff_secs = (now - normalized_ms).max(0) / 1000;
     if diff_secs < 45 {
         "Just now".into()
     } else if diff_secs < 3600 {
@@ -9540,8 +9599,10 @@ pub fn format_relative_time(ts_ms: i64, now: i64) -> String {
         format!("{}h ago", diff_secs / 3600)
     } else if diff_secs < 86_400 * 30 {
         format!("{}d ago", diff_secs / 86_400)
-    } else {
+    } else if diff_secs < 86_400 * 365 {
         format!("{}mo ago", (diff_secs / (86_400 * 30)).max(1))
+    } else {
+        format!("{}y ago", (diff_secs / (86_400 * 365)).max(1))
     }
 }
 
@@ -9593,6 +9654,25 @@ mod tests {
         assert_eq!(coin_spendable_units(raw), 299_439 + 100 + 40);
         assert_eq!(coin_spendable_units("not json"), 0);
         assert_eq!(coin_spendable_units(r#"{"coins":{},"payments":{}}"#), 0);
+    }
+
+    #[test]
+    fn format_relative_time_handles_seconds_epoch_zero_and_years() {
+        let now = 1_796_243_300_000i64; // 2026-12-02 in ms
+        assert_eq!(format_relative_time(0, now), "—");
+        assert_eq!(format_relative_time(-5, now), "—");
+        // Synthetic idx fallback (1, 2, 3...) or near-epoch-0 must never print 640+mo ago.
+        assert_eq!(format_relative_time(1, now), "—");
+        assert_eq!(format_relative_time(42, now), "—");
+        // Unix seconds (e.g. 10 minutes ago in seconds) must normalize to ms.
+        let ten_min_ago_secs = (now / 1000) - 600;
+        assert_eq!(format_relative_time(ten_min_ago_secs, now), "10m ago");
+        // Normal ms timestamps.
+        assert_eq!(format_relative_time(now - 20_000, now), "Just now");
+        assert_eq!(format_relative_time(now - 3_600_000 * 3, now), "3h ago");
+        assert_eq!(format_relative_time(now - 86_400_000 * 5, now), "5d ago");
+        assert_eq!(format_relative_time(now - 86_400_000 * 65, now), "2mo ago");
+        assert_eq!(format_relative_time(now - 86_400_000 * 400, now), "1y ago");
     }
 
     #[test]
