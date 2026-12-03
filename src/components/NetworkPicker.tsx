@@ -3,6 +3,9 @@ import { Select } from '@aeon-ui/react'
 import { stateToAttr } from '@aeon-ui/core'
 import { TickerCoinMark } from './TickerCoinSelector'
 import { DeferredImage } from './DeferredImage'
+import { SplTokenMark } from './icons'
+import { useHeldSplTokens } from '../features/heldCoins'
+import { splAssetId } from '../wallet/solana'
 import { isStableMarketCoin, type MarketCoin } from '../wallet/bsvMarket'
 import { COIN_CHAINS, COIN_INFO } from '../wallet/coins/coinChains'
 import { useShownCoinChains, useShownMarketCoins } from '../features/acceptedCoins'
@@ -33,24 +36,34 @@ export const NETWORK_OPTIONS: readonly AssetOption[] = [
 
 const BSV_NETWORK_ONLY: readonly AssetOption[] = NETWORK_OPTIONS.slice(0, 1)
 
-/** Bitcoin SV, then the other coins the wallet accepts (UTXO coins + Arc USD). */
+/** Bitcoin SV, then the other coins the wallet accepts (UTXO coins, Arc USD, SOL, and held SPL tokens as peer coins). */
 export function useNetworkOptions(): readonly AssetOption[] {
   const chains = useShownCoinChains()
   const markets = useShownMarketCoins()
+  const splTokens = useHeldSplTokens()
   return useMemo(() => {
-    if (chains.length === 0) return BSV_NETWORK_ONLY
-    const stables = markets.filter(isStableMarketCoin)
-    if (stables.length === 0) return NETWORK_OPTIONS
-    return [
-      ...NETWORK_OPTIONS,
-      ...stables.map((coin) => ({
+    const base: AssetOption[] = chains.length === 0 ? [...BSV_NETWORK_ONLY] : [...NETWORK_OPTIONS]
+    const extras = markets.filter((c) => isStableMarketCoin(c) || c === 'sol')
+    for (const coin of extras) {
+      base.push({
         value: coin,
         name: TICKER_COINS[coin].name,
         sym: TICKER_COINS[coin].sym,
         mark: <TickerCoinMark coin={coin} size={MARK_SIZE} />,
-      })),
-    ]
-  }, [chains, markets])
+      })
+    }
+    if (markets.includes('sol')) {
+      for (const token of splTokens) {
+        base.push({
+          value: splAssetId(token.mint),
+          name: token.name,
+          sym: token.symbol,
+          mark: <SplTokenMark symbol={token.symbol} accent={token.accent} size={MARK_SIZE} />,
+        })
+      }
+    }
+    return base
+  }, [chains, markets, splTokens])
 }
 
 /** A coin from the market swap catalog, by its own icon or its ticker's initial. */
@@ -140,7 +153,9 @@ type CoinSelectProps = {
 
 /** A dropdown of every chain by logo, name and ticker; BSV first. */
 export function CoinSelect({ value, onChange, labelledBy, disabled, detail, unavailable, anchorRef }: CoinSelectProps) {
-  const options = useNetworkOptions().map((o) => ({
+  const options = useNetworkOptions()
+    .filter((o) => !o.value.startsWith('spl:'))
+    .map((o) => ({
     ...o,
     detail: detail?.(o.value as MarketCoin),
     disabled: unavailable?.(o.value as MarketCoin) ?? false,

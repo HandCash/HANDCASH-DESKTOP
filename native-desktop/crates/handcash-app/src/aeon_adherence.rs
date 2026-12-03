@@ -134,6 +134,11 @@ fn migrated_panels_bind_to_handcash_machines_and_aeon_dioxus() {
         mod_src.contains("use_aeon_machine::<AppMachine>()"),
         "ui/mod.rs must drive App from handcash_machines::app::AppMachine"
     );
+    let support_src = std::fs::read_to_string(dir.join("support.rs")).expect("read support.rs");
+    assert!(
+        support_src.contains("use_aeon_machine::<SupportAssistantMachine>()"),
+        "ui/support.rs must drive SupportAssistantPanel from SupportAssistantMachine"
+    );
     assert!(
         mod_src.contains("use_aeon_machine_with::<WalletStatusMachine>"),
         "ui/mod.rs must drive wallet status from WalletStatusMachine"

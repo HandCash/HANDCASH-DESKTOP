@@ -320,7 +320,13 @@ pub fn ProfileAvatar(
 ) -> Element {
     let image = image_url.filter(|u| !u.trim().is_empty());
     let key = identity_key.filter(|k| !k.trim().is_empty());
-    let state = if image.is_some() {
+    #[cfg(feature = "aeon")]
+    let aeon_pixels = crate::ui::artwork::use_avatar_pixels(image.clone(), 96);
+    #[cfg(feature = "aeon")]
+    let has_ready_image = image.is_some() && aeon_pixels.is_some();
+    #[cfg(not(feature = "aeon"))]
+    let has_ready_image = image.is_some();
+    let state = if has_ready_image {
         "image"
     } else if key.is_some() {
         "identicon"
@@ -335,8 +341,28 @@ pub fn ProfileAvatar(
         .unwrap_or_else(|| "?".into());
     rsx! {
         span { class: "profile-avatar", "data-aeon-part": "avatar", "data-aeon-state": "{state}",
-            if let Some(src) = image {
-                img { src: "{src}", alt: "", draggable: "false" }
+            if has_ready_image {
+                if let Some(src) = image {
+                    {
+                        #[cfg(feature = "aeon")]
+                        {
+                            rsx! {
+                                img {
+                                    src: "{src}",
+                                    "aeon-image": aeon_pixels,
+                                    alt: "",
+                                    draggable: "false",
+                                }
+                            }
+                        }
+                        #[cfg(not(feature = "aeon"))]
+                        {
+                            rsx! {
+                                img { src: "{src}", alt: "", draggable: "false" }
+                            }
+                        }
+                    }
+                }
             } else if let Some(k) = key {
                 ProfileIdenticon { id: k, size: 32 }
             } else {
@@ -354,7 +380,13 @@ pub fn PeerAvatar(
     #[props(default)] image_url: Option<String>,
 ) -> Element {
     let image = image_url.filter(|u| !u.trim().is_empty());
-    let state = if image.is_some() { "image" } else { "initial" };
+    #[cfg(feature = "aeon")]
+    let aeon_pixels = crate::ui::artwork::use_avatar_pixels(image.clone(), 96);
+    #[cfg(feature = "aeon")]
+    let has_ready_image = image.is_some() && aeon_pixels.is_some();
+    #[cfg(not(feature = "aeon"))]
+    let has_ready_image = image.is_some();
+    let state = if has_ready_image { "image" } else { "initial" };
     let initial = label
         .trim()
         .chars()
@@ -367,8 +399,29 @@ pub fn PeerAvatar(
             "data-aeon-part": "peer-avatar",
             "data-aeon-state": "{state}",
             aria_hidden: true,
-            if let Some(src) = image {
-                img { class: "peer-avatar-image", src: "{src}", alt: "", draggable: "false" }
+            if has_ready_image {
+                if let Some(src) = image {
+                    {
+                        #[cfg(feature = "aeon")]
+                        {
+                            rsx! {
+                                img {
+                                    class: "peer-avatar-image",
+                                    src: "{src}",
+                                    "aeon-image": aeon_pixels,
+                                    alt: "",
+                                    draggable: "false",
+                                }
+                            }
+                        }
+                        #[cfg(not(feature = "aeon"))]
+                        {
+                            rsx! {
+                                img { class: "peer-avatar-image", src: "{src}", alt: "", draggable: "false" }
+                            }
+                        }
+                    }
+                }
             } else {
                 "{initial}"
             }
@@ -1347,6 +1400,7 @@ pub fn SettingsSection(
     #[props(into, default)] part: Option<String>,
     #[props(into, default)] group_key: Option<String>,
     #[props(into, default)] class: Option<String>,
+    #[props(into, default)] style: Option<String>,
     children: Element,
 ) -> Element {
     let cls = match class {
@@ -1357,6 +1411,7 @@ pub fn SettingsSection(
     rsx! {
         section {
             class: "{cls}",
+            style: style.as_deref(),
             "data-aeon-part": part,
             "data-settings-group": "{group}",
             h3 { class: "settings-group-title", "{title}" }

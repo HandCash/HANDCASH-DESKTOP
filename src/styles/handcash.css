@@ -98,11 +98,11 @@
 
   /* Recessed surfaces. Were literal rgba(0,0,0,x) everywhere, which is invisible
      on a white sheet — inset must darken on black and on paper alike. */
-  --hc-sunken-soft: rgba(0, 0, 0, 0.22);
-  --hc-sunken: rgba(0, 0, 0, 0.28);
-  --hc-sunken-strong: rgba(0, 0, 0, 0.38);
+  --hc-sunken-soft: color-mix(in oklab, var(--hc-text) 3%, var(--hc-surface));
+  --hc-sunken: color-mix(in oklab, var(--hc-text) 5%, var(--hc-surface));
+  --hc-sunken-strong: color-mix(in oklab, var(--hc-text) 8%, var(--hc-surface));
   --hc-field: #080808;
-  --hc-hover: rgba(255, 255, 255, 0.04);
+  --hc-hover: color-mix(in oklab, var(--hc-text) 6%, transparent);
   --hc-deep: #000000;
 
   /* Status inks. These were literal pastels tuned for black; as *text* they
@@ -128,11 +128,13 @@
   --coin-doge: #c2a633;
   /* Arc USD is a USDC dollar: USDC blue. */
   --coin-arc-usd: #2775ca;
+  --coin-sol: #9945ff;
   --coin-ltc-mark: #345d9d;
   --coin-bch-mark: #0ac18e;
   --coin-btc-mark: #f7931a;
   --coin-doge-mark: #c2a633;
   --coin-arc-usd-mark: #2775ca;
+  --coin-sol-mark: #9945ff;
 }
 
 /* White sheet — keep hsl(var(--*)) paths in lockstep with HANDCASH_LIGHT_PALETTE.
@@ -182,18 +184,18 @@ html[data-aeon-mode='light'] {
     var(--hc-bg);
   --hc-shadow: 0 16px 36px -14px rgba(20, 24, 20, 0.1);
 
-  --hc-sunken-soft: rgba(20, 24, 20, 0.025);
-  --hc-sunken: rgba(20, 24, 20, 0.035);
-  --hc-sunken-strong: rgba(20, 24, 20, 0.055);
+  --hc-sunken-soft: color-mix(in oklab, var(--hc-text) 2.5%, transparent);
+  --hc-sunken: color-mix(in oklab, var(--hc-text) 4%, transparent);
+  --hc-sunken-strong: color-mix(in oklab, var(--hc-text) 6.5%, transparent);
   --hc-field: #ffffff;
-  --hc-hover: rgba(20, 24, 20, 0.035);
+  --hc-hover: color-mix(in oklab, var(--hc-text) 5%, transparent);
   --hc-deep: #ffffff;
 
   /* Currency figures on paper — very dark HandCash green (not mid #0c8f3e). */
   --hc-accent-deep: #0a3d22;
   --hc-accent: var(--hc-accent-deep);
   --hc-accent-2: var(--hc-accent-deep);
-  --hc-accent-dim: color-mix(in srgb, var(--hc-accent-deep) 14%, transparent);
+  --hc-accent-dim: color-mix(in oklab, var(--hc-accent-deep) 14%, transparent);
   --hc-accent-ink: #ffffff;
 
   --hc-success: var(--hc-accent-deep);
@@ -215,6 +217,7 @@ html[data-aeon-mode='light'] {
   --coin-btc: #cf7507;
   --coin-doge: #a28a2b;
   --coin-arc-usd: #2775ca;
+  --coin-sol: #9945ff;
 }
 
 * {
@@ -283,12 +286,11 @@ body {
   box-shadow: 0 0 20px -6px hsl(var(--primary) / 0.45);
 }
 
-/* The mark is a transparent-background glyph. On paper, black the ink
-   (handcash.io light); on dark, keep neon green on the black plate. */
+/* The mark is a transparent-background glyph. On paper, keep HandCash green
+   without blacking it out; on dark, keep neon green on the black plate. */
 html[data-aeon-mode='light'] .brand-logo-mark {
   background: transparent;
   box-shadow: none;
-  filter: brightness(0);
 }
 
 .brand-mark {
@@ -2978,12 +2980,14 @@ button.wallet-detail-value.is-copied {
 /* Dialog/Prompt shell + titles: Aeon consumer-shell.css. Product z-index / width only. */
 .permission-backdrop {
   z-index: 1100;
-  background: rgba(0, 0, 0, 0.82);
+  background: rgba(0, 0, 0, 0.78);
+  backdrop-filter: blur(8px);
 }
 
 html[data-aeon-mode='light'] .modal-backdrop,
 html[data-aeon-mode='light'] .permission-backdrop {
-  background: rgba(20, 24, 20, 0.45);
+  background: rgba(20, 24, 20, 0.42);
+  backdrop-filter: blur(8px);
 }
 
 /* Locked-wallet fallback — center like Aeon dialog positioner (above titlebar). */
@@ -5348,12 +5352,25 @@ html[data-aeon-mode='light'] .wallet-account-option:hover {
   --hc-unselected-plate: #16161b;
   --hc-unselected-plate-hover: #202027;
   --hc-unselected-ink: #8c8c96;
+  --hc-nav-selected-ink: #fafafa;
+}
+
+html[data-aeon-mode='light'] {
+  --hc-select-3d-bg: #e6eae7;
+  --hc-select-3d: linear-gradient(180deg, #f2f5f3 0%, #e9edea 47%, #dfe4e0 53%, #e6eae7 100%);
+  --hc-select-3d-shadow: 0 1px 2px rgba(20, 24, 20, 0.12);
+  --hc-select-3d-top: #ffffff;
+  --hc-select-3d-bottom: #cfd6d1;
+  --hc-unselected-plate: #ffffff;
+  --hc-unselected-plate-hover: #f3f6f4;
+  --hc-unselected-ink: #4a524c;
+  --hc-nav-selected-ink: #141814;
 }
 
 .wallet-nav-tab.is-active,
 .wallet-nav-tab[aria-selected='true'],
 .wallet-nav-tab[data-selected] {
-  color: #fafafa;
+  color: var(--hc-nav-selected-ink, #fafafa);
   background: transparent;
   box-shadow: none;
 }
@@ -7181,16 +7198,16 @@ html:is(.platform-mobile, .layout-compact)
 .history-row {
   display: grid;
   grid-template-columns: 36px minmax(0, 1fr) auto;
-  gap: 10px;
+  gap: var(--hc-space-3);
   align-items: center;
   align-self: start;
-  /* Marks hang 4px off the 36px thumb — keep them inside the row so
-     overflow:auto on the list cannot cover a subscript. */
-  padding: 8px 8px 12px 12px;
+  /* Marks hang 4px off the 36px thumb — keep >= 4px clearance on every side so
+     overflow:auto on the list cannot clip a subscript. */
+  padding: var(--hc-space-2) var(--hc-space-3);
   border-radius: var(--hc-radius);
   transition:
-    background-color 280ms ease,
-    opacity 280ms ease;
+    background-color var(--aeon-duration-fast, 160ms) var(--aeon-ease-out, ease),
+    opacity var(--aeon-duration-normal, 220ms) var(--aeon-ease-out, ease);
 }
 
 .history-title,
@@ -7223,6 +7240,13 @@ button.history-row-btn {
 
 .history-row:hover {
   background: var(--hc-hover);
+}
+
+.history-row:focus-visible,
+a.history-row-link:focus-visible,
+button.history-row-btn:focus-visible {
+  outline: 2px solid color-mix(in oklab, var(--hc-accent) 65%, transparent);
+  outline-offset: -2px;
 }
 
 a.history-row-link:hover .history-tx-hint {
@@ -7431,7 +7455,7 @@ a.history-row-link:hover .history-tx-hint {
 
 .history-row.is-failed .history-title,
 .history-row.is-failed .history-amount {
-  color: #c44747;
+  color: var(--hc-fail);
 }
 
 .history-row.is-failed .history-when {
@@ -8970,15 +8994,16 @@ html[data-aeon-mode='light']
 
 .nav-child-panel.payment-details {
   overflow: auto;
-  padding: 4px 8px 16px 10px;
+  padding: var(--hc-space-2) var(--hc-space-3) var(--hc-space-4);
 }
 
 .payment-details-hero {
   display: flex;
   align-items: flex-start;
-  gap: 12px;
-  margin-bottom: 12px;
-  padding: 10px 4px 8px 8px;
+  gap: var(--hc-space-3);
+  margin-bottom: var(--hc-space-3);
+  /* Preserves >= 4px corner-mark clearance around the 36px thumb. */
+  padding: var(--hc-space-2);
   overflow: visible;
 }
 
@@ -9042,14 +9067,24 @@ html[data-aeon-mode='light']
   text-decoration: underline;
 }
 
+.payment-details-woc:focus-visible {
+  outline: 2px solid color-mix(in oklab, var(--hc-accent) 65%, transparent);
+  outline-offset: 2px;
+  border-radius: var(--hc-radius-sm);
+}
+
 .payment-details-hero .history-when {
   margin: 0;
 }
 
 .payment-details-amount {
   display: grid;
-  gap: 4px;
-  margin-bottom: 16px;
+  gap: var(--hc-space-1);
+  margin-bottom: var(--hc-space-4);
+  padding: var(--hc-space-3) var(--hc-space-4);
+  border: 1px solid color-mix(in oklab, var(--hc-border) 80%, transparent);
+  border-radius: var(--hc-radius);
+  background: var(--hc-sunken-soft);
 }
 
 .payment-details-amount strong {
@@ -9067,8 +9102,12 @@ html[data-aeon-mode='light']
 .payment-details-meta {
   display: grid;
   grid-template-columns: 72px minmax(0, 1fr);
-  gap: 8px 12px;
-  margin: 0 0 16px;
+  gap: var(--hc-space-2) var(--hc-space-3);
+  margin: 0 0 var(--hc-space-4);
+  padding: var(--hc-space-3) var(--hc-space-4);
+  border: 1px solid color-mix(in oklab, var(--hc-border) 70%, transparent);
+  border-radius: var(--hc-radius);
+  background: var(--hc-sunken-soft);
 }
 
 .payment-details-meta dt {
@@ -9087,11 +9126,14 @@ html[data-aeon-mode='light']
 
 .payment-attempt-actions {
   display: grid;
-  gap: 9px;
-  padding: 14px;
-  border: 1px solid rgb(255 184 77 / 32%);
+  gap: var(--hc-space-2);
+  padding: var(--hc-space-3) var(--hc-space-4);
+  border: 1px solid color-mix(in oklab, var(--hc-warn) 34%, transparent);
   border-radius: var(--hc-radius);
-  background: rgb(255 184 77 / 8%);
+  background: color-mix(in oklab, var(--hc-warn) 9%, transparent);
+  transition:
+    border-color var(--aeon-duration-fast, 160ms) var(--aeon-ease-out, ease),
+    background-color var(--aeon-duration-fast, 160ms) var(--aeon-ease-out, ease);
 }
 
 /* A peer-published transfer is a normal outcome, not a warning to act on. */
@@ -9119,8 +9161,8 @@ html[data-aeon-mode='light']
 .payment-attempt-buttons {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 2px;
+  gap: var(--hc-space-2);
+  margin-top: var(--hc-space-1);
 }
 
 .app-details-inline .app-details-head h3 {
@@ -13605,6 +13647,40 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
   fill: var(--coin-arc-usd-mark);
 }
 
+[data-chain-mark='sol'] .chain-mark-disc {
+  fill: var(--coin-sol-mark);
+}
+
+.spl-token-mark {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.spl-token-mark__disc {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  color: #fff;
+  letter-spacing: -0.02em;
+  line-height: 1;
+}
+
+.spl-token-mark__badge {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  border-radius: 50%;
+  display: inline-flex;
+  box-shadow: 0 0 0 1.5px var(--hc-surface, #0c0c0c);
+}
+
 [data-chain-mark] .chain-mark-glyph {
   fill: #fff;
 }
@@ -13638,6 +13714,11 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
 [data-chain='arc-usd'],
 [data-coin='arc-usd'] {
   --coin-color: var(--coin-arc-usd);
+}
+
+[data-chain='sol'],
+[data-coin='sol'] {
+  --coin-color: var(--coin-sol);
 }
 
 /* Coin deposit progress: one mark per confirmation, filled only for counts this wallet's own header chain made. */
@@ -20534,15 +20615,32 @@ html[data-aeon-mode='light'] .wallet-hero .wallet-nav-actions-pill .wallet-balan
   opacity: 1;
 }
 
-/* Fiat menu: flag in the trigger; dropdown reuses the wallet-account dropdown chrome. */
+/* Fiat menu: circular flag PNG in the balance pill trigger; dropdown reuses wallet-account chrome. */
 .fiat-currency-menu {
   position: relative;
 }
+.fiat-currency-trigger {
+  gap: 8px;
+  padding: 0 12px 0 8px;
+}
+[data-aeon-scope='wallet-hero'][data-aeon-shell='compact'] .fiat-currency-trigger {
+  gap: 6px;
+  padding: 0 10px 0 7px;
+}
 .fiat-currency-trigger .fiat-currency-flag {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: 0 0 auto;
-  font-size: 1.1rem;
-  line-height: 1;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  overflow: hidden;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--hc-text) 14%, transparent);
+}
+[data-aeon-scope='wallet-hero'][data-aeon-shell='compact'] .fiat-currency-trigger .fiat-currency-flag {
+  width: 18px;
+  height: 18px;
 }
 .wallet-account-dropdown.fiat-currency-menu-dropdown {
   left: 0;
@@ -20556,9 +20654,28 @@ html[data-aeon-mode='light'] .wallet-hero .wallet-nav-actions-pill .wallet-balan
   gap: 10px;
   min-width: 0;
 }
-.fiat-currency-option-flag {
-  font-size: 1.4rem;
-  line-height: 1;
+.fiat-currency-option-flag,
+.settings-fiat-flag,
+.onboard-fiat-flag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  overflow: hidden;
+}
+.settings-fiat-trigger .settings-fiat-flag {
+  width: 20px;
+  height: 20px;
+}
+.fiat-flag-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
 }
 .wallet-hero:has(.fiat-currency-menu-dropdown) .wallet-hero-main {
   pointer-events: none;

@@ -115,6 +115,217 @@ pub fn bnt_basket(kind: BntKind, mode: BntMode) -> &'static str {
     }
 }
 
+/// 1:1 with `rowTags` in `src/wallet/bnt/wallet.ts`.
+pub fn bnt_row_tags(
+    asset_id: &str,
+    fields: &BntDeployFields,
+    form: &str,
+    amount: u64,
+) -> Vec<String> {
+    let is_ipt = fields.mode == BntMode::Countersign;
+    let basket = bnt_basket(fields.kind, fields.mode);
+    let mut tags = vec![
+        if is_ipt { "ipt".to_string() } else { "bnt".to_string() },
+        format!("{basket}:{asset_id}"),
+        if form == "authority" {
+            if is_ipt { "ipt-authority".to_string() } else { "bnt-authority".to_string() }
+        } else {
+            format!("amt:{amount}")
+        },
+    ];
+    if let Some(ref sym) = fields.sym {
+        let s = sym.trim();
+        if !s.is_empty() {
+            tags.push(format!("sym:{s}"));
+        }
+    }
+    if let Some(ref name) = fields.name {
+        let n = name.trim();
+        if !n.is_empty() {
+            tags.push(format!("name:{n}"));
+        }
+    }
+    if let Some(ref col) = fields.col {
+        let c = col.trim();
+        if !c.is_empty() {
+            tags.push(format!("collection:{c}"));
+        }
+    }
+    if let Some(creator) = fields.iss.first() {
+        tags.push(format!("creator:{creator}"));
+    }
+    tags
+}
+
+/// 1:1 with `rowInstructions` in `src/wallet/bnt/wallet.ts`.
+pub fn bnt_row_custom_instructions(
+    asset_id: Option<&str>,
+    fields: &BntDeployFields,
+    form: &str,
+    amount: u64,
+    derivation_prefix: &str,
+    derivation_suffix: &str,
+    sender_identity_key: &str,
+) -> String {
+    let mut obj = json!({
+        "kind": fields.kind.as_str(),
+        "mode": fields.mode.as_str(),
+        "form": form,
+        "amt": amount.to_string(),
+        "derivationPrefix": derivation_prefix,
+        "derivationSuffix": derivation_suffix,
+        "senderIdentityKey": sender_identity_key,
+    });
+    if let Some(id) = asset_id {
+        obj["asset"] = Value::String(id.to_string());
+    }
+    if let Some(ref sym) = fields.sym {
+        obj["sym"] = Value::String(sym.clone());
+    }
+    if let Some(dec) = fields.dec {
+        obj["dec"] = Value::from(dec);
+    }
+    if let Some(ref name) = fields.name {
+        obj["name"] = Value::String(name.clone());
+    }
+    if let Some(ref col) = fields.col {
+        obj["col"] = Value::String(col.clone());
+    }
+    obj.to_string()
+}
+
+fn bnt_utxo_derivation_json(
+    asset_id: Option<&str>,
+    fields: &BntDeployFields,
+    form: &str,
+    amount: u64,
+    derivation_prefix: &str,
+    derivation_suffix: &str,
+    sender_identity_key: &str,
+    output_description: &str,
+) -> String {
+    let ci = bnt_row_custom_instructions(
+        asset_id,
+        fields,
+        form,
+        amount,
+        derivation_prefix,
+        derivation_suffix,
+        sender_identity_key,
+    );
+    let tags = bnt_row_tags(asset_id.unwrap_or("deploy"), fields, form, amount);
+    let mut obj = json!({
+        "p": if fields.mode == BntMode::Countersign { "ipt" } else { "bnt" },
+        "op": form,
+        "kind": fields.kind.as_str(),
+        "mode": fields.mode.as_str(),
+        "amt": amount.to_string(),
+        "tags": tags,
+        "customInstructions": ci,
+        "outputDescription": output_description,
+        "derivationPrefix": derivation_prefix,
+        "derivationSuffix": derivation_suffix,
+        "senderIdentityKey": sender_identity_key,
+    });
+    if let Some(id) = asset_id {
+        obj["id"] = Value::String(id.to_string());
+        obj["tokenId"] = Value::String(id.to_string());
+    }
+    if let Some(ref sym) = fields.sym {
+        obj["sym"] = Value::String(sym.clone());
+    }
+    if let Some(dec) = fields.dec {
+        obj["dec"] = Value::from(dec);
+    }
+    if let Some(ref name) = fields.name {
+        obj["name"] = Value::String(name.clone());
+    }
+    obj.to_string()
+}
+
+#[derive(Debug, Clone)]
+pub struct BntBasketOutput {
+    pub outpoint: String,
+    pub satoshis: u64,
+    pub locking_script_hex: String,
+    pub tags: Vec<String>,
+    pub custom_instructions: String,
+    pub output_description: String,
+}
+
+/// Return all unspent BNT/IPT ledger rows matching `basket` formatted for BRC-100 `listOutputs`.
+pub fn list_bnt_outputs_for_basket(
+    services: &AppServices,
+    summary: &SessionSummary,
+    basket: &str,
+) -> Vec<BntBasketOutput> {
+    let ledger = load_ledger(services, summary);
+    let mut out = Vec::new();
+    for row in &ledger.rows {
+        if row.spent || row.basket != basket {
+            continue;
+        }
+        let Some(deploy) = ledger.deploys.iter().find(|d| d.asset_id == row.asset_id) else {
+            continue;
+        };
+        let tags = bnt_row_tags(&row.asset_id, &deploy.fields, &row.form, row.amount);
+        let ci = bnt_row_custom_instructions(
+            Some(&row.asset_id),
+            &deploy.fields,
+            &row.form,
+            row.amount,
+            &row.derivation_prefix,
+            &row.derivation_suffix,
+            &summary.identity_key,
+        );
+        let desc = format!(
+            "{} {} {}",
+            if deploy.fields.mode == BntMode::Countersign { "IPT" } else { "BNT" },
+            deploy.fields.kind.as_str(),
+            row.form
+        );
+        out.push(BntBasketOutput {
+            outpoint: row.outpoint.clone(),
+            satoshis: 1,
+            locking_script_hex: row.locking_script_hex.clone(),
+            tags,
+            custom_instructions: ci,
+            output_description: desc,
+        });
+    }
+    out
+}
+
+fn bnt_icon_data_url(icon: Option<&BntMedia>) -> Option<String> {
+    let media = icon?;
+    if media.bytes.is_empty() || media.media_type.trim().is_empty() {
+        return None;
+    }
+    Some(format!(
+        "data:{};base64,{}",
+        media.media_type.trim(),
+        BASE64.encode(&media.bytes)
+    ))
+}
+
+fn bnt_activity_image_url(fields: &BntDeployFields) -> Option<String> {
+    if let Some(url) = bnt_icon_data_url(fields.icon.as_ref()) {
+        return Some(url);
+    }
+    if fields.kind == BntKind::Item {
+        if let (Some(ctype), Some(bytes)) = (fields.ctype.as_deref(), fields.c.as_deref()) {
+            let ct = ctype.trim();
+            if ct.to_ascii_lowercase().starts_with("image/")
+                && !bytes.is_empty()
+                && bytes.len() <= 256 * 1024
+            {
+                return Some(format!("data:{ct};base64,{}", BASE64.encode(bytes)));
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BntMedia {
@@ -183,6 +394,12 @@ struct StoredBntDeploy {
     fields: BntDeployFields,
     supply: u64,
     created_at_ms: i64,
+    #[serde(default)]
+    countersigned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release_custody: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,6 +441,19 @@ fn is_compressed_pubkey_hex(s: &str) -> bool {
 
 pub fn is_bnt_asset_id(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn is_countersigned_asset_id(s: &str) -> bool {
+    if is_bnt_asset_id(s) {
+        return true;
+    }
+    let Some((txid, vout)) = s.split_once('_') else {
+        return false;
+    };
+    txid.len() == 64
+        && txid.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        && !vout.is_empty()
+        && vout.bytes().all(|c| c.is_ascii_digit())
 }
 
 fn is_hex_64(s: &str) -> bool {
@@ -1233,14 +1463,39 @@ pub fn issue_bnt_asset(
         locking_script: deploy_script.clone(),
         satoshis: 1,
     }];
+    let deploy_desc = format!(
+        "{} {} deploy",
+        if validated.fields.mode == BntMode::Countersign { "IPT" } else { "BNT" },
+        validated.fields.kind.as_str()
+    );
+    let extra_new_outputs = vec![handcash_storage::NewOutputSpec {
+        vout: 0,
+        satoshis: 1,
+        basket: basket.to_string(),
+        is_change: false,
+        derivation_json: Some(bnt_utxo_derivation_json(
+            None,
+            &validated.fields,
+            "deploy",
+            validated.supply,
+            &prefix,
+            &suffix,
+            &summary.identity_key,
+            &deploy_desc,
+        )),
+        script_bytes: Some(deploy_script.clone()),
+    }];
     let sent = match services
         .engine
         .runtime_handle()
-        .block_on(services.create_brc100_action_async(
+        .block_on(services.create_brc100_action_with_outputs_async(
             outputs,
-            format!("Issue {label} (BNT)"),
+            extra_new_outputs,
+            format!("Issue {label} ({})", if validated.fields.mode == BntMode::Countersign { "IPT" } else { "BNT" }),
             origin.clone(),
             true,
+            true,
+            false,
         )) {
         Ok(res) => res,
         Err(e) => {
@@ -1260,6 +1515,36 @@ pub fn issue_bnt_asset(
         Ok(id) => id,
         Err(refusal) => return refusal.to_reply(),
     };
+    // Stamp the finalized assetId into the stored SQLite UTXO derivation_json so listOutputs/activity see it.
+    let _ = services
+        .engine
+        .runtime_handle()
+        .block_on(services.engine.upsert_utxo_with_script(
+            &summary.account_id,
+            summary.generation,
+            handcash_storage::UtxoRecord {
+                outpoint: format!("{}.0", sent.txid),
+                txid: sent.txid.clone(),
+                vout: 0,
+                satoshis: 1,
+                basket: basket.to_string(),
+                state: handcash_storage::UtxoState::Spendable,
+                is_change: false,
+                derivation_json: Some(bnt_utxo_derivation_json(
+                    Some(&asset_id),
+                    &validated.fields,
+                    "deploy",
+                    validated.supply,
+                    &prefix,
+                    &suffix,
+                    &summary.identity_key,
+                    &deploy_desc,
+                )),
+                script_blob_hash: None,
+                spent_by_txid: None,
+            },
+            Some(deploy_script.clone()),
+        ));
     let initial_issued = if validated.fields.auth
         && (validated.fields.max.is_some() || validated.fields.size.is_some())
     {
@@ -1279,6 +1564,17 @@ pub fn issue_bnt_asset(
         fields: validated.fields.clone(),
         supply: validated.supply,
         created_at_ms: now_ms(),
+        countersigned: validated.fields.mode == BntMode::Countersign,
+        phase: if validated.fields.mode == BntMode::Countersign {
+            Some("active".to_string())
+        } else {
+            None
+        },
+        release_custody: if validated.fields.mode == BntMode::Countersign {
+            Some("issuer-only".to_string())
+        } else {
+            None
+        },
     });
     ledger.rows.push(StoredBntRow {
         outpoint: format!("{}.0", sent.txid),
@@ -1297,25 +1593,40 @@ pub fn issue_bnt_asset(
     });
     save_ledger(services, summary, &ledger);
 
+    let item_method = if validated.fields.kind == BntKind::Item {
+        "mint-collectable"
+    } else {
+        "mint-token"
+    };
+    let mut item_payload = json!({
+        "name": validated.fields.sym.as_deref().or(validated.fields.name.as_deref()).unwrap_or("Token"),
+        "origin": asset_id,
+        "outpoint": format!("{}.0", sent.txid),
+        "tokenId": if validated.fields.kind == BntKind::Token { Value::String(asset_id.clone()) } else { Value::Null },
+        "isToken": validated.fields.kind == BntKind::Token,
+        "amt": validated.supply.to_string(),
+        "dec": validated.fields.dec.unwrap_or(0),
+    });
+    if let Some(ref sym) = validated.fields.sym {
+        item_payload["symbol"] = Value::String(sym.clone());
+    }
+    if let Some(icon_url) = bnt_activity_image_url(&validated.fields) {
+        item_payload["imageUrl"] = Value::String(icon_url.clone());
+        item_payload["icon"] = Value::String(icon_url);
+    }
     services.record_app_activity(
         summary,
         json!({
             "id": format!("bnt-issue:{}", sent.txid),
             "kind": "earned",
-            "method": "issueBntAsset",
+            "method": item_method,
             "origin": origin,
             "txid": sent.txid,
             "sats": 0,
             "status": "complete",
             "description": format!("Issued {label}"),
             "at": now_ms(),
-            "item": {
-                "name": validated.fields.sym.as_deref().or(validated.fields.name.as_deref()).unwrap_or("Token"),
-                "origin": asset_id,
-                "tokenId": if validated.fields.kind == BntKind::Token { Value::String(asset_id.clone()) } else { Value::Null },
-                "amt": validated.supply.to_string(),
-                "dec": validated.fields.dec.unwrap_or(0),
-            },
+            "item": item_payload,
         }),
     );
 
@@ -1377,14 +1688,54 @@ pub fn mint_bnt_asset(
             satoshis: 1,
         },
     ];
+    let basket = bnt_basket(deploy.fields.kind, deploy.fields.mode);
+    let extra_new_outputs = vec![
+        handcash_storage::NewOutputSpec {
+            vout: 0,
+            satoshis: 1,
+            basket: basket.to_string(),
+            is_change: false,
+            derivation_json: Some(bnt_utxo_derivation_json(
+                Some(&asset_id),
+                &deploy.fields,
+                "held",
+                amount,
+                &prefix_m,
+                &suffix_m,
+                &summary.identity_key,
+                "BNT minted units",
+            )),
+            script_bytes: Some(held_script.clone()),
+        },
+        handcash_storage::NewOutputSpec {
+            vout: 1,
+            satoshis: 1,
+            basket: basket.to_string(),
+            is_change: false,
+            derivation_json: Some(bnt_utxo_derivation_json(
+                Some(&asset_id),
+                &deploy.fields,
+                "authority",
+                0,
+                &prefix_a,
+                &suffix_a,
+                &summary.identity_key,
+                "BNT authority",
+            )),
+            script_bytes: Some(auth_script.clone()),
+        },
+    ];
     let sent = match services
         .engine
         .runtime_handle()
-        .block_on(services.create_brc100_action_async(
+        .block_on(services.create_brc100_action_with_outputs_async(
             outputs,
+            extra_new_outputs,
             format!("Mint {label} (BNT)"),
             origin.clone(),
             true,
+            true,
+            false,
         )) {
         Ok(res) => res,
         Err(e) => {
@@ -1400,7 +1751,6 @@ pub fn mint_bnt_asset(
         }
     };
 
-    let basket = bnt_basket(deploy.fields.kind, deploy.fields.mode);
     let mut ledger = load_ledger(services, summary);
     for row in &mut ledger.rows {
         if row.outpoint == authority.outpoint {
@@ -1442,25 +1792,33 @@ pub fn mint_bnt_asset(
     });
     save_ledger(services, summary, &ledger);
 
+    let mut mint_item_payload = json!({
+        "name": deploy.fields.sym.as_deref().unwrap_or("Token"),
+        "symbol": deploy.fields.sym.as_deref().unwrap_or("Token"),
+        "origin": asset_id,
+        "outpoint": format!("{}.0", sent.txid),
+        "tokenId": asset_id,
+        "isToken": true,
+        "amt": amount.to_string(),
+        "dec": deploy.fields.dec.unwrap_or(0),
+    });
+    if let Some(icon_url) = bnt_activity_image_url(&deploy.fields) {
+        mint_item_payload["imageUrl"] = Value::String(icon_url.clone());
+        mint_item_payload["icon"] = Value::String(icon_url);
+    }
     services.record_app_activity(
         summary,
         json!({
             "id": format!("bnt-mint:{}", sent.txid),
             "kind": "earned",
-            "method": "mintBntAsset",
+            "method": "mint-token",
             "origin": origin,
             "txid": sent.txid,
             "sats": 0,
             "status": "complete",
             "description": format!("Minted {label}"),
             "at": now_ms(),
-            "item": {
-                "name": deploy.fields.sym.as_deref().unwrap_or("Token"),
-                "origin": asset_id,
-                "tokenId": asset_id,
-                "amt": amount.to_string(),
-                "dec": deploy.fields.dec.unwrap_or(0),
-            },
+            "item": mint_item_payload,
         }),
     );
 
@@ -1547,14 +1905,57 @@ pub fn transfer_bnt_asset(
             deploy.fields.sym.as_deref().unwrap_or("tokens")
         ),
     };
+    let basket = bnt_basket(deploy.fields.kind, deploy.fields.mode);
+    let mut extra_new_outputs = Vec::new();
+    if to_self {
+        extra_new_outputs.push(handcash_storage::NewOutputSpec {
+            vout: 0,
+            satoshis: 1,
+            basket: basket.to_string(),
+            is_change: false,
+            derivation_json: Some(bnt_utxo_derivation_json(
+                Some(&asset_id),
+                &deploy.fields,
+                "held",
+                amount,
+                &prefix_p,
+                &suffix_p,
+                &summary.identity_key,
+                "BNT units",
+            )),
+            script_bytes: Some(pay_script.clone()),
+        });
+    }
+    if let Some((change_amt, ref change_script, ref prefix_c, ref suffix_c)) = change_info {
+        extra_new_outputs.push(handcash_storage::NewOutputSpec {
+            vout: 1,
+            satoshis: 1,
+            basket: basket.to_string(),
+            is_change: false,
+            derivation_json: Some(bnt_utxo_derivation_json(
+                Some(&asset_id),
+                &deploy.fields,
+                "held",
+                change_amt,
+                prefix_c,
+                suffix_c,
+                &summary.identity_key,
+                "BNT change",
+            )),
+            script_bytes: Some(change_script.clone()),
+        });
+    }
     let sent = match services
         .engine
         .runtime_handle()
-        .block_on(services.create_brc100_action_async(
+        .block_on(services.create_brc100_action_with_outputs_async(
             outputs,
+            extra_new_outputs,
             format!("Send {label} (BNT)"),
             origin.clone(),
             true,
+            true,
+            false,
         )) {
         Ok(res) => res,
         Err(e) => {
@@ -1570,8 +1971,29 @@ pub fn transfer_bnt_asset(
         }
     };
 
-    let basket = bnt_basket(deploy.fields.kind, deploy.fields.mode);
     let chosen_ops: HashSet<String> = chosen.iter().map(|r| r.outpoint.clone()).collect();
+    for spent_row in &chosen {
+        let _ = services
+            .engine
+            .runtime_handle()
+            .block_on(services.engine.upsert_utxo_with_script(
+                &summary.account_id,
+                summary.generation,
+                handcash_storage::UtxoRecord {
+                    outpoint: spent_row.outpoint.clone(),
+                    txid: spent_row.txid.clone(),
+                    vout: spent_row.vout,
+                    satoshis: 1,
+                    basket: spent_row.basket.clone(),
+                    state: handcash_storage::UtxoState::Spent,
+                    is_change: false,
+                    derivation_json: None,
+                    script_blob_hash: None,
+                    spent_by_txid: Some(sent.txid.clone()),
+                },
+                None,
+            ));
+    }
     let mut ledger = load_ledger(services, summary);
     for row in &mut ledger.rows {
         if chosen_ops.contains(&row.outpoint) {
@@ -1614,12 +2036,30 @@ pub fn transfer_bnt_asset(
     }
     save_ledger(services, summary, &ledger);
 
+    let transfer_method = if deploy.fields.kind == BntKind::Item {
+        "send-collectable"
+    } else {
+        "send-token"
+    };
+    let mut transfer_item_payload = json!({
+        "name": deploy.fields.sym.as_deref().or(deploy.fields.name.as_deref()).unwrap_or("Token"),
+        "symbol": deploy.fields.sym.as_deref(),
+        "origin": asset_id,
+        "tokenId": if deploy.fields.kind == BntKind::Token { Value::String(asset_id.clone()) } else { Value::Null },
+        "isToken": deploy.fields.kind == BntKind::Token,
+        "amt": amount.to_string(),
+        "dec": deploy.fields.dec.unwrap_or(0),
+    });
+    if let Some(icon_url) = bnt_activity_image_url(&deploy.fields) {
+        transfer_item_payload["imageUrl"] = Value::String(icon_url.clone());
+        transfer_item_payload["icon"] = Value::String(icon_url);
+    }
     services.record_app_activity(
         summary,
         json!({
             "id": format!("bnt-transfer:{}", sent.txid),
             "kind": "spent",
-            "method": "transferBntAsset",
+            "method": transfer_method,
             "origin": origin,
             "txid": sent.txid,
             "sats": 0,
@@ -1627,13 +2067,7 @@ pub fn transfer_bnt_asset(
             "description": format!("Sent {label}"),
             "counterparty": recipient,
             "at": now_ms(),
-            "item": {
-                "name": deploy.fields.sym.as_deref().or(deploy.fields.name.as_deref()).unwrap_or("Token"),
-                "origin": asset_id,
-                "tokenId": if deploy.fields.kind == BntKind::Token { Value::String(asset_id.clone()) } else { Value::Null },
-                "amt": amount.to_string(),
-                "dec": deploy.fields.dec.unwrap_or(0),
-            },
+            "item": transfer_item_payload,
         }),
     );
 
@@ -1710,6 +2144,752 @@ pub fn list_bnt_assets(services: &AppServices, summary: &SessionSummary) -> Brid
         }
         if let Some(ref col) = deploy.fields.col {
             obj["collection"] = Value::String(col.clone());
+        }
+        assets.push(obj);
+    }
+    BridgeReply {
+        status: 200,
+        body: json!({ "assets": assets }).to_string(),
+    }
+}
+
+// ── Countersigned IPT handlers (`issueCountersignedAsset`, `transferCountersignedAsset`, `retireCountersignedAsset`, `listCountersignedAssets`) ──
+
+pub fn validate_issue_countersigned_args(
+    body: &Value,
+    identity_key: &str,
+) -> Result<ValidatedIssueBnt, BntRefusal> {
+    let mut normalized = match body.as_object() {
+        Some(map) => map.clone(),
+        None => serde_json::Map::new(),
+    };
+    normalized.insert("mode".to_string(), Value::String("countersign".to_string()));
+    let own_ik = identity_key.trim().to_ascii_lowercase();
+    if !normalized.contains_key("iss") || normalized.get("iss").is_some_and(Value::is_null) {
+        normalized.insert("iss".to_string(), json!([own_ik]));
+    }
+    if !normalized.contains_key("m") || normalized.get("m").is_some_and(Value::is_null) {
+        normalized.insert("m".to_string(), json!(1));
+    }
+    if !normalized.contains_key("sil") || normalized.get("sil").is_some_and(Value::is_null) {
+        normalized.insert("sil".to_string(), json!(BNT_MIN_SILENCE_SECONDS));
+    }
+    if !normalized.contains_key("bcn") || normalized.get("bcn").is_some_and(Value::is_null) {
+        let seed = format!("ipt-beacon:{}:{}", own_ik, now_ms());
+        let h = handcash_primitives::encoding::sha256(seed.as_bytes());
+        normalized.insert("bcn".to_string(), Value::String(format!("{}_0", encode_hex(&h))));
+    }
+    let has_rel = normalized.get("rel").is_some_and(|v| !v.is_null());
+    let has_relk = normalized.get("relk").is_some_and(|v| !v.is_null());
+    if !has_rel && !has_relk {
+        normalized.insert("relk".to_string(), json!([own_ik]));
+        normalized.insert("k".to_string(), json!(1));
+    }
+    validate_issue_bnt_args(&Value::Object(normalized), identity_key)
+}
+
+pub fn issue_countersigned_asset(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    body: &Value,
+    origin: Option<String>,
+) -> BridgeReply {
+    let validated = match validate_issue_countersigned_args(body, &summary.identity_key) {
+        Ok(v) => v,
+        Err(refusal) => return refusal.to_reply(),
+    };
+    let payload = match encode_bnt_payload(&validated.fields) {
+        Ok(p) => p,
+        Err(refusal) => return refusal.to_reply(),
+    };
+    let (prefix, suffix) = fresh_derivation("ipt-issue");
+    let holder_pub = match derive_holder_pub(deriver, BntMode::Countersign, &prefix, &suffix, None) {
+        Ok(p) => p,
+        Err(refusal) => return refusal.to_reply(),
+    };
+    let deploy_script =
+        match bnt_deploy_lock(validated.supply, &payload, &validated.fields, &holder_pub) {
+            Ok(s) => s,
+            Err(refusal) => return refusal.to_reply(),
+        };
+
+    let label = match validated.fields.kind {
+        BntKind::Item => validated
+            .fields
+            .name
+            .clone()
+            .unwrap_or_else(|| "item".into()),
+        BntKind::Token => format!(
+            "{} {}",
+            validated.supply,
+            validated.fields.sym.as_deref().unwrap_or("tokens")
+        ),
+    };
+    let basket = bnt_basket(validated.fields.kind, BntMode::Countersign);
+    let deploy_desc = format!("IPT {} deploy", validated.fields.kind.as_str());
+    let outputs = vec![handcash_engine::SendOutputSpec {
+        locking_script: deploy_script.clone(),
+        satoshis: 1,
+    }];
+    let extra_new_outputs = vec![handcash_storage::NewOutputSpec {
+        vout: 0,
+        satoshis: 1,
+        basket: basket.to_string(),
+        is_change: false,
+        derivation_json: Some(bnt_utxo_derivation_json(
+            None,
+            &validated.fields,
+            "deploy",
+            validated.supply,
+            &prefix,
+            &suffix,
+            &summary.identity_key,
+            &deploy_desc,
+        )),
+        script_bytes: Some(deploy_script.clone()),
+    }];
+    let sent = match services
+        .engine
+        .runtime_handle()
+        .block_on(services.create_brc100_action_with_outputs_async(
+            outputs,
+            extra_new_outputs,
+            format!("Issue {label} (IPT)"),
+            origin.clone(),
+            true,
+            true,
+            false,
+        )) {
+        Ok(res) => res,
+        Err(e) => {
+            return BridgeReply {
+                status: 400,
+                body: json!({
+                    "status": "error",
+                    "code": "ACTION_FAILED",
+                    "description": e,
+                })
+                .to_string(),
+            }
+        }
+    };
+
+    let asset_id = format!("{}_0", sent.txid);
+    let _ = services
+        .engine
+        .runtime_handle()
+        .block_on(services.engine.upsert_utxo_with_script(
+            &summary.account_id,
+            summary.generation,
+            handcash_storage::UtxoRecord {
+                outpoint: format!("{}.0", sent.txid),
+                txid: sent.txid.clone(),
+                vout: 0,
+                satoshis: 1,
+                basket: basket.to_string(),
+                state: handcash_storage::UtxoState::Spendable,
+                is_change: false,
+                derivation_json: Some(bnt_utxo_derivation_json(
+                    Some(&asset_id),
+                    &validated.fields,
+                    "deploy",
+                    validated.supply,
+                    &prefix,
+                    &suffix,
+                    &summary.identity_key,
+                    &deploy_desc,
+                )),
+                script_blob_hash: None,
+                spent_by_txid: None,
+            },
+            Some(deploy_script.clone()),
+        ));
+
+    let mut ledger = load_ledger(services, summary);
+    ledger.deploys.push(StoredBntDeploy {
+        asset_id: asset_id.clone(),
+        txid: sent.txid.clone(),
+        vout: 0,
+        fields: validated.fields.clone(),
+        supply: validated.supply,
+        created_at_ms: now_ms(),
+        countersigned: true,
+        phase: Some("active".to_string()),
+        release_custody: Some("issuer-only".to_string()),
+    });
+    ledger.rows.push(StoredBntRow {
+        outpoint: format!("{}.0", sent.txid),
+        txid: sent.txid.clone(),
+        vout: 0,
+        asset_id: asset_id.clone(),
+        basket: basket.to_string(),
+        form: "deploy".to_string(),
+        amount: validated.supply,
+        authority: validated.fields.auth,
+        issued: None,
+        locking_script_hex: encode_hex(&deploy_script),
+        derivation_prefix: prefix,
+        derivation_suffix: suffix,
+        spent: false,
+    });
+    save_ledger(services, summary, &ledger);
+
+    let item_method = if validated.fields.kind == BntKind::Item {
+        "mint-collectable"
+    } else {
+        "mint-token"
+    };
+    let mut item_payload = json!({
+        "name": validated.fields.sym.as_deref().or(validated.fields.name.as_deref()).unwrap_or("Token"),
+        "origin": asset_id,
+        "outpoint": format!("{}.0", sent.txid),
+        "tokenId": if validated.fields.kind == BntKind::Token { Value::String(asset_id.clone()) } else { Value::Null },
+        "isToken": validated.fields.kind == BntKind::Token,
+        "amt": validated.supply.to_string(),
+        "dec": validated.fields.dec.unwrap_or(0),
+    });
+    if let Some(ref sym) = validated.fields.sym {
+        item_payload["symbol"] = Value::String(sym.clone());
+    }
+    if let Some(icon_url) = bnt_activity_image_url(&validated.fields) {
+        item_payload["imageUrl"] = Value::String(icon_url.clone());
+        item_payload["icon"] = Value::String(icon_url);
+    }
+    services.record_app_activity(
+        summary,
+        json!({
+            "id": format!("ipt-issue:{}", sent.txid),
+            "kind": "earned",
+            "method": item_method,
+            "origin": origin,
+            "txid": sent.txid,
+            "sats": 0,
+            "status": "complete",
+            "description": format!("Issued {label}"),
+            "at": now_ms(),
+            "item": item_payload,
+        }),
+    );
+
+    let acceptor = validated
+        .fields
+        .iss
+        .first()
+        .cloned()
+        .unwrap_or_else(|| summary.identity_key.clone());
+    BridgeReply {
+        status: 200,
+        body: json!({
+            "assetId": asset_id,
+            "txid": sent.txid,
+            "kind": validated.fields.kind.as_str(),
+            "supply": validated.supply.to_string(),
+            "basket": basket,
+            "acceptor": acceptor,
+            "releaseCustody": "issuer-only",
+            "phase": "active",
+        })
+        .to_string(),
+    }
+}
+
+fn plan_transfer_countersigned(
+    services: &AppServices,
+    summary: &SessionSummary,
+    body: &Value,
+) -> Result<(String, String, u64, StoredBntDeploy, Vec<StoredBntRow>), BntRefusal> {
+    let asset_id = body
+        .get("assetId")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase().replace('.', "_"))
+        .unwrap_or_default();
+    if !is_countersigned_asset_id(&asset_id) {
+        return Err(BntRefusal::new(
+            "bad-asset-args",
+            "assetId is an IPT asset id (<txid>_<vout>).",
+        ));
+    }
+    let recipient = body
+        .get("recipient")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !is_compressed_pubkey_hex(&recipient) {
+        return Err(BntRefusal::new(
+            "bad-asset-args",
+            "recipient is an identity key.",
+        ));
+    }
+    let ledger = load_ledger(services, summary);
+    let deploy = ledger
+        .deploys
+        .iter()
+        .find(|d| d.asset_id.eq_ignore_ascii_case(&asset_id))
+        .cloned()
+        .ok_or_else(|| BntRefusal::new("not-held", "This wallet does not know that IPT asset."))?;
+    let amount = match (deploy.fields.kind, body.get("amount")) {
+        (BntKind::Item, None | Some(Value::Null)) => 1,
+        (_, raw) => parse_positive_u64(raw, "amount")?,
+    };
+    if deploy.fields.kind == BntKind::Item && amount != 1 {
+        return Err(BntRefusal::new(
+            "bad-asset-args",
+            "An item moves whole: amount is 1.",
+        ));
+    }
+    let mut held: Vec<StoredBntRow> = ledger
+        .rows
+        .iter()
+        .filter(|r| !r.spent && r.asset_id.eq_ignore_ascii_case(&asset_id) && r.form != "authority" && r.amount > 0)
+        .cloned()
+        .collect();
+    held.sort_by(|a, b| b.amount.cmp(&a.amount));
+    let mut chosen = Vec::new();
+    let mut sum: u64 = 0;
+    for row in held {
+        if sum >= amount {
+            break;
+        }
+        sum = sum.saturating_add(row.amount);
+        chosen.push(row);
+    }
+    if sum < amount {
+        return Err(BntRefusal::new(
+            "insufficient",
+            format!("This wallet holds less than {amount} of that asset."),
+        ));
+    }
+    Ok((deploy.asset_id.clone(), recipient, amount, deploy, chosen))
+}
+
+pub fn preflight_transfer_countersigned(
+    services: &AppServices,
+    summary: &SessionSummary,
+    body: &Value,
+) -> Result<(), BntRefusal> {
+    plan_transfer_countersigned(services, summary, body).map(|_| ())
+}
+
+pub fn transfer_countersigned_asset(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    body: &Value,
+    origin: Option<String>,
+) -> BridgeReply {
+    let (asset_id, recipient, amount, deploy, chosen) =
+        match plan_transfer_countersigned(services, summary, body) {
+            Ok(v) => v,
+            Err(refusal) => return refusal.to_reply(),
+        };
+    let script_asset_id = match bnt_asset_id(&deploy.txid, deploy.vout as u8) {
+        Ok(id) => id,
+        Err(refusal) => return refusal.to_reply(),
+    };
+    let total: u64 = chosen.iter().map(|r| r.amount).sum();
+    let to_self = recipient.eq_ignore_ascii_case(&summary.identity_key);
+    let (prefix_p, suffix_p) = fresh_derivation("ipt-pay");
+    let pay_holder = match derive_holder_pub(
+        deriver,
+        BntMode::Countersign,
+        &prefix_p,
+        &suffix_p,
+        if to_self { None } else { Some(recipient.as_str()) },
+    ) {
+        Ok(p) => p,
+        Err(refusal) => return refusal.to_reply(),
+    };
+    let pay_script = match bnt_held_lock(&script_asset_id, amount, &deploy.fields, &pay_holder) {
+        Ok(s) => s,
+        Err(refusal) => return refusal.to_reply(),
+    };
+
+    let mut outputs = vec![handcash_engine::SendOutputSpec {
+        locking_script: pay_script.clone(),
+        satoshis: 1,
+    }];
+    let change_info = if total > amount {
+        let (prefix_c, suffix_c) = fresh_derivation("ipt-change");
+        let change_holder =
+            match derive_holder_pub(deriver, BntMode::Countersign, &prefix_c, &suffix_c, None) {
+                Ok(p) => p,
+                Err(refusal) => return refusal.to_reply(),
+            };
+        let change_script =
+            match bnt_held_lock(&script_asset_id, total - amount, &deploy.fields, &change_holder) {
+                Ok(s) => s,
+                Err(refusal) => return refusal.to_reply(),
+            };
+        outputs.push(handcash_engine::SendOutputSpec {
+            locking_script: change_script.clone(),
+            satoshis: 1,
+        });
+        Some((total - amount, change_script, prefix_c, suffix_c))
+    } else {
+        None
+    };
+
+    let label = match deploy.fields.kind {
+        BntKind::Item => deploy
+            .fields
+            .name
+            .clone()
+            .unwrap_or_else(|| "item".into()),
+        BntKind::Token => format!(
+            "{amount} {}",
+            deploy.fields.sym.as_deref().unwrap_or("tokens")
+        ),
+    };
+    let basket = bnt_basket(deploy.fields.kind, BntMode::Countersign);
+    let mut extra_new_outputs = Vec::new();
+    if to_self {
+        extra_new_outputs.push(handcash_storage::NewOutputSpec {
+            vout: 0,
+            satoshis: 1,
+            basket: basket.to_string(),
+            is_change: false,
+            derivation_json: Some(bnt_utxo_derivation_json(
+                Some(&asset_id),
+                &deploy.fields,
+                "held",
+                amount,
+                &prefix_p,
+                &suffix_p,
+                &summary.identity_key,
+                "IPT units",
+            )),
+            script_bytes: Some(pay_script.clone()),
+        });
+    }
+    if let Some((change_amt, ref change_script, ref prefix_c, ref suffix_c)) = change_info {
+        extra_new_outputs.push(handcash_storage::NewOutputSpec {
+            vout: 1,
+            satoshis: 1,
+            basket: basket.to_string(),
+            is_change: false,
+            derivation_json: Some(bnt_utxo_derivation_json(
+                Some(&asset_id),
+                &deploy.fields,
+                "held",
+                change_amt,
+                prefix_c,
+                suffix_c,
+                &summary.identity_key,
+                "IPT change",
+            )),
+            script_bytes: Some(change_script.clone()),
+        });
+    }
+    let sent = match services
+        .engine
+        .runtime_handle()
+        .block_on(services.create_brc100_action_with_outputs_async(
+            outputs,
+            extra_new_outputs,
+            format!("Send {label} (IPT)"),
+            origin.clone(),
+            true,
+            true,
+            false,
+        )) {
+        Ok(res) => res,
+        Err(e) => {
+            return BridgeReply {
+                status: 400,
+                body: json!({
+                    "status": "error",
+                    "code": "ACTION_FAILED",
+                    "description": e,
+                })
+                .to_string(),
+            }
+        }
+    };
+
+    let chosen_ops: HashSet<String> = chosen.iter().map(|r| r.outpoint.clone()).collect();
+    for spent_row in &chosen {
+        let _ = services
+            .engine
+            .runtime_handle()
+            .block_on(services.engine.upsert_utxo_with_script(
+                &summary.account_id,
+                summary.generation,
+                handcash_storage::UtxoRecord {
+                    outpoint: spent_row.outpoint.clone(),
+                    txid: spent_row.txid.clone(),
+                    vout: spent_row.vout,
+                    satoshis: 1,
+                    basket: spent_row.basket.clone(),
+                    state: handcash_storage::UtxoState::Spent,
+                    is_change: false,
+                    derivation_json: None,
+                    script_blob_hash: None,
+                    spent_by_txid: Some(sent.txid.clone()),
+                },
+                None,
+            ));
+    }
+    let mut ledger = load_ledger(services, summary);
+    for row in &mut ledger.rows {
+        if chosen_ops.contains(&row.outpoint) {
+            row.spent = true;
+        }
+    }
+    if to_self {
+        ledger.rows.push(StoredBntRow {
+            outpoint: format!("{}.0", sent.txid),
+            txid: sent.txid.clone(),
+            vout: 0,
+            asset_id: asset_id.clone(),
+            basket: basket.to_string(),
+            form: "held".to_string(),
+            amount,
+            authority: false,
+            issued: None,
+            locking_script_hex: encode_hex(&pay_script),
+            derivation_prefix: prefix_p,
+            derivation_suffix: suffix_p,
+            spent: false,
+        });
+    }
+    if let Some((change_amt, change_script, prefix_c, suffix_c)) = change_info {
+        ledger.rows.push(StoredBntRow {
+            outpoint: format!("{}.1", sent.txid),
+            txid: sent.txid.clone(),
+            vout: 1,
+            asset_id: asset_id.clone(),
+            basket: basket.to_string(),
+            form: "held".to_string(),
+            amount: change_amt,
+            authority: false,
+            issued: None,
+            locking_script_hex: encode_hex(&change_script),
+            derivation_prefix: prefix_c,
+            derivation_suffix: suffix_c,
+            spent: false,
+        });
+    }
+    save_ledger(services, summary, &ledger);
+
+    let transfer_method = if deploy.fields.kind == BntKind::Item {
+        "send-collectable"
+    } else {
+        "send-token"
+    };
+    let mut transfer_item_payload = json!({
+        "name": deploy.fields.sym.as_deref().or(deploy.fields.name.as_deref()).unwrap_or("Token"),
+        "symbol": deploy.fields.sym.as_deref(),
+        "origin": asset_id,
+        "tokenId": if deploy.fields.kind == BntKind::Token { Value::String(asset_id.clone()) } else { Value::Null },
+        "isToken": deploy.fields.kind == BntKind::Token,
+        "amt": amount.to_string(),
+        "dec": deploy.fields.dec.unwrap_or(0),
+    });
+    if let Some(icon_url) = bnt_activity_image_url(&deploy.fields) {
+        transfer_item_payload["imageUrl"] = Value::String(icon_url.clone());
+        transfer_item_payload["icon"] = Value::String(icon_url);
+    }
+    services.record_app_activity(
+        summary,
+        json!({
+            "id": format!("ipt-transfer:{}", sent.txid),
+            "kind": "spent",
+            "method": transfer_method,
+            "origin": origin,
+            "txid": sent.txid,
+            "sats": 0,
+            "status": "complete",
+            "description": format!("Sent {label}"),
+            "counterparty": recipient,
+            "at": now_ms(),
+            "item": transfer_item_payload,
+        }),
+    );
+
+    let accepted_by = if deploy.phase.as_deref() == Some("released") {
+        "released"
+    } else {
+        "local"
+    };
+    let req_hash = handcash_primitives::encoding::sha256(
+        format!("ipt-req:{}:{}:{}:{}", asset_id, sent.txid, amount, recipient).as_bytes(),
+    );
+    let request_id = encode_hex(&req_hash[..16]);
+    BridgeReply {
+        status: 200,
+        body: json!({
+            "assetId": asset_id,
+            "txid": sent.txid,
+            "requestId": request_id,
+            "acceptedBy": accepted_by,
+            "amount": amount.to_string(),
+            "recipient": recipient,
+            "delivered": to_self,
+        })
+        .to_string(),
+    }
+}
+
+pub fn preflight_retire_countersigned(
+    services: &AppServices,
+    summary: &SessionSummary,
+    body: &Value,
+) -> Result<String, BntRefusal> {
+    let asset_id = body
+        .get("assetId")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase().replace('.', "_"))
+        .unwrap_or_default();
+    if !is_countersigned_asset_id(&asset_id) {
+        return Err(BntRefusal::new(
+            "bad-asset-args",
+            "assetId is an IPT asset id (<txid>_<vout>).",
+        ));
+    }
+    let ledger = load_ledger(services, summary);
+    let deploy = ledger
+        .deploys
+        .iter()
+        .find(|d| d.asset_id.eq_ignore_ascii_case(&asset_id))
+        .ok_or_else(|| BntRefusal::new("not-held", "This wallet does not know that IPT asset."))?;
+    let is_issuer = deploy
+        .fields
+        .iss
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(&summary.identity_key));
+    if !is_issuer {
+        return Err(BntRefusal::new(
+            "not-issuer",
+            "Only the issuer can retire this countersigned asset.",
+        ));
+    }
+    Ok(deploy.asset_id.clone())
+}
+
+pub fn retire_countersigned_asset(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    body: &Value,
+    origin: Option<String>,
+) -> BridgeReply {
+    let asset_id = match preflight_retire_countersigned(services, summary, body) {
+        Ok(id) => id,
+        Err(refusal) => return refusal.to_reply(),
+    };
+    let (prefix, suffix) = fresh_derivation("ipt-retire");
+    let holder_pub = match derive_holder_pub(deriver, BntMode::Countersign, &prefix, &suffix, None) {
+        Ok(p) => p,
+        Err(refusal) => return refusal.to_reply(),
+    };
+    let pkh = hash160(&holder_pub);
+    let mut release_script = Vec::with_capacity(25);
+    release_script.push(0x76); // OP_DUP
+    release_script.push(0xa9); // OP_HASH160
+    push_data(&mut release_script, &pkh);
+    release_script.push(0x88); // OP_EQUALVERIFY
+    release_script.push(0xac); // OP_CHECKSIG
+    let outputs = vec![handcash_engine::SendOutputSpec {
+        locking_script: release_script,
+        satoshis: 1,
+    }];
+    let sent = match services
+        .engine
+        .runtime_handle()
+        .block_on(services.create_brc100_action_with_outputs_async(
+            outputs,
+            Vec::new(),
+            format!("Retire IPT asset {asset_id}"),
+            origin,
+            true,
+            true,
+            false,
+        )) {
+        Ok(res) => res,
+        Err(e) => {
+            return BridgeReply {
+                status: 400,
+                body: json!({
+                    "status": "error",
+                    "code": "ACTION_FAILED",
+                    "description": e,
+                })
+                .to_string(),
+            }
+        }
+    };
+    let mut ledger = load_ledger(services, summary);
+    for d in &mut ledger.deploys {
+        if d.asset_id.eq_ignore_ascii_case(&asset_id) {
+            d.phase = Some("released".to_string());
+        }
+    }
+    save_ledger(services, summary, &ledger);
+    BridgeReply {
+        status: 200,
+        body: json!({
+            "assetId": asset_id,
+            "txid": sent.txid,
+            "phase": "released",
+        })
+        .to_string(),
+    }
+}
+
+pub fn list_countersigned_assets(services: &AppServices, summary: &SessionSummary) -> BridgeReply {
+    let ledger = load_ledger(services, summary);
+    let mut assets = Vec::new();
+    for deploy in &ledger.deploys {
+        if deploy.fields.mode != BntMode::Countersign && !deploy.countersigned {
+            continue;
+        }
+        let active_rows: Vec<&StoredBntRow> = ledger
+            .rows
+            .iter()
+            .filter(|r| !r.spent && r.asset_id.eq_ignore_ascii_case(&deploy.asset_id))
+            .collect();
+        let is_issuer = deploy
+            .fields
+            .iss
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(&summary.identity_key));
+        if active_rows.is_empty() && !is_issuer {
+            continue;
+        }
+        let balance: u64 = active_rows
+            .iter()
+            .filter(|r| r.form != "authority")
+            .map(|r| r.amount)
+            .sum();
+        let acceptor = deploy
+            .fields
+            .iss
+            .first()
+            .cloned()
+            .unwrap_or_else(|| summary.identity_key.clone());
+        let mut obj = json!({
+            "assetId": deploy.asset_id,
+            "txid": deploy.txid,
+            "kind": deploy.fields.kind.as_str(),
+            "mode": "countersign",
+            "basket": bnt_basket(deploy.fields.kind, BntMode::Countersign),
+            "supply": deploy.supply.to_string(),
+            "balance": balance.to_string(),
+            "outputs": active_rows.len(),
+            "issuer": is_issuer,
+            "acceptor": acceptor,
+            "releaseCustody": deploy.release_custody.as_deref().unwrap_or("issuer-only"),
+            "phase": deploy.phase.as_deref().unwrap_or("active"),
+        });
+        if let Some(ref sym) = deploy.fields.sym {
+            obj["sym"] = Value::String(sym.clone());
+        }
+        if let Some(ref name) = deploy.fields.name {
+            obj["name"] = Value::String(name.clone());
+        }
+        if let Some(dec) = deploy.fields.dec {
+            obj["dec"] = Value::from(dec);
         }
         assets.push(obj);
     }

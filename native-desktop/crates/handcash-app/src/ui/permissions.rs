@@ -859,24 +859,24 @@ pub fn PermissionRequestPanel(
 ) -> Element {
     let decision = use_aeon_machine::<PermissionDecisionMachine>();
     let services_opt = try_use_context::<std::sync::Arc<crate::state::AppServices>>();
-    let init_accept = services_opt
-        .as_ref()
-        .map(|svc| {
-            svc.list_connected_apps()
-                .into_iter()
-                .find(|a| a.origin == pending.origin)
-                .and_then(|a| a.accept_incoming_funds)
-                .unwrap_or(false)
-        })
-        .unwrap_or(false);
-    let init_draft = PromptDraft::for_prompt(services_opt.as_deref(), &pending.origin, pending.grant_duration.clone(), init_accept);
-    let mut draft_sig = use_signal(move || init_draft);
+    let build_draft = |origin: &str, grant_duration: String| {
+        let accept_incoming = services_opt
+            .as_ref()
+            .and_then(|svc| {
+                let host = crate::brc100_native::normalize_origin_host(origin);
+                svc.find_connected_app_by_host(&host)
+                    .and_then(|a| a.accept_incoming_funds)
+            })
+            .unwrap_or(false);
+        PromptDraft::for_prompt(services_opt.as_deref(), origin, grant_duration, accept_incoming)
+    };
+    let mut draft_sig = use_signal(|| build_draft(&pending.origin, pending.grant_duration.clone()));
     let mut prompt_owner = use_signal(|| (pending.id, pending.origin.clone()));
     let owner = (pending.id, pending.origin.clone());
     if *prompt_owner.peek() != owner {
         prompt_owner.set(owner.clone());
         decision.send(PermissionDecisionEvent::Reset);
-        draft_sig.set(PromptDraft::for_prompt(services_opt.as_deref(), &pending.origin, pending.grant_duration.clone(), init_accept));
+        draft_sig.set(build_draft(&pending.origin, pending.grant_duration.clone()));
     }
     let allow_owner = owner.clone();
     let deny_owner = owner;

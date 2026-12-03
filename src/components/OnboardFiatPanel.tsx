@@ -49,7 +49,7 @@ export function OnboardFiatPanel({ onDone }: { onDone: () => void }) {
             onClick={() => pick(o.code)}
           >
             <span className="onboard-fiat-flag" aria-hidden>
-              {o.flag}
+              <img className="fiat-flag-img" src={o.flagSrc} alt="" width={22} height={22} draggable={false} />
             </span>
             <span className="onboard-fiat-iso">{o.iso}</span>
           </button>

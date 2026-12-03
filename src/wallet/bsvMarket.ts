@@ -16,7 +16,7 @@ const OFFICIAL_URL = 'https://bsvblockchain.org/'
  * Coins the ticker can price: BSV, every native UTXO coin (BRC-213), and Arc USD
  * (Circle USDC on Arc — crypto, not fiat).
  */
-export type MarketCoin = 'bsv' | CoinChain | 'arc-usd'
+export type MarketCoin = 'bsv' | CoinChain | 'arc-usd' | 'sol'
 
 /** Stablecoin tickers that are not BRC-213 UTXO chains. */
 export const STABLE_MARKET_COINS = ['arc-usd'] as const
@@ -34,6 +34,7 @@ const COINS: Record<MarketCoin, { gecko: string | null; cacheKey: string; totalS
   doge: { gecko: 'dogecoin', cacheKey: storageRegistry.dogeMarket.key, totalSupply: 0 },
   // Arc USD: dollar-pegged; no CoinGecko id required — refresh returns a $1 peg.
   'arc-usd': { gecko: null, cacheKey: 'handcash.brc100.arcUsdMarket', totalSupply: 0 },
+  sol: { gecko: 'solana', cacheKey: storageRegistry.solMarket.key, totalSupply: 0 },
 }
 
 export type BsvChartRange = '24h' | '7d' | '30d'

@@ -6,7 +6,7 @@ import { durableGetItem, durableSetItem } from './durableStorage'
  * turns them on on this device. Unknown or unreadable state reads as off, and
  * a wallet wipe clears the record, so every flag returns to off.
  */
-export type LabFeatureId = 'localHandCashHosts' | 'arcUsdc'
+export type LabFeatureId = 'localHandCashHosts' | 'arcUsdc' | 'solana'
 
 export type LabFeature = {
   id: LabFeatureId
@@ -26,6 +26,12 @@ export const LAB_FEATURES: readonly LabFeature[] = [
     label: 'Wrap USDC (Arc)',
     description:
       'Experimental: wrap USDC on Arc onto BSV claim units (not Ethereum or other networks). Holding, send and receive do not need this. Off by default; lab wrap credits a local claim ledger (live Arc payout still unfinished).',
+  },
+  {
+    id: 'solana',
+    label: 'Solana & SPL tokens',
+    description:
+      'Experimental: hold, send and receive SOL and SPL tokens with per-account Ed25519 keys over a direct Solana RPC (never routed through HandCash servers).',
   },
 ]
 

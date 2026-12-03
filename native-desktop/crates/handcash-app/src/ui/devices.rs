@@ -136,6 +136,26 @@ pub fn PairDevicePanel() -> Element {
     let backup_state = backup.state();
     let backup_ctx = backup.context();
     let state_attr = backup.state_attr();
+    let peer_lease = use_hook(|| {
+        Arc::new(std::sync::Mutex::new(
+            Option::<handcash_shell::brc100_server::DevicePeerLease>::None,
+        ))
+    });
+    let peer_lease_drop = Arc::clone(&peer_lease);
+    use_drop(move || {
+        if let Ok(mut slot) = peer_lease_drop.lock() {
+            *slot = None;
+        }
+    });
+    if let Ok(mut slot) = peer_lease.lock() {
+        if backup_ctx.show_my_code {
+            if slot.is_none() {
+                *slot = Some(services.brc100.acquire_device_peer_lease());
+            }
+        } else {
+            *slot = None;
+        }
+    }
     let peers = services.list_peer_devices();
     let pair_json = services.build_local_pair_qr_json().unwrap_or_default();
     let qr_src = if pair_json.is_empty() {

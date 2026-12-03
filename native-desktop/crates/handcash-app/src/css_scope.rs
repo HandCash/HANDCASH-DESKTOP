@@ -39,6 +39,8 @@ pub const ROOT_CLASSES: &str = if cfg!(target_os = "macos") {
 };
 
 /// Scope live CSS sources (`electron.css`, `handcash.css`, `layout-compact.css`) in `main.tsx` order.
+/// aeon-native 0.2.1 natively paints multi-stop translucent gradients and inset box-shadows,
+/// so embossed sheens and inset highlights pass through intact.
 pub fn scope_sheets_from_sources(electron: &str, handcash: &str, compact: &str) -> String {
     let mut all = String::with_capacity(electron.len() + handcash.len() + compact.len() + 2);
     all.push_str(electron);
@@ -46,34 +48,12 @@ pub fn scope_sheets_from_sources(electron: &str, handcash: &str, compact: &str) 
     all.push_str(handcash);
     all.push('\n');
     all.push_str(compact);
-    scope_html_css(&strip_alpha_sheens(&all))
+    scope_html_css(&all)
 }
 
 /// `electron.css` + `handcash.css` + `layout-compact.css`, in `main.tsx` order, scoped once.
 pub static SCOPED_SHEETS: LazyLock<String> =
     LazyLock::new(|| scope_sheets_from_sources(AEON_ELECTRON_CSS, HANDCASH_CSS, LAYOUT_COMPACT_CSS));
-
-/// Embossed sheen gradients with translucent stops (white 9-12% -> transparent -> black 12-16%).
-/// Blitz/Vello paints them as an opaque mid-gray wash, so they become `none` (solid `--hc-bg`).
-const ALPHA_SHEENS: [&str; 2] = [
-    "linear-gradient(180deg, rgb(255 255 255 / 9%), transparent 45%, rgb(0 0 0 / 12%))",
-    "linear-gradient(180deg, rgb(255 255 255 / 12%), transparent 45%, rgb(0 0 0 / 16%))",
-];
-
-/// White inset emboss shadows, which Blitz fills across the whole box (black becomes ~#424242).
-const INSET_HIGHLIGHTS: [&str; 2] = [
-    "inset 0 1px 1px rgb(255 255 255 / 26%),",
-    "inset 0 1px 1px rgb(255 255 255 / 30%),",
-];
-
-fn strip_alpha_sheens(css: &str) -> String {
-    let css = ALPHA_SHEENS
-        .iter()
-        .fold(css.to_string(), |acc, sheen| acc.replace(sheen, "none"));
-    INSET_HIGHLIGHTS
-        .iter()
-        .fold(css, |acc, inset| acc.replace(inset, ""))
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cond {

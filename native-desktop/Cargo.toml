@@ -9,6 +9,7 @@ members = [
     "crates/handcash-engine",
     "crates/handcash-machines",
     "crates/handcash-app",
+    "crates/handcash-cli",
 ]
 resolver = "2"
 
@@ -151,3 +152,6 @@ opt-level = "z"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[patch.crates-io]
+aeon-native = { path = "../../../aeon-ui/crates/aeon-native" }

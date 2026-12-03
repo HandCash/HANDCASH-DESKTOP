@@ -364,6 +364,31 @@ fn CollectFacepile(faces: FacepileList) -> Element {
 // InventoryPanel.tsx
 // ---------------------------------------------------------------------------
 
+fn trace_collect_select(msg: &str) {
+    eprintln!("[collect-select] {msg}");
+    let dir = std::env::var_os("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state"))
+        })
+        .map(|base| base.join("handcash"));
+    if let Some(dir) = dir {
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("collect-select-trace.log"))
+        {
+            use std::io::Write;
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let _ = writeln!(file, "{ts} {msg}");
+        }
+    }
+}
+
 /// Collect's select box, 1:1 port of `src/components/SelectionCheckbox.tsx`.
 #[component]
 fn CollectSelect(
@@ -379,14 +404,24 @@ fn CollectSelect(
             class: "collect-select {class}",
             title: "{label}",
             "data-state": if mixed { "indeterminate" } else if checked { "checked" } else { "unchecked" },
-            onclick: move |evt| evt.stop_propagation(),
+            "data-checked": if checked { Some("") } else { None },
+            onclick: move |evt| {
+                trace_collect_select(&format!("label.onclick class={class} checked={checked} mixed={mixed} disabled={disabled}"));
+                evt.stop_propagation();
+            },
             input {
                 r#type: "checkbox",
                 checked: checked,
                 disabled: disabled,
+                "indeterminate": if mixed { Some("") } else { None },
                 aria_label: "{label}",
                 aria_checked: if mixed { "mixed" } else if checked { "true" } else { "false" },
-                onchange: move |evt| on_change.call(evt.checked()),
+                onchange: move |evt| {
+                    trace_collect_select(&format!("input.onchange class={class} checked={checked} mixed={mixed} disabled={disabled} val={}", evt.value()));
+                    if !disabled {
+                        on_change.call(!checked);
+                    }
+                },
             }
             span { "aria-hidden": "true",
                 if mixed {
@@ -399,14 +434,56 @@ fn CollectSelect(
     }
 }
 
-fn set_outpoint_selected(mut selected: Signal<BTreeSet<String>>, outpoint: &str, on: bool) {
+fn selection_dock_spec(count: usize) -> Option<DockSpec> {
+    if count == 0 {
+        return None;
+    }
+    Some(DockSpec::three(
+        "Selected collectables",
+        DockActionSpec::new(
+            "cancel-selection",
+            "Cancel",
+            ActionTone::Danger,
+            ActionIcon::Close,
+        ),
+        DockActionSpec::new_owned(
+            "burn-selected",
+            format!("Burn ({count})"),
+            ActionTone::Danger,
+            ActionIcon::Fire,
+        )
+        .title_owned(format!("Burn {count} collectables")),
+        DockActionSpec::new_owned(
+            "send-selected",
+            format!("Send ({count})"),
+            ActionTone::Primary,
+            ActionIcon::Send,
+        )
+        .title_owned(format!("Send {count} collectables")),
+    ))
+}
+
+fn set_outpoint_selected(
+    mut selected: Signal<BTreeSet<String>>,
+    dock_spec: Option<Signal<Option<DockSpec>>>,
+    outpoint: &str,
+    on: bool,
+) {
     let mut next = selected.read().clone();
     if on {
         next.insert(outpoint.to_string());
     } else {
         next.remove(outpoint);
     }
+    let count = next.len();
+    trace_collect_select(&format!("set_outpoint_selected on={on} count={count} has_dock={}", dock_spec.is_some()));
     selected.set(next);
+    if let Some(mut dock) = dock_spec {
+        let desired = selection_dock_spec(count);
+        if *dock.peek() != desired {
+            dock.set(desired);
+        }
+    }
 }
 
 /// One shelf per issuer identity (verified issuer profile -> signer -> app -> collection -> unverified key).
@@ -430,6 +507,7 @@ struct IdentityShelf {
 /// Cached grouped inventory shared across tab switches and background computation.
 struct GroupedInventory {
     filtered_empty: bool,
+    visible_indices: Vec<usize>,
     shelves: Vec<IdentityShelf>,
     ungrouped: Vec<usize>,
 }
@@ -753,6 +831,7 @@ fn compute_grouped_inventory(
     let (shelves, ungrouped) = group_by_identity(&filtered, snap, services, chain);
     Arc::new(GroupedInventory {
         filtered_empty,
+        visible_indices: filtered,
         shelves,
         ungrouped,
     })
@@ -764,6 +843,7 @@ fn collect_grid_card(
     is_selected: bool,
     mut nav_child: Signal<Option<NavChild>>,
     selected_outpoints: Signal<BTreeSet<String>>,
+    dock_spec: Option<Signal<Option<DockSpec>>>,
 ) -> Element {
     let outpoint = item.outpoint.clone();
     let outpoint_send = item.outpoint.clone();
@@ -776,6 +856,7 @@ fn collect_grid_card(
             } else {
                 "collection-grid-card collectable-card"
             },
+            "data-selected": if is_selected { Some("true") } else { None },
             button {
                 r#type: "button",
                 class: "collection-grid-main collectable-main",
@@ -803,7 +884,7 @@ fn collect_grid_card(
                     checked: is_selected,
                     disabled: false,
                     label: if is_selected { format!("Deselect {}", item.name) } else { format!("Select {}", item.name) },
-                    on_change: move |on: bool| set_outpoint_selected(selected_outpoints, &outpoint_select, on),
+                    on_change: move |on: bool| set_outpoint_selected(selected_outpoints, dock_spec, &outpoint_select, on),
                 }
                 button {
                     r#type: "button",
@@ -826,6 +907,7 @@ fn collect_list_row(
     is_selected: bool,
     mut nav_child: Signal<Option<NavChild>>,
     selected_outpoints: Signal<BTreeSet<String>>,
+    dock_spec: Option<Signal<Option<DockSpec>>>,
 ) -> Element {
     let outpoint = item.outpoint.clone();
     let outpoint_send = item.outpoint.clone();
@@ -838,6 +920,7 @@ fn collect_list_row(
             } else {
                 "connected-app-row collectable-row"
             },
+            "data-selected": if is_selected { Some("true") } else { None },
             button {
                 r#type: "button",
                 class: "connected-app-main collectable-row-main",
@@ -877,7 +960,7 @@ fn collect_list_row(
                     checked: is_selected,
                     disabled: false,
                     label: if is_selected { format!("Deselect {}", item.name) } else { format!("Select {}", item.name) },
-                    on_change: move |on: bool| set_outpoint_selected(selected_outpoints, &outpoint_select, on),
+                    on_change: move |on: bool| set_outpoint_selected(selected_outpoints, dock_spec, &outpoint_select, on),
                 }
             }
         }
@@ -899,6 +982,7 @@ fn section_visible_count(limits: &BTreeMap<String, usize>, section_key: &str, to
 }
 
 /// The grid or list of items inside one shelf section (or the "No issuer" section).
+#[allow(clippy::too_many_arguments)]
 fn collect_items_list(
     section_key: &str,
     item_indices: &[usize],
@@ -907,6 +991,7 @@ fn collect_items_list(
     selected_set: &BTreeSet<String>,
     nav_child: Signal<Option<NavChild>>,
     selected_outpoints: Signal<BTreeSet<String>>,
+    dock_spec: Option<Signal<Option<DockSpec>>>,
     mut shelf_view: Signal<(Option<String>, BTreeMap<String, usize>)>,
 ) -> Element {
     let shown = section_visible_count(&shelf_view.read().1, section_key, item_indices.len());
@@ -924,6 +1009,7 @@ fn collect_items_list(
                         selected_set.contains(&item.outpoint),
                         nav_child,
                         selected_outpoints,
+                        dock_spec,
                     ) }
                 }
             }
@@ -939,6 +1025,7 @@ fn collect_items_list(
                         selected_set.contains(&item.outpoint),
                         nav_child,
                         selected_outpoints,
+                        dock_spec,
                     ) }
                 }
             }
@@ -985,9 +1072,10 @@ pub fn InventoryPanel(
     let mut selected_outpoints = selected_outpoints_ext.unwrap_or(local_selected);
     let mut shelf_view = use_signal(|| (Option::<String>::None, BTreeMap::<String, usize>::new()));
     let last_prefetch_key =
-        use_hook(|| std::cell::RefCell::new((String::new(), 0usize)));
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new((String::new(), 0usize))));
     type GroupCacheKey = (usize, usize, usize, String, String);
-    let last_grouped = use_hook(|| std::cell::RefCell::new(Option::<Arc<GroupedInventory>>::None));
+    let last_grouped =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Option::<Arc<GroupedInventory>>::None)));
     let mut last_seq = use_signal(|| dock_trigger.map(|t| t.read().seq).unwrap_or_default());
 
     // Trigger bounded background prefetch only when the item list changes, never on
@@ -1000,81 +1088,8 @@ pub fn InventoryPanel(
         services.maybe_sync_missing_identities_from_peers(&chain, &snap);
     }
 
-    // Reconcile against held outpoints directly without cloning item metadata.
-    {
-        let current_selected = selected_outpoints.peek();
-        if !current_selected.is_empty() {
-            let held_outpoints: std::collections::HashSet<&str> =
-                snap.items.iter().map(|i| i.outpoint.as_str()).collect();
-            let kept: BTreeSet<String> = current_selected
-                .iter()
-                .filter(|op| held_outpoints.contains(op.as_str()))
-                .cloned()
-                .collect();
-            let changed = *current_selected != kept;
-            drop(current_selected);
-            if changed {
-                selected_outpoints.set(kept);
-            }
-        }
-    }
-
-    let selected_set = selected_outpoints.read().clone();
-
-    // Selection dock: Cancel · Burn (N) · Send (N).
-    if let Some(mut dock) = dock_spec {
-        let desired = if selected_set.is_empty() {
-            None
-        } else {
-            let n = selected_set.len();
-            Some(DockSpec::three(
-                "Selected collectables",
-                DockActionSpec::new(
-                    "cancel-selection",
-                    "Cancel",
-                    ActionTone::Secondary,
-                    ActionIcon::Close,
-                ),
-                DockActionSpec::new_owned(
-                    "burn-selected",
-                    format!("Burn ({n})"),
-                    ActionTone::Danger,
-                    ActionIcon::Fire,
-                ),
-                DockActionSpec::new_owned(
-                    "send-selected",
-                    format!("Send ({n})"),
-                    ActionTone::Primary,
-                    ActionIcon::Send,
-                ),
-            ))
-        };
-        if *dock.peek() != desired {
-            dock.set(desired);
-        }
-    }
-    use_effect(move || {
-        let Some(trigger) = dock_trigger else {
-            return;
-        };
-        let trig = *trigger.read();
-        if trig.seq == *last_seq.peek() {
-            return;
-        }
-        last_seq.set(trig.seq);
-        let all: Vec<String> = selected_outpoints.peek().iter().cloned().collect();
-        match trig.action_id {
-            "cancel-selection" => selected_outpoints.set(BTreeSet::new()),
-            "burn-selected" if !all.is_empty() => {
-                nav_child.set(Some(NavChild::BurnCollectables(all)))
-            }
-            "send-selected" if !all.is_empty() => {
-                nav_child.set(Some(NavChild::SendCollectables(all)))
-            }
-            _ => {}
-        }
-    });
-
+    let selected_ordered_ref =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new())));
     let q = query.read().clone();
     let searching = !q.trim().is_empty();
     let mut terms: Vec<String> = if searching {
@@ -1156,7 +1171,101 @@ pub fn InventoryPanel(
         *last_grouped.borrow_mut() = Some(Arc::clone(g));
     }
     let active_grouped: Option<Arc<GroupedInventory>> =
-        resolved_grouped.or_else(|| last_grouped.borrow().clone());
+        resolved_grouped.clone().or_else(|| last_grouped.borrow().clone());
+
+    // Reconcile selection against currently visible items (matching TS `reconcileCollectableSelection`
+    // on search-filtered `availableItems`), dropping hidden or removed outpoints.
+    {
+        let current_selected = selected_outpoints.peek();
+        if !current_selected.is_empty() {
+            let visible_outpoints: Option<std::collections::HashSet<&str>> = if !searching {
+                Some(snap.items.iter().map(|i| i.outpoint.as_str()).collect())
+            } else {
+                resolved_grouped.as_ref().map(|g| {
+                    g.visible_indices
+                        .iter()
+                        .filter_map(|&idx| snap.items.get(idx).map(|i| i.outpoint.as_str()))
+                        .collect()
+                })
+            };
+            if let Some(visible) = visible_outpoints {
+                let kept: BTreeSet<String> = current_selected
+                    .iter()
+                    .filter(|op| visible.contains(op.as_str()))
+                    .cloned()
+                    .collect();
+                let changed = *current_selected != kept;
+                let prev_len = current_selected.len();
+                let kept_len = kept.len();
+                drop(current_selected);
+                if changed {
+                    trace_collect_select(&format!("reconcile dropped={} kept={} searching={searching}", prev_len.saturating_sub(kept_len), kept_len));
+                    selected_outpoints.set(kept);
+                }
+            }
+        }
+    }
+
+    let selected_set = selected_outpoints.read().clone();
+    let selected_ordered: Vec<String> = if selected_set.is_empty() {
+        Vec::new()
+    } else if searching {
+        if let Some(ref g) = resolved_grouped {
+            g.visible_indices
+                .iter()
+                .filter_map(|&idx| snap.items.get(idx))
+                .filter(|item| selected_set.contains(&item.outpoint))
+                .map(|item| item.outpoint.clone())
+                .collect()
+        } else {
+            snap.items
+                .iter()
+                .filter(|item| selected_set.contains(&item.outpoint))
+                .map(|item| item.outpoint.clone())
+                .collect()
+        }
+    } else {
+        snap.items
+            .iter()
+            .filter(|item| selected_set.contains(&item.outpoint))
+            .map(|item| item.outpoint.clone())
+            .collect()
+    };
+    *selected_ordered_ref.borrow_mut() = selected_ordered.clone();
+
+    // Selection dock: Cancel (danger) · Burn (N) · Send (N), matching TS `InventoryPanel.tsx`.
+    if let Some(mut dock) = dock_spec {
+        let desired = selection_dock_spec(selected_ordered.len());
+        if *dock.peek() != desired {
+            dock.set(desired);
+        }
+    }
+    use_effect(move || {
+        let Some(trigger) = dock_trigger else {
+            return;
+        };
+        let trig = *trigger.read();
+        if trig.seq == *last_seq.peek() {
+            return;
+        }
+        last_seq.set(trig.seq);
+        let all: Vec<String> = selected_ordered_ref.borrow().clone();
+        match trig.action_id {
+            "cancel-selection" => {
+                selected_outpoints.set(BTreeSet::new());
+                if let Some(mut dock) = dock_spec {
+                    dock.set(None);
+                }
+            }
+            "burn-selected" if !all.is_empty() => {
+                nav_child.set(Some(NavChild::BurnCollectables(all)))
+            }
+            "send-selected" if !all.is_empty() => {
+                nav_child.set(Some(NavChild::SendCollectables(all)))
+            }
+            _ => {}
+        }
+    });
 
     // Progressive first-frame reveal: mount the first 12 shelves immediately (filling the
     // viewport with <= 48 facepile icons instead of 120), then expand to 30 on the next tick.
@@ -1198,7 +1307,7 @@ pub fn InventoryPanel(
         div {
             class: "nav-section-body nav-section-with-scroll",
             "data-aeon-scope": "collectables",
-            "data-aeon-state": "view",
+            "data-aeon-state": cur_view.as_str(),
             "data-view": cur_view.as_str(),
 
             div { class: "connected-panel-head",
@@ -1369,7 +1478,15 @@ pub fn InventoryPanel(
                                                                     }
                                                                 }
                                                             }
+                                                            let count = next.len();
+                                                            trace_collect_select(&format!("shelf.on_change all_now={all_now} count={count} has_dock={}", dock_spec.is_some()));
                                                             selected_outpoints.set(next);
+                                                            if let Some(mut dock) = dock_spec {
+                                                                let desired = selection_dock_spec(count);
+                                                                if *dock.peek() != desired {
+                                                                    dock.set(desired);
+                                                                }
+                                                            }
                                                         },
                                                     }
                                                 }
@@ -1378,7 +1495,7 @@ pub fn InventoryPanel(
                                                         for (cid, label, members) in collections.iter() {
                                                             section { class: "collect-nested-collection", key: "{cid}",
                                                                 h4 { class: "collect-section-title collect-nested-title", "{label}" }
-                                                                {collect_items_list(cid, members, &snap, grid, &selected_set, nav_child, selected_outpoints, shelf_view)}
+                                                                {collect_items_list(cid, members, &snap, grid, &selected_set, nav_child, selected_outpoints, dock_spec, shelf_view)}
                                                             }
                                                         }
                                                         if !uncollected.is_empty() {
@@ -1386,7 +1503,7 @@ pub fn InventoryPanel(
                                                                 if !collections.is_empty() {
                                                                     h4 { class: "collect-section-title collect-nested-title", "Uncollected" }
                                                                 }
-                                                                {collect_items_list(&format!("{}|uncollected", shelf.key), uncollected, &snap, grid, &selected_set, nav_child, selected_outpoints, shelf_view)}
+                                                                {collect_items_list(&format!("{}|uncollected", shelf.key), uncollected, &snap, grid, &selected_set, nav_child, selected_outpoints, dock_spec, shelf_view)}
                                                             }
                                                         }
                                                     }
@@ -1414,7 +1531,7 @@ pub fn InventoryPanel(
                                 if !grouped.shelves.is_empty() {
                                     h3 { class: "collect-section-title", "No issuer" }
                                 }
-                                {collect_items_list("ungrouped", &grouped.ungrouped, &snap, grid, &selected_set, nav_child, selected_outpoints, shelf_view)}
+                                {collect_items_list("ungrouped", &grouped.ungrouped, &snap, grid, &selected_set, nav_child, selected_outpoints, dock_spec, shelf_view)}
                             }
                         }
                     }
@@ -2334,7 +2451,7 @@ mod burn_economics_ts_port_tests {
                                         h3 { class: "collect-section-title", "Pixel Foxes" }
                                         ul { class: "collection-grid collectables-grid",
                                             for item in items.iter().skip(shelf * 2).take(2) {
-                                                {collect_grid_card(item, Some(art.clone()), false, nav_child, selected)}
+                                                {collect_grid_card(item, Some(art.clone()), false, nav_child, selected, None)}
                                             }
                                         }
                                     }

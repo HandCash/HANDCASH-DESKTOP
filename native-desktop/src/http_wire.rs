@@ -2,7 +2,7 @@
 //! stream (plain `TcpStream` or `rustls::StreamOwned`).
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HEADER_COUNT: usize = 128;
@@ -13,6 +13,7 @@ pub struct HttpRequest {
     pub path: String,
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
+    pub keep_alive: bool,
 }
 
 #[derive(Debug)]
@@ -28,10 +29,33 @@ pub fn read_http_request<R: Read>(
     max_body_bytes: usize,
 ) -> Result<HttpRequest, ParseError> {
     let mut reader = BufReader::new(stream);
+    read_http_request_from_reader(&mut reader, max_body_bytes)
+}
+
+/// Read a single HTTP/1.1 request from an existing [`BufRead`] (preserving any
+/// buffered bytes across HTTP/1.1 keep-alive requests).
+pub fn read_http_request_from_reader<R: BufRead>(
+    reader: &mut R,
+    max_body_bytes: usize,
+) -> Result<HttpRequest, ParseError> {
     let mut req_line = String::new();
-    let n = reader
-        .read_line(&mut req_line)
-        .map_err(|e| ParseError::BadRequest(e.to_string()))?;
+    let n = match reader.read_line(&mut req_line) {
+        Ok(n) => n,
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::TimedOut
+                    | ErrorKind::WouldBlock
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+            ) =>
+        {
+            return Err(ParseError::Eof);
+        }
+        Err(e) => return Err(ParseError::BadRequest(e.to_string())),
+    };
     if n == 0 {
         return Err(ParseError::Eof);
     }
@@ -47,6 +71,7 @@ pub fn read_http_request<R: Read>(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ParseError::BadRequest("missing target".into()))?
         .to_string();
+    let version = parts.next().unwrap_or("HTTP/1.1");
     let path = raw_target
         .split('?')
         .next()
@@ -83,7 +108,7 @@ pub fn read_http_request<R: Read>(
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
 
     let body = if is_chunked {
-        read_chunked_body(&mut reader, max_body_bytes)?
+        read_chunked_body(reader, max_body_bytes)?
     } else if let Some(cl_raw) = headers.get("content-length") {
         let len: usize = cl_raw
             .trim()
@@ -101,11 +126,25 @@ pub fn read_http_request<R: Read>(
         Vec::new()
     };
 
+    let conn_header = headers
+        .get("connection")
+        .map(|v| v.to_ascii_lowercase());
+    let keep_alive = if version.eq_ignore_ascii_case("HTTP/1.0") {
+        conn_header
+            .as_deref()
+            .is_some_and(|v| v.contains("keep-alive"))
+    } else {
+        !conn_header
+            .as_deref()
+            .is_some_and(|v| v.contains("close"))
+    };
+
     Ok(HttpRequest {
         method,
         path,
         headers,
         body,
+        keep_alive,
     })
 }
 
@@ -158,22 +197,35 @@ pub fn write_http_response<W: Write>(
     extra_headers: &[(&str, &str)],
     body: &[u8],
 ) -> std::io::Result<()> {
+    write_http_response_with_connection(stream, status, content_type, extra_headers, body, false)
+}
+
+pub fn write_http_response_with_connection<W: Write>(
+    stream: &mut W,
+    status: u16,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    keep_alive: bool,
+) -> std::io::Result<()> {
     let reason = reason_phrase(status);
-    let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    let mut buf = Vec::with_capacity(256 + body.len());
+    use std::io::Write as _;
+    let _ = write!(
+        buf,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n",
         body.len()
     );
     for (k, v) in extra_headers {
-        head.push_str(k);
-        head.push_str(": ");
-        head.push_str(v);
-        head.push_str("\r\n");
+        buf.extend_from_slice(k.as_bytes());
+        buf.extend_from_slice(b": ");
+        buf.extend_from_slice(v.as_bytes());
+        buf.extend_from_slice(b"\r\n");
     }
-    head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
-    if !body.is_empty() {
-        stream.write_all(body)?;
-    }
+    buf.extend_from_slice(b"\r\n");
+    buf.extend_from_slice(body);
+    stream.write_all(&buf)?;
     stream.flush()
 }
 

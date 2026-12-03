@@ -527,6 +527,20 @@ export const storageRegistry = Object.freeze({
     scope: 'wallet',
     version: 1,
   }),
+  /** Cached Solana (SOL + SPL token) balances for the open account. */
+  solana: defineStorage({
+    key: 'handcash.solana.v1',
+    owner: 'balance',
+    scope: 'wallet',
+    version: 1,
+  }),
+  /** User-configured direct Solana JSON-RPC endpoint (Settings -> Labs). */
+  solanaRpcUrl: defineStorage({
+    key: 'handcash.solana.rpcUrl.v1',
+    owner: 'settings',
+    scope: 'device',
+    version: 1,
+  }),
   /** IndexedDB: the wallet's Bitcoin header chain from the shipped checkpoint (hashes only), for BRC-213 burial checks. Chain facts. */
   btcHeaders: defineStorage({
     key: 'handcash-btc-headers',
@@ -833,6 +847,12 @@ export const storageRegistry = Object.freeze({
   }),
   dogeMarket: defineStorage({
     key: 'handcash.brc100.dogeMarket',
+    owner: 'market-data',
+    scope: 'device',
+    version: 1,
+  }),
+  solMarket: defineStorage({
+    key: 'handcash.brc100.solMarket',
     owner: 'market-data',
     scope: 'device',
     version: 1,

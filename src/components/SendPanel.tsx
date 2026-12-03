@@ -2,13 +2,13 @@ import { withTimeout } from '../wallet/timing'
 import { errorText } from '../wallet/errorText'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMachine } from '@xstate/react'
-import { AssetPicker, NETWORK_OPTIONS, swapCoinOption, useNetworkOptions } from './NetworkPicker'
-import { useCoinPrices, useHeldArcUsd, useHeldCoins } from '../features/heldCoins'
+import { AssetPicker, swapCoinOption, useNetworkOptions } from './NetworkPicker'
+import { useCoinPrices, useHeldArcUsd, useHeldCoins, useHeldSol, useHeldSplTokens } from '../features/heldCoins'
 import { COIN_WALLETS } from '../features/coinWallets'
 import { coinUsd as coinUnitsUsd } from '../wallet/heldValue'
 import { COIN_INFO, formatCoin, formatCoinShort, isCoinChain } from '../wallet/coins/coinChains'
 import { parseTokenAmount } from '../wallet/amounts'
-import type { MarketCoin } from '../wallet/bsvMarket'
+import { getCachedBsvMarket } from '../wallet/bsvMarket'
 import {
   ARC_USD_DECIMALS,
   ARC_USD_PAYMENT_ETA,
@@ -65,6 +65,17 @@ import { tryParsePeerPayUri } from '../wallet/peerPayUri'
 import { parseHandleInput } from '../wallet/handleResolve'
 import { isBsvAddress } from '../wallet/swap/exolixSwap'
 import { isEthAddress } from '../wallet/arcUsdc/address'
+import {
+  SOL_DECIMALS,
+  SOLANA_PAYMENT_ETA,
+  formatLamports,
+  formatSolShort,
+  formatUnits,
+  formatUnitsShort,
+  isSolanaAddress,
+  solanaWallet,
+  splMintFromAssetId,
+} from '../wallet/solana'
 import { offlinePaymentBlockedMessage } from '../wallet/paymentPolicy'
 import type { Chain } from '../wallet/vault'
 import { useDisplayBalanceSats } from '../hooks/useDisplayBalanceSats'
@@ -162,7 +173,12 @@ export function SendPanel({
   const reviewBusy = sendSnap.matches({ editing: { amount: 'checking' } })
   const choosingDestination = sendSnap.matches({ editing: 'destination' })
   const [scanningTo, setScanningTo] = useState(false)
-  const [network, setNetwork] = useState<MarketCoin>('bsv')
+  const [network, setNetwork] = useState<string>('bsv')
+  const [splFeeEstimate, setSplFeeEstimate] = useState<{
+    feeLamports: bigint
+    ataRentLamports: bigint
+    needsAtaCreation: boolean
+  } | null>(null)
   const [destAssetId, setDestAssetId] = useState('bsv')
   const [swapCoins, setSwapCoins] = useState<MarketSwapCurrency[]>([])
   /** Local draft — syncing every keystroke through XState re-rendered the whole panel. */
@@ -175,44 +191,85 @@ export function SendPanel({
   /** A native coin network: the same flow pays that coin from this wallet's own key on its chain. */
   const coin = isCoinChain(network) ? network : null
   const isArcUsd = network === 'arc-usd'
-  const coinInfo = coin ? COIN_INFO[coin] : null
-  const coinWallet = coin ? COIN_WALLETS[coin] : null
+  const isSol = network === 'sol'
   const heldCoins = useHeldCoins()
   const heldArcUsd = useHeldArcUsd()
+  const heldSol = useHeldSol()
+  const heldSplTokens = useHeldSplTokens()
+  const splMint = splMintFromAssetId(network)
+  const splToken = splMint ? heldSplTokens.find((t) => t.mint === splMint) ?? null : null
+  const isSolana = isSol || splToken !== null
+  const coinInfo = coin ? COIN_INFO[coin] : null
+  const coinWallet = coin ? COIN_WALLETS[coin] : null
   const coinPrices = useCoinPrices()
-  const heldUnits = isArcUsd ? heldArcUsd : coin ? heldCoins[coin] : 0n
-  const usdPerCoin = isArcUsd ? 1 : coin ? coinPrices[coin] : null
-  const ticker = isArcUsd ? 'USDC' : coinInfo?.ticker ?? 'BSV'
-  const payableDecimals = isArcUsd ? ARC_USD_DECIMALS : coinInfo?.decimals ?? null
+  const solPriceUsd = getCachedBsvMarket('sol')?.priceUsd ?? null
+  const heldUnits = isArcUsd
+    ? heldArcUsd
+    : isSol
+      ? heldSol
+      : splToken
+        ? BigInt(splToken.amount)
+        : coin
+          ? heldCoins[coin]
+          : 0n
+  const usdPerCoin = isArcUsd
+    ? 1
+    : isSol
+      ? solPriceUsd
+      : splToken
+        ? (splToken.usdPeg ?? null)
+        : coin
+          ? coinPrices[coin]
+          : null
+  const ticker = isArcUsd ? 'USDC' : isSol ? 'SOL' : splToken ? splToken.symbol : coinInfo?.ticker ?? 'BSV'
+  const payableDecimals = isArcUsd
+    ? ARC_USD_DECIMALS
+    : isSol
+      ? SOL_DECIMALS
+      : splToken
+        ? splToken.decimals
+        : coinInfo?.decimals ?? null
   const destIsNative = destAssetId === 'bsv'
   const destAsset = isArcUsd
     ? { id: 'arc-usd', label: 'USDC', eta: ARC_USD_PAYMENT_ETA }
-    : coin && coinInfo && coinWallet
-    ? { id: coin, label: coinInfo.label, eta: coinWallet.binding.paymentEta }
-    : destIsNative
-    ? { id: 'bsv', label: 'BSV', eta: NATIVE_BSV_ETA }
-    : {
-        id: destAssetId,
-        label: swapCoins.find((c) => c.code === destAssetId)?.code ?? destAssetId,
-        eta: SWAP_ETA,
-      }
-  const destReady = coin !== null || isArcUsd || destIsNative
+    : isSol
+      ? { id: 'sol', label: 'Solana', eta: SOLANA_PAYMENT_ETA }
+      : splToken
+        ? { id: network, label: `${splToken.symbol} · Solana`, eta: SOLANA_PAYMENT_ETA }
+        : coin && coinInfo && coinWallet
+          ? { id: coin, label: coinInfo.label, eta: coinWallet.binding.paymentEta }
+          : destIsNative
+            ? { id: 'bsv', label: 'BSV', eta: NATIVE_BSV_ETA }
+            : {
+                id: destAssetId,
+                label: swapCoins.find((c) => c.code === destAssetId)?.code ?? destAssetId,
+                eta: SWAP_ETA,
+              }
+  const destReady = coin !== null || isArcUsd || isSolana || destIsNative
   /** Every coin this wallet sends natively, with what it holds of each, then coins a recipient gets through a swap. */
   const networkOptions = useNetworkOptions()
-  const nativeTickers = new Set(NETWORK_OPTIONS.map((o) => o.sym))
+  const nativeTickers = new Set(networkOptions.map((o) => o.sym))
   nativeTickers.add('USDC')
   const coinOptions = [
-    ...networkOptions.map((o) => ({
-      ...o,
-      detail:
-        o.value === 'bsv'
-          ? formatBsvSignificant(balanceSats, 4).replace(/\s*BSV$/, '')
-          : isCoinChain(o.value)
-            ? formatCoinShort(o.value, heldCoins[o.value])
-            : o.value === 'arc-usd'
-              ? formatUsdcAtoms(heldArcUsd)
-              : undefined,
-    })),
+    ...networkOptions.map((o) => {
+      const optMint = splMintFromAssetId(o.value)
+      const optSpl = optMint ? heldSplTokens.find((t) => t.mint === optMint) : null
+      return {
+        ...o,
+        detail:
+          o.value === 'bsv'
+            ? formatBsvSignificant(balanceSats, 4).replace(/\s*BSV$/, '')
+            : isCoinChain(o.value)
+              ? formatCoinShort(o.value, heldCoins[o.value])
+              : o.value === 'arc-usd'
+                ? formatUsdcAtoms(heldArcUsd)
+                : o.value === 'sol'
+                  ? formatSolShort(heldSol)
+                  : optSpl
+                    ? formatUnitsShort(BigInt(optSpl.amount), optSpl.decimals)
+                    : undefined,
+      }
+    }),
     ...(networkOptions.length > 1 ? swapCoins : [])
       .filter((c) => !nativeTickers.has(c.code))
       .map((c) => ({ ...swapCoinOption(c, `Swap · ${c.eta}`), value: `swap:${c.code}` })),
@@ -254,35 +311,64 @@ export function SendPanel({
     [recipientQuery, friends],
   )
 
-  const coinUsd = coin || isArcUsd ? usdPerCoin : usdPerBsv
+  const coinUsd = coin || isArcUsd || isSolana ? usdPerCoin : usdPerBsv
   /** The amount in the network's smallest unit: satoshis on BSV, the coin's own smallest unit elsewhere. */
-  const amountUnits = (draft: string) =>
-    payableDecimals != null && currency === 'bsv'
-      ? Number(parseTokenAmount(draft.trim(), payableDecimals) ?? 0)
-      : amountToSats(draft, currency, coinUsd)
-  const amountSats = amountUnits(amountDraft)
+  const amountUnitsBig = (draft: string): bigint => {
+    if (payableDecimals != null && currency === 'bsv') {
+      const parsed = parseTokenAmount(draft.trim(), payableDecimals)
+      return parsed ? BigInt(parsed) : 0n
+    }
+    if (payableDecimals != null && currency === 'usd') {
+      const parsed = Number(draft.trim())
+      if (!Number.isFinite(parsed) || parsed <= 0 || coinUsd == null || coinUsd <= 0) return 0n
+      const units = Math.round((parsed / coinUsd) * 10 ** payableDecimals)
+      return Number.isFinite(units) && units > 0 ? BigInt(units) : 0n
+    }
+    return BigInt(amountToSats(draft, currency, coinUsd))
+  }
+  const amountUnits = (draft: string) => Number(amountUnitsBig(draft))
+  const amountBig = amountUnitsBig(amountDraft)
+  const amountSats = Number(amountBig)
   const coinAmountUsd = isArcUsd
-    ? Number(BigInt(amountSats)) / 10 ** ARC_USD_DECIMALS
-    : coin
-      ? coinUnitsUsd(coin, BigInt(amountSats), usdPerCoin)
-      : null
+    ? Number(amountBig) / 10 ** ARC_USD_DECIMALS
+    : isSol
+      ? solPriceUsd == null
+        ? null
+        : (Number(amountBig) / 10 ** SOL_DECIMALS) * solPriceUsd
+      : splToken
+        ? splToken.usdPeg == null
+          ? null
+          : (Number(amountBig) / 10 ** splToken.decimals) * splToken.usdPeg
+        : coin
+          ? coinUnitsUsd(coin, amountBig, usdPerCoin)
+          : null
   const amountLabel = isArcUsd
-    ? `${formatUsdcAtoms(BigInt(amountSats))} USDC`
-    : coin
-      ? `${formatCoin(coin, BigInt(amountSats))} ${ticker}`
-      : formatTypedAmount(amountDraft, currency)
+    ? `${formatUsdcAtoms(amountBig)} USDC`
+    : isSol
+      ? `${formatLamports(amountBig)} SOL`
+      : splToken
+        ? `${formatUnits(amountBig, splToken.decimals)} ${splToken.symbol}`
+        : coin
+          ? `${formatCoin(coin, amountBig)} ${ticker}`
+          : formatTypedAmount(amountDraft, currency)
   const amountSecondary =
-    amountSats <= 0 ? null
-    : coin || isArcUsd ? (coinAmountUsd == null ? null : formatUsd(coinAmountUsd))
+    amountBig <= 0n ? null
+    : coin || isArcUsd || isSolana ? (coinAmountUsd == null ? null : formatUsd(coinAmountUsd))
     : formatSecondaryFromSats(amountSats, currency, usdPerBsv)
-  const overHeld = (coin !== null || isArcUsd) && BigInt(amountSats) > heldUnits
+  const overHeld = (coin !== null || isArcUsd || isSolana) && amountBig > heldUnits
 
   /** A recipient is payable only when it is a resolved identity or an address valid on this network. */
   const recipientTo = sendSnap.context.to.trim()
   const recipientValid =
     recipientTo.length > 0 &&
     (!!sendSnap.context.payeeIdentityKey ||
-      (isArcUsd ? isEthAddress(recipientTo) : coin ? true : isBsvAddress(recipientTo)))
+      (isArcUsd
+        ? isEthAddress(recipientTo)
+        : isSolana
+          ? isSolanaAddress(recipientTo)
+          : coin
+            ? true
+            : isBsvAddress(recipientTo)))
   const recipientInvalid = recipientTo.length > 0 && !recipientValid
 
   const canReview =
@@ -305,13 +391,29 @@ export function SendPanel({
     playWalletSound('soft')
     syncAmountToMachine(amountDraft)
     send({ type: 'CHECK' })
-    if (coinWallet || isArcUsd) {
+    if (coinWallet || isArcUsd || isSolana) {
       try {
         // A payment to an identity is refused here, before review, unless its wallet's signed record says it receives the coin.
         if (isArcUsd) {
-          await arcUsdWallet.preflightRecipient(coinRecipientArgs(String(amountSats)))
+          await arcUsdWallet.preflightRecipient(coinRecipientArgs(amountBig.toString()))
+        } else if (isSol) {
+          solanaWallet.preflightSendSol({ address: recipientTo, lamports: amountBig.toString(), identityKey: payeeKey ?? undefined })
+          setSplFeeEstimate(null)
+        } else if (splToken) {
+          solanaWallet.preflightSendSpl({
+            address: recipientTo,
+            mint: splToken.mint,
+            amount: amountBig.toString(),
+            decimals: splToken.decimals,
+            tokenProgram: splToken.tokenProgram,
+            identityKey: payeeKey ?? undefined,
+          })
+          const est = await solanaWallet
+            .estimateSplSendFee({ to: recipientTo, mint: splToken.mint, tokenProgram: splToken.tokenProgram })
+            .catch(() => null)
+          setSplFeeEstimate(est)
         } else {
-          await coinWallet!.preflightRecipient(coinRecipientArgs(String(amountSats)))
+          await coinWallet!.preflightRecipient(coinRecipientArgs(amountBig.toString()))
         }
         send({ type: 'REVIEW' })
       } catch (err) {
@@ -477,19 +579,32 @@ export function SendPanel({
   const confirmSend = () => {
     if (!destReady) return
     syncAmountToMachine(amountDraft)
-    if ((coinWallet && coinInfo) || isArcUsd) {
-      const args = coinRecipientArgs(String(amountSats))
+    if ((coinWallet && coinInfo) || isArcUsd || isSolana) {
+      const args = coinRecipientArgs(amountBig.toString())
       const label = recipientLabel
       const toLabel = sendSnap.context.friendLabel ?? undefined
       const sent = amountLabel
-      const networkLabel = isArcUsd ? 'Arc' : coinInfo!.label
+      const networkLabel = isArcUsd ? 'Arc' : isSolana ? 'Solana' : coinInfo!.label
       send({ type: 'CONFIRM' })
       onClose()
       void (async () => {
         try {
           const paid = isArcUsd
             ? await arcUsdWallet.send(args, { toLabel })
-            : await coinWallet!.send(args, { toLabel })
+            : isSol
+              ? await solanaWallet.sendSol({ address: recipientTo, lamports: amountBig.toString() }, { toLabel })
+              : splToken
+                ? await solanaWallet.sendSplToken(
+                    {
+                      address: recipientTo,
+                      mint: splToken.mint,
+                      amount: amountBig.toString(),
+                      decimals: splToken.decimals,
+                      tokenProgram: splToken.tokenProgram,
+                    },
+                    { toLabel },
+                  )
+                : await coinWallet!.send(args, { toLabel })
           playPaymentSuccessSound()
           toastSuccess(
             paid.status === 'sent' ? 'Sent' : 'Signed',
@@ -665,7 +780,8 @@ export function SendPanel({
             setAmountDraft('')
             send({ type: 'EDIT', to: '', amount: '', friendLabel: null, payeeIdentityKey: null })
             setDestAssetId('bsv')
-            setNetwork(next as MarketCoin)
+            setSplFeeEstimate(null)
+            setNetwork(next)
           }}
         />
       )}
@@ -799,9 +915,11 @@ export function SendPanel({
                       placeholder={
                         isArcUsd
                           ? '0x Arc address'
-                          : coinInfo
-                            ? `Friend, $handle, wallet key, or ${coinInfo.label} address (${coinInfo.addressHint})`
-                            : 'Friend, $handle, peerpay:, address, or wallet key'
+                          : isSolana
+                            ? 'Solana address'
+                            : coinInfo
+                              ? `Friend, $handle, wallet key, or ${coinInfo.label} address (${coinInfo.addressHint})`
+                              : 'Friend, $handle, peerpay:, address, or wallet key'
                       }
                       autoComplete="off"
                       spellCheck={false}
@@ -823,7 +941,11 @@ export function SendPanel({
                 )}
                 {recipientInvalid && !parseHandleInput(recipientQuery) ? (
                   <p className="wallet-sync-note is-error" role="alert">
-                    {isArcUsd ? 'Enter a valid 0x Arc address.' : 'Not a valid recipient address.'}
+                    {isArcUsd
+                      ? 'Enter a valid 0x Arc address.'
+                      : isSolana
+                        ? 'Enter a valid Solana address.'
+                        : 'Not a valid recipient address.'}
                   </p>
                 ) : null}
                 {resolvedName ? (
@@ -896,11 +1018,19 @@ export function SendPanel({
               <p className="send-confirm-to">
                 to <strong>{recipientLabel}</strong>
               </p>
-              {sendSnap.context.friendLabel || coin || isArcUsd ? (
+              {sendSnap.context.friendLabel || coin || isArcUsd || isSolana ? (
                 <p className="mono send-confirm-address">{sendSnap.context.to}</p>
               ) : null}
               {isArcUsd ? (
                 <p className="send-confirm-note">Plus the Arc network fee. Can't be undone.</p>
+              ) : splToken ? (
+                <p className="send-confirm-note">
+                  {splFeeEstimate?.needsAtaCreation
+                    ? `Plus ~${formatLamports(splFeeEstimate.feeLamports + splFeeEstimate.ataRentLamports)} SOL (network fee + recipient token account rent). Can't be undone.`
+                    : "Plus ~0.000005 SOL network fee. Can't be undone."}
+                </p>
+              ) : isSol ? (
+                <p className="send-confirm-note">Plus ~0.000005 SOL network fee. Can't be undone.</p>
               ) : coinInfo ? (
                 <p className="send-confirm-note">
                   Plus the {coinInfo.label} network fee. Can't be undone.

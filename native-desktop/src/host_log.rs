@@ -16,11 +16,17 @@ const MIN_READ_BYTES: usize = 4_096;
 const DEFAULT_READ_BYTES: usize = 256_000;
 const MAX_READ_BYTES: usize = 1_048_576;
 
+#[derive(Default)]
+struct LogFileState {
+    file: Option<fs::File>,
+    written_bytes: u64,
+}
+
 pub struct HostLog {
     dir: PathBuf,
     file: PathBuf,
     old_file: PathBuf,
-    lock: Mutex<()>,
+    writer: Mutex<LogFileState>,
     scrubber: LogScrubber,
 }
 
@@ -40,11 +46,40 @@ impl HostLog {
             dir,
             file,
             old_file,
-            lock: Mutex::new(()),
+            writer: Mutex::new(LogFileState::default()),
             scrubber: LogScrubber::new_random(),
         });
         log.append("info", "shell", "handcash-shell log initialized");
         log
+    }
+
+    fn ensure_open_locked<'a>(&self, state: &'a mut LogFileState) -> Option<&'a mut fs::File> {
+        if state.file.is_some() && state.written_bytes >= MAX_LOG_FILE_BYTES {
+            state.file = None;
+            let _ = fs::remove_file(&self.old_file);
+            let _ = fs::rename(&self.file, &self.old_file);
+            state.written_bytes = 0;
+        }
+        if state.file.is_none() {
+            let _ = fs::create_dir_all(&self.dir);
+            if let Ok(meta) = fs::metadata(&self.file) {
+                if meta.len() >= MAX_LOG_FILE_BYTES {
+                    let _ = fs::remove_file(&self.old_file);
+                    let _ = fs::rename(&self.file, &self.old_file);
+                    state.written_bytes = 0;
+                } else {
+                    state.written_bytes = meta.len();
+                }
+            } else {
+                state.written_bytes = 0;
+            }
+            if let Ok(f) = OpenOptions::new().create(true).append(true).open(&self.file) {
+                #[cfg(unix)]
+                let _ = fs::set_permissions(&self.file, fs::Permissions::from_mode(0o600));
+                state.file = Some(f);
+            }
+        }
+        state.file.as_mut()
     }
 
     pub fn append(&self, level: &str, source: &str, message: &str) {
@@ -57,20 +92,16 @@ impl HostLog {
             scrubbed
         );
         eprint!("{line}");
-        let Ok(_guard) = self.lock.lock() else {
+        let Ok(mut state) = self.writer.lock() else {
             return;
         };
-        let _ = fs::create_dir_all(&self.dir);
-        if let Ok(meta) = fs::metadata(&self.file) {
-            if meta.len() >= MAX_LOG_FILE_BYTES {
-                let _ = fs::remove_file(&self.old_file);
-                let _ = fs::rename(&self.file, &self.old_file);
+        let bytes = line.as_bytes();
+        if let Some(f) = self.ensure_open_locked(&mut state) {
+            if f.write_all(bytes).is_ok() {
+                state.written_bytes = state.written_bytes.saturating_add(bytes.len() as u64);
+            } else {
+                state.file = None;
             }
-        }
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.file) {
-            #[cfg(unix)]
-            let _ = fs::set_permissions(&self.file, fs::Permissions::from_mode(0o600));
-            let _ = f.write_all(line.as_bytes());
         }
     }
 
@@ -86,7 +117,7 @@ impl HostLog {
             .and_then(|v| usize::try_from(v).ok())
             .map(|v| v.clamp(MIN_READ_BYTES, MAX_READ_BYTES))
             .unwrap_or(DEFAULT_READ_BYTES);
-        let _guard = self.lock.lock().ok();
+        let _guard = self.writer.lock().ok();
         match fs::read(&self.file) {
             Ok(buf) => {
                 let truncated = buf.len() > max_bytes;

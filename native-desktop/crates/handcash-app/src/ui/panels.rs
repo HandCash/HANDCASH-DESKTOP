@@ -1738,9 +1738,22 @@ pub fn SettingsPanel(
                 }
 
                 // Preferences section
+                {
+                    let fiat_menu = use_aeon_machine::<FiatCurrencyMenuMachine>();
+                    let shared_menu = try_use_context::<crate::ui::chrome::OpenMenuSignal>();
+                    let fiat_open = matches!(fiat_menu.state(), FiatCurrencyMenuState::Open)
+                        && shared_menu
+                            .map(|m| *m.0.read() == Some("settings-fiat"))
+                            .unwrap_or(true);
+                    rsx! {
                 crate::ui::primitives::SettingsSection {
                     title: "Preferences".to_string(),
                     part: "preferences",
+                    style: if fiat_open {
+                        Some("position: relative; z-index: 50;".to_string())
+                    } else {
+                        None
+                    },
                     ul { class: "settings-list",
                         crate::ui::primitives::SettingsControlRow {
                             icon: Some(rsx! { PaletteIcon { size: 20 } }),
@@ -1831,24 +1844,18 @@ pub fn SettingsPanel(
                             }
                         }
 
-                        {
-                            let fiat_menu = use_aeon_machine::<FiatCurrencyMenuMachine>();
-                            let fiat_open = matches!(fiat_menu.state(), FiatCurrencyMenuState::Open);
-                            rsx! {
-                                li {
-                                    style: if fiat_open { "position: relative; z-index: 50;" } else { "position: relative;" },
-                                    list_row::Root { "data-aeon-layout": "control",
-                                        list_row::Leading {
-                                            span { class: "settings-row-icon", "data-tone": "default",
-                                                ArcUsdGlyphIcon { size: 20 }
-                                            }
-                                        }
-                                        list_row::Label { "Currency" }
-                                        list_row::Description { "Currency for balances and totals." }
-                                        list_row::Trailing {
-                                            SettingsFiatDropdown { fiat_code, menu: Some(fiat_menu) }
-                                        }
+                        li {
+                            style: if fiat_open { "position: relative; z-index: 50;" } else { "position: relative;" },
+                            list_row::Root { "data-aeon-layout": "control",
+                                list_row::Leading {
+                                    span { class: "settings-row-icon", "data-tone": "default",
+                                        ArcUsdGlyphIcon { size: 20 }
                                     }
+                                }
+                                list_row::Label { "Currency" }
+                                list_row::Description { "Currency for balances and totals." }
+                                list_row::Trailing {
+                                    SettingsFiatDropdown { fiat_code, menu: Some(fiat_menu) }
                                 }
                             }
                         }
@@ -1942,6 +1949,8 @@ pub fn SettingsPanel(
                         }
                     }
                 }
+                    }
+                }
 
                 // Apps section
                 section { class: "settings-group", "data-aeon-part": "chart-apps",
@@ -1960,6 +1969,12 @@ pub fn SettingsPanel(
                 section { class: "settings-group", "data-aeon-part": "support",
                     h3 { class: "settings-group-title", "Support" }
                     ul { class: "settings-list",
+                        SettingsNavRow {
+                            label: "Support & troubleshooting",
+                            description: "Searchable FAQ and read-only local wallet diagnostics",
+                            icon: setting_icon(SettingSubpage::Support),
+                            onclick: move |_| open(SettingSubpage::Support),
+                        }
                         SettingsNavRow {
                             label: "Wallet health",
                             description: if alerting { String::new() } else { health_desc.clone() },
@@ -2035,8 +2050,20 @@ pub fn SettingsFiatDropdown(
     let services = use_context::<Arc<AppServices>>();
     let local_menu = use_aeon_machine::<FiatCurrencyMenuMachine>();
     let fiat_menu = menu.unwrap_or(local_menu);
-    let is_open = matches!(fiat_menu.state(), FiatCurrencyMenuState::Open);
-    let state_attr = fiat_menu.state_attr();
+    let shared_menu = try_use_context::<crate::ui::chrome::OpenMenuSignal>();
+    let shared_open = shared_menu.map(|m| *m.0.read() == Some("settings-fiat"));
+    let is_open = matches!(fiat_menu.state(), FiatCurrencyMenuState::Open)
+        && shared_open.unwrap_or(true);
+    use_effect(move || {
+        if let Some(m) = shared_menu {
+            if *m.0.read() != Some("settings-fiat")
+                && matches!(fiat_menu.state(), FiatCurrencyMenuState::Open)
+            {
+                fiat_menu.send(FiatCurrencyMenuEvent::Close);
+            }
+        }
+    });
+    let state_attr = if is_open { "open" } else { "closed" };
     let current = *fiat_code.read();
 
     rsx! {
@@ -2044,8 +2071,14 @@ pub fn SettingsFiatDropdown(
             class: "wallet-account-menu settings-fiat-menu",
             "data-aeon-scope": "wallet-account-menu",
             "data-aeon-state": "{state_attr}",
+            onclick: move |e| e.stop_propagation(),
             onkeydown: move |e: KeyboardEvent| {
                 if e.key() == Key::Escape {
+                    if let Some(mut m) = shared_menu {
+                        if *m.0.read() == Some("settings-fiat") {
+                            m.0.set(None);
+                        }
+                    }
                     fiat_menu.send(FiatCurrencyMenuEvent::Close);
                 }
             },
@@ -2057,8 +2090,26 @@ pub fn SettingsFiatDropdown(
                 aria_expanded: is_open,
                 aria_haspopup: "listbox",
                 aria_label: "Currency: {current.iso()}",
-                onclick: move |_| fiat_menu.send(FiatCurrencyMenuEvent::Toggle),
-                span { class: "settings-fiat-flag", aria_hidden: true, "{current.flag()}" }
+                onclick: move |_| {
+                    let next_open = !is_open;
+                    if let Some(mut m) = shared_menu {
+                        m.0.set(if next_open {
+                            Some("settings-fiat")
+                        } else {
+                            None
+                        });
+                    }
+                    if next_open {
+                        if !matches!(fiat_menu.state(), FiatCurrencyMenuState::Open) {
+                            fiat_menu.send(FiatCurrencyMenuEvent::Toggle);
+                        }
+                    } else if matches!(fiat_menu.state(), FiatCurrencyMenuState::Open) {
+                        fiat_menu.send(FiatCurrencyMenuEvent::Close);
+                    }
+                },
+                span { class: "settings-fiat-flag", aria_hidden: true,
+                    crate::icons::FiatFlagIcon { code: current, size: 20 }
+                }
                 span { "{current.iso()}" }
                 ExpandMoreIcon {
                     size: 16,
@@ -2096,12 +2147,19 @@ pub fn SettingsFiatDropdown(
                                                         svc_bg.refresh_fx_rates_async().await;
                                                     });
                                                 }
+                                                if let Some(mut m) = shared_menu {
+                                                    if *m.0.read() == Some("settings-fiat") {
+                                                        m.0.set(None);
+                                                    }
+                                                }
                                                 fiat_menu.send(FiatCurrencyMenuEvent::Choose {
                                                     code: opt.as_str().to_string(),
                                                 });
                                             },
                                             span { class: "wallet-account-option-lead",
-                                                span { class: "settings-fiat-flag", aria_hidden: true, "{opt.flag()}" }
+                                                span { class: "settings-fiat-flag", aria_hidden: true,
+                                                    crate::icons::FiatFlagIcon { code: opt, size: 22 }
+                                                }
                                                 span { class: "wallet-account-option-copy",
                                                     strong { "{opt.iso()}" }
                                                     span { "{opt.name()}" }
@@ -2187,6 +2245,7 @@ fn setting_icon(sub: SettingSubpage) -> Element {
         SettingSubpage::Unlock => rsx! { LockIcon { size: 20 } },
         SettingSubpage::WipeWallet => rsx! { WarningIcon { size: 20 } },
         SettingSubpage::About => rsx! { LaunchIcon { size: 20 } },
+        SettingSubpage::Support => rsx! { InfoIcon { size: 20 } },
         SettingSubpage::Statecharts | SettingSubpage::WalletHealth => {
             rsx! { ActivityIcon { size: 20 } }
         }
@@ -3213,6 +3272,14 @@ pub fn SettingSubpagePanel(
         SettingSubpage::WalletHealth => rsx! {
             WalletHealthPanel { snapshot, toast }
         },
+        SettingSubpage::Support => rsx! {
+            crate::ui::support::SupportAssistantPanel {
+                profile,
+                snap,
+                nav_child,
+                toast,
+            }
+        },
         SettingSubpage::About => rsx! {
             AboutHandCashPanel { nav_child }
         },
@@ -4141,6 +4208,20 @@ fn DeviceHandoffPanel(
     let mut paste_code = use_signal(String::new);
     let mut rev = use_signal(|| 0u64);
     let _ = *rev.read();
+    let peer_lease = use_hook(|| {
+        Arc::new(std::sync::Mutex::new(
+            Option::<handcash_shell::brc100_server::DevicePeerLease>::None,
+        ))
+    });
+    let peer_lease_drop = Arc::clone(&peer_lease);
+    use_drop(move || {
+        if let Ok(mut slot) = peer_lease_drop.lock() {
+            *slot = None;
+        }
+    });
+    let peer_lease_show = Arc::clone(&peer_lease);
+    let peer_lease_hide = Arc::clone(&peer_lease);
+    let svc_show_qr = Arc::clone(&services);
 
     let pair_json = services.build_local_pair_qr_json();
     let qr_src = pair_json.as_ref().map(|j| crate::scan_login::render_qr_svg_data_uri(j));
@@ -4162,7 +4243,14 @@ fn DeviceHandoffPanel(
                     button::Root {
                         variant: button::ButtonVariant::Solid,
                         class: "btn btn-primary",
-                        onclick: move |_| show_qr.set(true),
+                        onclick: move |_| {
+                            if let Ok(mut slot) = peer_lease_show.lock() {
+                                if slot.is_none() {
+                                    *slot = Some(svc_show_qr.brc100.acquire_device_peer_lease());
+                                }
+                            }
+                            show_qr.set(true);
+                        },
                         ScanQrIcon { size: 16 }
                         button::Label { "Show my code" }
                     }
@@ -4204,7 +4292,12 @@ fn DeviceHandoffPanel(
                                     button::Root {
                                         variant: button::ButtonVariant::Ghost,
                                         class: "btn btn-ghost",
-                                        onclick: move |_| show_qr.set(false),
+                                        onclick: move |_| {
+                                            if let Ok(mut slot) = peer_lease_hide.lock() {
+                                                *slot = None;
+                                            }
+                                            show_qr.set(false);
+                                        },
                                         button::Label { "Hide" }
                                     }
                                 }

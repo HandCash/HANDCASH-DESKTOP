@@ -9,6 +9,7 @@ use crate::state::{AppServices, SessionSummary};
 use base64::Engine as _;
 use handcash_primitives::encoding::{decode_hex, encode_hex, hmac_sha256, sha256};
 use handcash_primitives::keys::{brc78_decrypt, sign_ecdsa_compact, SecretKeyBytes, VaultMaster};
+use handcash_shell::brc100_server::DevicePeerLease;
 use handcash_shell::bridge_protocol::BridgeReply;
 use qrcode::render::svg;
 use qrcode::{EcLevel, QrCode};
@@ -157,6 +158,7 @@ struct ScanLoginSession {
     attempts: usize,
     confirmed: bool,
     used_nonces: HashSet<String>,
+    peer_lease: Option<DevicePeerLease>,
 }
 
 pub struct ScanLoginManager {
@@ -192,7 +194,18 @@ impl ScanLoginManager {
     /// Start a new scan-to-sign-in session (replacing any previous one).
     /// Returns `(session_id, payload, qr_text)`.
     pub fn start_session(&self, urls: Vec<String>, label: String) -> (u64, ScanLoginPayload, String) {
-        self.start_session_at(urls, label, now_ms())
+        self.start_session_at_with_lease(urls, label, now_ms(), None)
+    }
+
+    /// Start a new scan-to-sign-in session holding an on-demand [`DevicePeerLease`]
+    /// so the LAN listener (`0.0.0.0:3340`) stays bound only while the session is active.
+    pub fn start_session_with_lease(
+        &self,
+        urls: Vec<String>,
+        label: String,
+        peer_lease: Option<DevicePeerLease>,
+    ) -> (u64, ScanLoginPayload, String) {
+        self.start_session_at_with_lease(urls, label, now_ms(), peer_lease)
     }
 
     pub fn start_session_at(
@@ -200,6 +213,16 @@ impl ScanLoginManager {
         urls: Vec<String>,
         label: String,
         now: i64,
+    ) -> (u64, ScanLoginPayload, String) {
+        self.start_session_at_with_lease(urls, label, now, None)
+    }
+
+    pub fn start_session_at_with_lease(
+        &self,
+        urls: Vec<String>,
+        label: String,
+        now: i64,
+        peer_lease: Option<DevicePeerLease>,
     ) -> (u64, ScanLoginPayload, String) {
         let key = SecretKeyBytes::random();
         let login_key = key
@@ -238,10 +261,14 @@ impl ScanLoginManager {
             attempts: 0,
             confirmed: false,
             used_nonces: HashSet::new(),
+            peer_lease,
         };
-        if let Ok(mut guard) = self.inner.lock() {
-            *guard = Some(session);
-        }
+        let prev = if let Ok(mut guard) = self.inner.lock() {
+            guard.replace(session)
+        } else {
+            None
+        };
+        drop(prev);
         self.phase_tx.send_replace(ScanLoginPhase::Scan {
             qr_text: qr_text.clone(),
             expires_at: payload.expires_at,
@@ -250,9 +277,12 @@ impl ScanLoginManager {
     }
 
     pub fn end_session(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            *guard = None;
-        }
+        let prev = if let Ok(mut guard) = self.inner.lock() {
+            guard.take()
+        } else {
+            None
+        };
+        drop(prev);
         self.phase_tx.send_replace(ScanLoginPhase::Idle);
     }
 
@@ -266,16 +296,19 @@ impl ScanLoginManager {
     }
 
     pub fn expire_if_active(&self, session_id: u64) {
+        let mut released_lease = None;
         if let Ok(mut guard) = self.inner.lock() {
             if let Some(ref mut s) = *guard {
                 if s.id == session_id && !s.done {
                     s.done = true;
+                    released_lease = s.peer_lease.take();
                     self.phase_tx.send_replace(ScanLoginPhase::Ended {
                         reason: ScanLoginEndReason::Expired,
                     });
                 }
             }
         }
+        drop(released_lease);
     }
 
     pub fn is_session_active(&self, session_id: u64) -> bool {
@@ -442,6 +475,8 @@ pub fn handle_scan_login_request_at(
 
     // For `vault`, we decrypt & validate under the lock, then release the lock while
     // installing the vault durably so we never hold the session mutex across disk I/O.
+    // Any released DevicePeerLease is dropped outside the session mutex.
+    let mut released_lease: Option<DevicePeerLease> = None;
     let vault_install_ctx: Option<(VaultTransfer, SecretKeyBytes, String, String, String, i64)> = {
         let Ok(mut guard) = services.scan_login.inner.lock() else {
             return reply(503, json!({ "error": "setup-failed" }));
@@ -450,6 +485,12 @@ pub fn handle_scan_login_request_at(
             return reply(404, json!({ "error": "no-scan-login" }));
         };
         if live.done || live.payload.expires_at <= now {
+            if !live.done {
+                live.done = true;
+                released_lease = live.peer_lease.take();
+            }
+            drop(guard);
+            drop(released_lease);
             return reply(404, json!({ "error": "no-scan-login" }));
         }
         let secret = live.payload.secret.clone();
@@ -511,9 +552,12 @@ pub fn handle_scan_login_request_at(
             }
             if live.code_expires_at <= now {
                 live.done = true;
+                released_lease = live.peer_lease.take();
                 services.scan_login.phase_tx.send_replace(ScanLoginPhase::Ended {
                     reason: ScanLoginEndReason::Expired,
                 });
+                drop(guard);
+                drop(released_lease);
                 return reply(410, json!({ "error": "code-expired" }));
             }
             live.used_nonces.insert(nonce.to_string());
@@ -528,9 +572,12 @@ pub fn handle_scan_login_request_at(
                 live.attempts += 1;
                 if live.attempts >= PAIRING_MAX_ATTEMPTS {
                     live.done = true;
+                    released_lease = live.peer_lease.take();
                     services.scan_login.phase_tx.send_replace(ScanLoginPhase::Ended {
                         reason: ScanLoginEndReason::Locked,
                     });
+                    drop(guard);
+                    drop(released_lease);
                     return reply(423, json!({ "error": "locked", "attemptsLeft": 0 }));
                 }
                 return reply(
@@ -559,9 +606,12 @@ pub fn handle_scan_login_request_at(
                 return reply(401, json!({ "error": "bad-proof" }));
             }
             live.done = true;
+            released_lease = live.peer_lease.take();
             services.scan_login.phase_tx.send_replace(ScanLoginPhase::Ended {
                 reason: ScanLoginEndReason::Refused,
             });
+            drop(guard);
+            drop(released_lease);
             return reply(200, json!({ "ok": true }));
         }
 
@@ -587,6 +637,7 @@ pub fn handle_scan_login_request_at(
                 Err(_) => return reply(400, json!({ "error": "bad-vault" })),
             };
             live.done = true;
+            released_lease = live.peer_lease.take();
             services.scan_login.phase_tx.send_replace(ScanLoginPhase::Restoring);
             Some((
                 transfer,
@@ -600,6 +651,8 @@ pub fn handle_scan_login_request_at(
             return reply(404, json!({ "error": "not-found" }));
         }
     };
+
+    drop(released_lease);
 
     let Some((transfer, key, login_key, approver_key, sealed_hash, expires_at)) = vault_install_ctx
     else {
@@ -1087,5 +1140,74 @@ mod tests {
         svc.set_password_from_open("Strong-test-password-42!").unwrap();
         svc.unlock_with_password("Strong-test-password-42!").unwrap();
         assert_eq!(svc.list_vault_accounts(), accounts);
+    }
+
+    #[test]
+    fn scan_login_binds_device_peer_only_while_active_and_shuts_down_on_end_refuse_expire() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-scan-login-ondemand-{nanos}"));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        svc.brc100.set_device_peer_port(0);
+
+        // 0. Offline before any session starts.
+        assert!(!svc.brc100.is_device_peer_online());
+
+        // 1. Cancel / end_session shuts down listener.
+        let lease = svc.brc100.acquire_device_peer_lease();
+        let port1 = lease.port();
+        assert!(port1 > 0);
+        assert!(svc.brc100.is_device_peer_online());
+        let (_id1, _p1, _q1) = svc
+            .scan_login
+            .start_session_with_lease(lease.lan_urls(), "Linux PC".into(), Some(lease));
+        svc.scan_login.end_session();
+        assert!(!svc.brc100.is_device_peer_online());
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port1)).is_err());
+
+        // 2. Refuse shuts down listener.
+        let lease = svc.brc100.acquire_device_peer_lease();
+        let port2 = lease.port();
+        assert!(svc.brc100.is_device_peer_online());
+        let (_id2, p2, _) = svc
+            .scan_login
+            .start_session_with_lease(lease.lan_urls(), "Linux PC".into(), Some(lease));
+        let approver = SecretKeyBytes::random();
+        let approver_ik = approver.public_key_hex().unwrap().to_ascii_lowercase();
+        let hello_proof = scan_login_proof(&p2.secret, "hello", &approver_ik).unwrap();
+        let r_hello = handle_scan_login_request(
+            &svc,
+            "POST",
+            "/handcash-device/v1/scan-login/hello",
+            &json!({ "approverKey": approver_ik, "label": "Phone", "proof": hello_proof })
+                .to_string(),
+        );
+        assert_eq!(r_hello.status, 200);
+        assert!(svc.brc100.is_device_peer_online());
+        let refuse_proof = scan_login_proof(&p2.secret, "refuse", &approver_ik).unwrap();
+        let r_refuse = handle_scan_login_request(
+            &svc,
+            "POST",
+            "/handcash-device/v1/scan-login/refuse",
+            &json!({ "approverKey": approver_ik, "proof": refuse_proof }).to_string(),
+        );
+        assert_eq!(r_refuse.status, 200);
+        assert!(!svc.brc100.is_device_peer_online());
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port2)).is_err());
+
+        // 3. Expiry shuts down listener.
+        let lease = svc.brc100.acquire_device_peer_lease();
+        let port3 = lease.port();
+        assert!(svc.brc100.is_device_peer_online());
+        let (id3, _p3, _) = svc
+            .scan_login
+            .start_session_with_lease(lease.lan_urls(), "Linux PC".into(), Some(lease));
+        svc.scan_login.expire_if_active(id3);
+        assert!(!svc.brc100.is_device_peer_online());
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port3)).is_err());
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

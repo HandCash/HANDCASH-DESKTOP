@@ -55,6 +55,7 @@ const ART_MECH_SCARAB_PNG: &[u8] = include_bytes!("../../assets/demo/mech-scarab
 const ART_GOLD_COIN_PNG: &[u8] = include_bytes!("../../assets/demo/gold-coin.png");
 
 // Deterministic compressed pubkeys for realistic demo contacts & verified studio issuers.
+const KEY_NOVA: &str = "0299a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e00";
 const KEY_MAYA: &str = "02a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f01";
 const KEY_KAI: &str = "03b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9002";
 const KEY_SOREN: &str = "02c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a103";
@@ -299,9 +300,17 @@ fn seed_arc_usd(svc: &AppServices, summary: &SessionSummary, atoms: u64) {
     svc.durable.set(&key, &payload.to_string(), false);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DemoPersona {
+    Nova,
+    MayaBefore,
+    MayaAfter,
+}
+
 fn seed_demo_services(
     root: &Path,
     appearance: AppearancePreference,
+    persona: DemoPersona,
 ) -> Result<Arc<AppServices>, String> {
     let now = now_ms();
     let svc = AppServices::open_in(root.to_path_buf(), false)?;
@@ -336,18 +345,35 @@ fn seed_demo_services(
         "fetchedAt": now,
     });
     svc.durable.set(BSV_USD_STORAGE_KEY, &fx_payload.to_string(), false);
+    svc.reload_fx_rates_from_durable();
 
-    // 2. Create primary vault & account 0 ($nova) + confirm backups so the shell is clean.
-    let (primary, _phrase) = svc.create_vault("nova", "demo-unlock-pass", "main")?;
+    // 2. Create primary vault & account 0 + confirm backups so the shell is clean.
+    let is_maya = matches!(persona, DemoPersona::MayaBefore | DemoPersona::MayaAfter);
+    let (primary_handle, primary_name, primary_bio, primary_avatar) = if is_maya {
+        (
+            "maya",
+            "Maya Lin",
+            "Product Designer & 3D artist at Aether Studio. Building on BSV.",
+            AVATAR_MAYA_PNG,
+        )
+    } else {
+        (
+            "nova",
+            "Nova Sterling",
+            "Collector, builder & protocol designer on BSV. Minting digital relics at Aether Studio.",
+            AVATAR_NOVA_PNG,
+        )
+    };
+    let (primary, _phrase) = svc.create_vault(primary_handle, "demo-unlock-pass", "main")?;
     svc.durable.set(BACKUP_CONFIRMED_KEY, "1", false);
     svc.durable.set(HISTORY_BACKUP_CONFIRMED_KEY, "1", false);
-    set_claimed_handle(&svc, &primary, "nova");
+    set_claimed_handle(&svc, &primary, primary_handle);
     let _ = svc.save_public_identity_profile(
         &primary,
         &primary.identity_key,
-        "Nova Sterling",
-        "Collector, builder & protocol designer on BSV. Minting digital relics at Aether Studio.",
-        Some(&png_data_url(AVATAR_NOVA_PNG)),
+        primary_name,
+        primary_bio,
+        Some(&png_data_url(primary_avatar)),
     );
     let _ = svc.set_signs_issuance(&primary, true);
     // Deterministic demo-only issuer signing key (never holds real funds).
@@ -418,16 +444,27 @@ fn seed_demo_services(
         let _ = svc.switch_vault_account(0);
     }
 
-    // 4. Seed Account 0 ($nova) BSV UTXOs (14.8254 BSV spendable + 0.1746 BSV pending change).
+    // 4. Seed Account 0 BSV UTXOs.
     let store = AccountStore::open(account_db_path(root, &primary.account_id), 1)
         .map_err(|e| format!("open demo account store: {e}"))?;
-    let primary_utxos = [
-        ("nova-u1", 650_000_000u64, UtxoState::Spendable, true),
-        ("nova-u2", 420_000_000u64, UtxoState::Spendable, true),
-        ("nova-u3", 285_400_000u64, UtxoState::Spendable, true),
-        ("nova-u4", 127_140_000u64, UtxoState::Spendable, true),
-        ("nova-u5", 17_460_000u64, UtxoState::UnconfirmedChange, true),
-    ];
+    let primary_utxos: Vec<(&str, u64, UtxoState, bool)> = match persona {
+        DemoPersona::Nova => vec![
+            ("nova-u1", 650_000_000u64, UtxoState::Spendable, true),
+            ("nova-u2", 420_000_000u64, UtxoState::Spendable, true),
+            ("nova-u3", 285_400_000u64, UtxoState::Spendable, true),
+            ("nova-u4", 127_140_000u64, UtxoState::Spendable, true),
+            ("nova-u5", 17_460_000u64, UtxoState::UnconfirmedChange, true),
+        ],
+        DemoPersona::MayaBefore => vec![
+            ("maya-u1", 450_000_000u64, UtxoState::Spendable, true),
+            ("maya-u2", 256_600_000u64, UtxoState::Spendable, true),
+        ],
+        DemoPersona::MayaAfter => vec![
+            ("maya-u1", 450_000_000u64, UtxoState::Spendable, true),
+            ("maya-u2", 256_600_000u64, UtxoState::Spendable, true),
+            ("maya-u3-from-nova", 85_000_000u64, UtxoState::Spendable, true),
+        ],
+    };
     for (tag, sats, state, is_change) in primary_utxos {
         let txid = fake_txid(tag);
         let _ = store.upsert_utxo(
@@ -455,8 +492,13 @@ fn seed_demo_services(
     seed_arc_usd(&svc, &primary, 1_485_250_000); // $1,485.25 USDC
 
     // 6. Seed Contacts / Friends with custom avatars & peer profiles.
+    let first_contact = if is_maya {
+        (KEY_NOVA, "Nova Sterling", "nova", "Collector, builder & protocol designer on BSV.", AVATAR_NOVA_PNG)
+    } else {
+        (KEY_MAYA, "Maya Lin", "maya", "Product Designer & 3D artist at Aether Studio.", AVATAR_MAYA_PNG)
+    };
     let contacts = [
-        (KEY_MAYA, "Maya Lin", "maya", "Product Designer & 3D artist at Aether Studio.", AVATAR_MAYA_PNG),
+        first_contact,
         (KEY_KAI, "Kai Vance", "kai", "SPV & BRC-100 protocol engineer. Rust & cryptography.", AVATAR_KAI_PNG),
         (KEY_SOREN, "Soren Lindqvist", "soren", "Game Director on Neon Frontier. Tournaments every Friday.", AVATAR_SOREN_PNG),
         (KEY_AETHER, "Aether Studio", "aether", "Verified 1Sat Ordinals & BNT digital artifacts publisher.", AVATAR_AETHER_PNG),
@@ -584,7 +626,7 @@ fn seed_demo_services(
             tag: "silver-founder-crest",
             name: "Titanium Developer Crest #011",
             collection_id: "Satoshi Mint",
-            app: "BRC-100 Playground",
+            app: "Bitcoin App Playground",
             issuer_key: KEY_KAI,
             signer: "Kai Vance",
             proven: true,
@@ -600,7 +642,7 @@ fn seed_demo_services(
             signer: "Elena Rostova",
             proven: false,
             art_png: ART_INDIGO_ORB_PNG,
-            traits: &[("Status", "Pending BRC-150")],
+            traits: &[("Status", "Pending Verification")],
         },
     ];
     let seeded_items = seed_demo_items(&svc, &store, "main", &demo_items, now);
@@ -821,6 +863,40 @@ fn seed_demo_services(
             "method": "directPayment",
         }),
     ];
+    let mut activity_entries = activity_entries;
+    if persona == DemoPersona::MayaAfter {
+        activity_entries.insert(0, json!({
+            "id": "demo-act-maya-from-nova-item",
+            "kind": "earned",
+            "status": "complete",
+            "sats": 1,
+            "txid": fake_txid("act-maya-item-nova"),
+            "at": now - 30_000,
+            "from": KEY_NOVA,
+            "friendLabel": "Nova Sterling ($nova)",
+            "title": "Received Solar Astrolabe #007",
+            "method": "directPayment",
+            "item": {
+                "outpoint": seeded_items[1].0,
+                "origin": seeded_items[1].1,
+                "name": "Solar Astrolabe #007",
+                "imageUrl": seeded_items[1].2,
+                "verified": true,
+            }
+        }));
+        activity_entries.insert(0, json!({
+            "id": "demo-act-maya-from-nova-bsv",
+            "kind": "earned",
+            "status": "complete",
+            "sats": 85_000_000,
+            "txid": fake_txid("act-maya-bsv-nova"),
+            "at": now - 15_000,
+            "from": KEY_NOVA,
+            "friendLabel": "Nova Sterling ($nova)",
+            "title": "Studio sprint milestone split",
+            "method": "directPayment",
+        }));
+    }
     let act_key = format!(
         "{APP_ACTIVITY_STORAGE_KEY}:{}:{}",
         primary.chain, primary.identity_key
@@ -835,7 +911,7 @@ fn seed_demo_services(
         ("https://studio.aether.art", "Aether Mint Studio", 5, Some(true)),
         ("https://stream.aether.fm", "Aether FM Live", 3, Some(true)),
         ("https://swap.chronicle.exchange", "Chronicle Swap", 2, Some(false)),
-        ("https://docs.brc100.org", "BRC-100 Playground", 1, Some(false)),
+        ("https://docs.brc100.org", "Bitcoin App Playground", 1, Some(false)),
     ];
     for (origin, name, days_ago, accept_incoming) in apps {
         let _ = svc.save_connected_app(ConnectedAppRecord {
@@ -852,36 +928,37 @@ fn seed_demo_services(
         "handcash.messages.v1:wallet:{}:{}:{}",
         primary.chain, primary.account_index, primary.identity_key
     );
+    let primary_peer_key = if is_maya { KEY_NOVA } else { KEY_MAYA };
     let chats = vec![
         ChatMessageEntry {
             id: "m-maya-1".into(),
-            peer_id: KEY_MAYA.into(),
-            direction: "in".into(),
+            peer_id: primary_peer_key.into(),
+            direction: if is_maya { "out" } else { "in" }.into(),
             text: "Hey Nova! Just uploaded the final Genesis Relic shaders — the gold sheen looks unreal on dark mode.".into(),
             at: now - 3_600_000 * 3,
             attachment: None,
         },
         ChatMessageEntry {
             id: "m-maya-2".into(),
-            peer_id: KEY_MAYA.into(),
-            direction: "out".into(),
-            text: "Saw them in Collectables already! BRC-150 provenance verified in under a second too.".into(),
+            peer_id: primary_peer_key.into(),
+            direction: if is_maya { "in" } else { "out" }.into(),
+            text: "Saw them in Collectables already! Origin authenticity verified on-device in under a second too.".into(),
             at: now - 3_600_000 * 2 - 1_800_000,
             attachment: None,
         },
         ChatMessageEntry {
             id: "m-maya-3".into(),
-            peer_id: KEY_MAYA.into(),
-            direction: "in".into(),
-            text: "Just sent over the sprint milestone split (0.85 BSV). Are we still on for the Friday drop review?".into(),
+            peer_id: primary_peer_key.into(),
+            direction: if is_maya { "in" } else { "out" }.into(),
+            text: "Sent $49.66 (0.85 BSV) + Solar Astrolabe #007 directly to your wallet!".into(),
             at: now - 42 * 60_000,
             attachment: None,
         },
         ChatMessageEntry {
             id: "m-maya-4".into(),
-            peer_id: KEY_MAYA.into(),
-            direction: "out".into(),
-            text: "Got it, thank you! Yep — 2pm UTC works great.".into(),
+            peer_id: primary_peer_key.into(),
+            direction: if is_maya { "out" } else { "in" }.into(),
+            text: "Got both instantly on Mobile! Ready for the Friday drop review at 2pm UTC.".into(),
             at: now - 35 * 60_000,
             attachment: None,
         },
@@ -889,7 +966,7 @@ fn seed_demo_services(
             id: "m-kai-1".into(),
             peer_id: KEY_KAI.into(),
             direction: "in".into(),
-            text: "The pure-Rust aeon-native renderer is flying now — 0Hz idle and instant tab switches.".into(),
+            text: "The new native app is flying now — instant startup and silky-smooth tab switches.".into(),
             at: now - 3_600_000 * 10,
             attachment: None,
         },
@@ -1183,6 +1260,68 @@ fn capture_find_button_by_text(session: &AeonNativeSession, label: &str) -> Opti
         .map(|n| n.id)
 }
 
+fn capture_find_button_by_title(session: &AeonNativeSession, title: &str) -> Option<NodeId> {
+    session
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .find(|n| {
+            n.tag() == Some("button")
+                && (n.attr("title") == Some(title)
+                    || n.attr("aria-label")
+                        .is_some_and(|a| a.eq_ignore_ascii_case(title) || a.to_ascii_lowercase().contains(&title.to_ascii_lowercase())))
+                && session
+                    .layout
+                    .get(n.id)
+                    .is_some_and(|l| l.abs_rect.width > 8.0 && l.abs_rect.height > 8.0)
+        })
+        .map(|n| n.id)
+}
+
+fn capture_find_button_by_class(session: &AeonNativeSession, class_token: &str) -> Option<NodeId> {
+    session
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .find(|n| {
+            n.tag() == Some("button")
+                && n.attr("class")
+                    .is_some_and(|c| c.split_whitespace().any(|tok| tok == class_token))
+                && session
+                    .layout
+                    .get(n.id)
+                    .is_some_and(|l| l.abs_rect.width > 8.0 && l.abs_rect.height > 8.0)
+        })
+        .map(|n| n.id)
+}
+
+fn prewarm_demo_artwork() {
+    let dims = [64, 80, 88, 96, 128, 160, 256, 320, 512];
+    let all: &[&[u8]] = &[
+        AVATAR_NOVA_PNG,
+        AVATAR_MAYA_PNG,
+        AVATAR_KAI_PNG,
+        AVATAR_SOREN_PNG,
+        AVATAR_AETHER_PNG,
+        AVATAR_SILVER_PNG,
+        ART_RELIC_MEDALLION_PNG,
+        ART_SOLAR_ASTROLABE_PNG,
+        ART_EMERALD_CRYSTAL_PNG,
+        ART_INDIGO_ORB_PNG,
+        ART_FROST_CITADEL_PNG,
+        ART_CRIMSON_MESH_PNG,
+        ART_CYBER_SCOUT_PNG,
+        ART_MECH_SCARAB_PNG,
+        ART_GOLD_COIN_PNG,
+    ];
+    for bytes in all {
+        let uri = png_data_url(bytes);
+        handcash_app::ui::artwork::prewarm_png_bytes(&uri, bytes, &dims);
+    }
+}
+
 fn capture_click(session: &mut AeonNativeSession, id: NodeId) -> Result<(), String> {
     let rect = session
         .layout
@@ -1194,12 +1333,16 @@ fn capture_click(session: &mut AeonNativeSession, id: NodeId) -> Result<(), Stri
     session.dispatch_pointer_down(x, y, MouseButton::Primary);
     session.dispatch_pointer_up(x, y, MouseButton::Primary);
     session.sync();
+    session.sync();
     Ok(())
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut appearance = AppearancePreference::Dark;
+    let mut persona = DemoPersona::Nova;
+    let mut width: f32 = 1180.0;
+    let mut height: f32 = 780.0;
     let mut initial_prompt: Option<String> = None;
     let mut show_demo_bar = true;
     let mut smoke = false;
@@ -1215,6 +1358,28 @@ fn main() {
                         "system" => AppearancePreference::System,
                         _ => AppearancePreference::Dark,
                     };
+                    i += 1;
+                }
+            }
+            "--persona" => {
+                if let Some(val) = args.get(i + 1) {
+                    persona = match val.as_str() {
+                        "maya-before" => DemoPersona::MayaBefore,
+                        "maya-after" => DemoPersona::MayaAfter,
+                        _ => DemoPersona::Nova,
+                    };
+                    i += 1;
+                }
+            }
+            "--width" => {
+                if let Some(val) = args.get(i + 1).and_then(|v| v.parse::<f32>().ok()) {
+                    width = val;
+                    i += 1;
+                }
+            }
+            "--height" => {
+                if let Some(val) = args.get(i + 1).and_then(|v| v.parse::<f32>().ok()) {
+                    height = val;
                     i += 1;
                 }
             }
@@ -1238,9 +1403,10 @@ fn main() {
     }
 
     handcash_app::theme::register_bundled_fonts();
+    prewarm_demo_artwork();
     let demo_dir = std::env::temp_dir().join(format!("handcash-ui-demo-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&demo_dir);
-    let services = seed_demo_services(&demo_dir, appearance)
+    let services = seed_demo_services(&demo_dir, appearance, persona)
         .expect("seed HandCash UI demo services");
 
     if let Some(kind) = initial_prompt.as_deref() {
@@ -1327,12 +1493,13 @@ fn main() {
         let dom = VirtualDom::new(HandCashDemoRoot);
         dom.provide_root_context(Arc::clone(&services));
         dom.provide_root_context(DemoConfig { show_demo_bar });
-        let mut session = AeonNativeSession::from_virtual_dom(dom, 1180.0, 780.0);
+        let mut session = AeonNativeSession::from_virtual_dom(dom, width, height);
 
-        let shots: [(&str, Option<(&str, &str)>); 6] = [
+        let shots: [(&str, Option<(&str, &str)>); 7] = [
             ("01-activity", None),
             ("02-collectables", Some(("tab", "Collect"))),
             ("03-friends", Some(("tab", "Friends"))),
+            ("07-messages", Some(("title", "Messages"))),
             ("04-apps", Some(("tab", "Connect"))),
             ("05-settings", Some(("tab", "Settings"))),
             ("06-send", Some(("button", "Send"))),
@@ -1343,6 +1510,7 @@ fn main() {
                 let id = match kind {
                     "tab" => capture_find_tab(&session, label),
                     "button" => capture_find_button_by_text(&session, label),
+                    "title" => capture_find_button_by_title(&session, label),
                     _ => None,
                 };
                 match id {
@@ -1351,12 +1519,75 @@ fn main() {
                             eprintln!("[capture] click {name} ({label}) failed: {e}");
                         }
                     }
-                    None => eprintln!("[capture] target not found for {name} ({kind}:{label})"),
+                    None => {
+                        if name == "07-messages" {
+                            // Desktop layout opens a peer's Messages thread via Friend Details -> Message.
+                            if let Some(friend_btn) = capture_find_button_by_text(&session, "Maya Lin")
+                                .or_else(|| capture_find_button_by_text(&session, "Nova Sterling"))
+                                .or_else(|| capture_find_button_by_class(&session, "friend-card"))
+                                .or_else(|| capture_find_button_by_class(&session, "friend-row"))
+                            {
+                                let _ = capture_click(&mut session, friend_btn);
+                                if let Some(msg_btn) = capture_find_button_by_text(&session, "Message") {
+                                    let _ = capture_click(&mut session, msg_btn);
+                                } else {
+                                    eprintln!("[capture] Message button not found inside Friend Details");
+                                }
+                            } else {
+                                eprintln!("[capture] target not found for {name} ({kind}:{label})");
+                            }
+                        } else {
+                            eprintln!("[capture] target not found for {name} ({kind}:{label})");
+                        }
+                    }
+                }
+            }
+            if name == "02-collectables" {
+                if let Some(shelf_btn) =
+                    capture_find_button_by_class(&session, "collect-collection-trigger")
+                {
+                    if let Err(e) = capture_click(&mut session, shelf_btn) {
+                        eprintln!("[capture] expand collectables shelf failed: {e}");
+                    }
+                } else {
+                    eprintln!("[capture] collectables shelf trigger not found");
                 }
             }
             let _ = session.paint_scene();
             let imgs = session.painted_images().len();
             let nodes = session.tree.nodes.iter().flatten().count();
+            for (label, class_tok) in [
+                ("ticker-coins-panel", "ticker-coins-panel"),
+                ("history-list", "history-list"),
+                ("permission-modal", "permission-modal"),
+                ("send-form", "send-form"),
+                ("btn-primary", "btn-primary"),
+            ] {
+                if let Some(n) = session.tree.nodes.iter().flatten().find(|n| {
+                    n.attr("class").is_some_and(|c| c.split_whitespace().any(|t| t == class_tok))
+                        && session.layout.get(n.id).is_some_and(|l| l.abs_rect.width > 10.0 && l.abs_rect.height > 10.0)
+                }) {
+                    if let Some(l) = session.layout.get(n.id) {
+                        let r = l.abs_rect;
+                        println!("[bounds] {name} {label}: rx={:.4} ry={:.4} rw={:.4} rh={:.4}", r.x / width, r.y / height, r.width / width, r.height / height);
+                    }
+                }
+            }
+            if name == "02-collectables" {
+                if let Some(text_node) = session.tree.nodes.iter().flatten().find(|n| {
+                    n.text().is_some_and(|t| t.contains("Solar Astrolabe"))
+                }) {
+                    let card_id = session.tree.ancestors(text_node.id).into_iter().find(|aid| {
+                        session.tree.nodes.get(aid.0).and_then(|o| o.as_ref()).is_some_and(|n| {
+                            n.attr("class").is_some_and(|c| c.split_whitespace().any(|t| t == "collectable-card" || t == "collectable-tile" || t == "collectable-item"))
+                        })
+                    }).unwrap_or(text_node.id);
+                    if let Some(l) = session.layout.get(card_id) {
+                        let r = l.abs_rect;
+                        println!("[bounds] {name} solar-astrolabe: rx={:.4} ry={:.4} rw={:.4} rh={:.4}", r.x / width, r.y / height, r.width / width, r.height / height);
+                    }
+                }
+            }
             let frame = renderer
                 .render_session(&mut session, HeadlessRenderOptions::default())
                 .expect("headless render_session");

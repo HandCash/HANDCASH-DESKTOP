@@ -7,18 +7,35 @@ use crate::state::{now_ms, AppServices, LabFeature, SessionSummary};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use handcash_bitcoin::beef::Beef;
-use handcash_bitcoin::signer::address_to_locking_script;
-use handcash_engine::PurchaseMarketListingRequest;
+use handcash_bitcoin::brc150::Brc150Verdict;
+use handcash_bitcoin::signer::{
+    address_to_locking_script, bip143_sighash, p2pkh_locking_script_from_pubkey,
+    push_script_data, sign_p2pkh_input, SIGHASH_ANYONECANPAY, SIGHASH_FORKID, SIGHASH_SINGLE,
+};
+use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
+use handcash_engine::{PurchaseMarketListingRequest, SendBsvRequest, SendOutputSpec};
 use handcash_primitives::encoding::{decode_hex, encode_hex, sha256};
 use handcash_primitives::keys::{
     anyone_private_key, compress_point, p2pkh_address_from_pubkey, parse_public_key_hex,
-    sign_ecdsa_compact, verify_ecdsa_der, Counterparty, KeyDeriver, SecretKeyBytes,
+    sign_ecdsa_compact, sign_ecdsa_der, verify_ecdsa_der, Counterparty, KeyDeriver,
+    SecretKeyBytes,
 };
 use handcash_shell::bridge_protocol::BridgeReply;
+use handcash_storage::{NewOutputSpec, UtxoState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+pub const MARKET_OFFER_MAGIC: &str = "1SAT-MARKET";
+pub const MARKET_OFFER_VERSION: u8 = 2;
+pub const MARKET_OFFER_SIGNATURE_PROTOCOL: (u8, &str) = (2, "1sat market offer");
+pub const MARKET_OFFER_SIGNATURE_KEY_ID: &str = "1";
+pub const MARKET_ITEM_VOUT: u32 = 0;
+pub const MARKET_OFFER_VOUT: u32 = 1;
+pub const MARKET_PROVENANCE_VERSION: u8 = 2;
+pub const MARKET_MAX_PROVENANCE_JSON_BYTES: usize = 1_000_000;
 pub const MARKET_FEE_IDENTITY_KEY: &str =
     "0365ee5b1907426b54e10ef9e4474c26f12329e67bdc63657ec61e9ed9c230b43d";
 pub const MARKET_FEE_PAY_TO_ADDRESS: &str = "17M4gYpygf4GvbFuS65z4fV6712t9Kth4Y";
@@ -29,9 +46,60 @@ pub const MARKET_RECORD_SIGNATURE_PROTOCOL: (u8, &str) = (2, "1sat market record
 pub const MARKET_RECORD_SIGNATURE_KEY_ID: &str = "1";
 pub const MARKET_SETTLEMENT_VERSION: u64 = 2;
 pub const SELLER_SIGHASH_BYTE: u8 = 0xc3;
+const BRC29_PROTOCOL: (u8, &str) = (2, "3241645161d8");
 const PUBLIC_BRC_CLOUD_ORIGIN: &str = "https://brc-cloud.bcryderman.workers.dev";
+const PUBLIC_MESSAGEBOX_URL: &str = "https://brc-cloud.bcryderman.workers.dev/v1/messagebox";
 const LISTING_DETAIL_TIMEOUT_SECS: u64 = 8;
 const INTENT_TTL_MS: i64 = 15 * 60_000;
+
+const OP_0: u8 = 0x00;
+const OP_1NEGATE: u8 = 0x4f;
+const OP_1: u8 = 0x51;
+const OP_2DROP: u8 = 0x6d;
+const OP_DROP: u8 = 0x75;
+const OP_CHECKSIG: u8 = 0xac;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketOfferFields {
+    pub magic: String,
+    pub version: u8,
+    pub item_vout: u32,
+    pub seller_identity_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listing_key: Option<String>,
+    pub pay_to: String,
+    pub gross_price_sats: u64,
+    pub fee_identity_key: String,
+    pub fee_pay_to: String,
+    pub fee_basis_points: u64,
+    pub exact_fee_sats: u64,
+    pub provenance_hash: String,
+    pub provenance_size: u64,
+    pub provenance_version: u8,
+    pub expires_at: Option<i64>,
+    pub nonce: String,
+    pub deposit_sats: u64,
+    pub messagebox: String,
+}
+
+#[derive(Debug, Clone)]
+struct LocalMarketListingAuth {
+    outpoint: String,
+    offer_outpoint: String,
+    nonce: String,
+    seller: String,
+    origin: String,
+    price_sats: u64,
+    state: String,
+    txid: String,
+    updated_at: i64,
+}
+
+fn local_market_auths() -> &'static Mutex<HashMap<String, LocalMarketListingAuth>> {
+    static AUTHS: OnceLock<Mutex<HashMap<String, LocalMarketListingAuth>>> = OnceLock::new();
+    AUTHS.get_or_init(Default::default)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MarketSettlementAmounts {
@@ -567,7 +635,11 @@ pub fn preflight_purchase_market_listing(
         .get("provenance")
         .filter(|v| v.is_object())
         .ok_or_else(|| err_reply(400, "ITEM_ORIGIN_UNPROVEN", "Missing BRC-150 provenance"))?;
-    if provenance.get("version").and_then(Value::as_u64) != Some(2) {
+    let prov_ver = provenance
+        .get("v")
+        .or_else(|| provenance.get("version"))
+        .and_then(Value::as_u64);
+    if prov_ver != Some(2) {
         return Err(err_reply(
             400,
             "ITEM_ORIGIN_UNPROVEN",
@@ -720,7 +792,25 @@ pub fn purchase_market_listing(
         Err(e) => return err_reply(400, "INVALID_PARAM", &format!("Invalid market fee address: {e}")),
     };
 
-    let Some(listing_beef) = overlay_listing_beef_bytes(&listing, &item_txid) else {
+    let listing_beef = overlay_listing_beef_bytes(&listing, &item_txid)
+        .or_else(|| body_beef_bytes(body, &item_txid))
+        .or_else(|| {
+            services
+                .engine
+                .get_tx_source_bytes(&summary.account_id, summary.generation, &item_txid)
+                .ok()
+                .flatten()
+                .and_then(|(kind, bytes)| {
+                    if kind == "beef" {
+                        Beef::from_bytes(&bytes).ok().and_then(|b| b.find_tx(&item_txid).map(|_| bytes))
+                    } else {
+                        let mut b = Beef::default();
+                        b.merge_raw_tx(&bytes).ok()?;
+                        b.to_bytes().ok()
+                    }
+                })
+        });
+    let Some(listing_beef) = listing_beef else {
         return err_reply(
             400,
             "MISSING_LISTING_BEEF",
@@ -781,6 +871,28 @@ pub fn purchase_market_listing(
     match sent {
         Ok(res) => {
             let now = now_ms();
+            // If self-buying our own listing, mark the spent listing & offer UTXOs spent locally.
+            if raw_listing
+                .get("seller")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case(&summary.identity_key))
+            {
+                let _ = services.engine.reconcile_spent_outpoints(
+                    &summary.account_id,
+                    summary.generation,
+                    &[
+                        (format!("{item_txid}.{item_vout}"), Some(res.txid.clone())),
+                        (format!("{offer_txid}.{offer_vout}"), Some(res.txid.clone())),
+                    ],
+                );
+            }
+            {
+                let mut auths = local_market_auths().lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(auth) = auths.get_mut(&format!("{item_txid}_{item_vout}")) {
+                    auth.state = "sold".into();
+                    auth.updated_at = now;
+                }
+            }
             services.record_app_activity(
                 summary,
                 json!({
@@ -835,6 +947,1093 @@ pub fn purchase_market_listing(
             err_reply(400, code, &err)
         }
     }
+}
+
+fn write_minimal_push(out: &mut Vec<u8>, data: &[u8]) {
+    if data.is_empty() {
+        out.push(OP_0);
+    } else if data.len() == 1 && data[0] == 0x81 {
+        out.push(OP_1NEGATE);
+    } else if data.len() == 1 && (1..=16).contains(&data[0]) {
+        out.push(OP_1 - 1 + data[0]);
+    } else {
+        push_script_data(out, data);
+    }
+}
+
+fn normalize_messagebox_url(raw: Option<&str>) -> Result<String, BridgeReply> {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return Ok(PUBLIC_MESSAGEBOX_URL.to_string());
+    }
+    let cleaned = trimmed.trim_end_matches('/');
+    if cleaned == PUBLIC_BRC_CLOUD_ORIGIN {
+        return Ok(PUBLIC_MESSAGEBOX_URL.to_string());
+    }
+    if cleaned.starts_with('/') {
+        return Ok(format!("{PUBLIC_BRC_CLOUD_ORIGIN}{cleaned}"));
+    }
+    if !cleaned.starts_with("https://") {
+        return Err(err_reply(
+            400,
+            "INVALID_PARAM",
+            "Offer messagebox must use HTTPS",
+        ));
+    }
+    Ok(cleaned.to_string())
+}
+
+fn normalize_hex_exact(value: &str, bytes: usize, field: &str) -> Result<Vec<u8>, BridgeReply> {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower.len() != bytes * 2 || !lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(err_reply(400, "INVALID_PARAM", &format!("Invalid {field}")));
+    }
+    decode_hex(&lower).map_err(|_| err_reply(400, "INVALID_PARAM", &format!("Invalid {field}")))
+}
+
+fn market_offer_field_bytes(fields: &MarketOfferFields) -> Result<Vec<Vec<u8>>, BridgeReply> {
+    let seller_pub = normalize_hex_exact(&fields.seller_identity_key, 33, "sellerIdentityKey")?;
+    let seller_addr = p2pkh_address_from_pubkey(&seller_pub, false);
+    if fields.version == 2 {
+        let Some(ref lk) = fields.listing_key else {
+            return Err(err_reply(400, "INVALID_PARAM", "Offer listing key is missing"));
+        };
+        if lk.eq_ignore_ascii_case(&fields.seller_identity_key) {
+            return Err(err_reply(400, "INVALID_PARAM", "Offer listing key is the seller identity key"));
+        }
+        if fields.pay_to.trim() == seller_addr {
+            return Err(err_reply(400, "INVALID_PARAM", "Offer payTo is the seller identity address"));
+        }
+    }
+    let pay_to_script = address_to_locking_script(fields.pay_to.trim())
+        .map_err(|e| err_reply(400, "INVALID_PARAM", &format!("Invalid offer payTo: {e}")))?;
+    let fee_pub = normalize_hex_exact(&fields.fee_identity_key, 33, "feeIdentityKey")?;
+    let fee_addr = p2pkh_address_from_pubkey(&fee_pub, false);
+    if fee_addr != fields.fee_pay_to.trim() {
+        return Err(err_reply(
+            400,
+            "MARKET_FEE_ADDRESS_MISMATCH",
+            "Offer fee address does not match fee identity",
+        ));
+    }
+    let fee_script = address_to_locking_script(fields.fee_pay_to.trim())
+        .map_err(|e| err_reply(400, "INVALID_PARAM", &format!("Invalid offer feePayTo: {e}")))?;
+    if fields.gross_price_sats < 20 {
+        return Err(err_reply(400, "INVALID_MARKET_PRICE", "Offer gross price must be at least 20 satoshis"));
+    }
+    let expected_fee = (fields.gross_price_sats.saturating_mul(fields.fee_basis_points)) / 10_000;
+    if fields.exact_fee_sats != expected_fee {
+        return Err(err_reply(400, "INVALID_PARAM", "Offer exact fee does not match basis points"));
+    }
+    if fields.provenance_size < 1 {
+        return Err(err_reply(400, "INVALID_PARAM", "Invalid offer provenance size"));
+    }
+    let prov_hash = normalize_hex_exact(&fields.provenance_hash, 32, "provenance hash")?;
+    let nonce = normalize_hex_exact(&fields.nonce, 16, "offer nonce")?;
+    let mut out = vec![
+        fields.magic.as_bytes().to_vec(),
+        vec![fields.version],
+        fields.item_vout.to_be_bytes().to_vec(),
+        seller_pub,
+        fields.pay_to.trim().as_bytes().to_vec(),
+        sha256(&pay_to_script).to_vec(),
+        fields.gross_price_sats.to_be_bytes().to_vec(),
+        fee_pub,
+        fields.fee_pay_to.trim().as_bytes().to_vec(),
+        sha256(&fee_script).to_vec(),
+        (fields.fee_basis_points as u16).to_be_bytes().to_vec(),
+        fields.exact_fee_sats.to_be_bytes().to_vec(),
+        prov_hash,
+        (fields.provenance_size as u32).to_be_bytes().to_vec(),
+        vec![fields.provenance_version],
+        (fields.expires_at.unwrap_or(0) as u64).to_be_bytes().to_vec(),
+        nonce,
+        fields.deposit_sats.to_be_bytes().to_vec(),
+        fields.messagebox.trim().as_bytes().to_vec(),
+    ];
+    if fields.version == 2 {
+        let lk = normalize_hex_exact(fields.listing_key.as_deref().unwrap_or(""), 33, "listingKey")?;
+        out.push(lk);
+    }
+    Ok(out)
+}
+
+/// Final BRC-48 PushDrop wire format shared with `tm_1sat_market` and `src/wallet/marketOverlayProtocol.ts`.
+pub fn encode_market_offer(
+    fields: &MarketOfferFields,
+    deriver: &KeyDeriver,
+) -> Result<String, BridgeReply> {
+    let ik = deriver
+        .identity_key_hex()
+        .map_err(|e| err_reply(500, "SIGN_FAILED", &format!("Identity key derivation failed: {e}")))?;
+    if !ik.eq_ignore_ascii_case(&fields.seller_identity_key) {
+        return Err(err_reply(
+            400,
+            "INVALID_PARAM",
+            "Offer signing key does not match seller identity",
+        ));
+    }
+    let field_bytes = market_offer_field_bytes(fields)?;
+    let mut flat = Vec::new();
+    for f in &field_bytes {
+        flat.extend_from_slice(f);
+    }
+    let digest = sha256(&flat);
+    let signer = if fields.version == 2 {
+        deriver
+            .derive_private_key(
+                MARKET_OFFER_SIGNATURE_PROTOCOL,
+                MARKET_OFFER_SIGNATURE_KEY_ID,
+                Counterparty::Anyone,
+            )
+            .map_err(|e| err_reply(500, "SIGN_FAILED", &format!("Offer key derivation failed: {e}")))?
+    } else {
+        deriver.root_key().clone()
+    };
+    let sig_der = sign_ecdsa_der(&signer, &digest)
+        .map_err(|e| err_reply(500, "SIGN_FAILED", &format!("Offer signature failed: {e}")))?;
+    let lock_key_hex = if fields.version == 2 {
+        fields.listing_key.as_deref().unwrap_or("")
+    } else {
+        fields.seller_identity_key.as_str()
+    };
+    let lock_key = normalize_hex_exact(lock_key_hex, 33, "offer lock key")?;
+
+    let mut pushes = field_bytes;
+    pushes.push(sig_der);
+
+    let mut script = Vec::with_capacity(512);
+    push_script_data(&mut script, &lock_key);
+    script.push(OP_CHECKSIG);
+    for p in &pushes {
+        write_minimal_push(&mut script, p);
+    }
+    for _ in 0..(pushes.len() / 2) {
+        script.push(OP_2DROP);
+    }
+    if pushes.len() % 2 == 1 {
+        script.push(OP_DROP);
+    }
+    Ok(encode_hex(&script))
+}
+
+/// Parse and validate a BRC-48 PushDrop market offer script (strict MINIMALDATA).
+pub fn parse_market_offer(locking_script_hex: &str) -> Result<MarketOfferFields, String> {
+    let bytes = decode_hex(locking_script_hex.trim())
+        .map_err(|_| "Invalid market offer script hex".to_string())?;
+    if bytes.len() < 36 || bytes[0] != 0x21 || bytes[34] != OP_CHECKSIG {
+        return Err("Invalid market offer PushDrop header".into());
+    }
+    let lock_key = &bytes[1..34];
+    let mut pos = 35usize;
+    let mut pushes: Vec<Vec<u8>> = Vec::new();
+    while pos < bytes.len() {
+        let op = bytes[pos];
+        if op == OP_2DROP || op == OP_DROP {
+            break;
+        }
+        pos += 1;
+        match op {
+            OP_0 => pushes.push(Vec::new()),
+            OP_1NEGATE => pushes.push(vec![0x81]),
+            0x51..=0x60 => pushes.push(vec![op - 0x50]),
+            1..=75 => {
+                let len = op as usize;
+                if pos + len > bytes.len() {
+                    return Err("Truncated push in market offer".into());
+                }
+                let data = &bytes[pos..pos + len];
+                if len == 1 && (data[0] == 0x81 || (1..=16).contains(&data[0])) {
+                    return Err("Market offer uses non-minimal data pushes".into());
+                }
+                pushes.push(data.to_vec());
+                pos += len;
+            }
+            0x4c => {
+                if pos >= bytes.len() {
+                    return Err("Truncated PUSHDATA1 in market offer".into());
+                }
+                let len = bytes[pos] as usize;
+                pos += 1;
+                if len <= 75 || pos + len > bytes.len() {
+                    return Err("Non-minimal or truncated PUSHDATA1 in market offer".into());
+                }
+                pushes.push(bytes[pos..pos + len].to_vec());
+                pos += len;
+            }
+            0x4d => {
+                if pos + 2 > bytes.len() {
+                    return Err("Truncated PUSHDATA2 in market offer".into());
+                }
+                let len = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                pos += 2;
+                if len <= 0xff || pos + len > bytes.len() {
+                    return Err("Non-minimal or truncated PUSHDATA2 in market offer".into());
+                }
+                pushes.push(bytes[pos..pos + len].to_vec());
+                pos += len;
+            }
+            _ => return Err(format!("Unexpected opcode 0x{op:02x} in market offer")),
+        }
+    }
+    let expected_drops = pushes.len() / 2;
+    let expected_odd = pushes.len() % 2;
+    let tail = &bytes[pos..];
+    if tail.len() != expected_drops + expected_odd
+        || !tail[..expected_drops].iter().all(|&b| b == OP_2DROP)
+        || (expected_odd == 1 && tail[expected_drops] != OP_DROP)
+    {
+        return Err("Invalid PushDrop trailing drops in market offer".into());
+    }
+    if pushes.len() < 20 {
+        return Err("Invalid market offer field count".into());
+    }
+    let version = if pushes[1].len() == 1 { pushes[1][0] } else { 0 };
+    let expected_signed = match version {
+        1 => 19,
+        2 => 20,
+        _ => return Err("Unsupported market offer version".into()),
+    };
+    if pushes.len() != expected_signed + 1 {
+        return Err("Invalid market offer field count".into());
+    }
+    let read_u16 = |b: &[u8]| -> Result<u64, String> {
+        if b.len() != 2 {
+            return Err("Invalid u16 field width".into());
+        }
+        Ok(u16::from_be_bytes([b[0], b[1]]) as u64)
+    };
+    let read_u32 = |b: &[u8]| -> Result<u32, String> {
+        if b.len() != 4 {
+            return Err("Invalid u32 field width".into());
+        }
+        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let read_u64 = |b: &[u8]| -> Result<u64, String> {
+        if b.len() != 8 {
+            return Err("Invalid u64 field width".into());
+        }
+        Ok(u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    };
+    let magic = String::from_utf8(pushes[0].clone()).map_err(|_| "Invalid magic utf8")?;
+    if magic != MARKET_OFFER_MAGIC {
+        return Err("Invalid market offer magic".into());
+    }
+    let item_vout = read_u32(&pushes[2])?;
+    let seller_identity_key = encode_hex(&pushes[3]);
+    let pay_to = String::from_utf8(pushes[4].clone()).map_err(|_| "Invalid payTo utf8")?;
+    let gross_price_sats = read_u64(&pushes[6])?;
+    let fee_identity_key = encode_hex(&pushes[7]);
+    let fee_pay_to = String::from_utf8(pushes[8].clone()).map_err(|_| "Invalid feePayTo utf8")?;
+    let fee_basis_points = read_u16(&pushes[10])?;
+    let exact_fee_sats = read_u64(&pushes[11])?;
+    let provenance_hash = encode_hex(&pushes[12]);
+    let provenance_size = read_u32(&pushes[13])? as u64;
+    let provenance_version = if pushes[14].len() == 1 { pushes[14][0] } else { 0 };
+    let expires_raw = read_u64(&pushes[15])?;
+    let expires_at = if expires_raw == 0 { None } else { Some(expires_raw as i64) };
+    let nonce = encode_hex(&pushes[16]);
+    let deposit_sats = read_u64(&pushes[17])?;
+    let messagebox = String::from_utf8(pushes[18].clone()).map_err(|_| "Invalid messagebox utf8")?;
+    let listing_key = if version == 2 {
+        Some(encode_hex(&pushes[19]))
+    } else {
+        None
+    };
+    let expected_lock = if version == 2 {
+        listing_key.as_deref().unwrap_or("")
+    } else {
+        seller_identity_key.as_str()
+    };
+    if encode_hex(lock_key) != expected_lock {
+        return Err("Market offer lock key mismatch".into());
+    }
+    // Verify seller signature over concatenated signed fields.
+    let mut flat = Vec::new();
+    for f in &pushes[..expected_signed] {
+        flat.extend_from_slice(f);
+    }
+    let digest = sha256(&flat);
+    let sig_der = &pushes[expected_signed];
+    let sig_ok = if version == 2 {
+        let anyone = KeyDeriver::new(anyone_private_key());
+        anyone
+            .derive_public_key(
+                MARKET_OFFER_SIGNATURE_PROTOCOL,
+                MARKET_OFFER_SIGNATURE_KEY_ID,
+                Counterparty::PublicKeyHex(seller_identity_key.clone()),
+                false,
+            )
+            .ok()
+            .and_then(|pk| verify_ecdsa_der(&pk, &digest, sig_der).ok())
+            .unwrap_or(false)
+    } else {
+        decode_hex(&seller_identity_key)
+            .ok()
+            .and_then(|pk| verify_ecdsa_der(&pk, &digest, sig_der).ok())
+            .unwrap_or(false)
+    };
+    if !sig_ok {
+        return Err("Invalid market offer seller signature".into());
+    }
+    Ok(MarketOfferFields {
+        magic,
+        version,
+        item_vout,
+        seller_identity_key,
+        listing_key,
+        pay_to,
+        gross_price_sats,
+        fee_identity_key,
+        fee_pay_to,
+        fee_basis_points,
+        exact_fee_sats,
+        provenance_hash,
+        provenance_size,
+        provenance_version,
+        expires_at,
+        nonce,
+        deposit_sats,
+        messagebox,
+    })
+}
+
+/// Pre-sign list-time seller unlocks in the `ordinal-v2` layout:
+/// - `vin 2` (listed item, 1 sat) -> `vout 2` (`seller_sats` to `pay_to`), full P2PKH unlock
+/// - `vin 3` (offer token, 1 sat) -> `vout 3` (`fee_sats` to `fee_pay_to`), checksig-only unlock
+/// Both use `SIGHASH_SINGLE | SIGHASH_FORKID | SIGHASH_ANYONECANPAY` (`0xc3`).
+pub fn build_market_settlement_unlocks(
+    listing_txid: &str,
+    item_locking_script: &[u8],
+    offer_locking_script: &[u8],
+    pay_to: &str,
+    price_sats: u64,
+    fee_pay_to: &str,
+    listing_privkey: &SecretKeyBytes,
+) -> Result<Value, BridgeReply> {
+    let amounts = calculate_market_settlement(price_sats)?;
+    let seller_script = address_to_locking_script(pay_to)
+        .map_err(|e| err_reply(400, "INVALID_PARAM", &format!("Invalid payTo address: {e}")))?;
+    let fee_script = address_to_locking_script(fee_pay_to)
+        .map_err(|e| err_reply(400, "INVALID_PARAM", &format!("Invalid feePayTo address: {e}")))?;
+    let dummy_txid = "00".repeat(32);
+    let mut skeleton = Transaction {
+        version: 1,
+        inputs: vec![
+            TxInput {
+                prev_txid: dummy_txid.clone(),
+                prev_vout: 0,
+                unlocking_script: Vec::new(),
+                sequence: 0xffff_ffff,
+            },
+            TxInput {
+                prev_txid: dummy_txid,
+                prev_vout: 0,
+                unlocking_script: Vec::new(),
+                sequence: 0xffff_ffff,
+            },
+            TxInput {
+                prev_txid: listing_txid.to_ascii_lowercase(),
+                prev_vout: MARKET_ITEM_VOUT,
+                unlocking_script: Vec::new(),
+                sequence: 0xffff_ffff,
+            },
+            TxInput {
+                prev_txid: listing_txid.to_ascii_lowercase(),
+                prev_vout: MARKET_OFFER_VOUT,
+                unlocking_script: Vec::new(),
+                sequence: 0xffff_ffff,
+            },
+        ],
+        outputs: vec![
+            TxOutput { satoshis: 0, locking_script: vec![0x6a] },
+            TxOutput { satoshis: 0, locking_script: vec![0x6a] },
+            TxOutput { satoshis: amounts.seller_sats, locking_script: seller_script },
+            TxOutput { satoshis: amounts.fee_sats, locking_script: fee_script },
+        ],
+        lock_time: 0,
+    };
+    let sighash = SIGHASH_SINGLE | SIGHASH_FORKID | SIGHASH_ANYONECANPAY;
+    sign_p2pkh_input(&mut skeleton, 2, listing_privkey, item_locking_script, 1, sighash)
+        .map_err(|e| err_reply(500, "SIGN_FAILED", &format!("Failed to sign listed item unlock: {e}")))?;
+    let item_unlock_hex = encode_hex(&skeleton.inputs[2].unlocking_script);
+
+    let offer_digest = bip143_sighash(
+        &skeleton,
+        3,
+        offer_locking_script,
+        MARKET_OFFER_DEPOSIT_SATS,
+        sighash,
+    )
+    .map_err(|e| err_reply(500, "SIGN_FAILED", &format!("Failed to hash offer unlock: {e}")))?;
+    let mut offer_sig = sign_ecdsa_der(listing_privkey, &offer_digest)
+        .map_err(|e| err_reply(500, "SIGN_FAILED", &format!("Failed to sign offer unlock: {e}")))?;
+    offer_sig.push(SELLER_SIGHASH_BYTE);
+    let mut offer_unlock = Vec::with_capacity(offer_sig.len() + 2);
+    push_script_data(&mut offer_unlock, &offer_sig);
+    let offer_unlock_hex = encode_hex(&offer_unlock);
+
+    Ok(json!({
+        "version": MARKET_SETTLEMENT_VERSION,
+        "layout": "ordinal-v2",
+        "itemUnlockingScript": item_unlock_hex,
+        "offerUnlockingScript": offer_unlock_hex,
+        "itemSighash": "SINGLE|ANYONECANPAY",
+        "offerSighash": "SINGLE|ANYONECANPAY",
+        "sellerSats": amounts.seller_sats,
+        "feeSats": amounts.fee_sats,
+    }))
+}
+
+fn body_beef_bytes(body: &Value, expected_txid: &str) -> Option<Vec<u8>> {
+    let raw = if let Some(arr) = body.get("beef").and_then(Value::as_array) {
+        let mut bytes = Vec::with_capacity(arr.len());
+        for v in arr {
+            let n = v.as_u64()?;
+            if n > 255 {
+                return None;
+            }
+            bytes.push(n as u8);
+        }
+        bytes
+    } else if let Some(b64) = body.get("beef").and_then(Value::as_str) {
+        BASE64.decode(b64.trim()).ok()?
+    } else {
+        return None;
+    };
+    let beef = Beef::from_bytes(&raw).ok()?;
+    beef.find_tx(expected_txid)?;
+    Some(raw)
+}
+
+/// Pre-consent check for market origin only (used by read/status/intent endpoints).
+pub fn preflight_market_origin_only(services: &AppServices, origin: &str) -> Result<(), BridgeReply> {
+    if !is_market_listing_origin(services, origin) {
+        return Err(err_reply(
+            403,
+            "MARKET_ORIGIN_DENIED",
+            "Market listing is only available to HandCash market hosts.",
+        ));
+    }
+    Ok(())
+}
+
+/// Pre-consent validation for `createMarketListingAdvert`.
+pub fn preflight_create_market_listing_advert(
+    services: &AppServices,
+    summary: &SessionSummary,
+    origin: &str,
+    body: &Value,
+) -> Result<(), BridgeReply> {
+    preflight_market_origin_only(services, origin)?;
+    if summary.chain != "main" {
+        return Err(err_reply(
+            400,
+            "MARKET_CHAIN_MISMATCH",
+            "Market settlement is mainnet only.",
+        ));
+    }
+    if let Some(asset_type) = body.get("assetType").and_then(Value::as_str) {
+        if asset_type != "ordinal" {
+            return Err(err_reply(
+                400,
+                "UNSUPPORTED_TOKEN_FORMAT",
+                "Only 1Sat items can be listed on the market. Token listings are not supported.",
+            ));
+        }
+    }
+    let raw_outpoint = body
+        .get("outpoint")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err_reply(400, "INVALID_PARAM", "outpoint is required"))?;
+    let _ = parse_outpoint(raw_outpoint)?;
+    let price_sats = body
+        .get("priceSats")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            err_reply(
+                400,
+                "INVALID_MARKET_PRICE",
+                "Listing price must be at least 20 satoshis",
+            )
+        })?;
+    let _ = calculate_market_settlement(price_sats)?;
+    if let Some(exp) = body.get("expiresAt").and_then(Value::as_i64) {
+        if exp <= now_ms() {
+            return Err(err_reply(
+                400,
+                "INVALID_PARAM",
+                "Listing expiry must be in the future",
+            ));
+        }
+    }
+    let _ = normalize_messagebox_url(body.get("messagebox").and_then(Value::as_str))?;
+    Ok(())
+}
+
+/// Execute `createMarketListingAdvert` natively through `WalletEngine::send_bsv`.
+pub fn create_market_listing_advert(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    body: &Value,
+) -> BridgeReply {
+    if summary.chain != "main" {
+        return err_reply(
+            400,
+            "MARKET_CHAIN_MISMATCH",
+            "Market settlement is mainnet only.",
+        );
+    }
+    if let Some(asset_type) = body.get("assetType").and_then(Value::as_str) {
+        if asset_type != "ordinal" {
+            return err_reply(
+                400,
+                "UNSUPPORTED_TOKEN_FORMAT",
+                "Only 1Sat items can be listed on the market. Token listings are not supported.",
+            );
+        }
+    }
+    let (item_txid, item_vout) = match body
+        .get("outpoint")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err_reply(400, "INVALID_PARAM", "outpoint is required"))
+        .and_then(parse_outpoint)
+    {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    let price_sats = match body.get("priceSats").and_then(Value::as_u64) {
+        Some(p) => p,
+        None => {
+            return err_reply(
+                400,
+                "INVALID_MARKET_PRICE",
+                "Listing price must be at least 20 satoshis",
+            );
+        }
+    };
+    let amounts = match calculate_market_settlement(price_sats) {
+        Ok(a) => a,
+        Err(reply) => return reply,
+    };
+    let listed_at = now_ms();
+    let expires_at = body.get("expiresAt").and_then(Value::as_i64);
+    if let Some(exp) = expires_at {
+        if exp <= listed_at {
+            return err_reply(400, "INVALID_PARAM", "Listing expiry must be in the future");
+        }
+    }
+    let messagebox = match normalize_messagebox_url(body.get("messagebox").and_then(Value::as_str)) {
+        Ok(u) => u,
+        Err(reply) => return reply,
+    };
+    let dot_outpoint = format!("{item_txid}.{item_vout}");
+    let underscore_outpoint = format!("{item_txid}_{item_vout}");
+
+    // 1. Load held 1Sat tip and build/verify BRC-150 v2 provenance.
+    let prep = services.engine.runtime_handle().block_on(async {
+        let _ = services.seed_engine_from_toolbox_if_empty(summary).await;
+        crate::native_services::ensure_holding_fresh(services)
+            .await
+            .map_err(|e| err_reply(400, "ACCOUNT_HELD_ELSEWHERE", &e))?;
+        let rows = services
+            .engine
+            .get_utxos_by_outpoints(&summary.account_id, summary.generation, &[dot_outpoint.clone()])
+            .map_err(|e| err_reply(500, "STORAGE_ERROR", &e.to_string()))?;
+        let tip_utxo = rows
+            .into_iter()
+            .find(|r| r.outpoint == dot_outpoint)
+            .ok_or_else(|| err_reply(400, "ITEM_NOT_HELD", &format!("Item is not held in this wallet: {dot_outpoint}")))?;
+        if tip_utxo.state != UtxoState::Spendable || tip_utxo.basket != "1sat" || tip_utxo.satoshis != 1 {
+            return Err(err_reply(
+                400,
+                "ITEM_NOT_HELD",
+                &format!("Item is no longer spendable or not a 1-sat ordinal: {dot_outpoint}"),
+            ));
+        }
+        let (verdict, full_beef_bytes) = services
+            .engine
+            .build_brc150_provenance_beef(
+                &summary.account_id,
+                summary.generation,
+                dot_outpoint.clone(),
+                None,
+                None,
+            )
+            .await
+            .map_err(|e| err_reply(400, "ITEM_ORIGIN_UNPROVEN", &e.to_string()))?;
+        match verdict {
+            Brc150Verdict::Proven {
+                origin_outpoint,
+                path,
+                name,
+                ..
+            } => {
+                if full_beef_bytes.is_empty() {
+                    return Err(err_reply(
+                        400,
+                        "ITEM_ORIGIN_UNPROVEN",
+                        "Could not serialize BRC-150 provenance BEEF.",
+                    ));
+                }
+                Ok((tip_utxo, origin_outpoint, path, name, full_beef_bytes))
+            }
+            Brc150Verdict::Unproven { reason, .. } => Err(err_reply(
+                400,
+                "ITEM_ORIGIN_UNPROVEN",
+                &format!("A complete BRC-150 proof could not be built for this item: {reason}"),
+            )),
+        }
+    });
+    let (tip_utxo, origin_dot, path_dots, proven_name, prov_beef_bytes) = match prep {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+
+    let origin_underscore = origin_dot.replace('.', "_").to_ascii_lowercase();
+    let path_underscores: Vec<String> = path_dots
+        .iter()
+        .map(|p| p.replace('.', "_").to_ascii_lowercase())
+        .collect();
+    let provenance = json!({
+        "v": MARKET_PROVENANCE_VERSION,
+        "origin": origin_underscore,
+        "tip": underscore_outpoint,
+        "path": path_underscores,
+        "beefB64": BASE64.encode(&prov_beef_bytes),
+    });
+    let (provenance_hash, provenance_size) = match hash_market_provenance(&provenance) {
+        Ok(v) => v,
+        Err(e) => return err_reply(400, "ITEM_ORIGIN_UNPROVEN", &format!("Invalid provenance JSON: {e}")),
+    };
+    if provenance_size > MARKET_MAX_PROVENANCE_JSON_BYTES {
+        return err_reply(
+            400,
+            "ITEM_PROVENANCE_TOO_LARGE",
+            "This item's BRC-150 proof is too large for the market overlay.",
+        );
+    }
+
+    // 2. Plan fresh BRC-29 seller listing key + payout address (never the identity key).
+    let rnd1 = SecretKeyBytes::random();
+    let rnd2 = SecretKeyBytes::random();
+    let listing_prefix = BASE64.encode(&rnd1.as_bytes()[..12]);
+    let listing_suffix = BASE64.encode(&rnd1.as_bytes()[12..24]);
+    let payout_suffix = BASE64.encode(&rnd2.as_bytes()[12..24]);
+    let listing_key_id = format!("{listing_prefix} {listing_suffix}");
+    let payout_key_id = format!("{listing_prefix} {payout_suffix}");
+    let listing_privkey = match deriver.derive_private_key(BRC29_PROTOCOL, &listing_key_id, Counterparty::SelfParty) {
+        Ok(k) => k,
+        Err(e) => return err_reply(500, "SIGN_FAILED", &format!("Listing key derivation failed: {e}")),
+    };
+    let listing_pub = match listing_privkey.public_key_compressed() {
+        Ok(p) => p,
+        Err(e) => return err_reply(500, "SIGN_FAILED", &format!("Listing pubkey failed: {e}")),
+    };
+    let listing_key_hex = encode_hex(&listing_pub);
+    let item_locking_script = p2pkh_locking_script_from_pubkey(&listing_pub);
+    let payout_pub = match deriver.derive_public_key(BRC29_PROTOCOL, &payout_key_id, Counterparty::SelfParty, true) {
+        Ok(p) => p,
+        Err(e) => return err_reply(500, "SIGN_FAILED", &format!("Payout key derivation failed: {e}")),
+    };
+    let pay_to = p2pkh_address_from_pubkey(&payout_pub, false);
+    let nonce = encode_hex(&rnd2.as_bytes()[..16]);
+
+    let fields = MarketOfferFields {
+        magic: MARKET_OFFER_MAGIC.to_string(),
+        version: MARKET_OFFER_VERSION,
+        item_vout: MARKET_ITEM_VOUT,
+        seller_identity_key: summary.identity_key.to_ascii_lowercase(),
+        listing_key: Some(listing_key_hex.clone()),
+        pay_to: pay_to.clone(),
+        gross_price_sats: price_sats,
+        fee_identity_key: MARKET_FEE_IDENTITY_KEY.to_string(),
+        fee_pay_to: MARKET_FEE_PAY_TO_ADDRESS.to_string(),
+        fee_basis_points: MARKET_FEE_BASIS_POINTS,
+        exact_fee_sats: amounts.fee_sats,
+        provenance_hash: provenance_hash.clone(),
+        provenance_size: provenance_size as u64,
+        provenance_version: MARKET_PROVENANCE_VERSION,
+        expires_at,
+        nonce: nonce.clone(),
+        deposit_sats: MARKET_OFFER_DEPOSIT_SATS,
+        messagebox: messagebox.clone(),
+    };
+    let offer_locking_script_hex = match encode_market_offer(&fields, deriver) {
+        Ok(hex) => hex,
+        Err(reply) => return reply,
+    };
+    let offer_locking_script = match decode_hex(&offer_locking_script_hex) {
+        Ok(b) => b,
+        Err(_) => return err_reply(500, "ENCODE_FAILED", "Failed to decode offer locking script"),
+    };
+
+    let item_name = proven_name
+        .or_else(|| {
+            tip_utxo
+                .derivation_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| v.get("name").and_then(Value::as_str).map(ToString::to_string))
+        })
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Collectable".to_string());
+
+    let seller_keys_json = json!({
+        "listing": {
+            "derivationPrefix": listing_prefix,
+            "derivationSuffix": listing_suffix,
+            "senderIdentityKey": summary.identity_key.to_ascii_lowercase(),
+        },
+        "payout": {
+            "derivationPrefix": listing_prefix,
+            "derivationSuffix": payout_suffix,
+            "senderIdentityKey": summary.identity_key.to_ascii_lowercase(),
+        },
+    });
+    let item_deriv_json = json!({
+        "type": "brc29",
+        "derivationPrefix": listing_prefix,
+        "derivationSuffix": listing_suffix,
+        "origin": origin_underscore,
+        "name": item_name,
+        "tags": ["ordinal", "market-held", format!("origin:{origin_dot}")],
+        "provenance": provenance,
+    })
+    .to_string();
+    let offer_deriv_json = json!({
+        "type": "brc29",
+        "derivationPrefix": listing_prefix,
+        "derivationSuffix": listing_suffix,
+        "tags": ["brc48", format!("nonce:{nonce}"), format!("origin:{origin_dot}")],
+        "fields": fields,
+        "sellerKeys": seller_keys_json,
+    })
+    .to_string();
+
+    // 3. Build, sign, commit, and broadcast the listing transaction (vin 0 = item, vout 0 = held item, vout 1 = BRC-48 offer).
+    let sent = services.engine.runtime_handle().block_on(async {
+        services
+            .engine
+            .send_bsv(
+                SendBsvRequest {
+                    account_id: summary.account_id.clone(),
+                    generation: summary.generation,
+                    outputs: vec![
+                        SendOutputSpec {
+                            locking_script: item_locking_script.clone(),
+                            satoshis: 1,
+                        },
+                        SendOutputSpec {
+                            locking_script: offer_locking_script.clone(),
+                            satoshis: MARKET_OFFER_DEPOSIT_SATS,
+                        },
+                    ],
+                    description: "Create 1Sat market offer".to_string(),
+                    counterparty: None,
+                    app_origin: Some("https://market.handcash.io".into()),
+                    sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
+                    broadcast: true,
+                    extra_inputs: vec![tip_utxo],
+                    extra_new_outputs: vec![
+                        NewOutputSpec {
+                            vout: MARKET_ITEM_VOUT,
+                            satoshis: 1,
+                            basket: "1sat".to_string(),
+                            is_change: false,
+                            derivation_json: Some(item_deriv_json),
+                            script_bytes: Some(item_locking_script.clone()),
+                        },
+                        NewOutputSpec {
+                            vout: MARKET_OFFER_VOUT,
+                            satoshis: MARKET_OFFER_DEPOSIT_SATS,
+                            basket: "market-offers".to_string(),
+                            is_change: false,
+                            derivation_json: Some(offer_deriv_json),
+                            script_bytes: Some(offer_locking_script.clone()),
+                        },
+                    ],
+                    tx_type: Some("market-list".to_string()),
+                    mark_items_dirty: true,
+                },
+                deriver,
+            )
+            .await
+            .map_err(|e| e.to_string())
+    });
+    let sent = match sent {
+        Ok(s) => s,
+        Err(err) => {
+            let code = if err.to_ascii_lowercase().contains("insufficient") {
+                "INSUFFICIENT_FUNDS"
+            } else {
+                "MARKET_LISTING_FAILED"
+            };
+            return err_reply(400, code, &err);
+        }
+    };
+
+    // 4. Pre-sign list-time settlement unlocks (ordinal-v2, SINGLE|ANYONECANPAY).
+    let settlement_unlocks = match build_market_settlement_unlocks(
+        &sent.txid,
+        &item_locking_script,
+        &offer_locking_script,
+        &pay_to,
+        price_sats,
+        MARKET_FEE_PAY_TO_ADDRESS,
+        &listing_privkey,
+    ) {
+        Ok(u) => u,
+        Err(reply) => return reply,
+    };
+
+    // 5. Merge provenance BEEF into listing AtomicBEEF so overlay & buyers have full parent chain.
+    // Fill any still-missing ancestors of unproven inputs as BRC-96 txid-only stubs so
+    // BRC-CLOUD marketOverlay (`Beef.verifyValid(true)`) accepts listings even when a funding
+    // or item parent was hydrated as raw tx without a BUMP yet, then prune to BRC-95 AtomicBEEF.
+    let advert_beef: Vec<u8> = Beef::from_bytes(&sent.atomic_beef)
+        .ok()
+        .and_then(|mut merged| {
+            if let Ok(prov_b) = Beef::from_bytes(&prov_beef_bytes) {
+                merged.merge_beef(prov_b);
+            }
+            merged.fill_missing_inputs_as_txid_only(&sent.txid);
+            merged.to_atomic_bytes(&sent.txid).ok()
+        })
+        .filter(|b| !b.is_empty())
+        .unwrap_or_else(|| sent.atomic_beef.clone());
+
+    let listed_outpoint = format!("{}_{MARKET_ITEM_VOUT}", sent.txid);
+    let offer_outpoint = format!("{}_{MARKET_OFFER_VOUT}", sent.txid);
+    {
+        let mut auths = local_market_auths().lock().unwrap_or_else(|e| e.into_inner());
+        auths.insert(
+            listed_outpoint.clone(),
+            LocalMarketListingAuth {
+                outpoint: listed_outpoint.clone(),
+                offer_outpoint: offer_outpoint.clone(),
+                nonce: nonce.clone(),
+                seller: summary.identity_key.to_ascii_lowercase(),
+                origin: origin_underscore.clone(),
+                price_sats,
+                state: "active".into(),
+                txid: sent.txid.clone(),
+                updated_at: listed_at,
+            },
+        );
+    }
+
+    services.record_app_activity(
+        summary,
+        json!({
+            "id": format!("market-list:{}", sent.txid),
+            "kind": "action",
+            "method": "market-list",
+            "origin": "wallet",
+            "txid": sent.txid,
+            "sats": 0,
+            "status": "complete",
+            "note": format!("Listed {item_name} for {price_sats} sats"),
+            "item": {
+                "name": item_name,
+                "origin": origin_underscore,
+                "outpoint": format!("{}.0", sent.txid),
+            },
+            "at": listed_at,
+        }),
+    );
+    services.notify_snapshot_changed();
+
+    let advert = json!({
+        "outpoint": listed_outpoint,
+        "offerOutpoint": offer_outpoint,
+        "offerLockingScript": offer_locking_script_hex,
+        "assetType": "ordinal",
+        "seller": fields.seller_identity_key,
+        "payTo": fields.pay_to,
+        "priceSats": fields.gross_price_sats,
+        "feeIdentityKey": fields.fee_identity_key,
+        "feePayTo": fields.fee_pay_to,
+        "feeBasisPoints": fields.fee_basis_points,
+        "exactFeeSats": fields.exact_fee_sats,
+        "depositSats": fields.deposit_sats,
+        "messagebox": fields.messagebox,
+        "origin": origin_underscore,
+        "provenanceHash": fields.provenance_hash,
+        "provenanceSize": fields.provenance_size,
+        "provenanceVersion": fields.provenance_version,
+        "listedAt": listed_at,
+        "expiresAt": fields.expires_at,
+        "nonce": fields.nonce,
+        "listingBeefB64": BASE64.encode(&advert_beef),
+        "settlementUnlocks": settlement_unlocks,
+    });
+
+    json_reply(
+        200,
+        json!({
+            "listing": advert,
+            "provenance": provenance,
+            "txid": sent.txid,
+            "beef": advert_beef,
+            "token": {
+                "outpoint": offer_outpoint,
+                "outputIndex": MARKET_OFFER_VOUT,
+                "satoshis": MARKET_OFFER_DEPOSIT_SATS,
+                "lockingScript": offer_locking_script_hex,
+                "fields": fields,
+            },
+        }),
+    )
+}
+
+/// Standalone `createMarketPurchaseIntent` BRC-100 endpoint.
+pub fn create_market_purchase_intent_endpoint(
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    body: &Value,
+) -> BridgeReply {
+    if summary.chain != "main" {
+        return err_reply(400, "MARKET_CHAIN_MISMATCH", "Market settlement is mainnet only.");
+    }
+    let Some(listing) = body.get("listing").filter(|v| v.is_object()) else {
+        return err_reply(400, "INVALID_PARAM", "listing object is required");
+    };
+    let price_sats = match listing.get("priceSats").and_then(Value::as_u64) {
+        Some(p) => p,
+        None => return err_reply(400, "INVALID_MARKET_PRICE", "Market price must be at least 20 satoshis."),
+    };
+    let amounts = match calculate_market_settlement(price_sats) {
+        Ok(a) => a,
+        Err(reply) => return reply,
+    };
+    if let Err(reply) = validate_market_fee_terms(listing) {
+        return reply;
+    }
+    match create_market_purchase_intent(deriver, &summary.identity_key, listing, amounts) {
+        Ok(intent) => json_reply(200, serde_json::to_value(intent).unwrap_or_else(|_| json!({}))),
+        Err(reply) => reply,
+    }
+}
+
+/// Standalone `verifyMarketListingProvenance` BRC-100 endpoint.
+pub fn verify_market_listing_provenance(body: &Value) -> BridgeReply {
+    let fail = |reason: &str| json_reply(200, json!({ "verified": false, "reason": reason }));
+    let Some(listing) = body.get("listing").filter(|v| v.is_object()) else {
+        return fail("INVALID_LISTING");
+    };
+    if let Some(at) = listing.get("assetType").and_then(Value::as_str) {
+        if at != "ordinal" {
+            return fail("MARKET_ASSET_UNSUPPORTED");
+        }
+    }
+    let Some(provenance) = body.get("provenance").filter(|v| v.is_object()) else {
+        return fail("INVALID_PROVENANCE_VERSION");
+    };
+    let prov_ver = provenance
+        .get("v")
+        .or_else(|| provenance.get("version"))
+        .and_then(Value::as_u64);
+    if prov_ver != Some(2) {
+        return fail("INVALID_PROVENANCE_VERSION");
+    }
+    let Some(offer_hex) = listing.get("offerLockingScript").and_then(Value::as_str) else {
+        return fail("INVALID_LISTED_OUTPUT: missing offerLockingScript");
+    };
+    let token = match parse_market_offer(offer_hex) {
+        Ok(t) => t,
+        Err(e) => return fail(&format!("INVALID_LISTED_OUTPUT: {e}")),
+    };
+    let (actual_hash, actual_size) = match hash_market_provenance(provenance) {
+        Ok(v) => v,
+        Err(_) => return fail("PROVENANCE_COMMITMENT_MISMATCH"),
+    };
+    let listed_hash = listing
+        .get("provenanceHash")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if actual_hash != listed_hash || actual_hash != token.provenance_hash || actual_size as u64 != token.provenance_size {
+        return fail("PROVENANCE_COMMITMENT_MISMATCH");
+    }
+    let Some(beef_b64) = provenance.get("beefB64").and_then(Value::as_str) else {
+        return fail("INVALID_PROVENANCE_BEEF");
+    };
+    let Ok(beef_bytes) = BASE64.decode(beef_b64.trim()) else {
+        return fail("INVALID_PROVENANCE_BEEF");
+    };
+    let Ok(beef) = Beef::from_bytes(&beef_bytes) else {
+        return fail("INVALID_PROVENANCE_BEEF");
+    };
+    let tip = provenance.get("tip").and_then(Value::as_str).unwrap_or("");
+    let expected_origin = provenance.get("origin").and_then(Value::as_str);
+    match handcash_bitcoin::brc150::verify_lineage(tip, expected_origin, &beef, handcash_bitcoin::brc150::DEFAULT_MAX_HOPS) {
+        Brc150Verdict::Proven { .. } => json_reply(200, json!({ "verified": true, "reason": Value::Null })),
+        Brc150Verdict::Unproven { reason, .. } => fail(&reason),
+    }
+}
+
+/// `getMarketListingStatus` endpoint.
+pub fn get_market_listing_status(body: &Value) -> BridgeReply {
+    let outpoint = body
+        .get("outpoint")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase().replace('.', "_"))
+        .unwrap_or_default();
+    let auths = local_market_auths().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(auth) = auths.get(&outpoint) {
+        json_reply(
+            200,
+            json!({
+                "outpoint": auth.outpoint,
+                "offerOutpoint": auth.offer_outpoint,
+                "nonce": auth.nonce,
+                "seller": auth.seller,
+                "origin": auth.origin,
+                "priceSats": auth.price_sats,
+                "state": auth.state,
+                "txid": auth.txid,
+                "updatedAt": auth.updated_at,
+            }),
+        )
+    } else {
+        json_reply(200, json!({ "outpoint": outpoint, "state": "unknown" }))
+    }
+}
+
+/// `markMarketListingPublished` endpoint.
+pub fn mark_market_listing_published(body: &Value) -> BridgeReply {
+    let txid = body
+        .get("txid")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !txid.is_empty() {
+        let mut auths = local_market_auths().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(auth) = auths.values_mut().find(|a| a.txid == txid) {
+            auth.state = "active".into();
+            auth.updated_at = now_ms();
+        }
+    }
+    json_reply(200, json!({ "ok": true }))
+}
+
+/// `markMarketListingPublishFailed` endpoint.
+pub fn mark_market_listing_publish_failed(body: &Value) -> BridgeReply {
+    let txid = body
+        .get("txid")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !txid.is_empty() {
+        let mut auths = local_market_auths().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(auth) = auths.values_mut().find(|a| a.txid == txid) {
+            auth.state = "publish_failed".into();
+            auth.updated_at = now_ms();
+        }
+    }
+    json_reply(200, json!({ "ok": true }))
 }
 
 #[cfg(test)]
@@ -913,5 +2112,145 @@ mod tests {
         let mut tampered = intent.clone();
         tampered.price_sats += 1;
         assert!(!verify_market_purchase_intent(&tampered, &listing, intent.created_at + 1000));
+    }
+
+    #[test]
+    fn encode_and_parse_market_offer_roundtrip_and_minimal_push() {
+        let root = SecretKeyBytes::from_bytes([11u8; 32]).unwrap();
+        let deriver = KeyDeriver::new(root);
+        let seller_ik = deriver.identity_key_hex().unwrap();
+        let listing_sk = deriver
+            .derive_private_key(BRC29_PROTOCOL, "pref suff1", Counterparty::SelfParty)
+            .unwrap();
+        let listing_pk = encode_hex(&listing_sk.public_key_compressed().unwrap());
+        let payout_pk = deriver
+            .derive_public_key(BRC29_PROTOCOL, "pref suff2", Counterparty::SelfParty, true)
+            .unwrap();
+        let pay_to = p2pkh_address_from_pubkey(&payout_pk, false);
+
+        let fields = MarketOfferFields {
+            magic: MARKET_OFFER_MAGIC.into(),
+            version: MARKET_OFFER_VERSION,
+            item_vout: MARKET_ITEM_VOUT,
+            seller_identity_key: seller_ik.clone(),
+            listing_key: Some(listing_pk.clone()),
+            pay_to: pay_to.clone(),
+            gross_price_sats: 100_000,
+            fee_identity_key: MARKET_FEE_IDENTITY_KEY.into(),
+            fee_pay_to: MARKET_FEE_PAY_TO_ADDRESS.into(),
+            fee_basis_points: MARKET_FEE_BASIS_POINTS,
+            exact_fee_sats: 5_000,
+            provenance_hash: "ab".repeat(32),
+            provenance_size: 321,
+            provenance_version: 2,
+            expires_at: None,
+            nonce: "cd".repeat(16),
+            deposit_sats: 1,
+            messagebox: PUBLIC_MESSAGEBOX_URL.into(),
+        };
+
+        let script_hex = encode_market_offer(&fields, &deriver).expect("encode offer");
+        // Version=2 must be pushed as OP_2 (0x52) immediately after 1SAT-MARKET push.
+        let magic_push = format!("0b{}", encode_hex(MARKET_OFFER_MAGIC.as_bytes()));
+        assert!(script_hex.contains(&format!("{magic_push}52")));
+        let parsed = parse_market_offer(&script_hex).expect("parse offer");
+        assert_eq!(parsed, fields);
+
+        // Refuses identity key as listing key.
+        let mut bad = fields.clone();
+        bad.listing_key = Some(seller_ik.clone());
+        assert!(encode_market_offer(&bad, &deriver).is_err());
+
+        // Refuses identity address as payTo.
+        let mut bad2 = fields.clone();
+        bad2.pay_to = p2pkh_address_from_pubkey(&decode_hex(&seller_ik).unwrap(), false);
+        assert!(encode_market_offer(&bad2, &deriver).is_err());
+    }
+
+    #[test]
+    fn settlement_unlocks_verify_with_bip143() {
+        let root = SecretKeyBytes::from_bytes([19u8; 32]).unwrap();
+        let deriver = KeyDeriver::new(root);
+        let seller_ik = deriver.identity_key_hex().unwrap();
+        let listing_sk = deriver
+            .derive_private_key(BRC29_PROTOCOL, "p1 s1", Counterparty::SelfParty)
+            .unwrap();
+        let listing_pub = listing_sk.public_key_compressed().unwrap();
+        let item_script = p2pkh_locking_script_from_pubkey(&listing_pub);
+        let payout_pk = deriver
+            .derive_public_key(BRC29_PROTOCOL, "p1 s2", Counterparty::SelfParty, true)
+            .unwrap();
+        let pay_to = p2pkh_address_from_pubkey(&payout_pk, false);
+        let fields = MarketOfferFields {
+            magic: MARKET_OFFER_MAGIC.into(),
+            version: MARKET_OFFER_VERSION,
+            item_vout: MARKET_ITEM_VOUT,
+            seller_identity_key: seller_ik,
+            listing_key: Some(encode_hex(&listing_pub)),
+            pay_to: pay_to.clone(),
+            gross_price_sats: 1_000,
+            fee_identity_key: MARKET_FEE_IDENTITY_KEY.into(),
+            fee_pay_to: MARKET_FEE_PAY_TO_ADDRESS.into(),
+            fee_basis_points: MARKET_FEE_BASIS_POINTS,
+            exact_fee_sats: 50,
+            provenance_hash: "ef".repeat(32),
+            provenance_size: 200,
+            provenance_version: 2,
+            expires_at: None,
+            nonce: "12".repeat(16),
+            deposit_sats: 1,
+            messagebox: PUBLIC_MESSAGEBOX_URL.into(),
+        };
+        let offer_script = decode_hex(&encode_market_offer(&fields, &deriver).unwrap()).unwrap();
+        let listing_txid = "42".repeat(32);
+        let unlocks = build_market_settlement_unlocks(
+            &listing_txid,
+            &item_script,
+            &offer_script,
+            &pay_to,
+            1_000,
+            MARKET_FEE_PAY_TO_ADDRESS,
+            &listing_sk,
+        )
+        .expect("unlocks");
+        let item_unlock = decode_hex(unlocks["itemUnlockingScript"].as_str().unwrap()).unwrap();
+        let offer_unlock = decode_hex(unlocks["offerUnlockingScript"].as_str().unwrap()).unwrap();
+
+        // Assemble a full buyer ordinal-v2 settlement tx with distinct buyer pads/outputs/change.
+        let seller_script = address_to_locking_script(&pay_to).unwrap();
+        let fee_script = address_to_locking_script(MARKET_FEE_PAY_TO_ADDRESS).unwrap();
+        let buyer_tx = Transaction {
+            version: 1,
+            inputs: vec![
+                TxInput { prev_txid: "aa".repeat(32), prev_vout: 0, unlocking_script: vec![1, 2], sequence: 0xffff_ffff },
+                TxInput { prev_txid: "bb".repeat(32), prev_vout: 1, unlocking_script: vec![3, 4], sequence: 0xffff_ffff },
+                TxInput { prev_txid: listing_txid.clone(), prev_vout: 0, unlocking_script: item_unlock, sequence: 0xffff_ffff },
+                TxInput { prev_txid: listing_txid, prev_vout: 1, unlocking_script: offer_unlock.clone(), sequence: 0xffff_ffff },
+                TxInput { prev_txid: "cc".repeat(32), prev_vout: 2, unlocking_script: vec![5, 6], sequence: 0xffff_ffff },
+            ],
+            outputs: vec![
+                TxOutput { satoshis: 10, locking_script: vec![0x51] },
+                TxOutput { satoshis: 1, locking_script: vec![0x52] },
+                TxOutput { satoshis: 951, locking_script: seller_script },
+                TxOutput { satoshis: 50, locking_script: fee_script },
+                TxOutput { satoshis: 4_000, locking_script: vec![0x53] },
+            ],
+            lock_time: 0,
+        };
+        // Verify vin 2 (P2PKH) against the buyer tx.
+        assert!(handcash_bitcoin::signer::verify_p2pkh_input(&buyer_tx, 2, &item_script, 1).unwrap());
+        // Verify vin 3 (checksig-only PushDrop) against the buyer tx.
+        let sig_len = offer_unlock[0] as usize;
+        let sig_full = &offer_unlock[1..1 + sig_len];
+        assert_eq!(*sig_full.last().unwrap(), SELLER_SIGHASH_BYTE);
+        let digest = bip143_sighash(
+            &buyer_tx,
+            3,
+            &offer_script,
+            1,
+            SIGHASH_SINGLE | SIGHASH_FORKID | SIGHASH_ANYONECANPAY,
+        )
+        .unwrap();
+        assert!(verify_ecdsa_der(&listing_pub, &digest, &sig_full[..sig_full.len() - 1]).unwrap());
     }
 }

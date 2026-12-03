@@ -26,6 +26,7 @@ pub mod scan_login;
 pub mod shell;
 pub mod startup;
 pub mod state;
+pub mod support;
 pub mod theme;
 pub mod ui;
 

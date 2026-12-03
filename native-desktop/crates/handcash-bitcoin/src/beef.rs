@@ -258,16 +258,159 @@ impl Beef {
         Ok(out)
     }
 
-    /// AtomicBEEF (BRC-95): `01010101` + subject txid (wire order) + BEEF v2.
-    pub fn to_atomic_bytes(&self, subject_txid: &str) -> Result<Vec<u8>, BitcoinError> {
+    /// Returns true iff `txid` has a `bump_index` pointing to a BUMP in `self.bumps`
+    /// whose level-0 path actually contains `txid` (matches `@bsv/sdk` `#hasMatchingBump`).
+    pub fn has_matching_bump(&self, txid: &str) -> bool {
+        let key = txid.trim().to_ascii_lowercase();
+        let Some(entry) = self.txs.get(&key) else {
+            return false;
+        };
+        let Some(idx) = entry.bump_index else {
+            return false;
+        };
+        let Some(bump) = self.bumps.get(idx) else {
+            return false;
+        };
+        let Ok(raw) = txid_raw(&key) else {
+            return false;
+        };
+        let target_le = reverse_32(raw);
+        bump.path
+            .first()
+            .is_some_and(|level0| level0.iter().any(|leaf| leaf.hash == Some(target_le)))
+    }
+
+    /// Insert BRC-96 txid-only stubs (`format = 2`) for any input txids referenced by
+    /// unproven transactions reachable from `subject_txid` that are absent from `self.txs`.
+    ///
+    /// Used when an overlay/consumer validates with `Beef.verifyValid(true)` (`allowTxidOnly`)
+    /// and an unconfirmed/raw-hydrated parent tx does not carry its own grandparents.
+    pub fn fill_missing_inputs_as_txid_only(&mut self, subject_txid: &str) {
+        let subject = subject_txid.trim().to_ascii_lowercase();
+        if !self.txs.contains_key(&subject) {
+            return;
+        }
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut stack = vec![subject];
+        let mut missing: Vec<String> = Vec::new();
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur.clone()) {
+                continue;
+            }
+            if self.has_matching_bump(&cur) {
+                continue;
+            }
+            let Some(entry) = self.txs.get(&cur) else {
+                continue;
+            };
+            if entry.is_txid_only {
+                continue;
+            }
+            let Some(tx) = entry.tx.as_ref() else {
+                continue;
+            };
+            for inp in &tx.inputs {
+                let prev = inp.prev_txid.trim().to_ascii_lowercase();
+                if self.txs.contains_key(&prev) {
+                    if !visited.contains(&prev) {
+                        stack.push(prev);
+                    }
+                } else {
+                    missing.push(prev);
+                }
+            }
+        }
+        for txid in missing {
+            self.txs.entry(txid.clone()).or_insert(BeefTx {
+                txid,
+                tx: None,
+                bump_index: None,
+                is_txid_only: true,
+            });
+        }
+    }
+
+    /// Project `self` to the BRC-95 atomic dependency subgraph for `subject_txid`:
+    /// includes only `subject_txid` and transactions recursively reachable through
+    /// inputs of unproven transactions (stopping at any tx with a matching BUMP or
+    /// txid-only stub), plus only the BUMPs referenced by those included transactions.
+    fn atomic_subgraph(&self, subject_txid: &str) -> Result<Beef, BitcoinError> {
         let subject = subject_txid.trim().to_ascii_lowercase();
         if self.find_tx(&subject).is_none() {
             return Err(BitcoinError::InvalidHex("atomic subject not in beef".into()));
         }
+        let mut included: HashSet<String> = HashSet::new();
+        let mut stack = vec![subject.clone()];
+        while let Some(cur) = stack.pop() {
+            if !included.insert(cur.clone()) {
+                continue;
+            }
+            if self.has_matching_bump(&cur) {
+                continue;
+            }
+            let Some(entry) = self.txs.get(&cur) else {
+                continue;
+            };
+            if entry.is_txid_only {
+                continue;
+            }
+            if let Some(tx) = entry.tx.as_ref() {
+                for inp in &tx.inputs {
+                    let prev = inp.prev_txid.trim().to_ascii_lowercase();
+                    if self.txs.contains_key(&prev) && !included.contains(&prev) {
+                        stack.push(prev);
+                    }
+                }
+            }
+        }
+
+        let mut sorted_ids: Vec<String> = included.into_iter().collect();
+        sorted_ids.sort_unstable();
+
+        let mut bump_map: HashMap<usize, usize> = HashMap::new();
+        let mut bumps = Vec::new();
+        let mut txs = HashMap::with_capacity(sorted_ids.len());
+        for txid in sorted_ids {
+            let Some(entry) = self.txs.get(&txid) else {
+                continue;
+            };
+            let mapped_bump = if self.has_matching_bump(&txid) {
+                let old_idx = entry.bump_index.unwrap();
+                let new_idx = *bump_map.entry(old_idx).or_insert_with(|| {
+                    let next = bumps.len();
+                    bumps.push(self.bumps[old_idx].clone());
+                    next
+                });
+                Some(new_idx)
+            } else {
+                None
+            };
+            txs.insert(
+                txid,
+                BeefTx {
+                    txid: entry.txid.clone(),
+                    tx: entry.tx.clone(),
+                    bump_index: mapped_bump,
+                    is_txid_only: entry.is_txid_only,
+                },
+            );
+        }
+
+        Ok(Beef {
+            atomic_txid: Some(subject),
+            bumps,
+            txs,
+        })
+    }
+
+    /// AtomicBEEF (BRC-95): `01010101` + subject txid (wire order) + pruned BEEF v2.
+    pub fn to_atomic_bytes(&self, subject_txid: &str) -> Result<Vec<u8>, BitcoinError> {
+        let subject = subject_txid.trim().to_ascii_lowercase();
+        let pruned = self.atomic_subgraph(&subject)?;
         let mut out = Vec::new();
         out.extend_from_slice(&ATOMIC_BEEF_PREFIX);
         out.extend_from_slice(&reverse_32(txid_raw(&subject)?));
-        out.extend_from_slice(&self.to_bytes()?);
+        out.extend_from_slice(&pruned.to_bytes()?);
         Ok(out)
     }
 
@@ -462,5 +605,193 @@ mod tests {
         let ef = back.ef_bytes_for(&child_id).unwrap();
         assert_eq!(&ef[4..10], &[0, 0, 0, 0, 0, 0xef]);
         assert!(bundle.to_atomic_bytes(&"00".repeat(32)).is_err());
+    }
+
+    fn make_bump_for(tx: &Transaction, block_height: u64) -> Bump {
+        Bump {
+            block_height,
+            path: vec![vec![BumpLeaf {
+                offset: 0,
+                hash: Some(tx.txid_internal_bytes().unwrap()),
+                txid: true,
+                duplicate: false,
+            }]],
+        }
+    }
+
+    #[test]
+    fn to_atomic_bytes_prunes_unreachable_provenance_and_unused_bumps() {
+        let origin = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "aa".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 1,
+                locking_script: vec![0x76, 0xa9],
+            }],
+            lock_time: 0,
+        };
+        let origin_id = origin.txid_hex().unwrap();
+
+        let tip = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: origin_id.clone(),
+                prev_vout: 0,
+                unlocking_script: vec![0x52],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 1,
+                locking_script: vec![0x76, 0xa9],
+            }],
+            lock_time: 0,
+        };
+        let tip_id = tip.txid_hex().unwrap();
+
+        let funding = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "bb".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x53],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 5000,
+                locking_script: vec![0x76, 0xa9],
+            }],
+            lock_time: 0,
+        };
+        let funding_id = funding.txid_hex().unwrap();
+
+        let listing = Transaction {
+            version: 1,
+            inputs: vec![
+                TxInput {
+                    prev_txid: tip_id.clone(),
+                    prev_vout: 0,
+                    unlocking_script: vec![0x54],
+                    sequence: 0xffff_ffff,
+                },
+                TxInput {
+                    prev_txid: funding_id.clone(),
+                    prev_vout: 0,
+                    unlocking_script: vec![0x55],
+                    sequence: 0xffff_ffff,
+                },
+            ],
+            outputs: vec![TxOutput {
+                satoshis: 1,
+                locking_script: vec![0x76, 0xa9],
+            }],
+            lock_time: 0,
+        };
+        let listing_id = listing.txid_hex().unwrap();
+
+        // Build a merged BEEF containing full provenance (origin -> tip) + funding + listing.
+        let mut merged = Beef::default();
+        merged.bumps.push(make_bump_for(&origin, 100));
+        merged.bumps.push(make_bump_for(&tip, 101));
+        merged.bumps.push(make_bump_for(&funding, 102));
+        merged.txs.insert(origin_id.clone(), BeefTx { txid: origin_id.clone(), tx: Some(origin), bump_index: Some(0), is_txid_only: false });
+        merged.txs.insert(tip_id.clone(), BeefTx { txid: tip_id.clone(), tx: Some(tip), bump_index: Some(1), is_txid_only: false });
+        merged.txs.insert(funding_id.clone(), BeefTx { txid: funding_id.clone(), tx: Some(funding), bump_index: Some(2), is_txid_only: false });
+        merged.merge_raw_tx(&listing.to_bytes().unwrap()).unwrap();
+
+        let atomic = merged.to_atomic_bytes(&listing_id).unwrap();
+        let back = Beef::from_bytes(&atomic).unwrap();
+        assert_eq!(back.atomic_txid.as_deref(), Some(listing_id.as_str()));
+        // Provenance ancestor `origin` beyond proven `tip` MUST be pruned for BRC-95 isAtomic().
+        assert_eq!(back.txs.len(), 3);
+        assert!(back.find_tx(&origin_id).is_none());
+        assert!(back.find_tx(&tip_id).is_some());
+        assert!(back.find_tx(&funding_id).is_some());
+        assert!(back.find_tx(&listing_id).is_some());
+        // Only bumps for tip and funding remain, remapped cleanly.
+        assert_eq!(back.bumps.len(), 2);
+        assert!(back.has_matching_bump(&tip_id));
+        assert!(back.has_matching_bump(&funding_id));
+    }
+
+    #[test]
+    fn fill_missing_inputs_as_txid_only_completes_unproven_parents() {
+        let gp_txid = "cc".repeat(32);
+        let tip = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "dd".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 1,
+                locking_script: vec![0x76, 0xa9],
+            }],
+            lock_time: 0,
+        };
+        let tip_id = tip.txid_hex().unwrap();
+
+        let unproven_funding = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: gp_txid.clone(),
+                prev_vout: 0,
+                unlocking_script: vec![0x52],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 5000,
+                locking_script: vec![0x76, 0xa9],
+            }],
+            lock_time: 0,
+        };
+        let funding_id = unproven_funding.txid_hex().unwrap();
+
+        let listing = Transaction {
+            version: 1,
+            inputs: vec![
+                TxInput {
+                    prev_txid: tip_id.clone(),
+                    prev_vout: 0,
+                    unlocking_script: vec![0x53],
+                    sequence: 0xffff_ffff,
+                },
+                TxInput {
+                    prev_txid: funding_id.clone(),
+                    prev_vout: 0,
+                    unlocking_script: vec![0x54],
+                    sequence: 0xffff_ffff,
+                },
+            ],
+            outputs: vec![TxOutput {
+                satoshis: 1,
+                locking_script: vec![0x76, 0xa9],
+            }],
+            lock_time: 0,
+        };
+        let listing_id = listing.txid_hex().unwrap();
+
+        let mut bundle = Beef::default();
+        bundle.bumps.push(make_bump_for(&tip, 200));
+        bundle.txs.insert(tip_id.clone(), BeefTx { txid: tip_id.clone(), tx: Some(tip), bump_index: Some(0), is_txid_only: false });
+        bundle.merge_raw_tx(&unproven_funding.to_bytes().unwrap()).unwrap();
+        bundle.merge_raw_tx(&listing.to_bytes().unwrap()).unwrap();
+
+        bundle.fill_missing_inputs_as_txid_only(&listing_id);
+        let atomic = bundle.to_atomic_bytes(&listing_id).unwrap();
+        let back = Beef::from_bytes(&atomic).unwrap();
+        assert_eq!(back.txs.len(), 4);
+        let gp = back.txs.get(&gp_txid).expect("grandparent txid-only stub");
+        assert!(gp.is_txid_only);
+        assert!(gp.tx.is_none());
+        assert!(back.find_tx(&funding_id).is_some());
+        assert!(back.find_tx(&tip_id).is_some());
+        assert!(back.ef_bytes_for(&listing_id).is_ok());
     }
 }

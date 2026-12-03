@@ -46,4 +46,46 @@ sleep 1
 
 mkdir -p "$DEST"
 rsync -a --delete "$SRC"/ "$DEST"/
+
+# Install HandCash app icons into the Freedesktop hicolor icon theme
+ICON_THEME_DIR="$HOME/.local/share/icons/hicolor"
+SVG_SRC="$DEST/handcash.svg"
+[[ -f "$SVG_SRC" ]] || SVG_SRC="$ROOT/public/brand/handcash-mark-round.svg"
+PNG_SRC="$DEST/handcash.png"
+[[ -f "$PNG_SRC" ]] || PNG_SRC="$ROOT/public/brand/handcash-mark-round.png"
+if [[ -f "$SVG_SRC" ]]; then
+  mkdir -p "$ICON_THEME_DIR/scalable/apps"
+  cp -f "$SVG_SRC" "$ICON_THEME_DIR/scalable/apps/handcash.svg"
+fi
+if [[ -f "$PNG_SRC" ]]; then
+  mkdir -p "$ICON_THEME_DIR/128x128/apps"
+  cp -f "$PNG_SRC" "$ICON_THEME_DIR/128x128/apps/handcash.png"
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -f -t "$ICON_THEME_DIR" 2>/dev/null || true
+fi
+
+# Ensure the Linux desktop entry matches the installed path, icon name, and Wayland/X11 app_id
+DESKTOP_DIR="$HOME/.local/share/applications"
+mkdir -p "$DESKTOP_DIR"
+cat > "$DESKTOP_DIR/handcash.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=HandCash
+GenericName=BSV Wallet
+Comment=HandCash Desktop wallet
+Exec=$DEST/HandCash
+Path=$DEST
+Icon=handcash
+Terminal=false
+Categories=Finance;Network;
+Keywords=HandCash;Wallet;BSV;Bitcoin;
+StartupNotify=true
+StartupWMClass=handcash
+EOF
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
+fi
+
 echo "==> Installed $(node -p "require('./package.json').version") to $DEST"

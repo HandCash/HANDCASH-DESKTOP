@@ -110,6 +110,13 @@ fs.mkdirSync(outDir, { recursive: true })
 copyFile(binSrc, path.join(outDir, binName))
 if (target !== 'win') fs.chmodSync(path.join(outDir, binName), 0o755)
 
+if (target === 'linux') {
+  const iconPng = path.join(root, 'public/brand/handcash-mark-round.png')
+  const iconSvg = path.join(root, 'public/brand/handcash-mark-round.svg')
+  if (fs.existsSync(iconPng)) copyFile(iconPng, path.join(outDir, 'handcash.png'))
+  if (fs.existsSync(iconSvg)) copyFile(iconSvg, path.join(outDir, 'handcash.svg'))
+}
+
 if (!useDioxusNative) {
   copyFile(path.join(crate, 'handcash-page.js'), path.join(outDir, 'handcash-page.js'))
   copyDir(path.join(root, 'dist'), path.join(outDir, 'app'))

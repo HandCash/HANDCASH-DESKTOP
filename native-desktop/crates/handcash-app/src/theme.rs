@@ -11,11 +11,11 @@ use handcash_shell::omarchy_theme;
 use std::sync::LazyLock;
 
 /// Modular Aeon UI P1 stylesheet layers used by HandCash Desktop
-/// (excludes unused `motion`, `navigation`, and `three` layers).
+/// (enables `motion` for dialog/toast/panel entrances; excludes unused `navigation` and `three`).
 pub const HANDCASH_AEON_LAYERS: AeonStyleLayers = AeonStyleLayers {
     tokens: false,
     chrome: true,
-    motion: false,
+    motion: true,
     layout: true,
     controls: true,
     navigation: false,
@@ -279,14 +279,19 @@ fn hex_to_rgb_channels(hex: &str) -> String {
 
 /// Embossed outer shell, stage, and titlebar sheen matching `src/styles/handcash.css`
 /// (`.app-shell[data-aeon-scope='app']`, `.app-shell > .stage`, `.app-shell > .titlebar.aeon-titlebar`).
-/// Solid `--hc-bg` with the TS emboss shadows. TS layers a translucent sheen here, but Blitz/Vello
-/// paints translucent gradient stops as a mid-gray wash, so no gradient is drawn.
+/// Uses aeon-native 0.2.1 multi-stop gradients and painted inset box-shadows.
 fn shell_gradient_css(t: &ResolvedTheme) -> String {
     let _ = hex_to_rgb_channels;
-    let shadow = if t.mode == AeonMode::Light {
-        "0 1px 2px 0 rgba(20, 24, 20, 0.08)"
+    let (sheen, shadow) = if t.mode == AeonMode::Light {
+        (
+            "linear-gradient(180deg, rgba(255, 255, 255, 0.55) 0%, rgba(255, 255, 255, 0.0) 45%, rgba(20, 24, 20, 0.04) 100%)",
+            "inset 0 1px 1px rgba(255, 255, 255, 0.72), 0 1px 2px 0 rgba(20, 24, 20, 0.08)",
+        )
     } else {
-        "0 1px 2px 0 rgba(0, 0, 0, 0.28)"
+        (
+            "linear-gradient(180deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0.0) 45%, rgba(0, 0, 0, 0.12) 100%)",
+            "inset 0 1px 1px rgba(255, 255, 255, 0.26), 0 1px 2px 0 rgba(0, 0, 0, 0.28)",
+        )
     };
     format!(
         r#"
@@ -295,19 +300,19 @@ fn shell_gradient_css(t: &ResolvedTheme) -> String {
 .app-shell[data-aeon-scope="app"],
 .app-shell[data-aeon-scope="app"] > .stage {{
   background-color: var(--hc-bg);
-  background-image: none;
+  background-image: {sheen};
   box-shadow: {shadow};
 }}
 .app-shell[data-aeon-scope="appShell"] > .titlebar.aeon-titlebar,
 .app-shell[data-aeon-scope="app"] > .titlebar.aeon-titlebar {{
   background-color: var(--hc-bg);
-  background-image: none;
+  background-image: {sheen};
   border-bottom-color: hsl(var(--border));
   box-shadow: {shadow};
 }}
 .wallet-nav-actions-pill {{
   background-color: var(--hc-bg);
-  background-image: none;
+  background-image: {sheen};
   box-shadow: {shadow};
 }}
 "#
@@ -342,17 +347,17 @@ pub fn build_theme_override_css(t: &ResolvedTheme) -> String {
   --hc-nav-selected-ink: #fafafa;
   --hc-select-3d-bg: #0b0b0d;
   --hc-select-3d: linear-gradient(180deg, #27272b 0%, #151518 47%, #060607 53%, #0e0e11 100%);
-  --hc-select-3d-shadow: 0 1px 2px rgba(0, 0, 0, 0.78);
+  --hc-select-3d-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(0, 0, 0, 0.78);
   --hc-select-3d-top: #3f3f46;
   --hc-select-3d-bottom: #000000;
   --hc-unselected-plate: #000000;
-  --hc-unselected-plate-hover: #141418;
+  --hc-unselected-plate-hover: color-mix(in oklab, var(--hc-text) 7%, var(--hc-unselected-plate));
   --hc-unselected-ink: #8c8c96;
   --wallet-nav-pill-radius: calc(var(--radius, 0.5rem) * 1.75);
-  --hc-sunken-soft: rgba(0, 0, 0, 0.22);
-  --hc-sunken: rgba(0, 0, 0, 0.28);
-  --hc-sunken-strong: rgba(0, 0, 0, 0.38);
-  --hc-hover: rgba(255, 255, 255, 0.045);
+  --hc-sunken-soft: color-mix(in oklab, var(--hc-text) 3%, var(--hc-surface));
+  --hc-sunken: color-mix(in oklab, var(--hc-text) 5%, var(--hc-surface));
+  --hc-sunken-strong: color-mix(in oklab, var(--hc-text) 8%, var(--hc-surface));
+  --hc-hover: color-mix(in oklab, var(--hc-text) 6%, transparent);
   --hc-accent-ink: #060a08;
   --hc-positive: #3ecf8e;
   --hc-info: #b7d4ff;
@@ -378,33 +383,33 @@ pub fn build_theme_override_css(t: &ResolvedTheme) -> String {
   color-scheme: light;
   --hc-brand: 148 72% 14%;
   --hc-glow: radial-gradient(ellipse 70% 50% at 50% -20%, rgba(10, 61, 34, 0.08), transparent 55%), radial-gradient(ellipse 40% 30% at 90% 100%, rgba(10, 61, 34, 0.04), transparent 50%), #fafbfa;
-  --hc-nav-select: #eaedea;
-  --hc-nav-unselected: #eef1ef;
-  --hc-nav-chrome: #eaedea;
-  --wallet-nav-select: #0b0b0d;
-  --wallet-nav-unselected: #eef1ef;
-  --hc-nav-selected-ink: #fafafa;
-  --hc-select-3d-bg: #0b0b0d;
-  --hc-select-3d: linear-gradient(180deg, #27272b 0%, #151518 47%, #060607 53%, #0e0e11 100%);
-  --hc-select-3d-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
-  --hc-select-3d-top: #3f3f46;
-  --hc-select-3d-bottom: #000000;
+  --hc-nav-select: #e8ece9;
+  --hc-nav-unselected: #ffffff;
+  --hc-nav-chrome: #e8ece9;
+  --wallet-nav-select: #e8ece9;
+  --wallet-nav-unselected: #ffffff;
+  --hc-nav-selected-ink: #141814;
+  --hc-select-3d-bg: #e6eae7;
+  --hc-select-3d: linear-gradient(180deg, #f2f5f3 0%, #e9edea 47%, #dfe4e0 53%, #e6eae7 100%);
+  --hc-select-3d-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.75), 0 1px 2px rgba(20, 24, 20, 0.12);
+  --hc-select-3d-top: #ffffff;
+  --hc-select-3d-bottom: #cfd6d1;
   --hc-unselected-plate: #ffffff;
-  --hc-unselected-plate-hover: #eef1ef;
+  --hc-unselected-plate-hover: color-mix(in oklab, var(--hc-text) 4%, var(--hc-unselected-plate));
   --hc-unselected-ink: #4a524c;
   --wallet-nav-pill-radius: calc(var(--radius, 0.5rem) * 1.75);
   --hc-cta: #38cb7b;
   --hc-cta-ink: #0a120e;
-  --hc-sunken-soft: rgba(20, 24, 20, 0.025);
-  --hc-sunken: rgba(20, 24, 20, 0.035);
-  --hc-sunken-strong: rgba(20, 24, 20, 0.055);
+  --hc-sunken-soft: color-mix(in oklab, var(--hc-text) 2.5%, transparent);
+  --hc-sunken: color-mix(in oklab, var(--hc-text) 4%, transparent);
+  --hc-sunken-strong: color-mix(in oklab, var(--hc-text) 6.5%, transparent);
   --hc-field: #ffffff;
-  --hc-hover: rgba(20, 24, 20, 0.035);
+  --hc-hover: color-mix(in oklab, var(--hc-text) 5%, transparent);
   --hc-deep: #ffffff;
   --hc-accent-deep: #0a3d22;
   --hc-accent: var(--hc-accent-deep);
   --hc-accent-2: var(--hc-accent-deep);
-  --hc-accent-dim: rgba(10, 61, 34, 0.14);
+  --hc-accent-dim: color-mix(in oklab, var(--hc-accent-deep) 14%, transparent);
   --hc-accent-ink: #ffffff;
   --hc-success: var(--hc-accent-deep);
   --hc-positive: var(--hc-accent-deep);
@@ -596,7 +601,7 @@ html, body {{
   background-image: none;
   border: 0;
   box-shadow: none;
-  color: #fafafa;
+  color: var(--hc-nav-selected-ink, #fafafa);
 }}
 .wallet-nav-titlebar-pill .wallet-nav-titlebar-crumbs {{
   display: inline-flex;
@@ -671,7 +676,7 @@ html, body {{
   border: 0;
   box-shadow: none;
   border-radius: 0;
-  color: #fafafa;
+  color: var(--hc-nav-selected-ink, #fafafa);
 }}
 .wallet-nav-titlebar-pill .wallet-nav-tab[data-selected] > svg,
 .wallet-nav-titlebar-pill .wallet-nav-tab[aria-selected="true"] > svg,
@@ -1138,13 +1143,16 @@ html, body {{
   padding: 6px;
   background-color: #000000;
   background-image: none;
+  backdrop-filter: blur(10px);
   border: 1.5px solid #2c2c34;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.85);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 12px 32px rgba(0, 0, 0, 0.85);
+  animation: aeon-popover-in var(--aeon-duration-fast, 120ms) var(--aeon-ease-out, ease-out) both;
 }}
 [data-aeon-mode="light"] .wallet-account-dropdown {{
   background-color: #ffffff;
+  backdrop-filter: blur(10px);
   border-color: var(--hc-border);
-  box-shadow: 0 10px 28px rgba(20, 24, 20, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 10px 28px rgba(20, 24, 20, 0.14);
 }}
 .wallet-account-dropdown.fiat-currency-menu-dropdown,
 .wallet-account-dropdown.ticker-coin-dropdown {{
@@ -1153,6 +1161,11 @@ html, body {{
   width: 260px;
   min-width: 240px;
   max-height: 320px;
+  overflow-y: auto;
+  z-index: 100;
+}}
+.wallet-account-dropdown.settings-fiat-dropdown {{
+  max-height: 220px;
   overflow-y: auto;
   z-index: 100;
 }}
@@ -1169,7 +1182,7 @@ html, body {{
   background-image: none;
 }}
 .wallet-account-option:hover {{
-  background-color: #141418;
+  background-color: var(--hc-hover);
   background-image: none;
 }}
 [data-aeon-mode="light"] .wallet-account-option:hover {{
@@ -1304,13 +1317,13 @@ html, body {{
 .wallet-actions [data-aeon-scope="button"][data-aeon-part="root"].btn:hover:not([data-disabled]):not([aria-pressed="true"]):not([data-aeon-state="selected"]) {{
   background-color: var(--hc-unselected-plate-hover);
   background-image: none;
-  border-color: #3d3d48;
+  border-color: color-mix(in oklab, var(--hc-text) 22%, var(--hc-border));
 }}
 [data-aeon-mode="light"] .wallet-actions [data-aeon-scope="button"][data-aeon-part="root"].btn {{
   border-color: var(--hc-border);
 }}
 [data-aeon-mode="light"] .wallet-actions [data-aeon-scope="button"][data-aeon-part="root"].btn:hover:not([data-disabled]):not([aria-pressed="true"]):not([data-aeon-state="selected"]) {{
-  border-color: color-mix(in srgb, var(--hc-text) 22%, var(--hc-border));
+  border-color: color-mix(in oklab, var(--hc-text) 22%, var(--hc-border));
 }}
 .wallet-actions [data-aeon-scope="button"][data-aeon-part="root"].btn[aria-pressed="true"],
 .wallet-actions [data-aeon-scope="button"][data-aeon-part="root"].btn[data-aeon-state="selected"],
@@ -2122,10 +2135,13 @@ html, body {{
   justify-content: center;
   padding: calc(var(--aeon-inset-top, 0px) + var(--aeon-space-4, 16px)) calc(var(--aeon-inset-right, 0px) + var(--aeon-space-4, 16px)) calc(var(--aeon-inset-bottom, 0px) + var(--aeon-space-4, 16px)) calc(var(--aeon-inset-left, 0px) + var(--aeon-space-4, 16px));
   box-sizing: border-box;
-  background: rgba(0, 0, 0, 0.82);
+  background: rgba(0, 0, 0, 0.78);
+  backdrop-filter: blur(8px);
+  animation: aeon-backdrop-in var(--aeon-duration-normal, 180ms) var(--aeon-ease-out, ease-out) both;
 }}
 [data-aeon-mode="light"] .permission-backdrop {{
-  background: rgba(20, 24, 20, 0.45);
+  background: rgba(20, 24, 20, 0.42);
+  backdrop-filter: blur(8px);
 }}
 .permission-modal {{
   position: relative;
@@ -2137,9 +2153,33 @@ html, body {{
   padding: 20px;
   border-radius: var(--hc-radius);
   background: var(--hc-surface-raised);
-  border: 1px solid color-mix(in srgb, var(--hc-accent) 35%, var(--hc-border));
+  backdrop-filter: blur(12px);
+  border: 1px solid color-mix(in oklab, var(--hc-accent) 35%, var(--hc-border));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 24px 64px rgba(0, 0, 0, 0.55);
   color: var(--hc-text);
   overflow-y: auto;
+  animation: aeon-shell-rise var(--aeon-duration-slow, 240ms) var(--aeon-ease-out, ease-out) both;
+}}
+[data-aeon-scope="toast"][data-aeon-part="root"] {{
+  backdrop-filter: blur(10px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 12px 32px rgba(0, 0, 0, 0.45);
+  animation: aeon-toast-in var(--aeon-duration-normal, 220ms) var(--aeon-ease-out, ease-out) both;
+}}
+.nav-child-panel {{
+  animation: aeon-shell-rise var(--aeon-duration-fast, 160ms) var(--aeon-ease-out, ease-out) both;
+}}
+.wallet-nav-tab:focus-visible,
+.wallet-account-option:focus-visible,
+.wallet-actions [data-aeon-scope="button"][data-aeon-part="root"].btn:focus-visible,
+[data-aeon-scope="ticker-coins"] [data-aeon-part="coin"]:focus-visible,
+.history-row:focus-visible,
+button.history-row-btn:focus-visible,
+a.history-row-link:focus-visible,
+.payment-details-woc:focus-visible,
+.collect-collection-trigger:focus-visible,
+.collectables-sort-btn:focus-visible {{
+  outline: 2px solid color-mix(in oklab, var(--hc-accent) 65%, transparent);
+  outline-offset: -2px;
 }}
 .permission-request-panel--column {{
   display: flex;
@@ -2472,11 +2512,18 @@ mod tests {
 
     #[test]
     fn shell_and_titlebar_carry_brand_gradients() {
+        assert!(HANDCASH_AEON_LAYERS.motion, "Aeon motion layer should be enabled");
         let css = build_theme_override_css(&ResolvedTheme::dark_handcash());
-        assert!(css.contains("> .titlebar.aeon-titlebar {\n  background-color: var(--hc-bg);\n  background-image: none;"));
+        assert!(css.contains("> .titlebar.aeon-titlebar {\n  background-color: var(--hc-bg);\n  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0.0) 45%, rgba(0, 0, 0, 0.12) 100%);"));
         assert!(css.contains(
             ".app-shell[data-aeon-scope=\"app\"] > .stage {\n  background-color: var(--hc-bg);"
         ));
+        assert!(css.contains("inset 0 1px 1px rgba(255, 255, 255, 0.26)"));
+        assert!(css.contains("backdrop-filter: blur(8px);"));
+        assert!(css.contains("color-mix(in oklab, var(--hc-text) 6%, transparent)"));
+        assert!(css.contains(":focus-visible"));
+        assert!(css.contains("animation: aeon-shell-rise"));
+        assert!(css.contains("animation: aeon-toast-in"));
         assert_eq!(hex_to_rgb_channels("#0a3d22"), "10, 61, 34");
         assert_eq!(hex_to_rgb_channels("oops"), "87, 255, 151");
     }
@@ -2484,9 +2531,9 @@ mod tests {
     #[test]
     fn action_bar_dropdowns_logos_and_collectables_theme_invariants() {
         let css = build_theme_override_css(&ResolvedTheme::dark_handcash());
-        // Opaque obsidian 3D gradient (no translucent white stops or white inset box-shadow that Blitz paints gray)
+        // Multi-stop obsidian 3D gradient + painted inset rim highlight via aeon-native 0.2.1
         assert!(css.contains("--hc-select-3d: linear-gradient(180deg, #27272b"));
-        assert!(!css.contains("inset 0 1px 0 rgb(255 255 255"));
+        assert!(css.contains("inset 0 1px 0 rgba(255, 255, 255, 0.14)"));
         // Inverted action bar pill: outer pill carries 3D track, label+selected transparent, unselected caps rounded
         assert!(css.contains("--wallet-nav-pill-radius: calc(var(--radius, 0.5rem) * 1.75);"));
         assert!(css.contains("border-top-left-radius: calc(var(--wallet-nav-pill-radius) - 2px);"));
@@ -2603,7 +2650,8 @@ mod tests {
         // Complete light-mode token parity with src/styles/handcash.css & HANDCASH_LIGHT_PALETTE
         for token in [
             "--hc-surface-raised: #f3f5f3;",
-            "--hc-nav-selected-ink: #fafafa;",
+            "--hc-nav-selected-ink: #141814;",
+            "--hc-select-3d-bg: #e6eae7;",
             "--hc-accent-ink: #ffffff;",
             "--hc-positive: var(--hc-accent-deep);",
             "--hc-fail: #b91c1c;",

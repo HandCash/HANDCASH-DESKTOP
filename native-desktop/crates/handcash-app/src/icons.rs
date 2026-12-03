@@ -14,6 +14,85 @@ const HANDCASH_MARK_GREEN_PNG: &[u8] =
 /// Bundled BSV logo PNG.
 const BSV_LOGO_PNG: &[u8] = include_bytes!("../assets/brand/bsv-logo.png");
 
+/// Bundled circular currency flag PNGs matching HandCash Mobile (`assets/images/flags`).
+fn fiat_flag_png_bytes(code: crate::machines::FiatCode) -> &'static [u8] {
+    use crate::machines::FiatCode;
+    match code {
+        FiatCode::Usd => include_bytes!("../assets/flags/usd.png"),
+        FiatCode::Eur => include_bytes!("../assets/flags/eur.png"),
+        FiatCode::Gbp => include_bytes!("../assets/flags/gbp.png"),
+        FiatCode::Jpy => include_bytes!("../assets/flags/jpy.png"),
+        FiatCode::Cad => include_bytes!("../assets/flags/cad.png"),
+        FiatCode::Aud => include_bytes!("../assets/flags/aud.png"),
+        FiatCode::Chf => include_bytes!("../assets/flags/chf.png"),
+        FiatCode::Cny => include_bytes!("../assets/flags/cny.png"),
+        FiatCode::Brl => include_bytes!("../assets/flags/brl.png"),
+        FiatCode::Mxn => include_bytes!("../assets/flags/mxn.png"),
+        FiatCode::Krw => include_bytes!("../assets/flags/krw.png"),
+        FiatCode::Ars => include_bytes!("../assets/flags/ars.png"),
+        FiatCode::Cop => include_bytes!("../assets/flags/cop.png"),
+        FiatCode::Czk => include_bytes!("../assets/flags/czk.png"),
+        FiatCode::Dkk => include_bytes!("../assets/flags/dkk.png"),
+        FiatCode::Hkd => include_bytes!("../assets/flags/hkd.png"),
+        FiatCode::Idr => include_bytes!("../assets/flags/idr.png"),
+        FiatCode::Nok => include_bytes!("../assets/flags/nok.png"),
+        FiatCode::Nzd => include_bytes!("../assets/flags/nzd.png"),
+        FiatCode::Php => include_bytes!("../assets/flags/php.png"),
+        FiatCode::Rub => include_bytes!("../assets/flags/rub.png"),
+        FiatCode::Sek => include_bytes!("../assets/flags/sek.png"),
+        FiatCode::Sgd => include_bytes!("../assets/flags/sgd.png"),
+        FiatCode::Thb => include_bytes!("../assets/flags/thb.png"),
+        FiatCode::Zar => include_bytes!("../assets/flags/zar.png"),
+    }
+}
+
+fn fiat_flag_data_uri(code: crate::machines::FiatCode) -> &'static str {
+    static URIS: [OnceLock<String>; 25] = [const { OnceLock::new() }; 25];
+    URIS[code.index()]
+        .get_or_init(|| {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(fiat_flag_png_bytes(code));
+            format!("data:image/png;base64,{b64}")
+        })
+        .as_str()
+}
+
+fn fiat_flag_image_attr(code: crate::machines::FiatCode) -> Option<dioxus::dioxus_core::AttributeValue> {
+    #[cfg(feature = "aeon")]
+    {
+        static PIXELS: [OnceLock<Option<aeon_native::ImagePixels>>; 25] =
+            [const { OnceLock::new() }; 25];
+        bundled_image_attr(&PIXELS[code.index()], fiat_flag_png_bytes(code))
+    }
+    #[cfg(not(feature = "aeon"))]
+    {
+        let _ = code;
+        None
+    }
+}
+
+/// Circular flag PNG for a supported fiat currency (predecoded for aeon-native).
+#[component]
+pub fn FiatFlagIcon(
+    code: crate::machines::FiatCode,
+    #[props(default = 20)] size: u32,
+    #[props(default = "fiat-flag-img")] class: &'static str,
+) -> Element {
+    let src = fiat_flag_data_uri(code);
+    let pixels = fiat_flag_image_attr(code);
+    rsx! {
+        img {
+            class: "{class}",
+            src: "{src}",
+            "aeon-image": pixels,
+            width: "{size}",
+            height: "{size}",
+            alt: "",
+            aria_hidden: true,
+            draggable: false,
+        }
+    }
+}
+
 pub fn bsv_logo_png_data_uri() -> &'static str {
     static URI: OnceLock<String> = OnceLock::new();
     URI.get_or_init(|| {

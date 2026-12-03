@@ -71,7 +71,7 @@ export function SettingsFiatDropdown() {
         }}
       >
         <span className="settings-fiat-flag" aria-hidden>
-          {current.flag}
+          <img className="fiat-flag-img" src={current.flagSrc} alt="" width={20} height={20} draggable={false} />
         </span>
         <span>{current.iso}</span>
         <ExpandMoreIcon size={16} className={open ? 'wallet-account-caret is-open' : 'wallet-account-caret'} />
@@ -108,7 +108,7 @@ export function SettingsFiatDropdown() {
                   >
                     <span className="wallet-account-option-lead">
                       <span className="settings-fiat-flag" aria-hidden>
-                        {o.flag}
+                        <img className="fiat-flag-img" src={o.flagSrc} alt="" width={22} height={22} draggable={false} />
                       </span>
                       <span className="wallet-account-option-copy">
                         <strong>{o.iso}</strong>

@@ -407,14 +407,30 @@ pub async fn verify_brc150_with_hydration(
     expected_origin: Option<&str>,
     seed_beef_bytes: Option<&[u8]>,
 ) -> Brc150Verdict {
+    verify_brc150_with_hydration_and_beef(ctx, tip_outpoint, expected_origin, seed_beef_bytes)
+        .await
+        .0
+}
+
+/// Same as [`verify_brc150_with_hydration`], also returning the full hydrated BEEF bytes
+/// when lineage verification succeeds (needed to build a publishable BRC-150 v2 proof).
+pub async fn verify_brc150_with_hydration_and_beef(
+    ctx: &BackgroundContext,
+    tip_outpoint: &str,
+    expected_origin: Option<&str>,
+    seed_beef_bytes: Option<&[u8]>,
+) -> (Brc150Verdict, Vec<u8>) {
     let mut beef = match seed_beef_bytes {
         Some(bytes) if !bytes.is_empty() => match Beef::from_bytes(bytes) {
             Ok(b) => b,
             Err(e) => {
-                return Brc150Verdict::Unproven {
-                    reason: format!("invalid seed BEEF: {e}"),
-                    missing_txid: None,
-                };
+                return (
+                    Brc150Verdict::Unproven {
+                        reason: format!("invalid seed BEEF: {e}"),
+                        missing_txid: None,
+                    },
+                    Vec::new(),
+                );
             }
         },
         _ => Beef::default(),
@@ -423,12 +439,15 @@ pub async fn verify_brc150_with_hydration(
     for _step in 0..MAX_BRC150_FETCH_HOPS_PER_ITEM {
         let verdict = verify_lineage(tip_outpoint, expected_origin, &beef, DEFAULT_MAX_HOPS);
         let missing_txid = match &verdict {
-            Brc150Verdict::Proven { .. } => return verdict,
+            Brc150Verdict::Proven { .. } => {
+                let full_beef = beef.to_bytes().unwrap_or_default();
+                return (verdict, full_beef);
+            }
             Brc150Verdict::Unproven {
                 missing_txid: Some(id),
                 ..
             } => id.clone(),
-            Brc150Verdict::Unproven { .. } => return verdict,
+            Brc150Verdict::Unproven { .. } => return (verdict, Vec::new()),
         };
 
         // Try local SQLite cold blob store first (microseconds).
@@ -468,20 +487,26 @@ pub async fn verify_brc150_with_hydration(
                     TxSourceKind::RawTx => beef.merge_raw_tx(&src.bytes).is_ok(),
                 };
                 if !merged || beef.find_tx(&missing_txid).is_none() {
-                    return Brc150Verdict::Unproven {
-                        reason: format!("fetched source for {missing_txid} did not decode cleanly"),
-                        missing_txid: Some(missing_txid),
-                    };
+                    return (
+                        Brc150Verdict::Unproven {
+                            reason: format!("fetched source for {missing_txid} did not decode cleanly"),
+                            missing_txid: Some(missing_txid),
+                        },
+                        Vec::new(),
+                    );
                 }
             }
-            Err(_) => return verdict,
+            Err(_) => return (verdict, Vec::new()),
         }
     }
 
-    Brc150Verdict::Unproven {
-        reason: format!("exceeded {MAX_BRC150_FETCH_HOPS_PER_ITEM} hydration hops"),
-        missing_txid: None,
-    }
+    (
+        Brc150Verdict::Unproven {
+            reason: format!("exceeded {MAX_BRC150_FETCH_HOPS_PER_ITEM} hydration hops"),
+            missing_txid: None,
+        },
+        Vec::new(),
+    )
 }
 
 pub fn header_to_row(h: &BlockHeader) -> BlockHeaderRow {

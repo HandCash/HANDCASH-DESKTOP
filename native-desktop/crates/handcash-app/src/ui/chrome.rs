@@ -7,7 +7,7 @@
 
 use crate::icons::{
     AddIcon, BackIcon, CheckIcon, CloseIcon, CopyIcon, DownloadIcon, EditIcon, ExpandMoreIcon,
-    FireIcon, PersonAddIcon, SendIcon, TickerCoinMark,
+    FiatFlagIcon, FireIcon, PersonAddIcon, SendIcon, TickerCoinMark,
 };
 use crate::machines::{
     session_to_wallet_profile, FiatCode, MarketCoin, NavChild, NavSection, ToastNotice,
@@ -50,6 +50,7 @@ pub struct DockActionSpec {
     pub tone: ActionTone,
     pub icon: ActionIcon,
     pub disabled: bool,
+    pub title: Option<std::borrow::Cow<'static, str>>,
     pub tertiary_before: Option<Box<DockActionSpec>>,
 }
 
@@ -67,6 +68,7 @@ impl DockActionSpec {
             tone,
             icon,
             disabled: false,
+            title: None,
             tertiary_before: None,
         }
     }
@@ -85,6 +87,7 @@ impl DockActionSpec {
             tone,
             icon,
             disabled: false,
+            title: None,
             tertiary_before: None,
         }
     }
@@ -96,6 +99,11 @@ impl DockActionSpec {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    pub fn title_owned(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(std::borrow::Cow::Owned(title.into()));
         self
     }
 
@@ -154,6 +162,13 @@ pub struct DockTrigger {
     pub seq: u64,
     pub action_id: &'static str,
 }
+
+/// Shared signal tracking which dashboard dropdown menu is currently open
+/// (e.g. `Some("account")`, `Some("fiat")`, `Some("settings-fiat")`).
+/// Provided by `Dashboard` so nested dropdowns close on outside click and
+/// remain mutually exclusive with hero menus.
+#[derive(Clone, Copy)]
+pub struct OpenMenuSignal(pub Signal<Option<&'static str>>);
 
 fn render_action_icon(icon: ActionIcon) -> Element {
     match icon {
@@ -222,6 +237,7 @@ pub fn WalletActionBarFooter(spec: DockSpec, mut trigger: Signal<DockTrigger>) -
                         ActionTone::Secondary => "wallet-nav-tab wallet-nav-tab-deny",
                     };
                     let aid = action.id;
+                    let title_text = action.title.as_deref().unwrap_or(&action.label);
                     rsx! {
                         span {
                             key: "{action.id}-{idx}",
@@ -232,7 +248,7 @@ pub fn WalletActionBarFooter(spec: DockSpec, mut trigger: Signal<DockTrigger>) -
                                 class: "{btn_class}",
                                 "data-selected": if is_highlighted { Some("") } else { None },
                                 disabled: action.disabled,
-                                title: "{action.label}",
+                                title: "{title_text}",
                                 aria_label: "{action.label}",
                                 onmouseenter: move |_| hovered_idx.set(Some(idx)),
                                 onclick: move |_| {
@@ -272,7 +288,7 @@ pub fn WalletActionBarNav(spec: DockSpec, trigger: Signal<DockTrigger>) -> Eleme
     }
 }
 
-/// 1:1 port of `src/components/FiatCurrencyMenu.tsx` (12 government currencies persisted to durable store).
+/// 1:1 port of `src/components/FiatCurrencyMenu.tsx` (25 HandCash supported fiat currencies persisted to durable store).
 #[component]
 pub fn FiatCurrencyMenu(
     mut fiat_code: Signal<FiatCode>,
@@ -288,7 +304,9 @@ pub fn FiatCurrencyMenu(
             class: "wallet-nav-actions-pill wallet-hero-metric fiat-currency-menu",
             "data-aeon-scope": "fiat-currency",
             "data-aeon-state": if open { "open" } else { "closed" },
-            onclick: move |e| e.stop_propagation(),
+            onclick: move |e| {
+                e.stop_propagation();
+            },
             onkeydown: move |e: KeyboardEvent| {
                 if e.key() == Key::Escape && *open_menu.read() == Some("fiat") {
                     open_menu.set(None);
@@ -304,10 +322,13 @@ pub fn FiatCurrencyMenu(
                 title: "Choose display currency",
                 aria_label: "{amount_label} {current.iso()} · Choose display currency",
                 onclick: move |_| {
-                    let next = if *open_menu.read() == Some("fiat") { None } else { Some("fiat") };
+                    let prev = *open_menu.read();
+                    let next = if prev == Some("fiat") { None } else { Some("fiat") };
                     open_menu.set(next);
                 },
-                span { class: "fiat-currency-flag", aria_hidden: true, "{current.flag()}" }
+                span { class: "fiat-currency-flag", aria_hidden: true,
+                    FiatFlagIcon { code: current, size: 20 }
+                }
                 span { class: "wallet-hero-metric-amount", "{amount_label}" }
                 ExpandMoreIcon {
                     size: 16,
@@ -351,7 +372,9 @@ pub fn FiatCurrencyMenu(
                                                     open_menu.set(None);
                                                 },
                                                 span { class: "wallet-account-option-lead",
-                                                    span { class: "fiat-currency-option-flag", aria_hidden: true, "{opt.flag()}" }
+                                                    span { class: "fiat-currency-option-flag", aria_hidden: true,
+                                                        FiatFlagIcon { code: opt, size: 22 }
+                                                    }
                                                     span { class: "wallet-account-option-copy",
                                                         strong { "{opt.iso()}" }
                                                         span { "{opt.name()}" }
@@ -419,7 +442,9 @@ pub fn FiatCurrencyPanel(
                                             cb.call(opt);
                                         }
                                     },
-                                    span { class: "fiat-currency-option-flag", aria_hidden: true, "{opt.flag()}" }
+                                    span { class: "fiat-currency-option-flag", aria_hidden: true,
+                                        FiatFlagIcon { code: opt, size: 22 }
+                                    }
                                     span { class: "fiat-currency-option-copy",
                                         strong { "{opt.iso()}" }
                                         span { "{opt.name()}" }
@@ -518,7 +543,9 @@ pub fn WalletAccountMenu(
             class: "wallet-account-menu",
                 "data-aeon-scope": "wallet-account-menu",
                 "data-aeon-state": "{state_attr}",
-                onclick: move |e| e.stop_propagation(),
+                onclick: move |e| {
+                    e.stop_propagation();
+                },
                 onkeydown: move |e: KeyboardEvent| {
                     if e.key() == Key::Escape && *open_menu.read() == Some("account") {
                         menu_chart.send(WalletAccountMenuEvent::Close);
@@ -537,7 +564,8 @@ pub fn WalletAccountMenu(
                         disabled: is_busy,
                         title: "Switch wallet",
                         onclick: move |_| {
-                            if *open_menu.read() == Some("account") {
+                            let prev = *open_menu.read();
+                            if prev == Some("account") {
                                 menu_chart.send(WalletAccountMenuEvent::Close);
                                 open_menu.set(None);
                             } else {

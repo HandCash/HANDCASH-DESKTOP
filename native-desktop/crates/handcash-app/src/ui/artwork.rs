@@ -22,6 +22,7 @@ mod loader {
         total_bytes: usize,
     }
     static CACHE: OnceLock<Mutex<CacheState>> = OnceLock::new();
+    static PREWARMED_BYTES: OnceLock<Mutex<HashMap<(usize, u64), Vec<u8>>>> = OnceLock::new();
     static TICK: AtomicU64 = AtomicU64::new(1);
 
     fn cache() -> &'static Mutex<CacheState> {
@@ -135,11 +136,65 @@ mod loader {
     }
 
     pub fn get_cached(src: &str, max_dim: u32) -> Option<ImagePixels> {
+        let max_dim = max_dim.clamp(64, 512);
         let key = cache_key(src, max_dim);
-        let mut state = cache().lock().ok()?;
-        let entry = state.entries.get_mut(&key)?;
-        entry.0 = TICK.fetch_add(1, Ordering::Relaxed);
-        Some(entry.2.clone())
+        if let Ok(mut state) = cache().lock() {
+            if let Some(entry) = state.entries.get_mut(&key) {
+                entry.0 = TICK.fetch_add(1, Ordering::Relaxed);
+                return Some(entry.2.clone());
+            }
+        }
+        // If the URI was prewarmed (e.g. demo/bundled artwork), decode synchronously
+        // at the exact requested max_dim so headless captures never miss the cache.
+        let prewarmed = PREWARMED_BYTES
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|m| m.get(&(key.0, key.1)).cloned())?;
+        let pixels = decode_capped(&prewarmed, max_dim)?;
+        if let Ok(mut state) = cache().lock() {
+            let px_size = pixels.width() as usize * pixels.height() as usize * 4;
+            if px_size <= CACHE_BYTES {
+                if let Some((_, old_size, _)) = state.entries.remove(&key) {
+                    state.total_bytes = state.total_bytes.saturating_sub(old_size);
+                }
+                let tick = TICK.fetch_add(1, Ordering::Relaxed);
+                state.entries.insert(key, (tick, px_size, pixels.clone()));
+                state.total_bytes += px_size;
+            }
+        }
+        Some(pixels)
+    }
+
+    pub fn prewarm_bytes(src: &str, bytes: &[u8], max_dims: &[u32]) {
+        let base_key = cache_key(src, 0);
+        if let Ok(mut map) = PREWARMED_BYTES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+        {
+            map.entry((base_key.0, base_key.1))
+                .or_insert_with(|| bytes.to_vec());
+        }
+        for &raw_dim in max_dims {
+            let max_dim = raw_dim.clamp(64, 512);
+            if get_cached(src, max_dim).is_some() {
+                continue;
+            }
+            let Some(pixels) = decode_capped(bytes, max_dim) else {
+                continue;
+            };
+            let key = cache_key(src, max_dim);
+            if let Ok(mut state) = cache().lock() {
+                let px_size = pixels.width() as usize * pixels.height() as usize * 4;
+                if px_size <= CACHE_BYTES {
+                    if let Some((_, old_size, _)) = state.entries.remove(&key) {
+                        state.total_bytes = state.total_bytes.saturating_sub(old_size);
+                    }
+                    let tick = TICK.fetch_add(1, Ordering::Relaxed);
+                    state.entries.insert(key, (tick, px_size, pixels));
+                    state.total_bytes += px_size;
+                }
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -228,6 +283,13 @@ mod loader {
     }
 }
 
+/// Synchronously pre-decode a bundled image into the Aeon artwork LRU cache
+/// so headless captures paint decoded pixels on the first frame.
+#[cfg(feature = "aeon")]
+pub fn prewarm_png_bytes(src: &str, bytes: &[u8], max_dims: &[u32]) {
+    loader::prewarm_bytes(src, bytes, max_dims);
+}
+
 /// Arc-shared artwork URI so Dioxus prop diffing is O(1) pointer equality and
 /// large base64 data URIs are never cloned on the UI thread.
 #[derive(Clone, Debug)]
@@ -294,6 +356,68 @@ pub fn SharedArtworkImage(
     }
     #[cfg(not(feature = "aeon"))]
     rsx! { img { src: src.0.as_ref(), alt, class, width: width.map(|n| n.to_string()), height: height.map(|n| n.to_string()) } }
+}
+
+/// Load state for a profile, peer, or app avatar on the Aeon renderer.
+#[cfg(feature = "aeon")]
+pub enum AvatarLoadState {
+    Loading,
+    Ready(dioxus::dioxus_core::AttributeValue),
+    Fallback,
+}
+
+/// Decode/cache a profile, peer, or app avatar into `aeon-image` pixels on the Aeon renderer,
+/// preserving the distinction between loading, ready, and failed/empty fallback.
+#[cfg(feature = "aeon")]
+pub fn use_avatar_load_state(src: Option<String>, max_dim: u32) -> AvatarLoadState {
+    let max_dim = max_dim.clamp(64, 512);
+    let key = src.as_deref().map(|s| loader::cache_key(s, max_dim));
+    let cached = src.as_deref().and_then(|s| loader::get_cached(s, max_dim));
+    let src_for_load = if cached.is_some() { None } else { src };
+    let result = use_resource(use_reactive((&key,), move |(key,)| {
+        let src_opt = src_for_load.clone();
+        async move {
+            let (Some(k), Some(s)) = (key, src_opt) else {
+                return (key, None);
+            };
+            if let Some(pixels) = loader::get_cached(&s, k.2) {
+                return (Some(k), Some(pixels));
+            }
+            let pixels = loader::runtime()
+                .spawn(loader::load_capped(s, k.2))
+                .await
+                .ok()
+                .flatten();
+            (Some(k), pixels)
+        }
+    }));
+    if key.is_none() {
+        return AvatarLoadState::Fallback;
+    }
+    let resolved = result.read();
+    let current = resolved.as_ref().filter(|(k, _)| *k == key);
+    let pixels = cached.or_else(|| current.and_then(|(_, pixels)| pixels.clone()));
+    if let Some(p) = pixels {
+        AvatarLoadState::Ready(aeon_native::ImageAttr::new(p).into_attr_value())
+    } else if current.is_some() {
+        AvatarLoadState::Fallback
+    } else {
+        AvatarLoadState::Loading
+    }
+}
+
+/// Decode/cache a profile or peer avatar into `aeon-image` pixels on the Aeon renderer.
+/// Returns `Some(ImageAttr)` once decoded (synchronously from LRU cache on subsequent frames),
+/// or `None` while loading / unavailable so callers can show an identicon or initial fallback.
+#[cfg(feature = "aeon")]
+pub fn use_avatar_pixels(
+    src: Option<String>,
+    max_dim: u32,
+) -> Option<dioxus::dioxus_core::AttributeValue> {
+    match use_avatar_load_state(src, max_dim) {
+        AvatarLoadState::Ready(attr) => Some(attr),
+        AvatarLoadState::Loading | AvatarLoadState::Fallback => None,
+    }
 }
 
 /// Uses the derived/cached source selected by the wallet, never custody metadata.

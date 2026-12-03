@@ -9,6 +9,8 @@ import {
   BitcoinIcon,
   DogecoinIcon,
   LitecoinIcon,
+  SolanaIcon,
+  SplTokenMark,
 } from './icons'
 import {
   formatPct,
@@ -19,8 +21,9 @@ import {
   subscribeBsvMarket,
   type MarketCoin,
 } from '../wallet/bsvMarket'
-import { TICKER_COINS } from '../wallet/tickerCoin'
-import { getHeldArcUsd, useHeldCoins } from '../features/heldCoins'
+import { getSelectedSplMint, setSelectedSplMint, TICKER_COINS } from '../wallet/tickerCoin'
+import { getHeldArcUsd, getHeldSol, useHeldCoins, useHeldSplTokens } from '../features/heldCoins'
+import { formatSolShort, formatUnitsShort } from '../wallet/solana'
 import { useShownMarketCoins } from '../features/acceptedCoins'
 import { useFiatCurrency } from '../hooks/useFiatCurrency'
 import { coinUsd } from '../wallet/heldValue'
@@ -49,6 +52,12 @@ export function heldIn(
     const usd = Number(units) / 1e6
     return { amount: `${formatUsdcAtoms(units)} USDC`, usd: formatUsd(usd) }
   }
+  if (coin === 'sol') {
+    const lamports = getHeldSol()
+    if (lamports === 0n) return null
+    const usd = priceUsd == null ? null : (Number(lamports) / 1e9) * priceUsd
+    return { amount: `${formatSolShort(lamports)} SOL`, usd: usd == null ? null : formatUsd(usd) }
+  }
   if (!isCoinChain(coin)) return null
   const units = heldCoins[coin]
   if (units === 0n) return null
@@ -62,6 +71,7 @@ const COIN_MARKS = {
   btc: BitcoinIcon,
   doge: DogecoinIcon,
   'arc-usd': ArcUsdIcon,
+  sol: SolanaIcon,
 } as const
 
 export function TickerCoinMark({ coin, size }: { coin: MarketCoin; size: number }) {
@@ -85,6 +95,8 @@ export function TickerCoinSelector({
   onPick: (coin: MarketCoin) => void
 }) {
   const heldCoins = useHeldCoins()
+  const heldSplTokens = useHeldSplTokens()
+  const selectedSplMint = getSelectedSplMint()
   const coins = useShownMarketCoins()
   useFiatCurrency()
   const [, priced] = useReducer((n: number) => n + 1, 0)
@@ -104,10 +116,13 @@ export function TickerCoinSelector({
             <li key={coin}>
               <ListRow.Root
                 role="option"
-                aria-selected={coin === selected}
+                aria-selected={coin === selected && selectedSplMint === null}
                 data-aeon-part="coin"
-                data-aeon-state={stateToAttr(coin === selected ? 'selected' : 'idle')}
-                onClick={() => onPick(coin)}
+                data-aeon-state={stateToAttr(coin === selected && selectedSplMint === null ? 'selected' : 'idle')}
+                onClick={() => {
+                  setSelectedSplMint(null)
+                  onPick(coin)
+                }}
               >
                 <ListRow.Leading aria-hidden>
                   <TickerCoinMark coin={coin} size={32} />
@@ -128,6 +143,40 @@ export function TickerCoinSelector({
                     <span data-aeon-part="held-amount">{TICKER_COINS[coin].sym}</span>
                   </span>
                 )}
+              </ListRow.Root>
+            </li>
+          )
+        })}
+        {heldSplTokens.map((token) => {
+          const isSelected = selectedSplMint === token.mint
+          const amountText = `${formatUnitsShort(BigInt(token.amount), token.decimals)} ${token.symbol}`
+          const usdValue =
+            token.usdPeg != null ? formatUsd((Number(token.amount) / 10 ** token.decimals) * token.usdPeg) : null
+          return (
+            <li key={`spl:${token.mint}`}>
+              <ListRow.Root
+                role="option"
+                aria-selected={isSelected}
+                data-aeon-part="coin"
+                data-aeon-state={stateToAttr(isSelected ? 'selected' : 'idle')}
+                onClick={() => {
+                  setSelectedSplMint(token.mint)
+                  onPick('sol')
+                }}
+              >
+                <ListRow.Leading aria-hidden>
+                  <SplTokenMark symbol={token.symbol} accent={token.accent} size={32} />
+                </ListRow.Leading>
+                <span data-aeon-part="copy">
+                  <ListRow.Label>{token.name}</ListRow.Label>
+                  <ListRow.Description>
+                    {token.usdPeg != null ? `${formatPriceUsd(token.usdPeg)} · Solana` : 'Solana token'}
+                  </ListRow.Description>
+                </span>
+                <span data-aeon-part="held" aria-label={`You hold ${amountText}`}>
+                  <span data-aeon-part="held-amount">{amountText}</span>
+                  {usdValue ? <span data-aeon-part="held-usd">{usdValue}</span> : null}
+                </span>
               </ListRow.Root>
             </li>
           )

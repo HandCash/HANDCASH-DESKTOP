@@ -31,6 +31,7 @@ const BRAND: Record<string, string> = {
   btc: '#f7931a',
   doge: '#c2a633',
   'arc-usd': '#2775ca',
+  sol: '#9945ff',
 }
 
 function hue(hex: string): number {
@@ -61,6 +62,7 @@ describe('coin palette', () => {
       '--coin-btc',
       '--coin-doge',
       '--coin-arc-usd',
+      '--coin-sol',
     ])
     for (const coin of TICKER_COIN_ORDER) {
       expect(css).toContain(`[data-coin='${coin}'] {\n  --coin-color: var(--coin-${coin});`)
@@ -96,7 +98,7 @@ describe('coin palette', () => {
   }
 
   it('paints every chain logo disc in its exact brand colour, the same on both sheets', () => {
-    for (const chain of [...COIN_CHAINS, 'arc-usd'] as const) {
+    for (const chain of [...COIN_CHAINS, 'arc-usd', 'sol'] as const) {
       const mark = dark[`--coin-${chain}-mark`]
       expect(mark, chain).toBe(BRAND[chain])
       expect(light[`--coin-${chain}-mark`]).toBe(mark)

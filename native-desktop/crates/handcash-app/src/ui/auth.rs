@@ -923,7 +923,9 @@ pub fn AuthFlow(
                                                     fiat_code.set(code);
                                                     svc_pick.save_fiat_currency(code);
                                                 },
-                                                span { class: "onboard-fiat-flag", aria_hidden: "true", "{code.flag()}" }
+                                                span { class: "onboard-fiat-flag", aria_hidden: "true",
+                                                    crate::icons::FiatFlagIcon { code, size: 22 }
+                                                }
                                                 span { class: "onboard-fiat-iso", "{code.iso()}" }
                                             }
                                         }
@@ -1941,7 +1943,9 @@ pub fn OnboardFiatPanel(
                                 aria_label: "{code.iso()} — {code.name()}",
                                 "data-aeon-state": if selected { "selected" } else { "idle" },
                                 onclick: move |_| fiat_sig.set(code),
-                                span { class: "onboard-fiat-flag", aria_hidden: "true", "{code.flag()}" }
+                                span { class: "onboard-fiat-flag", aria_hidden: "true",
+                                    crate::icons::FiatFlagIcon { code, size: 22 }
+                                }
                                 span { class: "onboard-fiat-iso", "{code.iso()}" }
                             }
                         }
@@ -2059,18 +2063,11 @@ fn local_device_label() -> String {
 }
 
 fn start_scan_login_for(services: &Arc<AppServices>) {
-    let status = services.brc100.status_snapshot();
-    let urls: Vec<String> = status
-        .get("devicePeerLanUrls")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(ToString::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    let (session_id, _payload, _qr_text) =
-        services.scan_login.start_session(urls, local_device_label());
+    let lease = services.brc100.acquire_device_peer_lease();
+    let urls = lease.lan_urls();
+    let (session_id, _payload, _qr_text) = services
+        .scan_login
+        .start_session_with_lease(urls, local_device_label(), Some(lease));
     crate::scan_login::spawn_scan_login_relay(Arc::clone(services), session_id);
 }
 

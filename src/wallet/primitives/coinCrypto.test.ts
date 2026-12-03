@@ -123,7 +123,7 @@ describe('separately licensed coin crypto adapters', () => {
         }
       }
     }
-    for (const dir of ['primitives', 'coins', 'ltc', 'btc', 'bch', 'doge', 'arcUsdc', 'swap']) scan(join('src/wallet', dir))
+    for (const dir of ['primitives', 'coins', 'ltc', 'btc', 'bch', 'doge', 'arcUsdc', 'solana', 'swap']) scan(join('src/wallet', dir))
   })
 
   it.each(['', '0', 'ff'.repeat(32), '01'.repeat(33), 'zz'])('rejects invalid private key %s', (hex) => {

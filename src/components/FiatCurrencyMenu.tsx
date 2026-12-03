@@ -72,7 +72,7 @@ export function FiatCurrencyMenu({
         }}
       >
         <span className="fiat-currency-flag" aria-hidden="true">
-          {option.flag}
+          <img className="fiat-flag-img" src={option.flagSrc} alt="" width={20} height={20} draggable={false} />
         </span>
         <span className="wallet-hero-metric-amount" aria-busy={pending || undefined}>
           {pending ? '—' : amountLabel}
@@ -116,7 +116,7 @@ export function FiatCurrencyMenu({
                     >
                       <span className="wallet-account-option-lead">
                         <span className="fiat-currency-option-flag" aria-hidden="true">
-                          {o.flag}
+                          <img className="fiat-flag-img" src={o.flagSrc} alt="" width={22} height={22} draggable={false} />
                         </span>
                         <span className="wallet-account-option-copy">
                           <strong>{o.iso}</strong>

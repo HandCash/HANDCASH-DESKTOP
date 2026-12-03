@@ -1,6 +1,6 @@
 //! Headless Mac host services. The Swift WebView owns custody and UI IPC;
 //! this process owns only BRC-100 transport or the packaged static UI server.
-use handcash_shell::brc100_server::Brc100Bridge;
+use handcash_shell::brc100_server::{Brc100Bridge, DevicePeerLease};
 use handcash_shell::{host_log, paths, ui_server};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -45,7 +45,7 @@ fn validate(value: &Value) -> io::Result<()> {
         Some("shutdown" | "renderer-ready") => true,
         Some("from-renderer") => match value["channel"].as_str() {
             Some("http-response" | "device-peer-http-response") => value["payload"].is_object(),
-            Some("bridge:prompt-open") => value["payload"].is_boolean(),
+            Some("bridge:prompt-open" | "device-peer:set-active") => value["payload"].is_boolean(),
             _ => false,
         },
         _ => false,
@@ -55,7 +55,11 @@ fn validate(value: &Value) -> io::Result<()> {
     }
 }
 
-fn dispatch(bridge: &Brc100Bridge, msg: &Value) -> bool {
+fn dispatch(
+    bridge: &Arc<Brc100Bridge>,
+    peer_lease: &mut Option<DevicePeerLease>,
+    msg: &Value,
+) -> bool {
     match msg["type"].as_str() {
         Some("shutdown") => return false,
         Some("renderer-ready") => bridge.mark_renderer_ready(),
@@ -63,6 +67,15 @@ fn dispatch(bridge: &Brc100Bridge, msg: &Value) -> bool {
             Some("http-response") => bridge.deliver_http_response(&msg["payload"]),
             Some("device-peer-http-response") => bridge.deliver_device_peer_response(&msg["payload"]),
             Some("bridge:prompt-open") => bridge.set_prompt_open(msg["payload"] == true),
+            Some("device-peer:set-active") => {
+                if msg["payload"] == true {
+                    if peer_lease.is_none() {
+                        *peer_lease = Some(bridge.acquire_device_peer_lease());
+                    }
+                } else {
+                    *peer_lease = None;
+                }
+            }
             _ => {}
         },
         _ => {}
@@ -107,7 +120,11 @@ fn run() -> Result<(), String> {
     status["v"] = json!(1);
     status["type"] = json!("ready");
     stdout(&status);
-    let result = consume(&mut io::stdin().lock(), |msg| dispatch(&bridge, msg));
+    let mut peer_lease: Option<DevicePeerLease> = None;
+    let result = consume(&mut io::stdin().lock(), |msg| {
+        dispatch(&bridge, &mut peer_lease, msg)
+    });
+    drop(peer_lease);
     bridge.stop();
     result
 }

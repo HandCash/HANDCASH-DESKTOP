@@ -6,8 +6,8 @@
 
 use crate::background::{
     header_to_row, load_or_fetch_verified_header, run_brc150_pass, run_lane2_sync_pass,
-    spawn_background_runtime, verify_brc150_with_hydration, BackgroundContext, BackgroundHandle,
-    BackgroundStats, Lane2SyncSummary,
+    spawn_background_runtime, verify_brc150_with_hydration, verify_brc150_with_hydration_and_beef,
+    BackgroundContext, BackgroundHandle, BackgroundStats, Lane2SyncSummary,
 };
 use crate::contract::{
     AuthenticatedSession, PermissionGrant, RequestGuard, RequestRejection, ScopedRequest,
@@ -388,6 +388,120 @@ impl WalletEngine {
             .map_err(EngineError::Storage)
     }
 
+    /// List all active UTXOs in `basket` along with optional locking script bytes (for BRC-100 `listOutputs`).
+    pub async fn list_utxos_by_basket(
+        &self,
+        account_id: &str,
+        generation: u64,
+        basket: String,
+    ) -> Result<Vec<(handcash_storage::UtxoRecord, Option<Vec<u8>>)>, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        self.scheduler
+            .run_read(move || store.list_utxos_by_basket(&basket))
+            .await
+            .map_err(EngineError::InvalidParam)?
+            .map_err(EngineError::Storage)
+    }
+
+    /// Persist a transaction BEEF or raw tx blob in SQLite (used by BRC-100 `internalizeAction`).
+    pub async fn upsert_tx_blob(
+        &self,
+        account_id: &str,
+        generation: u64,
+        txid: String,
+        kind: String,
+        bytes: Vec<u8>,
+    ) -> Result<String, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        let now = now_ms();
+        self.scheduler
+            .run_maintenance_blocking(move || store.upsert_tx_blob(&txid, &kind, &bytes, now))
+            .await
+            .map_err(EngineError::InvalidParam)?
+            .map_err(EngineError::Storage)
+    }
+
+    /// Persist an incoming or newly created UTXO (optionally storing its locking script blob)
+    /// and mark balance/items projections dirty.
+    pub async fn upsert_utxo_with_script(
+        &self,
+        account_id: &str,
+        generation: u64,
+        mut rec: handcash_storage::UtxoRecord,
+        script_bytes: Option<Vec<u8>>,
+    ) -> Result<(), EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        let is_change = rec.is_change;
+        let is_item_basket = matches!(
+            rec.basket.as_str(),
+            "1sat" | "bntft" | "bntnft" | "iptft" | "iptnft" | "bsv21" | "bnt"
+        );
+        let now = now_ms();
+        let store_for_dirty = Arc::clone(&store);
+        self.scheduler
+            .run_maintenance_blocking(move || {
+                if let Some(script) = script_bytes {
+                    if !script.is_empty() {
+                        let hash = store.put_blob("script", &script, now)?;
+                        rec.script_blob_hash = Some(hash);
+                    }
+                }
+                store.upsert_utxo(&rec, now)
+            })
+            .await
+            .map_err(EngineError::InvalidParam)?
+            .map_err(EngineError::Storage)?;
+        self.projector.mark_dirty(
+            account_id,
+            generation,
+            crate::projector::DirtySlices {
+                balance: is_change,
+                items: is_item_basket,
+                activity: true,
+                sync: false,
+            },
+            store_for_dirty.balance_summary().ok(),
+        );
+        Ok(())
+    }
+
+    /// Persist an item card (optionally storing its art blob) and mark the items projection dirty.
+    pub async fn upsert_item_with_art(
+        &self,
+        account_id: &str,
+        generation: u64,
+        mut item: handcash_storage::ItemCardRow,
+        art_bytes: Option<Vec<u8>>,
+    ) -> Result<(), EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        let now = now_ms();
+        self.scheduler
+            .run_maintenance_blocking(move || {
+                if let Some(art) = art_bytes {
+                    if !art.is_empty() {
+                        let hash = store.put_blob("art", &art, now)?;
+                        item.art_blob_hash = Some(hash);
+                    }
+                }
+                store.upsert_item(&item, now)
+            })
+            .await
+            .map_err(EngineError::InvalidParam)?
+            .map_err(EngineError::Storage)?;
+        self.projector.mark_dirty(
+            account_id,
+            generation,
+            crate::projector::DirtySlices {
+                balance: false,
+                items: true,
+                activity: true,
+                sync: false,
+            },
+            None,
+        );
+        Ok(())
+    }
+
     /// Export the account's SQLite WAL store as a canonical BRC-38 JSON document (no null fields).
     pub async fn export_brc38(
         &self,
@@ -579,6 +693,80 @@ impl WalletEngine {
                 error: Some(e.to_string()),
             }),
         }
+    }
+
+    /// Read exact UTXO rows by indexed outpoint (`txid.vout`) for the active account.
+    pub fn get_utxos_by_outpoints(
+        &self,
+        account_id: &str,
+        generation: u64,
+        outpoints: &[String],
+    ) -> Result<Vec<handcash_storage::UtxoRecord>, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        Ok(store.get_utxos_by_outpoints(outpoints)?)
+    }
+
+    /// Read a locally persisted transaction source (`beef` or `raw_tx`) from SQLite cold blobs.
+    pub fn get_tx_source_bytes(
+        &self,
+        account_id: &str,
+        generation: u64,
+        txid: &str,
+    ) -> Result<Option<(String, Vec<u8>)>, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        Ok(store.get_tx_source_bytes(txid)?)
+    }
+
+    /// Verify BRC-150 lineage and return both the verdict and the full hydrated BEEF bytes.
+    pub async fn build_brc150_provenance_beef(
+        &self,
+        account_id: &str,
+        generation: u64,
+        tip_outpoint: String,
+        expected_origin: Option<String>,
+        seed_beef_bytes: Option<Vec<u8>>,
+    ) -> Result<(Brc150Verdict, Vec<u8>), EngineError> {
+        let ctx = self.fenced_context(account_id, generation)?;
+        let (verdict, full_beef) = verify_brc150_with_hydration_and_beef(
+            &ctx,
+            &tip_outpoint,
+            expected_origin.as_deref(),
+            seed_beef_bytes.as_deref(),
+        )
+        .await;
+
+        if let Brc150Verdict::Proven {
+            ref origin_outpoint,
+            ref content_type,
+            ref name,
+            ref issuer,
+            ref body_bytes,
+            ..
+        } = verdict
+        {
+            let _ = ctx.store.mark_item_proven_brc150(
+                &tip_outpoint,
+                origin_outpoint,
+                content_type,
+                name.as_deref(),
+                issuer.as_deref(),
+                Some(body_bytes),
+                now_ms(),
+            );
+            ctx.projector.mark_dirty(
+                account_id,
+                generation,
+                DirtySlices {
+                    balance: false,
+                    items: true,
+                    activity: false,
+                    sync: false,
+                },
+                None,
+            );
+        }
+
+        Ok((verdict, full_beef))
     }
 
     /// Phase 2: Off-thread BRC-150 lineage verifier (SQLite cold blobs + rate-limited ChainFetcher).

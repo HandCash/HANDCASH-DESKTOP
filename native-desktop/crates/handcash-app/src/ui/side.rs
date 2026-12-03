@@ -209,6 +209,84 @@ pub fn DashboardSideColumn(
     }
 }
 
+/// Standalone coin chooser list (`src/components/TickerCoinSelector.tsx`),
+/// rendered inline inside `WhatIsBsvPanel` on wide shells and inside
+/// `NavChild::TickerCoins` in `WalletNav` on compact shells.
+#[component]
+pub fn TickerCoinSelectorPanel(
+    current_coin: MarketCoin,
+    bsv_sats: u64,
+    #[props(default)] held: HeldCoins,
+    fiat_code: FiatCode,
+    fx_rates: FxRates,
+    on_pick: EventHandler<MarketCoin>,
+) -> Element {
+    let bsv_text = format_bsv(bsv_sats);
+    let bsv_amount = bsv_text.trim_end_matches(" BSV").to_string();
+    let bsv_fiat_held = fx_rates
+        .format_sats(bsv_sats, fiat_code)
+        .unwrap_or_else(|| format_fiat_value(0.0, fiat_code));
+
+    rsx! {
+        div {
+            class: "ticker-coins-panel",
+            "data-aeon-scope": "ticker-coins",
+            ul {
+                class: "ticker-coins-list",
+                "data-aeon-part": "list",
+                role: "listbox",
+                aria_label: "Choose coin",
+                for coin in MarketCoin::ALL {
+                    {
+                        let selected = coin == current_coin;
+                        let held_desc = if coin == MarketCoin::Bsv {
+                            format!("{} {} · {}", bsv_amount, coin.code(), bsv_fiat_held)
+                        } else {
+                            match held.units(coin).filter(|u| *u > 0) {
+                                Some(u) => {
+                                    let amt = format_coin_short(u, coin.decimals());
+                                    if let Some(fiat) = fx_rates.format_coin_fiat(coin, u, fiat_code) {
+                                        format!("{} {} · {}", amt, coin.code(), fiat)
+                                    } else {
+                                        format!("{} {}", amt, coin.code())
+                                    }
+                                }
+                                None => coin.code().to_string(),
+                            }
+                        };
+                        rsx! {
+                            li { key: "{coin.as_str()}",
+                                button {
+                                    r#type: "button",
+                                    role: "option",
+                                    aria_selected: selected,
+                                    "data-aeon-part": "coin",
+                                    "data-aeon-state": if selected { "selected" } else { "idle" },
+                                    onclick: move |_| on_pick.call(coin),
+                                    span { class: "ticker-coin-option-mark", aria_hidden: true,
+                                        if coin == MarketCoin::Bsv {
+                                            BsvLogoMark { size: 28 }
+                                        } else {
+                                            TickerCoinMark { coin: coin.as_str(), size: 28 }
+                                        }
+                                    }
+                                    span { "data-aeon-part": "copy",
+                                        strong { "data-aeon-part": "label", "{coin.name()}" }
+                                        span { "data-aeon-part": "description", "{held_desc}" }
+                                    }
+                                    if selected {
+                                        CheckIcon { size: 16, class: "wallet-account-option-check" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 1:1 port of `src/components/WhatIsBsvPanel.tsx` + attached `src/components/TickerCoinSelector.tsx`.
 /// Supports both desktop (`compact = false`, `data-aeon-shell="wide"`) and mobile (`compact = true`, `data-aeon-shell="compact"`).
 #[component]
@@ -221,6 +299,7 @@ pub fn WhatIsBsvPanel(
     fx_rates: FxRates,
     mut toast: Signal<Option<ToastNotice>>,
     #[props(default = false)] compact: bool,
+    #[props(default)] on_open_in_main: Option<EventHandler<()>>,
 ) -> Element {
     let mut about_open = use_signal(|| false);
     let ticker = use_aeon_machine_with::<TickerMachine>(TickerInput {
@@ -250,12 +329,6 @@ pub fn WhatIsBsvPanel(
         .format_coin_price(current_coin, fiat_code)
         .unwrap_or_else(|| format_fiat_value(coin_usd * fiat_mult, fiat_code));
 
-    let bsv_text = format_bsv(bsv_sats);
-    let bsv_amount = bsv_text.trim_end_matches(" BSV").to_string();
-    let bsv_fiat_held = fx_rates
-        .format_sats(bsv_sats, fiat_code)
-        .unwrap_or_else(|| format_fiat_value(0.0, fiat_code));
-
     let (about_title, about_body) = coin_about_copy(current_coin);
 
     let state_attr = if let Some(ref t) = active_toast {
@@ -280,66 +353,18 @@ pub fn WhatIsBsvPanel(
             "data-aeon-state": state_attr,
 
             if is_choosing {
-                div {
-                    class: "ticker-coins-panel",
-                    "data-aeon-scope": "ticker-coins",
-                    ul {
-                        class: "ticker-coins-list",
-                        "data-aeon-part": "list",
-                        role: "listbox",
-                        aria_label: "Choose coin",
-                        for coin in MarketCoin::ALL {
-                            {
-                                let selected = coin == current_coin;
-                                let held_desc = if coin == MarketCoin::Bsv {
-                                    format!("{} {} · {}", bsv_amount, coin.code(), bsv_fiat_held)
-                                } else {
-                                    match held.units(coin).filter(|u| *u > 0) {
-                                        Some(u) => {
-                                            let amt = format_coin_short(u, coin.decimals());
-                                            if let Some(fiat) = fx_rates.format_coin_fiat(coin, u, fiat_code) {
-                                                format!("{} {} · {}", amt, coin.code(), fiat)
-                                            } else {
-                                                format!("{} {}", amt, coin.code())
-                                            }
-                                        }
-                                        None => coin.code().to_string(),
-                                    }
-                                };
-                                rsx! {
-                                    li { key: "{coin.as_str()}",
-                                        button {
-                                            r#type: "button",
-                                            role: "option",
-                                            aria_selected: selected,
-                                            "data-aeon-part": "coin",
-                                            "data-aeon-state": if selected { "selected" } else { "idle" },
-                                            onclick: move |_| {
-                                                active_coin.set(coin);
-                                                ticker.send(TickerEvent::Pick {
-                                                    coin: coin.as_str().to_string(),
-                                                });
-                                            },
-                                            span { class: "ticker-coin-option-mark", aria_hidden: true,
-                                                if coin == MarketCoin::Bsv {
-                                                    BsvLogoMark { size: 28 }
-                                                } else {
-                                                    TickerCoinMark { coin: coin.as_str(), size: 28 }
-                                                }
-                                            }
-                                            span { "data-aeon-part": "copy",
-                                                strong { "data-aeon-part": "label", "{coin.name()}" }
-                                                span { "data-aeon-part": "description", "{held_desc}" }
-                                            }
-                                            if selected {
-                                                CheckIcon { size: 16, class: "wallet-account-option-check" }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                TickerCoinSelectorPanel {
+                    current_coin,
+                    bsv_sats,
+                    held,
+                    fiat_code,
+                    fx_rates: fx_rates.clone(),
+                    on_pick: move |coin| {
+                        active_coin.set(coin);
+                        ticker.send(TickerEvent::Pick {
+                            coin: coin.as_str().to_string(),
+                        });
+                    },
                 }
             } else if compact {
                 // ── Mobile / Compact horizontal ticker bar (`data-aeon-shell="compact"`) ──
@@ -351,6 +376,9 @@ pub fn WhatIsBsvPanel(
                             onclick: move |_| {
                                 if multi_coin {
                                     ticker.send(TickerEvent::Choose);
+                                    if let Some(cb) = on_open_in_main {
+                                        cb.call(());
+                                    }
                                 }
                             },
 
@@ -366,6 +394,9 @@ pub fn WhatIsBsvPanel(
                                         evt.stop_propagation();
                                         if multi_coin {
                                             ticker.send(TickerEvent::Choose);
+                                            if let Some(cb) = on_open_in_main {
+                                                cb.call(());
+                                            }
                                         }
                                     },
                                     span { class: "bsv-logo-btn", aria_hidden: true,

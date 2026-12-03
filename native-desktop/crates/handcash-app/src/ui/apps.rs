@@ -60,32 +60,72 @@ pub fn AppAvatar(
         _ => 22,
     };
     let has_http = origin.starts_with("https://") || origin.starts_with("http://");
-    let mut state = use_signal(move || if has_http { "loading" } else { "fallback" });
-    let cur_state = *state.read();
     let initials = app_initials(&origin);
     let icon_url = format!("{}/favicon.ico", origin.trim_end_matches('/'));
-    rsx! {
-        div {
-            class: "app-avatar app-avatar-{size}",
-            "data-aeon-part": "avatar",
-            "data-aeon-state": cur_state,
-            title: "{name}",
-            if cur_state == "loading" {
-                crate::ui::primitives::SkeletonAvatar { size: size.to_string() }
-            }
-            if cur_state != "fallback" {
-                img {
-                    class: if cur_state == "ready" { "app-avatar-img is-ready" } else { "app-avatar-img" },
-                    src: "{icon_url}",
-                    alt: "",
-                    onload: move |_| state.set("ready"),
-                    onerror: move |_| state.set("fallback"),
+    #[cfg(feature = "aeon")]
+    {
+        let load_state = crate::ui::artwork::use_avatar_load_state(
+            has_http.then_some(icon_url.clone()),
+            96,
+        );
+        let (cur_state, pixels) = match load_state {
+            crate::ui::artwork::AvatarLoadState::Loading => ("loading", None),
+            crate::ui::artwork::AvatarLoadState::Ready(attr) => ("ready", Some(attr)),
+            crate::ui::artwork::AvatarLoadState::Fallback => ("fallback", None),
+        };
+        return rsx! {
+            div {
+                class: "app-avatar app-avatar-{size}",
+                "data-aeon-part": "avatar",
+                "data-aeon-state": cur_state,
+                title: "{name}",
+                if cur_state == "loading" {
+                    crate::ui::primitives::SkeletonAvatar { size: size.to_string() }
                 }
-            } else {
-                span {
-                    class: "app-avatar-fallback",
-                    aria_label: "{initials}",
-                    AppsIcon { size: icon_size }
+                if cur_state != "fallback" {
+                    img {
+                        class: if cur_state == "ready" { "app-avatar-img is-ready" } else { "app-avatar-img" },
+                        src: "{icon_url}",
+                        "aeon-image": pixels,
+                        alt: "",
+                    }
+                } else {
+                    span {
+                        class: "app-avatar-fallback",
+                        aria_label: "{initials}",
+                        AppsIcon { size: icon_size }
+                    }
+                }
+            }
+        };
+    }
+    #[cfg(not(feature = "aeon"))]
+    {
+        let mut state = use_signal(move || if has_http { "loading" } else { "fallback" });
+        let cur_state = *state.read();
+        rsx! {
+            div {
+                class: "app-avatar app-avatar-{size}",
+                "data-aeon-part": "avatar",
+                "data-aeon-state": cur_state,
+                title: "{name}",
+                if cur_state == "loading" {
+                    crate::ui::primitives::SkeletonAvatar { size: size.to_string() }
+                }
+                if cur_state != "fallback" {
+                    img {
+                        class: if cur_state == "ready" { "app-avatar-img is-ready" } else { "app-avatar-img" },
+                        src: "{icon_url}",
+                        alt: "",
+                        onload: move |_| state.set("ready"),
+                        onerror: move |_| state.set("fallback"),
+                    }
+                } else {
+                    span {
+                        class: "app-avatar-fallback",
+                        aria_label: "{initials}",
+                        AppsIcon { size: icon_size }
+                    }
                 }
             }
         }

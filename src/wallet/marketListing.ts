@@ -1493,11 +1493,16 @@ function listingAdvertBeef(
   parents: { toBinary: () => number[] | Uint8Array } | undefined,
   txid: string,
 ): number[] {
-  if (!parents) return atomic
   try {
     const merged = Beef.fromBinary(Uint8Array.from(atomic))
-    const raw = parents.toBinary()
-    merged.mergeBeef(raw instanceof Uint8Array ? Array.from(raw) : raw)
+    if (parents) {
+      const raw = parents.toBinary()
+      merged.mergeBeef(raw instanceof Uint8Array ? Array.from(raw) : raw)
+    }
+    const sorted = merged.sortTxs()
+    for (const missing of sorted.missingInputs) {
+      merged.mergeTxidOnly(missing)
+    }
     merged.atomicTxid = undefined
     const framed = Array.from(merged.toBinaryAtomic(txid))
     return framed.length > 0 ? framed : atomic

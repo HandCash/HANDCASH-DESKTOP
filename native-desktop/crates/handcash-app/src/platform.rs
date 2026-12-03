@@ -3,6 +3,7 @@
 //! (Linux, macOS, Windows, Android, iOS).
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub use handcash_platform::{
     app_device_label, local_device_label, short_device_label, IS_DESKTOP, IS_MOBILE, PLATFORM,
@@ -10,6 +11,72 @@ pub use handcash_platform::{
 
 /// Build-time target triple emitted by `build.rs`.
 pub const TARGET_TRIPLE: &str = env!("HANDCASH_TARGET_TRIPLE");
+
+static FOCUS_WINDOW_HOOK: OnceLock<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = OnceLock::new();
+
+/// Register a custom callback invoked when the wallet requests window focus
+/// (used by tests or alternate shells).
+pub fn set_focus_window_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    *FOCUS_WINDOW_HOOK
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+/// Bring the HandCash Desktop window to the front and request user attention
+/// (e.g. when an incoming BRC-100 permission prompt arrives).
+pub fn focus_app_window() {
+    if let Some(hook) = FOCUS_WINDOW_HOOK
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        hook();
+        return;
+    }
+    #[cfg(all(feature = "aeon", not(test)))]
+    {
+        let _ = aeon_native::focus_window();
+    }
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        raise_linux_compositor_window();
+    }
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn raise_linux_compositor_window() {
+    let pid = std::process::id();
+    // Wayland compositors like Hyprland (Omarchy) often treat unauthenticated
+    // xdg_activation_v1 requests as urgency-only; dispatch a compositor focus
+    // request by PID on a background thread so prompts reliably pop up.
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        let _ = std::thread::Builder::new()
+            .name("hc-focus-hypr".into())
+            .spawn(move || {
+                let _ = std::process::Command::new("hyprctl")
+                    .args(["dispatch", "focuswindow", &format!("pid:{pid}")])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            });
+        return;
+    }
+    if std::env::var_os("SWAYSOCK").is_some() {
+        let _ = std::thread::Builder::new()
+            .name("hc-focus-sway".into())
+            .spawn(move || {
+                let _ = std::process::Command::new("swaymsg")
+                    .args([&format!("[pid={pid}]"), "focus"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            });
+    }
+}
 
 /// Copy UTF-8 text to the OS clipboard.
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {

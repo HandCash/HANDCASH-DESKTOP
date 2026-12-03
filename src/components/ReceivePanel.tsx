@@ -15,7 +15,7 @@ import {
   type MarketSwapCurrency,
 } from '../wallet/marketSwap'
 import { DeferredImage } from './DeferredImage'
-import { AssetPicker, NETWORK_OPTIONS, swapCoinOption, useNetworkOptions } from './NetworkPicker'
+import { AssetPicker, swapCoinOption, useNetworkOptions } from './NetworkPicker'
 import { SkeletonQr } from './Skeleton'
 import { CoinDepositProgress } from './CoinDepositProgress'
 import { useCoinDeposits } from '../features/coinDeposits'
@@ -23,6 +23,8 @@ import { COIN_WALLETS } from '../features/coinWallets'
 import { depositWaiting } from '../wallet/coins/depositPhase'
 import { COIN_INFO, isCoinChain } from '../wallet/coins/coinChains'
 import { ARC_USD_PAYMENT_ETA, arcUsdWallet } from '../wallet/arcUsdc'
+import { useHeldSplTokens } from '../features/heldCoins'
+import { SOLANA_PAYMENT_ETA, solanaWallet, splMintFromAssetId } from '../wallet/solana'
 
 export type ReceiveMode = 'peerpay' | 'address'
 
@@ -54,6 +56,11 @@ export function ReceivePanel({ address, identityKey }: Props) {
   const [coinAddress, setCoinAddress] = useState<{ chain: string; address: string } | null>(null)
   const coin = isCoinChain(viaId) ? viaId : null
   const isArcUsd = viaId === 'arc-usd'
+  const isSol = viaId === 'sol'
+  const heldSplTokens = useHeldSplTokens()
+  const splMint = splMintFromAssetId(viaId)
+  const splToken = splMint ? heldSplTokens.find((t) => t.mint === splMint) ?? null : null
+  const isSolana = isSol || splToken !== null
   const coinInfo = coin ? COIN_INFO[coin] : null
   const waitingDeposits = useCoinDeposits(coin).filter((d) => depositWaiting(d.phase))
 
@@ -74,8 +81,17 @@ export function ReceivePanel({ address, identityKey }: Props) {
       } catch (err) {
         toastError('USDC address unavailable', errorText(err))
       }
+      return
     }
-  }, [coin, isArcUsd])
+    if (isSolana) {
+      try {
+        setCoinAddress({ chain: viaId, address: solanaWallet.getAddress() })
+        void solanaWallet.refresh().catch(() => {})
+      } catch (err) {
+        toastError('Solana address unavailable', errorText(err))
+      }
+    }
+  }, [coin, isArcUsd, isSolana, viaId])
 
   const peerpayUri = useMemo(() => {
     try {
@@ -99,32 +115,42 @@ export function ReceivePanel({ address, identityKey }: Props) {
     return () => ac.abort()
   }, [])
 
-  const nativeReceive = coin || isArcUsd
+  const nativeReceive = coin || isArcUsd || isSolana
   const value = nativeReceive
     ? (coinAddress?.chain === viaId ? coinAddress.address : '')
     : mode === 'peerpay' && peerpayUri ? peerpayUri : address
   const subtitle = isArcUsd
     ? 'USDC on Arc · send only USDC'
-    : coinInfo
-      ? `${coinInfo.ticker} address · send only ${coinInfo.ticker}`
-      : mode === 'peerpay'
-        ? 'PeerPay link'
-        : 'BSV address'
+    : splToken
+      ? `${splToken.symbol} on Solana · receives SOL and Solana tokens`
+      : isSol
+        ? 'Solana address · receives SOL and Solana tokens'
+        : coinInfo
+          ? `${coinInfo.ticker} address · send only ${coinInfo.ticker}`
+          : mode === 'peerpay'
+            ? 'PeerPay link'
+            : 'BSV address'
 
-  const viaIsSwap = viaId !== 'bsv' && !coin && !isArcUsd
+  const viaIsSwap = viaId !== 'bsv' && !coin && !isArcUsd && !isSolana
   const viaLabel =
     viaId === 'bsv'
       ? 'BSV'
       : isArcUsd
         ? 'USDC'
-        : (swapCoins.find((c) => c.code === viaId)?.name ?? viaId)
+        : splToken
+          ? splToken.symbol
+          : isSol
+            ? 'SOL'
+            : (swapCoins.find((c) => c.code === viaId)?.name ?? viaId)
   const viaEta = isArcUsd
     ? ARC_USD_PAYMENT_ETA
-    : coinInfo
-      ? `${coinInfo.confirmations} ${coinInfo.label} confirmations`
-      : viaIsSwap
-        ? SWAP_ETA
-        : NATIVE_BSV_ETA
+    : isSolana
+      ? SOLANA_PAYMENT_ETA
+      : coinInfo
+        ? `${coinInfo.confirmations} ${coinInfo.label} confirmations`
+        : viaIsSwap
+          ? SWAP_ETA
+          : NATIVE_BSV_ETA
 
   useEffect(() => {
     let cancelled = false
@@ -170,11 +196,13 @@ export function ReceivePanel({ address, identityKey }: Props) {
   const onViaChange = (next: string) => {
     playWalletSound('soft')
     setViaId(next)
-    if (next !== 'bsv' && !isCoinChain(next) && next !== 'arc-usd') openAddMoney(next)
+    if (next !== 'bsv' && !isCoinChain(next) && next !== 'arc-usd' && next !== 'sol' && !next.startsWith('spl:')) {
+      openAddMoney(next)
+    }
   }
 
   return (
-    <div className="nav-child-panel receive-panel" data-aeon-scope="receive" data-chain={coin ?? (isArcUsd ? 'arc-usd' : 'bsv')}>
+    <div className="nav-child-panel receive-panel" data-aeon-scope="receive" data-chain={coin ?? (isArcUsd ? 'arc-usd' : isSolana ? 'sol' : 'bsv')}>
       <AssetPicker
         label="Coin"
         value={viaId}
@@ -185,7 +213,7 @@ export function ReceivePanel({ address, identityKey }: Props) {
               : { ...o, detail: NATIVE_BSV_ETA },
           ),
           ...(networkOptions.length > 1 ? swapCoins : [])
-            .filter((c) => !NETWORK_OPTIONS.some((o) => o.sym === c.code) && c.code !== 'USDC')
+            .filter((c) => !networkOptions.some((o) => o.sym === c.code) && c.code !== 'USDC')
             .map((c) => swapCoinOption(c, `Swap · ${c.eta}`)),
         ]}
         onChange={onViaChange}
@@ -193,7 +221,15 @@ export function ReceivePanel({ address, identityKey }: Props) {
       <div className="receive-layout">
         <header className="receive-panel-intro">
           <h3 className="receive-panel-title">
-            {isArcUsd ? 'Receive USDC' : coinInfo ? `Receive ${coinInfo.ticker}` : 'Receive BSV'}
+            {isArcUsd
+              ? 'Receive USDC'
+              : splToken
+                ? `Receive ${splToken.symbol}`
+                : isSol
+                  ? 'Receive SOL'
+                  : coinInfo
+                    ? `Receive ${coinInfo.ticker}`
+                    : 'Receive BSV'}
           </h3>
         </header>
 

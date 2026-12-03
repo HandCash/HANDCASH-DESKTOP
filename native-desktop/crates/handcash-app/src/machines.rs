@@ -279,6 +279,7 @@ pub enum SettingSubpage {
     Unlock,
     WipeWallet,
     WalletHealth,
+    Support,
     RecoverTx,
     Logs,
     ChartApps,
@@ -300,6 +301,7 @@ impl SettingSubpage {
             Self::Unlock => "Unlock",
             Self::WipeWallet => "Wipe wallet",
             Self::WalletHealth => "Wallet health",
+            Self::Support => "Support",
             Self::RecoverTx => "Recover from transaction",
             Self::Logs => "Session logs",
             Self::ChartApps => "Apps",
@@ -515,8 +517,8 @@ impl CollectionView {
     }
 }
 
-/// Mirrors `src/wallet/fiatCurrency.ts` (`FIAT_OPTIONS`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Mirrors `src/wallet/fiatCurrency.ts` (`FIAT_OPTIONS`) and HandCash Mobile's `LocalCurrency` (25 supported currencies).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FiatCode {
     #[default]
     Usd,
@@ -527,14 +529,27 @@ pub enum FiatCode {
     Aud,
     Chf,
     Cny,
-    Inr,
     Brl,
     Mxn,
     Krw,
+    Ars,
+    Cop,
+    Czk,
+    Dkk,
+    Hkd,
+    Idr,
+    Nok,
+    Nzd,
+    Php,
+    Rub,
+    Sek,
+    Sgd,
+    Thb,
+    Zar,
 }
 
 impl FiatCode {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 25] = [
         Self::Usd,
         Self::Eur,
         Self::Gbp,
@@ -543,11 +558,54 @@ impl FiatCode {
         Self::Aud,
         Self::Chf,
         Self::Cny,
-        Self::Inr,
         Self::Brl,
         Self::Mxn,
         Self::Krw,
+        Self::Ars,
+        Self::Cop,
+        Self::Czk,
+        Self::Dkk,
+        Self::Hkd,
+        Self::Idr,
+        Self::Nok,
+        Self::Nzd,
+        Self::Php,
+        Self::Rub,
+        Self::Sek,
+        Self::Sgd,
+        Self::Thb,
+        Self::Zar,
     ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Usd => 0,
+            Self::Eur => 1,
+            Self::Gbp => 2,
+            Self::Jpy => 3,
+            Self::Cad => 4,
+            Self::Aud => 5,
+            Self::Chf => 6,
+            Self::Cny => 7,
+            Self::Brl => 8,
+            Self::Mxn => 9,
+            Self::Krw => 10,
+            Self::Ars => 11,
+            Self::Cop => 12,
+            Self::Czk => 13,
+            Self::Dkk => 14,
+            Self::Hkd => 15,
+            Self::Idr => 16,
+            Self::Nok => 17,
+            Self::Nzd => 18,
+            Self::Php => 19,
+            Self::Rub => 20,
+            Self::Sek => 21,
+            Self::Sgd => 22,
+            Self::Thb => 23,
+            Self::Zar => 24,
+        }
+    }
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -559,10 +617,23 @@ impl FiatCode {
             Self::Aud => "aud",
             Self::Chf => "chf",
             Self::Cny => "cny",
-            Self::Inr => "inr",
             Self::Brl => "brl",
             Self::Mxn => "mxn",
             Self::Krw => "krw",
+            Self::Ars => "ars",
+            Self::Cop => "cop",
+            Self::Czk => "czk",
+            Self::Dkk => "dkk",
+            Self::Hkd => "hkd",
+            Self::Idr => "idr",
+            Self::Nok => "nok",
+            Self::Nzd => "nzd",
+            Self::Php => "php",
+            Self::Rub => "rub",
+            Self::Sek => "sek",
+            Self::Sgd => "sgd",
+            Self::Thb => "thb",
+            Self::Zar => "zar",
         }
     }
 
@@ -576,10 +647,23 @@ impl FiatCode {
             "aud" => Some(Self::Aud),
             "chf" => Some(Self::Chf),
             "cny" => Some(Self::Cny),
-            "inr" => Some(Self::Inr),
             "brl" => Some(Self::Brl),
             "mxn" => Some(Self::Mxn),
             "krw" => Some(Self::Krw),
+            "ars" => Some(Self::Ars),
+            "cop" => Some(Self::Cop),
+            "czk" => Some(Self::Czk),
+            "dkk" => Some(Self::Dkk),
+            "hkd" => Some(Self::Hkd),
+            "idr" => Some(Self::Idr),
+            "nok" => Some(Self::Nok),
+            "nzd" => Some(Self::Nzd),
+            "php" => Some(Self::Php),
+            "rub" => Some(Self::Rub),
+            "sek" => Some(Self::Sek),
+            "sgd" => Some(Self::Sgd),
+            "thb" => Some(Self::Thb),
+            "zar" => Some(Self::Zar),
             _ => None,
         }
     }
@@ -594,27 +678,53 @@ impl FiatCode {
             Self::Aud => "AUD",
             Self::Chf => "CHF",
             Self::Cny => "CNY",
-            Self::Inr => "INR",
             Self::Brl => "BRL",
             Self::Mxn => "MXN",
             Self::Krw => "KRW",
+            Self::Ars => "ARS",
+            Self::Cop => "COP",
+            Self::Czk => "CZK",
+            Self::Dkk => "DKK",
+            Self::Hkd => "HKD",
+            Self::Idr => "IDR",
+            Self::Nok => "NOK",
+            Self::Nzd => "NZD",
+            Self::Php => "PHP",
+            Self::Rub => "RUB",
+            Self::Sek => "SEK",
+            Self::Sgd => "SGD",
+            Self::Thb => "THB",
+            Self::Zar => "ZAR",
         }
     }
 
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Usd => "US Dollar",
-            Self::Eur => "Euro",
+            Self::Usd => "United States Dollar",
+            Self::Eur => "Eurozone Euro",
             Self::Gbp => "British Pound",
             Self::Jpy => "Japanese Yen",
             Self::Cad => "Canadian Dollar",
             Self::Aud => "Australian Dollar",
             Self::Chf => "Swiss Franc",
             Self::Cny => "Chinese Yuan",
-            Self::Inr => "Indian Rupee",
             Self::Brl => "Brazilian Real",
             Self::Mxn => "Mexican Peso",
             Self::Krw => "Korean Won",
+            Self::Ars => "Argentinian Peso",
+            Self::Cop => "Colombian Peso",
+            Self::Czk => "Czech Koruna",
+            Self::Dkk => "Danish Krone",
+            Self::Hkd => "Hong Kong Dollar",
+            Self::Idr => "Indonesian Rupiah",
+            Self::Nok => "Norwegian Krone",
+            Self::Nzd => "New Zealand Dollar",
+            Self::Php => "Philippine Peso",
+            Self::Rub => "Russian Ruble",
+            Self::Sek => "Swedish Krona",
+            Self::Sgd => "Singapore Dollar",
+            Self::Thb => "Thai Baht",
+            Self::Zar => "South African Rand",
         }
     }
 
@@ -628,23 +738,51 @@ impl FiatCode {
             Self::Aud => "🇦🇺",
             Self::Chf => "🇨🇭",
             Self::Cny => "🇨🇳",
-            Self::Inr => "🇮🇳",
             Self::Brl => "🇧🇷",
             Self::Mxn => "🇲🇽",
             Self::Krw => "🇰🇷",
+            Self::Ars => "🇦🇷",
+            Self::Cop => "🇨🇴",
+            Self::Czk => "🇨🇿",
+            Self::Dkk => "🇩🇰",
+            Self::Hkd => "🇭🇰",
+            Self::Idr => "🇮🇩",
+            Self::Nok => "🇳🇴",
+            Self::Nzd => "🇳🇿",
+            Self::Php => "🇵🇭",
+            Self::Rub => "🇷🇺",
+            Self::Sek => "🇸🇪",
+            Self::Sgd => "🇸🇬",
+            Self::Thb => "🇹🇭",
+            Self::Zar => "🇿🇦",
         }
+    }
+
+    pub const fn has_decimals(self) -> bool {
+        !matches!(
+            self,
+            Self::Jpy | Self::Krw | Self::Ars | Self::Cop | Self::Czk | Self::Idr
+        )
     }
 
     pub const fn symbol(self) -> &'static str {
         match self {
-            Self::Usd | Self::Cad | Self::Aud | Self::Mxn => "$",
+            Self::Usd | Self::Cad | Self::Aud | Self::Mxn | Self::Ars | Self::Hkd | Self::Nzd | Self::Sgd => "$",
             Self::Eur => "€",
             Self::Gbp => "£",
             Self::Jpy | Self::Cny => "¥",
-            Self::Chf => "CHF ",
-            Self::Inr => "₹",
+            Self::Chf => "Fr.",
             Self::Brl => "R$",
             Self::Krw => "₩",
+            Self::Cop => "Col$",
+            Self::Czk => "Kč",
+            Self::Dkk => "Kr",
+            Self::Idr => "Rp",
+            Self::Nok | Self::Sek => "kr",
+            Self::Php => "₱",
+            Self::Rub => "₽",
+            Self::Thb => "฿",
+            Self::Zar => "R",
         }
     }
 }

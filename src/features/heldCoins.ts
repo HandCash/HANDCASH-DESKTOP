@@ -4,6 +4,7 @@ import { getCachedBsvMarket, refreshMarketBoard, subscribeBsvMarket } from '../w
 import { COIN_CHAINS, type CoinChain } from '../wallet/coins/coinChains'
 import { COIN_WALLETS as WALLETS } from './coinWallets'
 import { arcUsdWallet } from '../wallet/arcUsdc'
+import { solanaWallet, type SolanaTokenHolding } from '../wallet/solana'
 
 /** Smallest units of `chain` the open account can spend now. The record is durable, so the first paint already has it. */
 export function getHeldCoin(chain: CoinChain): bigint {
@@ -14,6 +15,23 @@ export function getHeldCoin(chain: CoinChain): bigint {
 export function getHeldArcUsd(): bigint {
   arcUsdWallet.ensureMigrated()
   return BigInt(arcUsdWallet.readBalance().spendable)
+}
+
+/** SOL lamports (9-dec) the open account can spend now (0 when Solana lab is off). */
+export function getHeldSol(): bigint {
+  return BigInt(solanaWallet.readBalance().spendable)
+}
+
+let splCache: { key: string; tokens: readonly SolanaTokenHolding[] } | null = null
+const EMPTY_SPL: readonly SolanaTokenHolding[] = Object.freeze([])
+
+/** Held SPL / Token-2022 tokens for the open account (empty when Solana lab is off). */
+export function getHeldSplTokens(): readonly SolanaTokenHolding[] {
+  const tokens = solanaWallet.readTokens()
+  if (tokens.length === 0) return EMPTY_SPL
+  const key = tokens.map((t) => `${t.mint}:${t.amount}`).join(',')
+  if (splCache?.key !== key) splCache = { key, tokens }
+  return splCache.tokens
 }
 
 /**
@@ -27,7 +45,8 @@ export function subscribeHeldCoins(listener: () => void): () => void {
   })
   arcUsdWallet.ensureMigrated()
   stops.push(arcUsdWallet.subscribe(listener))
-  if (COIN_CHAINS.some((chain) => getHeldCoin(chain) > 0n) || getHeldArcUsd() > 0n) {
+  stops.push(solanaWallet.subscribe(listener))
+  if (COIN_CHAINS.some((chain) => getHeldCoin(chain) > 0n) || getHeldArcUsd() > 0n || getHeldSol() > 0n) {
     void refreshMarketBoard()
   }
   stops.push(subscribeAppActivity(listener))
@@ -57,6 +76,16 @@ export function useHeldCoin(chain: CoinChain): bigint {
 /** Arc USD atoms the open account can spend now. */
 export function useHeldArcUsd(): bigint {
   return useSyncExternalStore(subscribeHeldCoins, getHeldArcUsd, getHeldArcUsd)
+}
+
+/** SOL lamports the open account can spend now. */
+export function useHeldSol(): bigint {
+  return useSyncExternalStore(subscribeHeldCoins, getHeldSol, getHeldSol)
+}
+
+/** Held SPL tokens for the open account. */
+export function useHeldSplTokens(): readonly SolanaTokenHolding[] {
+  return useSyncExternalStore(subscribeHeldCoins, getHeldSplTokens, getHeldSplTokens)
 }
 
 let priceCache: { key: string; prices: Record<CoinChain, number | null> } | null = null

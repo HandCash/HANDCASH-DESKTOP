@@ -62,6 +62,7 @@ pub mod relay_signin;
 pub mod send;
 pub mod server_wallet_recover;
 pub mod settings_preferences;
+pub mod support_assistant;
 pub mod swap;
 pub mod swap_offers;
 pub mod swap_settle;

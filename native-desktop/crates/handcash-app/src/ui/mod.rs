@@ -21,6 +21,7 @@ pub mod platform_extras;
 pub mod primitives;
 pub mod send;
 pub mod side;
+pub mod support;
 pub mod swaps;
 
 use crate::css_scope::{PLATFORM, ROOT_CLASSES, SCOPED_SHEETS};
@@ -160,6 +161,14 @@ pub fn HandCashApp() -> Element {
             async move {
                 let mut rx = svc.subscribe_patches();
                 while rx.changed().await.is_ok() {
+                    // Coalesce rapid BRC-100 / engine write bursts into one snapshot rebuild.
+                    let _ = svc
+                        .engine
+                        .runtime_handle()
+                        .spawn(async {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        })
+                        .await;
                     let _ = rx.borrow_and_update();
                     let svc_bg = Arc::clone(&svc);
                     let Ok(next) = svc
@@ -170,12 +179,24 @@ pub fn HandCashApp() -> Element {
                     else {
                         continue;
                     };
+                    let prev = snapshot.peek();
+                    let prev_online = prev.bridge_online;
+                    let prev_sats = prev.balance.displayed_sats;
+                    let changed = *prev != next;
+                    drop(prev);
+                    if !changed {
+                        continue;
+                    }
                     let sats = next.balance.displayed_sats;
                     let online = next.bridge_online;
                     snapshot.set(next);
-                    app_machine.send(AppEvent::Bridge { online });
-                    app_machine.send(AppEvent::Refreshed { balance_sats: sats });
-                    wallet_status.send(WalletStatusEvent::Bridge { online });
+                    if online != prev_online {
+                        app_machine.send(AppEvent::Bridge { online });
+                        wallet_status.send(WalletStatusEvent::Bridge { online });
+                    }
+                    if sats != prev_sats {
+                        app_machine.send(AppEvent::Refreshed { balance_sats: sats });
+                    }
                 }
             }
         });
@@ -555,7 +576,6 @@ pub fn BrandLogo(
             "data-aeon-part": "root",
             span { class: "brand-mark-wrap",
                 HandCashBrandMark { size }
-                span { class: "brand-beta", "BETA" }
             }
             if show_wordmark {
                 div { class: "brand-wordmark",

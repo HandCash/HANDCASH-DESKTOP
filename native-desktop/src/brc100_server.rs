@@ -10,13 +10,16 @@ use crate::bridge_protocol::{
     manifest_json, summarize_error_body, with_wallet_failure, BridgeReply,
 };
 use crate::host_log::HostLog;
-use crate::http_wire::{read_http_request, write_http_response, HttpRequest, ParseError};
+use crate::http_wire::{
+    read_http_request, read_http_request_from_reader, write_http_response,
+    write_http_response_with_connection, HttpRequest, ParseError,
+};
 use crate::spend_ledger::{spend_request_key, SpendBegin, SpendLedger};
 use crate::tls_cert;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,6 +33,7 @@ pub const DEVICE_PEER_PORT: u16 = 3340;
 
 const MAX_BRC100_BODY_BYTES: usize = 50 * 1024 * 1024;
 const MAX_DEVICE_PEER_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_KEEP_ALIVE_REQUESTS: usize = 256;
 const RENDERER_READY_WAIT: Duration = Duration::from_secs(8);
 const DEVICE_PEER_TIMEOUT: Duration = Duration::from_secs(30);
 const DEVICE_PEER_SCAN_LOGIN_TIMEOUT: Duration = Duration::from_secs(100);
@@ -60,6 +64,49 @@ struct RunningServers {
     threads: Vec<thread::JoinHandle<()>>,
 }
 
+struct RunningDevicePeer {
+    running: Arc<AtomicBool>,
+    addr: Option<SocketAddr>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct DevicePeerState {
+    active_leases: usize,
+    listener: Option<RunningDevicePeer>,
+}
+
+/// RAII lease keeping the on-demand LAN device-peer listener (`0.0.0.0:3340`) bound
+/// while a scan-login or LAN device-pairing session is active. Dropping the last
+/// active lease immediately shuts the listener down.
+pub struct DevicePeerLease {
+    bridge: Arc<Brc100Bridge>,
+    released: bool,
+}
+
+impl DevicePeerLease {
+    pub fn lan_urls(&self) -> Vec<String> {
+        self.bridge.device_peer_lan_urls()
+    }
+
+    pub fn port(&self) -> u16 {
+        self.bridge.device_peer_bound_port()
+    }
+
+    pub fn is_online(&self) -> bool {
+        self.bridge.is_device_peer_online()
+    }
+}
+
+impl Drop for DevicePeerLease {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.bridge.release_device_peer_lease();
+        }
+    }
+}
+
 pub struct Brc100Bridge {
     user_data_dir: PathBuf,
     log: Arc<HostLog>,
@@ -68,6 +115,8 @@ pub struct Brc100Bridge {
     direct_device_peer_handler: Mutex<Option<DirectHandlerFn>>,
     status: Mutex<BridgeStatusState>,
     servers: Mutex<Option<RunningServers>>,
+    device_peer_port: Mutex<u16>,
+    device_peer: Mutex<DevicePeerState>,
     renderer_ready: Mutex<bool>,
     renderer_ready_cv: Condvar,
     prompt_open: AtomicBool,
@@ -91,6 +140,8 @@ impl Brc100Bridge {
                 ..Default::default()
             }),
             servers: Mutex::new(None),
+            device_peer_port: Mutex::new(DEVICE_PEER_PORT),
+            device_peer: Mutex::new(DevicePeerState::default()),
             renderer_ready: Mutex::new(false),
             renderer_ready_cv: Condvar::new(),
             prompt_open: AtomicBool::new(false),
@@ -144,6 +195,143 @@ impl Brc100Bridge {
             "devicePeerOnline": s.device_peer_online,
             "error": s.error,
         })
+    }
+
+    /// Configure the port used when the on-demand LAN device-peer listener binds
+    /// (defaults to `DEVICE_PEER_PORT` = 3340; pass `0` for an ephemeral OS port in tests).
+    pub fn set_device_peer_port(&self, port: u16) {
+        *self.device_peer_port.lock().unwrap() = port;
+        let mut s = self.status.lock().unwrap();
+        if !s.device_peer_online {
+            s.device_peer_port = port;
+        }
+    }
+
+    pub fn is_device_peer_online(&self) -> bool {
+        self.status.lock().unwrap().device_peer_online
+    }
+
+    pub fn device_peer_lan_urls(&self) -> Vec<String> {
+        self.status.lock().unwrap().device_peer_lan_urls.clone()
+    }
+
+    pub fn device_peer_bound_port(&self) -> u16 {
+        self.status.lock().unwrap().device_peer_port
+    }
+
+    /// Bind the LAN device-peer listener (`0.0.0.0:3340`, or the configured port)
+    /// on demand for the lifetime of the returned [`DevicePeerLease`].
+    /// Multiple overlapping leases share one listener; dropping the last lease
+    /// shuts the listener down immediately.
+    pub fn acquire_device_peer_lease(self: &Arc<Self>) -> DevicePeerLease {
+        let should_emit = {
+            let mut dp = self.device_peer.lock().unwrap();
+            dp.active_leases += 1;
+            if dp.listener.is_none() {
+                let target_port = *self.device_peer_port.lock().unwrap();
+                match TcpListener::bind(("0.0.0.0", target_port)) {
+                    Ok(listener) => {
+                        let bound_addr = listener.local_addr().ok();
+                        let bound_port = bound_addr.map(|a| a.port()).unwrap_or(target_port);
+                        let urls: Vec<String> = list_lan_ipv4_addresses()
+                            .into_iter()
+                            .map(|ip| format!("http://{ip}:{bound_port}"))
+                            .collect();
+                        let running = Arc::new(AtomicBool::new(true));
+                        let handle = self.spawn_device_peer_listener(listener, &running);
+                        dp.listener = Some(RunningDevicePeer {
+                            running,
+                            addr: bound_addr,
+                            thread: Some(handle),
+                        });
+                        self.log.append(
+                            "info",
+                            "device-peer",
+                            &format!(
+                                "listening on 0.0.0.0:{bound_port} (on-demand; {} LAN addr)",
+                                urls.len()
+                            ),
+                        );
+                        let mut s = self.status.lock().unwrap();
+                        s.device_peer_port = bound_port;
+                        s.device_peer_lan_urls = urls;
+                        s.device_peer_online = true;
+                        true
+                    }
+                    Err(e) => {
+                        self.log.append(
+                            "warn",
+                            "device-peer",
+                            &format!("Device peer server failed: {e}"),
+                        );
+                        let mut s = self.status.lock().unwrap();
+                        s.device_peer_port = target_port;
+                        s.device_peer_lan_urls.clear();
+                        s.device_peer_online = false;
+                        true
+                    }
+                }
+            } else {
+                false
+            }
+        };
+        if should_emit {
+            self.emit("bridge-status", self.status_snapshot());
+        }
+        DevicePeerLease {
+            bridge: Arc::clone(self),
+            released: false,
+        }
+    }
+
+    fn release_device_peer_lease(&self) {
+        let stopped = {
+            let mut dp = self.device_peer.lock().unwrap();
+            dp.active_leases = dp.active_leases.saturating_sub(1);
+            if dp.active_leases == 0 {
+                if let Some(peer) = dp.listener.take() {
+                    self.stop_device_peer_locked(peer);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if stopped {
+            self.emit("bridge-status", self.status_snapshot());
+        }
+    }
+
+    fn stop_device_peer_locked(&self, peer: RunningDevicePeer) {
+        peer.running.store(false, Ordering::Relaxed);
+        if let Some(addr) = peer.addr {
+            let wake = match addr.ip() {
+                IpAddr::V4(v4) if v4.is_unspecified() => {
+                    SocketAddr::from(([127, 0, 0, 1], addr.port()))
+                }
+                _ => addr,
+            };
+            let _ = TcpStream::connect_timeout(&wake, Duration::from_millis(100));
+        }
+        if let Some(handle) = peer.thread {
+            let _ = handle.join();
+        }
+        let mut pending = self.pending_peer.lock().unwrap();
+        for (_, tx) in pending.drain() {
+            let _ = tx.send(Err("DEVICE_PEER_SHUTDOWN".into()));
+        }
+        drop(pending);
+        let configured_port = *self.device_peer_port.lock().unwrap();
+        {
+            let mut s = self.status.lock().unwrap();
+            s.device_peer_online = false;
+            s.device_peer_port = configured_port;
+            s.device_peer_lan_urls.clear();
+        }
+        self.log
+            .append("info", "device-peer", "stopped on-demand listener");
     }
 
     pub fn mark_renderer_ready(&self) {
@@ -326,28 +514,9 @@ impl Brc100Bridge {
             }
         }
 
-        // LAN device-peer listener on 0.0.0.0:3340 (best-effort; never blocks BRC-100).
-        let (peer_online, actual_peer_port, lan_urls) = match TcpListener::bind(("0.0.0.0", peer_port)) {
-            Ok(listener) => {
-                let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(peer_port);
-                let urls: Vec<String> = list_lan_ipv4_addresses()
-                    .into_iter()
-                    .map(|ip| format!("http://{ip}:{bound_port}"))
-                    .collect();
-                self.spawn_device_peer_listener(listener, &running, &mut addrs, &mut threads);
-                self.log.append(
-                    "info",
-                    "device-peer",
-                    &format!("listening on 0.0.0.0:{bound_port} ({} LAN addr)", urls.len()),
-                );
-                (true, bound_port, urls)
-            }
-            Err(e) => {
-                self.log
-                    .append("warn", "device-peer", &format!("Device peer server failed: {e}"));
-                (false, peer_port, vec![])
-            }
-        };
+        // Record the configured LAN device-peer port; 0.0.0.0:<port> is bound only on demand
+        // while a scan-login or LAN device-pairing session holds a DevicePeerLease.
+        *self.device_peer_port.lock().unwrap() = peer_port;
 
         *self.servers.lock().unwrap() = Some(RunningServers {
             running,
@@ -360,9 +529,10 @@ impl Brc100Bridge {
             s.online = true;
             s.http_url = format!("http://127.0.0.1:{actual_http_port}");
             s.https_url = format!("https://127.0.0.1:{actual_https_port}");
-            s.device_peer_port = actual_peer_port;
-            s.device_peer_lan_urls = lan_urls;
-            s.device_peer_online = peer_online;
+            if !s.device_peer_online {
+                s.device_peer_port = peer_port;
+                s.device_peer_lan_urls.clear();
+            }
             s.error = None;
         }
         self.emit("bridge-status", self.status_snapshot());
@@ -384,6 +554,12 @@ impl Brc100Bridge {
             }
             for handle in srv.threads {
                 let _ = handle.join();
+            }
+        }
+        {
+            let mut dp = self.device_peer.lock().unwrap();
+            if let Some(peer) = dp.listener.take() {
+                self.stop_device_peer_locked(peer);
             }
         }
         {
@@ -456,34 +632,35 @@ impl Brc100Bridge {
         if let Ok(addr) = listener.local_addr() {
             addrs.push(addr);
         }
-        let _ = listener.set_nonblocking(true);
         let run_flag = Arc::clone(running);
         let this = Arc::clone(self);
         let handle = thread::spawn(move || {
             while run_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if !run_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
                         let bridge = Arc::clone(&this);
                         let tls_cfg = tls.clone();
+                        let conn_run = Arc::clone(&run_flag);
                         thread::spawn(move || {
-                            let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                            let _ = stream.set_nodelay(true);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                             if let Some(cfg) = tls_cfg {
                                 let Ok(conn) = ServerConnection::new(cfg) else {
                                     return;
                                 };
                                 let mut tls_stream = StreamOwned::new(conn, stream);
-                                bridge.handle_brc100_stream(&mut tls_stream);
+                                bridge.handle_brc100_stream(&mut tls_stream, &conn_run);
                             } else {
                                 let mut plain = stream;
-                                bridge.handle_brc100_stream(&mut plain);
+                                bridge.handle_brc100_stream(&mut plain, &conn_run);
                             }
                         });
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(15));
-                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => {
                         if !run_flag.load(Ordering::Relaxed) {
                             break;
@@ -500,30 +677,25 @@ impl Brc100Bridge {
         self: &Arc<Self>,
         listener: TcpListener,
         running: &Arc<AtomicBool>,
-        addrs: &mut Vec<SocketAddr>,
-        threads: &mut Vec<thread::JoinHandle<()>>,
-    ) {
-        if let Ok(addr) = listener.local_addr() {
-            addrs.push(addr);
-        }
-        let _ = listener.set_nonblocking(true);
+    ) -> thread::JoinHandle<()> {
         let run_flag = Arc::clone(running);
         let this = Arc::clone(self);
-        let handle = thread::spawn(move || {
+        thread::spawn(move || {
             while run_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        if !run_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
                         let bridge = Arc::clone(&this);
                         thread::spawn(move || {
-                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_nodelay(true);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                             bridge.handle_device_peer_stream(&mut stream);
                         });
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(15));
-                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => {
                         if !run_flag.load(Ordering::Relaxed) {
                             break;
@@ -532,78 +704,124 @@ impl Brc100Bridge {
                     }
                 }
             }
-        });
-        threads.push(handle);
+        })
     }
 
-    fn handle_brc100_stream<S: Read + Write>(&self, stream: &mut S) {
+    fn handle_brc100_stream<S: Read + Write>(&self, stream: &mut S, running: &AtomicBool) {
         let cors = bridge_cors_headers();
-        let req = match read_http_request(&mut *stream, MAX_BRC100_BODY_BYTES) {
-            Ok(r) => r,
-            Err(ParseError::Eof) => return,
-            Err(ParseError::BodyTooLarge) => {
-                let body = with_wallet_failure(
-                    413,
-                    r#"{"status":"error","code":"BODY_TOO_LARGE","description":"Request body too large"}"#,
-                    "",
-                );
-                let _ = write_http_response(stream, 413, "application/json", &cors, body.as_bytes());
+        let mut reader = BufReader::new(stream);
+        for served in 0..MAX_KEEP_ALIVE_REQUESTS {
+            if !running.load(Ordering::Relaxed) {
                 return;
             }
-            Err(ParseError::BadRequest(msg)) => {
+            let req = match read_http_request_from_reader(&mut reader, MAX_BRC100_BODY_BYTES) {
+                Ok(r) => r,
+                Err(ParseError::Eof) => return,
+                Err(ParseError::BodyTooLarge) => {
+                    let body = with_wallet_failure(
+                        413,
+                        r#"{"status":"error","code":"BODY_TOO_LARGE","description":"Request body too large"}"#,
+                        "",
+                    );
+                    let _ = write_http_response(
+                        reader.get_mut(),
+                        413,
+                        "application/json",
+                        &cors,
+                        body.as_bytes(),
+                    );
+                    return;
+                }
+                Err(ParseError::BadRequest(msg)) => {
+                    let body = with_wallet_failure(
+                        400,
+                        &json!({ "status": "error", "code": "BAD_REQUEST", "description": msg }).to_string(),
+                        "",
+                    );
+                    let _ = write_http_response(
+                        reader.get_mut(),
+                        400,
+                        "application/json",
+                        &cors,
+                        body.as_bytes(),
+                    );
+                    return;
+                }
+            };
+
+            let keep_alive =
+                req.keep_alive && served + 1 < MAX_KEEP_ALIVE_REQUESTS && running.load(Ordering::Relaxed);
+
+            self.log
+                .append("info", "brc100", &format!("[HTTP] {} {}", req.method, req.path));
+
+            let write_res = if req.method == "OPTIONS" {
+                write_http_response_with_connection(
+                    reader.get_mut(),
+                    200,
+                    "text/plain; charset=utf-8",
+                    &cors,
+                    b"OK",
+                    keep_alive,
+                )
+            } else if req.method == "GET" && req.path == "/manifest.json" {
+                let body = manifest_json();
+                write_http_response_with_connection(
+                    reader.get_mut(),
+                    200,
+                    "application/json",
+                    &cors,
+                    body.as_bytes(),
+                    keep_alive,
+                )
+            } else if req.method == "GET" && req.path == "/health" {
+                let body = health_json();
+                write_http_response_with_connection(
+                    reader.get_mut(),
+                    200,
+                    "application/json",
+                    &cors,
+                    body.as_bytes(),
+                    keep_alive,
+                )
+            } else if req.method != "POST" {
                 let body = with_wallet_failure(
-                    400,
-                    &json!({ "status": "error", "code": "BAD_REQUEST", "description": msg }).to_string(),
-                    "",
+                    405,
+                    &json!({
+                        "status": "error",
+                        "code": "METHOD_NOT_ALLOWED",
+                        "description": format!("HTTP {} is not allowed for {}; use POST.", req.method, req.path),
+                    })
+                    .to_string(),
+                    &req.path,
                 );
-                let _ = write_http_response(stream, 400, "application/json", &cors, body.as_bytes());
+                let mut headers = cors.clone();
+                headers.push(("Allow", "POST, OPTIONS"));
+                write_http_response_with_connection(
+                    reader.get_mut(),
+                    405,
+                    "application/json",
+                    &headers,
+                    body.as_bytes(),
+                    keep_alive,
+                )
+            } else {
+                let reply = self.dispatch_brc100_request(&req);
+                let final_body = with_wallet_failure(reply.status, &reply.body, &req.path);
+                write_http_response_with_connection(
+                    reader.get_mut(),
+                    reply.status,
+                    "application/json",
+                    &cors,
+                    final_body.as_bytes(),
+                    keep_alive,
+                )
+            };
+
+            if !keep_alive || write_res.is_err() {
                 return;
             }
-        };
-
-        self.log
-            .append("info", "brc100", &format!("[HTTP] {} {}", req.method, req.path));
-
-        if req.method == "OPTIONS" {
-            let _ = write_http_response(stream, 200, "text/plain; charset=utf-8", &cors, b"OK");
-            return;
         }
-        if req.method == "GET" && req.path == "/manifest.json" {
-            let body = manifest_json();
-            let _ = write_http_response(stream, 200, "application/json", &cors, body.as_bytes());
-            return;
-        }
-        if req.method == "GET" && req.path == "/health" {
-            let body = health_json();
-            let _ = write_http_response(stream, 200, "application/json", &cors, body.as_bytes());
-            return;
-        }
-        if req.method != "POST" {
-            let body = with_wallet_failure(
-                405,
-                &json!({
-                    "status": "error",
-                    "code": "METHOD_NOT_ALLOWED",
-                    "description": format!("HTTP {} is not allowed for {}; use POST.", req.method, req.path),
-                })
-                .to_string(),
-                &req.path,
-            );
-            let mut headers = cors;
-            headers.push(("Allow", "POST, OPTIONS"));
-            let _ = write_http_response(stream, 405, "application/json", &headers, body.as_bytes());
-            return;
-        }
-
-        let reply = self.dispatch_brc100_request(&req);
-        let final_body = with_wallet_failure(reply.status, &reply.body, &req.path);
-        let _ = write_http_response(
-            stream,
-            reply.status,
-            "application/json",
-            &cors,
-            final_body.as_bytes(),
-        );
     }
 
     fn dispatch_brc100_request(&self, req: &HttpRequest) -> BridgeReply {
@@ -1014,6 +1232,9 @@ mod tests {
 
         let status = bridge.status_snapshot();
         assert_eq!(status["online"], Value::Bool(true));
+        // Device-peer listener must NOT be bound at startup.
+        assert_eq!(status["devicePeerOnline"], Value::Bool(false));
+        assert_eq!(status["devicePeerLanUrls"].as_array().unwrap().len(), 0);
         let http_addr = status["httpUrl"]
             .as_str()
             .unwrap()
@@ -1022,8 +1243,6 @@ mod tests {
             .as_str()
             .unwrap()
             .trim_start_matches("https://");
-        let peer_port = status["devicePeerPort"].as_u64().unwrap();
-        let peer_addr = format!("127.0.0.1:{peer_port}");
 
         // 1. /health over HTTP
         let health = raw_http_request(
@@ -1087,7 +1306,20 @@ mod tests {
         assert!(bad_put.contains("405 Method Not Allowed"), "{bad_put}");
         assert!(bad_put.contains("METHOD_NOT_ALLOWED"), "{bad_put}");
 
-        // 4. Device-peer refuses foreign browser Origin with 403 ORIGIN_REFUSED.
+        // 4. Device-peer binds only on demand when a lease is acquired.
+        let lease1 = bridge.acquire_device_peer_lease();
+        assert!(lease1.is_online());
+        let peer_status = bridge.status_snapshot();
+        assert_eq!(peer_status["devicePeerOnline"], Value::Bool(true));
+        let peer_port = peer_status["devicePeerPort"].as_u64().unwrap();
+        assert!(peer_port > 0, "ephemeral port must be bound: {peer_status}");
+        let peer_addr = format!("127.0.0.1:{peer_port}");
+
+        // Overlapping lease shares the same listener without rebinding.
+        let lease2 = bridge.acquire_device_peer_lease();
+        assert_eq!(lease2.port() as u64, peer_port);
+
+        // Device-peer refuses foreign browser Origin with 403 ORIGIN_REFUSED.
         let refused = raw_http_request(
             &peer_addr,
             "POST /handcash-device/v1/ping HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
@@ -1103,6 +1335,109 @@ mod tests {
         assert!(allowed.contains("200 OK"), "{allowed}");
         assert!(allowed.contains(r#"{"peer":"ok"}"#), "{allowed}");
 
+        // Dropping one of two leases keeps the listener online.
+        drop(lease1);
+        assert!(bridge.is_device_peer_online());
+        let still_ok = raw_http_request(
+            &peer_addr,
+            "POST /handcash-device/v1/ping HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:5173\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        assert!(still_ok.contains("200 OK"), "{still_ok}");
+
+        // Dropping the last lease shuts down the listener immediately.
+        drop(lease2);
+        assert!(!bridge.is_device_peer_online());
+        let after_drop = bridge.status_snapshot();
+        assert_eq!(after_drop["devicePeerOnline"], Value::Bool(false));
+        assert_eq!(after_drop["devicePeerLanUrls"].as_array().unwrap().len(), 0);
+        assert!(
+            TcpStream::connect(&peer_addr).is_err(),
+            "port {peer_port} must be closed after last DevicePeerLease drops"
+        );
+
+        // Re-acquiring a lease binds again cleanly and is torn down by bridge.stop().
+        let lease3 = bridge.acquire_device_peer_lease();
+        assert!(lease3.is_online());
+        let rebound_port = lease3.port();
+        assert!(rebound_port > 0);
+        let rebound_addr = format!("127.0.0.1:{rebound_port}");
+        let rebound_ok = raw_http_request(
+            &rebound_addr,
+            "POST /handcash-device/v1/ping HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:5173\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        assert!(rebound_ok.contains("200 OK"), "{rebound_ok}");
+
+        bridge.stop();
+        assert!(!bridge.is_device_peer_online());
+        assert!(
+            TcpStream::connect(&rebound_addr).is_err(),
+            "bridge.stop() must close any active on-demand device-peer listener"
+        );
+        drop(lease3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn brc100_http_keep_alive_reuses_connection_without_accept_polling_lag() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-ka-{stamp}"));
+        let log = HostLog::open(dir.join("logs"));
+        let bridge = Brc100Bridge::new(dir.clone(), log);
+        bridge.set_direct_handler(|_method, path, _headers, _body| BridgeReply {
+            status: 200,
+            body: json!({ "ok": true, "path": path }).to_string(),
+        });
+        bridge.start_with_ports(0, 0, 0, false);
+        let status = bridge.status_snapshot();
+        let http_addr = status["httpUrl"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("http://");
+
+        use std::io::BufRead as _;
+        let s = TcpStream::connect(http_addr).unwrap();
+        s.set_nodelay(true).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(s);
+
+        let started = Instant::now();
+        for i in 0..20 {
+            let conn = if i == 19 { "close" } else { "keep-alive" };
+            let req = format!(
+                "POST /getPublicKey HTTP/1.1\r\nHost: localhost\r\nConnection: {conn}\r\nContent-Length: 2\r\n\r\n{{}}"
+            );
+            reader.get_mut().write_all(req.as_bytes()).unwrap();
+            reader.get_mut().flush().unwrap();
+
+            let mut status_line = String::new();
+            reader.read_line(&mut status_line).unwrap();
+            assert!(status_line.contains("200 OK"), "iter {i}: {status_line}");
+            let mut content_len: usize = 0;
+            loop {
+                let mut hdr = String::new();
+                reader.read_line(&mut hdr).unwrap();
+                if hdr == "\r\n" || hdr == "\n" || hdr.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = hdr.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap();
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            let body_str = String::from_utf8(body).unwrap();
+            assert!(body_str.contains(r#""path":"/getPublicKey""#), "{body_str}");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "20 keep-alive BRC-100 requests took too long: {:?}",
+            started.elapsed()
+        );
         bridge.stop();
         let _ = std::fs::remove_dir_all(dir);
     }

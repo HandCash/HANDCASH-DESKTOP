@@ -4,7 +4,7 @@
 //! via `WalletActionBarNav`.
 
 use crate::icons::{
-    ActivityIcon, AppsIcon, BackIcon, ChainMark, CloseIcon, CoinGlyphIcon, CollectablesIcon, FilterIcon,
+    ActivityIcon, AppsIcon, BackIcon, ChainMark, CoinGlyphIcon, CollectablesIcon, FilterIcon,
     FriendsIcon, IdentityIcon, PersonAddIcon, ReceiveIcon, SendIcon, SettingsIcon,
     SwapIcon,
 };
@@ -59,6 +59,7 @@ pub fn Dashboard(
         }
     });
     let mut open_menu = use_signal(|| Option::<&'static str>::None);
+    use_context_provider(|| chrome::OpenMenuSignal(open_menu));
     let mut active_coin = use_signal(MarketCoin::default);
     let mut dock_spec = use_signal(|| Option::<DockSpec>::None);
     let dock_trigger = use_signal(DockTrigger::default);
@@ -66,7 +67,8 @@ pub fn Dashboard(
     let mut activity_filters_open = use_signal(|| false);
     let mut activity_filters = use_signal(PaymentFilters::default);
     let mut selected_collectables = use_signal(BTreeSet::<String>::new);
-    let last_display_account = use_hook(|| std::cell::RefCell::new(profile.account_id.clone()));
+    let last_display_account =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(profile.account_id.clone())));
     let taking_viewed = use_hook(|| Arc::new(AtomicBool::new(false)));
 
     let snap = snapshot.read().clone();
@@ -221,16 +223,12 @@ pub fn Dashboard(
         None
     };
     let active_filter_count = activity_filters.read().active_count();
-    let selected_item_count = selected_collectables.read().len();
-    let first_selected_item = selected_collectables.read().iter().next().cloned();
 
     let is_taking_viewed = taking_viewed.load(Ordering::Relaxed);
     let svc_send = Arc::clone(&services);
     let svc_swap = Arc::clone(&services);
-    let svc_send_col = Arc::clone(&services);
     let tv_send = Arc::clone(&taking_viewed);
     let tv_swap = Arc::clone(&taking_viewed);
-    let tv_send_col = Arc::clone(&taking_viewed);
 
     rsx! {
         section {
@@ -429,6 +427,7 @@ pub fn Dashboard(
                         fx_rates: fx.clone(),
                         toast,
                         compact: true,
+                        on_open_in_main: move |_| nav_child.set(Some(NavChild::TickerCoins)),
                     }
                 }
 
@@ -487,6 +486,9 @@ pub fn Dashboard(
                                                 "data-selected": if active_section == sec && has_crumbs_attr.is_none() { Some("") } else { None },
                                                 "data-before-selected": if has_crumbs_attr.is_none() && NavSection::ALL.get(idx + 1) == Some(&active_section) { Some("") } else { None },
                                                 onclick: move |_| {
+                                                    if !selected_collectables.peek().is_empty() {
+                                                        selected_collectables.set(BTreeSet::new());
+                                                    }
                                                     dock_spec.set(None);
                                                     nav_section.set(sec);
                                                     nav_child.set(None);
@@ -555,48 +557,6 @@ pub fn Dashboard(
                                     }
                                 } else if active_section == NavSection::Collectables {
                                     div { class: "wallet-nav-actions-pill",
-                                        if selected_item_count > 0 {
-                                            if let Some(ref first_op) = first_selected_item {
-                                                {
-                                                    let _ = first_op;
-                                                    let send_all: Vec<String> = selected_collectables.read().iter().cloned().collect();
-                                                    let send_title = format!("Send selected ({selected_item_count})");
-                                                    rsx! {
-                                                        button {
-                                                            r#type: "button",
-                                                            class: "wallet-nav-chrome-btn",
-                                                            aria_label: "{send_title}",
-                                                            title: "{send_title}",
-                                                            onclick: move |_| {
-                                                                start_spend_from_view(
-                                                                    viewed_index,
-                                                                    NavChild::SendCollectables(send_all.clone()),
-                                                                    Arc::clone(&svc_send_col),
-                                                                    snapshot,
-                                                                    app_machine,
-                                                                    account_chart,
-                                                                    nav_child,
-                                                                    toast,
-                                                                    Arc::clone(&tv_send_col),
-                                                                );
-                                                            },
-                                                            SendIcon { size: 16 }
-                                                            span { class: "wallet-nav-action-badge", "{selected_item_count}" }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            button {
-                                                r#type: "button",
-                                                class: "wallet-nav-chrome-btn",
-                                                aria_label: "Clear selection",
-                                                title: "Clear selection",
-                                                onclick: move |_| {
-                                                    selected_collectables.set(BTreeSet::new());
-                                                },
-                                                CloseIcon { size: 16 }
-                                            }
-                                        }
                                         collectables::CollectionViewToggle { view: collection_view }
                                     }
                                 } else if active_section == NavSection::Friends {
@@ -823,15 +783,18 @@ pub fn Dashboard(
                                                 }
                                             },
                                             NavChild::TickerCoins => rsx! {
-                                                side::WhatIsBsvPanel {
-                                                    active_coin,
-                                                    accepted_coins: accepted_now,
-                                                    bsv_sats: display_snap.balance.displayed_sats,
-                                                    held: display_snap.held_coins,
-                                                    fiat_code: cur_fiat,
-                                                    fx_rates: fx.clone(),
-                                                    toast,
-                                                    compact: false,
+                                                div { class: "nav-child-panel",
+                                                    side::TickerCoinSelectorPanel {
+                                                        current_coin: selected_coin,
+                                                        bsv_sats: display_snap.balance.displayed_sats,
+                                                        held: display_snap.held_coins,
+                                                        fiat_code: cur_fiat,
+                                                        fx_rates: fx.clone(),
+                                                        on_pick: move |coin| {
+                                                            active_coin.set(coin);
+                                                            nav_child.set(None);
+                                                        },
+                                                    }
                                                 }
                                             },
                                             NavChild::FiatCurrency => rsx! {
@@ -1015,6 +978,9 @@ pub fn Dashboard(
                                             "data-selected": if active_section == sec && has_crumbs_attr.is_none() { Some("") } else { None },
                                             "data-before-selected": if has_crumbs_attr.is_none() && NavSection::ALL.get(idx + 1) == Some(&active_section) { Some("") } else { None },
                                             onclick: move |_| {
+                                                if !selected_collectables.peek().is_empty() {
+                                                    selected_collectables.set(BTreeSet::new());
+                                                }
                                                 dock_spec.set(None);
                                                 nav_section.set(sec);
                                                 nav_child.set(None);

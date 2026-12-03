@@ -110,15 +110,16 @@ pub fn handle_brc100_request(
         "{:p}:{}:{}:{}:{}",
         services, owner.identity_key, owner.account_id, owner.generation, origin_host
     );
-    let persisted_app = services
-        .list_connected_apps()
-        .into_iter()
-        .find(|a| normalize_origin_host(&a.origin) == origin_host);
-    let connected = persisted_app.is_some()
-        || connection_grants()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&session_grant_key);
+    let has_session_grant = connection_grants()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&session_grant_key);
+    let mut persisted_app = if !has_session_grant || endpoint == "internalizeAction" {
+        services.find_connected_app_by_host(&origin_host)
+    } else {
+        None
+    };
+    let connected = has_session_grant || persisted_app.is_some();
     if endpoint == "isAuthenticated" {
         return json_reply(200, json!({ "authenticated": connected }));
     }
@@ -155,7 +156,8 @@ pub fn handle_brc100_request(
                 accept_incoming_funds: Some(true),
                 expires_at: grant_expiry_ms(duration, now),
             };
-            let _ = services.save_connected_app(record);
+            let _ = services.save_connected_app(record.clone());
+            persisted_app = Some(record);
             connection_grants()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -166,10 +168,8 @@ pub fn handle_brc100_request(
         return refusal_reply;
     }
     let auto_accept_receive = endpoint == "internalizeAction"
-        && services
-            .list_connected_apps()
-            .into_iter()
-            .find(|a| normalize_origin_host(&a.origin) == origin_host)
+        && persisted_app
+            .as_ref()
             .and_then(|a| a.accept_incoming_funds)
             .unwrap_or(true);
     if sensitive_method(endpoint) && !auto_accept_receive {
@@ -290,8 +290,10 @@ fn request_origin(headers: &HashMap<String, String>) -> Option<String> {
 fn sensitive_method(method: &str) -> bool {
     // Only explicitly connected reads are silent. New methods fail closed.
     !matches!(method, "waitForAuthentication" | "getPublicKey" | "getBalance"
-        | "listActions" | "listBntAssets" | "verifyHmac" | "verifySignature" | "listCertificates"
-        | "discoverByIdentityKey" | "discoverByAttributes")
+        | "listActions" | "listBntAssets" | "listCountersignedAssets" | "verifyHmac" | "verifySignature" | "listCertificates"
+        | "discoverByIdentityKey" | "discoverByAttributes"
+        | "verifyMarketListingProvenance" | "getMarketListingStatus"
+        | "markMarketListingPublished" | "markMarketListingPublishFailed")
 }
 
 /// Refusals that must fail immediately before prompting the user for action consent.
@@ -342,6 +344,11 @@ fn pre_dispatch_refusal(
                 return Some(refusal.to_reply());
             }
         }
+        "issueCountersignedAsset" => {
+            if let Err(refusal) = crate::bnt_native::validate_issue_countersigned_args(body, identity_key) {
+                return Some(refusal.to_reply());
+            }
+        }
         "mintBntAsset" => {
             if let Err(refusal) = crate::bnt_native::preflight_mint_bnt(services, summary, body) {
                 return Some(refusal.to_reply());
@@ -350,6 +357,30 @@ fn pre_dispatch_refusal(
         "transferBntAsset" => {
             if let Err(refusal) = crate::bnt_native::preflight_transfer_bnt(services, summary, body) {
                 return Some(refusal.to_reply());
+            }
+        }
+        "transferCountersignedAsset" => {
+            if let Err(refusal) = crate::bnt_native::preflight_transfer_countersigned(services, summary, body) {
+                return Some(refusal.to_reply());
+            }
+        }
+        "retireCountersignedAsset" => {
+            if let Err(refusal) = crate::bnt_native::preflight_retire_countersigned(services, summary, body) {
+                return Some(refusal.to_reply());
+            }
+        }
+        "createMarketListingAdvert" => {
+            if let Err(reply) = crate::market_native::preflight_create_market_listing_advert(services, summary, origin, body) {
+                return Some(reply);
+            }
+        }
+        "createMarketPurchaseIntent"
+        | "verifyMarketListingProvenance"
+        | "getMarketListingStatus"
+        | "markMarketListingPublished"
+        | "markMarketListingPublishFailed" => {
+            if let Err(reply) = crate::market_native::preflight_market_origin_only(services, origin) {
+                return Some(reply);
             }
         }
         "purchaseMarketListing" => {
@@ -670,35 +701,142 @@ fn dispatch_brc100_request(
             }
         }
         "listOutputs" => {
-            let basket = body
+            let raw_basket = body
                 .get("basket")
                 .and_then(Value::as_str)
-                .unwrap_or("1sat")
-                .to_string();
+                .unwrap_or("1sat");
+            let storage_basket = resolve_brc100_storage_basket(raw_basket);
+            let include_scripts = matches!(
+                body.get("include").and_then(Value::as_str),
+                Some("locking scripts" | "entire transactions")
+            );
+            let include_tags = body
+                .get("includeTags")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let include_custom_instructions = body
+                .get("includeCustomInstructions")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let filter_tags: Vec<String> = body
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let tag_query_any = body
+                .get("tagQueryMode")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.eq_ignore_ascii_case("any"));
+            let offset = body.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let limit = body
                 .get("limit")
                 .and_then(Value::as_u64)
                 .unwrap_or(50)
-                .min(100) as usize;
-            match services
+                .clamp(1, 10_000) as usize;
+
+            let relinq_key = format!("handcash.brc100.relinquished.{}", summary.identity_key);
+            let relinquished: std::collections::HashSet<String> = services
+                .durable
+                .get(&relinq_key)
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| s.trim().to_ascii_lowercase().replace('_', "."))
+                .collect();
+
+            let mut rows_out: Vec<Value> = Vec::new();
+            let mut seen_outpoints: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+            let utxos = match services
                 .engine
                 .runtime_handle()
-                .block_on(services.engine.read_items_page(
+                .block_on(services.engine.list_utxos_by_basket(
                     &summary.account_id,
                     summary.generation,
-                    basket,
-                    None,
-                    limit,
+                    storage_basket.clone(),
                 )) {
-                Ok(page) => json_reply(
-                    200,
-                    json!({
-                        "totalOutputs": page.total,
-                        "outputs": page.items,
-                    }),
-                ),
-                Err(e) => err_reply(500, "ENGINE_ERROR", &e.to_string()),
+                Ok(u) => u,
+                Err(e) => return err_reply(500, "ENGINE_ERROR", &e.to_string()),
+            };
+
+            for (utxo, script_bytes) in utxos {
+                let norm_op = utxo.outpoint.trim().to_ascii_lowercase().replace('_', ".");
+                if relinquished.contains(&norm_op) || !seen_outpoints.insert(norm_op) {
+                    continue;
+                }
+                let (tags, custom_instructions, output_description) =
+                    extract_utxo_brc100_meta(utxo.derivation_json.as_deref());
+                if !tags_match_query(&tags, &filter_tags, tag_query_any) {
+                    continue;
+                }
+                let mut obj = json!({
+                    "outpoint": utxo.outpoint,
+                    "satoshis": utxo.satoshis,
+                    "spendable": true,
+                });
+                if include_scripts {
+                    if let Some(script) = script_bytes {
+                        obj["lockingScript"] = Value::String(encode_hex(&script));
+                    }
+                }
+                if include_tags {
+                    obj["tags"] = json!(tags);
+                }
+                if include_custom_instructions {
+                    if let Some(ci) = custom_instructions {
+                        obj["customInstructions"] = Value::String(ci);
+                    }
+                }
+                if let Some(desc) = output_description {
+                    obj["outputDescription"] = Value::String(desc);
+                }
+                rows_out.push(obj);
             }
+
+            // Also include any unspent BNT/IPT ledger rows for BNT/IPT baskets not yet in SQLite.
+            if matches!(storage_basket.as_str(), "bntft" | "bntnft" | "iptft" | "iptnft") {
+                for bnt_row in crate::bnt_native::list_bnt_outputs_for_basket(services, &summary, &storage_basket) {
+                    let norm_op = bnt_row.outpoint.trim().to_ascii_lowercase().replace('_', ".");
+                    if relinquished.contains(&norm_op) || !seen_outpoints.insert(norm_op) {
+                        continue;
+                    }
+                    if !tags_match_query(&bnt_row.tags, &filter_tags, tag_query_any) {
+                        continue;
+                    }
+                    let mut obj = json!({
+                        "outpoint": bnt_row.outpoint,
+                        "satoshis": bnt_row.satoshis,
+                        "spendable": true,
+                    });
+                    if include_scripts {
+                        obj["lockingScript"] = Value::String(bnt_row.locking_script_hex);
+                    }
+                    if include_tags {
+                        obj["tags"] = json!(bnt_row.tags);
+                    }
+                    if include_custom_instructions {
+                        obj["customInstructions"] = Value::String(bnt_row.custom_instructions);
+                    }
+                    obj["outputDescription"] = Value::String(bnt_row.output_description);
+                    rows_out.push(obj);
+                }
+            }
+
+            let total_outputs = rows_out.len();
+            let page: Vec<Value> = rows_out.into_iter().skip(offset).take(limit).collect();
+            json_reply(
+                200,
+                json!({
+                    "totalOutputs": total_outputs,
+                    "outputs": page,
+                }),
+            )
         }
         "listActions" => {
             let limit = body
@@ -945,45 +1083,195 @@ fn dispatch_brc100_request(
             let Some(tx_bytes) = parse_bytes(&body, "tx") else {
                 return err_reply(400, "INVALID_PARAM", "tx (AtomicBEEF byte array) is required");
             };
-            match handcash_bitcoin::beef::Beef::from_bytes(&tx_bytes) {
-                Ok(beef) => {
-                    let txid = beef
-                        .atomic_txid
-                        .clone()
-                        .or_else(|| beef.txs.keys().next().cloned());
-                    let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
-                    let description = body
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("Incoming action")
-                        .to_string();
-                    let id = txid
-                        .as_deref()
-                        .map(|t| format!("internalize:{t}"))
-                        .unwrap_or_else(|| format!("internalize:{}", crate::state::now_ms()));
-                    services.record_app_activity(
-                        &summary,
-                        json!({
-                            "id": id,
-                            "kind": "earned",
-                            "method": "internalizeAction",
-                            "origin": origin,
-                            "txid": txid,
-                            "sats": 0,
-                            "status": "complete",
-                            "description": description,
-                            "at": crate::state::now_ms(),
-                        }),
-                    );
-                    json_reply(200, json!({
-                        "accepted": true,
-                        "txCount": beef.txs.len(),
-                    }))
+            let beef = match handcash_bitcoin::beef::Beef::from_bytes(&tx_bytes) {
+                Ok(b) => b,
+                Err(e) => return err_reply(400, "INVALID_BEEF", &format!("Invalid AtomicBEEF: {e}")),
+            };
+            let txid = beef
+                .atomic_txid
+                .clone()
+                .or_else(|| beef.txs.keys().next().cloned());
+            let subject_tx = txid
+                .as_deref()
+                .and_then(|id| beef.find_tx(id))
+                .or_else(|| beef.txs.keys().next().and_then(|id| beef.find_tx(id)));
+            let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
+            let description = body
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Incoming action")
+                .to_string();
+            let rt = services.engine.runtime_handle();
+            if let Some(ref tid) = txid {
+                let _ = rt.block_on(services.engine.upsert_tx_blob(
+                    &summary.account_id,
+                    summary.generation,
+                    tid.clone(),
+                    "beef".into(),
+                    tx_bytes.clone(),
+                ));
+                if let Some(tx) = subject_tx {
+                    if let Ok(raw) = tx.to_bytes() {
+                        let _ = rt.block_on(services.engine.upsert_tx_blob(
+                            &summary.account_id,
+                            summary.generation,
+                            tid.clone(),
+                            "raw_tx".into(),
+                            raw,
+                        ));
+                    }
                 }
-                Err(e) => err_reply(400, "INVALID_BEEF", &format!("Invalid AtomicBEEF: {e}")),
             }
+
+            let mut credited_sats: u64 = 0;
+            let mut internalized_item_count: usize = 0;
+            if let (Some(ref tid), Some(tx), Some(outputs_arr)) = (
+                &txid,
+                subject_tx,
+                body.get("outputs").and_then(Value::as_array),
+            ) {
+                for spec in outputs_arr {
+                    let Some(vout) = spec.get("outputIndex").and_then(Value::as_u64).map(|v| v as u32) else {
+                        continue;
+                    };
+                    let Some(tx_out) = tx.outputs.get(vout as usize) else {
+                        continue;
+                    };
+                    let protocol = spec
+                        .get("protocol")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if protocol == "wallet payment" {
+                        let rem = spec.get("paymentRemittance");
+                        let prefix = rem.and_then(|r| r.get("derivationPrefix")).and_then(Value::as_str).unwrap_or_default();
+                        let suffix = rem.and_then(|r| r.get("derivationSuffix")).and_then(Value::as_str).unwrap_or_default();
+                        let sender = rem.and_then(|r| r.get("senderIdentityKey")).and_then(Value::as_str).unwrap_or_default();
+                        let deriv_json = json!({
+                            "protocol": "wallet payment",
+                            "derivationPrefix": prefix,
+                            "derivationSuffix": suffix,
+                            "senderIdentityKey": sender,
+                        })
+                        .to_string();
+                        let utxo = handcash_storage::UtxoRecord {
+                            outpoint: format!("{tid}.{vout}"),
+                            txid: tid.clone(),
+                            vout,
+                            satoshis: tx_out.satoshis,
+                            basket: "default".into(),
+                            state: handcash_storage::UtxoState::Spendable,
+                            is_change: true,
+                            derivation_json: Some(deriv_json),
+                            script_blob_hash: None,
+                            spent_by_txid: None,
+                        };
+                        if rt
+                            .block_on(services.engine.upsert_utxo_with_script(
+                                &summary.account_id,
+                                summary.generation,
+                                utxo,
+                                Some(tx_out.locking_script.clone()),
+                            ))
+                            .is_ok()
+                        {
+                            credited_sats = credited_sats.saturating_add(tx_out.satoshis);
+                        }
+                    } else if protocol == "basket insertion" {
+                        let rem = spec.get("insertionRemittance");
+                        let raw_basket = rem
+                            .and_then(|r| r.get("basket"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("1sat");
+                        let basket = resolve_brc100_storage_basket(raw_basket);
+                        let tags: Vec<String> = rem
+                            .and_then(|r| r.get("tags"))
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(|v| v.as_str().map(ToString::to_string)).collect())
+                            .unwrap_or_default();
+                        let custom_instructions = rem
+                            .and_then(|r| r.get("customInstructions"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let deriv_json = build_brc100_utxo_meta_json(
+                            custom_instructions.as_deref(),
+                            &tags,
+                            Some(description.as_str()),
+                        );
+                        let utxo = handcash_storage::UtxoRecord {
+                            outpoint: format!("{tid}.{vout}"),
+                            txid: tid.clone(),
+                            vout,
+                            satoshis: tx_out.satoshis,
+                            basket: basket.clone(),
+                            state: handcash_storage::UtxoState::Spendable,
+                            is_change: false,
+                            derivation_json: Some(deriv_json),
+                            script_blob_hash: None,
+                            spent_by_txid: None,
+                        };
+                        let _ = rt.block_on(services.engine.upsert_utxo_with_script(
+                            &summary.account_id,
+                            summary.generation,
+                            utxo,
+                            Some(tx_out.locking_script.clone()),
+                        ));
+                        if basket == "1sat" || handcash_bitcoin::ord::has_ord_envelope(&tx_out.locking_script) {
+                            persist_and_record_item_output(
+                                services,
+                                &summary,
+                                tid,
+                                vout,
+                                &basket,
+                                &tx_out.locking_script,
+                                &tags,
+                                Some(description.as_str()),
+                                origin.as_deref(),
+                                "receive-collectable",
+                            );
+                            internalized_item_count += 1;
+                        }
+                    }
+                }
+            }
+
+            if credited_sats > 0 {
+                if let Ok(bal) = rt.block_on(
+                    services
+                        .engine
+                        .read_balance(&summary.account_id, summary.generation),
+                ) {
+                    services.persist_last_trusted_balance(&summary, bal.displayed_sats);
+                }
+            }
+            if credited_sats > 0 || internalized_item_count == 0 {
+                let id = txid
+                    .as_deref()
+                    .map(|t| format!("internalize:{t}"))
+                    .unwrap_or_else(|| format!("internalize:{}", crate::state::now_ms()));
+                services.record_app_activity(
+                    &summary,
+                    json!({
+                        "id": id,
+                        "kind": "earned",
+                        "method": "internalizeAction",
+                        "origin": origin,
+                        "txid": txid,
+                        "sats": credited_sats as i64,
+                        "status": "complete",
+                        "description": description,
+                        "at": crate::state::now_ms(),
+                    }),
+                );
+            } else {
+                services.notify_snapshot_changed();
+            }
+            json_reply(200, json!({
+                "accepted": true,
+                "txCount": beef.txs.len(),
+            }))
         }
         "createAction" => {
             let no_send = body
@@ -996,7 +1284,7 @@ fn dispatch_brc100_request(
                 .and_then(|o| o.get("signAndProcess"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let outputs = match parse_brc100_outputs(&body) {
+            let parsed_outputs = match parse_brc100_outputs(&body) {
                 Ok(v) => v,
                 Err(reply) => return reply,
             };
@@ -1012,30 +1300,28 @@ fn dispatch_brc100_request(
                 format!("act:{}:{}", summary.identity_key, crate::state::now_ms()).as_bytes(),
             )[..16]);
             if sign_and_process {
-                if outputs.is_empty() {
+                if parsed_outputs.is_empty() {
                     return err_reply(
                         400,
                         "INVALID_PARAM",
                         "createAction requires at least one output when signAndProcess is true.",
                     );
                 }
-                let res = services
-                    .engine
-                    .runtime_handle()
-                    .block_on(services.create_brc100_action_async(
-                        outputs.clone(),
-                        description.clone(),
-                        origin.clone(),
-                        !no_send,
-                    ));
-                match res {
+                match execute_brc100_outputs(
+                    services,
+                    &summary,
+                    &parsed_outputs,
+                    &description,
+                    origin.clone(),
+                    !no_send,
+                ) {
                     Ok(sent) => {
                         let mut pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
                         pending.insert(
                             reference,
                             PendingActionState {
                                 signed: true,
-                                outputs,
+                                outputs: parsed_outputs,
                                 description,
                                 origin,
                                 no_send,
@@ -1055,7 +1341,7 @@ fn dispatch_brc100_request(
                     reference.clone(),
                     PendingActionState {
                         signed: false,
-                        outputs,
+                        outputs: parsed_outputs,
                         description,
                         origin,
                         no_send,
@@ -1094,16 +1380,14 @@ fn dispatch_brc100_request(
                     "txid": encode_hex(&handcash_primitives::encoding::sha256(reference.as_bytes())),
                 }));
             }
-            let res = services
-                .engine
-                .runtime_handle()
-                .block_on(services.create_brc100_action_async(
-                    outputs,
-                    description,
-                    origin,
-                    !no_send,
-                ));
-            match res {
+            match execute_brc100_outputs(
+                services,
+                &summary,
+                &outputs,
+                &description,
+                origin,
+                !no_send,
+            ) {
                 Ok(sent) => {
                     let mut pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(entry) = pending.get_mut(reference) {
@@ -1134,6 +1418,10 @@ fn dispatch_brc100_request(
             let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
             crate::bnt_native::issue_bnt_asset(services, &summary, &deriver, &body, origin)
         }
+        "issueCountersignedAsset" => {
+            let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
+            crate::bnt_native::issue_countersigned_asset(services, &summary, &deriver, &body, origin)
+        }
         "mintBntAsset" => {
             let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
             crate::bnt_native::mint_bnt_asset(services, &summary, &deriver, &body, origin)
@@ -1142,7 +1430,22 @@ fn dispatch_brc100_request(
             let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
             crate::bnt_native::transfer_bnt_asset(services, &summary, &deriver, &body, origin)
         }
+        "transferCountersignedAsset" => {
+            let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
+            crate::bnt_native::transfer_countersigned_asset(services, &summary, &deriver, &body, origin)
+        }
+        "retireCountersignedAsset" => {
+            let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
+            crate::bnt_native::retire_countersigned_asset(services, &summary, &deriver, &body, origin)
+        }
         "listBntAssets" => crate::bnt_native::list_bnt_assets(services, &summary),
+        "listCountersignedAssets" => crate::bnt_native::list_countersigned_assets(services, &summary),
+        "createMarketListingAdvert" => crate::market_native::create_market_listing_advert(services, &summary, &deriver, &body),
+        "createMarketPurchaseIntent" => crate::market_native::create_market_purchase_intent_endpoint(&summary, &deriver, &body),
+        "verifyMarketListingProvenance" => crate::market_native::verify_market_listing_provenance(&body),
+        "getMarketListingStatus" => crate::market_native::get_market_listing_status(&body),
+        "markMarketListingPublished" => crate::market_native::mark_market_listing_published(&body),
+        "markMarketListingPublishFailed" => crate::market_native::mark_market_listing_publish_failed(&body),
         "purchaseMarketListing" => crate::market_native::purchase_market_listing(services, &summary, &deriver, &body),
         other => err_reply(
             404,
@@ -1152,7 +1455,306 @@ fn dispatch_brc100_request(
     }
 }
 
-fn parse_brc100_outputs(body: &Value) -> Result<Vec<handcash_engine::SendOutputSpec>, BridgeReply> {
+#[derive(Clone)]
+struct ParsedBrc100Output {
+    spec: handcash_engine::SendOutputSpec,
+    basket: Option<String>,
+    tags: Vec<String>,
+    custom_instructions: Option<String>,
+    output_description: Option<String>,
+}
+
+fn resolve_brc100_storage_basket(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("p ") {
+        let scheme = rest.split_whitespace().next().unwrap_or("");
+        if matches!(scheme, "1sat" | "bntft" | "bntnft" | "iptft" | "iptnft" | "bsv21") {
+            return scheme.to_string();
+        }
+    }
+    if matches!(lower.as_str(), "1sat" | "bntft" | "bntnft" | "iptft" | "iptnft" | "bsv21") {
+        return lower;
+    }
+    trimmed.to_string()
+}
+
+fn build_brc100_utxo_meta_json(
+    custom_instructions: Option<&str>,
+    tags: &[String],
+    output_description: Option<&str>,
+) -> String {
+    let mut obj = custom_instructions
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    if !tags.is_empty() {
+        obj.insert("tags".into(), json!(tags));
+    }
+    if let Some(ci) = custom_instructions {
+        if !ci.is_empty() {
+            obj.insert("customInstructions".into(), Value::String(ci.to_string()));
+        }
+    }
+    if let Some(desc) = output_description {
+        let d = desc.trim();
+        if !d.is_empty() {
+            obj.insert("outputDescription".into(), Value::String(d.to_string()));
+        }
+    }
+    Value::Object(obj).to_string()
+}
+
+fn extract_utxo_brc100_meta(
+    derivation_json: Option<&str>,
+) -> (Vec<String>, Option<String>, Option<String>) {
+    let Some(raw) = derivation_json else {
+        return (Vec::new(), None, None);
+    };
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return (Vec::new(), Some(raw.to_string()), None);
+    };
+    let Some(obj) = val.as_object() else {
+        return (Vec::new(), Some(raw.to_string()), None);
+    };
+    let tags = obj
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(ToString::to_string)).collect())
+        .unwrap_or_default();
+    let ci = obj
+        .get("customInstructions")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .or_else(|| Some(raw.to_string()));
+    let desc = obj
+        .get("outputDescription")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    (tags, ci, desc)
+}
+
+fn tags_match_query(row_tags: &[String], query_tags: &[String], any_mode: bool) -> bool {
+    if query_tags.is_empty() {
+        return true;
+    }
+    let lower_row: Vec<String> = row_tags.iter().map(|t| t.trim().to_ascii_lowercase()).collect();
+    if any_mode {
+        query_tags.iter().any(|q| lower_row.iter().any(|r| r == q))
+    } else {
+        query_tags.iter().all(|q| lower_row.iter().any(|r| r == q))
+    }
+}
+
+fn extract_item_name_from_ord(
+    ord: Option<&handcash_bitcoin::ord::OrdEnvelope>,
+    tags: &[String],
+    output_description: Option<&str>,
+) -> String {
+    if let Some(env) = ord {
+        if let Some(name) = env.map_fields.get("name").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            return name.to_string();
+        }
+        if let Some(sub) = env.map_fields.get("subTypeData") {
+            if let Ok(v) = serde_json::from_str::<Value>(sub) {
+                if let Some(name) = v.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    return name.to_string();
+                }
+            }
+        }
+    }
+    for tag in tags {
+        if let Some(rest) = tag.strip_prefix("name:") {
+            let n = rest.trim();
+            if !n.is_empty() {
+                return n.to_string();
+            }
+        }
+    }
+    if let Some(desc) = output_description.map(str::trim).filter(|s| !s.is_empty()) {
+        return desc.to_string();
+    }
+    "Collectable".to_string()
+}
+
+fn persist_and_record_item_output(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+    txid: &str,
+    vout: u32,
+    basket: &str,
+    locking_script: &[u8],
+    tags: &[String],
+    output_description: Option<&str>,
+    origin: Option<&str>,
+    method: &str,
+) {
+    let ord = handcash_bitcoin::ord::parse_ord_envelope(locking_script);
+    let name = extract_item_name_from_ord(ord.as_ref(), tags, output_description);
+    let mime = ord
+        .as_ref()
+        .map(|e| e.content_type.clone())
+        .unwrap_or_default();
+    let art_bytes = ord
+        .as_ref()
+        .filter(|e| e.content_type.to_ascii_lowercase().starts_with("image/") && !e.body.is_empty())
+        .map(|e| e.body.clone());
+    let item_origin = format!("{txid}_{vout}");
+    let outpoint = format!("{txid}.{vout}");
+    let now = crate::state::now_ms();
+    let item_row = handcash_storage::ItemCardRow {
+        outpoint: outpoint.clone(),
+        origin_outpoint: item_origin.clone(),
+        basket: basket.to_string(),
+        authenticity_status: if method == "mint-collectable" {
+            "proven_brc150".to_string()
+        } else {
+            "unproven".to_string()
+        },
+        authenticity_reason: None,
+        verified_at_ms: if method == "mint-collectable" {
+            Some(now as u64)
+        } else {
+            None
+        },
+        issuer_key: Some(summary.identity_key.clone()),
+        name: name.clone(),
+        mime: mime.clone(),
+        art_blob_hash: None,
+        sort_key: now,
+    };
+    let _ = services
+        .engine
+        .runtime_handle()
+        .block_on(services.engine.upsert_item_with_art(
+            &summary.account_id,
+            summary.generation,
+            item_row,
+            art_bytes.clone(),
+        ));
+    let image_url = art_bytes.as_ref().and_then(|bytes| {
+        if bytes.len() <= 256 * 1024 && !mime.is_empty() {
+            use base64::Engine as _;
+            Some(format!(
+                "data:{mime};base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            ))
+        } else {
+            None
+        }
+    });
+    let mut item_payload = json!({
+        "name": name,
+        "origin": item_origin,
+        "outpoint": outpoint,
+        "verified": method == "mint-collectable",
+    });
+    if let Some(app_name) = ord
+        .as_ref()
+        .and_then(|e| e.map_fields.get("app"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        item_payload["app"] = Value::String(app_name.to_string());
+    }
+    if let Some(url) = image_url {
+        item_payload["imageUrl"] = Value::String(url);
+    }
+    let verb = if method == "mint-collectable" { "Minted" } else { "Received" };
+    services.record_app_activity(
+        summary,
+        json!({
+            "id": format!("{method}:{txid}:{vout}"),
+            "kind": "earned",
+            "method": method,
+            "origin": origin,
+            "txid": txid,
+            "sats": 1,
+            "status": "complete",
+            "description": format!("{verb} {name}"),
+            "at": now,
+            "item": item_payload,
+        }),
+    );
+}
+
+fn execute_brc100_outputs(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+    parsed_outputs: &[ParsedBrc100Output],
+    description: &str,
+    origin: Option<String>,
+    broadcast: bool,
+) -> Result<handcash_engine::SendBsvResult, String> {
+    let specs: Vec<handcash_engine::SendOutputSpec> =
+        parsed_outputs.iter().map(|o| o.spec.clone()).collect();
+    let mut extra_new_outputs = Vec::new();
+    let mut item_output_indices: Vec<(u32, String)> = Vec::new();
+    for (idx, out) in parsed_outputs.iter().enumerate() {
+        let vout = idx as u32;
+        let is_ord = out.spec.satoshis == 1
+            && handcash_bitcoin::ord::has_ord_envelope(&out.spec.locking_script);
+        let resolved_basket = out
+            .basket
+            .as_deref()
+            .map(resolve_brc100_storage_basket)
+            .or_else(|| if is_ord { Some("1sat".to_string()) } else { None });
+        if let Some(basket) = resolved_basket {
+            let deriv_json = build_brc100_utxo_meta_json(
+                out.custom_instructions.as_deref(),
+                &out.tags,
+                out.output_description.as_deref().or(Some(description)),
+            );
+            extra_new_outputs.push(handcash_storage::NewOutputSpec {
+                vout,
+                satoshis: out.spec.satoshis,
+                basket: basket.clone(),
+                is_change: false,
+                derivation_json: Some(deriv_json),
+                script_bytes: Some(out.spec.locking_script.clone()),
+            });
+            if basket == "1sat" || is_ord {
+                item_output_indices.push((vout, basket));
+            }
+        }
+    }
+    let has_items = !item_output_indices.is_empty();
+    let mark_items_dirty = has_items || !extra_new_outputs.is_empty();
+    let sent = services
+        .engine
+        .runtime_handle()
+        .block_on(services.create_brc100_action_with_outputs_async(
+            specs,
+            extra_new_outputs,
+            description.to_string(),
+            origin.clone(),
+            broadcast,
+            mark_items_dirty,
+            !has_items,
+        ))?;
+    for (vout, basket) in item_output_indices {
+        if let Some(out) = parsed_outputs.get(vout as usize) {
+            persist_and_record_item_output(
+                services,
+                summary,
+                &sent.txid,
+                vout,
+                &basket,
+                &out.spec.locking_script,
+                &out.tags,
+                out.output_description.as_deref().or(Some(description)),
+                origin.as_deref(),
+                "mint-collectable",
+            );
+        }
+    }
+    if has_items {
+        services.notify_snapshot_changed();
+    }
+    Ok(sent)
+}
+
+fn parse_brc100_outputs(body: &Value) -> Result<Vec<ParsedBrc100Output>, BridgeReply> {
     let Some(raw) = body.get("outputs") else {
         return Ok(Vec::new());
     };
@@ -1190,9 +1792,36 @@ fn parse_brc100_outputs(body: &Value) -> Result<Vec<handcash_engine::SendOutputS
                     &format!("outputs[{idx}].satoshis must be a non-negative integer"),
                 )
             })?;
-        out.push(handcash_engine::SendOutputSpec {
-            locking_script,
-            satoshis,
+        let basket = item
+            .get("basket")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let tags = item
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(ToString::to_string)).collect())
+            .unwrap_or_default();
+        let custom_instructions = item
+            .get("customInstructions")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let output_description = item
+            .get("outputDescription")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        out.push(ParsedBrc100Output {
+            spec: handcash_engine::SendOutputSpec {
+                locking_script,
+                satoshis,
+            },
+            basket,
+            tags,
+            custom_instructions,
+            output_description,
         });
     }
     Ok(out)
@@ -1200,7 +1829,7 @@ fn parse_brc100_outputs(body: &Value) -> Result<Vec<handcash_engine::SendOutputS
 
 struct PendingActionState {
     signed: bool,
-    outputs: Vec<handcash_engine::SendOutputSpec>,
+    outputs: Vec<ParsedBrc100Output>,
     description: String,
     origin: Option<String>,
     no_send: bool,
@@ -1328,6 +1957,41 @@ pub fn resolve_pending_permission(id: u64, approved: bool) -> bool {
     delivered
 }
 
+/// Read-only summary of one pending BRC-100 permission request (no secrets).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPermissionSummary {
+    pub id: u64,
+    pub origin_host: String,
+    pub kind: &'static str,
+}
+
+/// Read-only snapshot of active + queued BRC-100 permission requests for diagnostics.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingPermissionsDiagnostics {
+    pub active: Option<PendingPermissionSummary>,
+    pub queued: Vec<PendingPermissionSummary>,
+}
+
+impl PendingPermissionsDiagnostics {
+    pub fn total_count(&self) -> usize {
+        usize::from(self.active.is_some()) + self.queued.len()
+    }
+}
+
+/// Inspect pending BRC-100 permission requests without mutating the queue or resolving any request.
+pub fn pending_permission_diagnostics() -> PendingPermissionsDiagnostics {
+    let state = permission_queue().lock().unwrap_or_else(|e| e.into_inner());
+    let to_summary = |q: &QueuedPrompt| PendingPermissionSummary {
+        id: q.id,
+        origin_host: q.origin_host.clone(),
+        kind: if q.is_action { "action" } else { "connect" },
+    };
+    PendingPermissionsDiagnostics {
+        active: state.current.as_ref().map(to_summary),
+        queued: state.queue.iter().map(to_summary).collect(),
+    }
+}
+
 /// Enqueue a synthetic permission prompt for interactive UI demos (no live HTTP waiter).
 pub fn enqueue_demo_permission(modal: PendingPermissionModal) {
     let (id, origin_host, is_action) = match &modal {
@@ -1363,10 +2027,15 @@ pub fn cancel_all_pending_permissions() {
 }
 
 pub fn set_pending_permission(modal: Option<PendingPermissionModal>) {
-    *PENDING_PERMISSION
+    let mut guard = PENDING_PERMISSION
         .get_or_init(|| std::sync::Mutex::new(None))
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = modal;
+        .unwrap_or_else(|e| e.into_inner());
+    if *guard == modal {
+        return;
+    }
+    *guard = modal;
+    drop(guard);
     permission_updates().send_modify(|revision| *revision += 1);
 }
 
@@ -1435,14 +2104,21 @@ fn build_prompt_view(
         .unwrap_or(true);
     let signing_required = match method {
         "createAction" => !no_send && sign_and_process,
-        "signAction" | "issueBntAsset" | "mintBntAsset" | "transferBntAsset" | "purchaseMarketListing" => true,
+        "signAction"
+        | "issueBntAsset"
+        | "issueCountersignedAsset"
+        | "mintBntAsset"
+        | "transferBntAsset"
+        | "transferCountersignedAsset"
+        | "retireCountersignedAsset"
+        | "purchaseMarketListing" => true,
         _ => false,
     };
     let title = match method {
         "createAction" => if total_sats > 0 { "Pay app" } else { "Create transaction" }.into(),
         "signAction" => "Sign transaction".into(),
         "internalizeAction" => "Accept incoming funds".into(),
-        "issueBntAsset" => {
+        "issueBntAsset" | "issueCountersignedAsset" => {
             let kind = body.get("kind").and_then(Value::as_str).unwrap_or("token");
             if kind == "item" {
                 format!("Issue {}", body.get("name").and_then(Value::as_str).unwrap_or("item"))
@@ -1456,10 +2132,13 @@ fn build_prompt_view(
             let amt = body.get("amount").and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_u64().map(|n| n.to_string()))).unwrap_or_else(|| "?".into());
             format!("Mint {amt} units")
         }
-        "transferBntAsset" => {
+        "transferBntAsset" | "transferCountersignedAsset" => {
             let amt = body.get("amount").and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_u64().map(|n| n.to_string()))).unwrap_or_else(|| "1".into());
             format!("Send {amt} units")
         }
+        "retireCountersignedAsset" => "Retire IPT asset".into(),
+        "createMarketListingAdvert" => "List collectable".into(),
+        "createMarketPurchaseIntent" => "Sign purchase intent".into(),
         "purchaseMarketListing" => {
             let name = body
                 .get("listing")
@@ -1500,8 +2179,10 @@ fn build_prompt_view(
             details.push(format!("Outputs: {}", outs.len()));
         }
     }
-    let market_price_sats = if method == "purchaseMarketListing" {
+    let market_price_sats = if method == "purchaseMarketListing" || method == "createMarketPurchaseIntent" {
         body.get("listing").and_then(|l| l.get("priceSats")).and_then(Value::as_u64).unwrap_or(0)
+    } else if method == "createMarketListingAdvert" {
+        body.get("priceSats").and_then(Value::as_u64).unwrap_or(0)
     } else {
         0
     };
@@ -1511,7 +2192,13 @@ fn build_prompt_view(
     } else {
         None
     };
-    let (item_outpoint, item_name, item_image_url, preview_kind) = if method == "purchaseMarketListing" {
+    let (item_outpoint, item_name, item_image_url, preview_kind) = if method == "createMarketListingAdvert" {
+        let op = body
+            .get("outpoint")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase().replace('_', "."));
+        (op, Some("Collectable".into()), None, Some("collectable".into()))
+    } else if method == "purchaseMarketListing" {
         let listing = body.get("listing");
         let prov = body.get("provenance");
         let op = listing
@@ -1567,21 +2254,21 @@ fn request_consent(
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let origin_host = normalize_origin_host(origin);
     let (tx, rx) = std::sync::mpsc::channel();
-    let id = {
+    let (id, became_active) = {
         let mut state = permission_queue().lock().unwrap_or_else(|e| e.into_inner());
         // Coalesce concurrent connect prompts for the same origin (1:1 with TS permissions.ts).
         if !action {
             if let Some(cur) = state.current.as_mut() {
                 if !cur.is_action && cur.origin_host == origin_host {
                     cur.waiters.push(tx);
-                    cur.id
+                    (cur.id, false)
                 } else if let Some(queued) = state
                     .queue
                     .iter_mut()
                     .find(|q| !q.is_action && q.origin_host == origin_host)
                 {
                     queued.waiters.push(tx);
-                    queued.id
+                    (queued.id, false)
                 } else {
                     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                     let view = build_prompt_view(id, origin, method, body, false);
@@ -1593,7 +2280,7 @@ fn request_consent(
                         waiters: vec![tx],
                     });
                     pump_permission_queue_locked(&mut state);
-                    id
+                    (id, false)
                 }
             } else {
                 let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -1606,9 +2293,10 @@ fn request_consent(
                     waiters: vec![tx],
                 });
                 pump_permission_queue_locked(&mut state);
-                id
+                (id, true)
             }
         } else {
+            let was_idle = state.current.is_none();
             let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
             let view = build_prompt_view(id, origin, method, body, true);
             state.queue.push_back(QueuedPrompt {
@@ -1619,10 +2307,13 @@ fn request_consent(
                 waiters: vec![tx],
             });
             pump_permission_queue_locked(&mut state);
-            id
+            (id, was_idle)
         }
     };
-    services.brc100.set_prompt_open(true);
+    if became_active {
+        services.brc100.set_prompt_open(true);
+        crate::platform::focus_app_window();
+    }
     let outcome = rx
         .recv_timeout(std::time::Duration::from_secs(120))
         .unwrap_or(ConsentOutcome {
@@ -1671,6 +2362,137 @@ mod brc100_extended_tests {
             assert!(sensitive_method(method), "{method}");
         }
         assert!(!sensitive_method("verifySignature"));
+    }
+
+    #[test]
+    fn brc100_prompt_raises_and_focuses_window() {
+        let _perm_lock = lock_pending_permissions_for_test();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-focus-{nanos}"));
+        let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        svc.create_vault("focususer", "password1234", "main").unwrap();
+
+        let focus_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let focus_calls_hook = Arc::clone(&focus_calls);
+        crate::platform::set_focus_window_hook(Some(Arc::new(move || {
+            focus_calls_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })));
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                crate::platform::set_focus_window_hook(None);
+            }
+        }
+        let _hook_guard = HookGuard;
+
+        let s = Arc::clone(&svc);
+        let worker = std::thread::spawn(move || {
+            request_consent(&s, "https://focus.example", "encrypt", &json!({}), true)
+        });
+        let view = loop {
+            if let Some(PendingPermissionModal::Action(view)) = current_pending_permission() {
+                break view;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while focus_calls.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            focus_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "incoming BRC-100 consent prompt must call focus_app_window"
+        );
+        assert!(resolve_pending_permission(view.id, false));
+        assert!(!worker.join().unwrap().approved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queued_and_coalesced_prompts_do_not_spam_focus_or_permission_updates() {
+        let _perm_lock = lock_pending_permissions_for_test();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-dedup-{nanos}"));
+        let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        svc.create_vault("dedupuser", "password1234", "main").unwrap();
+
+        let focus_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let focus_calls_hook = Arc::clone(&focus_calls);
+        crate::platform::set_focus_window_hook(Some(Arc::new(move || {
+            focus_calls_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })));
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                crate::platform::set_focus_window_hook(None);
+            }
+        }
+        let _hook_guard = HookGuard;
+
+        let s1 = Arc::clone(&svc);
+        let w1 = std::thread::spawn(move || {
+            request_consent(&s1, "https://burst.example", "waitForAuthentication", &json!({}), false)
+        });
+        let view1 = loop {
+            if let Some(PendingPermissionModal::Connect(v)) = current_pending_permission() {
+                break v;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while focus_calls.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(focus_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let mut perm_rx = subscribe_permissions();
+        let rev_before = *perm_rx.borrow_and_update();
+
+        // Coalesced same-origin connect + queued different-origin action must not re-focus or dirty UI.
+        let s2 = Arc::clone(&svc);
+        let w2 = std::thread::spawn(move || {
+            request_consent(&s2, "https://burst.example", "waitForAuthentication", &json!({}), false)
+        });
+        let s3 = Arc::clone(&svc);
+        let w3 = std::thread::spawn(move || {
+            request_consent(&s3, "https://queued.example", "encrypt", &json!({}), true)
+        });
+        let q_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while pending_permission_diagnostics().queued.is_empty()
+            && std::time::Instant::now() < q_deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(
+            focus_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "coalesced/queued BRC-100 prompts must not re-focus window"
+        );
+        assert_eq!(
+            *perm_rx.borrow(),
+            rev_before,
+            "coalesced/queued BRC-100 prompts must not bump permission watch revision"
+        );
+
+        assert!(resolve_pending_permission(view1.id, false));
+        assert!(!w1.join().unwrap().approved);
+        assert!(!w2.join().unwrap().approved);
+
+        let view3 = loop {
+            if let Some(PendingPermissionModal::Action(v)) = current_pending_permission() {
+                break v;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(*perm_rx.borrow() > rev_before);
+        assert!(resolve_pending_permission(view3.id, false));
+        assert!(!w3.join().unwrap().approved);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2474,6 +3296,508 @@ mod brc100_extended_tests {
         assert_eq!(invalid.status, 400);
         assert!(invalid.body.contains("INVALID_MARKET_PRICE"));
         assert!(!invalid.body.contains("UNKNOWN_METHOD"));
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brc100_list_outputs_internalize_bnt_and_1sat_activity_parity() {
+        use handcash_bitcoin::beef::Beef;
+        use handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey;
+        use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
+        use handcash_engine::send::BRC29_PROTOCOL;
+        use handcash_primitives::keys::Counterparty;
+
+        assert_eq!(super::resolve_brc100_storage_basket("p 1sat all"), "1sat");
+        assert_eq!(super::resolve_brc100_storage_basket("p bntft all"), "bntft");
+        assert_eq!(super::resolve_brc100_storage_basket("p bntft token"), "bntft");
+        assert_eq!(super::resolve_brc100_storage_basket("p iptft all"), "iptft");
+        assert_eq!(super::resolve_brc100_storage_basket("p bntnft all"), "bntnft");
+        assert_eq!(super::resolve_brc100_storage_basket("p iptnft all"), "iptnft");
+
+        let dir = std::env::temp_dir().join(format!(
+            "hc-brc100-parity-{}-{}",
+            std::process::id(),
+            crate::state::now_ms()
+        ));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (summary, _) = svc
+            .create_vault("parity", "Strong-test-password-42!", "test")
+            .unwrap();
+        let deriver = svc.session.lock().unwrap().as_ref().unwrap().deriver.clone();
+        let _ = svc.save_connected_app(crate::state::ConnectedAppRecord {
+            origin: "https://brc-demo.example".into(),
+            name: "brc-demo.example".into(),
+            connected_at: crate::state::now_ms(),
+            accept_incoming_funds: Some(true),
+            expires_at: None,
+        });
+        let headers = HashMap::from([("origin".into(), "https://brc-demo.example".into())]);
+
+        // 1. internalizeAction (wallet payment) credits 980 sats into utxos + balance + activity.
+        let pay_pk = deriver
+            .derive_public_key(BRC29_PROTOCOL, "cHJl c3Vm", Counterparty::SelfParty, true)
+            .unwrap();
+        let pay_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "11".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01, 0x01],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 980,
+                locking_script: p2pkh_locking_script_from_pubkey(&pay_pk),
+            }],
+            lock_time: 0,
+        };
+        let pay_txid = pay_tx.txid_hex().unwrap();
+        let mut pay_beef = Beef::default();
+        pay_beef.merge_raw_tx(&pay_tx.to_bytes().unwrap()).unwrap();
+        let pay_atomic = pay_beef.to_atomic_bytes(&pay_txid).unwrap();
+
+        let int_reply = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/internalizeAction",
+            &headers,
+            &json!({
+                "tx": pay_atomic,
+                "description": "Bounce BRC-29",
+                "outputs": [{ "outputIndex": 0, "protocol": "wallet payment", "paymentRemittance": { "derivationPrefix": "cHJl", "derivationSuffix": "c3Vm", "senderIdentityKey": summary.identity_key } }]
+            }).to_string(),
+        );
+        assert_eq!(int_reply.status, 200, "body={}", int_reply.body);
+        let bal = svc
+            .engine
+            .runtime_handle()
+            .block_on(svc.engine.read_balance(&summary.account_id, summary.generation))
+            .unwrap();
+        assert_eq!(bal.displayed_sats, 980);
+
+        // 2. internalizeAction (basket insertion for 1sat) persists item and appears in listOutputs("p 1sat all").
+        let mut ord_script = p2pkh_locking_script_from_pubkey(&pay_pk);
+        ord_script.extend_from_slice(&[0x00, 0x63, 0x03, b'o', b'r', b'd', 0x51, 0x0d]);
+        ord_script.extend_from_slice(b"image/svg+xml");
+        ord_script.extend_from_slice(&[0x00, 0x05]);
+        ord_script.extend_from_slice(b"<svg>");
+        ord_script.push(0x68);
+        let item_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "22".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01, 0x01],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 1,
+                locking_script: ord_script,
+            }],
+            lock_time: 0,
+        };
+        let item_txid = item_tx.txid_hex().unwrap();
+        let mut item_beef = Beef::default();
+        item_beef.merge_raw_tx(&item_tx.to_bytes().unwrap()).unwrap();
+        let item_atomic = item_beef.to_atomic_bytes(&item_txid).unwrap();
+
+        let item_int = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/internalizeAction",
+            &headers,
+            &json!({
+                "tx": item_atomic,
+                "description": "Robot",
+                "outputs": [{ "outputIndex": 0, "protocol": "basket insertion", "insertionRemittance": { "basket": "1sat", "tags": ["name:Robot"], "customInstructions": "{\"name\":\"Robot\"}" } }]
+            }).to_string(),
+        );
+        assert_eq!(item_int.status, 200, "body={}", item_int.body);
+
+        let listed_items = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/listOutputs",
+            &headers,
+            &json!({ "basket": "p 1sat all", "include": "locking scripts", "includeTags": true, "includeCustomInstructions": true }).to_string(),
+        );
+        assert_eq!(listed_items.status, 200, "body={}", listed_items.body);
+        let items_json: Value = serde_json::from_str(&listed_items.body).unwrap();
+        assert_eq!(items_json["totalOutputs"], 1);
+        assert_eq!(items_json["outputs"][0]["outpoint"], format!("{item_txid}.0"));
+        assert_eq!(items_json["outputs"][0]["satoshis"], 1);
+        assert_eq!(items_json["outputs"][0]["spendable"], true);
+        assert!(items_json["outputs"][0]["lockingScript"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(items_json["outputs"][0]["tags"], json!(["name:Robot"]));
+
+        // 3. Seed a BNT deploy output into bntft and verify listOutputs("p bntft all") returns amt:1000 & sym:REF.
+        let bnt_txid = "33".repeat(32);
+        let asset_id = crate::bnt_native::bnt_asset_id(&bnt_txid, 0).unwrap();
+        let validated = crate::bnt_native::validate_issue_bnt_args(
+            &json!({ "kind": "token", "sym": "REF", "supply": "1000" }),
+            &summary.identity_key,
+        )
+        .unwrap();
+        let tags = crate::bnt_native::bnt_row_tags(&asset_id, &validated.fields, "deploy", 1000);
+        let ci = crate::bnt_native::bnt_row_custom_instructions(
+            Some(&asset_id),
+            &validated.fields,
+            "deploy",
+            1000,
+            "pre",
+            "suf",
+            &summary.identity_key,
+        );
+        let deriv = super::build_brc100_utxo_meta_json(Some(&ci), &tags, Some("BNT token deploy"));
+        svc.engine
+            .runtime_handle()
+            .block_on(svc.engine.upsert_utxo_with_script(
+                &summary.account_id,
+                summary.generation,
+                handcash_storage::UtxoRecord {
+                    outpoint: format!("{bnt_txid}.0"),
+                    txid: bnt_txid.clone(),
+                    vout: 0,
+                    satoshis: 1,
+                    basket: "bntft".into(),
+                    state: handcash_storage::UtxoState::Spendable,
+                    is_change: false,
+                    derivation_json: Some(deriv),
+                    script_blob_hash: None,
+                    spent_by_txid: None,
+                },
+                Some(vec![3, b'b', b'n', b't']),
+            ))
+            .unwrap();
+        let listed_bnt = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/listOutputs",
+            &headers,
+            &json!({
+                "basket": "p bntft token",
+                "tags": [format!("bntft:{asset_id}")],
+                "include": "locking scripts",
+                "includeTags": true,
+                "includeCustomInstructions": true
+            }).to_string(),
+        );
+        assert_eq!(listed_bnt.status, 200, "body={}", listed_bnt.body);
+        let bnt_json: Value = serde_json::from_str(&listed_bnt.body).unwrap();
+        assert_eq!(bnt_json["totalOutputs"], 1);
+        let out0 = &bnt_json["outputs"][0];
+        assert_eq!(out0["outpoint"], format!("{bnt_txid}.0"));
+        assert_eq!(out0["lockingScript"], "03626e74");
+        let out_tags = out0["tags"].as_array().unwrap();
+        assert!(out_tags.contains(&json!("amt:1000")));
+        assert!(out_tags.contains(&json!("sym:REF")));
+
+        // 4. Activity snapshot contains the internalized 980-sat receive and Robot item context.
+        let snap = svc.read_snapshot();
+        let pay_row = snap.activity.iter().find(|r| r.txid.as_deref() == Some(pay_txid.as_str())).unwrap();
+        assert_eq!(pay_row.direction, "in");
+        assert_eq!(pay_row.satoshis, 980);
+        let item_row = snap.activity.iter().find(|r| r.txid.as_deref() == Some(item_txid.as_str())).unwrap();
+        assert_eq!(item_row.direction, "in");
+        let item_meta = snap.activity_meta.get(&item_row.activity_id).unwrap();
+        assert!(item_meta.is_item);
+        assert_eq!(item_meta.item_name.as_deref(), Some("Robot"));
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brc100_countersigned_ipt_dispatch_and_token_activity_icon_image() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-brc100-ipt-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (summary, _) = svc
+            .create_vault("Alice", "Strong-test-password-42!", "test")
+            .unwrap();
+        let _ = svc.save_connected_app(crate::state::ConnectedAppRecord {
+            origin: "https://ref.handcash.io".into(),
+            name: "Reference App".into(),
+            connected_at: crate::state::now_ms(),
+            accept_incoming_funds: Some(true),
+            expires_at: None,
+        });
+        let mut headers = HashMap::new();
+        headers.insert("origin".into(), "https://ref.handcash.io".into());
+
+        // 1. Simplified IPT args (walletDemoApp.js shape) validate cleanly.
+        let valid_ipt = crate::bnt_native::validate_issue_countersigned_args(
+            &json!({
+                "kind": "token",
+                "sym": "IREF",
+                "supply": "1000",
+                "icon": { "mediaType": "image/jpeg", "base64": "/9j/4AAQ" },
+                "release": "self"
+            }),
+            &summary.identity_key,
+        )
+        .expect("valid IPT args");
+        assert_eq!(valid_ipt.fields.mode, crate::bnt_native::BntMode::Countersign);
+        assert_eq!(valid_ipt.supply, 1000);
+
+        // 2. Invalid issueCountersignedAsset fails with BNT_BAD_ASSET_ARGS (never UNKNOWN_METHOD).
+        let bad = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/issueCountersignedAsset",
+            &headers,
+            &json!({ "kind": "token", "supply": "10" }).to_string(),
+        );
+        assert_eq!(bad.status, 400, "body={}", bad.body);
+        assert!(bad.body.contains("BNT_BAD_ASSET_ARGS"), "body={}", bad.body);
+        assert!(!bad.body.contains("UNKNOWN_METHOD"));
+
+        // 3. listCountersignedAssets is a silent connected read returning 200 { assets: [] }.
+        let listed = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/listCountersignedAssets",
+            &headers,
+            "{}",
+        );
+        assert_eq!(listed.status, 200, "body={}", listed.body);
+        let listed_json: Value = serde_json::from_str(&listed.body).unwrap();
+        assert_eq!(listed_json["assets"], json!([]));
+
+        // 4. Activity token entry with a data: URL in item.icon resolves item_image directly.
+        let tok_tx = "44".repeat(32);
+        svc.record_app_activity(
+            &summary,
+            json!({
+                "id": format!("bnt-issue:{tok_tx}"),
+                "kind": "earned",
+                "method": "mint-token",
+                "origin": "https://ref.handcash.io",
+                "txid": tok_tx,
+                "sats": 0,
+                "status": "complete",
+                "description": "Issued 1000 REF",
+                "at": 1_700_000_000_000_i64,
+                "item": {
+                    "name": "REF",
+                    "symbol": "REF",
+                    "origin": "aa".repeat(20),
+                    "tokenId": "aa".repeat(20),
+                    "isToken": true,
+                    "amt": "1000",
+                    "dec": 0,
+                    "icon": "data:image/jpeg;base64,/9j/4AAQ"
+                }
+            }),
+        );
+        let snap = svc.read_snapshot();
+        let meta = snap
+            .activity_meta
+            .get(&format!("bnt-issue:{}", "44".repeat(32)))
+            .expect("bnt activity meta");
+        assert!(meta.is_token);
+        assert_eq!(
+            meta.item_image.as_deref(),
+            Some("data:image/jpeg;base64,/9j/4AAQ")
+        );
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brc100_market_list_verify_and_buy_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-brc100-market-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        use base64::Engine as _;
+        let svc = AppServices::open_in(dir.clone(), false).expect("open_in");
+        let (summary, _) = svc
+            .create_vault("Alice", "Strong-test-password-42!", "main")
+            .expect("create_vault");
+        let deriver = svc.session.lock().unwrap().as_ref().unwrap().deriver.clone();
+        let _ = svc.save_connected_app(crate::state::ConnectedAppRecord {
+            origin: "https://market.handcash.io".into(),
+            name: "HandCash Market".into(),
+            connected_at: crate::state::now_ms(),
+            accept_incoming_funds: Some(true),
+            expires_at: None,
+        });
+
+        // Seed 4 spendable funding UTXOs (covers listing + 2 buyer pads + purchase funding).
+        let root_pub = deriver.root_key().public_key_compressed().unwrap();
+        let p2pkh = handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey(&root_pub);
+        let funding_tx = handcash_bitcoin::tx::Transaction {
+            version: 1,
+            inputs: vec![handcash_bitcoin::tx::TxInput {
+                prev_txid: "11".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![
+                handcash_bitcoin::tx::TxOutput { satoshis: 50_000, locking_script: p2pkh.clone() },
+                handcash_bitcoin::tx::TxOutput { satoshis: 50_000, locking_script: p2pkh.clone() },
+                handcash_bitcoin::tx::TxOutput { satoshis: 50_000, locking_script: p2pkh.clone() },
+                handcash_bitcoin::tx::TxOutput { satoshis: 50_000, locking_script: p2pkh.clone() },
+            ],
+            lock_time: 0,
+        };
+        let funding_raw = funding_tx.to_bytes().unwrap();
+        let funding_txid = funding_tx.txid_hex().unwrap();
+        let funding_raw_b64 = base64::engine::general_purpose::STANDARD.encode(&funding_raw);
+        let brc38_doc = serde_json::json!({
+            "schema": "bsv-wallet-toolbox-storage-v1",
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [{
+                    "transactionId": 1,
+                    "txid": funding_txid,
+                    "status": "completed",
+                    "satoshis": 200_000,
+                    "description": "seed funding",
+                    "rawTx": funding_raw_b64,
+                }],
+                "outputs": (0..4).map(|vout| serde_json::json!({
+                    "outputId": vout + 1,
+                    "transactionId": 1,
+                    "txid": funding_txid,
+                    "vout": vout,
+                    "satoshis": 50_000,
+                    "basketId": 1,
+                    "spendable": true,
+                    "change": true,
+                })).collect::<Vec<_>>(),
+            }
+        });
+        svc.engine
+            .runtime_handle()
+            .block_on(svc.engine.import_brc38(
+                &summary.account_id,
+                summary.generation,
+                brc38_doc.to_string(),
+            ))
+            .expect("import funding");
+        svc.engine.record_holding_checked(crate::state::now_ms() as u64);
+
+        // Mint a 1Sat ordinal (OP_FALSE OP_IF "ord" ... OP_ENDIF || P2PKH) via createAction.
+        let mut ord_script = vec![0x00, 0x63, 3];
+        ord_script.extend_from_slice(b"ord");
+        ord_script.push(0x51);
+        ord_script.push(10);
+        ord_script.extend_from_slice(b"text/plain");
+        ord_script.push(0x00);
+        ord_script.push(5);
+        ord_script.extend_from_slice(b"robot");
+        ord_script.push(0x68);
+        ord_script.extend_from_slice(&p2pkh);
+
+        let mut headers = HashMap::new();
+        headers.insert("origin".into(), "https://market.handcash.io".into());
+
+        let mint_reply = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/createAction",
+            &headers,
+            &serde_json::json!({
+                "description": "Mint robot",
+                "outputs": [{
+                    "lockingScript": handcash_primitives::encoding::encode_hex(&ord_script),
+                    "satoshis": 1,
+                    "basket": "1sat",
+                    "outputDescription": "Robot #1",
+                }],
+                "options": { "noSend": true, "signAndProcess": true },
+            })
+            .to_string(),
+        );
+        assert_eq!(mint_reply.status, 200, "mint failed: {}", mint_reply.body);
+        let mint_val: Value = serde_json::from_str(&mint_reply.body).unwrap();
+        let mint_txid = mint_val["txid"].as_str().unwrap().to_string();
+        let item_outpoint = format!("{mint_txid}_0");
+
+        // Step 10: createMarketListingAdvert.
+        let list_reply = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/createMarketListingAdvert",
+            &headers,
+            &serde_json::json!({
+                "outpoint": item_outpoint,
+                "priceSats": 1_000,
+            })
+            .to_string(),
+        );
+        assert_eq!(list_reply.status, 200, "list failed: {}", list_reply.body);
+        let list_val: Value = serde_json::from_str(&list_reply.body).unwrap();
+        assert_eq!(list_val["listing"]["assetType"].as_str(), Some("ordinal"));
+        assert_eq!(list_val["listing"]["priceSats"].as_u64(), Some(1_000));
+        assert_eq!(list_val["listing"]["settlementUnlocks"]["layout"].as_str(), Some("ordinal-v2"));
+        assert_eq!(list_val["provenance"]["v"].as_u64(), Some(2));
+        assert!(crate::market_native::parse_market_offer(
+            list_val["token"]["lockingScript"].as_str().unwrap()
+        )
+        .is_ok());
+
+        // Verify provenance via verifyMarketListingProvenance.
+        let verify_reply = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/verifyMarketListingProvenance",
+            &headers,
+            &serde_json::json!({
+                "listing": list_val["listing"],
+                "provenance": list_val["provenance"],
+            })
+            .to_string(),
+        );
+        assert_eq!(verify_reply.status, 200, "verify failed: {}", verify_reply.body);
+        let verify_val: Value = serde_json::from_str(&verify_reply.body).unwrap();
+        assert_eq!(verify_val["verified"].as_bool(), Some(true), "verify body: {}", verify_reply.body);
+
+        // Step 11: createMarketPurchaseIntent + purchaseMarketListing.
+        let intent_reply = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/createMarketPurchaseIntent",
+            &headers,
+            &serde_json::json!({
+                "listing": list_val["listing"],
+                "provenance": list_val["provenance"],
+            })
+            .to_string(),
+        );
+        assert_eq!(intent_reply.status, 200, "intent failed: {}", intent_reply.body);
+        let intent_val: Value = serde_json::from_str(&intent_reply.body).unwrap();
+
+        let buy_reply = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/purchaseMarketListing",
+            &headers,
+            &serde_json::json!({
+                "listing": list_val["listing"],
+                "provenance": list_val["provenance"],
+                "intent": intent_val,
+            })
+            .to_string(),
+        );
+        assert_eq!(buy_reply.status, 200, "buy failed: {}", buy_reply.body);
+        let buy_val: Value = serde_json::from_str(&buy_reply.body).unwrap();
+        assert_eq!(buy_val["status"].as_str(), Some("broadcast"));
+        assert_eq!(buy_val["txid"].as_str().unwrap().len(), 64);
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);

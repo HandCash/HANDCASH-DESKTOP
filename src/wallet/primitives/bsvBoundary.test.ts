@@ -10,7 +10,7 @@ import { describe, expect, it } from 'vitest'
 // Not legal clearance: it only keeps the code boundary from drifting.
 
 const WALLET = join(__dirname, '..')
-const NON_BSV_DIRS = ['arcUsdc', 'bch', 'btc', 'coins', 'doge', 'ltc', 'primitives', 'swap']
+const NON_BSV_DIRS = ['arcUsdc', 'bch', 'btc', 'coins', 'doge', 'ltc', 'primitives', 'solana', 'swap']
 // Source files that are legitimately BSV (the BSV leg of a swap).
 const ALLOWED = new Set(['swap/legChains.ts'])
 const SDK_LICENSE: string = JSON.parse(

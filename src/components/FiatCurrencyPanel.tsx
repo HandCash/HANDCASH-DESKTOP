@@ -46,7 +46,7 @@ export function FiatCurrencyPanel() {
               onClick={() => pick(o.code)}
             >
               <span className="fiat-currency-option-flag" aria-hidden>
-                {o.flag}
+                <img className="fiat-flag-img" src={o.flagSrc} alt="" width={22} height={22} draggable={false} />
               </span>
               <span className="fiat-currency-option-copy">
                 <strong>{o.iso}</strong>

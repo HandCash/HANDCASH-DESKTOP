@@ -36,7 +36,6 @@ export function BrandLogo({
           skeletonRadius={8}
           skeletonClassName="brand-logo-skeleton"
         />
-        <span className="brand-beta">BETA</span>
       </span>
       {showWordmark && (
         <div className="brand-wordmark">

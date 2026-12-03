@@ -264,12 +264,23 @@ async fn scan_login_completes_ui_transition_after_phone_handshake() {
             .as_nanos()
     ));
     let services = AppServices::open_in(dir, false).unwrap();
+    services.brc100.set_device_peer_port(0);
+    assert!(
+        !services.brc100.is_device_peer_online(),
+        "LAN device-peer listener must be offline before scan-login starts"
+    );
     let dom = VirtualDom::new(HandCashApp);
     dom.provide_root_context(services.clone());
     let mut session = AeonNativeSession::from_virtual_dom(dom, 984., 652.);
 
     let signin = find_part(&session, "sign-in");
     click(&mut session, signin, 652.);
+    assert!(
+        services.brc100.is_device_peer_online(),
+        "LAN device-peer listener must bind on demand when scan-login opens"
+    );
+    let bound_peer_port = services.brc100.device_peer_bound_port();
+    assert!(bound_peer_port > 0);
     let qr_text = match services.scan_login.current_phase() {
         ScanLoginPhase::Scan { qr_text, .. } => qr_text,
         other => panic!("expected Scan phase after clicking Sign in, got {other:?}"),
@@ -338,6 +349,14 @@ async fn scan_login_completes_ui_transition_after_phone_handshake() {
     );
     assert_eq!(r_vault.status, 200, "vault reply: {}", r_vault.body);
     assert!(services.current_session_summary().is_some(), "vault must be installed");
+    assert!(
+        !services.brc100.is_device_peer_online(),
+        "LAN device-peer listener must shut down once scan-login vault install completes"
+    );
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", bound_peer_port)).is_err(),
+        "bound peer port {bound_peer_port} must be closed after scan-login ends"
+    );
 
     for _ in 0..20 {
         session.sync();
@@ -350,3 +369,74 @@ async fn scan_login_completes_ui_transition_after_phone_handshake() {
     }
     assert_step(&session, "protect");
 }
+
+#[tokio::test]
+async fn clipboard_paste_works_in_handcash_text_inputs() {
+    use std::sync::{Arc, Mutex};
+
+    let dir = std::env::temp_dir().join(format!(
+        "handcash-aeon-paste-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let services = AppServices::open_in(dir.clone(), false).unwrap();
+    let dom = VirtualDom::new(HandCashApp);
+    dom.provide_root_context(services);
+    let mut session = AeonNativeSession::from_virtual_dom(dom, 984., 760.);
+
+    let clip = Arc::new(Mutex::new(Some("alpha beta\r\ngamma".to_string())));
+    let clip_reader = Arc::clone(&clip);
+    session.set_clipboard_reader(move || clip_reader.lock().unwrap().clone());
+
+    let signin = find_part(&session, "sign-in");
+    click(&mut session, signin, 760.);
+    let other = button_named(&session, "Other ways");
+    click(&mut session, other, 760.);
+
+    // Phrase field (textarea): Ctrl+V pastes and normalizes CRLF to LF.
+    let mnemonic_id = session
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .find(|n| n.attr("id") == Some("mnemonic"))
+        .expect("mnemonic field")
+        .id;
+    session.tree.set_focus(Some(mnemonic_id));
+    session.modifiers = dioxus::html::Modifiers::CONTROL;
+    assert!(session.dispatch_key_down(
+        dioxus::html::Key::Character("v".into()),
+        dioxus::html::Code::KeyV,
+        None,
+        false,
+    ));
+    assert_eq!(
+        session.tree.get(mnemonic_id).unwrap().input_value,
+        "alpha beta\ngamma"
+    );
+
+    // Root key field (textarea): Shift+Insert pastes and normalizes CRLF to LF.
+    let key_tab = button_named(&session, "Key");
+    click(&mut session, key_tab, 760.);
+    let root_id = session
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .find(|n| n.attr("id") == Some("root-key"))
+        .expect("root-key field")
+        .id;
+    *clip.lock().unwrap() = Some("0123\r\nabcd".to_string());
+    session.tree.set_focus(Some(root_id));
+    session.modifiers = dioxus::html::Modifiers::SHIFT;
+    assert!(session.dispatch_key_down(
+        dioxus::html::Key::Insert,
+        dioxus::html::Code::Insert,
+        None,
+        false,
+    ));
+    assert_eq!(session.tree.get(root_id).unwrap().input_value, "0123\nabcd");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

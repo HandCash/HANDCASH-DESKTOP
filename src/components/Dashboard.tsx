@@ -16,7 +16,7 @@ import { readTrustedBalance } from '../wallet/balanceSnapshot'
 import { toastError } from '../wallet/toast'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { formatBsvSignificant } from '../wallet/session'
-import { useTickerCoin } from '../features/tickerCoin'
+import { useSelectedSplMint, useTickerCoin } from '../features/tickerCoin'
 import { refreshFromChain } from '../wallet/chainIngest'
 import { isPhoneShell } from '../wallet/runtimePlatform'
 import { useCompactShell } from '../wallet/isCompactShell'
@@ -28,12 +28,13 @@ import {
   satsToUsd,
   subscribeUsdRate,
 } from '../wallet/fx'
-import { getHeldArcUsd, useCoinPrices, useHeldCoins } from '../features/heldCoins'
+import { getHeldArcUsd, useCoinPrices, useHeldCoins, useHeldSol, useHeldSplTokens } from '../features/heldCoins'
+import { formatSolShort, formatUnitsShort } from '../wallet/solana'
 import { useShownCoinChains } from '../features/acceptedCoins'
 import { COIN_INFO, formatCoinShort, isCoinChain } from '../wallet/coins/coinChains'
 import { coinUsd } from '../wallet/heldValue'
 import { formatUsdcAtoms } from '../wallet/arcUsdc'
-import { isStableMarketCoin, type MarketCoin } from '../wallet/bsvMarket'
+import { getCachedBsvMarket, isStableMarketCoin, type MarketCoin } from '../wallet/bsvMarket'
 import {
   getDisplayCurrency,
   subscribeDisplayCurrency,
@@ -348,8 +349,13 @@ export function Dashboard({
   }, [])
 
   const heldCoins = useHeldCoins()
+  const heldSol = useHeldSol()
+  const heldSplTokens = useHeldSplTokens()
   const coinPrices = useCoinPrices()
   const tickerCoin = useTickerCoin()
+  const selectedSplMint = useSelectedSplMint()
+  const selectedSpl = selectedSplMint ? heldSplTokens.find((t) => t.mint === selectedSplMint) ?? null : null
+  const solPriceUsd = getCachedBsvMarket('sol')?.priceUsd ?? null
   const bsvUsd = usdPerBsv == null ? null : satsToUsd(balanceSats, usdPerBsv)
   const shownChains = useShownCoinChains()
   const heldChains = shownChains.filter((chain) => heldCoins[chain] > 0n)
@@ -377,23 +383,40 @@ export function Dashboard({
             const text = formatUsdcAtoms(units)
             return { coin: tickerCoin, text, unit: 'USDC', title: `${text} USDC` }
           })()
-        : isCoinChain(tickerCoin)
+        : tickerCoin === 'sol'
           ? (() => {
-              const units = heldCoins[tickerCoin]
-              const text = formatCoinShort(tickerCoin, units)
-              const unit = COIN_INFO[tickerCoin].ticker
-              return { coin: tickerCoin, text, unit, title: `${text} ${unit}` }
+              if (selectedSpl) {
+                const text = formatUnitsShort(BigInt(selectedSpl.amount), selectedSpl.decimals)
+                return { coin: 'sol' as MarketCoin, text, unit: selectedSpl.symbol, title: `${text} ${selectedSpl.symbol}` }
+              }
+              const text = formatSolShort(heldSol)
+              return { coin: 'sol' as MarketCoin, text, unit: 'SOL', title: `${text} SOL` }
             })()
-          : { coin: 'bsv', text: bsvText, unit: '', title: bsvText }
+          : isCoinChain(tickerCoin)
+            ? (() => {
+                const units = heldCoins[tickerCoin]
+                const text = formatCoinShort(tickerCoin, units)
+                const unit = COIN_INFO[tickerCoin].ticker
+                return { coin: tickerCoin, text, unit, title: `${text} ${unit}` }
+              })()
+            : { coin: 'bsv', text: bsvText, unit: '', title: bsvText }
   // Focused coin's own USD for the headline. Portfolio total stays in the pill.
   const focusUsd =
     focus.coin === 'bsv'
       ? bsvUsd
       : isStableMarketCoin(focus.coin)
         ? Number(getHeldArcUsd()) / 1e6
-        : isCoinChain(focus.coin)
-          ? coinUsd(focus.coin, heldCoins[focus.coin], coinPrices[focus.coin])
-          : null
+        : focus.coin === 'sol'
+          ? selectedSpl
+            ? selectedSpl.usdPeg != null
+              ? (Number(selectedSpl.amount) / 10 ** selectedSpl.decimals) * selectedSpl.usdPeg
+              : null
+            : solPriceUsd == null
+              ? null
+              : (Number(heldSol) / 1e9) * solPriceUsd
+          : isCoinChain(focus.coin)
+            ? coinUsd(focus.coin, heldCoins[focus.coin], coinPrices[focus.coin])
+            : null
   const focusUsdLabel = focusUsd == null ? '—' : formatUsd(focusUsd)
 
   useFitFontSize(balanceSlotRef, balanceBtnRef, {

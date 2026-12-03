@@ -73,10 +73,16 @@ fn main() {
     let dom = VirtualDom::new(HandCashBootstrapApp);
     dom.provide_root_context(StartupHandle { rx });
 
+    let window_icon = aeon_native::AeonWindowIcon::from_png_bytes(include_bytes!(
+        "../../assets/brand/handcash-mark-round.png"
+    ));
+
     aeon_native::run_virtual_dom(
         dom,
         aeon_native::AeonAppConfig {
-            title: "HandCash (aeon-native)".to_string(),
+            title: "HandCash".to_string(),
+            app_id: Some("handcash".to_string()),
+            icon: window_icon,
             width: 1120.0,
             height: 760.0,
             ..Default::default()

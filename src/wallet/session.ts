@@ -541,6 +541,9 @@ async function selectWallet(wallet: ActiveWallet, preloadActivity = true): Promi
     arcUsdWallet.ensureMigrated()
     arcUsdWallet.startWatcher()
   })
+  void import('./solana').then(({ solanaWallet }) => {
+    solanaWallet.startWatcher()
+  })
   // Senders refuse coins to an identity whose wallet has not said it receives them.
   void import('./walletProtocols').then(({ publishWalletProtocols }) => publishWalletProtocols(wallet))
   // Sync pill + chain-ingest status rebind inside the runtime lifecycle

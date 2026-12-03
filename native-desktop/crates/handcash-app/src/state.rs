@@ -339,7 +339,7 @@ impl FxRates {
 pub fn format_fiat_value(amount: f64, code: FiatCode) -> String {
     let sym = code.symbol();
     let abs = amount.abs();
-    let zero_decimal = matches!(code, FiatCode::Jpy | FiatCode::Krw);
+    let zero_decimal = !code.has_decimals();
     if abs == 0.0 {
         return if zero_decimal {
             format!("{sym}0")
@@ -1321,6 +1321,16 @@ fn resolve_activity_image(
     if let Some(url) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(url.to_string());
     }
+    for raw in candidate_keys.iter().filter_map(|k| *k) {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("data:")
+            || lower.starts_with("https://")
+            || lower.starts_with("http://")
+        {
+            return Some(trimmed.to_string());
+        }
+    }
     let norm_keys: Vec<String> = candidate_keys
         .iter()
         .filter_map(|k| *k)
@@ -1714,6 +1724,8 @@ pub struct AppServices {
     toolbox_item_cache: Mutex<HashMap<(String, Option<String>), CachedToolboxItem>>,
     /// In-memory session cache of engine-store art blobs (`art_blob_hash -> Option<data_uri>`).
     engine_blob_art_cache: Mutex<HashMap<String, Option<String>>>,
+    /// In-memory cache of parsed connected BRC-100 apps `(scoped_key, [(normalized_host, record)])`.
+    connected_apps_cache: Mutex<Option<(String, Arc<Vec<(String, ConnectedAppRecord)>>)>>,
     /// Number of 100-row activity pages loaded per account (incremented by `load_more_activity`).
     activity_pages_loaded: Mutex<HashMap<String, usize>>,
     /// Origins currently being fetched in the background so we never storm indexers.
@@ -1818,6 +1830,7 @@ impl AppServices {
             item_art_mem: Mutex::new(HashMap::new()),
             toolbox_item_cache: Mutex::new(HashMap::new()),
             engine_blob_art_cache: Mutex::new(HashMap::new()),
+            connected_apps_cache: Mutex::new(None),
             activity_pages_loaded: Mutex::new(HashMap::new()),
             item_art_inflight: Mutex::new(HashSet::new()),
             meta_backfill_asked: Mutex::new(HashSet::new()),
@@ -1841,6 +1854,18 @@ impl AppServices {
 
     pub fn subscribe_fx(&self) -> watch::Receiver<FxRates> {
         self.fx_tx.subscribe()
+    }
+
+    /// Reload FX rates from durable storage and broadcast them to subscribers.
+    pub fn reload_fx_rates_from_durable(&self) {
+        let mut fx = self
+            .durable
+            .get(BSV_USD_STORAGE_KEY)
+            .as_deref()
+            .and_then(FxRates::from_json_str)
+            .unwrap_or_default();
+        fx.hydrate_coin_prices_from_durable(&self.durable);
+        self.fx_tx.send_replace(fx);
     }
 
     pub fn dependency_health(&self) -> crate::health::DependencyHealthSnapshot {
@@ -1974,7 +1999,7 @@ impl AppServices {
         let _ = self
             .durable
             .set(BSV_USD_STORAGE_KEY, &next.to_json_string(), false);
-        let _ = self.fx_tx.send(next);
+        self.fx_tx.send_replace(next);
     }
 
     pub fn load_identity_details(&self, profile: &SessionSummary) -> IdentityDetails {
@@ -2435,9 +2460,15 @@ impl AppServices {
         Ok(())
     }
 
-    /// Read connected BRC-100 apps from durable store (1:1 with `src/wallet/permissions.ts`).
-    pub fn list_connected_apps(&self) -> Vec<ConnectedAppRecord> {
+    fn cached_connected_apps(&self) -> Arc<Vec<(String, ConnectedAppRecord)>> {
         let scoped = self.connected_apps_storage_key();
+        if let Ok(cache) = self.connected_apps_cache.lock() {
+            if let Some((ref key, ref entries)) = *cache {
+                if key == &scoped {
+                    return Arc::clone(entries);
+                }
+            }
+        }
         let raw = self
             .durable
             .get(&scoped)
@@ -2445,10 +2476,48 @@ impl AppServices {
         let mut list: Vec<ConnectedAppRecord> = raw
             .and_then(|s| serde_json::from_str::<Vec<ConnectedAppRecord>>(&s).ok())
             .unwrap_or_default();
-        let now = now_ms();
-        list.retain(|a| a.expires_at.map(|exp| exp > now).unwrap_or(true));
         list.sort_by_key(|a| std::cmp::Reverse(a.connected_at));
-        list
+        let entries: Arc<Vec<(String, ConnectedAppRecord)>> = Arc::new(
+            list.into_iter()
+                .map(|a| {
+                    let host = crate::brc100_native::normalize_origin_host(&a.origin);
+                    (host, a)
+                })
+                .collect(),
+        );
+        if let Ok(mut cache) = self.connected_apps_cache.lock() {
+            *cache = Some((scoped, Arc::clone(&entries)));
+        }
+        entries
+    }
+
+    fn invalidate_connected_apps_cache(&self) {
+        if let Ok(mut cache) = self.connected_apps_cache.lock() {
+            *cache = None;
+        }
+    }
+
+    /// Fast hot-path lookup of a non-expired connected BRC-100 app by normalized host.
+    pub fn find_connected_app_by_host(&self, origin_host: &str) -> Option<ConnectedAppRecord> {
+        let entries = self.cached_connected_apps();
+        let now = now_ms();
+        entries
+            .iter()
+            .find(|(host, app)| {
+                host == origin_host && app.expires_at.map(|exp| exp > now).unwrap_or(true)
+            })
+            .map(|(_, app)| app.clone())
+    }
+
+    /// Read connected BRC-100 apps from durable store (1:1 with `src/wallet/permissions.ts`).
+    pub fn list_connected_apps(&self) -> Vec<ConnectedAppRecord> {
+        let entries = self.cached_connected_apps();
+        let now = now_ms();
+        entries
+            .iter()
+            .filter(|(_, a)| a.expires_at.map(|exp| exp > now).unwrap_or(true))
+            .map(|(_, a)| a.clone())
+            .collect()
     }
 
     pub fn save_connected_app(&self, record: ConnectedAppRecord) -> Result<(), String> {
@@ -2461,6 +2530,7 @@ impl AppServices {
         if !self.durable.set(&scoped, &json, false) {
             return Err("Failed to save connected apps.".into());
         }
+        self.invalidate_connected_apps_cache();
         self.notify_snapshot_changed();
         Ok(())
     }
@@ -2483,6 +2553,7 @@ impl AppServices {
         if !self.durable.set(&scoped, &json, false) {
             return Err("Failed to save connected apps.".into());
         }
+        self.invalidate_connected_apps_cache();
         self.notify_snapshot_changed();
         Ok(())
     }
@@ -2501,6 +2572,7 @@ impl AppServices {
         if !self.durable.set(&scoped, &json, false) {
             return Err("Failed to save connected apps.".into());
         }
+        self.invalidate_connected_apps_cache();
         self.notify_snapshot_changed();
         Ok(())
     }
@@ -5288,6 +5360,9 @@ impl AppServices {
                     if is_token {
                         if let Some(ref sym) = token_symbol {
                             let m_low = method.as_deref().unwrap_or("").to_ascii_lowercase();
+                            if m_low.contains("issue") {
+                                return Some(format!("Issued {sym}"));
+                            }
                             if m_low.contains("mint") {
                                 return Some(format!("Minted {sym}"));
                             }
@@ -5296,6 +5371,14 @@ impl AppServices {
                             } else {
                                 format!("Received {sym}")
                             });
+                        }
+                    }
+                    if is_item && !is_token {
+                        if let Some(ref nm) = item_name {
+                            let m_low = method.as_deref().unwrap_or("").to_ascii_lowercase();
+                            if m_low.contains("mint") || m_low.contains("issue") {
+                                return Some(format!("Minted {nm}"));
+                            }
                         }
                     }
                     item_name.clone()
@@ -5413,8 +5496,32 @@ impl AppServices {
                         row.app_origin = origin;
                     }
                     if let Some(ref m) = method {
-                        if row.kind.is_empty() || row.kind == "payment" || row.kind == "tx" || row.kind == "spent" || row.kind == "earned" {
+                        let m_low = m.to_ascii_lowercase();
+                        let is_rich_method = m_low.contains("mint")
+                            || m_low.contains("issue")
+                            || m_low.contains("burn")
+                            || m_low.contains("market")
+                            || m_low.contains("send-")
+                            || m_low.contains("receive-");
+                        if is_rich_method
+                            || row.kind.is_empty()
+                            || row.kind == "payment"
+                            || row.kind == "tx"
+                            || row.kind == "action"
+                            || row.kind == "spent"
+                            || row.kind == "earned"
+                        {
                             row.kind = m.clone();
+                        }
+                    }
+                    // Minted items, issued tokens, and internalized receives are incoming (`in`)
+                    // even when this wallet paid the transaction fee in `activity_view`.
+                    if direction == "in" && (is_item || is_token || signed_sats > 0) {
+                        row.direction = "in".into();
+                        if is_token || is_item {
+                            row.satoshis = signed_sats;
+                        } else if signed_sats > 0 && row.satoshis <= 0 {
+                            row.satoshis = signed_sats;
                         }
                     }
                     if ts > 0 && row.sort_ts_ms < MIN_VALID_EPOCH_MS {
@@ -5597,14 +5704,14 @@ impl AppServices {
                 meta.note = Some(row.title.clone());
             }
 
-            // Partition into token (`bsv21`/`bnt`) vs 1Sat NFT (`1sat`) assets.
+            // Partition into token (`bsv21`/`bnt`/`bntft`/`iptft`) vs NFT (`1sat`/`bntnft`/`iptnft`) assets.
             let token_assets: Vec<&handcash_storage::ActivityTxAsset> = tx_assets
                 .iter()
-                .filter(|a| a.basket == "bsv21" || a.basket == "bnt")
+                .filter(|a| matches!(a.basket.as_str(), "bsv21" | "bnt" | "bntft" | "iptft"))
                 .collect();
             let nft_assets: Vec<&handcash_storage::ActivityTxAsset> = tx_assets
                 .iter()
-                .filter(|a| a.basket == "1sat")
+                .filter(|a| matches!(a.basket.as_str(), "1sat" | "bntnft" | "iptnft"))
                 .collect();
 
             if !token_assets.is_empty() {
@@ -5981,7 +6088,7 @@ impl AppServices {
 
     /// Persist the authoritative displayed balance for `summary` (including `0` when emptied)
     /// so stale cached values are never resurrected.
-    fn persist_last_trusted_balance(&self, summary: &SessionSummary, sats: u64) {
+    pub(crate) fn persist_last_trusted_balance(&self, summary: &SessionSummary, sats: u64) {
         let cache_key = format!(
             "handcash.balance.lastTrusted:{}:{}",
             summary.chain, summary.identity_key
@@ -6490,6 +6597,29 @@ impl AppServices {
         app_origin: Option<String>,
         broadcast: bool,
     ) -> Result<handcash_engine::SendBsvResult, String> {
+        self.create_brc100_action_with_outputs_async(
+            outputs,
+            Vec::new(),
+            description,
+            app_origin,
+            broadcast,
+            false,
+            true,
+        )
+        .await
+    }
+
+    /// Execute a BRC-100 action spend with optional wallet-owned basket outputs persisted into `utxos`.
+    pub async fn create_brc100_action_with_outputs_async(
+        &self,
+        outputs: Vec<handcash_engine::SendOutputSpec>,
+        extra_new_outputs: Vec<handcash_storage::NewOutputSpec>,
+        description: String,
+        app_origin: Option<String>,
+        broadcast: bool,
+        mark_items_dirty: bool,
+        record_default_activity: bool,
+    ) -> Result<handcash_engine::SendBsvResult, String> {
         let (summary, account_id, generation, deriver) = {
             let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
             let active = guard
@@ -6518,9 +6648,9 @@ impl AppServices {
                     sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
                     broadcast,
                     extra_inputs: Vec::new(),
-                    extra_new_outputs: Vec::new(),
+                    extra_new_outputs,
                     tx_type: Some("action".into()),
-                    mark_items_dirty: false,
+                    mark_items_dirty,
                 },
                 &deriver,
             )
@@ -6534,20 +6664,22 @@ impl AppServices {
             self.persist_last_trusted_balance(&summary, bal.displayed_sats);
         }
         let rejected = matches!(&res.broadcast_verdict, Some(handcash_net::BroadcastVerdict::ProvenRejected { .. }));
-        self.record_app_activity(
-            &summary,
-            serde_json::json!({
-                "id": format!("act:{}", res.txid),
-                "kind": "spent",
-                "method": "createAction",
-                "origin": app_origin,
-                "txid": res.txid,
-                "sats": total_out_sats as i64,
-                "status": if rejected { "failed" } else { "complete" },
-                "description": description,
-                "at": now_ms(),
-            }),
-        );
+        if record_default_activity || rejected {
+            self.record_app_activity(
+                &summary,
+                serde_json::json!({
+                    "id": format!("act:{}", res.txid),
+                    "kind": "spent",
+                    "method": "createAction",
+                    "origin": app_origin,
+                    "txid": res.txid,
+                    "sats": total_out_sats as i64,
+                    "status": if rejected { "failed" } else { "complete" },
+                    "description": description,
+                    "at": now_ms(),
+                }),
+            );
+        }
         if let Some(handcash_net::BroadcastVerdict::ProvenRejected { reason, .. }) =
             &res.broadcast_verdict
         {

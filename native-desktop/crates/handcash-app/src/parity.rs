@@ -1402,4 +1402,382 @@ mod tests {
             assert!(html.contains(expected), "missing expected SSR marker: {expected}");
         }
     }
+
+    #[cfg(feature = "aeon")]
+    #[test]
+    fn native_all_dropdowns_interactive_e2e() {
+        use crate::css_scope::{PLATFORM, ROOT_CLASSES, SCOPED_SHEETS};
+        use crate::machines::{DisplayCurrency, FiatCode, NavChild, NavSection, ToastNotice};
+        use crate::state::{AcceptedCoins, AppServices, FxRates, SessionSummary, WalletSnapshot};
+        use crate::theme::{build_theme_override_css, AppearancePreference, HandCashThemeProvider, ResolvedTheme};
+        use crate::ui::dashboard::Dashboard;
+        use aeon_dioxus::use_aeon_machine;
+        use aeon_native::{AeonNativeSession, NodeId};
+        use dioxus::html::input_data::MouseButton;
+        use handcash_machines::app::AppMachine;
+        use std::sync::Arc;
+
+        #[component]
+        fn DropdownHarness(compact: bool) -> Element {
+            let app_machine = use_aeon_machine::<AppMachine>();
+            let snapshot = use_signal(WalletSnapshot::default);
+            let nav_section = use_signal(|| NavSection::Activity);
+            let nav_child = use_signal(|| Option::<NavChild>::None);
+            let currency = use_signal(|| DisplayCurrency::Bsv);
+            let fiat_code = use_signal(|| FiatCode::Usd);
+            let fx_rates = use_signal(FxRates::default);
+            let accepted_coins = use_signal(|| AcceptedCoins::Bitcoin);
+            let appearance = use_signal(|| AppearancePreference::Dark);
+            let toast = use_signal(|| Option::<ToastNotice>::None);
+            let fresh_mnemonic = use_signal(|| Option::<String>::None);
+            let profile = SessionSummary {
+                handle: "$tester".into(),
+                chain: "main".into(),
+                address: "1TesterAddr".into(),
+                identity_key: "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                account_id: "a0".into(),
+                account_index: 0,
+                toolbox_db_name: "test_db".into(),
+                generation: 1,
+                has_mnemonic: true,
+                derivation: "brc42".into(),
+            };
+            let css = &*SCOPED_SHEETS;
+            let theme = build_theme_override_css(&ResolvedTheme::dark_handcash());
+            let root_class = if compact {
+                format!("{ROOT_CLASSES} layout-compact")
+            } else {
+                ROOT_CLASSES.to_string()
+            };
+            rsx! {
+                HandCashThemeProvider {
+                    mode: ResolvedTheme::dark_handcash().mode,
+                    style { "{css}" }
+                    style { "{theme}" }
+                    div {
+                        class: "{root_class}",
+                        "data-hc": "",
+                        "data-aeon-mode": "dark",
+                        "data-aeon-platform": PLATFORM,
+                        Dashboard {
+                            profile,
+                            app_machine,
+                            snapshot,
+                            nav_section,
+                            nav_child,
+                            currency,
+                            fiat_code,
+                            fx_rates,
+                            accepted_coins,
+                            appearance,
+                            toast,
+                            fresh_mnemonic,
+                        }
+                    }
+                }
+            }
+        }
+
+        fn find_by_class(session: &AeonNativeSession, class: &str) -> Option<NodeId> {
+            session
+                .tree
+                .nodes
+                .iter()
+                .flatten()
+                .find(|n| n.attr("class").is_some_and(|c| c.split_whitespace().any(|t| t == class)))
+                .map(|n| n.id)
+        }
+
+        fn find_by_id(session: &AeonNativeSession, id: &str) -> Option<NodeId> {
+            session
+                .tree
+                .nodes
+                .iter()
+                .flatten()
+                .find(|n| n.attr("id") == Some(id))
+                .map(|n| n.id)
+        }
+
+        fn click_center(session: &mut AeonNativeSession, id: NodeId) {
+            let rect = session.layout.get(id).expect("layout rect").abs_rect;
+            assert!(rect.width > 1.0 && rect.height > 1.0, "zero-sized node {id:?}: {rect:?}");
+            let x = rect.x + rect.width / 2.0;
+            let y = rect.y + rect.height / 2.0;
+            session.dispatch_pointer_down(x, y, MouseButton::Primary);
+            assert!(session.dispatch_pointer_up(x, y, MouseButton::Primary), "click not delivered for {id:?}");
+        }
+
+        for (label, w, h, compact) in [("wide", 1120.0_f32, 820.0_f32, false), ("compact", 420.0_f32, 820.0_f32, true)] {
+            let dir = std::env::temp_dir().join(format!(
+                "hc-aeon-dropdowns-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let services: Arc<AppServices> = AppServices::open_in(dir.clone(), false).expect("open test services");
+            let dom = VirtualDom::new_with_props(DropdownHarness, DropdownHarnessProps { compact });
+            dom.provide_root_context(services);
+            let mut session = AeonNativeSession::from_virtual_dom(dom, w, h);
+
+            // Fiat currency trigger opens and closes dropdown.
+            let fiat_trigger = find_by_class(&session, "fiat-currency-trigger")
+                .unwrap_or_else(|| panic!("{label}: missing fiat-currency-trigger"));
+            assert!(find_by_id(&session, "fiat-currency-dropdown").is_none(), "{label}: fiat dropdown initially closed");
+            click_center(&mut session, fiat_trigger);
+            assert!(find_by_id(&session, "fiat-currency-dropdown").is_some(), "{label}: fiat dropdown did not open");
+            let fiat_trigger = find_by_class(&session, "fiat-currency-trigger").unwrap();
+            click_center(&mut session, fiat_trigger);
+            assert!(find_by_id(&session, "fiat-currency-dropdown").is_none(), "{label}: fiat dropdown did not close");
+
+            // Wallet account identity trigger opens and closes dropdown.
+            let acct_trigger = find_by_class(&session, "wallet-hero-identity")
+                .unwrap_or_else(|| panic!("{label}: missing wallet-hero-identity"));
+            assert!(find_by_id(&session, "wallet-account-dropdown").is_none(), "{label}: account dropdown initially closed");
+            click_center(&mut session, acct_trigger);
+            assert!(find_by_id(&session, "wallet-account-dropdown").is_some(), "{label}: account dropdown did not open");
+            let acct_trigger = find_by_class(&session, "wallet-hero-identity").unwrap();
+            click_center(&mut session, acct_trigger);
+            assert!(find_by_id(&session, "wallet-account-dropdown").is_none(), "{label}: account dropdown did not close");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(feature = "aeon")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn native_handcash_app_hero_dropdowns_interactive() {
+        use crate::startup::{HandCashBootstrapApp, StartupHandle, StartupPhase};
+        use crate::state::AppServices;
+        use aeon_native::{AeonNativeSession, NodeId};
+        use dioxus::html::input_data::MouseButton;
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Poll};
+
+        tokio::task::block_in_place(|| {
+            let dir = std::env::temp_dir().join(format!(
+                "hc-aeon-full-dropdowns-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let services = AppServices::open_in(dir.clone(), false).expect("open test services");
+            services
+                .create_vault("dropdown-test", "DropdownTest123!", "main")
+                .expect("create vault");
+            let (tx, rx) = tokio::sync::watch::channel(StartupPhase::Loading {
+                label: "Loading",
+                step: 0,
+                total: 3,
+            });
+            let dom = VirtualDom::new(HandCashBootstrapApp);
+            dom.provide_root_context(StartupHandle { rx });
+            let mut session = AeonNativeSession::from_virtual_dom(dom, 1120.0, 760.0);
+            session.set_scale_factor(1.25);
+            let _ = tx.send(StartupPhase::Ready(services));
+
+            fn pump_work(session: &mut AeonNativeSession) {
+                let waker = std::task::Waker::noop();
+                let mut cx = Context::from_waker(waker);
+                for _ in 0..8 {
+                    let ready = {
+                        let mut fut = pin!(session.dom.wait_for_work());
+                        matches!(fut.as_mut().poll(&mut cx), Poll::Ready(()))
+                    };
+                    if !ready {
+                        break;
+                    }
+                    session.sync();
+                }
+                if session.tree.dirty_layout {
+                    session.relayout();
+                }
+                let _ = session.paint_scene();
+            }
+            pump_work(&mut session);
+
+            fn find_by_class(session: &AeonNativeSession, class: &str) -> Option<NodeId> {
+                session
+                    .tree
+                    .nodes
+                    .iter()
+                    .flatten()
+                    .find(|n| n.attr("class").is_some_and(|c| c.split_whitespace().any(|t| t == class)))
+                    .map(|n| n.id)
+            }
+            fn find_by_id(session: &AeonNativeSession, id: &str) -> Option<NodeId> {
+                session
+                    .tree
+                    .nodes
+                    .iter()
+                    .flatten()
+                    .find(|n| n.attr("id") == Some(id))
+                    .map(|n| n.id)
+            }
+            fn click_center(session: &mut AeonNativeSession, id: NodeId) {
+                let rect = session.layout.get(id).expect("layout rect").abs_rect;
+                let x = rect.x + rect.width / 2.0;
+                let y = rect.y + rect.height / 2.0;
+                session.dispatch_pointer_move(x, y);
+                session.dispatch_pointer_down(x, y, MouseButton::Primary);
+                assert!(session.dispatch_pointer_up(x, y, MouseButton::Primary), "click not delivered for {id:?}");
+                pump_work(session);
+            }
+
+            fn dump_ancestors(session: &AeonNativeSession, label: &str, start: NodeId) {
+                let mut cur = Some(start);
+                let mut depth = 0;
+                while let Some(id) = cur {
+                    let n = session.tree.get(id).unwrap();
+                    let c = session.layout.get(id).unwrap();
+                    eprintln!(
+                        "[{label} anc {depth}] {id:?} id={:?} class={:?} rect={:?} ov=({:?},{:?}) z={} op={}",
+                        n.attr("id"),
+                        n.attr("class"),
+                        c.abs_rect,
+                        c.style.overflow_x,
+                        c.style.overflow_y,
+                        c.style.z_index,
+                        c.style.opacity
+                    );
+                    cur = n.parent;
+                    depth += 1;
+                }
+            }
+            let mut renderer = aeon_native::HeadlessRenderer::new().ok();
+
+            let acct = find_by_class(&session, "wallet-hero-identity").expect("wallet-hero-identity");
+            click_center(&mut session, acct);
+            let acct_dd = find_by_id(&session, "wallet-account-dropdown");
+            eprintln!("[bootstrap-app] acct_dd after click 1 = {acct_dd:?}");
+            assert!(acct_dd.is_some(), "wallet-account-dropdown did not open in HandCashBootstrapApp");
+            dump_ancestors(&session, "acct_dd", acct_dd.unwrap());
+            let dd_layout = session.layout.get(acct_dd.unwrap()).unwrap();
+            let dd_cx = dd_layout.abs_rect.x + dd_layout.abs_rect.width * 0.5;
+            let dd_cy = dd_layout.abs_rect.y + dd_layout.abs_rect.height * 0.7;
+            let dd_hit = session.hit_test(dd_cx, dd_cy);
+            eprintln!("[bootstrap-app] acct_dd hit_test({dd_cx:.1},{dd_cy:.1}) = {dd_hit:?} class={:?}", dd_hit.and_then(|id| session.tree.get(id)).and_then(|n| n.attr("class")));
+            if let Some(ref mut r) = renderer {
+                if let Ok(bytes) = r.render_session_png(&mut session, Default::default()) { let _ = std::fs::write("/home/spider/Work/handcash/HANDCASH-DESKTOP/.alignity/renders/debug-acct-dd.png", bytes); }
+            }
+
+            let acct2 = find_by_class(&session, "wallet-hero-identity").unwrap();
+            click_center(&mut session, acct2);
+            assert!(find_by_id(&session, "wallet-account-dropdown").is_none(), "wallet-account-dropdown did not close");
+
+            let fiat = find_by_class(&session, "fiat-currency-trigger").expect("fiat-currency-trigger");
+            click_center(&mut session, fiat);
+            let fiat_dd = find_by_id(&session, "fiat-currency-dropdown");
+            eprintln!("[bootstrap-app] fiat_dd after click 1 = {fiat_dd:?}");
+            assert!(fiat_dd.is_some(), "fiat-currency-dropdown did not open in HandCashBootstrapApp");
+            dump_ancestors(&session, "fiat_dd", fiat_dd.unwrap());
+            let fdd_layout = session.layout.get(fiat_dd.unwrap()).unwrap();
+            let fdd_cx = fdd_layout.abs_rect.x + fdd_layout.abs_rect.width * 0.5;
+            let fdd_cy = fdd_layout.abs_rect.y + fdd_layout.abs_rect.height * 0.5;
+            let fdd_hit = session.hit_test(fdd_cx, fdd_cy);
+            eprintln!("[bootstrap-app] fiat_dd hit_test({fdd_cx:.1},{fdd_cy:.1}) = {fdd_hit:?} class={:?}", fdd_hit.and_then(|id| session.tree.get(id)).and_then(|n| n.attr("class")));
+            if let Some(ref mut r) = renderer {
+                if let Ok(bytes) = r.render_session_png(&mut session, Default::default()) { let _ = std::fs::write("/home/spider/Work/handcash/HANDCASH-DESKTOP/.alignity/renders/debug-fiat-dd.png", bytes); }
+            }
+
+            // Click an actual currency option inside fiat dropdown (should close dropdown)
+            let eur_opt = session.tree.nodes.iter().flatten().find(|n| {
+                n.attr("class").is_some_and(|c| c.contains("wallet-account-option"))
+                    && n.attr("aria-selected") != Some("true")
+            }).map(|n| n.id).expect("non-selected fiat option");
+            let eur_rect = session.layout.get(eur_opt).expect("eur_opt rect").abs_rect;
+            let eur_hit = session.hit_test(eur_rect.x + eur_rect.width * 0.5, eur_rect.y + eur_rect.height * 0.5);
+            eprintln!("[bootstrap-app] eur_opt={eur_opt:?} rect={eur_rect:?} hit={eur_hit:?}");
+            click_center(&mut session, eur_opt);
+            assert!(find_by_id(&session, "fiat-currency-dropdown").is_none(), "fiat-currency-dropdown did not close after picking option");
+
+            // Compact viewport (500x800): test both dropdowns and picking an option
+            session.set_viewport(500.0, 800.0);
+            session.sync();
+            pump_work(&mut session);
+
+            let c_acct = find_by_class(&session, "wallet-hero-identity").expect("compact wallet-hero-identity");
+            let c_acct_rect = session.layout.get(c_acct).expect("c_acct rect").abs_rect;
+            eprintln!("[compact] acct trigger rect={c_acct_rect:?}");
+            click_center(&mut session, c_acct);
+            let c_acct_dd = find_by_id(&session, "wallet-account-dropdown");
+            eprintln!("[compact] acct_dd = {c_acct_dd:?}");
+            assert!(c_acct_dd.is_some(), "compact: wallet-account-dropdown did not open");
+            dump_ancestors(&session, "compact_acct_dd", c_acct_dd.unwrap());
+            let c_acct2 = find_by_class(&session, "wallet-hero-identity").unwrap();
+            click_center(&mut session, c_acct2);
+            assert!(find_by_id(&session, "wallet-account-dropdown").is_none(), "compact: wallet-account-dropdown did not close");
+
+            let c_fiat = find_by_class(&session, "fiat-currency-trigger").expect("compact fiat-currency-trigger");
+            let c_fiat_rect = session.layout.get(c_fiat).expect("c_fiat rect").abs_rect;
+            eprintln!("[compact] fiat trigger rect={c_fiat_rect:?}");
+            click_center(&mut session, c_fiat);
+            let c_fiat_dd = find_by_id(&session, "fiat-currency-dropdown");
+            eprintln!("[compact] fiat_dd = {c_fiat_dd:?}");
+            assert!(c_fiat_dd.is_some(), "compact: fiat-currency-dropdown did not open");
+            dump_ancestors(&session, "compact_fiat_dd", c_fiat_dd.unwrap());
+            let c_fiat2 = find_by_class(&session, "fiat-currency-trigger").unwrap();
+            click_center(&mut session, c_fiat2);
+            assert!(find_by_id(&session, "fiat-currency-dropdown").is_none(), "compact: fiat-currency-dropdown did not close");
+
+            // Also verify Send and Swap buttons open their child panels in both wide and compact layouts.
+            for (mode_label, w, h) in [("wide", 1120.0_f32, 760.0_f32), ("compact", 650.0_f32, 760.0_f32)] {
+                session.set_viewport(w, h);
+                session.sync();
+                pump_work(&mut session);
+
+                // Click SEND
+                let send_btn = session.tree.nodes.iter().flatten().find(|n| {
+                    n.tag() == Some("button")
+                        && n.attr("class").is_some_and(|c| c.contains("btn-icon") && !c.contains("wallet-action--swap"))
+                        && session.tree.nodes.iter().flatten().any(|ch| {
+                            ch.parent == Some(n.id) || ch.parent.and_then(|p| session.tree.get(p)).and_then(|p| p.parent) == Some(n.id)
+                        })
+                        && {
+                            let mut stack = vec![n.id];
+                            let mut has_send = false;
+                            while let Some(cur) = stack.pop() {
+                                if let Some(cn) = session.tree.get(cur) {
+                                    if let aeon_native::NodeKind::Text { content: ref t } = cn.kind {
+                                        if t.trim() == "SEND" { has_send = true; break; }
+                                    }
+                                    stack.extend(cn.children.iter().copied());
+                                }
+                            }
+                            has_send
+                        }
+                }).map(|n| n.id).unwrap_or_else(|| panic!("{mode_label}: missing SEND button"));
+                click_center(&mut session, send_btn);
+                let has_send_crumb = session.tree.nodes.iter().flatten().any(|n| {
+                    n.attr("class").is_some_and(|c| c.contains("nav-breadcrumb-current"))
+                });
+                assert!(has_send_crumb, "{mode_label}: SEND button did not open SendPanel");
+
+                // Close via Back button
+                let back_btn = session.tree.nodes.iter().flatten().find(|n| {
+                    n.attr("aria-label") == Some("Back")
+                }).map(|n| n.id).unwrap_or_else(|| panic!("{mode_label}: missing Back button after SEND"));
+                click_center(&mut session, back_btn);
+
+                // Click SWAP (if multi_coin enabled)
+                if let Some(swap_btn) = find_by_class(&session, "wallet-action--swap") {
+                    click_center(&mut session, swap_btn);
+                    let has_swap_crumb = session.tree.nodes.iter().flatten().any(|n| {
+                        n.attr("class").is_some_and(|c| c.contains("nav-breadcrumb-current"))
+                    });
+                    assert!(has_swap_crumb, "{mode_label}: SWAP button did not open SwapPanel");
+                    let back_btn2 = session.tree.nodes.iter().flatten().find(|n| {
+                        n.attr("aria-label") == Some("Back")
+                    }).map(|n| n.id).unwrap_or_else(|| panic!("{mode_label}: missing Back button after SWAP"));
+                    click_center(&mut session, back_btn2);
+                }
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
 }
