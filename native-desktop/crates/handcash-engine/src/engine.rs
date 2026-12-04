@@ -191,6 +191,17 @@ impl WalletEngine {
         self.accounts_dir.join(&hash[..24]).join("wallet.sqlite3")
     }
 
+    /// Strictly read-only balance summary from an existing local `wallet.sqlite3` for a
+    /// viewed (elsewhere-held) account; never opens a writer or activates the signing engine.
+    pub fn read_account_balance_readonly(&self, account_id: &str) -> Option<BalanceBreakdown> {
+        let trimmed = account_id.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 {
+            return None;
+        }
+        let db_path = self.db_path_for_account(trimmed);
+        AccountStore::balance_summary_readonly(&db_path)
+    }
+
     /// Activate an account: opens SQLite WAL, bumps monotonic generation, cancels
     /// any previous account's background runtime, and starts the new one.
     pub fn activate_account(&self, account_id: &str) -> Result<ActivateAccountResult, EngineError> {
@@ -1022,6 +1033,17 @@ impl WalletEngine {
             let mut h = rt.holding.lock().unwrap_or_else(|e| e.into_inner());
             h.record_gap(gap);
         }
+    }
+
+    /// Record one real holding-service tick for the active account (`HoldingFreshness::record_serve_tick`).
+    /// Returns `true` when a suspension/serve pause (>15 s) was detected and marked a freshness gap.
+    pub fn record_holding_serve_tick(&self, now_ms: u64) -> bool {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rt) = active.as_ref() {
+            let mut h = rt.holding.lock().unwrap_or_else(|e| e.into_inner());
+            return h.record_serve_tick(now_ms);
+        }
+        false
     }
 
     pub fn status(&self) -> Value {

@@ -1318,7 +1318,11 @@ pub async fn sync_messagebox_identities(
                 || bundle
                     .get("accountPresentations")
                     .and_then(Value::as_array)
-                    .is_some_and(|a| !a.is_empty());
+                    .is_some_and(|a| !a.is_empty())
+                || bundle
+                    .get("accountNames")
+                    .and_then(Value::as_object)
+                    .is_some_and(|o| !o.is_empty());
             if has_data {
                 // Hash stable fields (excluding `exportedAt`) so unchanged bundles are not re-posted.
                 let mut stable = bundle.clone();

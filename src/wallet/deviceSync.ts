@@ -806,7 +806,12 @@ export async function mergeArrivedAccountHistory(
     const hasPeer = historyPeers(getActiveWallet()?.identityKey ?? '').length > 0
     if (!hasPeer) {
       const remote = await fetchRemoteBrc39Meta()
-      if (!remote?.exists) {
+      if (remote == null) {
+        result.pullError = 'Could not reach your backup host to check arrived history.'
+        appendAppLog('warn', `[cloud-backup] arrived-account merge failed: ${result.pullError}`)
+        return result
+      }
+      if (!remote.exists) {
         result.skipReason = 'no remote backup'
         return result
       }

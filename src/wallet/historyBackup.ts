@@ -344,6 +344,12 @@ export async function uploadBrc39Backup(
     setHistoryBackupPrefs({ lastError: msg })
     throw new HistoryThinOverwriteError(msg)
   }
+  if (opts.force !== true && remote?.exists && !remote.etag) {
+    const msg = 'refuse history upload without remote ETag for conditional If-Match'
+    appendAppLog('warn', `[cloud-backup] skip upload — ${msg}`)
+    setHistoryBackupPrefs({ lastError: msg })
+    throw new HistoryThinOverwriteError(msg)
+  }
   const prefsNow = getHistoryBackupPrefs()
   const gate = decideHistoryPush({
     remoteExists: remote?.exists ?? false,
@@ -581,9 +587,13 @@ export async function replaceLocalHistoryFromCloud(
   if (!active) throw new Error('Unlock the wallet first')
   const { rootKeyHex, handle, chain, identityKey, accountIndex, vaultMaster, mnemonic } = active
   progress?.onStage?.('download')
-  const url = historyBackupObjectUrl(identityKey, getHistoryBackupPrefs())
+  const prefs = getHistoryBackupPrefs()
+  const url = historyBackupObjectUrl(identityKey, prefs)
   const response = await signedIdentityFetch(rootKeyHex, 'history', url)
   if (!response.ok) throw new Error(`Download failed (${response.status})`)
+  const remoteExportedAt = Number(response.headers.get('X-HandCash-Exported-At') || '')
+  const remoteSats = parseOptionalIntHeader(response, 'X-HandCash-Spendable-Sats')
+  const remoteActions = parseOptionalIntHeader(response, 'X-HandCash-Action-Count')
   const bytes = await readBoundedBackup(response)
   progress?.onStage?.('validate')
   let crypto: HistoryCryptoPath = 'root-key'
@@ -628,7 +638,22 @@ export async function replaceLocalHistoryFromCloud(
     }
   })
   if (crypto === 'legacy-password') scheduleRootKeyMigratePush()
-  setHistoryBackupPrefs({ lastError: null })
+  setHistoryBackupPrefs({
+    lastError: null,
+    lastUploadedAt:
+      Number.isFinite(remoteExportedAt) && remoteExportedAt > 0
+        ? Math.max(remoteExportedAt, prefs.lastUploadedAt ?? 0)
+        : Date.now(),
+  })
+  try {
+    const state = await inspectLocalToolboxState()
+    noteSpendableHighWater(state.spendableSats, state.actionCount)
+    if (remoteSats != null) {
+      noteSpendableHighWater(remoteSats, remoteActions ?? state.actionCount)
+    }
+  } catch {
+    /* high-water best-effort */
+  }
   appendAppLog('info', `[cloud-backup] recovered into ${replacement}; original retained at ${original}`)
   void refreshCloudBackupHealth()
   return { ...result, crypto }

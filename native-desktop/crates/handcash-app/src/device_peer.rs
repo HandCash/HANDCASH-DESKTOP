@@ -266,28 +266,83 @@ pub fn export_local_identity_bundle_with_limit(
         .and_then(|v| v.get("links").cloned())
         .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()));
 
-    // Non-secret presentation metadata for active account + all locally held vault accounts.
+    // Non-secret presentation metadata for active account + all locally held vault accounts,
+    // plus synced VaultAccount.name map and own-account key priority sets.
     let own_presentation =
         read_account_presentation(services, chain, summary.account_index, &summary.identity_key);
     let mut account_presentations: Vec<Value> = Vec::new();
+    let mut account_names = serde_json::Map::new();
     let mut seen_owners = std::collections::HashSet::new();
+    let mut own_keys = std::collections::HashSet::new();
+    let mut own_bap_ids = std::collections::HashSet::new();
+    if let Some(ik) = normalize_issuer_identity_key(&summary.identity_key) {
+        own_keys.insert(ik);
+    }
+    let record_pres_keys = |pres: &Value, own_keys: &mut std::collections::HashSet<String>, own_bap_ids: &mut std::collections::HashSet<String>| {
+        for field in ["owner", "selected", "presented"] {
+            if let Some(k) = pres.get(field).and_then(Value::as_str).and_then(normalize_issuer_identity_key) {
+                own_keys.insert(k);
+            }
+        }
+        if let Some(pub_map) = pres.get("published").and_then(Value::as_object) {
+            for (k, v) in pub_map {
+                if let Some(nk) = normalize_issuer_identity_key(k) {
+                    own_keys.insert(nk);
+                }
+                if let Some(nb) = v.as_str().and_then(normalize_bap_id) {
+                    own_bap_ids.insert(nb);
+                }
+            }
+        }
+    };
     if let Some(ref own) = own_presentation {
         if let Some(owner) = own.get("owner").and_then(Value::as_str) {
             seen_owners.insert(owner.to_string());
         }
+        record_pres_keys(own, &mut own_keys, &mut own_bap_ids);
         account_presentations.push(own.clone());
     }
-    for acc in services.list_vault_accounts() {
-        if !acc.held_here {
-            continue;
+    // Read nameUpdatedAt metadata from the durable vault-accounts store.
+    let mut name_updated_map: HashMap<String, i64> = HashMap::new();
+    if let Ok(guard) = services.session.lock() {
+        if let Some(ref active) = *guard {
+            let store_key = format!("{}{}", crate::state::VAULT_ACCOUNTS_PREFIX, active.vault.record.identity_key);
+            if let Some(raw) = services.durable.get(&store_key) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(arr) = v.get("accounts").and_then(Value::as_array) {
+                        for item in arr {
+                            if let Some(ik) = item.get("identityKey").and_then(Value::as_str).and_then(normalize_issuer_identity_key) {
+                                let updated_at = item.get("nameUpdatedAt").and_then(Value::as_i64).unwrap_or(0).max(0);
+                                name_updated_map.insert(ik, updated_at);
+                            }
+                        }
+                    }
+                }
+            }
         }
+    }
+    for acc in services.list_vault_accounts() {
         let Some(owner) = normalize_issuer_identity_key(&acc.identity_key) else {
             continue;
         };
+        own_keys.insert(owner.clone());
+        let trimmed_name = acc.name.trim();
+        if !trimmed_name.is_empty() {
+            let truncated: String = trimmed_name.chars().take(80).collect();
+            let updated_at = name_updated_map.get(&owner).copied().unwrap_or(0);
+            account_names.insert(
+                owner.clone(),
+                json!({ "name": truncated, "updatedAt": updated_at }),
+            );
+        }
+        if !acc.held_here {
+            continue;
+        }
         if !seen_owners.insert(owner) {
             continue;
         }
         if let Some(pres) = read_account_presentation(services, chain, acc.index, &acc.identity_key) {
+            record_pres_keys(&pres, &mut own_keys, &mut own_bap_ids);
             account_presentations.push(pres);
         }
     }
@@ -299,14 +354,27 @@ pub fn export_local_identity_bundle_with_limit(
     if !account_presentations.is_empty() {
         used_bytes += Value::Array(account_presentations.clone()).to_string().len();
     }
+    if !account_names.is_empty() {
+        used_bytes += Value::Object(account_names.clone()).to_string().len();
+    }
 
+    // Prioritize own-account profiles before third-party profiles so the 180 KB
+    // bundle cap never drops this vault's own identities.
     let prof_idx_key = format!("handcash.identityProfiles.v1:{chain}");
-    if let Some(entries) = services
+    if let Some(mut entries) = services
         .durable
         .get(&prof_idx_key)
         .and_then(|r| serde_json::from_str::<Value>(&r).ok())
         .and_then(|v| v.get("entries").and_then(Value::as_array).cloned())
     {
+        entries.sort_by_key(|e| {
+            let is_own = e
+                .get("identityKey")
+                .and_then(Value::as_str)
+                .and_then(normalize_issuer_identity_key)
+                .is_some_and(|ik| own_keys.contains(&ik));
+            if is_own { 0u8 } else { 1u8 }
+        });
         for e in entries {
             let Some(ik) = e
                 .get("identityKey")
@@ -358,12 +426,20 @@ pub fn export_local_identity_bundle_with_limit(
     }
 
     let bap_idx_key = format!("handcash.issuerIdentities.v1:{chain}");
-    if let Some(entries) = services
+    if let Some(mut entries) = services
         .durable
         .get(&bap_idx_key)
         .and_then(|r| serde_json::from_str::<Value>(&r).ok())
         .and_then(|v| v.get("entries").and_then(Value::as_array).cloned())
     {
+        entries.sort_by_key(|e| {
+            let is_own = e
+                .get("bapId")
+                .and_then(Value::as_str)
+                .and_then(normalize_bap_id)
+                .is_some_and(|bid| own_bap_ids.contains(&bid));
+            if is_own { 0u8 } else { 1u8 }
+        });
         for e in entries {
             let Some(bap_id) = e
                 .get("bapId")
@@ -411,6 +487,9 @@ pub fn export_local_identity_bundle_with_limit(
                 "accountPresentations".into(),
                 Value::Array(account_presentations),
             );
+        }
+        if !account_names.is_empty() {
+            obj.insert("accountNames".into(), Value::Object(account_names));
         }
     }
     out
@@ -710,6 +789,86 @@ pub fn merge_remote_identity_bundle(
         }
     }
 
+    // 5. Merge synced VaultAccount.name updates (newer nameUpdatedAt wins; custom name beats default).
+    if let Some(incoming_names) = bundle.get("accountNames").and_then(Value::as_object) {
+        let master_ik = services
+            .session
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.vault.record.identity_key.clone()));
+        if let Some(master_ik) = master_ik {
+            let store_key = format!("{}{master_ik}", crate::state::VAULT_ACCOUNTS_PREFIX);
+            if let Some(raw) = services.durable.get(&store_key) {
+                if let Ok(mut store_val) = serde_json::from_str::<Value>(&raw) {
+                    let mut names_changed = false;
+                    if let Some(arr) = store_val.get_mut("accounts").and_then(Value::as_array_mut) {
+                        for item in arr.iter_mut() {
+                            let Some(ik) = item
+                                .get("identityKey")
+                                .and_then(Value::as_str)
+                                .and_then(normalize_issuer_identity_key)
+                            else {
+                                continue;
+                            };
+                            let Some(entry) = incoming_names.get(&ik).and_then(Value::as_object) else {
+                                continue;
+                            };
+                            let Some(next_name) = entry
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                continue;
+                            };
+                            let next_name: String = next_name.chars().take(80).collect();
+                            let next_at = entry
+                                .get("updatedAt")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0)
+                                .max(0);
+                            let local_at = item
+                                .get("nameUpdatedAt")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0)
+                                .max(0);
+                            let idx = item.get("index").and_then(Value::as_u64).unwrap_or(0);
+                            let local_name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                            let is_default = |n: &str| {
+                                let t = n.trim();
+                                if idx == 0 {
+                                    t == "Primary" || t == "Wallet 0" || t == "Account 0"
+                                } else {
+                                    t == format!("Wallet {idx}") || t == format!("Account {idx}")
+                                }
+                            };
+                            let should_adopt = next_at > local_at
+                                || (local_at == 0 && next_at == 0 && is_default(local_name) && !is_default(&next_name));
+                            if !should_adopt {
+                                continue;
+                            }
+                            if local_name != next_name || (next_at > 0 && local_at != next_at) {
+                                if let Some(obj) = item.as_object_mut() {
+                                    obj.insert("name".into(), Value::String(next_name));
+                                    if next_at > 0 {
+                                        obj.insert("nameUpdatedAt".into(), Value::from(next_at));
+                                    }
+                                    names_changed = true;
+                                }
+                            }
+                        }
+                    }
+                    if names_changed {
+                        if let Ok(updated) = serde_json::to_string(&store_val) {
+                            let _ = services.durable.set(&store_key, &updated, false);
+                            services.notify_snapshot_changed();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     stats
 }
 
@@ -900,8 +1059,289 @@ pub fn install_direct_device_peer_handler(services: &Arc<AppServices>) {
     services
         .brc100
         .set_direct_device_peer_handler(move |method, path, headers, body| {
+            let clean_path = path.trim_end_matches('/');
+            let route = clean_path
+                .find("/handcash-device/v1/")
+                .map(|at| &clean_path[at..])
+                .unwrap_or(clean_path);
+            if method.eq_ignore_ascii_case("POST") && route == "/handcash-device/v1/holding" {
+                return handle_direct_holding_request(&svc, &replay, headers, body);
+            }
             handle_direct_device_peer_request(&svc, &replay, method, path, headers, body)
         });
+}
+
+/// Handle a direct device-to-device BRC-249 `release-request` over `/handcash-device/v1/holding`.
+/// Authenticates using any locally held account key or vault coordination key, validates the
+/// signed release request, returns a sealed `release-accept` immediately, and spawns the async
+/// backup flush + `holder.json` release.
+pub fn handle_direct_holding_request(
+    services: &Arc<AppServices>,
+    replay: &Mutex<DeviceAuthReplayCache>,
+    headers: &HashMap<String, String>,
+    body: &str,
+) -> BridgeReply {
+    let route = "/handcash-device/v1/holding";
+    let vault_accounts = services.list_vault_accounts();
+    let (master_ik, active_index, candidates) = {
+        let Ok(guard) = services.session.lock() else {
+            return error_reply(503, "WALLET_LOCKED", "Session unavailable.");
+        };
+        let Some(ref active) = *guard else {
+            return error_reply(503, "WALLET_LOCKED", "Unlock HandCash on this device first.");
+        };
+        let mut candidates: Vec<(Option<u32>, SecretKeyBytes)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for acc in &vault_accounts {
+            if !acc.held_here {
+                continue;
+            }
+            if let Ok(k) = active.vault.master.account_private_key(acc.index) {
+                if let Ok(ik) = k.public_key_hex() {
+                    if seen.insert(ik.to_ascii_lowercase()) {
+                        candidates.push((Some(acc.index), k));
+                    }
+                }
+            }
+        }
+        if let Ok(vroot) = active.vault.master.account_private_key(0) {
+            if let Ok(ik) = vroot.public_key_hex() {
+                if seen.insert(ik.to_ascii_lowercase()) {
+                    candidates.push((None, vroot));
+                }
+            }
+        }
+        (
+            active.vault.record.identity_key.clone(),
+            active.summary.account_index,
+            candidates,
+        )
+    };
+
+    let auth_hdr = auth_header_value(headers);
+    let now = now_ms();
+    let matched = candidates.iter().find_map(|(_, key)| {
+        verify_device_auth(key, auth_hdr, "POST", route, replay, now)
+            .map(|nonce| (key.clone(), nonce))
+    });
+    let Some((auth_key, nonce)) = matched else {
+        return error_reply(401, "DEVICE_AUTH_REQUIRED", "Only devices signed in to this wallet may ask.");
+    };
+
+    let Ok(outer) = serde_json::from_str::<Value>(body) else {
+        return error_reply(400, "BAD_REQUEST", "Invalid JSON body.");
+    };
+    let Some(sealed_in) = outer.get("sealed").and_then(Value::as_str) else {
+        return error_reply(400, "BAD_REQUEST", "Missing sealed payload.");
+    };
+    let Ok(inner_val) = open_from_peer(&auth_key, &nonce, sealed_in) else {
+        return error_reply(400, "BAD_REQUEST", "Could not decrypt direct holding request.");
+    };
+    let inner_str = inner_val.to_string();
+    let device_id = local_device_id(services);
+
+    // Match against any locally held account whose identity key signed the release-request.
+    for (idx_opt, key) in candidates {
+        let Some(index) = idx_opt else { continue; };
+        let Ok(ik) = key.public_key_hex() else { continue; };
+        let ik_lower = ik.to_ascii_lowercase();
+        let Some(crate::native_services::HoldingMessage::ReleaseRequest(req)) =
+            crate::native_services::parse_holding_message(&inner_str, &ik_lower)
+        else {
+            continue;
+        };
+        if req.device_id == device_id {
+            return error_reply(400, "SELF_REQUEST", "Ignoring own release request.");
+        }
+        let local = crate::native_services::read_local_holding(services, &master_ik, index);
+        match crate::native_services::decide_request_answer(&req, &local, now) {
+            crate::native_services::RequestAnswer::Accept => {
+                let Ok(accept_env) = crate::native_services::build_signed_release_accept(
+                    &key,
+                    &device_id,
+                    &req.nonce,
+                    now_ms(),
+                ) else {
+                    return error_reply(500, "SIGN_FAILED", "Failed to sign release-accept.");
+                };
+                let svc_bg = Arc::clone(services);
+                let master_bg = master_ik.clone();
+                let ik_bg = ik_lower.clone();
+                let key_bg = key.clone();
+                let dev_bg = device_id.clone();
+                let req_dev = req.device_id.clone();
+                let local_seq = local.seq();
+                let is_active = index == active_index;
+                services.engine.runtime_handle().spawn(async move {
+                    crate::native_services::complete_accepted_release(
+                        &svc_bg,
+                        &master_bg,
+                        index,
+                        &ik_bg,
+                        &key_bg,
+                        &dev_bg,
+                        &req_dev,
+                        local_seq,
+                        is_active,
+                    )
+                    .await;
+                });
+                let reply_payload = json!({ "ok": true, "accepted": true, "accept": accept_env });
+                return match seal_for_peer(&auth_key, &nonce, &reply_payload) {
+                    Ok(sealed) => BridgeReply {
+                        status: 200,
+                        body: json!({ "sealed": sealed }).to_string(),
+                    },
+                    Err(e) => error_reply(500, "SEAL_FAILED", &e),
+                };
+            }
+            _ => {
+                let reply_payload = json!({ "ok": true, "accepted": false });
+                return match seal_for_peer(&auth_key, &nonce, &reply_payload) {
+                    Ok(sealed) => BridgeReply {
+                        status: 200,
+                        body: json!({ "sealed": sealed }).to_string(),
+                    },
+                    Err(e) => error_reply(500, "SEAL_FAILED", &e),
+                };
+            }
+        }
+    }
+    let reply_payload = json!({ "ok": true, "accepted": false });
+    match seal_for_peer(&auth_key, &nonce, &reply_payload) {
+        Ok(sealed) => BridgeReply {
+            status: 200,
+            body: json!({ "sealed": sealed }).to_string(),
+        },
+        Err(e) => error_reply(500, "SEAL_FAILED", &e),
+    }
+}
+
+/// Try sending a signed BRC-249 `release-request` directly to connected peer devices over
+/// `/handcash-device/v1/holding` before falling back to the BRC-33 `account-holding` box.
+pub async fn send_direct_release_request(
+    services: &AppServices,
+    account_root: &SecretKeyBytes,
+    identity_key: &str,
+    req_env: &crate::native_services::ReleaseRequestEnvelope,
+) -> Option<crate::native_services::ReleaseAcceptEnvelope> {
+    let vault_accounts = services.list_vault_accounts();
+    let (vault_account_keys, vault_root) = {
+        let guard = services.session.lock().ok()?;
+        let active = guard.as_ref()?;
+        let mut keys = std::collections::HashSet::new();
+        if let Some(ik) = normalize_issuer_identity_key(&active.summary.identity_key) {
+            keys.insert(ik);
+        }
+        if let Some(ik) = normalize_issuer_identity_key(identity_key) {
+            keys.insert(ik);
+        }
+        for acc in &vault_accounts {
+            if let Some(ik) = normalize_issuer_identity_key(&acc.identity_key) {
+                keys.insert(ik);
+            }
+        }
+        (keys, active.vault.master.account_private_key(0).ok())
+    };
+
+    let mut seen_urls = std::collections::HashSet::new();
+    let peers: Vec<String> = services
+        .durable
+        .get(DEVICE_WALLETS_STORAGE_KEY)
+        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|w| {
+            if w.get("isLocal").and_then(Value::as_bool) == Some(true) {
+                return None;
+            }
+            let ik = w
+                .get("identityKey")
+                .and_then(Value::as_str)
+                .and_then(normalize_issuer_identity_key)?;
+            if !vault_account_keys.contains(&ik) {
+                return None;
+            }
+            let url = w.get("peerBaseUrl").and_then(Value::as_str)?.trim();
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return None;
+            }
+            let clean = url.trim_end_matches('/').to_string();
+            if !seen_urls.insert(clean.clone()) {
+                return None;
+            }
+            Some(clean)
+        })
+        .collect();
+    if peers.is_empty() {
+        return None;
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .ok()?;
+    let route = "/handcash-device/v1/holding";
+    let req_val = serde_json::to_value(req_env).ok()?;
+    let mut auth_roots: Vec<&SecretKeyBytes> = vec![account_root];
+    if let Some(ref vr) = vault_root {
+        if vr.as_bytes() != account_root.as_bytes() {
+            auth_roots.push(vr);
+        }
+    }
+    for base_url in peers {
+        let url = format!("{base_url}{route}");
+        for auth_root in &auth_roots {
+            let Ok((auth_hdr, nonce)) = create_device_auth(auth_root, "POST", route, now_ms()) else {
+                continue;
+            };
+            let Ok(sealed_req) = seal_for_peer(auth_root, &nonce, &req_val) else {
+                continue;
+            };
+            let Ok(resp) = client
+                .post(&url)
+                .header(DEVICE_PEER_AUTH_HEADER, auth_hdr)
+                .header("content-type", "application/json")
+                .header("accept", "application/json")
+                .body(json!({ "sealed": sealed_req }).to_string())
+                .send()
+                .await
+            else {
+                break;
+            };
+            if resp.status().as_u16() == 401 {
+                continue;
+            }
+            if !resp.status().is_success() {
+                break;
+            }
+            let Ok(body_val) = resp.json::<Value>().await else {
+                break;
+            };
+            let Some(sealed_resp) = body_val.get("sealed").and_then(Value::as_str) else {
+                break;
+            };
+            let Ok(reply) = open_from_peer(auth_root, &nonce, sealed_resp) else {
+                break;
+            };
+            if reply.get("accepted").and_then(Value::as_bool) != Some(true) {
+                break;
+            }
+            let Some(accept_val) = reply.get("accept") else {
+                break;
+            };
+            let accept_str = accept_val.to_string();
+            if let Some(crate::native_services::HoldingMessage::ReleaseAccept(acc)) =
+                crate::native_services::parse_holding_message(&accept_str, identity_key)
+            {
+                if acc.nonce == req_env.nonce && acc.device_id != req_env.device_id {
+                    return Some(acc);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Fetch missing identity profiles, BAP packages, and card links from all connected

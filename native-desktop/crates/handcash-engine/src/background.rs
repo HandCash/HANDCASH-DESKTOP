@@ -14,17 +14,19 @@ use crate::layers::HoldingFreshness;
 use crate::projector::{DirtySlices, ViewProjector};
 use crate::scheduler::WorkScheduler;
 use handcash_bitcoin::beef::Beef;
-use handcash_bitcoin::brc150::{verify_lineage, Brc150Verdict, DEFAULT_MAX_HOPS};
+use handcash_bitcoin::brc150::{
+    required_lineage_txids, verify_lineage, Brc150Verdict, DEFAULT_MAX_HOPS,
+};
 use handcash_bitcoin::header::BlockHeader;
 use handcash_net::{BroadcastVerdict, Broadcaster, ChainFetcher, HeaderFetcher, TxSourceKind};
 use handcash_storage::{AccountStore, BlockHeaderRow};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
-const HOLDING_TICK_SECS: u64 = 5;
 const PROOF_POLL_SECS: u64 = 20;
 const BRC150_IDLE_SECS: u64 = 30;
 const DELTA_SEAL_SECS: u64 = 45;
@@ -120,32 +122,21 @@ pub fn spawn_background_runtime(
     };
 
     handle.spawn(async move {
-        let mut holding_tick = tokio::time::interval(Duration::from_secs(HOLDING_TICK_SECS));
         let mut proof_tick = tokio::time::interval(Duration::from_secs(PROOF_POLL_SECS));
         let mut brc150_tick = tokio::time::interval(Duration::from_secs(BRC150_IDLE_SECS));
         let mut seal_tick = tokio::time::interval(Duration::from_secs(DELTA_SEAL_SECS));
 
         // Skip immediate burst on boot so unlock/paint gets full priority.
-        holding_tick.reset();
         proof_tick.reset();
         brc150_tick.reset();
         seal_tick.reset();
+        let _ = &suspension_gaps;
 
         loop {
             tokio::select! {
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
                         break;
-                    }
-                }
-                _ = holding_tick.tick() => {
-                    let now = now_ms() as u64;
-                    let paused = {
-                        let mut h = ctx.holding.lock().unwrap_or_else(|e| e.into_inner());
-                        h.record_serve_tick(now)
-                    };
-                    if paused {
-                        suspension_gaps.fetch_add(1, Ordering::AcqRel);
                     }
                 }
                 _ = proof_tick.tick() => {
@@ -407,18 +398,100 @@ pub async fn verify_brc150_with_hydration(
     expected_origin: Option<&str>,
     seed_beef_bytes: Option<&[u8]>,
 ) -> Brc150Verdict {
-    verify_brc150_with_hydration_and_beef(ctx, tip_outpoint, expected_origin, seed_beef_bytes)
+    verify_brc150_inner(ctx, tip_outpoint, expected_origin, seed_beef_bytes, false)
         .await
         .0
 }
 
-/// Same as [`verify_brc150_with_hydration`], also returning the full hydrated BEEF bytes
-/// when lineage verification succeeds (needed to build a publishable BRC-150 v2 proof).
+/// Same as [`verify_brc150_with_hydration`], also returning a pruned, structurally valid
+/// (`Beef::verify_structural(false)`) plain BEEF v2 when lineage verification succeeds
+/// (required by BRC-CLOUD `marketProof.js` `Beef.verifyValid(false)`).
 pub async fn verify_brc150_with_hydration_and_beef(
     ctx: &BackgroundContext,
     tip_outpoint: &str,
     expected_origin: Option<&str>,
     seed_beef_bytes: Option<&[u8]>,
+) -> (Brc150Verdict, Vec<u8>) {
+    verify_brc150_inner(ctx, tip_outpoint, expected_origin, seed_beef_bytes, true).await
+}
+
+/// Hydrate `txid` into `beef` from SQLite cold blobs or `ChainFetcher`.
+/// When `prefer_beef` is true, a cached `raw_tx` (or a BEEF without a matching BUMP for `txid`)
+/// triggers a BEEF-only network upgrade attempt before falling back to the raw bytes.
+async fn hydrate_tx_into_beef(
+    ctx: &BackgroundContext,
+    beef: &mut Beef,
+    txid: &str,
+    prefer_beef: bool,
+    allow_raw: bool,
+) -> bool {
+    let mut local_raw_fallback: Option<Vec<u8>> = None;
+
+    // 1. Try local SQLite cold blob store first (microseconds).
+    if let Ok(Some((kind, bytes))) = ctx.store.get_tx_source_bytes(txid) {
+        if kind == "beef" {
+            if let Ok(parsed) = Beef::from_bytes(&bytes) {
+                beef.merge_beef(parsed);
+                if beef.has_matching_bump(txid) || (!prefer_beef && beef.find_tx(txid).is_some()) {
+                    return true;
+                }
+            }
+        } else if !prefer_beef {
+            if beef.merge_raw_tx(&bytes).is_ok() && beef.find_tx(txid).is_some() {
+                return true;
+            }
+        } else {
+            local_raw_fallback = Some(bytes);
+        }
+    }
+
+    // 2. Try rate-limited, singleflight ChainFetcher.
+    // If we already have a local raw fallback (or tx in beef), only ask the network for a BEEF
+    // upgrade so we don't waste requests re-fetching raw bytes.
+    let net_allow_raw = allow_raw && local_raw_fallback.is_none() && beef.find_tx(txid).is_none();
+    if let Ok(src) = ctx.fetcher.fetch_tx_source(txid, net_allow_raw).await {
+        let kind_label = match src.kind {
+            TxSourceKind::Beef => "beef",
+            TxSourceKind::RawTx => "raw_tx",
+        };
+        let _ = ctx
+            .store
+            .upsert_tx_blob(txid, kind_label, &src.bytes, now_ms());
+        match src.kind {
+            TxSourceKind::Beef => {
+                if let Ok(parsed) = Beef::from_bytes(&src.bytes) {
+                    beef.merge_beef(parsed);
+                    if beef.find_tx(txid).is_some() {
+                        return true;
+                    }
+                }
+            }
+            TxSourceKind::RawTx => {
+                if beef.merge_raw_tx(&src.bytes).is_ok() && beef.find_tx(txid).is_some() {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 3. Fall back to local raw_tx bytes if network BEEF upgrade was unavailable (e.g. unconfirmed).
+    if allow_raw {
+        if let Some(raw) = local_raw_fallback {
+            if beef.merge_raw_tx(&raw).is_ok() && beef.find_tx(txid).is_some() {
+                return true;
+            }
+        }
+    }
+
+    beef.find_tx(txid).is_some()
+}
+
+async fn verify_brc150_inner(
+    ctx: &BackgroundContext,
+    tip_outpoint: &str,
+    expected_origin: Option<&str>,
+    seed_beef_bytes: Option<&[u8]>,
+    require_structural_beef: bool,
 ) -> (Brc150Verdict, Vec<u8>) {
     let mut beef = match seed_beef_bytes {
         Some(bytes) if !bytes.is_empty() => match Beef::from_bytes(bytes) {
@@ -436,12 +509,16 @@ pub async fn verify_brc150_with_hydration_and_beef(
         _ => Beef::default(),
     };
 
+    let mut proven_verdict: Option<Brc150Verdict> = None;
     for _step in 0..MAX_BRC150_FETCH_HOPS_PER_ITEM {
         let verdict = verify_lineage(tip_outpoint, expected_origin, &beef, DEFAULT_MAX_HOPS);
         let missing_txid = match &verdict {
             Brc150Verdict::Proven { .. } => {
-                let full_beef = beef.to_bytes().unwrap_or_default();
-                return (verdict, full_beef);
+                if !require_structural_beef {
+                    return (verdict, Vec::new());
+                }
+                proven_verdict = Some(verdict);
+                break;
             }
             Brc150Verdict::Unproven {
                 missing_txid: Some(id),
@@ -450,63 +527,75 @@ pub async fn verify_brc150_with_hydration_and_beef(
             Brc150Verdict::Unproven { .. } => return (verdict, Vec::new()),
         };
 
-        // Try local SQLite cold blob store first (microseconds).
-        if let Ok(Some((kind, bytes))) = ctx.store.get_tx_source_bytes(&missing_txid) {
-            let merged = if kind == "beef" {
-                Beef::from_bytes(&bytes)
-                    .map(|b| {
-                        beef.merge_beef(b);
-                        true
-                    })
-                    .unwrap_or(false)
-            } else {
-                beef.merge_raw_tx(&bytes).is_ok()
-            };
-            if merged && beef.find_tx(&missing_txid).is_some() {
-                continue;
-            }
-        }
-
-        // Fall back to rate-limited, singleflight ChainFetcher and persist in SQLite cold blobs.
-        match ctx.fetcher.fetch_tx_source(&missing_txid, true).await {
-            Ok(src) => {
-                let kind_label = match src.kind {
-                    TxSourceKind::Beef => "beef",
-                    TxSourceKind::RawTx => "raw_tx",
-                };
-                let _ = ctx
-                    .store
-                    .upsert_tx_blob(&missing_txid, kind_label, &src.bytes, now_ms());
-                let merged = match src.kind {
-                    TxSourceKind::Beef => Beef::from_bytes(&src.bytes)
-                        .map(|b| {
-                            beef.merge_beef(b);
-                            true
-                        })
-                        .unwrap_or(false),
-                    TxSourceKind::RawTx => beef.merge_raw_tx(&src.bytes).is_ok(),
-                };
-                if !merged || beef.find_tx(&missing_txid).is_none() {
-                    return (
-                        Brc150Verdict::Unproven {
-                            reason: format!("fetched source for {missing_txid} did not decode cleanly"),
-                            missing_txid: Some(missing_txid),
-                        },
-                        Vec::new(),
-                    );
-                }
-            }
-            Err(_) => return (verdict, Vec::new()),
+        if !hydrate_tx_into_beef(ctx, &mut beef, &missing_txid, require_structural_beef, true).await {
+            return (verdict, Vec::new());
         }
     }
 
-    (
-        Brc150Verdict::Unproven {
-            reason: format!("exceeded {MAX_BRC150_FETCH_HOPS_PER_ITEM} hydration hops"),
-            missing_txid: None,
-        },
-        Vec::new(),
-    )
+    let Some(verdict) = proven_verdict else {
+        return (
+            Brc150Verdict::Unproven {
+                reason: format!("exceeded {MAX_BRC150_FETCH_HOPS_PER_ITEM} hydration hops"),
+                missing_txid: None,
+            },
+            Vec::new(),
+        );
+    };
+
+    // Phase 2 (publishable provenance BEEF): upgrade any unproven transactions in the lineage
+    // closure to BEEF with BUMPs, hydrate any remaining missing/txid-only inputs of unconfirmed
+    // transactions recursively down to BUMPs, prune out unrelated txs / txid-only stubs / unused
+    // BUMPs, and verify structural validity (`verifyValid(false)`).
+    let required = required_lineage_txids(tip_outpoint, &beef, DEFAULT_MAX_HOPS);
+    let mut attempted_beef: HashSet<String> = HashSet::new();
+    let mut attempted_any: HashSet<String> = HashSet::new();
+    for _step in 0..MAX_BRC150_FETCH_HOPS_PER_ITEM {
+        let (unproven, missing) = beef.closure_unproven_and_missing(&required);
+        if let Some(txid) = unproven.into_iter().find(|id| !attempted_beef.contains(id)) {
+            attempted_beef.insert(txid.clone());
+            let _ = hydrate_tx_into_beef(ctx, &mut beef, &txid, true, false).await;
+            continue;
+        }
+        if let Some(txid) = missing.into_iter().find(|id| !attempted_any.contains(id)) {
+            attempted_any.insert(txid.clone());
+            attempted_beef.insert(txid.clone());
+            let _ = hydrate_tx_into_beef(ctx, &mut beef, &txid, true, true).await;
+            continue;
+        }
+        break;
+    }
+
+    let pruned = match beef.prune_for_roots(&required) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                Brc150Verdict::Unproven {
+                    reason: format!("provenance BEEF incomplete: {e}"),
+                    missing_txid: None,
+                },
+                Vec::new(),
+            );
+        }
+    };
+    if let Err(e) = pruned.verify_structural(false) {
+        return (
+            Brc150Verdict::Unproven {
+                reason: format!("provenance BEEF failed structural verification: {e}"),
+                missing_txid: None,
+            },
+            Vec::new(),
+        );
+    }
+    match pruned.to_bytes() {
+        Ok(bytes) if !bytes.is_empty() => (verdict, bytes),
+        _ => (
+            Brc150Verdict::Unproven {
+                reason: "failed to serialize provenance BEEF".into(),
+                missing_txid: None,
+            },
+            Vec::new(),
+        ),
+    }
 }
 
 pub fn header_to_row(h: &BlockHeader) -> BlockHeaderRow {

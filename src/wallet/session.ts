@@ -1212,6 +1212,10 @@ export async function switchVaultAccount(args: {
     })
     throw new Error(ACCOUNT_SWITCH_BUSY)
   }
+  // Resolve the target wallet before mutating activeIndex or disposing the
+  // outgoing runtime so a buildWallet failure leaves the current account intact.
+  const wallet = await target
+  const readyAt = Date.now()
   setActiveVaultAccountIndex(vaultIdentityKey(args.vaultMaster), args.accountIndex)
   logDiag('vault-account', 'info', 'switch', {
     from: active?.accountIndex ?? null,
@@ -1231,8 +1235,6 @@ export async function switchVaultAccount(args: {
     })
   }
   const drainMs = Date.now() - fenceStarted
-  const wallet = await target
-  const readyAt = Date.now()
   markWarmWalletSelected(unit)
   const selected = await selectWallet(wallet, false)
   console.info(

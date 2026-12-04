@@ -115,6 +115,8 @@ export type VaultAccount = {
   /** Stable index. 0 is the primary account. */
   index: number
   name: string
+  /** Epoch ms of last explicit rename; absent/0 for default names. */
+  nameUpdatedAt?: number
   identityKey: string
   /** Absent on stores written before holding existed: held here, unpublished. */
   holding?: AccountHolding
@@ -323,12 +325,53 @@ export function renameVaultAccount(args: {
   masterIdentityKey: string
   index: number
   name: string
+  updatedAt?: number
 }): VaultAccountStore {
   const store = readVaultAccounts(args.masterIdentityKey)
   const acct = store.accounts.find((a) => a.index === args.index)
-  if (acct) acct.name = args.name.trim() || acct.name
+  if (acct) {
+    const trimmed = args.name.trim()
+    if (trimmed) {
+      acct.name = trimmed.slice(0, 80)
+      acct.nameUpdatedAt = args.updatedAt ?? Date.now()
+    }
+  }
   writeVaultAccounts(store)
   return store
+}
+
+export function isDefaultVaultAccountName(index: number, name: string): boolean {
+  const t = name.trim()
+  if (index === 0) return t === 'Primary' || t === 'Wallet 0' || t === 'Account 0'
+  return t === `Wallet ${index}` || t === `Account ${index}`
+}
+
+export function mergeSyncedVaultAccountNames(
+  masterIdentityKey: string,
+  incoming: Record<string, { name: string; updatedAt?: number }>,
+): number {
+  const store = readVaultAccounts(masterIdentityKey)
+  let updated = 0
+  for (const acct of store.accounts) {
+    const ik = acct.identityKey.trim().toLowerCase()
+    const entry = incoming[ik]
+    if (!entry || typeof entry.name !== 'string') continue
+    const nextName = entry.name.trim().slice(0, 80)
+    if (!nextName) continue
+    const nextAt = typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt) && entry.updatedAt > 0 ? Math.trunc(entry.updatedAt) : 0
+    const localAt = typeof acct.nameUpdatedAt === 'number' && Number.isFinite(acct.nameUpdatedAt) && acct.nameUpdatedAt > 0 ? Math.trunc(acct.nameUpdatedAt) : 0
+    const shouldAdopt =
+      nextAt > localAt ||
+      (localAt === 0 && nextAt === 0 && isDefaultVaultAccountName(acct.index, acct.name) && !isDefaultVaultAccountName(acct.index, nextName))
+    if (!shouldAdopt) continue
+    if (acct.name !== nextName || (nextAt > 0 && acct.nameUpdatedAt !== nextAt)) {
+      acct.name = nextName
+      if (nextAt > 0) acct.nameUpdatedAt = nextAt
+      updated++
+    }
+  }
+  if (updated > 0) writeVaultAccounts(store)
+  return updated
 }
 
 export function setActiveVaultAccountIndex(

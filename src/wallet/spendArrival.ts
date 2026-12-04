@@ -6,7 +6,10 @@ import { recomposeWallet } from './recompose'
 
 export async function mergeArrivedForSpend(): Promise<void> {
   const result = await recomposeWallet({ reason: 'account-arrived', history: 'mergeArrived' })
-  if (result.history === 'failed') {
+  const allowedSkip =
+    result.history === 'skipped' &&
+    (result.historyError === 'no backup url' || result.historyError === 'no remote backup')
+  if (result.history === 'failed' || (result.history !== 'synced' && !allowedSkip)) {
     throw new Error(
       'This wallet moved here but its history could not be loaded, so it was not spent. Check the connection and try again.',
     )

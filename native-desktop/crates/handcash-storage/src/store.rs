@@ -658,6 +658,56 @@ impl AccountStore {
         })
     }
 
+    /// Strictly read-only balance summary from an existing `wallet.sqlite3` file without
+    /// creating, migrating, or activating the account (used for read-only viewed accounts).
+    pub fn balance_summary_readonly(path: &Path) -> Option<BalanceBreakdown> {
+        if !path.is_file() {
+            return None;
+        }
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
+        let has_rows: i64 = conn
+            .query_row("SELECT (SELECT COUNT(*) FROM utxos) + (SELECT COUNT(*) FROM transactions)", [], |r| r.get(0))
+            .ok()?;
+        if has_rows <= 0 {
+            return None;
+        }
+        let (spendable, spendable_count): (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(satoshis), 0), COUNT(*) FROM utxos WHERE is_change = 1 AND state = 'spendable'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        let pending_change: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(satoshis), 0) FROM utxos WHERE is_change = 1 AND state = 'unconfirmed_change'",
+                [],
+                |r| r.get(0),
+            )
+            .ok()?;
+        let item_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM items i JOIN utxos u ON u.outpoint = i.outpoint WHERE u.state IN ('spendable', 'reserved', 'unconfirmed_change')",
+                [],
+                |r| r.get(0),
+            )
+            .ok()?;
+        let spendable_u64 = spendable.max(0) as u64;
+        let pending_u64 = pending_change.max(0) as u64;
+        Some(BalanceBreakdown {
+            spendable_sats: spendable_u64,
+            pending_change_sats: pending_u64,
+            displayed_sats: spendable_u64.saturating_add(pending_u64),
+            spendable_utxo_count: spendable_count.max(0) as u64,
+            item_count: item_count.max(0) as u64,
+        })
+    }
+
     /// Bounded keyset-paginated item catalog read (clamped to `MAX_PAGE_SLICE = 100`).
     pub fn read_items_page(
         &self,

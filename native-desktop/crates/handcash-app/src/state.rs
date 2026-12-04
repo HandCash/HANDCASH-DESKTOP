@@ -2640,6 +2640,7 @@ impl AppServices {
     }
 
     /// Switch the active BRC-208 vault sub-account on this device.
+    /// Fails closed if `target_index` is listed as held on another device (BRC-249).
     pub fn switch_vault_account(&self, target_index: u32) -> Result<SessionSummary, String> {
         let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let active = guard
@@ -2649,6 +2650,31 @@ impl AppServices {
         let chain = active.vault.record.chain.clone();
         let handle = active.vault.record.handle.clone();
         let testnet = chain != "main";
+
+        // BRC-249 guard: never open or activate a signing engine for an account held elsewhere.
+        let store_key = format!("{VAULT_ACCOUNTS_PREFIX}{master_ik}");
+        if let Some(raw) = self.durable.get(&store_key) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(arr) = v.get("accounts").and_then(Value::as_array) {
+                    if let Some(item) = arr.iter().find(|a| {
+                        a.get("index").and_then(Value::as_u64) == Some(target_index as u64)
+                    }) {
+                        let held_here = item
+                            .get("holding")
+                            .and_then(|h| h.get("kind"))
+                            .and_then(Value::as_str)
+                            .map(|k| k == "here")
+                            .unwrap_or(true);
+                        if !held_here {
+                            return Err(
+                                "This wallet is held by another device. Move it here from the wallet menu first."
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         let acc_key = active
             .vault
@@ -2671,7 +2697,6 @@ impl AppServices {
 
         // Persist `activeIndex` (and ensure the target account entry exists, clearing any
         // persisted `viewedIndex`) in `handcash.vault-accounts.v1:<masterIdentityKey>`.
-        let store_key = format!("{VAULT_ACCOUNTS_PREFIX}{master_ik}");
         let mut store_val = self
             .durable
             .get(&store_key)
@@ -3317,6 +3342,17 @@ impl AppServices {
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|s| s.vault.master.key_hex().to_string()))
+    }
+
+    /// Active BRC-208 sub-account root key hex (equals `vault.master` for account #0).
+    pub fn active_account_root_key_hex(&self) -> Option<String> {
+        self.session
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .map(|s| handcash_primitives::encoding::encode_hex(s.deriver.root_key().as_bytes()))
+            })
     }
 
     pub fn verify_password(&self, password: &str) -> Result<(), String> {
@@ -4341,19 +4377,19 @@ impl AppServices {
             engine_generation: base.engine_generation,
             ..Default::default()
         };
-        let mut balance_known = self.populate_snapshot_from_toolbox(summary, &mut snap);
-        if !balance_known {
-            if let Ok(cache) = self.viewed_cloud_snapshots.lock() {
-                if let Some(cloud) = cache.get(&summary.account_id) {
-                    snap.balance = cloud.balance.clone();
-                    snap.items = cloud.items.clone();
-                    snap.items_total = cloud.items_total;
-                    snap.item_art = cloud.item_art.clone();
-                    snap.item_meta = cloud.item_meta.clone();
-                    snap.activity = cloud.activity.clone();
-                    snap.activity_total = cloud.activity_total;
-                    balance_known = true;
-                }
+        // For a viewed (elsewhere-held) account, cloud snapshots are authoritative over
+        // any stale local SQLite left behind from when this device previously held it.
+        let mut balance_known = false;
+        if let Ok(cache) = self.viewed_cloud_snapshots.lock() {
+            if let Some(cloud) = cache.get(&summary.account_id) {
+                snap.balance = cloud.balance.clone();
+                snap.items = cloud.items.clone();
+                snap.items_total = cloud.items_total;
+                snap.item_art = cloud.item_art.clone();
+                snap.item_meta = cloud.item_meta.clone();
+                snap.activity = cloud.activity.clone();
+                snap.activity_total = cloud.activity_total;
+                balance_known = true;
             }
         }
         if !balance_known {
@@ -4366,6 +4402,15 @@ impl AppServices {
                 if let Ok(mut cache) = self.viewed_cloud_snapshots.lock() {
                     cache.insert(summary.account_id.clone(), persisted);
                 }
+                balance_known = true;
+            }
+        }
+        if !balance_known {
+            balance_known = self.populate_snapshot_from_toolbox(summary, &mut snap);
+        }
+        if !balance_known {
+            if let Some(bal) = self.engine.read_account_balance_readonly(&summary.account_id) {
+                snap.balance = bal.into();
                 balance_known = true;
             }
         }
@@ -5530,17 +5575,37 @@ impl AppServices {
                     let target_id = row.activity_id.clone();
                     if let Some(prev) = activity_meta.get_mut(&target_id) {
                         if meta.is_item && !meta.is_token && prev.is_item && !prev.is_token {
-                            prev.batch_count = prev.batch_count.max(1) + 1;
-                            if let Some(ref img) = meta.item_image {
-                                if prev.item_image.is_none() {
-                                    prev.item_image = Some(img.clone());
-                                } else if prev.stack_images.len() < 2
-                                    && prev.item_image.as_deref() != Some(img.as_str())
-                                {
-                                    prev.stack_images.push(img.clone());
+                            let same_origin = meta.item_origin.as_deref().zip(prev.item_origin.as_deref())
+                                .is_some_and(|(a, b)| !a.is_empty() && origin_art_key(a) == origin_art_key(b));
+                            let same_outpoint = meta.item_outpoint.as_deref().zip(prev.item_outpoint.as_deref())
+                                .is_some_and(|(a, b)| !a.is_empty() && origin_art_key(a) == origin_art_key(b));
+                            if same_origin || same_outpoint {
+                                if prev.method.is_none() { prev.method = meta.method; }
+                                if prev.note.is_none() { prev.note = meta.note; }
+                                if prev.item_name.is_none() || prev.item_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("collectable")) {
+                                    if meta.item_name.is_some() { prev.item_name = meta.item_name; }
                                 }
+                                if prev.item_origin.is_none() { prev.item_origin = meta.item_origin; }
+                                if prev.item_outpoint.is_none() { prev.item_outpoint = meta.item_outpoint; }
+                                let upgrade_img = meta.item_image.as_deref().is_some_and(|u| u.starts_with("data:"))
+                                    && prev.item_image.as_deref().is_none_or(|u| !u.starts_with("data:"));
+                                if prev.item_image.is_none() || upgrade_img {
+                                    prev.item_image = meta.item_image;
+                                }
+                                prev.item_proven |= meta.item_proven;
+                            } else {
+                                prev.batch_count = prev.batch_count.max(1) + 1;
+                                if let Some(ref img) = meta.item_image {
+                                    if prev.item_image.is_none() {
+                                        prev.item_image = Some(img.clone());
+                                    } else if prev.stack_images.len() < 2
+                                        && prev.item_image.as_deref() != Some(img.as_str())
+                                    {
+                                        prev.stack_images.push(img.clone());
+                                    }
+                                }
+                                prev.assets.extend(meta.assets);
                             }
-                            prev.assets.extend(meta.assets);
                         } else {
                             if prev.method.is_none() { prev.method = meta.method; }
                             if prev.sender_name.is_none() { prev.sender_name = meta.sender_name; }
@@ -5858,17 +5923,16 @@ impl AppServices {
             }
 
             if !nft_assets.is_empty() && !meta.is_token {
-                // Deduplicate by outpoint so a self-transfer doesn't double-count in the same row.
-                let mut seen_ops: HashSet<String> = HashSet::new();
+                // Deduplicate by origin (falling back to outpoint) so a market-list, cancel, or
+                // self-transfer (which both spends the old tip and creates a new 1sat output for
+                // the same item) counts as 1 item and retains local art/provenance from either row.
+                let mut seen_by_key: HashMap<String, usize> = HashMap::new();
                 let mut built_assets: Vec<ActivityAssetDetail> = Vec::new();
                 let mut all_spent = true;
                 let mut any_proven = meta.item_proven;
 
                 for a in &nft_assets {
                     let op_us = origin_art_key(&a.outpoint);
-                    if !seen_ops.insert(op_us.clone()) {
-                        continue;
-                    }
                     if a.role != "spent" {
                         all_spent = false;
                     }
@@ -5879,6 +5943,11 @@ impl AppServices {
                         .filter(|o| origin_art_key(o) != op_us || orig_us == op_us)
                         .unwrap_or_else(|| a.origin_outpoint.clone());
                     let resolved_orig_us = origin_art_key(&resolved_origin);
+                    let dedup_key = if !resolved_orig_us.is_empty() {
+                        resolved_orig_us.clone()
+                    } else {
+                        op_us.clone()
+                    };
                     let media_orig = res_media
                         .or_else(|| held_media_by_key.get(&op_us).cloned())
                         .or_else(|| held_media_by_key.get(&resolved_orig_us).cloned());
@@ -5922,6 +5991,27 @@ impl AppServices {
                         }
                     }
 
+                    if let Some(&existing_idx) = seen_by_key.get(&dedup_key) {
+                        let existing = &mut built_assets[existing_idx];
+                        let upgrade_img = img.as_deref().is_some_and(|u| u.starts_with("data:"))
+                            && existing.image.as_deref().is_none_or(|u| !u.starts_with("data:"));
+                        if existing.image.is_none() || upgrade_img {
+                            existing.image = img;
+                        }
+                        if existing.name.eq_ignore_ascii_case("collectable") && !name.eq_ignore_ascii_case("collectable") {
+                            existing.name = name;
+                        }
+                        if existing.app.is_none() {
+                            existing.app = app;
+                        }
+                        existing.proven |= proven;
+                        if a.role != "spent" {
+                            existing.outpoint = Some(a.outpoint.clone());
+                            existing.role = Some(a.role.clone());
+                        }
+                        continue;
+                    }
+                    seen_by_key.insert(dedup_key, built_assets.len());
                     built_assets.push(ActivityAssetDetail {
                         name,
                         outpoint: Some(a.outpoint.clone()),
@@ -5959,7 +6049,9 @@ impl AppServices {
                         if meta.item_origin.is_none() {
                             meta.item_origin = first.origin.clone();
                         }
-                        if meta.item_image.is_none() {
+                        let upgrade_img = first.image.as_deref().is_some_and(|u| u.starts_with("data:"))
+                            && meta.item_image.as_deref().is_none_or(|u| !u.starts_with("data:"));
+                        if meta.item_image.is_none() || upgrade_img {
                             meta.item_image = first.image.clone();
                         }
                     }
@@ -6163,7 +6255,13 @@ impl AppServices {
         {
             self.persist_last_trusted_balance(&summary, bal.displayed_sats);
         }
-        self.mark_account_hydrated(&summary.account_id);
+        if self
+            .engine
+            .has_wallet_state(&summary.account_id, summary.generation)
+            .unwrap_or(false)
+        {
+            self.mark_account_hydrated(&summary.account_id);
+        }
         self.notify_snapshot_changed();
         Ok(format!(
             "Sync complete: tip={}, proofs_settled={}, spent_reconciled={spent_reconciled}, brc150_proven={proven}",
@@ -6179,7 +6277,7 @@ impl AppServices {
 
     /// Active account root secret key (zeroized on drop), if unlocked.
     pub fn active_root_secret(&self) -> Option<handcash_primitives::keys::SecretKeyBytes> {
-        let hex = self.current_root_key_hex()?;
+        let hex = self.active_account_root_key_hex()?;
         handcash_primitives::keys::SecretKeyBytes::from_hex(&hex).ok()
     }
 
@@ -6361,6 +6459,17 @@ impl AppServices {
 
     /// Execute a native BSV send through `WalletEngine::send_bsv` and `Broadcaster::post_beef`.
     /// Mainnet sends remain gated until a live testnet send txid is verified.
+    /// Take ownership of an elsewhere-held viewed account on spend (`takeViewedAccountForSpend`):
+    /// moves the holder record here, switches the active signing session, and merges arrived
+    /// cloud history fail-closed before any spend proceeds.
+    pub async fn take_viewed_account_for_spend(&self, target_index: u32) -> Result<SessionSummary, String> {
+        crate::native_services::move_account_here(self, target_index).await?;
+        let summary = self.switch_vault_account(target_index)?;
+        crate::native_services::merge_arrived_for_spend(self).await?;
+        self.set_persisted_viewed_account_index(None);
+        Ok(summary)
+    }
+
     pub async fn send_bsv_async(
         &self,
         recipient: &str,
@@ -6369,6 +6478,9 @@ impl AppServices {
     ) -> Result<String, String> {
         if satoshis == 0 {
             return Err("Amount must be greater than 0 satoshis.".into());
+        }
+        if let Some(viewed_idx) = self.persisted_viewed_account_index() {
+            self.take_viewed_account_for_spend(viewed_idx).await?;
         }
         let (summary, account_id, generation, chain, deriver) = {
             let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
@@ -6459,6 +6571,9 @@ impl AppServices {
         recipient: &str,
         memo: &str,
     ) -> Result<String, String> {
+        if let Some(viewed_idx) = self.persisted_viewed_account_index() {
+            self.take_viewed_account_for_spend(viewed_idx).await?;
+        }
         let (summary, account_id, generation, chain, deriver) = {
             let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
             let active = guard
@@ -6530,6 +6645,9 @@ impl AppServices {
         outpoints: &[String],
         memo: &str,
     ) -> Result<String, String> {
+        if let Some(viewed_idx) = self.persisted_viewed_account_index() {
+            self.take_viewed_account_for_spend(viewed_idx).await?;
+        }
         let (summary, account_id, generation, chain, deriver) = {
             let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
             let active = guard
@@ -6620,6 +6738,9 @@ impl AppServices {
         mark_items_dirty: bool,
         record_default_activity: bool,
     ) -> Result<handcash_engine::SendBsvResult, String> {
+        if let Some(viewed_idx) = self.persisted_viewed_account_index() {
+            self.take_viewed_account_for_spend(viewed_idx).await?;
+        }
         let (summary, account_id, generation, deriver) = {
             let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
             let active = guard
@@ -6883,7 +7004,7 @@ impl AppServices {
             .current_session_summary()
             .ok_or_else(|| "Unlock the wallet first.".to_string())?;
         let root_key = self
-            .current_root_key_hex()
+            .active_account_root_key_hex()
             .ok_or_else(|| "Unlock the wallet first.".to_string())?;
         let secret = history_crypto_secret(&root_key)?;
         let json = self.export_live_brc38_json()?;
@@ -6938,7 +7059,7 @@ impl AppServices {
             .current_session_summary()
             .ok_or_else(|| "Unlock the wallet first.".to_string())?;
         let root_key = self
-            .current_root_key_hex()
+            .active_account_root_key_hex()
             .ok_or_else(|| "Unlock the wallet first.".to_string())?;
         let secret = history_crypto_secret(&root_key)?;
         let json = self.export_live_brc38_json_async().await?;
@@ -7027,7 +7148,7 @@ impl AppServices {
             return Err("File is too small to be a BRC-39 backup.".into());
         }
         let root_key = self
-            .current_root_key_hex()
+            .active_account_root_key_hex()
             .ok_or_else(|| "Unlock the wallet first.".to_string())?;
         let secret = history_crypto_secret(&root_key)?;
         let decrypted_json = match self
@@ -7037,13 +7158,29 @@ impl AppServices {
         {
             Ok(j) => j,
             Err(root_err) => {
-                let Some(pw) = legacy_password.map(str::trim).filter(|s| !s.is_empty()) else {
-                    return Err(root_err.to_string());
+                // Fallback 1: master vault key (for backups written by an older Rust build on sub-accounts).
+                let master_try = match self.current_root_key_hex().filter(|m| m != &root_key) {
+                    Some(master_hex) => match history_crypto_secret(&master_hex) {
+                        Ok(master_secret) => self
+                            .engine
+                            .decrypt_brc39_async(bytes.to_vec(), master_secret)
+                            .await
+                            .ok(),
+                        Err(_) => None,
+                    },
+                    None => None,
                 };
-                self.engine
-                    .decrypt_brc39_async(bytes.to_vec(), pw.to_string())
-                    .await
-                    .map_err(|_| root_err.to_string())?
+                if let Some(j) = master_try {
+                    j
+                } else {
+                    let Some(pw) = legacy_password.map(str::trim).filter(|s| !s.is_empty()) else {
+                        return Err(root_err.to_string());
+                    };
+                    self.engine
+                        .decrypt_brc39_async(bytes.to_vec(), pw.to_string())
+                        .await
+                        .map_err(|_| root_err.to_string())?
+                }
             }
         };
         let summary = self
@@ -7075,7 +7212,9 @@ impl AppServices {
             return true;
         }
         let hydrated_key = format!("{ACCOUNT_HYDRATED_PREFIX}{}", summary.account_id);
-        if self.durable.get(&hydrated_key).is_some() {
+        if self.durable.get(&hydrated_key).is_some()
+            && self.brc39_archive.list_identity(&summary.identity_key).is_empty()
+        {
             return true;
         }
         let snap = self.read_snapshot();
@@ -7085,6 +7224,16 @@ impl AppServices {
     pub fn mark_account_hydrated(&self, account_id: &str) {
         let key = format!("{ACCOUNT_HYDRATED_PREFIX}{account_id}");
         let _ = self.durable.set(&key, &now_ms().to_string(), false);
+    }
+
+    pub fn mark_account_confirmed_empty(&self, account_id: &str) {
+        let key = format!("{ACCOUNT_HYDRATED_PREFIX}{account_id}");
+        let _ = self.durable.set(&key, &format!("empty:{}", now_ms()), false);
+    }
+
+    pub fn clear_account_hydrated(&self, account_id: &str) {
+        let key = format!("{ACCOUNT_HYDRATED_PREFIX}{account_id}");
+        let _ = self.durable.remove(&key);
     }
 
     fn save_persisted_viewed_snapshot(&self, account_id: &str, snap: &WalletSnapshot) {
@@ -7152,12 +7301,40 @@ impl AppServices {
             return;
         }
         let svc = Arc::clone(self);
-        let target_account_id = self.current_session_summary().map(|s| s.account_id);
+        let target_summary = self.current_session_summary();
+        let target_owner = target_summary
+            .as_ref()
+            .map(|s| (s.account_id.clone(), s.generation));
+        if let Some(ref s) = target_summary {
+            self.host_log.append(
+                "info",
+                "recompose",
+                &format!("Starting recompose for a{} (force_cloud={force_cloud})", s.account_index),
+            );
+        }
         self.engine.runtime_handle().spawn(async move {
             match crate::native_services::recompose_wallet(&svc).await {
                 Ok(msg) => {
-                    if let Some(ref acct_id) = target_account_id {
-                        svc.mark_account_hydrated(acct_id);
+                    // Only record hydration if the session still points to the same account & generation.
+                    if let Some((ref target_acct_id, target_gen)) = target_owner {
+                        let still_same = svc.current_session_summary().is_some_and(|s| {
+                            s.account_id == *target_acct_id && s.generation == target_gen
+                        });
+                        if still_same {
+                            let has_state = svc
+                                .engine
+                                .has_wallet_state(target_acct_id, target_gen)
+                                .unwrap_or(false);
+                            let confirmed_empty_cloud = msg.contains("HTTP 404");
+                            let history_errored = msg.contains("cloud history error:")
+                                || msg.contains("local archive error:")
+                                || (!confirmed_empty_cloud && msg.contains("local history ("));
+                            if has_state {
+                                svc.mark_account_hydrated(target_acct_id);
+                            } else if confirmed_empty_cloud && !history_errored {
+                                svc.mark_account_confirmed_empty(target_acct_id);
+                            }
+                        }
                     }
                     svc.host_log.append("info", "recompose", &msg);
                 }
@@ -7253,7 +7430,7 @@ impl AppServices {
             return Err("File is too small to be a BRC-39 backup.".into());
         }
         let root_key = self
-            .current_root_key_hex()
+            .active_account_root_key_hex()
             .ok_or_else(|| "Unlock the wallet first.".to_string())?;
         let secret = history_crypto_secret(&root_key)?;
         let rt = self.engine.runtime_handle();
@@ -7263,14 +7440,30 @@ impl AppServices {
         ) {
             Ok(j) => j,
             Err(root_err) => {
-                let Some(pw) = legacy_password.map(str::trim).filter(|s| !s.is_empty()) else {
-                    return Err(root_err.to_string());
+                let master_try = match self.current_root_key_hex().filter(|m| m != &root_key) {
+                    Some(master_hex) => match history_crypto_secret(&master_hex) {
+                        Ok(master_secret) => rt
+                            .block_on(
+                                self.engine
+                                    .decrypt_brc39_async(bytes.to_vec(), master_secret),
+                            )
+                            .ok(),
+                        Err(_) => None,
+                    },
+                    None => None,
                 };
-                rt.block_on(
-                    self.engine
-                        .decrypt_brc39_async(bytes.to_vec(), pw.to_string()),
-                )
-                .map_err(|_| root_err.to_string())?
+                if let Some(j) = master_try {
+                    j
+                } else {
+                    let Some(pw) = legacy_password.map(str::trim).filter(|s| !s.is_empty()) else {
+                        return Err(root_err.to_string());
+                    };
+                    rt.block_on(
+                        self.engine
+                            .decrypt_brc39_async(bytes.to_vec(), pw.to_string()),
+                    )
+                    .map_err(|_| root_err.to_string())?
+                }
             }
         };
         self.import_brc38_json(decrypted_json)
@@ -10341,7 +10534,13 @@ mod tests {
         assert!(known, "persisted viewed snapshot cache must restore immediately without cloud reload");
         assert_eq!(viewed_snap.balance.displayed_sats, 42_000);
 
-        // 3. Switching back to a locally-held account clears viewedIndex.
+        // 3. Attempting to switch directly to an elsewhere-held account must fail closed (BRC-249).
+        assert!(
+            svc2.switch_vault_account(0).is_err(),
+            "switch_vault_account must refuse switching to an account held elsewhere"
+        );
+
+        // 4. Switching back to a locally-held account clears viewedIndex.
         svc2.switch_vault_account(1).expect("switch back to a1");
         assert_eq!(svc2.persisted_viewed_account_index(), None);
 

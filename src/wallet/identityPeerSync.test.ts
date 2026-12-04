@@ -291,4 +291,48 @@ describe('identityPeerSync & /handcash-device/v1/identities', { timeout: 30_000 
     expect(accountProfile({ chain: 'main', accountIndex: 0, identityKey: acc0Pub })?.name).toBe('Wallet Zero')
     expect(accountProfile({ chain: 'main', accountIndex: 1, identityKey: acc1Pub })?.name).toBe('Wallet One Brand')
   })
+
+  it('prioritizes own-account profiles before third-party profiles under tight bundle cap and syncs VaultAccount.name', async () => {
+    // Add several third-party profiles first
+    for (let i = 0; i < 4; i++) {
+      const thirdParty = await signIdentityProfile({
+        master: PrivateKey.fromRandom(),
+        fields: { name: `ThirdParty ${i}`, description: 'X'.repeat(180) },
+        issuedAt: new Date(Date.now() - 5_000 + i * 100).toISOString(),
+      })
+      rememberIdentityProfile('main', thirdParty)
+    }
+    // Add own-account profile last
+    const ownProf = await signIdentityProfile({
+      master: root,
+      fields: { name: 'My Own Brand', description: 'Priority profile' },
+      issuedAt: new Date(Date.now() - 1_000).toISOString(),
+    })
+    rememberIdentityProfile('main', ownProf)
+
+    // Tight cap that fits ~1-2 profiles: own profile MUST be included first
+    const tight = exportLocalIdentityBundle({
+      chain: 'main',
+      accountIndex: 0,
+      identityKey,
+      accounts: [{ index: 0, identityKey, heldHere: true, name: 'Savings Vault', nameUpdatedAt: 1_700_000_000_500 }],
+      maxBytes: 1_800,
+    })
+    expect(tight.profiles.length).toBeGreaterThanOrEqual(1)
+    expect(tight.profiles[0]?.identityKey).toBe(identityKey)
+    expect(tight.accountNames?.[identityKey]).toEqual({ name: 'Savings Vault', updatedAt: 1_700_000_000_500 })
+
+    // Merge accountNames into a second device's vault-accounts store
+    const { readVaultAccounts, writeVaultAccounts } = await import('./vaultAccounts')
+    writeVaultAccounts({
+      version: 1,
+      masterIdentityKey: identityKey,
+      activeIndex: 0,
+      accounts: [{ index: 0, name: 'Primary', identityKey }],
+    })
+    await mergeRemoteIdentityBundle('main', tight, { masterIdentityKey: identityKey })
+    const after = readVaultAccounts(identityKey)
+    expect(after.accounts[0]?.name).toBe('Savings Vault')
+    expect(after.accounts[0]?.nameUpdatedAt).toBe(1_700_000_000_500)
+  })
 })

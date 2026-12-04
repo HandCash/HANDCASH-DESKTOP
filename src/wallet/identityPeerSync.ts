@@ -22,7 +22,7 @@ import {
 } from './issuerIdentities'
 import { parseIssuerIdentityPackage, type IssuerIdentityPackage } from './issuerIdentity'
 import { normalizeBapId, normalizeIssuerIdentityKey } from './issuerMetadata'
-import { isHeldHere, readVaultAccounts } from './vaultAccounts'
+import { isHeldHere, mergeSyncedVaultAccountNames, readVaultAccounts } from './vaultAccounts'
 import { vaultIdentityKey } from './vaultMaster'
 import { onVaultLinkMessage, sendOverVaultLink, vaultLinkOpen } from './vaultLink'
 import { getActiveWallet } from './session'
@@ -54,6 +54,11 @@ export type DevicePeerOwnPresentation = {
   published?: Record<string, string>
 }
 
+export type DevicePeerAccountName = {
+  name: string
+  updatedAt: number
+}
+
 export type DevicePeerIdentitiesBundle = {
   v: 1
   chain: Chain
@@ -64,6 +69,7 @@ export type DevicePeerIdentitiesBundle = {
   cards?: Record<string, DevicePeerCardLink>
   ownPresentation?: DevicePeerOwnPresentation
   accountPresentations?: DevicePeerOwnPresentation[]
+  accountNames?: Record<string, DevicePeerAccountName>
 }
 
 export type IdentityBundleMergeResult = {
@@ -202,7 +208,7 @@ export function exportLocalIdentityBundle(args: {
   chain: Chain
   accountIndex: number
   identityKey: string
-  accounts?: Array<{ index: number; identityKey: string; heldHere?: boolean }>
+  accounts?: Array<{ index: number; identityKey: string; heldHere?: boolean; name?: string; nameUpdatedAt?: number }>
   filterKeys?: Iterable<string>
   filterBapIds?: Iterable<string>
   maxBytes?: number
@@ -220,9 +226,28 @@ export function exportLocalIdentityBundle(args: {
   const bapPackages: IssuerIdentityPackage[] = []
   const ownPresentation = readOwnPresentation(chain, accountIndex, identityKey)
   const accountPresentations: DevicePeerOwnPresentation[] = []
+  const accountNames: Record<string, DevicePeerAccountName> = {}
   const seenOwners = new Set<string>()
+  const ownKeys = new Set<string>()
+  const ownBapIds = new Set<string>()
+  const normActive = normalizeIssuerIdentityKey(identityKey)
+  if (normActive) ownKeys.add(normActive)
+  const recordPresentationKeys = (pres: DevicePeerOwnPresentation) => {
+    ownKeys.add(pres.owner)
+    if (pres.selected) ownKeys.add(pres.selected)
+    if (pres.presented) ownKeys.add(pres.presented)
+    if (pres.published) {
+      for (const [k, bap] of Object.entries(pres.published)) {
+        const nk = normalizeIssuerIdentityKey(k)
+        const nb = normalizeBapId(bap)
+        if (nk) ownKeys.add(nk)
+        if (nb) ownBapIds.add(nb)
+      }
+    }
+  }
   if (ownPresentation) {
     seenOwners.add(ownPresentation.owner)
+    recordPresentationKeys(ownPresentation)
     accountPresentations.push(ownPresentation)
   }
   const candidateAccounts =
@@ -234,16 +259,30 @@ export function exportLocalIdentityBundle(args: {
         index: a.index,
         identityKey: a.identityKey,
         heldHere: isHeldHere(a),
+        name: a.name,
+        nameUpdatedAt: a.nameUpdatedAt,
       }))
     })()
   for (const acc of candidateAccounts) {
-    if (acc.heldHere === false) continue
     const owner = normalizeIssuerIdentityKey(acc.identityKey)
-    if (!owner || seenOwners.has(owner)) continue
+    if (!owner) continue
+    ownKeys.add(owner)
+    if (typeof acc.name === 'string' && acc.name.trim()) {
+      accountNames[owner] = {
+        name: acc.name.trim().slice(0, 80),
+        updatedAt: typeof acc.nameUpdatedAt === 'number' && Number.isFinite(acc.nameUpdatedAt) && acc.nameUpdatedAt > 0 ? Math.trunc(acc.nameUpdatedAt) : 0,
+      }
+    }
+    if (acc.heldHere === false) continue
+    if (seenOwners.has(owner)) continue
     seenOwners.add(owner)
     const pres = readOwnPresentation(chain, acc.index, acc.identityKey)
-    if (pres) accountPresentations.push(pres)
+    if (pres) {
+      recordPresentationKeys(pres)
+      accountPresentations.push(pres)
+    }
   }
+  const hasAccountNames = Object.keys(accountNames).length > 0
   const cards = wantKeys || wantBaps ? undefined : readIdentityCardLinks(chain)
 
   let usedBytes = JSON.stringify({
@@ -256,9 +295,17 @@ export function exportLocalIdentityBundle(args: {
     ...(cards && Object.keys(cards).length ? { cards } : {}),
     ...(ownPresentation ? { ownPresentation } : {}),
     ...(accountPresentations.length ? { accountPresentations } : {}),
+    ...(hasAccountNames ? { accountNames } : {}),
   }).length
 
-  for (const prof of storedIdentityProfiles(chain)) {
+  // Prioritize own-account profiles before third-party profiles so the 180 KB
+  // bundle cap never drops this vault's own identities.
+  const sortedProfiles = [...storedIdentityProfiles(chain)].sort((a, b) => {
+    const aOwn = ownKeys.has(a.identityKey) ? 0 : 1
+    const bOwn = ownKeys.has(b.identityKey) ? 0 : 1
+    return aOwn - bOwn
+  })
+  for (const prof of sortedProfiles) {
     if (wantKeys && wantKeys.size > 0 && !wantKeys.has(prof.identityKey)) continue
     const record = identityProfileRecord(chain, prof.identityKey)
     if (!record) continue
@@ -275,7 +322,12 @@ export function exportLocalIdentityBundle(args: {
     usedBytes += size
   }
 
-  for (const identity of storedIssuerIdentities(chain)) {
+  const sortedIssuers = [...storedIssuerIdentities(chain)].sort((a, b) => {
+    const aOwn = ownBapIds.has(a.bapId) || a.links.some((l) => ownKeys.has(l.identityKey)) ? 0 : 1
+    const bOwn = ownBapIds.has(b.bapId) || b.links.some((l) => ownKeys.has(l.identityKey)) ? 0 : 1
+    return aOwn - bOwn
+  })
+  for (const identity of sortedIssuers) {
     const matchesKey = wantKeys && wantKeys.size > 0 && identity.links.some((l) => wantKeys.has(l.identityKey))
     const matchesBap = wantBaps && wantBaps.size > 0 && wantBaps.has(identity.bapId)
     if ((wantKeys && wantKeys.size > 0) || (wantBaps && wantBaps.size > 0)) {
@@ -299,6 +351,7 @@ export function exportLocalIdentityBundle(args: {
     ...(cards && Object.keys(cards).length ? { cards } : {}),
     ...(ownPresentation ? { ownPresentation } : {}),
     ...(accountPresentations.length ? { accountPresentations } : {}),
+    ...(hasAccountNames ? { accountNames } : {}),
   }
 }
 
@@ -309,7 +362,7 @@ export function exportLocalIdentityBundle(args: {
 export async function mergeRemoteIdentityBundle(
   chain: Chain,
   raw: unknown,
-  opts?: { tracker?: ChainTracker | null; allowUncheckedBapHeaders?: boolean },
+  opts?: { tracker?: ChainTracker | null; allowUncheckedBapHeaders?: boolean; masterIdentityKey?: string },
 ): Promise<IdentityBundleMergeResult> {
   const result: IdentityBundleMergeResult = { profilesAdded: 0, bapPackagesAdded: 0, cardsAdded: 0 }
   if (!raw || typeof raw !== 'object') return result
@@ -383,6 +436,29 @@ export async function mergeRemoteIdentityBundle(
     }
   }
 
+  if (bundle.accountNames && typeof bundle.accountNames === 'object') {
+    const active = currentWallet()
+    const masterIk =
+      opts?.masterIdentityKey ??
+      (active?.vaultMaster ? vaultIdentityKey(active.vaultMaster) : null)
+    if (masterIk) {
+      const normalized: Record<string, { name: string; updatedAt?: number }> = {}
+      for (const [ik, entry] of Object.entries(bundle.accountNames)) {
+        const normIk = normalizeIssuerIdentityKey(ik)
+        if (!normIk || !entry || typeof entry !== 'object') continue
+        const row = entry as { name?: unknown; updatedAt?: unknown }
+        if (typeof row.name !== 'string' || !row.name.trim()) continue
+        normalized[normIk] = {
+          name: row.name.trim().slice(0, 80),
+          updatedAt: typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0,
+        }
+      }
+      if (Object.keys(normalized).length > 0) {
+        mergeSyncedVaultAccountNames(masterIk, normalized)
+      }
+    }
+  }
+
   return result
 }
 
@@ -419,7 +495,8 @@ export function startVaultLinkIdentitySync(): () => void {
         bundle.profiles.length === 0 &&
         bundle.bapPackages.length === 0 &&
         !bundle.cards &&
-        !(bundle.accountPresentations && bundle.accountPresentations.length > 0)
+        !(bundle.accountPresentations && bundle.accountPresentations.length > 0) &&
+        !(bundle.accountNames && Object.keys(bundle.accountNames).length > 0)
       ) return
       const reply: VaultLinkIdentityResponse = {
         type: 'identity-sync-response',
@@ -555,7 +632,8 @@ export async function syncVaultIdentitiesBox(): Promise<IdentityBundleMergeResul
       bundle.profiles.length > 0 ||
       bundle.bapPackages.length > 0 ||
       (bundle.cards != null && Object.keys(bundle.cards).length > 0) ||
-      (bundle.accountPresentations != null && bundle.accountPresentations.length > 0)
+      (bundle.accountPresentations != null && bundle.accountPresentations.length > 0) ||
+      (bundle.accountNames != null && Object.keys(bundle.accountNames).length > 0)
     if (hasData) {
       const { exportedAt: _omit, ...stable } = bundle
       const bundleHash = Utils.toHex(Hash.sha256(Utils.toArray(JSON.stringify(stable), 'utf8')))

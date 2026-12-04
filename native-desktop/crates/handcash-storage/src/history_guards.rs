@@ -172,6 +172,7 @@ pub fn allow_empty_local_history_pull(reason: &str) -> bool {
             | "create"
             | "restore"
             | "recompose"
+            | "account-switch"
             | "restore-url"
             | "import-file"
             | "pair-sync"
@@ -453,6 +454,7 @@ mod tests {
         assert!(allow_empty_local_history_pull("unlock"));
         assert!(allow_empty_local_history_pull("restore"));
         assert!(allow_empty_local_history_pull("recompose"));
+        assert!(allow_empty_local_history_pull("account-switch"));
         assert!(!allow_empty_local_history_pull("createAction"));
         assert!(!allow_empty_local_history_pull("send"));
     }

@@ -72,6 +72,7 @@ export type RecomposeResult = {
 
 let inFlight: {
   runtimeId: WalletRuntimeId | 'test'
+  historyMode: RecomposeHistoryMode
   promise: Promise<RecomposeResult>
 } | null = null
 
@@ -97,7 +98,15 @@ export async function recomposeWallet(opts: RecomposeOpts = {}): Promise<Recompo
   const runtime = getWalletRuntime()
   if (!runtime && import.meta.env?.MODE !== 'test') throw new Error('WALLET_LOCKED')
   const runtimeId = runtime?.runtimeId ?? 'test'
+  const historyMode = opts.history ?? 'auto'
   if (inFlight?.runtimeId === runtimeId) {
+    if (historyMode === 'mergeArrived' && inFlight.historyMode !== 'mergeArrived') {
+      await inFlight.promise.then(
+        () => undefined,
+        () => undefined,
+      )
+      return recomposeWallet(opts)
+    }
     try {
       const { appendAppLog } = await import('./appLog')
       appendAppLog('info', `[recompose] join in-flight (${opts.reason ?? 'recompose'})`)
@@ -121,7 +130,7 @@ export async function recomposeWallet(opts: RecomposeOpts = {}): Promise<Recompo
     .finally(() => {
       if (inFlight?.promise === promise) inFlight = null
     })
-  inFlight = { runtimeId, promise }
+  inFlight = { runtimeId, historyMode, promise }
   return promise
 }
 

@@ -98,9 +98,7 @@ pub fn Dashboard(
     }
     let (display_snap, balance_known) = if is_viewing {
         let (vs, known) = services.read_viewed_account_snapshot(&display_profile, &snap);
-        if !known {
-            services.spawn_fetch_viewed_account_cloud_snapshot(display_profile.account_index, false);
-        }
+        services.spawn_fetch_viewed_account_cloud_snapshot(display_profile.account_index, false);
         (vs, known)
     } else {
         (snap.clone(), true)
@@ -1044,34 +1042,24 @@ fn start_spend_from_view(
         return;
     }
     spawn(async move {
-        match crate::native_services::move_account_here(&services, idx).await {
-            Ok(_) => match services.switch_vault_account(idx) {
-                Ok(next_profile) => {
-                    let _ = crate::native_services::recompose_wallet(&services).await;
-                    let next_snap = services.read_snapshot();
-                    let sats = next_snap.balance.displayed_sats;
-                    snapshot.set(next_snap);
-                    app_machine.send(AppEvent::AccountSwitched {
-                        profile: session_to_wallet_profile(&next_profile),
-                        balance_sats: sats,
-                    });
-                    if matches!(account_chart.state(), WalletAccountMenuState::Closed) {
-                        account_chart.send(WalletAccountMenuEvent::Toggle);
-                    }
-                    account_chart.send(WalletAccountMenuEvent::View {
-                        account_index: None,
-                    });
-                    services.spawn_sync_identities_from_peers();
-                    nav_child.set(Some(target));
+        match services.take_viewed_account_for_spend(idx).await {
+            Ok(next_profile) => {
+                let next_snap = services.read_snapshot();
+                let sats = next_snap.balance.displayed_sats;
+                snapshot.set(next_snap);
+                app_machine.send(AppEvent::AccountSwitched {
+                    profile: session_to_wallet_profile(&next_profile),
+                    balance_sats: sats,
+                });
+                if matches!(account_chart.state(), WalletAccountMenuState::Closed) {
+                    account_chart.send(WalletAccountMenuEvent::Toggle);
                 }
-                Err(e) => {
-                    toast.set(Some(ToastNotice {
-                        title: "Move wallet".into(),
-                        body: Some(e),
-                        tone: "error",
-                    }));
-                }
-            },
+                account_chart.send(WalletAccountMenuEvent::View {
+                    account_index: None,
+                });
+                services.spawn_sync_identities_from_peers();
+                nav_child.set(Some(target));
+            }
             Err(e) => {
                 toast.set(Some(ToastNotice {
                     title: "Move wallet".into(),
