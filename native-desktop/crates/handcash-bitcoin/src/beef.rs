@@ -495,6 +495,73 @@ impl Beef {
         (unproven, missing)
     }
 
+    /// Return `(frontier_unproven_txids, missing_or_txid_only_txids)` in the dependency closure
+    /// of `root_txids`.
+    ///
+    /// Proven transactions (those with a matching BUMP) terminate traversal.
+    /// `missing` contains every deduplicated referenced txid absent from `self.txs` or stored as
+    /// `txid_only`. `frontier_unproven` contains only unproven transactions that directly reference
+    /// at least one missing/txid-only input: upgrading a confirmed frontier tx to BEEF prunes its
+    /// missing subtree, whereas descendants of an unconfirmed frontier tx cannot be confirmed
+    /// (Bitcoin DAG monotonicity).
+    pub fn closure_frontier_and_missing(
+        &self,
+        root_txids: &[String],
+    ) -> (Vec<String>, Vec<String>) {
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut stack: Vec<String> = root_txids
+            .iter()
+            .map(|id| id.trim().to_ascii_lowercase())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let mut frontier_unproven = Vec::new();
+        let mut missing = Vec::new();
+        let mut missing_seen: HashSet<String> = HashSet::new();
+
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur.clone()) {
+                continue;
+            }
+            let Some(entry) = self.txs.get(&cur) else {
+                if missing_seen.insert(cur.clone()) {
+                    missing.push(cur);
+                }
+                continue;
+            };
+            if entry.is_txid_only || entry.tx.is_none() {
+                if missing_seen.insert(cur.clone()) {
+                    missing.push(cur);
+                }
+                continue;
+            }
+            if self.has_matching_bump(&cur) {
+                continue;
+            }
+            if let Some(tx) = entry.tx.as_ref() {
+                let mut has_missing_input = false;
+                for inp in &tx.inputs {
+                    let prev = inp.prev_txid.trim().to_ascii_lowercase();
+                    let prev_present = self
+                        .txs
+                        .get(&prev)
+                        .is_some_and(|e| !e.is_txid_only && e.tx.is_some());
+                    if !prev_present {
+                        has_missing_input = true;
+                        if missing_seen.insert(prev.clone()) {
+                            missing.push(prev);
+                        }
+                    } else if !visited.contains(&prev) {
+                        stack.push(prev);
+                    }
+                }
+                if has_missing_input {
+                    frontier_unproven.push(cur);
+                }
+            }
+        }
+        (frontier_unproven, missing)
+    }
+
     /// Project `self` to a plain (non-atomic) BEEF v2 containing ONLY the exact dependency
     /// closure of `root_txids` (stopping at any tx with a matching BUMP), dropping any
     /// `txid_only` stubs, unreachable transactions, and unused BUMPs, and ensuring every
@@ -1220,5 +1287,54 @@ mod tests {
         let bytes = pruned.to_bytes().unwrap();
         let reparsed = Beef::from_bytes(&bytes).unwrap();
         assert!(reparsed.verify_structural(false).is_ok());
+    }
+
+    #[test]
+    fn closure_frontier_and_missing_targets_only_boundary_unproven_txs() {
+        let missing_base = "aa".repeat(32);
+        let mut prev_id = missing_base.clone();
+        let mut chain_ids = Vec::new();
+        let mut beef = Beef::default();
+
+        // Build a 10-tx unconfirmed chain on top of a missing confirmed base.
+        for i in 0u8..10 {
+            let tx = Transaction {
+                version: 1,
+                inputs: vec![TxInput {
+                    prev_txid: prev_id.clone(),
+                    prev_vout: 0,
+                    unlocking_script: vec![i],
+                    sequence: 0xffff_ffff,
+                }],
+                outputs: vec![TxOutput {
+                    satoshis: 1000,
+                    locking_script: vec![0x51],
+                }],
+                lock_time: 0,
+            };
+            let id = beef.merge_raw_tx(&tx.to_bytes().unwrap()).unwrap();
+            chain_ids.push(id.clone());
+            prev_id = id;
+        }
+
+        let tip_id = chain_ids.last().unwrap().clone();
+        let frontier_id = chain_ids.first().unwrap().clone();
+
+        // Full closure lists all 10 unproven txs, but frontier lists ONLY the boundary tx.
+        let (all_unproven, all_missing) = beef.closure_unproven_and_missing(&[tip_id.clone()]);
+        assert_eq!(all_unproven.len(), 10);
+        assert_eq!(all_missing, vec![missing_base.clone()]);
+
+        let (frontier, missing) = beef.closure_frontier_and_missing(&[tip_id.clone()]);
+        assert_eq!(frontier, vec![frontier_id.clone()]);
+        assert_eq!(missing, vec![missing_base]);
+
+        // Once the frontier tx gets a matching BUMP, both frontier and missing become empty.
+        let frontier_tx = beef.find_tx(&frontier_id).unwrap().clone();
+        beef.bumps.push(make_bump_for(&frontier_tx, 500));
+        beef.link_matching_bumps();
+        let (frontier2, missing2) = beef.closure_frontier_and_missing(&[tip_id]);
+        assert!(frontier2.is_empty());
+        assert!(missing2.is_empty());
     }
 }

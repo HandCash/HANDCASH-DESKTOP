@@ -31,6 +31,8 @@ const PROOF_POLL_SECS: u64 = 20;
 const BRC150_IDLE_SECS: u64 = 30;
 const DELTA_SEAL_SECS: u64 = 45;
 const MAX_BRC150_FETCH_HOPS_PER_ITEM: usize = 32;
+const MAX_LOCAL_CLOSURE_TXS: usize = 1024;
+const MAX_BRC150_CLOSURE_FETCH_TXS: usize = 256;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -418,6 +420,86 @@ pub async fn verify_brc150_with_hydration_and_beef(
 /// Hydrate `txid` into `beef` from SQLite cold blobs or `ChainFetcher`.
 /// When `prefer_beef` is true, a cached `raw_tx` (or a BEEF without a matching BUMP for `txid`)
 /// triggers a BEEF-only network upgrade attempt before falling back to the raw bytes.
+/// Merge any locally persisted BEEF and/or raw tx bytes for `txid` from SQLite into `beef`.
+/// Also checks `get_tx_raw_bytes` when `beef_blob_hash` holds an `inputBEEF` that omits `txid`.
+fn hydrate_tx_from_local_store(ctx: &BackgroundContext, beef: &mut Beef, txid: &str) -> bool {
+    let mut merged_any = false;
+    if let Ok(Some((kind, bytes))) = ctx.store.get_tx_source_bytes(txid) {
+        if kind == "beef" {
+            if let Ok(parsed) = Beef::from_bytes(&bytes) {
+                beef.merge_beef(parsed);
+                merged_any = true;
+            }
+        } else if beef.merge_raw_tx(&bytes).is_ok() {
+            merged_any = true;
+        }
+    }
+    if beef.find_tx(txid).is_none() {
+        if let Ok(Some(raw)) = ctx.store.get_tx_raw_bytes(txid) {
+            if beef.merge_raw_tx(&raw).is_ok() {
+                merged_any = true;
+            }
+        }
+    }
+    merged_any || beef.find_tx(txid).is_some()
+}
+
+/// Drain every locally cached BEEF/raw blob in the provenance closure of `required` from SQLite
+/// (microseconds, zero network calls) before issuing any network requests.
+fn drain_closure_from_local_store(
+    ctx: &BackgroundContext,
+    beef: &mut Beef,
+    required: &[String],
+    local_checked: &mut HashSet<String>,
+) {
+    for _ in 0..MAX_LOCAL_CLOSURE_TXS {
+        let (frontier_unproven, missing) = beef.closure_frontier_and_missing(required);
+        let mut candidates: Vec<String> = Vec::new();
+        for id in frontier_unproven.into_iter().chain(missing.into_iter()) {
+            if local_checked.insert(id.clone()) {
+                candidates.push(id);
+            }
+        }
+        if candidates.is_empty() {
+            break;
+        }
+        let mut progress = false;
+        for txid in candidates {
+            if hydrate_tx_from_local_store(ctx, beef, &txid) {
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+}
+
+fn merge_fetched_sources(
+    ctx: &BackgroundContext,
+    beef: &mut Beef,
+    found: std::collections::HashMap<String, handcash_net::FetchedTxSource>,
+) {
+    let ts = now_ms();
+    for (txid, src) in found {
+        let kind_label = match src.kind {
+            TxSourceKind::Beef => "beef",
+            TxSourceKind::RawTx => "raw_tx",
+        };
+        let _ = ctx.store.upsert_tx_blob(&txid, kind_label, &src.bytes, ts);
+        match src.kind {
+            TxSourceKind::Beef => {
+                if let Ok(parsed) = Beef::from_bytes(&src.bytes) {
+                    beef.merge_beef(parsed);
+                }
+            }
+            TxSourceKind::RawTx => {
+                let _ = beef.merge_raw_tx(&src.bytes);
+            }
+        }
+    }
+}
+
 async fn hydrate_tx_into_beef(
     ctx: &BackgroundContext,
     beef: &mut Beef,
@@ -442,6 +524,18 @@ async fn hydrate_tx_into_beef(
             }
         } else {
             local_raw_fallback = Some(bytes);
+        }
+    }
+    // Fallback to raw_blob_hash when beef_blob_hash held an inputBEEF omitting txid.
+    if beef.find_tx(txid).is_none() && local_raw_fallback.is_none() {
+        if let Ok(Some(raw)) = ctx.store.get_tx_raw_bytes(txid) {
+            if !prefer_beef {
+                if beef.merge_raw_tx(&raw).is_ok() && beef.find_tx(txid).is_some() {
+                    return true;
+                }
+            } else {
+                local_raw_fallback = Some(raw);
+            }
         }
     }
 
@@ -495,7 +589,10 @@ async fn verify_brc150_inner(
 ) -> (Brc150Verdict, Vec<u8>) {
     let mut beef = match seed_beef_bytes {
         Some(bytes) if !bytes.is_empty() => match Beef::from_bytes(bytes) {
-            Ok(b) => b,
+            Ok(mut b) => {
+                b.link_matching_bumps();
+                b
+            }
             Err(e) => {
                 return (
                     Brc150Verdict::Unproven {
@@ -527,7 +624,9 @@ async fn verify_brc150_inner(
             Brc150Verdict::Unproven { .. } => return (verdict, Vec::new()),
         };
 
-        if !hydrate_tx_into_beef(ctx, &mut beef, &missing_txid, require_structural_beef, true).await {
+        // Use local SQLite blobs immediately in Phase 1 (microseconds); network fallback
+        // in fetch_tx_source still prefers BEEF first, and Phase 2 closes any BUMP frontier.
+        if !hydrate_tx_into_beef(ctx, &mut beef, &missing_txid, false, true).await {
             return (verdict, Vec::new());
         }
     }
@@ -542,27 +641,54 @@ async fn verify_brc150_inner(
         );
     };
 
-    // Phase 2 (publishable provenance BEEF): upgrade any unproven transactions in the lineage
-    // closure to BEEF with BUMPs, hydrate any remaining missing/txid-only inputs of unconfirmed
-    // transactions recursively down to BUMPs, prune out unrelated txs / txid-only stubs / unused
-    // BUMPs, and verify structural validity (`verifyValid(false)`).
+    // Phase 2 (publishable provenance BEEF):
+    // 1. Drain local SQLite cold blobs (beef + raw) for the entire closure in microseconds.
+    // 2. If `missing` is empty, the closure already terminates in matching BUMPs — zero network calls.
+    // 3. Otherwise, upgrade only `frontier_unproven` txs (those directly referencing missing inputs)
+    //    and fetch `missing` txs in bounded-concurrency batches via `ChainFetcher::fetch_batch`,
+    //    draining local SQLite after each batch until the closure terminates in BUMPs.
     let required = required_lineage_txids(tip_outpoint, &beef, DEFAULT_MAX_HOPS);
     let mut attempted_beef: HashSet<String> = HashSet::new();
     let mut attempted_any: HashSet<String> = HashSet::new();
-    for _step in 0..MAX_BRC150_FETCH_HOPS_PER_ITEM {
-        let (unproven, missing) = beef.closure_unproven_and_missing(&required);
-        if let Some(txid) = unproven.into_iter().find(|id| !attempted_beef.contains(id)) {
-            attempted_beef.insert(txid.clone());
-            let _ = hydrate_tx_into_beef(ctx, &mut beef, &txid, true, false).await;
+    let mut local_checked: HashSet<String> = HashSet::new();
+    let mut net_fetches: usize = 0;
+    loop {
+        drain_closure_from_local_store(ctx, &mut beef, &required, &mut local_checked);
+        let (frontier_unproven, missing) = beef.closure_frontier_and_missing(&required);
+        if missing.is_empty() || net_fetches >= MAX_BRC150_CLOSURE_FETCH_TXS {
+            break;
+        }
+
+        let upgrade_batch: Vec<String> = frontier_unproven
+            .into_iter()
+            .filter(|id| !attempted_beef.contains(id))
+            .take(MAX_BRC150_CLOSURE_FETCH_TXS - net_fetches)
+            .collect();
+        if !upgrade_batch.is_empty() {
+            for id in &upgrade_batch {
+                attempted_beef.insert(id.clone());
+            }
+            net_fetches += upgrade_batch.len();
+            let (found, _) = ctx.fetcher.fetch_batch(&upgrade_batch, false).await;
+            merge_fetched_sources(ctx, &mut beef, found);
             continue;
         }
-        if let Some(txid) = missing.into_iter().find(|id| !attempted_any.contains(id)) {
-            attempted_any.insert(txid.clone());
-            attempted_beef.insert(txid.clone());
-            let _ = hydrate_tx_into_beef(ctx, &mut beef, &txid, true, true).await;
-            continue;
+
+        let fetch_batch_ids: Vec<String> = missing
+            .into_iter()
+            .filter(|id| !attempted_any.contains(id))
+            .take(MAX_BRC150_CLOSURE_FETCH_TXS - net_fetches)
+            .collect();
+        if fetch_batch_ids.is_empty() {
+            break;
         }
-        break;
+        for id in &fetch_batch_ids {
+            attempted_any.insert(id.clone());
+            attempted_beef.insert(id.clone());
+        }
+        net_fetches += fetch_batch_ids.len();
+        let (found, _) = ctx.fetcher.fetch_batch(&fetch_batch_ids, true).await;
+        merge_fetched_sources(ctx, &mut beef, found);
     }
 
     let pruned = match beef.prune_for_roots(&required) {
@@ -629,4 +755,218 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use handcash_bitcoin::beef::BeefTx;
+    use handcash_bitcoin::bump::{Bump, BumpLeaf};
+    use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
+    use handcash_primitives::encoding::decode_hex;
+    use std::time::Instant;
+
+    fn make_ord_script() -> Vec<u8> {
+        let mut s = vec![0x00, 0x63, 0x03, b'o', b'r', b'd', 0x51];
+        let ct = b"text/plain";
+        s.push(ct.len() as u8);
+        s.extend_from_slice(ct);
+        s.push(0x00);
+        let body = b"hi";
+        s.push(body.len() as u8);
+        s.extend_from_slice(body);
+        s.push(0x68);
+        s
+    }
+
+    fn make_bump(tx: &Transaction, height: u64) -> Bump {
+        let txid = tx.txid_hex().unwrap();
+        let mut raw = [0u8; 32];
+        raw.copy_from_slice(&decode_hex(&txid).unwrap());
+        raw.reverse();
+        Bump {
+            block_height: height,
+            path: vec![vec![
+                BumpLeaf {
+                    offset: 0,
+                    hash: Some(raw),
+                    txid: true,
+                    duplicate: false,
+                },
+                BumpLeaf {
+                    offset: 1,
+                    hash: Some([0x11; 32]),
+                    txid: false,
+                    duplicate: false,
+                },
+            ]],
+        }
+    }
+
+    fn make_single_tx_beef(tx: &Transaction, height: u64) -> Vec<u8> {
+        let txid = tx.txid_hex().unwrap();
+        let mut b = Beef::default();
+        b.bumps.push(make_bump(tx, height));
+        b.txs.insert(
+            txid.clone(),
+            BeefTx {
+                txid,
+                tx: Some(tx.clone()),
+                bump_index: Some(0),
+                is_txid_only: false,
+            },
+        );
+        b.to_bytes().unwrap()
+    }
+
+    fn test_ctx(store: Arc<AccountStore>) -> BackgroundContext {
+        let fetcher = ChainFetcher::new(false).unwrap();
+        let headers = HeaderFetcher::new(fetcher.client().clone(), fetcher.limiter().clone(), false);
+        let broadcaster = Broadcaster::new(fetcher.client().clone(), fetcher.limiter().clone(), false);
+        let projector = ViewProjector::new();
+        BackgroundContext {
+            account_id: "acct-test".into(),
+            generation: 1,
+            store,
+            holding: Arc::new(Mutex::new(HoldingFreshness::default())),
+            scheduler: WorkScheduler::new(),
+            fetcher,
+            headers,
+            broadcaster,
+            projector,
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_brc150_drains_deep_local_unconfirmed_chain_without_network() {
+        let db_path = std::env::temp_dir().join(format!(
+            "handcash-brc150-test-{}-{}.sqlite",
+            std::process::id(),
+            now_ms()
+        ));
+        let store = Arc::new(AccountStore::open(&db_path, 2).unwrap());
+        let ctx = test_ctx(Arc::clone(&store));
+        let ts = now_ms();
+
+        // 1. Confirmed ordinal origin tx (with BUMP in SQLite).
+        let origin = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "aa".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 1,
+                locking_script: make_ord_script(),
+            }],
+            lock_time: 0,
+        };
+        let origin_id = origin.txid_hex().unwrap();
+        store
+            .upsert_tx_blob(&origin_id, "beef", &make_single_tx_beef(&origin, 800_000), ts)
+            .unwrap();
+
+        // 2. Confirmed base funding tx (with BUMP in SQLite), followed by 40 unconfirmed
+        //    change/IPT-style txs (> MAX_BRC150_FETCH_HOPS_PER_ITEM = 32).
+        let base_fund = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "bb".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x02],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 50_000,
+                locking_script: vec![0x76, 0xa9],
+            }],
+            lock_time: 0,
+        };
+        let mut prev_fund_id = base_fund.txid_hex().unwrap();
+        store
+            .upsert_tx_blob(&prev_fund_id, "beef", &make_single_tx_beef(&base_fund, 800_001), ts)
+            .unwrap();
+
+        for i in 0u8..40 {
+            let hop = Transaction {
+                version: 1,
+                inputs: vec![TxInput {
+                    prev_txid: prev_fund_id.clone(),
+                    prev_vout: 0,
+                    unlocking_script: vec![0x10, i],
+                    sequence: 0xffff_ffff,
+                }],
+                outputs: vec![TxOutput {
+                    satoshis: 49_000 - (i as u64) * 10,
+                    locking_script: vec![0x76, 0xa9],
+                }],
+                lock_time: 0,
+            };
+            let hop_id = hop.txid_hex().unwrap();
+            store
+                .upsert_tx_blob(&hop_id, "raw_tx", &hop.to_bytes().unwrap(), ts)
+                .unwrap();
+            prev_fund_id = hop_id;
+        }
+
+        // 3. Unconfirmed tip tx spending origin.0 (1 sat) + the 40th unconfirmed change output.
+        let tip = Transaction {
+            version: 1,
+            inputs: vec![
+                TxInput {
+                    prev_txid: origin_id.clone(),
+                    prev_vout: 0,
+                    unlocking_script: vec![0x20],
+                    sequence: 0xffff_ffff,
+                },
+                TxInput {
+                    prev_txid: prev_fund_id.clone(),
+                    prev_vout: 0,
+                    unlocking_script: vec![0x21],
+                    sequence: 0xffff_ffff,
+                },
+            ],
+            outputs: vec![
+                TxOutput {
+                    satoshis: 1,
+                    locking_script: vec![0x76, 0xa9],
+                },
+                TxOutput {
+                    satoshis: 48_000,
+                    locking_script: vec![0x76, 0xa9],
+                },
+            ],
+            lock_time: 0,
+        };
+        let tip_id = tip.txid_hex().unwrap();
+        // Store tip with inputBEEF omitting tip plus raw_tx so fallback is also exercised.
+        store
+            .upsert_tx_blob(&tip_id, "beef", &make_single_tx_beef(&origin, 800_000), ts)
+            .unwrap();
+        store
+            .upsert_tx_blob(&tip_id, "raw_tx", &tip.to_bytes().unwrap(), ts)
+            .unwrap();
+
+        let t0 = Instant::now();
+        let (verdict, beef_bytes) = verify_brc150_with_hydration_and_beef(
+            &ctx,
+            &format!("{tip_id}.0"),
+            None,
+            None,
+        )
+        .await;
+        let elapsed = t0.elapsed();
+
+        assert!(matches!(verdict, Brc150Verdict::Proven { .. }), "verdict: {verdict:?}");
+        assert!(!beef_bytes.is_empty());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected local closure drain without network calls, took {elapsed:?}"
+        );
+        let parsed = Beef::from_bytes(&beef_bytes).unwrap();
+        assert!(parsed.verify_structural(false).is_ok());
+        assert_eq!(parsed.txs.len(), 43); // origin + base_fund + 40 unconfirmed + tip
+    }
 }
