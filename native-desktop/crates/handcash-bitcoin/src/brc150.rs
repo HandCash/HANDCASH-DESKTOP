@@ -183,6 +183,56 @@ pub fn verify_lineage(
     }
 }
 
+/// Collect every txid required to verify the tip -> origin BRC-150 lineage in `beef`:
+/// every transaction along the path PLUS every preceding input's source transaction
+/// needed by `find_ordinal_parent_vin` (FIFO sat accounting) at each hop.
+pub fn required_lineage_txids(tip_outpoint: &str, beef: &Beef, max_hops: usize) -> Vec<String> {
+    let Some((mut cur_txid, mut cur_vout)) = parse_outpoint(tip_outpoint) else {
+        return Vec::new();
+    };
+    let cap = max_hops.clamp(1, 512);
+    let mut seen_ops = HashSet::new();
+    let mut seen_txids = HashSet::new();
+    let mut ordered = Vec::new();
+
+    for _hop in 0..cap {
+        let cur_op = format!("{cur_txid}.{cur_vout}");
+        if !seen_ops.insert(cur_op) {
+            break;
+        }
+        if seen_txids.insert(cur_txid.clone()) {
+            ordered.push(cur_txid.clone());
+        }
+        let Some(tx) = beef.find_tx(&cur_txid) else {
+            break;
+        };
+        let Some(output) = tx.outputs.get(cur_vout as usize) else {
+            break;
+        };
+        if output.satoshis != 1 {
+            break;
+        }
+        if parse_ord_envelope(&output.locking_script).is_some() {
+            break;
+        }
+        match find_ordinal_parent_vin(beef, tx, cur_vout) {
+            Ok(Some(parent_vin)) => {
+                for inp in tx.inputs.iter().take(parent_vin) {
+                    let prev = inp.prev_txid.trim().to_ascii_lowercase();
+                    if seen_txids.insert(prev.clone()) {
+                        ordered.push(prev);
+                    }
+                }
+                let inp = &tx.inputs[parent_vin];
+                cur_txid = inp.prev_txid.trim().to_ascii_lowercase();
+                cur_vout = inp.prev_vout;
+            }
+            _ => break,
+        }
+    }
+    ordered
+}
+
 fn build_proven(
     origin_outpoint: String,
     tip_outpoint: String,

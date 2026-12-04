@@ -199,6 +199,46 @@ impl Beef {
                 })
                 .or_insert(entry);
         }
+        self.link_matching_bumps();
+    }
+
+    /// Link any unproven transaction in `self.txs` to a matching BUMP already present in
+    /// `self.bumps`, and ensure the matching level-0 leaf has `txid = true` (matching
+    /// `@bsv/sdk` `#tryToValidateBumpIndex`).
+    pub fn link_matching_bumps(&mut self) {
+        let mut txid_to_bump: HashMap<[u8; 32], usize> = HashMap::new();
+        for (idx, bump) in self.bumps.iter().enumerate() {
+            if let Some(level0) = bump.path.first() {
+                for leaf in level0 {
+                    if let Some(h) = leaf.hash {
+                        txid_to_bump.entry(h).or_insert(idx);
+                    }
+                }
+            }
+        }
+        for (txid, entry) in &mut self.txs {
+            let Ok(raw) = txid_raw(txid) else {
+                continue;
+            };
+            let target_le = reverse_32(raw);
+            let valid_existing = entry
+                .bump_index
+                .and_then(|idx| self.bumps.get(idx))
+                .and_then(|b| b.path.first())
+                .is_some_and(|l0| l0.iter().any(|leaf| leaf.hash == Some(target_le)));
+            if !valid_existing {
+                entry.bump_index = txid_to_bump.get(&target_le).copied();
+            }
+            if let Some(idx) = entry.bump_index {
+                if let Some(level0) = self.bumps.get_mut(idx).and_then(|b| b.path.first_mut()) {
+                    for leaf in level0.iter_mut() {
+                        if leaf.hash == Some(target_le) {
+                            leaf.txid = true;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn find_tx(&self, txid: &str) -> Option<&Transaction> {
@@ -412,6 +452,236 @@ impl Beef {
         out.extend_from_slice(&reverse_32(txid_raw(&subject)?));
         out.extend_from_slice(&pruned.to_bytes()?);
         Ok(out)
+    }
+
+    /// Return `(unproven_txids, missing_or_txid_only_txids)` in the dependency closure of
+    /// `root_txids`. Proven transactions (those with a matching BUMP) terminate traversal.
+    /// Unproven transactions are recorded in `unproven_txids` and all of their inputs are
+    /// traversed recursively.
+    pub fn closure_unproven_and_missing(&self, root_txids: &[String]) -> (Vec<String>, Vec<String>) {
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut stack: Vec<String> = root_txids
+            .iter()
+            .map(|id| id.trim().to_ascii_lowercase())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let mut unproven = Vec::new();
+        let mut missing = Vec::new();
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur.clone()) {
+                continue;
+            }
+            let Some(entry) = self.txs.get(&cur) else {
+                missing.push(cur);
+                continue;
+            };
+            if entry.is_txid_only || entry.tx.is_none() {
+                missing.push(cur);
+                continue;
+            }
+            if self.has_matching_bump(&cur) {
+                continue;
+            }
+            unproven.push(cur.clone());
+            if let Some(tx) = entry.tx.as_ref() {
+                for inp in &tx.inputs {
+                    let prev = inp.prev_txid.trim().to_ascii_lowercase();
+                    if !visited.contains(&prev) {
+                        stack.push(prev);
+                    }
+                }
+            }
+        }
+        (unproven, missing)
+    }
+
+    /// Project `self` to a plain (non-atomic) BEEF v2 containing ONLY the exact dependency
+    /// closure of `root_txids` (stopping at any tx with a matching BUMP), dropping any
+    /// `txid_only` stubs, unreachable transactions, and unused BUMPs, and ensuring every
+    /// included proven tx has `leaf.txid = true` in its remapped BUMP.
+    pub fn prune_for_roots(&self, root_txids: &[String]) -> Result<Beef, BitcoinError> {
+        let mut included: HashSet<String> = HashSet::new();
+        let mut stack: Vec<String> = root_txids
+            .iter()
+            .map(|id| id.trim().to_ascii_lowercase())
+            .filter(|id| !id.is_empty())
+            .collect();
+        if stack.is_empty() {
+            return Err(BitcoinError::SpvFailed("no root txids to prune".into()));
+        }
+        while let Some(cur) = stack.pop() {
+            if !included.insert(cur.clone()) {
+                continue;
+            }
+            let entry = self.txs.get(&cur).ok_or_else(|| {
+                BitcoinError::SpvFailed(format!("missing tx {cur} in provenance closure"))
+            })?;
+            if entry.is_txid_only || entry.tx.is_none() {
+                return Err(BitcoinError::SpvFailed(format!(
+                    "txid-only stub {cur} in provenance closure"
+                )));
+            }
+            if self.has_matching_bump(&cur) {
+                continue;
+            }
+            if let Some(tx) = entry.tx.as_ref() {
+                for inp in &tx.inputs {
+                    let prev = inp.prev_txid.trim().to_ascii_lowercase();
+                    if !included.contains(&prev) {
+                        stack.push(prev);
+                    }
+                }
+            }
+        }
+
+        let mut sorted_ids: Vec<String> = included.into_iter().collect();
+        sorted_ids.sort_unstable();
+
+        let mut bump_map: HashMap<usize, usize> = HashMap::new();
+        let mut bumps: Vec<Bump> = Vec::new();
+        let mut txs = HashMap::with_capacity(sorted_ids.len());
+        for txid in sorted_ids {
+            let entry = &self.txs[&txid];
+            let mapped_bump = if self.has_matching_bump(&txid) {
+                let old_idx = entry.bump_index.unwrap();
+                let new_idx = *bump_map.entry(old_idx).or_insert_with(|| {
+                    let next = bumps.len();
+                    bumps.push(self.bumps[old_idx].clone());
+                    next
+                });
+                if let Ok(raw) = txid_raw(&txid) {
+                    let target_le = reverse_32(raw);
+                    if let Some(level0) = bumps[new_idx].path.first_mut() {
+                        for leaf in level0.iter_mut() {
+                            if leaf.hash == Some(target_le) {
+                                leaf.txid = true;
+                            }
+                        }
+                    }
+                }
+                Some(new_idx)
+            } else {
+                None
+            };
+            txs.insert(
+                txid,
+                BeefTx {
+                    txid: entry.txid.clone(),
+                    tx: entry.tx.clone(),
+                    bump_index: mapped_bump,
+                    is_txid_only: false,
+                },
+            );
+        }
+
+        Ok(Beef {
+            atomic_txid: None,
+            bumps,
+            txs,
+        })
+    }
+
+    /// Structural BEEF validation matching `@bsv/sdk` `Beef.verifyValid(allowTxidOnly)`.
+    pub fn verify_structural(
+        &self,
+        allow_txid_only: bool,
+    ) -> Result<HashMap<u64, String>, BitcoinError> {
+        if self.txs.is_empty() {
+            return Err(BitcoinError::SpvFailed("empty BEEF".into()));
+        }
+
+        let mut roots: HashMap<u64, String> = HashMap::new();
+        for bump in &self.bumps {
+            let Some(level0) = bump.path.first() else {
+                return Err(BitcoinError::InvalidBump("empty BUMP path".into()));
+            };
+            for leaf in level0 {
+                if !leaf.txid {
+                    continue;
+                }
+                let Some(h) = leaf.hash else {
+                    continue;
+                };
+                let txid_hex = encode_hex(&reverse_32(h));
+                let root = bump.compute_merkle_root(&txid_hex)?;
+                if let Some(prev) = roots.get(&bump.block_height) {
+                    if prev != &root {
+                        return Err(BitcoinError::SpvFailed(format!(
+                            "conflicting merkle roots at block height {}",
+                            bump.block_height
+                        )));
+                    }
+                } else {
+                    roots.insert(bump.block_height, root);
+                }
+            }
+        }
+
+        let mut valid: HashSet<String> = HashSet::new();
+        let mut unproven: Vec<String> = Vec::new();
+        for (txid, entry) in &self.txs {
+            if entry.is_txid_only || entry.tx.is_none() {
+                if !allow_txid_only {
+                    return Err(BitcoinError::SpvFailed(format!(
+                        "txid-only entry not allowed: {txid}"
+                    )));
+                }
+                valid.insert(txid.clone());
+                continue;
+            }
+            if let Some(idx) = entry.bump_index {
+                if idx >= self.bumps.len() || !self.has_matching_bump(txid) {
+                    return Err(BitcoinError::SpvFailed(format!(
+                        "invalid bump_index {idx} for tx {txid}"
+                    )));
+                }
+                let bump = &self.bumps[idx];
+                let root = bump.compute_merkle_root(txid)?;
+                if let Some(prev) = roots.get(&bump.block_height) {
+                    if prev != &root {
+                        return Err(BitcoinError::SpvFailed(format!(
+                            "conflicting merkle roots at block height {}",
+                            bump.block_height
+                        )));
+                    }
+                } else {
+                    roots.insert(bump.block_height, root);
+                }
+                valid.insert(txid.clone());
+            } else {
+                unproven.push(txid.clone());
+            }
+        }
+
+        unproven.sort_unstable();
+        let mut progress = true;
+        while progress && !unproven.is_empty() {
+            progress = false;
+            let mut next = Vec::new();
+            for txid in unproven {
+                let tx = self.txs[&txid].tx.as_ref().unwrap();
+                let all_inputs_valid = !tx.inputs.is_empty()
+                    && tx
+                        .inputs
+                        .iter()
+                        .all(|inp| valid.contains(&inp.prev_txid.trim().to_ascii_lowercase()));
+                if all_inputs_valid {
+                    valid.insert(txid);
+                    progress = true;
+                } else {
+                    next.push(txid);
+                }
+            }
+            unproven = next;
+        }
+
+        if let Some(bad) = unproven.first() {
+            return Err(BitcoinError::SpvFailed(format!(
+                "unproven tx {bad} has missing or unverified inputs"
+            )));
+        }
+
+        Ok(roots)
     }
 
     /// Deterministic topological order: every in-bundle parent precedes its children.
@@ -793,5 +1063,162 @@ mod tests {
         assert!(back.find_tx(&funding_id).is_some());
         assert!(back.find_tx(&tip_id).is_some());
         assert!(back.ef_bytes_for(&listing_id).is_ok());
+        assert!(back.verify_structural(true).is_ok());
+        assert!(back.verify_structural(false).is_err());
+    }
+
+    #[test]
+    fn prune_for_roots_drops_txid_only_and_dangling_txs_and_passes_verify_structural_false() {
+        let origin = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "aa".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 1,
+                locking_script: vec![0x00, 0x63, 3, b'o', b'r', b'd', 0x51, 1, b'a', 0x00, 1, b'b', 0x68],
+            }],
+            lock_time: 0,
+        };
+        let origin_id = origin.txid_hex().unwrap();
+
+        let preceding_fund = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "bb".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x52],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 500,
+                locking_script: vec![0x76, 0xa9],
+            }],
+            lock_time: 0,
+        };
+        let preceding_fund_id = preceding_fund.txid_hex().unwrap();
+
+        // Confirmed hop: vin 0 = preceding_fund (500), vin 1 = origin (1) -> vout 0 = 500, vout 1 = 1.
+        let mid = Transaction {
+            version: 1,
+            inputs: vec![
+                TxInput {
+                    prev_txid: preceding_fund_id.clone(),
+                    prev_vout: 0,
+                    unlocking_script: vec![0x53],
+                    sequence: 0xffff_ffff,
+                },
+                TxInput {
+                    prev_txid: origin_id.clone(),
+                    prev_vout: 0,
+                    unlocking_script: vec![0x54],
+                    sequence: 0xffff_ffff,
+                },
+            ],
+            outputs: vec![
+                TxOutput { satoshis: 500, locking_script: vec![0x76, 0xa9] },
+                TxOutput { satoshis: 1, locking_script: vec![0x76, 0xa9] },
+            ],
+            lock_time: 0,
+        };
+        let mid_id = mid.txid_hex().unwrap();
+
+        let tip_fund = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "cc".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x55],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput { satoshis: 1000, locking_script: vec![0x76, 0xa9] }],
+            lock_time: 0,
+        };
+        let tip_fund_id = tip_fund.txid_hex().unwrap();
+
+        // Unconfirmed tip: vin 0 = mid.1 (1 sat), vin 1 = tip_fund (1000 sats).
+        let tip = Transaction {
+            version: 1,
+            inputs: vec![
+                TxInput {
+                    prev_txid: mid_id.clone(),
+                    prev_vout: 1,
+                    unlocking_script: vec![0x56],
+                    sequence: 0xffff_ffff,
+                },
+                TxInput {
+                    prev_txid: tip_fund_id.clone(),
+                    prev_vout: 0,
+                    unlocking_script: vec![0x57],
+                    sequence: 0xffff_ffff,
+                },
+            ],
+            outputs: vec![
+                TxOutput { satoshis: 1, locking_script: vec![0x76, 0xa9] },
+                TxOutput { satoshis: 900, locking_script: vec![0x76, 0xa9] },
+            ],
+            lock_time: 0,
+        };
+        let tip_id = tip.txid_hex().unwrap();
+
+        // Unrelated dangling unproven tx and a txid-only stub that would fail verifyValid(false).
+        let dangling = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "dd".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x58],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput { satoshis: 42, locking_script: vec![0x51] }],
+            lock_time: 0,
+        };
+        let dangling_id = dangling.txid_hex().unwrap();
+        let stub_id = "ee".repeat(32);
+
+        let mut dirty = Beef::default();
+        // Mark origin bump with txid=false initially to verify prune_for_roots fixes it.
+        let mut origin_bump = make_bump_for(&origin, 100);
+        origin_bump.path[0][0].txid = false;
+        dirty.bumps.push(origin_bump);
+        dirty.bumps.push(make_bump_for(&preceding_fund, 101));
+        dirty.bumps.push(make_bump_for(&mid, 102));
+        dirty.bumps.push(make_bump_for(&tip_fund, 103));
+        dirty.bumps.push(make_bump_for(&dangling, 104)); // unused once dangling is dropped
+        dirty.txs.insert(origin_id.clone(), BeefTx { txid: origin_id.clone(), tx: Some(origin), bump_index: Some(0), is_txid_only: false });
+        dirty.txs.insert(preceding_fund_id.clone(), BeefTx { txid: preceding_fund_id.clone(), tx: Some(preceding_fund), bump_index: Some(1), is_txid_only: false });
+        dirty.txs.insert(mid_id.clone(), BeefTx { txid: mid_id.clone(), tx: Some(mid), bump_index: Some(2), is_txid_only: false });
+        dirty.txs.insert(tip_fund_id.clone(), BeefTx { txid: tip_fund_id.clone(), tx: Some(tip_fund), bump_index: Some(3), is_txid_only: false });
+        dirty.merge_raw_tx(&tip.to_bytes().unwrap()).unwrap();
+        dirty.merge_raw_tx(&dangling.to_bytes().unwrap()).unwrap();
+        dirty.txs.insert(stub_id.clone(), BeefTx { txid: stub_id.clone(), tx: None, bump_index: None, is_txid_only: true });
+
+        // Before pruning: dirty fails verify_structural(false) due to txid-only stub and dangling unproven tx.
+        assert!(dirty.verify_structural(false).is_err());
+
+        let roots = crate::brc150::required_lineage_txids(&format!("{tip_id}.0"), &dirty, 32);
+        assert!(roots.contains(&tip_id));
+        assert!(roots.contains(&mid_id));
+        assert!(roots.contains(&preceding_fund_id));
+        assert!(roots.contains(&origin_id));
+
+        let pruned = dirty.prune_for_roots(&roots).expect("prune");
+        assert!(pruned.atomic_txid.is_none());
+        assert!(pruned.find_tx(&dangling_id).is_none());
+        assert!(!pruned.txs.contains_key(&stub_id));
+        // Unconfirmed tip pulls in tip_fund automatically.
+        assert!(pruned.find_tx(&tip_fund_id).is_some());
+        assert_eq!(pruned.txs.len(), 5);
+        assert_eq!(pruned.bumps.len(), 4);
+        // Origin BUMP leaf now has txid=true.
+        let origin_b = pruned.find_bump(&origin_id).unwrap();
+        assert!(origin_b.path[0][0].txid);
+
+        let bytes = pruned.to_bytes().unwrap();
+        let reparsed = Beef::from_bytes(&bytes).unwrap();
+        assert!(reparsed.verify_structural(false).is_ok());
     }
 }
