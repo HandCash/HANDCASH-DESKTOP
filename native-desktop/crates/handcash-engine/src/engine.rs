@@ -432,6 +432,28 @@ impl WalletEngine {
             .map_err(EngineError::Storage)
     }
 
+    /// Return true if any spendable/unconfirmed funding UTXO lacks `derivation_json`.
+    pub fn has_unkeyed_funding_utxos(&self, account_id: &str, generation: u64) -> Result<bool, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        store.has_unkeyed_funding_utxos().map_err(EngineError::Storage)
+    }
+
+    /// Backfill missing `derivation_json` on existing UTXOs (e.g. from legacy `ToolboxDb`).
+    pub async fn backfill_utxo_derivations(
+        &self,
+        account_id: &str,
+        generation: u64,
+        entries: Vec<(String, String)>,
+    ) -> Result<usize, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        let now = now_ms();
+        self.scheduler
+            .run_maintenance_blocking(move || store.backfill_utxo_derivations(&entries, now))
+            .await
+            .map_err(EngineError::InvalidParam)?
+            .map_err(EngineError::Storage)
+    }
+
     /// Persist an incoming or newly created UTXO (optionally storing its locking script blob)
     /// and mark balance/items projections dirty.
     pub async fn upsert_utxo_with_script(

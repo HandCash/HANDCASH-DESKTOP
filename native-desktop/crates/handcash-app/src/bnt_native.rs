@@ -2801,7 +2801,7 @@ pub fn retire_countersigned_asset(
             outputs,
             Vec::new(),
             format!("Retire IPT asset {asset_id}"),
-            origin,
+            origin.clone(),
             true,
             true,
             false,
@@ -2826,6 +2826,20 @@ pub fn retire_countersigned_asset(
         }
     }
     save_ledger(services, summary, &ledger);
+    services.record_app_activity(
+        summary,
+        json!({
+            "id": format!("bnt-retire:{}", sent.txid),
+            "kind": "event",
+            "method": "retireCountersignedAsset",
+            "origin": origin.unwrap_or_else(|| "handcash".to_string()),
+            "txid": sent.txid,
+            "sats": 0,
+            "status": "complete",
+            "note": format!("Retired IPT asset {asset_id}"),
+            "at": crate::state::now_ms(),
+        }),
+    );
     BridgeReply {
         status: 200,
         body: json!({

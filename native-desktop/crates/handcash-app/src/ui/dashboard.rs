@@ -111,8 +111,14 @@ pub fn Dashboard(
     if !multi_coin && *active_coin.peek() != MarketCoin::Bsv {
         active_coin.set(MarketCoin::Bsv);
     }
+    let solana_enabled = crate::solana::is_enabled(&services);
     let selected_coin = if multi_coin {
-        *active_coin.read()
+        let c = *active_coin.read();
+        if c == MarketCoin::Sol && !solana_enabled {
+            MarketCoin::Bsv
+        } else {
+            c
+        }
     } else {
         MarketCoin::Bsv
     };
@@ -164,9 +170,17 @@ pub fn Dashboard(
     } else {
         "—".to_string()
     };
+    let sol_lamports = if solana_enabled {
+        crate::solana::read_cached_store(&services, &display_profile)
+            .map(|s| s.lamports_u64())
+            .unwrap_or(0)
+    } else {
+        0
+    };
     // Portfolio total for the chrome pill (TS `usdLabel`): sum BSV + all held
     // non-BSV coins when every held coin has a known price; otherwise "—".
-    let holds_other_coins = multi_coin && display_snap.held_coins.any_held();
+    let holds_other_coins =
+        multi_coin && (display_snap.held_coins.any_held() || (solana_enabled && sol_lamports > 0));
     let portfolio_fiat_label = if !balance_known {
         "—".to_string()
     } else if holds_other_coins {
@@ -180,13 +194,23 @@ pub fn Dashboard(
                 }
             }
         }
+        if solana_enabled && sol_lamports > 0 {
+            match (total_fiat, fx.coin_fiat_value(MarketCoin::Sol, sol_lamports, cur_fiat)) {
+                (Some(sum), Some(v)) => total_fiat = Some(sum + v),
+                _ => total_fiat = None,
+            }
+        }
         total_fiat
             .map(|v| format_fiat_value(v, cur_fiat))
             .unwrap_or_else(|| "—".to_string())
     } else {
         bsv_fiat_label.clone()
     };
-    let held_units = display_snap.held_coins.units(selected_coin).unwrap_or(0);
+    let held_units = if selected_coin == MarketCoin::Sol {
+        sol_lamports
+    } else {
+        display_snap.held_coins.units(selected_coin).unwrap_or(0)
+    };
     let active_coin_amount = if selected_coin == MarketCoin::Bsv {
         bsv_num.to_string()
     } else {
@@ -577,7 +601,7 @@ pub fn Dashboard(
                             }
                         }
 
-                        // Stage: either active child flow or active root section (compact inline permission overlays on <= 820px)
+                        // Stage: either active child flow or active root section (compact inline permission overlays on <= 900px)
                         primitives::WalletNavChromeProvider {
                             section: active_section,
                             child_active: active_child.is_some(),
@@ -693,6 +717,7 @@ pub fn Dashboard(
                                             NavChild::Scan => rsx! {
                                                 panels::ScanPanel {
                                                     nav_child,
+                                                    toast,
                                                 }
                                             },
                                             NavChild::PaymentDetails(entry_id) => rsx! {

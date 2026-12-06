@@ -716,7 +716,6 @@ export function resolvePermission(id: number, decision: PermissionDecision): boo
         'createMarketListingAdvert',
         'createCancelMarketListingAdvert',
         'purchaseMarketListing',
-        'createMarketPurchaseIntent',
         'issueBntAsset',
         'mintBntAsset',
         'transferBntAsset',
@@ -1536,11 +1535,17 @@ export function requestActionApproval(
   // After Connect authorize, skip a second popup for identity proofs in the same flow.
   if (isIdentityProofMethod(method) && wasRecentlyConnected(key)) {
     sessionApprovedProofs.add(proofGrantKey(key, method))
+    void import('./appActivity').then(({ recordWalletEvent }) => {
+      recordWalletEvent({ origin: key, method, note: title })
+    })
     return Promise.resolve('allow')
   }
 
   // Same session: user already approved this proof once for this app.
   if (isIdentityProofMethod(method) && sessionApprovedProofs.has(proofGrantKey(key, method))) {
+    void import('./appActivity').then(({ recordWalletEvent }) => {
+      recordWalletEvent({ origin: key, method, note: title })
+    })
     return Promise.resolve('allow')
   }
 

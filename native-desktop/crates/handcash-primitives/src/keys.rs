@@ -131,6 +131,26 @@ impl SecretKeyBytes {
         Ok(*sk.to_nonzero_scalar().as_ref())
     }
 
+    /// Multiplicative composition modulo secp256k1 order (`d = (d1 * d2) mod n`).
+    pub fn mul_mod_n(&self, other: &SecretKeyBytes) -> Result<SecretKeyBytes, KeyError> {
+        let product = self.scalar()? * other.scalar()?;
+        if bool::from(product.is_zero()) {
+            return Err(KeyError::InvalidPrivateKey("multiplicative key composition produced zero scalar".into()));
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&product.to_bytes());
+        SecretKeyBytes::from_bytes(out)
+    }
+
+    /// Encode this private key as compressed Base58Check WIF (`0x80` mainnet, `0xef` testnet).
+    pub fn to_wif(&self, testnet: bool) -> Zeroizing<String> {
+        let mut payload = Zeroizing::new(Vec::with_capacity(34));
+        payload.push(if testnet { 0xef } else { 0x80 });
+        payload.extend_from_slice(&self.0);
+        payload.push(0x01);
+        Zeroizing::new(bs58::encode(&*payload).with_check().into_string())
+    }
+
     pub fn public_key_compressed(&self) -> Result<[u8; 33], KeyError> {
         let sk = SecretKey::from_slice(&self.0)
             .map_err(|e| KeyError::InvalidPrivateKey(e.to_string()))?;
@@ -281,6 +301,31 @@ pub struct Bip32Node {
 }
 
 impl Bip32Node {
+    /// Parse a Base58Check BIP-32 `xprv` (mainnet) or `tprv` (testnet) extended private key.
+    pub fn from_xprv(raw: &str) -> Result<(Self, bool), KeyError> {
+        let trimmed = raw.trim();
+        let decoded = bs58::decode(trimmed).with_check(None).into_vec()
+            .map_err(|_| KeyError::InvalidPrivateKey("Invalid xprv Base58Check encoding".into()))?;
+        if decoded.len() != 78 {
+            return Err(KeyError::InvalidPrivateKey("Invalid xprv length (expected 78 bytes)".into()));
+        }
+        let version = u32::from_be_bytes([decoded[0], decoded[1], decoded[2], decoded[3]]);
+        let testnet = match version {
+            0x0488_ADE4 => false,
+            0x0435_8394 => true,
+            _ => return Err(KeyError::InvalidPrivateKey("Key is not a BIP32 xprv/tprv extended private key".into())),
+        };
+        if decoded[45] != 0x00 {
+            return Err(KeyError::InvalidPrivateKey("Malformed xprv private key prefix".into()));
+        }
+        let mut chain_code = [0u8; 32];
+        chain_code.copy_from_slice(&decoded[13..45]);
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&decoded[46..78]);
+        SecretKeyBytes::from_bytes(key)?;
+        Ok((Self { key, chain_code }, testnet))
+    }
+
     /// BIP-32 master node from 64-byte seed (`HMAC-SHA512("Bitcoin seed", seed)`).
     pub fn from_seed(seed: &[u8]) -> Result<Self, KeyError> {
         let mut mac =

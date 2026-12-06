@@ -275,6 +275,69 @@ pub fn current_screenshot_toast() -> Option<String> {
     lock.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Dispatch a BRC-33 call signal (`offer` | `answer` | `decline` | `hangup`) asynchronously
+/// and update the live call status with delivery outcome.
+pub fn dispatch_call_signal(
+    services: std::sync::Arc<AppServices>,
+    peer_identity_key: String,
+    signal_kind: &'static str,
+) {
+    if peer_identity_key.trim().is_empty() {
+        return;
+    }
+    let runner = move || async move {
+        if let Err(err) = send_call_signal(&services, &peer_identity_key, signal_kind).await {
+            let mut g = call_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if g.peer_id == peer_identity_key && g.state != "idle" {
+                g.status_label = format!("Signal failed: {err}");
+            }
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(runner());
+    } else {
+        let _ = std::thread::Builder::new()
+            .name("handcash-call-signal".into())
+            .spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    rt.block_on(runner());
+                }
+            });
+    }
+}
+
+/// Dispatch an encrypted BRC-33 + BRC-78 chat envelope asynchronously to a peer's messagebox.
+pub fn dispatch_peer_chat_envelope(
+    services: std::sync::Arc<AppServices>,
+    peer_identity_key: String,
+    text: String,
+    attachment: Option<ChatAttachment>,
+) {
+    if peer_identity_key.trim().is_empty() {
+        return;
+    }
+    let runner = move || async move {
+        let _ = send_peer_chat_envelope(&services, &peer_identity_key, &text, attachment.as_ref()).await;
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(runner());
+    } else {
+        let _ = std::thread::Builder::new()
+            .name("handcash-chat-send".into())
+            .spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    rt.block_on(runner());
+                }
+            });
+    }
+}
+
 /// Send a BRC-33 call signal (`offer` | `answer` | `decline` | `hangup`).
 pub async fn send_call_signal(
     services: &AppServices,

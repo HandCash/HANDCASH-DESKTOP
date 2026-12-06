@@ -14,9 +14,10 @@ use aeon_ui::{
     AEON_TOKENS,
 };
 
-/// Width threshold (px) below which HandCash Desktop switches to compact/mobile layout.
-/// Matches `css_scope::COMPACT_MEDIA` (`(max-width: 820px)`).
-pub const HANDCASH_COMPACT_BREAKPOINT_PX: f64 = 820.0;
+/// Width threshold (px) at or below which HandCash Desktop switches to compact/mobile layout.
+/// Matches `css_scope::COMPACT_MEDIA` (`(max-width: 900px)`), `src/wallet/layoutViewport.ts`
+/// (`COMPACT_MAX_WIDTH_PX = 900`), and `src/styles/handcash.css` (`@media (max-width: 900px)`).
+pub const HANDCASH_COMPACT_BREAKPOINT_PX: f64 = 900.0;
 
 /// Height (px) reserved by the unlocked desktop top titlebar (`12px` top/bottom + `34px` rail).
 pub const HANDCASH_TITLEBAR_HEIGHT_PX: f64 = 58.0;
@@ -202,6 +203,18 @@ pub fn build_shell_reservation_css(darwin_titlebar_inset: bool) -> String {
     --aeon-shell-dock: {compact_dock_px}px;
     {compact_insets}
   }}
+  [data-aeon-scope="toast"][data-aeon-part="viewport"].update-toast-viewport,
+  [data-aeon-scope="toast"][data-aeon-part="viewport"].screenshot-toast-viewport {{
+    left: calc(var(--aeon-inset-left, 0px) + var(--aeon-space-4, 16px));
+    right: calc(var(--aeon-inset-right, 0px) + var(--aeon-space-4, 16px));
+    align-items: stretch;
+  }}
+  [data-aeon-scope="toast"][data-aeon-part="viewport"].update-toast-viewport > .aeonToast__root,
+  [data-aeon-scope="toast"][data-aeon-part="viewport"].screenshot-toast-viewport > .aeonToast__root {{
+    min-width: 0;
+    width: 100%;
+    max-width: none;
+  }}
 }}
 
 /* Inset-aware floating overlays (toasts, call dock, permission positioner) */
@@ -292,6 +305,7 @@ mod tests {
     #[test]
     fn reservation_css_emits_scalar_insets_and_token_z_indices() {
         let css = build_shell_reservation_css(false);
+        assert!(css.contains("@media (max-width: 900px)"));
         assert!(css.contains("--aeon-inset-top: 58px;"));
         assert!(css.contains("--aeon-inset-bottom: 0px;"));
         assert!(css.contains("--aeon-inset-bottom: 80px;"));

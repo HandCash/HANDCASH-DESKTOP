@@ -212,6 +212,10 @@ pub fn verify_p2pkh_input(
         return Ok(false);
     }
     let pk = &unlocking[2 + sig_len..];
+    let expected_lock = p2pkh_locking_script_from_pubkey(pk);
+    if !crate::recover::script_pays_lock(prev_locking_script, &expected_lock) {
+        return Ok(false);
+    }
     let digest = bip143_sighash(tx, input_index, prev_locking_script, prev_satoshis, sighash_type)?;
     verify_ecdsa_der(pk, &digest, der).map_err(|e| BitcoinError::SpvFailed(e.to_string()))
 }
@@ -377,5 +381,31 @@ mod tests {
         assert_eq!(change, Some(10_000 - 4_000 - fee));
         assert_eq!(built.outputs.len(), 2);
         assert!(verify_p2pkh_input(&built, 0, &prev_script, 10_000).unwrap());
+    }
+
+    #[test]
+    fn verify_p2pkh_input_rejects_valid_sig_from_wrong_pubkey() {
+        let root = SecretKeyBytes::from_hex(&"11".repeat(32)).unwrap();
+        let wrong = SecretKeyBytes::from_hex(&"22".repeat(32)).unwrap();
+        let prev_script = address_to_locking_script(&root.p2pkh_address(false).unwrap()).unwrap();
+        let out_script = address_to_locking_script(&wrong.p2pkh_address(false).unwrap()).unwrap();
+        let mut tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "aa".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 4_000,
+                locking_script: out_script,
+            }],
+            lock_time: 0,
+        };
+        // Sign with `wrong` against `root`'s locking script: ECDSA sig is valid for `wrong`,
+        // but `hash160(wrong_pk)` does not match `prev_script`.
+        sign_p2pkh_input(&mut tx, 0, &wrong, &prev_script, 5_000, SIGHASH_ALL_FORKID).unwrap();
+        assert!(!verify_p2pkh_input(&tx, 0, &prev_script, 5_000).unwrap());
     }
 }

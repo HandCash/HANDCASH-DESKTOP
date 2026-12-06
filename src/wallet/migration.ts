@@ -57,6 +57,8 @@ export function isMigrationOrigin(origin: string | undefined): boolean {
   return (
     bare === 'handcash.io' ||
     bare === 'www.handcash.io' ||
+    bare === 'app.handcash.io' ||
+    bare === 'iae-app.handcash.io' ||
     bare === 'market.handcash.io' ||
     bare === 'preprod-market.handcash.io'
   )

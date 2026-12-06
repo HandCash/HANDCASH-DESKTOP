@@ -72,6 +72,13 @@
       "steps": []
     },
     {
+      "name": "permissions/unlocked-signature-long-host",
+      "about": "Unlocked wallet createSignature request from long worker hostname verifying stacked What for / Detail metadata and aligned hero copy",
+      "vault": "unlocked",
+      "prompt": "signature-long-host",
+      "steps": []
+    },
+    {
       "name": "permissions/approved-toast",
       "about": "Unlocked wallet after clicking Approve on Connect request: prompt clears and Connected toast displays",
       "vault": "unlocked",

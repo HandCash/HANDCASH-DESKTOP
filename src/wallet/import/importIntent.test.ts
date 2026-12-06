@@ -31,6 +31,9 @@ describe('import intent', () => {
 describe('openKeyRecovery', () => {
   it('is a migrate method, so only HandCash hosts may call it', () => {
     expect(brc100Contract.isMigrationMethod('openKeyRecovery')).toBe(true)
+    expect(isMigrationOrigin('https://handcash.io')).toBe(true)
+    expect(isMigrationOrigin('https://app.handcash.io')).toBe(true)
+    expect(isMigrationOrigin('https://iae-app.handcash.io')).toBe(true)
     expect(isMigrationOrigin('https://market.handcash.io')).toBe(true)
     expect(isMigrationOrigin('https://example.com')).toBe(false)
   })

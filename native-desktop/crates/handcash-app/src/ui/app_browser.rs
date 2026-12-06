@@ -7,35 +7,34 @@
 //! - `src/components/AppBrowserTabSwitcher.tsx`
 //! - `src/components/AppBrowserPanel.tsx`
 
+use crate::embedded_webview::{
+    is_embedded_webview_available, EmbeddedWebviewStatus, WebviewCommand,
+};
 use crate::icons::{BackIcon, CloseIcon, LaunchIcon, LockIcon, RefreshIcon, SearchIcon};
+use crate::state::AppServices;
 use crate::ui::apps::AppAvatar;
 use crate::ui::permissions::{WalletRequestActions, WalletRequestTemplate};
 use crate::ui::primitives::{DeferredImage, SearchField, TopBarPopover};
+use aeon_dioxus::{use_aeon_machine, use_aeon_machine_with};
 use aeon_ui::{button, status_banner};
 use dioxus::prelude::*;
+use handcash_machines::app_browser::{AppBrowserEvent, AppBrowserMachine, AppBrowserTarget};
+use handcash_machines::app_browser_page::{
+    AppBrowserPageEvent, AppBrowserPageHistory, AppBrowserPageInput, AppBrowserPageMachine,
+    AppBrowserPageState,
+};
+use std::sync::Arc;
 
-/// Validate whether a URL is a safe http(s) target for app launch/browser.
+/// Validate whether a URL is a safe http(s) target for app launch/browser
+/// using the canonical `handcash_machines::app_browser::decide_app_browser_target`.
 pub fn decide_app_browser_target(raw: &str) -> Result<(String, String), &'static str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Enter a web address");
+    match handcash_machines::app_browser::decide_app_browser_target(raw) {
+        AppBrowserTarget::Open { url, host } => Ok((url, host)),
+        AppBrowserTarget::Refuse { reason, .. } => Err(match reason {
+            handcash_machines::app_browser::AppBrowserRefusalReason::Empty => "Enter a web address",
+            _ => "Not a valid web address",
+        }),
     }
-    let candidate = if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        trimmed.to_string()
-    } else if trimmed.contains('.') && !trimmed.contains(' ') {
-        format!("https://{trimmed}")
-    } else {
-        return Err("Not a valid web address");
-    };
-    let rest = candidate
-        .strip_prefix("https://")
-        .or_else(|| candidate.strip_prefix("http://"))
-        .unwrap_or("");
-    let host = rest.split('/').next().unwrap_or("").to_string();
-    if host.is_empty() || !host.contains('.') && !host.starts_with("localhost") {
-        return Err("Not a valid web address");
-    }
-    Ok((candidate, host))
 }
 
 pub fn apps_search_address(query: &str, can_open: bool) -> Option<String> {
@@ -83,11 +82,13 @@ pub fn AppLaunchPanel(
     url: String,
     #[props(default)] in_app_available: bool,
     #[props(default)] on_open_external: Option<EventHandler<String>>,
+    #[props(default)] on_open_in_app: Option<EventHandler<String>>,
     #[props(default)] on_cancel: Option<EventHandler<()>>,
 ) -> Element {
     let safe_url = decide_app_browser_target(&url).ok().map(|(u, _)| u);
     let can_open = safe_url.is_some();
     let url_open = safe_url.clone();
+    let url_in_app = safe_url.clone();
     let actions = WalletRequestActions {
         aria_label: format!("Launch {name}"),
         secondary_label: "Cancel".to_string(),
@@ -122,6 +123,22 @@ pub fn AppLaunchPanel(
                 }
             }
             p { class: "permission-note", "{note}" }
+            if in_app_available && can_open {
+                if let Some(cb_in_app) = on_open_in_app {
+                    div { class: "actions",
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            onclick: move |_| {
+                                if let Some(u) = url_in_app.clone() {
+                                    cb_in_app.call(u);
+                                }
+                            },
+                            button::Label { "Open in-app" }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -297,7 +314,9 @@ pub fn AppBrowserTabSwitcher(
     }
 }
 
-/// Opens apps in the OS browser connected to the local BRC-100 bridge.
+/// Opens apps in the OS browser connected to the local BRC-100 bridge, with an
+/// optional process-isolated embedded in-app webview mode (`handcash-webview`)
+/// that bridges BRC-100 and (when Solana Lab is enabled) Solana Wallet Standard.
 #[component]
 pub fn AppBrowserPanel(
     name: String,
@@ -306,9 +325,63 @@ pub fn AppBrowserPanel(
     #[props(default)] on_open_external: Option<EventHandler<String>>,
     #[props(default)] on_close: Option<EventHandler<String>>,
 ) -> Element {
+    let services = try_use_context::<Arc<AppServices>>();
+    let browser_chart = use_aeon_machine::<AppBrowserMachine>();
+    let page_chart = use_aeon_machine_with::<AppBrowserPageMachine>(AppBrowserPageInput {
+        origin: origin.clone(),
+        url: url.clone(),
+    });
+
+    if let Some(svc) = services.clone() {
+        let watch_origin = origin.clone();
+        use_future(move || {
+            let svc = svc.clone();
+            let watch_origin = watch_origin.clone();
+            let mut rx = svc.webview.subscribe();
+            async move {
+                while rx.changed().await.is_ok() {
+                    match svc.webview.snapshot(&watch_origin) {
+                        Some(snap) => match snap.status {
+                            EmbeddedWebviewStatus::Launching | EmbeddedWebviewStatus::Loading => {
+                                page_chart.send(AppBrowserPageEvent::Loading);
+                            }
+                            EmbeddedWebviewStatus::Ready => {
+                                let history = AppBrowserPageHistory {
+                                    back: true,
+                                    forward: true,
+                                };
+                                if !snap.url.is_empty() {
+                                    page_chart.send(AppBrowserPageEvent::Navigated {
+                                        url: snap.url,
+                                        history,
+                                    });
+                                }
+                                page_chart.send(AppBrowserPageEvent::Loaded { history });
+                            }
+                            EmbeddedWebviewStatus::Failed(msg) => {
+                                page_chart.send(AppBrowserPageEvent::Failed { description: msg });
+                            }
+                            EmbeddedWebviewStatus::Idle | EmbeddedWebviewStatus::Closed => {
+                                page_chart.send(AppBrowserPageEvent::Loaded {
+                                    history: AppBrowserPageHistory::default(),
+                                });
+                            }
+                        },
+                        None => {
+                            page_chart.send(AppBrowserPageEvent::Loaded {
+                                history: AppBrowserPageHistory::default(),
+                            });
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     let target = decide_app_browser_target(&url);
     let close_orig = origin.clone();
-    let Ok((safe_url, host)) = target else {
+    let Ok((safe_url, initial_host)) = target else {
+        let _ = browser_chart.state();
         return rsx! {
             div {
                 class: "nav-child-panel app-browser-panel",
@@ -329,31 +402,123 @@ pub fn AppBrowserPanel(
             }
         };
     };
-    let ext_url = safe_url.clone();
-    let reload_url = safe_url.clone();
+
+    let embedded_available = services.is_some() && is_embedded_webview_available();
+    let solana_lab_enabled = services
+        .as_ref()
+        .is_some_and(|svc| crate::solana::is_enabled(svc));
+    let embedded_snap = services
+        .as_ref()
+        .and_then(|svc| svc.webview.snapshot(&origin));
+    let embedded_active = embedded_snap.as_ref().is_some_and(|s| s.active);
+
+    let display_url = embedded_snap
+        .as_ref()
+        .filter(|s| s.active && !s.url.is_empty())
+        .map(|s| s.url.clone())
+        .unwrap_or_else(|| safe_url.clone());
+    let display_host = decide_app_browser_target(&display_url)
+        .map(|(_, h)| h)
+        .unwrap_or(initial_host);
+
+    let ext_url = display_url.clone();
+    let reload_url = display_url.clone();
     let launch_url = safe_url.clone();
+    let in_app_url = safe_url.clone();
+    let in_app_origin = origin.clone();
+    let in_app_title = name.clone();
+    let back_origin = origin.clone();
+    let fwd_origin = origin.clone();
+    let reload_origin = origin.clone();
+    let focus_origin = origin.clone();
+    let close_webview_origin = origin.clone();
+    let close_tab_webview_origin = origin.clone();
+
+    let svc_back = services.clone();
+    let svc_fwd = services.clone();
+    let svc_reload = services.clone();
+    let svc_open_in_app = services.clone();
+    let svc_focus = services.clone();
+    let svc_close_webview = services.clone();
+    let svc_close_tab = services.clone();
+
+    let bridge_summary = if solana_lab_enabled {
+        "BRC-100 + Solana Wallet Standard (Lab)"
+    } else {
+        "BRC-100 bridge"
+    };
+    let current_err = embedded_snap
+        .as_ref()
+        .and_then(|s| match &s.status {
+            EmbeddedWebviewStatus::Failed(msg) => Some(msg.clone()),
+            _ => None,
+        })
+        .or_else(|| {
+            matches!(page_chart.state(), AppBrowserPageState::Failed)
+                .then(|| page_chart.context().failure.clone())
+                .flatten()
+        });
+    let panel_state = if embedded_active {
+        "embedded"
+    } else {
+        page_chart.state().as_str()
+    };
+
     rsx! {
         div {
             class: "nav-child-panel app-browser-panel",
             "data-aeon-scope": "app-browser",
-            "data-aeon-state": "ready",
+            "data-aeon-state": panel_state,
             header { class: "app-browser-toolbar",
                 div { class: "app-browser-navigation",
-                    button { r#type: "button", aria_label: "Back", title: "Back", disabled: true, BackIcon { size: 16 } }
-                    button { r#type: "button", class: "app-browser-forward", aria_label: "Forward", title: "Forward", disabled: true, BackIcon { size: 16 } }
+                    button {
+                        r#type: "button",
+                        aria_label: "Back",
+                        title: "Back",
+                        disabled: !embedded_active,
+                        onclick: move |_| {
+                            page_chart.send(AppBrowserPageEvent::Back);
+                            if let Some(svc) = svc_back.as_ref() {
+                                let _ = svc.webview.send_command(&back_origin, WebviewCommand::Back);
+                            }
+                        },
+                        BackIcon { size: 16 }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "app-browser-forward",
+                        aria_label: "Forward",
+                        title: "Forward",
+                        disabled: !embedded_active,
+                        onclick: move |_| {
+                            page_chart.send(AppBrowserPageEvent::Forward);
+                            if let Some(svc) = svc_fwd.as_ref() {
+                                let _ = svc.webview.send_command(&fwd_origin, WebviewCommand::Forward);
+                            }
+                        },
+                        BackIcon { size: 16 }
+                    }
                     button {
                         r#type: "button",
                         aria_label: "Reload",
-                        title: "Open in browser",
+                        title: if embedded_active { "Reload in-app webview" } else { "Open in browser" },
                         onclick: move |_| {
-                            let _ = crate::native_services::launch_app_browser_window(&reload_url);
+                            page_chart.send(AppBrowserPageEvent::Reload);
+                            if embedded_active {
+                                if let Some(svc) = svc_reload.as_ref() {
+                                    let _ = svc.webview.send_command(&reload_origin, WebviewCommand::Reload);
+                                }
+                            } else {
+                                browser_chart.send(AppBrowserEvent::Type { value: reload_url.clone() });
+                                let _ = crate::native_services::launch_app_browser_window(&reload_url);
+                            }
                         },
                         RefreshIcon { size: 16 }
                     }
                 }
                 div { class: "app-browser-location",
                     LockIcon { size: 13 }
-                    span { class: "mono", "{host}" }
+                    span { class: "mono", "{display_host}" }
                 }
                 div { class: "app-browser-actions",
                     button {
@@ -374,6 +539,9 @@ pub fn AppBrowserPanel(
                         aria_label: "Close tab",
                         title: "Close tab",
                         onclick: move |_| {
+                            if let Some(svc) = svc_close_tab.as_ref() {
+                                svc.webview.close(&close_tab_webview_origin);
+                            }
                             if let Some(cb) = on_close { cb.call(close_orig.clone()); }
                         },
                         CloseIcon { size: 16 }
@@ -381,20 +549,82 @@ pub fn AppBrowserPanel(
                 }
             }
             div { class: "app-browser-notice", "data-aeon-part": "notice",
-                status_banner::Root { tone: status_banner::StatusTone::Info, status: Some("ready".to_string()),
-                    status_banner::Copy {
-                        status_banner::Title { "{name} is ready on the local BRC-100 bridge" }
-                        status_banner::Body { "Open {safe_url} in your system browser connected to the local BRC-100 bridge." }
+                if let Some(err) = current_err {
+                    status_banner::Root { tone: status_banner::StatusTone::Danger, status: Some("error".to_string()),
+                        status_banner::Copy {
+                            status_banner::Title { "In-app webview unavailable" }
+                            status_banner::Body { "{err}" }
+                        }
+                    }
+                } else if embedded_active {
+                    status_banner::Root { tone: status_banner::StatusTone::Info, status: Some("embedded".to_string()),
+                        status_banner::Copy {
+                            status_banner::Title { "{name} is open in the in-app webview" }
+                            status_banner::Body { "Connected via {bridge_summary}. You can also switch to your system browser at any time." }
+                        }
+                    }
+                } else {
+                    status_banner::Root { tone: status_banner::StatusTone::Info, status: Some("ready".to_string()),
+                        status_banner::Copy {
+                            status_banner::Title { "{name} is ready on the local BRC-100 bridge" }
+                            status_banner::Body { "Open {safe_url} in your system browser, or launch the optional in-app webview ({bridge_summary})." }
+                        }
                     }
                 }
                 div { class: "actions",
-                    button::Root {
-                        variant: button::ButtonVariant::Solid,
-                        class: "btn btn-primary",
-                        onclick: move |_| {
-                            let _ = crate::native_services::launch_app_browser_window(&launch_url);
-                        },
-                        button::Label { "Launch app window" }
+                    if embedded_active {
+                        button::Root {
+                            variant: button::ButtonVariant::Solid,
+                            class: "btn btn-primary",
+                            onclick: move |_| {
+                                if let Some(svc) = svc_focus.as_ref() {
+                                    let _ = svc.webview.send_command(&focus_origin, WebviewCommand::Focus);
+                                }
+                            },
+                            button::Label { "Focus in-app window" }
+                        }
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            onclick: move |_| {
+                                if let Some(svc) = svc_close_webview.as_ref() {
+                                    svc.webview.close(&close_webview_origin);
+                                }
+                            },
+                            button::Label { "Close in-app webview" }
+                        }
+                    } else {
+                        button::Root {
+                            variant: button::ButtonVariant::Solid,
+                            class: "btn btn-primary",
+                            onclick: move |_| {
+                                let _ = crate::native_services::launch_app_browser_window(&launch_url);
+                            },
+                            button::Label { "Launch app window" }
+                        }
+                        if embedded_available {
+                            button::Root {
+                                variant: button::ButtonVariant::Ghost,
+                                class: "btn btn-ghost",
+                                onclick: move |_| {
+                                    if let Some(svc) = svc_open_in_app.as_ref() {
+                                        let bridge_url = svc.local_bridge_http_url();
+                                        let solana = crate::solana::is_enabled(svc);
+                                        page_chart.send(AppBrowserPageEvent::Loading);
+                                        if let Err(e) = svc.webview.open(
+                                            &in_app_origin,
+                                            &in_app_title,
+                                            &in_app_url,
+                                            &bridge_url,
+                                            solana,
+                                        ) {
+                                            page_chart.send(AppBrowserPageEvent::Failed { description: e });
+                                        }
+                                    }
+                                },
+                                button::Label { "Open in-app" }
+                            }
+                        }
                     }
                 }
             }

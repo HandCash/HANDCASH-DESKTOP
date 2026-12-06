@@ -36,6 +36,7 @@ aeon-dioxus.workspace = true
 aeon-native = { workspace = true, optional = true }
 aeon-primitives.workspace = true
 aeon-ui.workspace = true
+aes-gcm.workspace = true
 base64.workspace = true
 bs58.workspace = true
 dioxus.workspace = true
@@ -48,12 +49,15 @@ handcash-primitives.workspace = true
 handcash-shell.workspace = true
 handcash-storage.workspace = true
 hex.workspace = true
+hkdf.workspace = true
 # aeon-native paints predecoded pixels only; bundled brand PNGs are decoded here.
 image = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
 qrcode.workspace = true
+rand.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 resvg = { workspace = true, optional = true }
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

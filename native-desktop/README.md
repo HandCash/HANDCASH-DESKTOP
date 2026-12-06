@@ -13,7 +13,7 @@ All crates inherit package metadata (`edition = 2021`, `rust-version = 1.85`, `A
 | `handcash-storage` | Bundled SQLite WAL toolbox store, BRC-38 import/export | Linux, macOS, Windows, Android, iOS |
 | `handcash-net` | Rustls HTTP/ARC/WhatsOnChain/header fetchers & rate limiting | Linux, macOS, Windows, Android, iOS |
 | `handcash-engine` | Wallet layers, spend pipeline, coin selection, projections | Linux, macOS, Windows, Android, iOS |
-| `handcash-machines` | Pure-Rust Aeon statecharts (62-chart manifest) | Linux, macOS, Windows, Android, iOS |
+| `handcash-machines` | Pure-Rust Aeon statecharts (61-chart manifest) | Linux, macOS, Windows, Android, iOS |
 | `handcash-shell` | BRC-100 HTTP/HTTPS bridge, LAN peer, durable store, OS seal, `handcash-sidecar` | Linux, macOS, Windows, Android (lib), iOS (lib) |
 | `handcash-app` | Shared `HandCashApp` UI (`aeon-native` desktop binary `handcash-aeon`, mobile lib) | Linux, macOS, Windows, Android (lib), iOS (lib) |
 

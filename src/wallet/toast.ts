@@ -1,10 +1,16 @@
 export type ToastTone = 'neutral' | 'success' | 'error'
 
+export type ToastAction = {
+  label: string
+  onClick: () => void
+}
+
 export type ToastItem = {
   id: string
   title: string
   body?: string
   tone: ToastTone
+  action?: ToastAction
   durationMs: number
   createdAt: number
 }
@@ -42,6 +48,7 @@ export function showToast(input: {
   title: string
   body?: string
   tone?: ToastTone
+  action?: ToastAction
   durationMs?: number
 }): string {
   const id = `toast-${Date.now()}-${++seq}`
@@ -54,6 +61,7 @@ export function showToast(input: {
     title: input.title,
     body: input.body,
     tone,
+    action: input.action,
     durationMs,
     createdAt: Date.now(),
   }
@@ -72,8 +80,8 @@ export function showToast(input: {
   return id
 }
 
-export function toastError(title: string, body?: string): string {
-  return showToast({ title, body, tone: 'error' })
+export function toastError(title: string, body?: string, action?: ToastAction): string {
+  return showToast({ title, body, tone: 'error', action })
 }
 
 export function toastSuccess(title: string, body?: string): string {

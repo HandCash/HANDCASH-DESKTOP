@@ -10,6 +10,7 @@ import type { CoinChain } from './coins/coinChains'
 
 const TOTAL_SUPPLY = 21_000_000
 const CACHE_TTL_MS = 5 * 60_000
+const STALE_CHART_TTL_MS = 30 * 60_000
 const OFFICIAL_URL = 'https://bsvblockchain.org/'
 
 /**
@@ -67,33 +68,43 @@ type Listener = () => void
 const listeners = new Set<Listener>()
 const memory: Partial<Record<MarketCoin, BsvMarketStats>> = {}
 
-const EMPTY_SPARKLINES: BsvSparklines = {
-  '24h': [],
-  '7d': [],
-  '30d': [],
+export function downsample(values: number[], maxPoints = 64): number[] {
+  if (values.length <= maxPoints || maxPoints < 2) return values
+  const out: number[] = []
+  const last = values.length - 1
+  const span = maxPoints - 1
+  for (let i = 0; i < maxPoints; i++) {
+    out.push(values[Math.round((i * last) / span)]!)
+  }
+  return out
 }
 
-function downsample(values: number[], maxPoints = 64): number[] {
-  if (values.length <= maxPoints) return values
-  const step = Math.ceil(values.length / maxPoints)
-  return values.filter((_, i) => i % step === 0)
+function appendCurrentPrice(values: number[], currentPrice?: number | null): number[] {
+  if (values.length === 0) return values
+  if (typeof currentPrice !== 'number' || !Number.isFinite(currentPrice) || !(currentPrice > 0)) {
+    return values
+  }
+  return values[values.length - 1] === currentPrice ? values : [...values, currentPrice]
 }
 
-function sliceSparkline(
+export function sliceSparkline(
   prices: Array<[number, number]>,
   windowMs: number,
+  currentPrice?: number | null,
 ): number[] {
-  if (prices.length === 0) return []
-  const end = prices[prices.length - 1]![0]
+  const valid = prices
+    .filter(([ts, price]) => Number.isFinite(ts) && Number.isFinite(price) && price > 0)
+    .sort((a, b) => a[0] - b[0])
+  if (valid.length < 2) return []
+  const end = valid[valid.length - 1]![0]
   const start = end - windowMs
-  const sliced = prices
-    .filter(([ts]) => ts >= start)
-    .map(([, price]) => price)
-    .filter((n) => Number.isFinite(n))
-  return downsample(sliced.length >= 2 ? sliced : prices.map(([, p]) => p).filter(Number.isFinite))
+  const sliced = valid.filter(([ts]) => ts >= start).map(([, price]) => price)
+  const anchored = appendCurrentPrice(sliced, currentPrice)
+  if (anchored.length < 2) return []
+  return downsample(anchored)
 }
 
-function pctFromSeries(values: number[]): number | null {
+export function pctFromSeries(values: number[]): number | null {
   if (values.length < 2) return null
   const first = values[0]!
   const last = values[values.length - 1]!
@@ -102,19 +113,19 @@ function pctFromSeries(values: number[]): number | null {
 }
 
 function normalizeSparklines(raw: unknown, legacy?: number[]): BsvSparklines {
-  const base = { ...EMPTY_SPARKLINES }
+  const base: BsvSparklines = { '24h': [], '7d': [], '30d': [] }
   if (raw && typeof raw === 'object') {
     const o = raw as Record<string, unknown>
     for (const key of BSV_CHART_RANGES) {
       const list = o[key]
       if (Array.isArray(list)) {
-        base[key] = list.filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
+        base[key] = list.filter((n): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0)
       }
     }
   }
-  if (!base['24h'].length && legacy?.length) base['24h'] = legacy
-  if (!base['7d'].length && legacy?.length) base['7d'] = legacy
-  if (!base['30d'].length && legacy?.length) base['30d'] = legacy
+  if (!base['24h'].length && legacy?.length) {
+    base['24h'] = legacy.filter((n) => typeof n === 'number' && Number.isFinite(n) && n > 0)
+  }
   return base
 }
 
@@ -132,9 +143,9 @@ function readCache(coin: MarketCoin): BsvMarketStats | null {
       const sparklines = normalizeSparklines(parsed.sparklines, parsed.sparkline)
       const stats: BsvMarketStats = {
         priceUsd: parsed.priceUsd,
-        change24hPct: typeof parsed.change24hPct === 'number' ? parsed.change24hPct : null,
-        change7dPct: typeof parsed.change7dPct === 'number' ? parsed.change7dPct : null,
-        change30dPct: typeof parsed.change30dPct === 'number' ? parsed.change30dPct : null,
+        change24hPct: pctFromSeries(sparklines['24h']) ?? (typeof parsed.change24hPct === 'number' ? parsed.change24hPct : null),
+        change7dPct: pctFromSeries(sparklines['7d']) ?? (typeof parsed.change7dPct === 'number' ? parsed.change7dPct : null),
+        change30dPct: pctFromSeries(sparklines['30d']) ?? (typeof parsed.change30dPct === 'number' ? parsed.change30dPct : null),
         totalSupply: typeof parsed.totalSupply === 'number' ? parsed.totalSupply : COINS[coin].totalSupply,
         minedSupply:
           typeof parsed.minedSupply === 'number' ? parsed.minedSupply : COINS[coin].totalSupply,
@@ -182,6 +193,8 @@ export function changePctForRange(
   range: BsvChartRange,
 ): number | null {
   if (!stats) return null
+  const derived = pctFromSeries(sparklineForRange(stats, range))
+  if (derived != null) return derived
   if (range === '24h') return stats.change24hPct
   if (range === '7d') return stats.change7dPct
   return stats.change30dPct
@@ -194,7 +207,7 @@ export function sparklineForRange(
   if (!stats) return []
   const series = stats.sparklines?.[range]
   if (series?.length) return series
-  return stats.sparkline ?? []
+  return range === '24h' ? (stats.sparkline ?? []) : []
 }
 
 export { OFFICIAL_URL, TOTAL_SUPPLY }
@@ -241,10 +254,11 @@ async function fetchCoinGecko(id: string): Promise<{
     const coin = (await coinRes.json()) as {
       market_data?: {
         current_price?: { usd?: number }
+        price_change_percentage_24h_in_currency?: { usd?: number } | number
         price_change_percentage_24h?: number
-        price_change_percentage_7d_in_currency?: number
+        price_change_percentage_7d_in_currency?: { usd?: number } | number
         price_change_percentage_7d?: number
-        price_change_percentage_30d_in_currency?: number
+        price_change_percentage_30d_in_currency?: { usd?: number } | number
         price_change_percentage_30d?: number
         circulating_supply?: number
       }
@@ -253,36 +267,49 @@ async function fetchCoinGecko(id: string): Promise<{
     const priceUsd = md?.current_price?.usd
     if (typeof priceUsd !== 'number' || !(priceUsd > 0)) return null
 
-    let sparklines: BsvSparklines = { ...EMPTY_SPARKLINES }
+    const usdPct = (v: unknown): number | null => {
+      if (typeof v === 'number' && Number.isFinite(v)) return v
+      if (v && typeof v === 'object' && 'usd' in v) {
+        const u = (v as { usd?: unknown }).usd
+        if (typeof u === 'number' && Number.isFinite(u)) return u
+      }
+      return null
+    }
+
+    let sparklines: BsvSparklines = { '24h': [], '7d': [], '30d': [] }
     if (chartRes.ok) {
       const chart = (await chartRes.json()) as { prices?: Array<[number, number]> }
-      const prices = (chart.prices ?? []).filter(
-        (p): p is [number, number] =>
-          Array.isArray(p) && typeof p[0] === 'number' && typeof p[1] === 'number',
-      )
+      const prices = (chart.prices ?? [])
+        .filter(
+          (p): p is [number, number] =>
+            Array.isArray(p) &&
+            typeof p[0] === 'number' &&
+            Number.isFinite(p[0]) &&
+            typeof p[1] === 'number' &&
+            Number.isFinite(p[1]) &&
+            p[1] > 0,
+        )
+        .sort((a, b) => a[0] - b[0])
+      const series30d = appendCurrentPrice(prices.map(([, p]) => p), priceUsd)
       sparklines = {
-        '24h': sliceSparkline(prices, 24 * 60 * 60_000),
-        '7d': sliceSparkline(prices, 7 * 24 * 60 * 60_000),
-        '30d': downsample(prices.map(([, p]) => p).filter(Number.isFinite)),
+        '24h': sliceSparkline(prices, 24 * 60 * 60_000, priceUsd),
+        '7d': sliceSparkline(prices, 7 * 24 * 60 * 60_000, priceUsd),
+        '30d': series30d.length >= 2 ? downsample(series30d) : [],
       }
     }
 
     const change24hPct =
-      typeof md?.price_change_percentage_24h === 'number'
-        ? md.price_change_percentage_24h
-        : pctFromSeries(sparklines['24h'])
+      pctFromSeries(sparklines['24h']) ??
+      usdPct(md?.price_change_percentage_24h_in_currency) ??
+      finite(md?.price_change_percentage_24h)
     const change7dPct =
-      typeof md?.price_change_percentage_7d_in_currency === 'number'
-        ? md.price_change_percentage_7d_in_currency
-        : typeof md?.price_change_percentage_7d === 'number'
-          ? md.price_change_percentage_7d
-          : pctFromSeries(sparklines['7d'])
+      pctFromSeries(sparklines['7d']) ??
+      usdPct(md?.price_change_percentage_7d_in_currency) ??
+      finite(md?.price_change_percentage_7d)
     const change30dPct =
-      typeof md?.price_change_percentage_30d_in_currency === 'number'
-        ? md.price_change_percentage_30d_in_currency
-        : typeof md?.price_change_percentage_30d === 'number'
-          ? md.price_change_percentage_30d
-          : pctFromSeries(sparklines['30d'])
+      pctFromSeries(sparklines['30d']) ??
+      usdPct(md?.price_change_percentage_30d_in_currency) ??
+      finite(md?.price_change_percentage_30d)
 
     return {
       priceUsd,
@@ -316,17 +343,19 @@ const finite = (n: unknown): number | null => (typeof n === 'number' && Number.i
 export function statsFromBoardRow(coin: MarketCoin, row: BoardRow, cached: BsvMarketStats | null, now: number): BsvMarketStats | null {
   const priceUsd = finite(row.current_price)
   if (priceUsd == null || !(priceUsd > 0)) return null
-  const week = (row.sparkline_in_7d?.price ?? []).filter((n) => Number.isFinite(n))
+  const week = (row.sparkline_in_7d?.price ?? []).filter((n) => Number.isFinite(n) && n > 0)
+  const spark24h = week.length >= 2 ? downsample(appendCurrentPrice(week.slice(-25), priceUsd)) : []
+  const spark7d = week.length >= 2 ? downsample(appendCurrentPrice(week, priceUsd)) : []
   const sparklines: BsvSparklines = {
-    '24h': week.length >= 2 ? downsample(week.slice(-24)) : (cached?.sparklines['24h'] ?? []),
-    '7d': week.length >= 2 ? downsample(week) : (cached?.sparklines['7d'] ?? []),
+    '24h': spark24h,
+    '7d': spark7d,
     '30d': cached?.sparklines['30d'] ?? [],
   }
   const supply = finite(row.circulating_supply)
   return {
     priceUsd,
-    change24hPct: finite(row.price_change_percentage_24h_in_currency) ?? pctFromSeries(sparklines['24h']),
-    change7dPct: finite(row.price_change_percentage_7d_in_currency) ?? pctFromSeries(sparklines['7d']),
+    change24hPct: pctFromSeries(spark24h) ?? finite(row.price_change_percentage_24h_in_currency),
+    change7dPct: pctFromSeries(spark7d) ?? finite(row.price_change_percentage_7d_in_currency),
     change30dPct: finite(row.price_change_percentage_30d_in_currency) ?? cached?.change30dPct ?? null,
     totalSupply: COINS[coin].totalSupply,
     minedSupply: supply && supply > 0 ? supply : (cached?.minedSupply ?? COINS[coin].totalSupply),
@@ -345,7 +374,7 @@ let boardInFlight: Promise<void> | null = null
  */
 export function refreshMarketBoard(force = false): Promise<void> {
   if (boardInFlight) return boardInFlight
-  const all = Object.keys(COINS) as MarketCoin[]
+  const all = (Object.keys(COINS) as MarketCoin[]).filter((c) => COINS[c].gecko != null)
   if (isFxRateLimited()) return Promise.resolve()
   const fresh = (c: MarketCoin) => {
     const s = readCache(c)
@@ -354,7 +383,7 @@ export function refreshMarketBoard(force = false): Promise<void> {
   if (!force && all.every(fresh)) return Promise.resolve()
   boardInFlight = (async () => {
     try {
-      const ids = all.map((c) => COINS[c].gecko).join(',')
+      const ids = all.map((c) => COINS[c].gecko).filter(Boolean).join(',')
       const res = await fetch(
         `https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&ids=${ids}&price_change_percentage=24h,7d,30d&sparkline=true`,
       )
@@ -426,29 +455,54 @@ async function refreshCoin(force: boolean, coin: MarketCoin): Promise<BsvMarketS
   // WhatsOnChain supply and the wallet's own BSV rate exist for BSV only.
   const bsv = coin === 'bsv'
   const geckoId = COINS[coin].gecko
-  const [gecko, minedWoc, priceFallback] = await Promise.all([
+  const [gecko, minedWoc] = await Promise.all([
     geckoId ? fetchCoinGecko(geckoId) : null,
     bsv ? fetchMinedSupply() : null,
-    bsv ? refreshUsdPerBsv(force) : null,
   ])
 
-  const priceUsd = gecko?.priceUsd ?? priceFallback ?? cached?.priceUsd
-  if (priceUsd == null || !(priceUsd > 0)) return cached
+  if (gecko) {
+    const stats: BsvMarketStats = {
+      priceUsd: gecko.priceUsd,
+      change24hPct: gecko.change24hPct,
+      change7dPct: gecko.change7dPct,
+      change30dPct: gecko.change30dPct,
+      totalSupply: COINS[coin].totalSupply,
+      minedSupply: gecko.minedSupply ?? minedWoc ?? cached?.minedSupply ?? COINS[coin].totalSupply,
+      sparklines: gecko.sparklines,
+      sparkline: gecko.sparklines['24h'],
+      fetchedAt: Date.now(),
+    }
+    writeCache(coin, stats)
+    if (bsv) noteUsdPerBsv(gecko.priceUsd)
+    return stats
+  }
 
-  const sparklines = gecko?.sparklines ?? cached?.sparklines ?? EMPTY_SPARKLINES
+  // CoinGecko failed or rate-limited: only fall back to BRC-CLOUD BSV price without
+  // stamping fetchedAt as fresh or pairing a new price with stale chart percentages.
+  const priceFallback = bsv ? await refreshUsdPerBsv(force) : null
+  if (priceFallback == null || !(priceFallback > 0)) return cached
+
+  const now = Date.now()
+  const chartRecent = Boolean(cached && cached.fetchedAt > 0 && now - cached.fetchedAt <= STALE_CHART_TTL_MS)
+  const sparklines: BsvSparklines = chartRecent && cached
+    ? {
+        '24h': cached.sparklines['24h'].length >= 2 ? downsample(appendCurrentPrice(cached.sparklines['24h'], priceFallback)) : [],
+        '7d': cached.sparklines['7d'].length >= 2 ? downsample(appendCurrentPrice(cached.sparklines['7d'], priceFallback)) : [],
+        '30d': cached.sparklines['30d'].length >= 2 ? downsample(appendCurrentPrice(cached.sparklines['30d'], priceFallback)) : [],
+      }
+    : { '24h': [], '7d': [], '30d': [] }
   const stats: BsvMarketStats = {
-    priceUsd,
-    change24hPct: gecko?.change24hPct ?? cached?.change24hPct ?? null,
-    change7dPct: gecko?.change7dPct ?? cached?.change7dPct ?? null,
-    change30dPct: gecko?.change30dPct ?? cached?.change30dPct ?? null,
+    priceUsd: priceFallback,
+    change24hPct: pctFromSeries(sparklines['24h']),
+    change7dPct: pctFromSeries(sparklines['7d']),
+    change30dPct: pctFromSeries(sparklines['30d']),
     totalSupply: COINS[coin].totalSupply,
-    minedSupply: gecko?.minedSupply ?? minedWoc ?? cached?.minedSupply ?? COINS[coin].totalSupply,
+    minedSupply: minedWoc ?? cached?.minedSupply ?? COINS[coin].totalSupply,
     sparklines,
-    sparkline: sparklines['24h'].length ? sparklines['24h'] : (cached?.sparkline ?? []),
-    fetchedAt: Date.now(),
+    sparkline: sparklines['24h'],
+    fetchedAt: cached?.fetchedAt ?? 0,
   }
   writeCache(coin, stats)
-  if (bsv && gecko?.priceUsd) noteUsdPerBsv(gecko.priceUsd)
   return stats
 }
 

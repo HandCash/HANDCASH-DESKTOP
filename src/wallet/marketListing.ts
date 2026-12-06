@@ -1,5 +1,6 @@
 import { errorText } from './errorText'
 import { getActiveWallet } from './session'
+import { getWalletRuntime } from './walletRuntime'
 import { looksLikeBnt } from './bnt/script'
 import { storageRegistry } from '../storage/registry'
 
@@ -2182,7 +2183,7 @@ export async function createMarketPurchaseIntent(args: {
   const { moveIfHeldElsewhere } = await import('./spendAutoMove')
   const { activeAccountSpendRefusal } = await import('./vaultAccountHolding')
   await moveIfHeldElsewhere(active)
-  const heldElsewhere = activeAccountSpendRefusal(getActiveWallet() ?? active)
+  const heldElsewhere = activeAccountSpendRefusal(getWalletRuntime()?.instance ?? active)
   if (heldElsewhere) {
     throw new MarketListingError('ACCOUNT_HELD_ELSEWHERE', heldElsewhere)
   }

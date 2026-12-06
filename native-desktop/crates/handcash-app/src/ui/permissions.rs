@@ -371,10 +371,7 @@ pub fn AutoPayControls(
                     r#type: "checkbox",
                     checked: enabled,
                 }
-                span {
-                    "Auto-pay from "
-                    strong { "{app_name}" }
-                }
+                span { "Auto-pay from {app_name}" }
             }
             if enabled && !use_monthly_cap {
                 div { class: "auto-pay-params", role: "group", aria_label: "Auto-pay limits",
@@ -1003,21 +1000,18 @@ pub fn PermissionRequestPanel(
                     } else {
                         p { class: "permission-eyebrow", "{action_eyebrow}" }
                         h2 { class: "permission-request-title", "{pending.title}" }
-                        p { class: "lede permission-lede-compact", style: "margin-bottom: 0;",
-                            strong { class: "permission-origin", "{pending.app_name}" }
-                            " {action_verb}."
-                        }
+                        p { class: "permission-origin", "{pending.app_name}" }
+                        p { class: "lede permission-lede-compact", style: "margin-bottom: 0;", "{action_verb}." }
                     }
                 }
             }
             if is_connect {
-                p { class: "lede permission-lede-compact",
-                    "Wants to connect to your wallet"
+                div { class: "permission-connect-lede",
+                    span { class: "lede permission-lede-compact", "Wants to connect to your wallet" }
                     if let Some(ref url) = home {
-                        " · "
                         button {
                             r#type: "button",
-                            class: "link-btn",
+                            class: "link-btn permission-visit-link",
                             onclick: {
                                 let target = url.clone();
                                 move |_| {
@@ -1089,7 +1083,7 @@ pub fn PermissionRequestPanel(
                                 r#type: "checkbox",
                                 checked: draft.accept_incoming,
                             }
-                            span { "Accept funds automatically from " strong { "{pending.app_name}" } }
+                            span { "Accept funds automatically from {pending.app_name}" }
                         }
                     }
                 }

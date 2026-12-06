@@ -170,6 +170,24 @@ impl DraftPlan {
         let mut sources: HashMap<String, (TxSourceKind, Vec<u8>)> = HashMap::new();
         let mut missing = Vec::new();
 
+        let upgrade_raw_with_local_bump = |txid: &str, raw_bytes: Vec<u8>| -> (TxSourceKind, Vec<u8>) {
+            if let Ok(Some(bump_bytes)) = self.lease.store.get_tx_bump_bytes(txid) {
+                if let Ok(bump) = handcash_bitcoin::bump::Bump::from_bytes(&bump_bytes) {
+                    let mut beef = handcash_bitcoin::beef::Beef::default();
+                    if beef.merge_raw_tx(&raw_bytes).is_ok() {
+                        beef.bumps.push(bump);
+                        beef.link_matching_bumps();
+                        if beef.has_matching_bump(txid) {
+                            if let Ok(beef_bytes) = beef.to_bytes() {
+                                return (TxSourceKind::Beef, beef_bytes);
+                            }
+                        }
+                    }
+                }
+            }
+            (TxSourceKind::RawTx, raw_bytes)
+        };
+
         for txid in &required {
             if let Some((kind_str, bytes)) = self.lease.store.get_tx_source_bytes(txid)? {
                 if kind_str == "beef" {
@@ -179,12 +197,12 @@ impl DraftPlan {
                     if beef_has_tx {
                         sources.insert(txid.clone(), (TxSourceKind::Beef, bytes));
                     } else if let Some(raw_bytes) = self.lease.store.get_tx_raw_bytes(txid)? {
-                        sources.insert(txid.clone(), (TxSourceKind::RawTx, raw_bytes));
+                        sources.insert(txid.clone(), upgrade_raw_with_local_bump(txid, raw_bytes));
                     } else {
                         missing.push(txid.clone());
                     }
                 } else {
-                    sources.insert(txid.clone(), (TxSourceKind::RawTx, bytes));
+                    sources.insert(txid.clone(), upgrade_raw_with_local_bump(txid, bytes));
                 }
             } else {
                 missing.push(txid.clone());

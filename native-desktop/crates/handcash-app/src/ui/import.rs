@@ -8,13 +8,16 @@
 //! - `src/components/import/ImportPanel.tsx`
 
 use crate::icons::{FileIcon, KeyIcon};
+use crate::state::AppServices;
 use crate::ui::primitives::{DeferredImage, SearchField, SettingsSection};
-use aeon_dioxus::use_aeon_machine;
+use aeon_dioxus::{use_aeon_machine, use_aeon_machine_with};
 use aeon_ui::{button, field};
 use dioxus::prelude::*;
+use handcash_machines::import_item_browser::{ImportItemBrowserInput, ImportItemBrowserMachine};
 use handcash_machines::legacy_import::{
     LegacyImportEvent, LegacyImportMachine, LegacyImportSourceState, LegacyImportState,
 };
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ImportSourceKind {
@@ -293,6 +296,10 @@ pub fn ImportItemBrowser(
     items: Vec<ImportBrowserItem>,
     on_back: EventHandler<()>,
 ) -> Element {
+    let browser_chart = use_aeon_machine_with::<ImportItemBrowserMachine>(ImportItemBrowserInput {
+        source_id: source_label.clone(),
+    });
+    let _ = browser_chart.state();
     let mut query = use_signal(String::new);
     let q = query.read().trim().to_ascii_lowercase();
     let filtered: Vec<ImportBrowserItem> = items
@@ -371,6 +378,11 @@ pub struct ImportedSourceView {
 #[component]
 pub fn ImportSourceView(
     source: ImportedSourceView,
+    #[props(default)] busy: bool,
+    #[props(default)] error: Option<String>,
+    #[props(default)] sweep_txid: Option<String>,
+    #[props(default)] on_sweep_coins: Option<EventHandler<()>>,
+    #[props(default)] on_rescan: Option<EventHandler<()>>,
     on_open_items: EventHandler<()>,
     on_back: EventHandler<()>,
 ) -> Element {
@@ -400,8 +412,18 @@ pub fn ImportSourceView(
                 button::Root {
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary",
-                    disabled: source.cash_sats == 0,
-                    button::Label { "Import coins" }
+                    disabled: busy || source.cash_sats == 0,
+                    onclick: move |_| { if let Some(cb) = on_sweep_coins { cb.call(()); } },
+                    button::Label { if busy { "Sweeping..." } else { "Import coins" } }
+                }
+                if let Some(cb) = on_rescan {
+                    button::Root {
+                        variant: button::ButtonVariant::Ghost,
+                        class: "btn btn-ghost",
+                        disabled: busy,
+                        onclick: move |_| cb.call(()),
+                        button::Label { "Rescan" }
+                    }
                 }
                 button::Root {
                     variant: button::ButtonVariant::Ghost,
@@ -429,6 +451,42 @@ pub fn ImportPanel() -> Element {
         import_chart.send(LegacyImportEvent::Loaded);
         import_chart.send(LegacyImportEvent::Add);
     });
+    let services_for_intent = try_use_context::<Arc<AppServices>>();
+    use_effect(move || {
+        if let Some(intent) = crate::legacy_import::take_pending_import_intent() {
+            if let Some(sid) = intent.source_id {
+                import_chart.send(LegacyImportEvent::Imported {
+                    source_id: sid.clone(),
+                });
+                if let Some(svc) = services_for_intent.clone() {
+                    if let Some(summary) = svc.current_session_summary() {
+                        let scope = crate::legacy_import::AccountScope::from_summary(&summary);
+                        spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                crate::legacy_import::scan_source_on_chain(&svc, &scope, &sid)
+                            })
+                            .await;
+                            match res {
+                                Ok(Ok(_)) => import_chart.send(LegacyImportEvent::Scanned),
+                                Ok(Err(error)) => import_chart.send(LegacyImportEvent::Fail {
+                                    error,
+                                    address_walk_available: false,
+                                }),
+                                Err(e) => import_chart.send(LegacyImportEvent::Fail {
+                                    error: format!("Scan task failed: {e}"),
+                                    address_walk_available: false,
+                                }),
+                            }
+                        });
+                    }
+                }
+            } else if let Some(kind) = intent.kind {
+                import_chart.send(LegacyImportEvent::Pick {
+                    kind: kind.as_str().to_string(),
+                });
+            }
+        }
+    });
     let import_state = import_chart.state();
     let import_ctx = import_chart.context();
     let state_attr = import_chart.state_attr();
@@ -442,13 +500,78 @@ pub fn ImportPanel() -> Element {
         _ => None,
     });
 
-    if matches!(import_state, LegacyImportState::Entering) {
+    let services = try_use_context::<Arc<AppServices>>();
+    let active_chain_testnet = services
+        .as_ref()
+        .and_then(|s| s.session.lock().ok().and_then(|g| g.as_ref().map(|sess| sess.summary.chain == "test")))
+        .unwrap_or(false);
+    let active_dest_addr: Option<String> = services
+        .as_ref()
+        .and_then(|s| s.session.lock().ok().and_then(|g| g.as_ref().map(|sess| sess.summary.address.clone())));
+
+    if matches!(import_state, LegacyImportState::Entering | LegacyImportState::Saving) {
         if let Some(kind) = picked_kind {
+            let saving = matches!(import_state, LegacyImportState::Saving);
+            let form_err = import_ctx.error.clone();
             return rsx! {
-                div { class: "nav-child-panel", "data-aeon-scope": "legacy-import", "data-aeon-state": "{state_attr}",
+                div { class: "nav-child-panel",
                     ImportSecretForm {
                         kind,
-                        on_submit: move |_| import_chart.send(LegacyImportEvent::Submit),
+                        saving,
+                        error: form_err,
+                        on_submit: {
+                            let svc_submit = services.clone();
+                            move |fields: SecretFields| {
+                            let Some(svc) = svc_submit.clone() else {
+                                import_chart.send(LegacyImportEvent::Fail { error: "Wallet services unavailable.".into(), address_walk_available: false });
+                                return;
+                            };
+                            let Some(summary) = svc.current_session_summary() else {
+                                import_chart.send(LegacyImportEvent::Fail { error: "Unlock your wallet before importing keys.".into(), address_walk_available: false });
+                                return;
+                            };
+                            let held_here = svc.list_vault_accounts().into_iter().find(|a| a.index == summary.account_index).map(|a| a.held_here).unwrap_or(true);
+                            if !held_here {
+                                import_chart.send(LegacyImportEvent::Fail { error: "Active account is held on another device. Switch to a held account before importing.".into(), address_walk_available: false });
+                                return;
+                            }
+                            let scope = crate::legacy_import::AccountScope::from_summary(&summary);
+                            match crate::legacy_import::parse_import_secret(kind, &fields, active_chain_testnet) {
+                                Ok(parsed) => {
+                                    let sid = parsed.id.clone();
+                                    if let Err(error) = crate::legacy_import::save_source_for_account(&svc, &scope, parsed) {
+                                        import_chart.send(LegacyImportEvent::Fail { error, address_walk_available: false });
+                                        return;
+                                    }
+                                    import_chart.send(LegacyImportEvent::Submit);
+                                    import_chart.send(LegacyImportEvent::Saved { source_id: sid.clone() });
+                                    spawn(async move {
+                                        let res = tokio::task::spawn_blocking(move || {
+                                            crate::legacy_import::scan_source_on_chain(&svc, &scope, &sid)
+                                        })
+                                        .await;
+                                        match res {
+                                            Ok(Ok(_)) => import_chart.send(LegacyImportEvent::Scanned),
+                                            Ok(Err(error)) => import_chart.send(LegacyImportEvent::Fail {
+                                                error,
+                                                address_walk_available: false,
+                                            }),
+                                            Err(e) => import_chart.send(LegacyImportEvent::Fail {
+                                                error: format!("Scan task failed: {e}"),
+                                                address_walk_available: false,
+                                            }),
+                                        }
+                                    });
+                                }
+                                Err(error) => {
+                                    import_chart.send(LegacyImportEvent::Submit);
+                                    import_chart.send(LegacyImportEvent::Fail {
+                                        error,
+                                        address_walk_available: false,
+                                    });
+                                }
+                            }
+                        }},
                         on_back: move |_| import_chart.send(LegacyImportEvent::Back),
                     }
                 }
@@ -458,34 +581,191 @@ pub fn ImportPanel() -> Element {
 
     if let LegacyImportState::Source(sub) = import_state {
         let source_id = import_ctx.source_id.clone().unwrap_or_default();
-        let src = ImportedSourceView {
-            id: source_id.clone(),
-            kind: picked_kind.unwrap_or(ImportSourceKind::Phrase),
-            label: if source_id.is_empty() { "Imported wallet".to_string() } else { source_id },
-            cash_sats: 0,
-            item_count: 0,
-            scan_complete: false,
-        };
+        let stored = services.as_ref().and_then(|s| crate::legacy_import::get_source_for_active(s, &source_id));
+        let src = stored
+            .as_ref()
+            .map(|s| s.to_view())
+            .unwrap_or_else(|| ImportedSourceView {
+                id: source_id.clone(),
+                kind: picked_kind.unwrap_or(ImportSourceKind::Phrase),
+                label: if source_id.is_empty() { "Imported wallet".to_string() } else { source_id.clone() },
+                cash_sats: 0,
+                item_count: 0,
+                scan_complete: false,
+            });
+        let items = stored.as_ref().map(|s| s.browser_items()).unwrap_or_default();
+        let sweep_txid = stored.as_ref().and_then(|s| s.last_sweep_txid.clone());
         if sub == LegacyImportSourceState::Browsing {
             return rsx! {
                 ImportItemBrowser {
                     source_label: src.label,
-                    items: Vec::new(),
+                    items,
                     on_back: move |_| import_chart.send(LegacyImportEvent::Back),
                 }
             };
         }
+        let busy = matches!(sub, LegacyImportSourceState::Scanning | LegacyImportSourceState::Sweeping);
+        let sid_rescan = source_id.clone();
+        let sid_sweep = source_id.clone();
         return rsx! {
             ImportSourceView {
                 source: src,
+                busy,
+                error: import_ctx.error.clone(),
+                sweep_txid,
+                on_rescan: {
+                    let svc_rescan = services.clone();
+                    move |_| {
+                    let Some(svc) = svc_rescan.clone() else { return; };
+                    let Some(summary) = svc.current_session_summary() else { return; };
+                    let scope = crate::legacy_import::AccountScope::from_summary(&summary);
+                    let sid = sid_rescan.clone();
+                    import_chart.send(LegacyImportEvent::Rescan);
+                    spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            crate::legacy_import::scan_source_on_chain(&svc, &scope, &sid)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(_)) => import_chart.send(LegacyImportEvent::Scanned),
+                            Ok(Err(error)) => import_chart.send(LegacyImportEvent::Fail {
+                                error,
+                                address_walk_available: false,
+                            }),
+                            Err(e) => import_chart.send(LegacyImportEvent::Fail {
+                                error: format!("Scan task failed: {e}"),
+                                address_walk_available: false,
+                            }),
+                        }
+                    });
+                }},
+                on_sweep_coins: {
+                    let svc_sweep = services.clone();
+                    move |_| {
+                    let (Some(svc), Some(dest)) = (svc_sweep.clone(), active_dest_addr.clone()) else {
+                        import_chart.send(LegacyImportEvent::Fail {
+                            error: "Unlock your wallet before sweeping legacy coins.".into(),
+                            address_walk_available: false,
+                        });
+                        return;
+                    };
+                    let Some(summary) = svc.current_session_summary() else {
+                        import_chart.send(LegacyImportEvent::Fail {
+                            error: "Unlock your wallet before sweeping legacy coins.".into(),
+                            address_walk_available: false,
+                        });
+                        return;
+                    };
+                    let scope = crate::legacy_import::AccountScope::from_summary(&summary);
+                    let sid = sid_sweep.clone();
+                    import_chart.send(LegacyImportEvent::Review);
+                    import_chart.send(LegacyImportEvent::Confirm);
+                    spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            crate::legacy_import::sweep_source_coins(&svc, &scope, &sid, &dest)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(_)) => import_chart.send(LegacyImportEvent::Swept),
+                            Ok(Err(error)) => import_chart.send(LegacyImportEvent::Fail {
+                                error,
+                                address_walk_available: false,
+                            }),
+                            Err(e) => import_chart.send(LegacyImportEvent::Fail {
+                                error: format!("Sweep task failed: {e}"),
+                                address_walk_available: false,
+                            }),
+                        }
+                    });
+                }},
                 on_open_items: move |_| import_chart.send(LegacyImportEvent::Browse),
                 on_back: move |_| import_chart.send(LegacyImportEvent::Back),
             }
         };
     }
 
+    let saved_sources = services.as_ref().map(|s| crate::legacy_import::list_sources_for_active(s)).unwrap_or_default();
+    let readiness_diag = services.as_ref().and_then(|svc| {
+        let profile = svc.current_session_summary()?;
+        let snap = svc.read_snapshot();
+        Some(crate::support::collect_local_diagnostics(svc, &profile, &snap))
+    });
     rsx! {
         div { class: "nav-child-panel", "data-aeon-scope": "legacy-import", "data-aeon-state": "{state_attr}",
+            if let Some(ref diag) = readiness_diag {
+                SettingsSection { title: "Migration readiness".to_string(), part: Some("readiness".to_string()),
+                    dl { class: "wallet-details",
+                        div { class: "wallet-detail",
+                            span { "BRC-100 bridge" }
+                            span { class: "wallet-detail-value", if diag.bridge_online { "Online" } else { "Offline" } }
+                        }
+                        div { class: "wallet-detail",
+                            span { "Account holding (BRC-249)" }
+                            span { class: "wallet-detail-value", if diag.held_here { "Held here" } else { "On another device (read-only)" } }
+                        }
+                        div { class: "wallet-detail",
+                            span { "Pending BRC-100 prompts" }
+                            span { class: "wallet-detail-value", "{diag.pending_brc100.total_count()}" }
+                        }
+                        div { class: "wallet-detail",
+                            span { "Spendable / Pending change" }
+                            span { class: "wallet-detail-value mono", "{diag.spendable_sats} / {diag.pending_change_sats} sats" }
+                        }
+                        div { class: "wallet-detail",
+                            span { "Custody / BRC-39 History backup" }
+                            span { class: "wallet-detail-value",
+                                if diag.custody_backup_confirmed && diag.history_backup_confirmed {
+                                    "Both confirmed"
+                                } else if diag.custody_backup_confirmed {
+                                    "Custody ok · History backup needed"
+                                } else if diag.history_backup_confirmed {
+                                    "Custody backup needed · History ok"
+                                } else {
+                                    "Back up Custody & History after migrating"
+                                }
+                            }
+                        }
+                    }
+                    p { class: "settings-row-desc",
+                        "Migrated 1Sat items verify full BRC-150 provenance before being marked proven. If a transfer arrived without remittance, use Settings → Recover from transaction with its 64-char txid."
+                    }
+                }
+            }
+            if !saved_sources.is_empty() {
+                SettingsSection { title: "Imported wallets".to_string(), part: Some("sources".to_string()),
+                    ul { class: "settings-list",
+                        for saved in saved_sources {
+                            {
+                                let sid = saved.id.clone();
+                                let kind = saved.kind;
+                                let label = saved.label.clone();
+                                let detail = if saved.scan_complete {
+                                    format!("{} sats · {} items", saved.cash_sats(), saved.item_utxos.len())
+                                } else {
+                                    "Ready to scan and sweep".to_string()
+                                };
+                                rsx! {
+                                    li { key: "{sid}",
+                                        button {
+                                            r#type: "button",
+                                            class: "settings-row",
+                                            onclick: move |_| {
+                                                import_chart.send(LegacyImportEvent::Back);
+                                                import_chart.send(LegacyImportEvent::Open { source_id: sid.clone() });
+                                            },
+                                            ImportSourceIcon { kind }
+                                            div { class: "settings-row-copy",
+                                                strong { "{label}" }
+                                                span { class: "settings-row-desc", "{detail}" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             SettingsSection { title: "From a wallet".to_string(), part: Some("kinds".to_string()),
                 ul { class: "settings-list",
                     for kind in [ImportSourceKind::HandCash, ImportSourceKind::Twetch, ImportSourceKind::Yours] {

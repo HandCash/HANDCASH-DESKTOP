@@ -7,6 +7,7 @@
  */
 import { storageRegistry } from '../../storage/registry'
 import { durableGetItem, durableRemoveItem, durableSetItem } from '../durableStorage'
+import { timeoutSignal } from '../timing'
 import { TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID } from './pda'
 
 export const DEFAULT_SOLANA_RPC_URL = 'https://api.mainnet-beta.solana.com'
@@ -85,26 +86,20 @@ function bytesToBase64(bytes: Uint8Array): string {
 let reqId = 1
 
 async function rpcCall<T>(endpoint: string, method: string, params: unknown[]): Promise<T> {
-  const ac = new AbortController()
-  const timer = setTimeout(() => ac.abort(), RPC_TIMEOUT_MS)
-  try {
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: reqId++, method, params }),
-      signal: ac.signal,
-    })
-    if (!res.ok) {
-      throw new Error(`Solana RPC HTTP ${res.status}`)
-    }
-    const body = (await res.json()) as { result?: T; error?: { code?: number; message?: string } }
-    if (body.error) {
-      throw new Error(body.error.message || `Solana RPC error (${body.error.code ?? 'unknown'})`)
-    }
-    return body.result as T
-  } finally {
-    clearTimeout(timer)
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: reqId++, method, params }),
+    signal: timeoutSignal(RPC_TIMEOUT_MS),
+  })
+  if (!res.ok) {
+    throw new Error(`Solana RPC HTTP ${res.status}`)
   }
+  const body = (await res.json()) as { result?: T; error?: { code?: number; message?: string } }
+  if (body.error) {
+    throw new Error(body.error.message || `Solana RPC error (${body.error.code ?? 'unknown'})`)
+  }
+  return body.result as T
 }
 
 export function createSolanaRpc(endpoint = getSolanaRpcUrl()): SolanaRpc {

@@ -785,7 +785,7 @@ async fn relay_post(
 }
 
 /// Poll the BRC-33 messagebox (`scan-login`) while `session_id` remains active.
-/// Works both inside an existing Tokio runtime and from a plain UI thread (winit/Blitz/aeon-native).
+/// Works both inside an existing Tokio runtime and from a plain UI thread (winit/aeon-native).
 pub fn spawn_scan_login_relay(services: Arc<AppServices>, session_id: u64) {
     let base_url = default_messagebox_base(&services);
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -940,7 +940,7 @@ async fn run_scan_login_relay(services: Arc<AppServices>, session_id: u64, base_
     }
 }
 
-/// Render a QR code as an SVG `data:image/svg+xml;base64,...` URI (for Blitz `img src`).
+/// Render a QR code as an SVG `data:image/svg+xml;base64,...` URI (for mobile/SSR `img src`).
 pub fn render_qr_svg_data_uri(data: &str) -> String {
     match QrCode::with_error_correction_level(data.as_bytes(), EcLevel::M) {
         Ok(code) => {
@@ -958,7 +958,7 @@ pub fn render_qr_svg_data_uri(data: &str) -> String {
     }
 }
 
-/// Render a QR code as straight-alpha RGBA8 pixels (`aeon-image` for `aeon-native`, `None` on Blitz).
+/// Render a QR code as straight-alpha RGBA8 pixels (`aeon-image` for `aeon-native`, `None` on non-aeon builds).
 pub fn render_qr_image_attr(
     data: &str,
     target_px: u32,

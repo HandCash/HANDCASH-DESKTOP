@@ -13,7 +13,7 @@ use crate::machines::{
 use crate::state::{AcceptedCoins, AppServices, SessionSummary, WalletSnapshot};
 use crate::ui::BrandLogo;
 use aeon_dioxus::{use_aeon_machine, AeonMachineHandle};
-use aeon_ui::{button, field, list_row, status_banner};
+use aeon_ui::{button, field, list_row};
 use dioxus::prelude::*;
 use handcash_machines::app::{AppEvent, AppMachine};
 use handcash_machines::unlock::{
@@ -752,8 +752,8 @@ pub fn AuthFlow(
                                                 return;
                                             }
                                             toast.set(Some(ToastNotice {
-                                                title: "Copied".into(),
-                                                body: Some("Phrase copied to clipboard.".into()),
+                                                title: "Copied recovery phrase".into(),
+                                                body: None,
                                                 tone: "success",
                                             }));
                                             phrase_copied.set(true);
@@ -1184,28 +1184,15 @@ pub fn AuthFlow(
 
     // ── DeviceSignInPanel (`src/components/DeviceSignInPanel.tsx`) ──
     if !is_locked && mode == AuthFormMode::Signin {
-        let svc_signed_in = Arc::clone(&services);
         return rsx! {
             section {
                 class: "auth-screen",
                 "data-aeon-scope": "auth",
                 "data-aeon-state": "signin",
                 DeviceSignInPanel {
-                    on_signed_in: move |(sum, wrap_pw): (SessionSummary, String)| {
-                        unlock_chart.send(UnlockEvent::Success);
-                        svc_signed_in.spawn_sync_identities_from_peers();
-                        svc_signed_in.spawn_recompose_if_empty(false);
-                        svc_signed_in.spawn_holding_service();
-                        let snap = svc_signed_in.read_snapshot();
-                        let sats = snap.balance.displayed_sats;
-                        snapshot.set(snap);
-                        pending_onboard.set(Some(PendingOnboard {
-                            profile: sum,
-                            balance_sats: sats,
-                            wrap_password: wrap_pw,
-                            mnemonic: None,
-                            step: OnboardStep::Protect,
-                        }));
+                    on_start_migration: move |_| {
+                        error_msg.set(None);
+                        auth_mode.set(AuthFormMode::Create);
                     },
                     on_other_ways: move |_| {
                         error_msg.set(None);
@@ -1642,7 +1629,7 @@ pub fn AuthFlow(
                                 error_msg.set(None);
                                 auth_mode.set(AuthFormMode::Signin);
                             },
-                            "Sign in"
+                            "Migrate via BRC-100"
                         }
                     }
                 }
@@ -1656,7 +1643,7 @@ pub fn AuthFlow(
                                 error_msg.set(None);
                                 auth_mode.set(AuthFormMode::Signin);
                             },
-                            "Sign in with email and your device"
+                            "Migrate via BRC-100"
                         }
                         " · New here? "
                         button {
@@ -2058,212 +2045,54 @@ pub fn OnboardProtectPanel(
     }
 }
 
-fn local_device_label() -> String {
-    crate::platform::app_device_label().to_string()
-}
-
-fn start_scan_login_for(services: &Arc<AppServices>) {
-    let lease = services.brc100.acquire_device_peer_lease();
-    let urls = lease.lan_urls();
-    let (session_id, _payload, _qr_text) = services
-        .scan_login
-        .start_session_with_lease(urls, local_device_label(), Some(lease));
-    crate::scan_login::spawn_scan_login_relay(Arc::clone(services), session_id);
-}
-
 /// 1:1 port of `src/components/DeviceSignInPanel.tsx`.
+///
+/// Legacy app sign-in (scan-to-login / email code) is retired. Existing
+/// HandCash wallets migrate via the BRC-100 secure migration flow from
+/// HandCash on the web or another HandCash app, or restore via recovery
+/// phrase, key shares, or root key.
 #[component]
 fn DeviceSignInPanel(
-    on_signed_in: EventHandler<(SessionSummary, String)>,
+    on_start_migration: EventHandler<()>,
     on_other_ways: EventHandler<()>,
     on_recovery: EventHandler<()>,
     on_cancel: EventHandler<()>,
 ) -> Element {
-    let services = use_context::<Arc<AppServices>>();
-    let mut tick = use_hook(|| Signal::new(0u64));
-    use_hook(|| {
-        start_scan_login_for(&services);
-    });
-    let svc_drop = Arc::clone(&services);
-    use_drop(move || {
-        svc_drop.scan_login.end_session();
-    });
-    let svc_watch = Arc::clone(&services);
-    use_future(move || {
-        let svc = Arc::clone(&svc_watch);
-        async move {
-            let mut rx = svc.scan_login.subscribe();
-            let initial = rx.borrow_and_update().clone();
-            if let crate::scan_login::ScanLoginPhase::Installed {
-                summary,
-                wrap_password,
-            } = initial
-            {
-                on_signed_in.call((summary, wrap_password));
-                return;
-            }
-            while rx.changed().await.is_ok() {
-                let phase = rx.borrow_and_update().clone();
-                if let crate::scan_login::ScanLoginPhase::Installed {
-                    summary,
-                    wrap_password,
-                } = phase
-                {
-                    on_signed_in.call((summary, wrap_password));
-                    break;
-                }
-                let next = tick.peek().wrapping_add(1);
-                tick.set(next);
-            }
-        }
-    });
-
-    let _ = tick();
-    let phase = services.scan_login.current_phase();
-    let state_attr = phase.state_attr();
-    let svc_restart = Arc::clone(&services);
-
     rsx! {
         div {
             class: "auth-copy device-signin",
             "data-aeon-scope": "device-signin",
-            "data-aeon-state": "{state_attr}",
-            h1 { class: "auth-title", "Sign in" }
-            match phase {
-                crate::scan_login::ScanLoginPhase::Scan { qr_text, .. } => {
-                    let qr_src = crate::scan_login::render_qr_svg_data_uri(&qr_text);
-                    let qr_pixels = crate::scan_login::render_qr_image_attr(&qr_text, 200);
-                    rsx! {
-                        div { class: "scan-login", "data-aeon-part": "scan",
-                            p { class: "auth-lede", "Scan with a signed-in device." }
-                            img {
-                                class: "scan-login-qr",
-                                src: "{qr_src}",
-                                "aeon-image": qr_pixels,
-                                width: "200",
-                                height: "200",
-                                alt: "Sign-in code for this device",
-                                draggable: "false",
-                            }
-                        }
-                        div { class: "actions", "data-aeon-part": "exits",
-                            button::Root {
-                                variant: button::ButtonVariant::Ghost,
-                                class: "btn btn-ghost",
-                                onclick: move |_| on_cancel.call(()),
-                                button::Label { "Back" }
-                            }
-                            button::Root {
-                                variant: button::ButtonVariant::Ghost,
-                                class: "btn btn-ghost",
-                                onclick: move |_| on_other_ways.call(()),
-                                button::Label { "Other ways" }
-                            }
-                        }
-                    }
+            "data-aeon-state": "migration",
+            h1 { class: "auth-title", "Migrate your HandCash wallet" }
+            p { class: "auth-lede",
+                "Transfer your wallet using the BRC-100 secure migration flow from HandCash on the web or another HandCash app. Create a receiving wallet on this device first, then approve the encrypted import over BRC-100."
+            }
+            div { class: "actions", "data-aeon-part": "migration-actions",
+                button::Root {
+                    variant: button::ButtonVariant::Solid,
+                    class: "btn btn-primary",
+                    onclick: move |_| on_start_migration.call(()),
+                    button::Label { "Start BRC-100 migration" }
                 }
-                crate::scan_login::ScanLoginPhase::ScanComparing { code, approver_label } => {
-                    let formatted = crate::scan_login::format_comparison_code(&code);
-                    rsx! {
-                        div { class: "signin-code-block",
-                            span { class: "signin-code", "data-aeon-part": "comparison-code", "{formatted}" }
-                            p { class: "auth-lede",
-                                "Type these numbers on {approver_label} to let it sign this device in. Only {approver_label} can send the wallet, and only after the right numbers. Device names are not verified; check the actual device in front of you. Don’t share these numbers with anyone else."
-                            }
-                        }
-                    }
+                button::Root {
+                    variant: button::ButtonVariant::Ghost,
+                    class: "btn btn-ghost",
+                    onclick: move |_| on_recovery.call(()),
+                    button::Label { "Use recovery phrase" }
                 }
-                crate::scan_login::ScanLoginPhase::ScanConfirmed { approver_label } => {
-                    rsx! {
-                        status_banner::Root {
-                            tone: status_banner::StatusTone::Info,
-                            status: Some("confirmed".to_string()),
-                            status_banner::Copy {
-                                status_banner::Title { "Code accepted by {approver_label}. Receiving your wallet…" }
-                            }
-                        }
-                    }
+            }
+            div { class: "actions", "data-aeon-part": "exits",
+                button::Root {
+                    variant: button::ButtonVariant::Ghost,
+                    class: "btn btn-ghost",
+                    onclick: move |_| on_cancel.call(()),
+                    button::Label { "Back" }
                 }
-                crate::scan_login::ScanLoginPhase::Restoring
-                | crate::scan_login::ScanLoginPhase::Installed { .. } => {
-                    rsx! {
-                        status_banner::Root {
-                            tone: status_banner::StatusTone::Info,
-                            status: Some("restoring".to_string()),
-                            status_banner::Copy {
-                                status_banner::Title { "Approved. Installing your wallet…" }
-                            }
-                        }
-                    }
-                }
-                crate::scan_login::ScanLoginPhase::Ended { reason } => {
-                    let title = match reason {
-                        crate::scan_login::ScanLoginEndReason::Refused => "Your other device refused this sign-in",
-                        crate::scan_login::ScanLoginEndReason::Locked => "Too many wrong codes. This sign-in was stopped",
-                        crate::scan_login::ScanLoginEndReason::Expired => "Nobody approved this sign-in in time",
-                    };
-                    let show_recovery = reason == crate::scan_login::ScanLoginEndReason::Expired;
-                    rsx! {
-                        status_banner::Root {
-                            tone: status_banner::StatusTone::Warning,
-                            status: Some(reason.as_str().to_string()),
-                            status_banner::Copy {
-                                status_banner::Title { "{title}" }
-                            }
-                            status_banner::Actions {
-                                button::Root {
-                                    variant: button::ButtonVariant::Ghost,
-                                    class: "btn btn-ghost",
-                                    onclick: move |_| {
-                                        start_scan_login_for(&svc_restart);
-                                        let next = tick.peek().wrapping_add(1);
-                                        tick.set(next);
-                                    },
-                                    button::Label { "Start again" }
-                                }
-                            }
-                        }
-                        if show_recovery {
-                            div { class: "actions", "data-aeon-part": "recovery",
-                                button::Root {
-                                    variant: button::ButtonVariant::Ghost,
-                                    class: "btn btn-ghost",
-                                    onclick: move |_| on_recovery.call(()),
-                                    button::Label { "Use recovery phrase" }
-                                }
-                            }
-                        }
-                    }
-                }
-                crate::scan_login::ScanLoginPhase::Error { message } => {
-                    rsx! {
-                        p { class: "signin-error", role: "alert", "{message}" }
-                        div { class: "actions", "data-aeon-part": "exits",
-                            button::Root {
-                                variant: button::ButtonVariant::Ghost,
-                                class: "btn btn-ghost",
-                                onclick: move |_| {
-                                    start_scan_login_for(&svc_restart);
-                                    let next = tick.peek().wrapping_add(1);
-                                    tick.set(next);
-                                },
-                                button::Label { "Try again" }
-                            }
-                            button::Root {
-                                variant: button::ButtonVariant::Ghost,
-                                class: "btn btn-ghost",
-                                onclick: move |_| on_other_ways.call(()),
-                                button::Label { "Other ways" }
-                            }
-                        }
-                    }
-                }
-                crate::scan_login::ScanLoginPhase::Idle => {
-                    rsx! {
-                        div { class: "scan-login", "data-aeon-part": "scan",
-                            p { class: "auth-lede", "Scan with a signed-in device." }
-                        }
-                    }
+                button::Root {
+                    variant: button::ButtonVariant::Ghost,
+                    class: "btn btn-ghost",
+                    onclick: move |_| on_other_ways.call(()),
+                    button::Label { "Other restore methods" }
                 }
             }
         }

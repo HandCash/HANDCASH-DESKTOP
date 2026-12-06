@@ -187,6 +187,9 @@ export const storageRegistry = Object.freeze({
   iptReservations: defineStorage({
     key: 'handcash.iptReservations.v1', owner: 'custody', scope: 'wallet', version: 1,
   }),
+  iptBeacon: defineStorage({
+    key: 'handcash.ipt.beacon:', owner: 'custody', scope: 'wallet', version: 1,
+  }),
   noticeJournal: defineStorage({
     key: 'handcash.brc29.noticeJournal.v1',
     owner: 'propagation',
@@ -362,12 +365,6 @@ export const storageRegistry = Object.freeze({
   }),
   emailRecovery: defineStorage({
     key: 'handcash.brc250.emailRecovery.v1',
-    owner: 'custody',
-    scope: 'wallet',
-    version: 1,
-  }),
-  signinEmail: defineStorage({
-    key: 'handcash.signin.email.v1',
     owner: 'custody',
     scope: 'wallet',
     version: 1,

@@ -418,6 +418,30 @@ impl AccountStore {
         })
     }
 
+    /// Look up the local BUMP (merkle proof) bytes for a mined txid from cold storage.
+    pub fn get_tx_bump_bytes(&self, txid: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        let key = txid.trim().to_ascii_lowercase();
+        self.with_reader(|conn| {
+            let bump_hash: Option<String> = conn
+                .query_row(
+                    "SELECT bump_blob_hash FROM transactions WHERE txid = ?1",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            let Some(h) = bump_hash else {
+                return Ok(None);
+            };
+            let bytes = conn
+                .query_row("SELECT data FROM blobs WHERE sha256 = ?1", [&h], |r| {
+                    r.get::<_, Vec<u8>>(0)
+                })
+                .optional()?;
+            Ok(bytes)
+        })
+    }
+
     /// Look up exact UTXO rows by outpoint using the primary key index (no full-basket scan).
     pub fn get_utxos_by_outpoints(
         &self,
@@ -940,6 +964,53 @@ impl AccountStore {
                 }
             }
             Ok(out)
+        })
+    }
+
+    /// Return true if any spendable or unconfirmed funding UTXO is missing `derivation_json`.
+    pub fn has_unkeyed_funding_utxos(&self) -> Result<bool, StorageError> {
+        self.with_reader(|conn| {
+            let found: i64 = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM utxos
+                    WHERE is_change = 1
+                      AND state IN ('spendable', 'unconfirmed_change')
+                      AND satoshis > 0
+                      AND (derivation_json IS NULL OR TRIM(derivation_json) = '')
+                )",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(found != 0)
+        })
+    }
+
+    /// Backfill `derivation_json` on existing UTXOs whose `derivation_json` is NULL or blank.
+    /// Never modifies state, balances, or already-keyed rows.
+    pub fn backfill_utxo_derivations(
+        &self,
+        entries: &[(String, String)],
+        now_ms: i64,
+    ) -> Result<usize, StorageError> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut updated = 0usize;
+            {
+                let mut stmt = tx.prepare(
+                    "UPDATE utxos
+                     SET derivation_json = ?2, updated_at_ms = ?3
+                     WHERE outpoint = ?1
+                       AND (derivation_json IS NULL OR TRIM(derivation_json) = '')",
+                )?;
+                for (outpoint, deriv_json) in entries {
+                    updated += stmt.execute(params![outpoint, deriv_json, now_ms])?;
+                }
+            }
+            tx.commit()?;
+            Ok(updated)
         })
     }
 

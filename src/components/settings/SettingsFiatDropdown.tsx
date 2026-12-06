@@ -6,6 +6,7 @@ import { fiatCurrencyMenuMachine } from '../../machines/fiatCurrencyMenuMachine'
 import { FIAT_OPTIONS, getFiatOption, setFiatCurrency, type FiatCode } from '../../wallet/fiatCurrency'
 import { getCachedFiatPerBsv, refreshUsdPerBsv } from '../../wallet/fx'
 import { playWalletSound } from '../../wallet/soundService'
+import { DeferredImage } from '../DeferredImage'
 import { CheckIcon, ExpandMoreIcon } from '../icons'
 
 /**
@@ -71,7 +72,7 @@ export function SettingsFiatDropdown() {
         }}
       >
         <span className="settings-fiat-flag" aria-hidden>
-          <img className="fiat-flag-img" src={current.flagSrc} alt="" width={20} height={20} draggable={false} />
+          <DeferredImage className="fiat-flag-img" src={current.flagSrc} alt="" width={20} height={20} draggable={false} retainDecoded />
         </span>
         <span>{current.iso}</span>
         <ExpandMoreIcon size={16} className={open ? 'wallet-account-caret is-open' : 'wallet-account-caret'} />
@@ -108,7 +109,7 @@ export function SettingsFiatDropdown() {
                   >
                     <span className="wallet-account-option-lead">
                       <span className="settings-fiat-flag" aria-hidden>
-                        <img className="fiat-flag-img" src={o.flagSrc} alt="" width={22} height={22} draggable={false} />
+                        <DeferredImage className="fiat-flag-img" src={o.flagSrc} alt="" width={22} height={22} draggable={false} retainDecoded />
                       </span>
                       <span className="wallet-account-option-copy">
                         <strong>{o.iso}</strong>

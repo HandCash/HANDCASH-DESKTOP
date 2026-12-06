@@ -124,7 +124,12 @@ function MarketSlide({
 
   const changePct = changePctForRange(stats, chartRange)
   const sparkValues = sparklineForRange(stats, chartRange)
-  const up = (changePct ?? 0) >= 0
+  const up =
+    changePct != null
+      ? changePct >= 0
+      : sparkValues.length >= 2
+        ? sparkValues[sparkValues.length - 1]! >= sparkValues[0]!
+        : true
   const aboutOpen = openSections.includes('about')
   const marketReady = Boolean(stats)
   const rangeLabel = BSV_CHART_RANGE_LABEL[chartRange]
@@ -222,7 +227,7 @@ function MarketSlide({
             <>
               <button
                 type="button"
-                className={`bsv-change ${up ? 'is-up' : 'is-down'}`}
+                className={changePct == null ? 'bsv-change' : `bsv-change ${up ? 'is-up' : 'is-down'}`}
                 onClick={(e) => {
                   e.stopPropagation()
                   onCycleRange()
@@ -281,10 +286,12 @@ export function WhatIsBsvPanel({ heldBsvSats }: { heldBsvSats: number | null }) 
   const flickedRef = useRef(false)
 
   useEffect(() => {
-    void refreshBsvMarket(true, coin)
+    const cached = getCachedBsvMarket(coin)
+    const missingRange = Boolean(cached && sparklineForRange(cached, chartRange).length < 2)
+    void refreshBsvMarket(missingRange, coin)
     const id = window.setInterval(() => void refreshBsvMarket(false, coin), 5 * 60_000)
     return () => window.clearInterval(id)
-  }, [coin])
+  }, [coin, chartRange])
 
   useEffect(() => subscribeBsvLogoClassic(setClassicLogo), [])
 
@@ -447,19 +454,46 @@ export function WhatIsBsvPanel({ heldBsvSats }: { heldBsvSats: number | null }) 
       )}
 
       {toast ? (
-        <button
-          type="button"
-          className="bsv-toast-cover"
-          data-aeon-part="toast-cover"
-          data-tone={toast.tone}
-          aria-live={toast.tone === 'error' ? 'assertive' : 'polite'}
-          aria-atomic="true"
-          title="Dismiss"
-          onClick={() => dismissToast(toast.id)}
-        >
-          <strong className="bsv-toast-title">{toast.title}</strong>
-          {toast.body ? <span className="bsv-toast-body">{toast.body}</span> : null}
-        </button>
+        toast.action ? (
+          <div
+            className="bsv-toast-cover"
+            data-aeon-part="toast-cover"
+            data-tone={toast.tone}
+            aria-live={toast.tone === 'error' ? 'assertive' : 'polite'}
+            aria-atomic="true"
+            onClick={() => dismissToast(toast.id)}
+          >
+            <strong className="bsv-toast-title">{toast.title}</strong>
+            {toast.body ? <span className="bsv-toast-body">{toast.body}</span> : null}
+            <button
+              type="button"
+              className="btn btn-ghost bsv-toast-action"
+              data-aeon-part="toast-action"
+              onClick={(e) => {
+                e.stopPropagation()
+                const run = toast.action?.onClick
+                dismissToast(toast.id)
+                run?.()
+              }}
+            >
+              {toast.action.label}
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="bsv-toast-cover"
+            data-aeon-part="toast-cover"
+            data-tone={toast.tone}
+            aria-live={toast.tone === 'error' ? 'assertive' : 'polite'}
+            aria-atomic="true"
+            title="Dismiss"
+            onClick={() => dismissToast(toast.id)}
+          >
+            <strong className="bsv-toast-title">{toast.title}</strong>
+            {toast.body ? <span className="bsv-toast-body">{toast.body}</span> : null}
+          </button>
+        )
       ) : null}
     </aside>
   )

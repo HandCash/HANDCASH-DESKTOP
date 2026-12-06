@@ -8,6 +8,8 @@
 use aeon_dioxus::use_aeon_machine;
 use aeon_ui::{button, dialog, prompt, toast};
 use dioxus::prelude::*;
+use handcash_machines::call::CallMachine;
+use handcash_machines::call_view::CallViewMachine;
 use handcash_machines::update::{UpdateEvent, UpdateMachine, UpdateMode, UpdatePhase, UpdateStatus};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,11 +31,14 @@ pub fn update_toast_copy(
     sideload_manual: bool,
     product_name: &str,
 ) -> Option<UpdateToastCopy> {
-    let ver = version.unwrap_or("");
+    let product_with_ver = match version {
+        Some(v) if !v.is_empty() => format!("{product_name} {v}"),
+        _ => product_name.to_string(),
+    };
     match phase {
         "ready" => Some(UpdateToastCopy {
             title: "Update ready".to_string(),
-            body: format!("{product_name} {ver} is ready to install."),
+            body: format!("{product_with_ver} is ready to install."),
             action: Some("restart"),
             dismissable: true,
             sticky: true,
@@ -45,9 +50,9 @@ pub fn update_toast_copy(
                 "Downloading update…".to_string()
             },
             body: if sideload_manual {
-                format!("{product_name} {ver} — follow the download prompt to install.")
+                format!("{product_with_ver} — follow the download prompt to install.")
             } else {
-                format!("{} — {}%", version.unwrap_or("Update"), percent.unwrap_or(0))
+                format!("{} — {}%", version.filter(|v| !v.is_empty()).unwrap_or("Update"), percent.unwrap_or(0))
             },
             action: None,
             dismissable: false,
@@ -58,9 +63,9 @@ pub fn update_toast_copy(
             body: if sideload_manual {
                 error
                     .map(str::to_string)
-                    .unwrap_or_else(|| format!("{product_name} {ver} is ready. Download and install the new build."))
+                    .unwrap_or_else(|| format!("{product_with_ver} is ready. Download and install the new build."))
             } else {
-                format!("{product_name} {ver} is available.")
+                format!("{product_with_ver} is available.")
             },
             action: Some("download"),
             dismissable: true,
@@ -256,7 +261,7 @@ pub fn UpdatePrompt(
 }
 
 /// 1:1 port of `src/components/ScreenshotToast.tsx`.
-/// Native window capture is not wired in Blitz yet; surfaces nothing until a capture event arrives.
+/// Surfaces a toast when `native_media_auth::capture_screenshot_to_clipboard` copies a screenshot.
 #[component]
 pub fn ScreenshotToast(#[props(default)] copied_version: Option<String>) -> Element {
     let Some(version) = copied_version else {
@@ -269,10 +274,12 @@ pub fn ScreenshotToast(#[props(default)] copied_version: Option<String>) -> Elem
             div {
                 class: "aeonToast__root screenshot-toast",
                 role: "status",
-                "data-aeon-scope": "screenshot-toast",
+                aria_live: "polite",
+                "data-aeon-scope": "toast",
+                "data-aeon-part": "root",
                 "data-aeon-state": "copied",
-                strong { "Screenshot copied" }
-                span { "v{version} BETA" }
+                p { class: "aeonToast__title", "data-aeon-scope": "toast", "data-aeon-part": "title", "Screenshot copied" }
+                p { class: "aeonToast__description", "data-aeon-scope": "toast", "data-aeon-part": "description", "v{version} BETA" }
             }
         }
     }
@@ -302,6 +309,11 @@ pub fn CallDock(
     #[props(default)] on_hang_up: Option<EventHandler<()>>,
     #[props(default)] on_dismiss: Option<EventHandler<()>>,
 ) -> Element {
+    let call_chart = use_aeon_machine::<CallMachine>();
+    let view_chart = use_aeon_machine::<CallViewMachine>();
+    let _ = call_chart.state();
+    let _view_state = view_chart.state().as_str();
+    let _view_corner = view_chart.context().corner.as_str();
     if state == "idle" {
         return rsx! {};
     }

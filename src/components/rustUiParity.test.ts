@@ -12,6 +12,7 @@ import { ACCEPTED_COINS_CHOICES, acceptedCoinsChoice } from '../wallet/acceptedC
 import { DEFAULT_PAYMENT_FILTERS } from '../wallet/paymentFilters'
 import { WALLET_ACTIVITY_ORIGIN } from '../wallet/appActivity'
 import { setDeviceLockMode } from '../wallet/deviceLockPrefs'
+import { FIAT_OPTIONS } from '../wallet/fiatCurrency'
 import { AddFriendPanel } from './AddFriendPanel'
 import { AppDetailsPanel } from './AppDetailsPanel'
 import { AppToastHost } from './AppToastHost'
@@ -99,8 +100,9 @@ describe('Rust UI DOM parity recorder & TSX-to-RSX converter', () => {
   })
 
   it('records normalized DOM fixtures for all 18 match rows in docs/rust-ui-parity-matrix.md', () => {
-    // Pre-mark brand mark as decoded so BrandLogo renders its ready <img> state deterministically
+    // Pre-mark bundled brand mark and fiat flags as decoded so DeferredImage renders its ready <img> state deterministically
     rememberDecodedUrl(handcashBrand.markGreenPng)
+    for (const opt of FIAT_OPTIONS) rememberDecodedUrl(opt.flagSrc)
 
     // Row 1: WalletActionBar, WalletActionDock
     const actionBarNav = recordFixture(

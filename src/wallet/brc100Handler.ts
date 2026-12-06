@@ -60,6 +60,7 @@ import {
   extractInternalizedSats,
   extractSatsFromArgs,
   recordAppActivity,
+  recordWalletEvent,
   WALLET_ACTIVITY_ORIGIN,
 } from './appActivity'
 import { scheduleHistoryBackupPush } from './deviceSync'
@@ -569,7 +570,12 @@ export async function dispatchWalletMethod(
         origin !== 'brc-cloud.bcryderman.workers.dev' &&
         !(isLocal && trustsLocalHandCashHosts())
       ) {
-        throw new Error('Operations identity proofs are restricted to HandCash')
+        throw new Error(
+          'Operations identity proofs are restricted to HandCash.' +
+            (isLocal && !trustsLocalHandCashHosts()
+              ? ' Enable Settings → Labs → Local HandCash hosts to test from localhost.'
+              : ''),
+        )
       }
       const request =
         args && typeof args === 'object' && !Array.isArray(args)
@@ -1315,16 +1321,22 @@ async function handleBrc100RequestInner(
   if (isMigrationMethod(method) && !isMigrationOrigin(originator)) {
     // A silent 403 here looks like an import that simply never happened, so
     // name the refused origin in the session log.
+    const normalized = normalizeOrigin(originator)
+    const isLocal = normalized === 'localhost' || normalized === '127.0.0.1'
     appendAppLog(
       'warn',
-      `[migrate] refused ${method} from ${normalizeOrigin(originator) || 'unknown origin'}`,
+      `[migrate] refused ${method} from ${normalized || 'unknown origin'}`,
     )
     return {
       status: 403,
       body: JSON.stringify({
         status: 'error',
         code: 'MIGRATION_ORIGIN_DENIED',
-        description: 'Migration methods are only available to HandCash web hosts.',
+        description:
+          'Migration methods are only available to HandCash web hosts.' +
+          (isLocal && !trustsLocalHandCashHosts()
+            ? ' Enable Settings → Labs → Local HandCash hosts to test from localhost.'
+            : ''),
       }),
     }
   }
@@ -1343,12 +1355,18 @@ async function handleBrc100RequestInner(
     ].includes(method) &&
     !isMarketListingOrigin(originator)
   ) {
+    const normalized = normalizeOrigin(originator)
+    const isLocal = normalized === 'localhost' || normalized === '127.0.0.1'
     return {
       status: 403,
       body: JSON.stringify({
         status: 'error',
         code: 'MARKET_ORIGIN_DENIED',
-        description: 'Market listing is only available to HandCash market hosts.',
+        description:
+          'Market listing is only available to HandCash market hosts.' +
+          (isLocal && !trustsLocalHandCashHosts()
+            ? ' Enable Settings → Labs → Local HandCash hosts to test from localhost.'
+            : ''),
       }),
     }
   }
@@ -1357,12 +1375,18 @@ async function handleBrc100RequestInner(
   // any authenticated app — Free Radio already proved the identity key and needs
   // the bound handle without a username field that only localhost would allow.
   if (isHandleClaimWriteMethod(method) && !isHandleClaimOrigin(originator)) {
+    const normalized = normalizeOrigin(originator)
+    const isLocal = normalized === 'localhost' || normalized === '127.0.0.1'
     return {
       status: 403,
       body: JSON.stringify({
         status: 'error',
         code: 'MIGRATION_ORIGIN_DENIED',
-        description: 'Handle claim is only available to HandCash web hosts.',
+        description:
+          'Handle claim is only available to HandCash web hosts.' +
+          (isLocal && !trustsLocalHandCashHosts()
+            ? ' Enable Settings → Labs → Local HandCash hosts to test from localhost.'
+            : ''),
       }),
     }
   }
@@ -1881,28 +1905,7 @@ async function handleBrc100RequestInner(
       }
     }
 
-    if (method === 'processAction') {
-      const txid = extractTxid(result) ?? extractTxid(args)
-      if (txid) {
-        const completed = await cacheCreateActionBeef(active, txid, result)
-        if (completed) {
-          void funnelAppSignedCheque({
-            txid,
-            atomicBeef: completed,
-            satoshis: extractSatsFromArgs(method, args),
-          }).then((funneled) => {
-            if (funneled) return
-            return keepChangeOfSignedTx(txid).catch((err) => {
-              console.warn('[brc100] keep change after processAction skipped', err)
-            })
-          })
-        } else {
-          void keepChangeOfSignedTx(txid).catch((err) => {
-            console.warn('[brc100] keep change after processAction skipped', err)
-          })
-        }
-      }
-    } else if (method === 'createAction' || method === 'signAction') {
+    if (method === 'createAction' || method === 'signAction') {
       const txid = extractTxid(result)
       if (txid) {
         const completed = await cacheCreateActionBeef(active, txid, result)
@@ -1940,8 +1943,17 @@ async function handleBrc100RequestInner(
         })()
       }
       if (method === 'signAction') {
+        recordWalletEvent({
+          origin: originator,
+          method: 'signAction',
+          note:
+            typeof (args as { description?: unknown })?.description === 'string' &&
+            (args as { description: string }).description.trim()
+              ? (args as { description: string }).description.trim()
+              : 'Signed transaction',
+          txid,
+        })
         playWalletSound('soft')
-        scheduleHistoryBackupPush('signAction')
       } else if (
         txid &&
         paintAfterCreateActionIssuance(
@@ -1954,19 +1966,28 @@ async function handleBrc100RequestInner(
         playWalletSound('success')
       } else {
         const sats = extractSatsFromArgs(method, args)
+        const desc =
+          typeof (args as { description?: string })?.description === 'string' &&
+          (args as { description: string }).description.trim()
+            ? (args as { description: string }).description.trim()
+            : undefined
         if (sats > 0) {
           recordAppActivity({
             origin: originator,
             kind: 'spent',
             sats,
             method,
-            note: typeof (args as { description?: string })?.description === 'string'
-              ? (args as { description: string }).description
-              : undefined,
+            note: desc,
             txid,
           })
           playWalletSound('success')
         } else {
+          recordWalletEvent({
+            origin: originator,
+            method,
+            note: desc ?? 'Created transaction',
+            txid,
+          })
           playWalletSound('soft')
         }
       }

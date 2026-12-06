@@ -9,14 +9,12 @@ import {
   readVaultUnlockFactors,
   restoreVaultFromMnemonic,
   restoreVaultFromRootKey,
-  restoreVaultFromMaster,
   unlockVault,
   unlockVaultWithDevice,
   type Chain,
   type UnlockedVault,
 } from '../wallet/vault'
 import {
-  installApproverAccounts,
   markVaultTakeover,
   prepareAddedDevice,
   resolveBootAccount,
@@ -72,7 +70,7 @@ import { OnboardProtectPanel } from './OnboardProtectPanel'
 import { OnboardAcceptPanel } from './OnboardAcceptPanel'
 import { OnboardFiatPanel } from './OnboardFiatPanel'
 import { HistoryRecoveryPanel } from './HistoryRecoveryPanel'
-import { DeviceSignInPanel, type ApprovedVault } from './DeviceSignInPanel'
+import { DeviceSignInPanel } from './DeviceSignInPanel'
 import { OnboardEntryPanel } from './OnboardEntryPanel'
 import {
   EXISTING_WALLET_MODE,
@@ -84,11 +82,6 @@ import {
 } from './auth/authModes'
 import { armCloudMigrationIntent, cancelCloudMigrationIntent } from '../wallet/cloudMigrationIntent'
 import { toastError } from '../wallet/toast'
-import { setLegacyGoogleEnrollment } from '../wallet/legacyGoogleRecovery'
-import { setSigninEmail } from '../wallet/deviceSignin'
-import {
-  type VaultAccountStore,
-} from '../wallet/vaultAccounts'
 import { markMasterKeyBackupConfirmed } from '../wallet/backupStatus'
 import { firstOnboardStep, masterKeyAlreadyBackedUp, type OnboardRoute } from '../wallet/onboardSteps'
 import { applyJoinedDeviceLock } from '../wallet/applyOnboardLock'
@@ -745,48 +738,12 @@ export function AuthScreen({
     })
   }
 
-  /**
-   * Install a vault master that arrived whole from a signed-in device that
-   * approved this one (sign-in).
-   */
-  const installReceivedVault = async (
-    recovered: ApprovedVault & { recoveryKind: 'approved-device' },
-  ) => {
-    send({
-      type: 'START',
-      factor: 'approved',
-      progress: {
-        title: 'Signing in',
-        lede: 'Installing the wallet your other device approved.',
-      },
-    })
+  const startBrc100Migration = () => {
     try {
-      const wrapPassword = generateWrapSecret()
-      setOpenUnlockSecret(wrapPassword)
-      setDeviceLockMode('none')
-      const unlocked = await restoreVaultFromMaster({
-        master: recovered.master,
-        chain,
-        password: wrapPassword,
-      })
-      if (recovered.enrollment) setLegacyGoogleEnrollment(recovered.enrollment)
-      if ('signinEmail' in recovered && recovered.signinEmail) setSigninEmail(recovered.signinEmail)
-      const accounts = recovered.accounts as VaultAccountStore | undefined
-      installApproverAccounts(unlocked.master, accounts)
-      await finishCreated(
-        unlocked,
-        wrapPassword,
-        'joined',
-        'keep',
-      )
-      if ('acknowledge' in recovered) await recovered.acknowledge()
-    } catch (restoreError) {
-      if ('fail' in recovered) recovered.fail()
-      const message =
-        errorText(restoreError)
-      console.warn(`[sign-in] install failed (joined): ${message}`)
-      send({ type: 'FAIL', error: message })
-      onFail(message)
+      armCloudMigrationIntent()
+      setFormMode('create')
+    } catch {
+      toastError('Could not start migration', 'The migration checkpoint could not be saved. Check device storage and try again.')
     }
   }
 
@@ -878,14 +835,7 @@ export function AuthScreen({
       <OnboardEntryPanel
         onSignIn={() => { cancelCloudMigrationIntent(); setFormMode(EXISTING_WALLET_MODE) }}
         onCreate={() => { cancelCloudMigrationIntent(); setFormMode('create') }}
-        onMigrate={() => {
-          try {
-            armCloudMigrationIntent()
-            setFormMode('create')
-          } catch {
-            toastError('Could not start migration', 'The migration checkpoint could not be saved. Check device storage and try again.')
-          }
-        }}
+        onMigrate={startBrc100Migration}
       />
     )
   }
@@ -894,7 +844,7 @@ export function AuthScreen({
     return (
       <section className="auth-screen" data-aeon-scope="auth" data-aeon-state="signin">
         <DeviceSignInPanel
-          onSignedIn={(vault) => void installReceivedVault({ ...vault, recoveryKind: 'approved-device' })}
+          onStartMigration={startBrc100Migration}
           onOtherWays={() => setFormMode(OTHER_SIGNIN_MODE)}
           onRecovery={() => setFormMode('phrase')}
           onCancel={() => setFormMode(initialFormMode({ mode, recoveryOnly }))}
@@ -1189,7 +1139,7 @@ export function AuthScreen({
               data-aeon-part="existing-wallet"
               onClick={() => { cancelCloudMigrationIntent(); setFormMode(EXISTING_WALLET_MODE) }}
             >
-              Sign in
+              Migrate via BRC-100
             </button>
           </p>
         ) : null}
@@ -1197,7 +1147,7 @@ export function AuthScreen({
         {mode === 'onboarding' && !recoveryOnly && isRestoreMethod(formMode) ? (
           <p className="auth-alt">
             <button type="button" className="auth-alt-link" onClick={() => setFormMode(EXISTING_WALLET_MODE)}>
-              Sign in with email and your device
+              Migrate via BRC-100
             </button>
             {' · '}
             New here?{' '}

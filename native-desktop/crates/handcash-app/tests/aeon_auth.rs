@@ -173,13 +173,11 @@ async fn complete_create_onboarding_is_reachable() {
             let mut restored = AeonNativeSession::from_virtual_dom(dom, width, height);
             let signin = find_part(&restored, "sign-in");
             click(&mut restored, signin, height);
-            assert!(!restored.tree.nodes.iter().flatten().any(|n| n.attr("aria-busy") == Some("true")),
-                "scan-to-sign-in must render QR immediately without a permanent spinner");
-            let qr_id = find_class(&restored, "scan-login-qr");
-            let qr_rect = restored.layout.get(qr_id).expect("scan-login-qr layout").abs_rect;
-            assert!(qr_rect.width >= 180. && qr_rect.height >= 180.,
-                "scan-login-qr must have visible QR box: {qr_rect:?}");
-            let other = button_named(&restored, "Other ways");
+            assert!(
+                !restored.tree.nodes.iter().flatten().any(|n| n.attr("class").is_some_and(|c| c.split_whitespace().any(|c| c == "scan-login-qr"))),
+                "obsolete scan-login-qr must not render"
+            );
+            let other = button_named(&restored, "Other restore methods");
             click(&mut restored, other, height);
             let tab_id = button_named(&restored, ["Phrase", "Shares", "Key"][tab]);
             click(&mut restored, tab_id, height);
@@ -247,28 +245,17 @@ async fn onboarding_layout_and_actions() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scan_login_completes_ui_transition_after_phone_handshake() {
-    use base64::Engine as _;
-    use handcash_app::scan_login::{
-        handle_scan_login_request, pairing_confirm_proof, scan_login_proof, sha256_hex,
-        ScanLoginPayload, ScanLoginPhase,
-    };
-    use handcash_primitives::keys::{brc78_encrypt, SecretKeyBytes};
-
+async fn brc100_migration_onboarding_retires_scan_login_qr_and_opens_create() {
     let dir = std::env::temp_dir().join(format!(
-        "handcash-alpha-scan-login-ui-{}-{}",
+        "handcash-alpha-migration-ui-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
-    let services = AppServices::open_in(dir, false).unwrap();
+    let services = AppServices::open_in(dir.clone(), false).unwrap();
     services.brc100.set_device_peer_port(0);
-    assert!(
-        !services.brc100.is_device_peer_online(),
-        "LAN device-peer listener must be offline before scan-login starts"
-    );
     let dom = VirtualDom::new(HandCashApp);
     dom.provide_root_context(services.clone());
     let mut session = AeonNativeSession::from_virtual_dom(dom, 984., 652.);
@@ -276,98 +263,32 @@ async fn scan_login_completes_ui_transition_after_phone_handshake() {
     let signin = find_part(&session, "sign-in");
     click(&mut session, signin, 652.);
     assert!(
-        services.brc100.is_device_peer_online(),
-        "LAN device-peer listener must bind on demand when scan-login opens"
-    );
-    let bound_peer_port = services.brc100.device_peer_bound_port();
-    assert!(bound_peer_port > 0);
-    let qr_text = match services.scan_login.current_phase() {
-        ScanLoginPhase::Scan { qr_text, .. } => qr_text,
-        other => panic!("expected Scan phase after clicking Sign in, got {other:?}"),
-    };
-    let payload: ScanLoginPayload = serde_json::from_str(&qr_text).expect("valid scan payload");
-
-    let approver_key = SecretKeyBytes::random();
-    let approver_ik = approver_key.public_key_hex().unwrap().to_ascii_lowercase();
-    let hello_proof = scan_login_proof(&payload.secret, "hello", &approver_ik).unwrap();
-    let r_hello = handle_scan_login_request(
-        &services,
-        "POST",
-        "/handcash-device/v1/scan-login/hello",
-        &serde_json::json!({
-            "approverKey": approver_ik,
-            "label": "Phone",
-            "proof": hello_proof,
-        })
-        .to_string(),
-    );
-    assert_eq!(r_hello.status, 200);
-    let shown_code = match services.scan_login.current_phase() {
-        ScanLoginPhase::ScanComparing { code, .. } => code,
-        other => panic!("expected ScanComparing, got {other:?}"),
-    };
-
-    let nonce = "00112233445566778899aabbccddeeff";
-    let confirm_proof =
-        pairing_confirm_proof(&payload.secret, &approver_ik, nonce, &shown_code).unwrap();
-    let r_confirm = handle_scan_login_request(
-        &services,
-        "POST",
-        "/handcash-device/v1/scan-login/confirm",
-        &serde_json::json!({
-            "approverKey": approver_ik,
-            "nonce": nonce,
-            "proof": confirm_proof,
-        })
-        .to_string(),
-    );
-    assert_eq!(r_confirm.status, 200);
-
-    let master_key = SecretKeyBytes::random();
-    let transfer_json = serde_json::json!({
-        "v": 1,
-        "kind": "handcash-brc250-vault",
-        "master": { "derivation": "brc-157", "keyHex": master_key.to_hex().as_str(), "entropyLength": 32 },
-        "enrollment": null,
-        "accounts": null,
-        "sentAt": 1_700_000_000_000i64,
-    })
-    .to_string();
-    let ct = brc78_encrypt(transfer_json.as_bytes(), &approver_key, &payload.login_key).unwrap();
-    let sealed_b64 = base64::engine::general_purpose::STANDARD.encode(ct);
-    let vault_proof = scan_login_proof(&payload.secret, "vault", &sha256_hex(&sealed_b64)).unwrap();
-    let r_vault = handle_scan_login_request(
-        &services,
-        "POST",
-        "/handcash-device/v1/scan-login/vault",
-        &serde_json::json!({
-            "approverKey": approver_ik,
-            "sealedVault": sealed_b64,
-            "proof": vault_proof,
-        })
-        .to_string(),
-    );
-    assert_eq!(r_vault.status, 200, "vault reply: {}", r_vault.body);
-    assert!(services.current_session_summary().is_some(), "vault must be installed");
-    assert!(
         !services.brc100.is_device_peer_online(),
-        "LAN device-peer listener must shut down once scan-login vault install completes"
+        "LAN device-peer listener must stay offline (sign-in QR receiver retired)"
     );
     assert!(
-        std::net::TcpStream::connect(("127.0.0.1", bound_peer_port)).is_err(),
-        "bound peer port {bound_peer_port} must be closed after scan-login ends"
+        !session.tree.nodes.iter().flatten().any(|n| {
+            n.attr("class").is_some_and(|c| c.split_whitespace().any(|c| c == "scan-login-qr"))
+        }),
+        "obsolete scan-login-qr must not render"
+    );
+    assert!(
+        session.tree.nodes.iter().flatten().any(|n| {
+            n.attr("data-aeon-scope") == Some("device-signin")
+                && n.attr("data-aeon-state") == Some("migration")
+        }),
+        "expected BRC-100 migration entry state"
     );
 
-    for _ in 0..20 {
-        session.sync();
-        if session.tree.nodes.iter().flatten().any(|n| {
-            n.attr("data-aeon-scope") == Some("auth") && n.attr("data-aeon-state") == Some("protect")
-        }) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-    }
-    assert_step(&session, "protect");
+    let start_mig = button_named(&session, "Start BRC-100 migration");
+    click(&mut session, start_mig, 652.);
+    assert!(
+        session.tree.nodes.iter().flatten().any(|n| {
+            n.attr("class").is_some_and(|c| c.split_whitespace().any(|c| c == "auth-form"))
+        }),
+        "Start BRC-100 migration must advance to creating a receiving wallet"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -390,7 +311,7 @@ async fn clipboard_paste_works_in_handcash_text_inputs() {
 
     let signin = find_part(&session, "sign-in");
     click(&mut session, signin, 760.);
-    let other = button_named(&session, "Other ways");
+    let other = button_named(&session, "Other restore methods");
     click(&mut session, other, 760.);
 
     // Phrase field (textarea): Ctrl+V pastes and normalizes CRLF to LF.

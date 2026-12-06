@@ -256,8 +256,8 @@ pub fn derive_utxo_signing_key(
 
     // 1. BRC-29 derivation (`derivationPrefix` + `derivationSuffix` + optional `senderIdentityKey`)
     if let (Some(prefix), Some(suffix)) = (
-        v.get("derivationPrefix").and_then(Value::as_str),
-        v.get("derivationSuffix").and_then(Value::as_str),
+        v.get("derivationPrefix").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()),
+        v.get("derivationSuffix").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()),
     ) {
         let key_id = format!("{prefix} {suffix}");
         let counterparty = match v
@@ -379,6 +379,26 @@ pub fn build_brc29_item_output(
     Ok((tx_out, spec))
 }
 
+/// Check whether `utxo`'s derived signing key matches `locking_script`.
+fn check_utxo_signing_key_matches_script(
+    deriver: &KeyDeriver,
+    utxo: &UtxoRecord,
+    locking_script: &[u8],
+) -> Result<(), String> {
+    let privkey = derive_utxo_signing_key(deriver, utxo).map_err(|e| e.to_string())?;
+    let pubkey = privkey
+        .public_key_compressed()
+        .map_err(|e| format!("pubkey derivation failed: {e}"))?;
+    let expected_lock = p2pkh_locking_script_from_pubkey(&pubkey);
+    if !handcash_bitcoin::recover::script_pays_lock(locking_script, &expected_lock) {
+        return Err(format!(
+            "Derived signing key for input {} does not match its locking script (missing or mismatched derivation metadata)",
+            utxo.outpoint
+        ));
+    }
+    Ok(())
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -427,22 +447,33 @@ impl WalletEngine {
             .iter()
             .map(|u| u.txid.trim().to_ascii_lowercase())
             .collect();
+        let extra_outpoints: HashSet<String> = req
+            .extra_inputs
+            .iter()
+            .map(|u| u.outpoint.clone())
+            .collect();
         let mut excluded_funding_txids: HashSet<String> = HashSet::new();
+        let mut excluded_funding_outpoints: HashSet<String> = HashSet::new();
         let mut last_missing_err: Option<SpendPipelineError> = None;
+        let mut last_key_mismatch_err: Option<EngineError> = None;
         const MAX_HYDRATE_RETRIES: usize = 8;
 
-        let (selection, ts, intent_id, hydrated) = {
+        let (selection, ts, intent_id, verified, mut beef) = {
             let mut attempt = 0usize;
             loop {
-                let candidates: Vec<UtxoRecord> = if excluded_funding_txids.is_empty() {
-                    all_candidates.clone()
-                } else {
-                    all_candidates
-                        .iter()
-                        .filter(|u| !excluded_funding_txids.contains(&u.txid.trim().to_ascii_lowercase()))
-                        .cloned()
-                        .collect()
-                };
+                let candidates: Vec<UtxoRecord> =
+                    if excluded_funding_txids.is_empty() && excluded_funding_outpoints.is_empty() {
+                        all_candidates.clone()
+                    } else {
+                        all_candidates
+                            .iter()
+                            .filter(|u| {
+                                !excluded_funding_txids.contains(&u.txid.trim().to_ascii_lowercase())
+                                    && !excluded_funding_outpoints.contains(&u.outpoint)
+                            })
+                            .cloned()
+                            .collect()
+                    };
                 let selection = match select_coins_with_extra_inputs(
                     &req.extra_inputs,
                     &candidates,
@@ -451,6 +482,9 @@ impl WalletEngine {
                 ) {
                     Ok(sel) => sel,
                     Err(sel_err) => {
+                        if let Some(key_err) = last_key_mismatch_err {
+                            return Err(key_err);
+                        }
                         if let Some(missing_err) = last_missing_err {
                             return Err(map_spend_err(missing_err));
                         }
@@ -470,8 +504,8 @@ impl WalletEngine {
                     .map_err(map_spend_err)?;
 
                 // 2. Hydrate 100% of input source transactions (local blobs first, then ChainFetcher).
-                match draft.hydrate(Some(&fetcher), true, ts).await {
-                    Ok(hydrated) => break (selection, ts, intent_id, hydrated),
+                let hydrated = match draft.hydrate(Some(&fetcher), true, ts).await {
+                    Ok(hydrated) => hydrated,
                     Err(SpendPipelineError::MissingInputTransactions { txids }) => {
                         let mandatory_missing = txids
                             .iter()
@@ -487,19 +521,85 @@ impl WalletEngine {
                         last_missing_err =
                             Some(SpendPipelineError::MissingInputTransactions { txids });
                         attempt += 1;
+                        continue;
                     }
                     Err(err) => return Err(map_spend_err(err)),
+                };
+
+                // 3. Enforce BRC-249 holding freshness before signing.
+                let verified = {
+                    let freshness = holding.lock().unwrap_or_else(|e| e.into_inner());
+                    hydrated.verify_holding(&freshness).map_err(map_spend_err)?
+                };
+
+                // 4. Merge hydrated parent sources into a BEEF bundle and verify every selected
+                //    input's derived signing key matches its parent locking script BEFORE signing.
+                let mut beef = Beef::default();
+                for (kind, bytes) in verified.sources().values() {
+                    match kind {
+                        TxSourceKind::Beef => {
+                            let parsed = Beef::from_bytes(bytes)
+                                .map_err(|e| EngineError::InvalidParam(format!("Invalid source BEEF: {e}")))?;
+                            beef.merge_beef(parsed);
+                        }
+                        TxSourceKind::RawTx => {
+                            beef.merge_raw_tx(bytes)
+                                .map_err(|e| EngineError::InvalidParam(format!("Invalid source raw tx: {e}")))?;
+                        }
+                    }
                 }
+
+                let mut mismatched_funding: Vec<String> = Vec::new();
+                let mut mismatch_reason: Option<String> = None;
+                for utxo in &selection.selected {
+                    let parent = beef.find_tx(&utxo.txid).ok_or_else(|| {
+                        EngineError::InvalidParam(format!("Hydrated parent tx {} missing from BEEF", utxo.txid))
+                    })?;
+                    let prev_out = parent.outputs.get(utxo.vout as usize).ok_or_else(|| {
+                        EngineError::InvalidParam(format!(
+                            "Parent output {}:{} out of range",
+                            utxo.txid, utxo.vout
+                        ))
+                    })?;
+                    let privkey = derive_utxo_signing_key(deriver, utxo)?;
+                    let pubkey = privkey
+                        .public_key_compressed()
+                        .map_err(|e| EngineError::InvalidParam(format!("pubkey derivation failed: {e}")))?;
+                    let expected_lock = p2pkh_locking_script_from_pubkey(&pubkey);
+                    if !handcash_bitcoin::recover::script_pays_lock(&prev_out.locking_script, &expected_lock) {
+                        let reason = format!(
+                            "Derived signing key for input {} does not match its locking script (missing or mismatched derivation metadata)",
+                            utxo.outpoint
+                        );
+                        if extra_outpoints.contains(&utxo.outpoint) {
+                            return Err(EngineError::InvalidParam(reason));
+                        }
+                        mismatched_funding.push(utxo.outpoint.clone());
+                        if mismatch_reason.is_none() {
+                            mismatch_reason = Some(reason);
+                        }
+                    }
+                }
+                if !mismatched_funding.is_empty() {
+                    let err = EngineError::InvalidParam(
+                        mismatch_reason.unwrap_or_else(|| "Derived signing key mismatch".into()),
+                    );
+                    if attempt + 1 >= MAX_HYDRATE_RETRIES {
+                        return Err(err);
+                    }
+                    for op in mismatched_funding {
+                        excluded_funding_outpoints.insert(op);
+                    }
+                    last_key_mismatch_err = Some(err);
+                    attempt += 1;
+                    continue;
+                }
+
+                break (selection, ts, intent_id, verified, beef);
             }
         };
 
-        // 3. Enforce BRC-249 holding freshness before signing.
-        let verified = {
-            let freshness = holding.lock().unwrap_or_else(|e| e.into_inner());
-            hydrated.verify_holding(&freshness).map_err(map_spend_err)?
-        };
-
-        // 4. Build unsigned transaction + change output.
+        // 5. Build unsigned transaction + change output.
         let mut tx_outputs: Vec<TxOutput> = req
             .outputs
             .iter()
@@ -533,22 +633,6 @@ impl WalletEngine {
             outputs: tx_outputs,
             lock_time: 0,
         };
-
-        // 5. Merge hydrated parent sources into a BEEF bundle and locate exact prevouts.
-        let mut beef = Beef::default();
-        for (kind, bytes) in verified.sources().values() {
-            match kind {
-                TxSourceKind::Beef => {
-                    let parsed = Beef::from_bytes(bytes)
-                        .map_err(|e| EngineError::InvalidParam(format!("Invalid source BEEF: {e}")))?;
-                    beef.merge_beef(parsed);
-                }
-                TxSourceKind::RawTx => {
-                    beef.merge_raw_tx(bytes)
-                        .map_err(|e| EngineError::InvalidParam(format!("Invalid source raw tx: {e}")))?;
-                }
-            }
-        }
 
         // 6. Derive each input's BRC-42/BRC-29 signing key and sign + self-verify with BIP-143.
         for (idx, utxo) in selection.selected.iter().enumerate() {
@@ -779,114 +863,257 @@ impl WalletEngine {
         let broadcaster = self.broadcaster.with_testnet(is_testnet);
 
         let mut all_candidates = store.list_spendable_funding_utxos()?;
-        // Ensure at least 3 funding UTXOs (2 small ordinal pads + >=1 funding input).
-        if all_candidates.len() < 3 {
-            let pad_tag = format!("market-pads-{}", now_ms());
-            let (pad_out_0, pad_spec_0) = build_brc29_change_output(deriver, &pad_tag, 0, 1)?;
-            let (pad_out_1, pad_spec_1) = build_brc29_change_output(deriver, &pad_tag, 1, 1)?;
-            let _ = self
-                .send_bsv(
-                    SendBsvRequest {
-                        account_id: req.account_id.clone(),
-                        generation: req.generation,
-                        outputs: vec![
-                            SendOutputSpec {
-                                locking_script: pad_out_0.locking_script,
-                                satoshis: pad_out_0.satoshis,
-                            },
-                            SendOutputSpec {
-                                locking_script: pad_out_1.locking_script,
-                                satoshis: pad_out_1.satoshis,
-                            },
-                        ],
-                        description: "Prepare market ordinal pads".into(),
-                        counterparty: None,
-                        app_origin: req.app_origin.clone(),
-                        sat_per_kb: req.sat_per_kb,
-                        broadcast: req.broadcast,
-                        extra_inputs: Vec::new(),
-                        extra_new_outputs: vec![pad_spec_0, pad_spec_1],
-                        tx_type: Some("action".into()),
-                        mark_items_dirty: false,
-                    },
-                    deriver,
-                )
-                .await?;
-            all_candidates = store.list_spendable_funding_utxos()?;
-        }
+        let mut excluded_funding_txids: HashSet<String> = HashSet::new();
+        let mut excluded_funding_outpoints: HashSet<String> = HashSet::new();
+        excluded_funding_outpoints.insert(format!("{}.{}", req.item_txid, req.item_vout));
+        excluded_funding_outpoints.insert(format!("{}.{}", req.offer_txid, req.offer_vout));
+        let mut last_missing_err: Option<SpendPipelineError> = None;
+        let mut last_key_mismatch_err: Option<EngineError> = None;
+        let mut prepared_pads = false;
+        const MAX_HYDRATE_RETRIES: usize = 8;
+        const MAX_MISMATCH_RETRIES: usize = 64;
 
-        if all_candidates.len() < 3 {
-            let avail: u64 = all_candidates.iter().map(|u| u.satoshis).sum();
-            return Err(EngineError::InvalidParam(format!(
-                "Insufficient funds: need at least {} sats, have {} sats",
-                req.price_sats.saturating_add(10),
-                avail
-            )));
-        }
+        let (buyer_utxos, pad_sats, fee_sats, change_sats, ts, intent_id, verified, mut beef) = {
+            let mut hydrate_attempts = 0usize;
+            let mut mismatch_attempts = 0usize;
+            loop {
+                let mut candidates: Vec<UtxoRecord> = Vec::with_capacity(all_candidates.len());
+                for u in &all_candidates {
+                    if excluded_funding_txids.contains(&u.txid.trim().to_ascii_lowercase())
+                        || excluded_funding_outpoints.contains(&u.outpoint)
+                    {
+                        continue;
+                    }
+                    if let Some(hash) = u.script_blob_hash.as_deref() {
+                        if let Ok(Some(script)) = store.get_blob(hash) {
+                            if let Err(reason) =
+                                check_utxo_signing_key_matches_script(deriver, u, &script)
+                            {
+                                excluded_funding_outpoints.insert(u.outpoint.clone());
+                                if last_key_mismatch_err.is_none() {
+                                    last_key_mismatch_err = Some(EngineError::InvalidParam(reason));
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    candidates.push(u.clone());
+                }
 
-        // Pick 2 smallest spendable UTXOs as ordinal pads (`vin 0`, `vin 1`).
-        all_candidates.sort_by(|a, b| a.satoshis.cmp(&b.satoshis).then_with(|| a.outpoint.cmp(&b.outpoint)));
-        let pad0 = all_candidates.remove(0);
-        let pad1 = all_candidates.remove(0);
-        let pad_sats = pad0.satoshis.saturating_add(pad1.satoshis);
+                // Ensure at least 3 usable funding UTXOs (2 small ordinal pads + >=1 funding input).
+                if candidates.len() < 3 {
+                    if !prepared_pads {
+                        prepared_pads = true;
+                        let pad_tag = format!("market-pads-{}", now_ms());
+                        let (pad_out_0, pad_spec_0) =
+                            build_brc29_change_output(deriver, &pad_tag, 0, 1)?;
+                        let (pad_out_1, pad_spec_1) =
+                            build_brc29_change_output(deriver, &pad_tag, 1, 1)?;
+                        let _ = self
+                            .send_bsv(
+                                SendBsvRequest {
+                                    account_id: req.account_id.clone(),
+                                    generation: req.generation,
+                                    outputs: vec![
+                                        SendOutputSpec {
+                                            locking_script: pad_out_0.locking_script,
+                                            satoshis: pad_out_0.satoshis,
+                                        },
+                                        SendOutputSpec {
+                                            locking_script: pad_out_1.locking_script,
+                                            satoshis: pad_out_1.satoshis,
+                                        },
+                                    ],
+                                    description: "Prepare market ordinal pads".into(),
+                                    counterparty: None,
+                                    app_origin: req.app_origin.clone(),
+                                    sat_per_kb: req.sat_per_kb,
+                                    broadcast: req.broadcast,
+                                    extra_inputs: Vec::new(),
+                                    extra_new_outputs: vec![pad_spec_0, pad_spec_1],
+                                    tx_type: Some("action".into()),
+                                    mark_items_dirty: false,
+                                },
+                                deriver,
+                            )
+                            .await?;
+                        all_candidates = store.list_spendable_funding_utxos()?;
+                        continue;
+                    }
+                    if let Some(key_err) = last_key_mismatch_err {
+                        return Err(key_err);
+                    }
+                    if let Some(missing_err) = last_missing_err {
+                        return Err(map_spend_err(missing_err));
+                    }
+                    let avail: u64 = candidates.iter().map(|u| u.satoshis).sum();
+                    return Err(EngineError::InvalidParam(format!(
+                        "Insufficient funds: need at least {} sats, have {} sats",
+                        req.price_sats.saturating_add(10),
+                        avail
+                    )));
+                }
 
-        // Sort remaining candidates largest-first to fund `price_sats + network_fee`.
-        all_candidates.sort_by(|a, b| b.satoshis.cmp(&a.satoshis).then_with(|| a.outpoint.cmp(&b.outpoint)));
-        let mut funding_inputs: Vec<UtxoRecord> = Vec::new();
-        let mut funding_in: u64 = 0;
-        let mut fee_sats: u64 = 0;
-        let mut change_sats: Option<u64> = None;
-        let fixed_dummy_outs = vec![
-            TxOutput { satoshis: pad_sats, locking_script: vec![0u8; P2PKH_SCRIPT_LEN] },
-            TxOutput { satoshis: 1, locking_script: vec![0u8; P2PKH_SCRIPT_LEN] },
-            TxOutput { satoshis: req.seller_sats, locking_script: req.seller_locking_script.clone() },
-            TxOutput { satoshis: req.fee_sats, locking_script: req.fee_locking_script.clone() },
-        ];
-        for utxo in all_candidates {
-            funding_in = funding_in.saturating_add(utxo.satoshis);
-            funding_inputs.push(utxo);
-            let input_count = 4 + funding_inputs.len();
-            let fee_no_change = estimate_p2pkh_fee(input_count, &fixed_dummy_outs, req.sat_per_kb);
-            if funding_in < req.price_sats.saturating_add(fee_no_change) {
-                continue;
+                // Pick 2 smallest spendable UTXOs as ordinal pads (`vin 0`, `vin 1`).
+                candidates.sort_by(|a, b| {
+                    a.satoshis
+                        .cmp(&b.satoshis)
+                        .then_with(|| a.outpoint.cmp(&b.outpoint))
+                });
+                let pad0 = candidates.remove(0);
+                let pad1 = candidates.remove(0);
+                let pad_sats = pad0.satoshis.saturating_add(pad1.satoshis);
+
+                // Sort remaining candidates largest-first to fund `price_sats + network_fee`.
+                candidates.sort_by(|a, b| {
+                    b.satoshis
+                        .cmp(&a.satoshis)
+                        .then_with(|| a.outpoint.cmp(&b.outpoint))
+                });
+                let mut funding_inputs: Vec<UtxoRecord> = Vec::new();
+                let mut funding_in: u64 = 0;
+                let mut fee_sats: u64 = 0;
+                let mut change_sats: Option<u64> = None;
+                let fixed_dummy_outs = vec![
+                    TxOutput { satoshis: pad_sats, locking_script: vec![0u8; P2PKH_SCRIPT_LEN] },
+                    TxOutput { satoshis: 1, locking_script: vec![0u8; P2PKH_SCRIPT_LEN] },
+                    TxOutput { satoshis: req.seller_sats, locking_script: req.seller_locking_script.clone() },
+                    TxOutput { satoshis: req.fee_sats, locking_script: req.fee_locking_script.clone() },
+                ];
+                for utxo in candidates {
+                    funding_in = funding_in.saturating_add(utxo.satoshis);
+                    funding_inputs.push(utxo);
+                    let input_count = 4 + funding_inputs.len();
+                    let fee_no_change = estimate_p2pkh_fee(input_count, &fixed_dummy_outs, req.sat_per_kb);
+                    if funding_in < req.price_sats.saturating_add(fee_no_change) {
+                        continue;
+                    }
+                    let mut with_change = fixed_dummy_outs.clone();
+                    with_change.push(TxOutput { satoshis: 1, locking_script: vec![0u8; P2PKH_SCRIPT_LEN] });
+                    let fee_with_change = estimate_p2pkh_fee(input_count, &with_change, req.sat_per_kb);
+                    if funding_in > req.price_sats.saturating_add(fee_with_change) {
+                        fee_sats = fee_with_change;
+                        change_sats = Some(funding_in - req.price_sats - fee_with_change);
+                    } else {
+                        fee_sats = funding_in - req.price_sats;
+                        change_sats = None;
+                    }
+                    break;
+                }
+                if fee_sats == 0 {
+                    if let Some(key_err) = last_key_mismatch_err {
+                        return Err(key_err);
+                    }
+                    if let Some(missing_err) = last_missing_err {
+                        return Err(map_spend_err(missing_err));
+                    }
+                    return Err(EngineError::InvalidParam(format!(
+                        "Insufficient funds: need at least {} sats, have {} sats",
+                        req.price_sats.saturating_add(10),
+                        funding_in
+                    )));
+                }
+
+                let mut buyer_utxos: Vec<UtxoRecord> = Vec::with_capacity(2 + funding_inputs.len());
+                buyer_utxos.push(pad0);
+                buyer_utxos.push(pad1);
+                buyer_utxos.extend(funding_inputs);
+                let outpoints: Vec<String> = buyer_utxos.iter().map(|u| u.outpoint.clone()).collect();
+                let ts = now_ms();
+                let intent_id = format!(
+                    "market-buy-{ts}-{}-{}-{}",
+                    outpoints.len(),
+                    hydrate_attempts,
+                    mismatch_attempts
+                );
+
+                let draft = DraftPlan::reserve(Arc::clone(&store), &intent_id, &outpoints, ts, 60_000)
+                    .map_err(map_spend_err)?;
+                let hydrated = match draft.hydrate(Some(&fetcher), true, ts).await {
+                    Ok(hydrated) => hydrated,
+                    Err(SpendPipelineError::MissingInputTransactions { txids }) => {
+                        if hydrate_attempts + 1 >= MAX_HYDRATE_RETRIES {
+                            return Err(map_spend_err(
+                                SpendPipelineError::MissingInputTransactions { txids },
+                            ));
+                        }
+                        for t in &txids {
+                            excluded_funding_txids.insert(t.trim().to_ascii_lowercase());
+                        }
+                        last_missing_err =
+                            Some(SpendPipelineError::MissingInputTransactions { txids });
+                        hydrate_attempts += 1;
+                        continue;
+                    }
+                    Err(err) => return Err(map_spend_err(err)),
+                };
+                let verified = {
+                    let freshness = holding.lock().unwrap_or_else(|e| e.into_inner());
+                    hydrated.verify_holding(&freshness).map_err(map_spend_err)?
+                };
+
+                // Merge listing BEEF + all hydrated buyer input sources and verify every selected
+                // buyer input's derived signing key matches its parent locking script BEFORE signing.
+                let mut beef = Beef::from_bytes(&req.listing_beef)
+                    .map_err(|e| EngineError::InvalidParam(format!("Invalid listing BEEF: {e}")))?;
+                for (kind, bytes) in verified.sources().values() {
+                    match kind {
+                        TxSourceKind::Beef => {
+                            let parsed = Beef::from_bytes(bytes)
+                                .map_err(|e| EngineError::InvalidParam(format!("Invalid source BEEF: {e}")))?;
+                            beef.merge_beef(parsed);
+                        }
+                        TxSourceKind::RawTx => {
+                            beef.merge_raw_tx(bytes)
+                                .map_err(|e| EngineError::InvalidParam(format!("Invalid source raw tx: {e}")))?;
+                        }
+                    }
+                }
+
+                let mut mismatched_funding: Vec<String> = Vec::new();
+                let mut mismatch_reason: Option<String> = None;
+                for utxo in &buyer_utxos {
+                    let parent = beef.find_tx(&utxo.txid).ok_or_else(|| {
+                        EngineError::InvalidParam(format!("Hydrated parent tx {} missing from BEEF", utxo.txid))
+                    })?;
+                    let prev_out = parent.outputs.get(utxo.vout as usize).ok_or_else(|| {
+                        EngineError::InvalidParam(format!("Parent output {}:{} out of range", utxo.txid, utxo.vout))
+                    })?;
+                    if let Err(reason) =
+                        check_utxo_signing_key_matches_script(deriver, utxo, &prev_out.locking_script)
+                    {
+                        mismatched_funding.push(utxo.outpoint.clone());
+                        if mismatch_reason.is_none() {
+                            mismatch_reason = Some(reason);
+                        }
+                    }
+                }
+                if !mismatched_funding.is_empty() {
+                    let err = EngineError::InvalidParam(
+                        mismatch_reason.unwrap_or_else(|| "Derived signing key mismatch".into()),
+                    );
+                    if mismatch_attempts + 1 >= MAX_MISMATCH_RETRIES {
+                        return Err(err);
+                    }
+                    for op in mismatched_funding {
+                        excluded_funding_outpoints.insert(op);
+                    }
+                    last_key_mismatch_err = Some(err);
+                    mismatch_attempts += 1;
+                    continue;
+                }
+
+                break (
+                    buyer_utxos,
+                    pad_sats,
+                    fee_sats,
+                    change_sats,
+                    ts,
+                    intent_id,
+                    verified,
+                    beef,
+                );
             }
-            let mut with_change = fixed_dummy_outs.clone();
-            with_change.push(TxOutput { satoshis: 1, locking_script: vec![0u8; P2PKH_SCRIPT_LEN] });
-            let fee_with_change = estimate_p2pkh_fee(input_count, &with_change, req.sat_per_kb);
-            if funding_in > req.price_sats.saturating_add(fee_with_change) {
-                fee_sats = fee_with_change;
-                change_sats = Some(funding_in - req.price_sats - fee_with_change);
-            } else {
-                fee_sats = funding_in - req.price_sats;
-                change_sats = None;
-            }
-            break;
-        }
-        if fee_sats == 0 && funding_in < req.price_sats.saturating_add(1) {
-            return Err(EngineError::InvalidParam(format!(
-                "Insufficient funds: need at least {} sats, have {} sats",
-                req.price_sats.saturating_add(10),
-                funding_in
-            )));
-        }
-
-        let mut buyer_utxos: Vec<UtxoRecord> = Vec::with_capacity(2 + funding_inputs.len());
-        buyer_utxos.push(pad0);
-        buyer_utxos.push(pad1);
-        buyer_utxos.extend(funding_inputs);
-        let outpoints: Vec<String> = buyer_utxos.iter().map(|u| u.outpoint.clone()).collect();
-        let ts = now_ms();
-        let intent_id = format!("market-buy-{ts}-{}", outpoints.len());
-
-        let draft = DraftPlan::reserve(Arc::clone(&store), &intent_id, &outpoints, ts, 60_000)
-            .map_err(map_spend_err)?;
-        let hydrated = draft
-            .hydrate(Some(&fetcher), true, ts)
-            .await
-            .map_err(map_spend_err)?;
-        let verified = {
-            let freshness = holding.lock().unwrap_or_else(|e| e.into_inner());
-            hydrated.verify_holding(&freshness).map_err(map_spend_err)?
         };
 
         // Build ordinal-v2 outputs: [0]=padReturn, [1]=buyerItem(1sat), [2]=seller, [3]=fee, [4?]=change.
@@ -953,23 +1180,6 @@ impl WalletEngine {
             outputs: tx_outputs,
             lock_time: 0,
         };
-
-        // Merge listing BEEF + all hydrated buyer input sources.
-        let mut beef = Beef::from_bytes(&req.listing_beef)
-            .map_err(|e| EngineError::InvalidParam(format!("Invalid listing BEEF: {e}")))?;
-        for (kind, bytes) in verified.sources().values() {
-            match kind {
-                TxSourceKind::Beef => {
-                    let parsed = Beef::from_bytes(bytes)
-                        .map_err(|e| EngineError::InvalidParam(format!("Invalid source BEEF: {e}")))?;
-                    beef.merge_beef(parsed);
-                }
-                TxSourceKind::RawTx => {
-                    beef.merge_raw_tx(bytes)
-                        .map_err(|e| EngineError::InvalidParam(format!("Invalid source raw tx: {e}")))?;
-                }
-            }
-        }
 
         // Sign and self-verify every buyer input (vin 0, vin 1, vin 4..).
         for (buyer_idx, utxo) in buyer_utxos.iter().enumerate() {
@@ -1657,6 +1867,418 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(res.txid.len(), 64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_bsv_chains_change_utxo_and_skips_unkeyed_mismatched_funding_utxo() {
+        let dir = temp_dir("chain-change-skip-unkeyed");
+        let engine = WalletEngine::open(&dir, true).unwrap();
+        let root = SecretKeyBytes::from_hex(&"66".repeat(32)).unwrap();
+        let deriver = KeyDeriver::new(root.clone());
+        let account_id = format!("test:{}", deriver.identity_key_hex().unwrap());
+        let act = engine.activate_account(&account_id).unwrap();
+
+        // UTXO 1: valid root-key funding UTXO (10_000 sats, derivation_json = None).
+        let root_pk = root.public_key_compressed().unwrap();
+        let root_script = p2pkh_locking_script_from_pubkey(&root_pk);
+        let root_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "01".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01, 0x01],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 10_000,
+                locking_script: root_script.clone(),
+            }],
+            lock_time: 0,
+        };
+        let root_raw = root_tx.to_bytes().unwrap();
+        let root_txid = root_tx.txid_hex().unwrap();
+
+        // UTXO 2: larger (50_000 sats) BRC-29 derived UTXO whose derivation_json was dropped (None).
+        let derived_pk = deriver
+            .derive_public_key(BRC29_PROTOCOL, "cHJl c3Vm", Counterparty::SelfParty, true)
+            .unwrap();
+        let derived_script = p2pkh_locking_script_from_pubkey(&derived_pk);
+        let unkeyed_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "02".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01, 0x02],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 50_000,
+                locking_script: derived_script,
+            }],
+            lock_time: 0,
+        };
+        let unkeyed_raw = unkeyed_tx.to_bytes().unwrap();
+        let unkeyed_txid = unkeyed_tx.txid_hex().unwrap();
+
+        {
+            let guard = engine.active.lock().unwrap();
+            let rt = guard.as_ref().unwrap();
+            rt.store.upsert_tx_blob(&root_txid, "raw_tx", &root_raw, 1_000).unwrap();
+            rt.store.upsert_tx_blob(&unkeyed_txid, "raw_tx", &unkeyed_raw, 1_000).unwrap();
+            rt.store.upsert_utxo(&make_utxo(&root_txid, 0, 10_000, None), 1_000).unwrap();
+            rt.store.upsert_utxo(&make_utxo(&unkeyed_txid, 0, 50_000, None), 1_000).unwrap();
+            rt.holding.lock().unwrap().mark_checked(1_000);
+        }
+
+        let dest_script = address_to_locking_script("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa").unwrap();
+
+        // Action #1 (e.g. BNT issue): skips unkeyed UTXO 2, spends root UTXO 1, creates BRC-29 change.
+        let res1 = engine
+            .runtime_handle()
+            .block_on(engine.send_bsv(
+                SendBsvRequest {
+                    account_id: account_id.clone(),
+                    generation: act.generation,
+                    outputs: vec![SendOutputSpec {
+                        locking_script: dest_script.clone(),
+                        satoshis: 1,
+                    }],
+                    description: "Issue BNT".into(),
+                    counterparty: None,
+                    app_origin: None,
+                    sat_per_kb: 100,
+                    broadcast: false,
+                    extra_inputs: Vec::new(),
+                    extra_new_outputs: Vec::new(),
+                    tx_type: Some("action".into()),
+                    mark_items_dirty: false,
+                },
+                &deriver,
+            ))
+            .unwrap();
+        assert!(res1.change_sats.unwrap_or(0) > 9_000);
+        let beef1 = Beef::from_bytes(&res1.atomic_beef).unwrap();
+        let tx1 = beef1.find_tx(&res1.txid).unwrap();
+        assert_eq!(tx1.inputs[0].prev_txid, root_txid);
+        assert!(verify_p2pkh_input(tx1, 0, &root_script, 10_000).unwrap());
+
+        // Action #2 (e.g. IPT issue right after BNT): skips unkeyed UTXO 2, spends Action #1's
+        // unconfirmed BRC-29 change UTXO, and passes full P2PKH + pubkey-hash verification.
+        let res2 = engine
+            .runtime_handle()
+            .block_on(engine.send_bsv(
+                SendBsvRequest {
+                    account_id: account_id.clone(),
+                    generation: act.generation,
+                    outputs: vec![SendOutputSpec {
+                        locking_script: dest_script,
+                        satoshis: 1,
+                    }],
+                    description: "Issue IPT".into(),
+                    counterparty: None,
+                    app_origin: None,
+                    sat_per_kb: 100,
+                    broadcast: false,
+                    extra_inputs: Vec::new(),
+                    extra_new_outputs: Vec::new(),
+                    tx_type: Some("action".into()),
+                    mark_items_dirty: false,
+                },
+                &deriver,
+            ))
+            .unwrap();
+        let beef2 = Beef::from_bytes(&res2.atomic_beef).unwrap();
+        let tx2 = beef2.find_tx(&res2.txid).unwrap();
+        assert_eq!(tx2.inputs[0].prev_txid, res1.txid);
+        assert_eq!(tx2.inputs[0].prev_vout, 1);
+        let change_out = &tx1.outputs[1];
+        assert!(verify_p2pkh_input(tx2, 0, &change_out.locking_script, change_out.satoshis).unwrap());
+        assert!(beef2.ef_bytes_for(&res2.txid).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn purchase_market_listing_skips_unkeyed_pad_input_1_and_prepares_valid_pads() {
+        let dir = temp_dir("market-buy-pad-skip");
+        let engine = WalletEngine::open(&dir, true).unwrap();
+        let root = SecretKeyBytes::from_bytes([0x63u8; 32]).unwrap();
+        let deriver = KeyDeriver::new(root);
+        let account_id = format!("test:{}", deriver.identity_key_hex().unwrap());
+        let act = engine.activate_account(&account_id).unwrap();
+
+        let root_pk = deriver.root_key().public_key_compressed().unwrap();
+        let root_script = p2pkh_locking_script_from_pubkey(&root_pk);
+
+        // Valid 1-sat pad UTXO (root key) + valid 20_000-sat funding UTXO (root key).
+        let valid_pad_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "01".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01, 0x01],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 1,
+                locking_script: root_script.clone(),
+            }],
+            lock_time: 0,
+        };
+        let valid_pad_raw = valid_pad_tx.to_bytes().unwrap();
+        let valid_pad_txid = valid_pad_tx.txid_hex().unwrap();
+
+        let funding_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "02".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01, 0x02],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 20_000,
+                locking_script: root_script.clone(),
+            }],
+            lock_time: 0,
+        };
+        let funding_raw = funding_tx.to_bytes().unwrap();
+        let funding_txid = funding_tx.txid_hex().unwrap();
+
+        // Unkeyed/mismatched 2-sat UTXO (derived key script, missing derivation_json).
+        // Sorts second by satoshis (1, 2, 20_000), so without pre-sign key checks it gets
+        // picked as pad1 (buyer input 1) and fails `verify_p2pkh_input`.
+        let bad_pk = deriver
+            .derive_public_key(BRC29_PROTOCOL, "missing-pad-prefix missing-pad-suffix", Counterparty::SelfParty, true)
+            .unwrap();
+        let bad_script = p2pkh_locking_script_from_pubkey(&bad_pk);
+        let bad_pad_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "03".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01, 0x03],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 2,
+                locking_script: bad_script,
+            }],
+            lock_time: 0,
+        };
+        let bad_pad_raw = bad_pad_tx.to_bytes().unwrap();
+        let bad_pad_txid = bad_pad_tx.txid_hex().unwrap();
+
+        // Minimal listing BEEF containing item & offer parent transactions.
+        let seller_script = address_to_locking_script("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa").unwrap();
+        let fee_script = address_to_locking_script("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa").unwrap();
+        let listing_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "04".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01, 0x04],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![
+                TxOutput { satoshis: 1, locking_script: seller_script.clone() },
+                TxOutput { satoshis: 1, locking_script: seller_script.clone() },
+            ],
+            lock_time: 0,
+        };
+        let listing_raw = listing_tx.to_bytes().unwrap();
+        let mut listing_beef = Beef::default();
+        let listing_txid = listing_beef.merge_raw_tx(&listing_raw).unwrap();
+        let listing_beef_bytes = listing_beef.to_bytes().unwrap();
+
+        {
+            let guard = engine.active.lock().unwrap();
+            let rt = guard.as_ref().unwrap();
+            rt.store.upsert_tx_blob(&valid_pad_txid, "raw_tx", &valid_pad_raw, 1_000).unwrap();
+            rt.store.upsert_tx_blob(&bad_pad_txid, "raw_tx", &bad_pad_raw, 1_000).unwrap();
+            rt.store.upsert_tx_blob(&funding_txid, "raw_tx", &funding_raw, 1_000).unwrap();
+            rt.store.upsert_utxo(&make_utxo(&valid_pad_txid, 0, 1, None), 1_000).unwrap();
+            rt.store.upsert_utxo(&make_utxo(&bad_pad_txid, 0, 2, None), 1_000).unwrap();
+            rt.store.upsert_utxo(&make_utxo(&funding_txid, 0, 20_000, None), 1_000).unwrap();
+            rt.holding.lock().unwrap().mark_checked(1_000);
+        }
+
+        let res = engine
+            .runtime_handle()
+            .block_on(engine.purchase_market_listing(
+                PurchaseMarketListingRequest {
+                    account_id,
+                    generation: act.generation,
+                    item_txid: listing_txid.clone(),
+                    item_vout: 0,
+                    offer_txid: listing_txid.clone(),
+                    offer_vout: 1,
+                    item_unlocking_script: vec![0x01, 0xaa],
+                    offer_unlocking_script: vec![0x01, 0xbb],
+                    listing_beef: listing_beef_bytes,
+                    price_sats: 1_000,
+                    seller_sats: 900,
+                    fee_sats: 100,
+                    seller_locking_script: seller_script,
+                    fee_locking_script: fee_script,
+                    item_origin: format!("{listing_txid}_0"),
+                    item_name: "Test Item".into(),
+                    description: "Buy Test Item".into(),
+                    app_origin: Some("https://market.handcash.io".into()),
+                    sat_per_kb: 100,
+                    broadcast: false,
+                },
+                &deriver,
+            ))
+            .unwrap();
+
+        let beef = Beef::from_bytes(&res.atomic_beef).unwrap();
+        let tx = beef.find_tx(&res.txid).unwrap();
+        assert_eq!(tx.inputs.len(), 5);
+        // None of the buyer inputs may be the unkeyed/mismatched UTXO.
+        for vin in [0usize, 1, 4] {
+            assert_ne!(tx.inputs[vin].prev_txid, bad_pad_txid);
+            let parent = beef.find_tx(&tx.inputs[vin].prev_txid).unwrap();
+            let prev_out = &parent.outputs[tx.inputs[vin].prev_vout as usize];
+            assert!(verify_p2pkh_input(tx, vin, &prev_out.locking_script, prev_out.satoshis).unwrap());
+        }
+        assert_eq!(tx.outputs[1].satoshis, 1);
+        assert_eq!(tx.outputs[2].satoshis, 900);
+        assert_eq!(tx.outputs[3].satoshis, 100);
+        assert!(beef.ef_bytes_for(&res.txid).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Live funded BSV testnet send verification for task-1795507936533.
+    /// Run with:
+    ///   cargo test --manifest-path native-desktop/Cargo.toml -p handcash-engine live_funded_testnet_bsv_send -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_funded_testnet_bsv_send() {
+        let key_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/live-testnet-wallet.json");
+        let sk = if let Ok(hex_key) = std::env::var("HANDCASH_TESTNET_KEY_HEX") {
+            SecretKeyBytes::from_hex(hex_key.trim()).expect("invalid HANDCASH_TESTNET_KEY_HEX")
+        } else if key_path.exists() {
+            let raw = std::fs::read_to_string(&key_path).expect("read live-testnet-wallet.json");
+            let v: Value = serde_json::from_str(&raw).expect("parse live-testnet-wallet.json");
+            let hex_key = v["rootKeyHex"]
+                .as_str()
+                .expect("rootKeyHex missing in live-testnet-wallet.json");
+            SecretKeyBytes::from_hex(hex_key).expect("invalid rootKeyHex")
+        } else {
+            let fresh = SecretKeyBytes::random();
+            let addr = fresh.p2pkh_address(true).expect("testnet address");
+            if let Some(parent) = key_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let body = serde_json::json!({
+                "chain": "test",
+                "address": addr,
+                "rootKeyHex": fresh.to_hex().as_str(),
+            });
+            std::fs::write(&key_path, serde_json::to_string_pretty(&body).unwrap())
+                .expect("write live-testnet-wallet.json");
+            fresh
+        };
+
+        let testnet_addr = sk.p2pkh_address(true).expect("testnet address");
+        let identity_hex = sk.public_key_hex().expect("identity key");
+        let deriver = KeyDeriver::new(sk);
+        println!("TESTNET_FUNDING_ADDRESS={testnet_addr}");
+        println!("TESTNET_IDENTITY_KEY={identity_hex}");
+
+        let dir = temp_dir("live-testnet-send");
+        let engine = WalletEngine::open(&dir, true).expect("open testnet engine");
+        let account_id = format!("test:{identity_hex}");
+        let act = engine.activate_account(&account_id).expect("activate testnet account");
+
+        let unspent_url = format!(
+            "https://api.whatsonchain.com/v1/bsv/test/address/{testnet_addr}/unspent"
+        );
+        let utxos: Vec<Value> = engine.runtime_handle().block_on(async {
+            let resp = engine
+                .fetcher
+                .client()
+                .get(&unspent_url)
+                .send()
+                .await
+                .expect("query WhatsOnChain testnet unspent");
+            assert!(
+                resp.status().is_success(),
+                "WhatsOnChain testnet unspent HTTP {}",
+                resp.status()
+            );
+            resp.json::<Vec<Value>>()
+                .await
+                .expect("parse WhatsOnChain testnet unspent JSON")
+        });
+
+        let total_sats: u64 = utxos
+            .iter()
+            .filter_map(|u| u.get("value").and_then(Value::as_u64))
+            .sum();
+        if utxos.is_empty() || total_sats < 1_000 {
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!(
+                "Testnet address {testnet_addr} has {total_sats} sats (< 1,000 sats required). Fund it with >= 2,000 testnet sats (or set HANDCASH_TESTNET_KEY_HEX) and re-run."
+            );
+        }
+
+        let ts = now_ms();
+        {
+            let guard = engine.active.lock().unwrap();
+            let rt = guard.as_ref().unwrap();
+            for u in &utxos {
+                let txid = u["tx_hash"].as_str().expect("tx_hash");
+                let vout = u["tx_pos"].as_u64().expect("tx_pos") as u32;
+                let sats = u["value"].as_u64().expect("value");
+                rt.store
+                    .upsert_utxo(&make_utxo(txid, vout, sats, None), ts)
+                    .expect("seed testnet utxo");
+            }
+            rt.holding.lock().unwrap().mark_checked(ts as u64);
+        }
+
+        let dest_script = address_to_locking_script(&testnet_addr).expect("self P2PKH script");
+        let res = engine
+            .runtime_handle()
+            .block_on(engine.send_bsv(
+                SendBsvRequest {
+                    account_id: account_id.clone(),
+                    generation: act.generation,
+                    outputs: vec![SendOutputSpec {
+                        locking_script: dest_script,
+                        satoshis: 546,
+                    }],
+                    description: "Live testnet BSV send verification (task-1795507936533)".into(),
+                    counterparty: Some(testnet_addr.clone()),
+                    app_origin: None,
+                    sat_per_kb: DEFAULT_SAT_PER_KB,
+                    broadcast: true,
+                    extra_inputs: Vec::new(),
+                    extra_new_outputs: Vec::new(),
+                    tx_type: None,
+                    mark_items_dirty: false,
+                },
+                &deriver,
+            ))
+            .expect("live testnet send_bsv failed");
+
+        println!("VERIFIED_TESTNET_TXID={}", res.txid);
+        println!("BROADCAST_VERDICT={:?}", res.broadcast_verdict);
+        assert_eq!(res.txid.len(), 64);
+        assert!(
+            matches!(
+                res.broadcast_verdict,
+                Some(handcash_net::BroadcastVerdict::Accepted { .. })
+            ),
+            "Expected Accepted broadcast verdict on testnet Arcade v2, got: {:?}",
+            res.broadcast_verdict
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

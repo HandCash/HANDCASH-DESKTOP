@@ -11,7 +11,7 @@ pub mod store;
 pub mod toolbox_db;
 
 pub use brc38_export::{export_brc38_from_toolbox, export_brc38_json};
-pub use brc38_import::{import_brc38_json, Brc38ImportStats};
+pub use brc38_import::{extract_output_derivation_json, import_brc38_json, Brc38ImportStats};
 pub use store::{
     AccountStore, ActivityPage, ActivityRow, ActivityTxAsset, BalanceBreakdown, BlockHeaderRow,
     CommitSignedTx, FactRecord, FactSegment, ItemCardPage, ItemCardRow, NewOutputSpec, OutboxEntry,

@@ -1,6 +1,7 @@
 import { stateToAttr } from '@aeon-ui/core'
 import { useMachine } from '@xstate/react'
 import { useEffect, useRef } from 'react'
+import { DeferredImage } from './DeferredImage'
 import { CheckIcon, ExpandMoreIcon } from './icons'
 import { fiatCurrencyMenuMachine } from '../machines/fiatCurrencyMenuMachine'
 import { playWalletSound } from '../wallet/soundService'
@@ -72,7 +73,7 @@ export function FiatCurrencyMenu({
         }}
       >
         <span className="fiat-currency-flag" aria-hidden="true">
-          <img className="fiat-flag-img" src={option.flagSrc} alt="" width={20} height={20} draggable={false} />
+          <DeferredImage className="fiat-flag-img" src={option.flagSrc} alt="" width={20} height={20} draggable={false} retainDecoded />
         </span>
         <span className="wallet-hero-metric-amount" aria-busy={pending || undefined}>
           {pending ? '—' : amountLabel}
@@ -116,7 +117,7 @@ export function FiatCurrencyMenu({
                     >
                       <span className="wallet-account-option-lead">
                         <span className="fiat-currency-option-flag" aria-hidden="true">
-                          <img className="fiat-flag-img" src={o.flagSrc} alt="" width={22} height={22} draggable={false} />
+                          <DeferredImage className="fiat-flag-img" src={o.flagSrc} alt="" width={22} height={22} draggable={false} retainDecoded />
                         </span>
                         <span className="wallet-account-option-copy">
                           <strong>{o.iso}</strong>

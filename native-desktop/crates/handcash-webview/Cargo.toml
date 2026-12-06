@@ -1,0 +1,20 @@
+# Copyright HandCash. Licensed under the Apache License, Version 2.0.
+[package]
+name = "handcash-webview"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Process-isolated optional embedded webview helper for HandCash AppBrowserPanel (wry + tao)"
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "handcash-webview"
+path = "src/main.rs"
+
+[dependencies]
+reqwest = { workspace = true, features = ["blocking", "json"] }
+serde.workspace = true
+serde_json.workspace = true
+tao = "0.34"
+wry = "0.53"

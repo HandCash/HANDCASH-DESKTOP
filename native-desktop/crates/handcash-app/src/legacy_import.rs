@@ -1,0 +1,1218 @@
+// Copyright HandCash. Licensed under the Apache License, Version 2.0.
+//! Pure-Rust legacy wallet import backend:
+//! - Secret parsing & key derivation for WIF, BIP39 phrase, Twetch, HandCash legacy xprvs, and Yours JSON
+//! - WhatsOnChain UTXO scanning (separating spendable BSV coins from 1-sat items)
+//! - Real P2PKH coin sweeping signed with `handcash_bitcoin::signer::build_and_sign_p2pkh_tx`
+
+use crate::state::{AppServices, SessionSummary};
+use crate::ui::import::{ImportBrowserItem, ImportSourceKind, ImportedSourceView, SecretFields};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use handcash_bitcoin::signer::{
+    address_to_locking_script, build_and_sign_p2pkh_tx, estimate_p2pkh_fee,
+    p2pkh_locking_script_from_pubkey, SigningInputSpec,
+};
+use handcash_bitcoin::tx::TxOutput;
+use handcash_primitives::encoding::encode_hex;
+use handcash_primitives::keys::{
+    decode_p2pkh_address, decrypt_brc2, derive_mnemonic_hd_path, encrypt_brc2, hash160,
+    parse_mnemonic, Bip32Node, SecretKeyBytes,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const LEGACY_IMPORT_STORE_PREFIX: &str = "handcash.brc100.vault.legacy_imports";
+const LEGACY_IMPORT_ENVELOPE_VERSION: u32 = 1;
+const SCAN_CONCURRENCY: usize = 4;
+
+/// Account boundary captured before any async scan/sweep or persistence write.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountScope {
+    pub identity_key: String,
+    pub account_index: u32,
+    pub chain: String,
+}
+
+impl AccountScope {
+    pub fn from_summary(summary: &SessionSummary) -> Self {
+        Self {
+            identity_key: summary.identity_key.clone(),
+            account_index: summary.account_index,
+            chain: summary.chain.clone(),
+        }
+    }
+
+    pub fn storage_key(&self) -> String {
+        format!("{LEGACY_IMPORT_STORE_PREFIX}::{}::{}", self.identity_key, self.chain)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DerivedLegacyKey {
+    pub address: String,
+    pub privkey: SecretKeyBytes,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyUtxo {
+    pub txid: String,
+    pub vout: u32,
+    pub satoshis: u64,
+    pub address: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedSweepRecord {
+    pub txid: String,
+    pub raw_tx_hex: String,
+    pub destination: String,
+    pub input_outpoints: Vec<String>,
+    pub satoshis: u64,
+    pub broadcast_confirmed: bool,
+    pub created_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanCheckpoint {
+    pub next_root: u32,
+    pub next_index: u32,
+    pub verified_paths: BTreeMap<String, String>,
+    pub swept_outpoints: BTreeSet<String>,
+    pub signed_sweeps: Vec<SignedSweepRecord>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoredLegacySource {
+    pub id: String,
+    pub kind: ImportSourceKind,
+    pub label: String,
+    pub testnet: bool,
+    pub keys: Vec<DerivedLegacyKey>,
+    pub handcash_shares: Option<(String, String)>,
+    pub cash_utxos: Vec<LegacyUtxo>,
+    pub item_utxos: Vec<LegacyUtxo>,
+    pub scan_complete: bool,
+    pub scan_error: Option<String>,
+    pub last_sweep_txid: Option<String>,
+    pub checkpoint: ScanCheckpoint,
+}
+
+impl StoredLegacySource {
+    pub fn cash_sats(&self) -> u64 {
+        self.cash_utxos.iter().map(|u| u.satoshis).sum()
+    }
+
+    pub fn to_view(&self) -> ImportedSourceView {
+        ImportedSourceView {
+            id: self.id.clone(),
+            kind: self.kind,
+            label: self.label.clone(),
+            cash_sats: self.cash_sats(),
+            item_count: self.item_utxos.len(),
+            scan_complete: self.scan_complete,
+        }
+    }
+
+    pub fn handcash_keyring(&self) -> Result<Option<HandCashKeyring>, String> {
+        let Some((ref first, ref second)) = self.handcash_shares else { return Ok(None); };
+        HandCashKeyring::from_extended_keys(first, second).map(Some)
+    }
+
+    pub fn browser_items(&self) -> Vec<ImportBrowserItem> {
+        self.item_utxos
+            .iter()
+            .map(|u| {
+                let outpoint = format!("{}_{}", u.txid, u.vout);
+                let short = if u.txid.len() > 12 {
+                    format!("{}...{}", &u.txid[..6], &u.txid[u.txid.len() - 6..])
+                } else {
+                    u.txid.clone()
+                };
+                ImportBrowserItem {
+                    outpoint,
+                    name: format!("1-sat item {short}:{}", u.vout),
+                    shelf_label: u.address.clone(),
+                }
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryHints {
+    pub txids: Vec<String>,
+    pub satoshis: Option<u64>,
+    pub items_count: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingImportIntent {
+    pub kind: Option<ImportSourceKind>,
+    pub source_id: Option<String>,
+}
+
+static RECOVERY_HINTS: OnceLock<Mutex<Option<RecoveryHints>>> = OnceLock::new();
+static PENDING_IMPORT_INTENT: OnceLock<Mutex<Option<PendingImportIntent>>> = OnceLock::new();
+static PENDING_IMPORT_NAV: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static STORE_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn write_lock() -> &'static Mutex<()> {
+    STORE_WRITE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedKey {
+    address: String,
+    privkey_hex: String,
+    path: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedSource {
+    id: String,
+    kind: String,
+    label: String,
+    testnet: bool,
+    keys: Vec<PersistedKey>,
+    handcash_shares: Option<(String, String)>,
+    cash_utxos: Vec<LegacyUtxo>,
+    item_utxos: Vec<LegacyUtxo>,
+    scan_complete: bool,
+    scan_error: Option<String>,
+    last_sweep_txid: Option<String>,
+    #[serde(default)]
+    checkpoint: ScanCheckpoint,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SealedSourcesEnvelope {
+    v: u32,
+    identity_key: String,
+    chain: String,
+    sealed_b64: String,
+}
+
+fn kind_from_str(raw: &str) -> ImportSourceKind {
+    match raw {
+        "handcash" => ImportSourceKind::HandCash,
+        "twetch" => ImportSourceKind::Twetch,
+        "yours" => ImportSourceKind::Yours,
+        "wif" => ImportSourceKind::Wif,
+        _ => ImportSourceKind::Phrase,
+    }
+}
+
+fn to_persisted(src: &StoredLegacySource) -> PersistedSource {
+    PersistedSource {
+        id: src.id.clone(),
+        kind: src.kind.as_str().to_string(),
+        label: src.label.clone(),
+        testnet: src.testnet,
+        keys: src.keys.iter().map(|k| PersistedKey {
+            address: k.address.clone(),
+            privkey_hex: k.privkey.to_hex().to_string(),
+            path: k.path.clone(),
+        }).collect(),
+        handcash_shares: src.handcash_shares.clone(),
+        cash_utxos: src.cash_utxos.clone(),
+        item_utxos: src.item_utxos.clone(),
+        scan_complete: src.scan_complete,
+        scan_error: src.scan_error.clone(),
+        last_sweep_txid: src.last_sweep_txid.clone(),
+        checkpoint: src.checkpoint.clone(),
+    }
+}
+
+fn from_persisted(p: PersistedSource) -> Result<StoredLegacySource, String> {
+    let mut keys = Vec::with_capacity(p.keys.len());
+    for k in p.keys {
+        let privkey = SecretKeyBytes::from_hex(&k.privkey_hex)
+            .map_err(|e| format!("Corrupted persisted legacy key: {e}"))?;
+        keys.push(DerivedLegacyKey { address: k.address, privkey, path: k.path });
+    }
+    Ok(StoredLegacySource {
+        id: p.id,
+        kind: kind_from_str(&p.kind),
+        label: p.label,
+        testnet: p.testnet,
+        keys,
+        handcash_shares: p.handcash_shares,
+        cash_utxos: p.cash_utxos,
+        item_utxos: p.item_utxos,
+        scan_complete: p.scan_complete,
+        scan_error: p.scan_error,
+        last_sweep_txid: p.last_sweep_txid,
+        checkpoint: p.checkpoint,
+    })
+}
+
+fn account_sealing_key(services: &AppServices, scope: &AccountScope) -> Result<[u8; 32], String> {
+    let root_bytes = {
+        let guard = services.session.lock().map_err(|_| "Session lock poisoned.".to_string())?;
+        let active = guard.as_ref().ok_or_else(|| "Unlock your wallet to access imported sources.".to_string())?;
+        if active.summary.identity_key != scope.identity_key || active.summary.chain != scope.chain {
+            return Err("Active account does not match legacy import scope.".into());
+        }
+        *active.deriver.root_key().as_bytes()
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"handcash-legacy-import-seal-v1:");
+    hasher.update(root_bytes);
+    hasher.update(scope.identity_key.as_bytes());
+    hasher.update(b":");
+    hasher.update(scope.chain.as_bytes());
+    let digest = hasher.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest);
+    Ok(key)
+}
+
+fn load_account_map_locked(services: &AppServices, scope: &AccountScope) -> Result<BTreeMap<String, StoredLegacySource>, String> {
+    let Some(raw) = services.durable.get(&scope.storage_key()) else {
+        return Ok(BTreeMap::new());
+    };
+    let env: SealedSourcesEnvelope = serde_json::from_str(&raw)
+        .map_err(|_| "Persisted legacy import store is malformed.".to_string())?;
+    if env.v != LEGACY_IMPORT_ENVELOPE_VERSION || env.identity_key != scope.identity_key || env.chain != scope.chain {
+        return Err("Legacy import store account scope mismatch.".into());
+    }
+    let sealing_key = account_sealing_key(services, scope)?;
+    let cipher_bytes = BASE64.decode(env.sealed_b64.trim()).map_err(|_| "Corrupted sealed legacy import payload.".to_string())?;
+    let plaintext = decrypt_brc2(&sealing_key, &cipher_bytes).map_err(|_| "Could not unseal legacy import store for this account.".to_string())?;
+    let persisted: Vec<PersistedSource> = serde_json::from_slice(&plaintext).map_err(|_| "Could not parse unsealed legacy import store.".to_string())?;
+    let mut map = BTreeMap::new();
+    for item in persisted {
+        let src = from_persisted(item)?;
+        map.insert(src.id.clone(), src);
+    }
+    Ok(map)
+}
+
+fn write_account_map_locked(services: &AppServices, scope: &AccountScope, map: &BTreeMap<String, StoredLegacySource>) -> Result<(), String> {
+    let sealing_key = account_sealing_key(services, scope)?;
+    let persisted: Vec<PersistedSource> = map.values().map(to_persisted).collect();
+    let mut plaintext = serde_json::to_vec(&persisted).map_err(|e| format!("Could not serialize legacy import sources: {e}"))?;
+    let sealed = encrypt_brc2(&sealing_key, &plaintext).map_err(|e| format!("Could not seal legacy import sources: {e}"))?;
+    for b in &mut plaintext { *b = 0; }
+    let env = SealedSourcesEnvelope {
+        v: LEGACY_IMPORT_ENVELOPE_VERSION,
+        identity_key: scope.identity_key.clone(),
+        chain: scope.chain.clone(),
+        sealed_b64: BASE64.encode(sealed),
+    };
+    let encoded = serde_json::to_string(&env).map_err(|e| format!("Could not encode legacy import envelope: {e}"))?;
+    if !services.durable.set(&scope.storage_key(), &encoded, false) {
+        return Err("Failed to persist sealed legacy import store to disk.".into());
+    }
+    Ok(())
+}
+
+pub fn save_source_for_account(services: &AppServices, scope: &AccountScope, src: StoredLegacySource) -> Result<bool, String> {
+    let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = load_account_map_locked(services, scope)?;
+    let existing = map.contains_key(&src.id);
+    map.insert(src.id.clone(), src);
+    write_account_map_locked(services, scope, &map)?;
+    Ok(existing)
+}
+
+pub fn get_source_for_account(services: &AppServices, scope: &AccountScope, id: &str) -> Option<StoredLegacySource> {
+    let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    load_account_map_locked(services, scope).ok().and_then(|mut map| map.remove(id))
+}
+
+pub fn list_sources_for_account(services: &AppServices, scope: &AccountScope) -> Vec<StoredLegacySource> {
+    let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    load_account_map_locked(services, scope).map(|m| m.into_values().collect()).unwrap_or_default()
+}
+
+pub fn list_sources_for_active(services: &AppServices) -> Vec<StoredLegacySource> {
+    let Some(summary) = services.current_session_summary() else { return Vec::new(); };
+    list_sources_for_account(services, &AccountScope::from_summary(&summary))
+}
+
+pub fn get_source_for_active(services: &AppServices, id: &str) -> Option<StoredLegacySource> {
+    let summary = services.current_session_summary()?;
+    get_source_for_account(services, &AccountScope::from_summary(&summary), id)
+}
+
+pub fn remember_recovery_hints(hints: RecoveryHints) {
+    let mut g = RECOVERY_HINTS
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *g = Some(hints);
+}
+
+pub fn current_recovery_hints() -> Option<RecoveryHints> {
+    RECOVERY_HINTS
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub fn clear_recovery_hints() {
+    let mut g = RECOVERY_HINTS
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *g = None;
+}
+
+pub fn request_import_kind(kind: ImportSourceKind) {
+    let mut g = PENDING_IMPORT_INTENT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *g = Some(PendingImportIntent {
+        kind: Some(kind),
+        source_id: None,
+    });
+    PENDING_IMPORT_NAV.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn request_imported_source(source_id: String) {
+    let mut g = PENDING_IMPORT_INTENT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *g = Some(PendingImportIntent {
+        kind: Some(ImportSourceKind::HandCash),
+        source_id: Some(source_id),
+    });
+    PENDING_IMPORT_NAV.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn consume_pending_import_navigation() -> bool {
+    PENDING_IMPORT_NAV.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn take_pending_import_intent() -> Option<PendingImportIntent> {
+    PENDING_IMPORT_INTENT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+pub fn clear_pending_import_intent() {
+    let mut g = PENDING_IMPORT_INTENT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *g = None;
+    PENDING_IMPORT_NAV.store(false, std::sync::atomic::Ordering::SeqCst);
+    clear_recovery_hints();
+}
+
+/// Parse a Base58Check Bitcoin WIF private key (compressed or uncompressed, main or test).
+pub fn parse_wif(raw: &str) -> Result<(SecretKeyBytes, bool), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("WIF private key is empty.".into());
+    }
+    let decoded = bs58::decode(trimmed)
+        .with_check(None)
+        .into_vec()
+        .map_err(|_| "Invalid WIF private key (Base58Check failed).".to_string())?;
+    if decoded.len() != 33 && decoded.len() != 34 {
+        return Err("Invalid WIF private key length.".into());
+    }
+    let testnet = match decoded[0] {
+        0x80 => false,
+        0xef => true,
+        _ => return Err("Unsupported WIF network prefix.".into()),
+    };
+    if decoded.len() == 34 && decoded[33] != 0x01 {
+        return Err("Invalid WIF compression flag.".into());
+    }
+    let mut key_bytes = [0u8; 32];
+    key_bytes.copy_from_slice(&decoded[1..33]);
+    let sk = SecretKeyBytes::from_bytes(key_bytes)
+        .map_err(|e| format!("Invalid WIF key scalar: {e}"))?;
+    Ok((sk, testnet))
+}
+
+/// Standard HandCash probe paths registered for every legacy account.
+pub const HANDCASH_UTXO_SET_PROBE_PATHS: &[&str] = &[
+    "m/2/0", "m/1/0", "m/0/0", "m/3/0", "m/4/0", "m/5/0", "m/9/0",
+];
+
+/// Extract every Base58 extended key (`xprv`/`tprv`/`xpub`/`tpub`) from pasted text.
+pub fn extract_extended_keys(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| {
+            tok.len() >= 104
+                && (tok.starts_with("xprv") || tok.starts_with("tprv") || tok.starts_with("xpub") || tok.starts_with("tpub"))
+        })
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Why one HandCash share key was rejected, or `None` when valid mainnet `xprv`.
+pub fn describe_key_problem(input: &str) -> Option<String> {
+    let key = input.trim();
+    if key.is_empty() { return Some("Paste the key here.".into()); }
+    if key.starts_with("xpub") {
+        return Some("This is a public key (xpub). Recovery needs the private key, which starts with xprv.".into());
+    }
+    if key.starts_with("tprv") || key.starts_with("tpub") {
+        return Some("This is a testnet key. HandCash wallets use mainnet keys, which start with xprv.".into());
+    }
+    if !key.starts_with("xprv") {
+        return Some("An extended private key starts with xprv.".into());
+    }
+    match Bip32Node::from_xprv(key) {
+        Ok((_, false)) => None,
+        _ => Some("This key is not valid. Make sure it was copied in full, with no characters missing or changed.".into()),
+    }
+}
+
+/// Why a pair of HandCash share keys was rejected, naming the field at fault, or `None`.
+pub fn describe_key_pair_problem(first: &str, second: &str) -> Option<String> {
+    if let Some(p) = describe_key_problem(first) { return Some(format!("First key: {p}")); }
+    if let Some(p) = describe_key_problem(second) { return Some(format!("Second key: {p}")); }
+    if first.trim() == second.trim() {
+        return Some("Both fields hold the same key. Enter the two different keys from your export.".into());
+    }
+    None
+}
+
+/// Full HandCash two-party multiplicative HD keyring (`d = (d1 * d2) mod n`).
+#[derive(Clone)]
+pub struct HandCashKeyring {
+    share_one: Bip32Node,
+    share_two: Bip32Node,
+    root_cache: BTreeMap<String, (Bip32Node, Bip32Node)>,
+}
+
+impl HandCashKeyring {
+    pub fn from_extended_keys(first: &str, second: &str) -> Result<Self, String> {
+        if let Some(problem) = describe_key_pair_problem(first, second) {
+            return Err(problem);
+        }
+        let (share_one, _) = Bip32Node::from_xprv(first.trim()).map_err(|e| e.to_string())?;
+        let (share_two, _) = Bip32Node::from_xprv(second.trim()).map_err(|e| e.to_string())?;
+        Ok(Self { share_one, share_two, root_cache: BTreeMap::new() })
+    }
+
+    fn derive_root_pair(&mut self, root_path: &str) -> Result<(Bip32Node, Bip32Node), String> {
+        if let Some(cached) = self.root_cache.get(root_path) {
+            return Ok(cached.clone());
+        }
+        let pair = if root_path.is_empty() || root_path == "m" {
+            (self.share_one.clone(), self.share_two.clone())
+        } else {
+            let a = self.share_one.derive_path(root_path).map_err(|e| format!("Invalid HandCash root path {root_path}: {e}"))?;
+            let b = self.share_two.derive_path(root_path).map_err(|e| format!("Invalid HandCash root path {root_path}: {e}"))?;
+            (a, b)
+        };
+        self.root_cache.insert(root_path.to_string(), pair.clone());
+        Ok(pair)
+    }
+
+    pub fn private_key_at(&mut self, path: &str) -> Result<SecretKeyBytes, String> {
+        let trimmed = path.trim();
+        let (k1, k2) = if trimmed == "m" {
+            (
+                self.share_one.private_key().map_err(|e| e.to_string())?,
+                self.share_two.private_key().map_err(|e| e.to_string())?,
+            )
+        } else {
+            let sep = trimmed.rfind('/').ok_or_else(|| format!("Not a HandCash path: {trimmed}"))?;
+            let root_path = &trimmed[..sep];
+            let child_index: u32 = trimmed[sep + 1..].parse().map_err(|_| format!("Not a HandCash path: {trimmed}"))?;
+            if child_index >= 0x8000_0000 {
+                return Err(format!("Hardened child not supported in HandCash path: {trimmed}"));
+            }
+            let (r1, r2) = self.derive_root_pair(root_path)?;
+            let c1 = r1.derive_child(child_index).map_err(|e| format!("Failed deriving share 1 at {trimmed}: {e}"))?.private_key().map_err(|e| e.to_string())?;
+            let c2 = r2.derive_child(child_index).map_err(|e| format!("Failed deriving share 2 at {trimmed}: {e}"))?.private_key().map_err(|e| e.to_string())?;
+            (c1, c2)
+        };
+        k1.mul_mod_n(&k2).map_err(|_| format!("Recovered an invalid key at {trimmed}."))
+    }
+
+    pub fn derive_initial_keys(&mut self, testnet: bool) -> Result<Vec<DerivedLegacyKey>, String> {
+        let mut keys = Vec::new();
+        let mut seen = BTreeSet::new();
+        for &probe in HANDCASH_UTXO_SET_PROBE_PATHS {
+            let sk = self.private_key_at(probe)?;
+            let addr = sk.p2pkh_address(testnet).map_err(|e| e.to_string())?;
+            if seen.insert(addr.clone()) {
+                keys.push(DerivedLegacyKey { address: addr, privkey: sk, path: probe.to_string() });
+            }
+        }
+        for root in 0..10u32 {
+            for idx in 0..3u32 {
+                let path = format!("m/{root}/{idx}");
+                let sk = self.private_key_at(&path)?;
+                let addr = sk.p2pkh_address(testnet).map_err(|e| e.to_string())?;
+                if seen.insert(addr.clone()) {
+                    keys.push(DerivedLegacyKey { address: addr, privkey: sk, path });
+                }
+            }
+        }
+        Ok(keys)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandCashUtxoRow {
+    pub txid: String,
+    pub vout: u32,
+    pub satoshis: u64,
+    pub script: String,
+    pub address: String,
+    pub path: String,
+    pub utxo_type: String,
+    pub status: String,
+    pub height: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ScriptShape {
+    Empty, NonHex, OwnLockCase, OwnHashOtherForm, Other,
+    P2pkhOther, P2pkhSibling, WrappedP2pkhOther, WrappedP2pkhSibling, CosignOther, CosignSibling,
+}
+
+impl ScriptShape {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "empty", Self::NonHex => "non-hex", Self::OwnLockCase => "own-lock-case",
+            Self::OwnHashOtherForm => "own-hash-other-form", Self::Other => "other",
+            Self::P2pkhOther => "p2pkh-other", Self::P2pkhSibling => "p2pkh-sibling",
+            Self::WrappedP2pkhOther => "wrapped-p2pkh-other", Self::WrappedP2pkhSibling => "wrapped-p2pkh-sibling",
+            Self::CosignOther => "cosign-other", Self::CosignSibling => "cosign-sibling",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VerifiedUtxoSet {
+    pub addresses: Vec<DerivedLegacyKey>,
+    pub cash_utxos: Vec<LegacyUtxo>,
+    pub item_utxos: Vec<LegacyUtxo>,
+    pub rejected: usize,
+    pub rejected_by_path: usize,
+    pub rejected_by_address: usize,
+    pub rejected_by_script: usize,
+    pub unsupported: usize,
+    pub script_shape_counts: BTreeMap<String, usize>,
+    pub verified_paths: BTreeMap<String, String>,
+}
+
+fn is_valid_handcash_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("m/") else { return false; };
+    let mut parts = rest.split('/');
+    let (Some(root), Some(idx), None) = (parts.next(), parts.next(), parts.next()) else { return false; };
+    root.len() == 1 && root.bytes().all(|b| b.is_ascii_digit()) && !idx.is_empty() && idx.len() <= 9 && idx.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn p2pkh_lock_for_address(address: &str) -> Option<(String, String)> {
+    let (_, h160) = decode_p2pkh_address(address).ok()?;
+    let hash_hex = encode_hex(&h160);
+    Some((format!("76a914{hash_hex}88ac"), hash_hex))
+}
+
+fn find_p2pkh_like(lower: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i + 50 <= bytes.len() {
+        if &bytes[i..i + 6] == b"76a914" && &bytes[i + 46..i + 49] == b"88a" {
+            let tail = bytes[i + 49];
+            if tail == b'c' || tail == b'd' {
+                let hash_slice = &lower[i + 6..i + 46];
+                if hash_slice.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    out.push((hash_slice.to_string(), tail == b'd'));
+                    i += 50;
+                    continue;
+                }
+            }
+        }
+        i += 2;
+    }
+    out
+}
+
+fn classify_script_shape(script: &str, expected_lock: &str, expected_hash: &str) -> (ScriptShape, Vec<String>) {
+    if script.is_empty() { return (ScriptShape::Empty, Vec::new()); }
+    if script.len() % 2 != 0 || !script.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (ScriptShape::NonHex, Vec::new());
+    }
+    let lower = script.to_ascii_lowercase();
+    if lower.contains(expected_lock) { return (ScriptShape::OwnLockCase, Vec::new()); }
+    if lower.contains(expected_hash) { return (ScriptShape::OwnHashOtherForm, Vec::new()); }
+    let found = find_p2pkh_like(&lower);
+    if found.is_empty() { return (ScriptShape::Other, Vec::new()); }
+    let all_cosign = found.iter().all(|(_, cosign)| *cosign);
+    let hashes: Vec<String> = found.into_iter().map(|(h, _)| h).collect();
+    let shape = if all_cosign { ScriptShape::CosignOther } else if lower.len() == 50 { ScriptShape::P2pkhOther } else { ScriptShape::WrappedP2pkhOther };
+    (shape, hashes)
+}
+
+/// Fail-closed ownership & script verification for HandCash UTXO rows (35288965).
+pub fn verify_handcash_utxo_set(
+    keyring: &mut HandCashKeyring,
+    utxos: &[HandCashUtxoRow],
+    known_paths: &BTreeMap<String, String>,
+    testnet: bool,
+) -> VerifiedUtxoSet {
+    let mut result = VerifiedUtxoSet::default();
+    let mut derived_cache: BTreeMap<String, Option<(DerivedLegacyKey, String, String)>> = BTreeMap::new();
+    let mut seen_outpoints: BTreeSet<String> = BTreeSet::new();
+    let mut address_map: BTreeMap<String, DerivedLegacyKey> = BTreeMap::new();
+    let mut deferred_script_shapes: Vec<(ScriptShape, Vec<String>)> = Vec::new();
+
+    for row in utxos {
+        if row.txid.len() != 64 || !row.txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            result.rejected += 1; result.rejected_by_path += 1; continue;
+        }
+        let outpoint = format!("{}_{}", row.txid.to_ascii_lowercase(), row.vout);
+        if !seen_outpoints.insert(outpoint) { continue; }
+        if !is_valid_handcash_path(&row.path) {
+            result.rejected += 1; result.rejected_by_path += 1; continue;
+        }
+        if !derived_cache.contains_key(&row.path) {
+            let entry = (|| {
+                let sk = keyring.private_key_at(&row.path).ok()?;
+                let addr = sk.p2pkh_address(testnet).ok()?;
+                let _ = known_paths.get(&row.path);
+                let (lock, hash_hex) = p2pkh_lock_for_address(&addr)?;
+                let dk = DerivedLegacyKey { address: addr.clone(), privkey: sk, path: row.path.clone() };
+                result.verified_paths.insert(row.path.clone(), addr);
+                Some((dk, lock, hash_hex))
+            })();
+            derived_cache.insert(row.path.clone(), entry);
+        }
+        let Some(Some((dk, expected_lock, expected_hash))) = derived_cache.get(&row.path) else {
+            result.rejected += 1; result.rejected_by_path += 1; continue;
+        };
+        if dk.address != row.address {
+            result.rejected += 1; result.rejected_by_address += 1; continue;
+        }
+        let script_trimmed = row.script.trim();
+        let cosign_lock = format!("76a914{expected_hash}88ad");
+        let script_lower = script_trimmed.to_ascii_lowercase();
+        if script_trimmed.is_empty() {
+            result.rejected += 1; result.rejected_by_script += 1;
+            deferred_script_shapes.push((ScriptShape::Empty, Vec::new()));
+            continue;
+        }
+        let exact_p2pkh = script_lower == *expected_lock;
+        let is_wrapped_own_item = row.satoshis == 1 && script_lower.contains(expected_lock.as_str());
+        if !exact_p2pkh && !is_wrapped_own_item {
+            if script_lower.contains(cosign_lock.as_str()) {
+                result.unsupported += 1; continue;
+            }
+            result.rejected += 1; result.rejected_by_script += 1;
+            deferred_script_shapes.push(classify_script_shape(script_trimmed, expected_lock, expected_hash));
+            continue;
+        }
+        address_map.entry(dk.address.clone()).or_insert_with(|| dk.clone());
+        let utxo = LegacyUtxo { txid: row.txid.to_ascii_lowercase(), vout: row.vout, satoshis: row.satoshis, address: dk.address.clone() };
+        if row.satoshis == 1 { result.item_utxos.push(utxo); } else if row.satoshis > 1 { result.cash_utxos.push(utxo); }
+    }
+    let all_derived_hashes: BTreeSet<String> = derived_cache.values().flatten().map(|(_, _, h)| h.clone()).collect();
+    for (shape, hashes) in deferred_script_shapes {
+        let is_sibling = hashes.iter().any(|h| all_derived_hashes.contains(h));
+        let final_shape = match (shape, is_sibling) {
+            (ScriptShape::P2pkhOther, true) => ScriptShape::P2pkhSibling,
+            (ScriptShape::WrappedP2pkhOther, true) => ScriptShape::WrappedP2pkhSibling,
+            (ScriptShape::CosignOther, true) => ScriptShape::CosignSibling,
+            (s, _) => s,
+        };
+        *result.script_shape_counts.entry(final_shape.as_str().to_string()).or_insert(0) += 1;
+    }
+    result.addresses = address_map.into_values().collect();
+    result
+}
+
+/// Parse a BIP32 `xprv` / `tprv` extended private key and extract its 32-byte key.
+pub fn parse_xprv_key(raw: &str) -> Result<SecretKeyBytes, String> {
+    let (node, _) = Bip32Node::from_xprv(raw).map_err(|e| e.to_string())?;
+    node.private_key().map_err(|e| e.to_string())
+}
+
+fn derive_phrase_keys(phrase: &str, passphrase: &str, testnet: bool) -> Result<Vec<DerivedLegacyKey>, String> {
+    let (canonical, _) = parse_mnemonic(phrase)
+        .map_err(|e| format!("Invalid recovery phrase: {e}"))?;
+    let mut keys = Vec::new();
+    let mut seen = BTreeSet::new();
+    let prefixes = ["m/44'/236'/0'/0", "m/44'/0'/0'/0"];
+    for prefix in prefixes {
+        for i in 0..5u32 {
+            let path = format!("{prefix}/{i}");
+            if let Ok(sk) = derive_mnemonic_hd_path(&canonical, passphrase, &path) {
+                if let Ok(addr) = sk.p2pkh_address(testnet) {
+                    if seen.insert(addr.clone()) {
+                        keys.push(DerivedLegacyKey {
+                            address: addr,
+                            privkey: sk,
+                            path,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if keys.is_empty() {
+        return Err("Could not derive any addresses from recovery phrase.".into());
+    }
+    Ok(keys)
+}
+
+/// Parse and validate submitted legacy import secrets into derived keys & addresses.
+pub fn parse_import_secret(
+    kind: ImportSourceKind,
+    fields: &SecretFields,
+    testnet: bool,
+) -> Result<StoredLegacySource, String> {
+    let mut keys: Vec<DerivedLegacyKey> = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut handcash_shares: Option<(String, String)> = None;
+    let mut push_key = |sk: SecretKeyBytes, path: String, net: bool| -> Result<(), String> {
+        let addr = sk.p2pkh_address(net).map_err(|e| e.to_string())?;
+        if seen.insert(addr.clone()) {
+            keys.push(DerivedLegacyKey {
+                address: addr,
+                privkey: sk,
+                path,
+            });
+        }
+        Ok(())
+    };
+
+    match kind {
+        ImportSourceKind::Wif => {
+            let tokens: Vec<&str> = fields
+                .primary
+                .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if tokens.is_empty() {
+                return Err("Enter at least one WIF private key.".into());
+            }
+            for (idx, tok) in tokens.iter().enumerate() {
+                let (sk, wif_testnet) = parse_wif(tok)?;
+                push_key(sk, format!("wif[{idx}]"), wif_testnet)?;
+            }
+        }
+        ImportSourceKind::Phrase | ImportSourceKind::Twetch => {
+            keys = derive_phrase_keys(&fields.primary, &fields.passphrase, testnet)?;
+        }
+        ImportSourceKind::HandCash => {
+            let mut xprvs = extract_extended_keys(&fields.primary);
+            if !fields.secondary.trim().is_empty() {
+                xprvs.extend(extract_extended_keys(&fields.secondary));
+            }
+            if xprvs.len() < 2 {
+                return Err("HandCash legacy import requires two xprv keys.".into());
+            }
+            let first = xprvs[0].clone();
+            let second = xprvs[1].clone();
+            let mut keyring = HandCashKeyring::from_extended_keys(&first, &second)?;
+            keys = keyring.derive_initial_keys(testnet)?;
+            handcash_shares = Some((first, second));
+        }
+        ImportSourceKind::Yours => {
+            let val: serde_json::Value = serde_json::from_str(fields.primary.trim())
+                .map_err(|_| "Yours backup must be valid JSON.".to_string())?;
+            for field_name in ["payPk", "ordPk", "identityPk"] {
+                if let Some(wif) = val.get(field_name).and_then(|v| v.as_str()) {
+                    if !wif.trim().is_empty() {
+                        let (sk, wif_testnet) = parse_wif(wif)?;
+                        push_key(sk, format!("yours:{field_name}"), wif_testnet)?;
+                    }
+                }
+            }
+            if let Some(phrase) = val.get("mnemonic").and_then(|v| v.as_str()) {
+                if !phrase.trim().is_empty() {
+                    for dk in derive_phrase_keys(phrase, &fields.passphrase, testnet)? {
+                        if seen.insert(dk.address.clone()) {
+                            keys.push(dk);
+                        }
+                    }
+                }
+            }
+            if keys.is_empty() {
+                return Err("No payPk, ordPk, or mnemonic found in Yours backup JSON.".into());
+            }
+        }
+    }
+
+    let first_addr = keys.first().map(|k| k.address.as_str()).unwrap_or("legacy");
+    let label = if !fields.label.trim().is_empty() {
+        fields.label.trim().to_string()
+    } else {
+        let short = if first_addr.len() > 12 {
+            format!("{}...{}", &first_addr[..6], &first_addr[first_addr.len() - 4..])
+        } else {
+            first_addr.to_string()
+        };
+        format!("{} ({short})", kind.label())
+    };
+    let id = format!("legacy-{}-{}", kind.as_str(), &first_addr[..first_addr.len().min(10)]);
+    let mut checkpoint = ScanCheckpoint { updated_at_ms: now_ms(), ..Default::default() };
+    for k in &keys {
+        checkpoint.verified_paths.insert(k.path.clone(), k.address.clone());
+    }
+    Ok(StoredLegacySource {
+        id,
+        kind,
+        label,
+        testnet,
+        keys,
+        handcash_shares,
+        cash_utxos: Vec::new(),
+        item_utxos: Vec::new(),
+        scan_complete: false,
+        scan_error: None,
+        last_sweep_txid: None,
+        checkpoint,
+    })
+}
+
+fn scan_address_chunk(net: &str, addresses: &[String]) -> Result<(Vec<LegacyUtxo>, Vec<LegacyUtxo>), String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("HTTP client init failed: {e}"))?;
+    let mut cash = Vec::new();
+    let mut items = Vec::new();
+    for addr in addresses {
+        let url = format!("https://api.whatsonchain.com/v1/bsv/{net}/address/{addr}/unspent");
+        let resp = client.get(&url).send().map_err(|e| format!("Chain scan failed for {addr}: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("WhatsOnChain returned HTTP {} for {addr}", resp.status().as_u16()));
+        }
+        let rows: Vec<serde_json::Value> = resp.json().map_err(|e| format!("Invalid UTXO response: {e}"))?;
+        for row in rows {
+            let Some(txid) = row.get("tx_hash").and_then(|v| v.as_str()) else { continue; };
+            let vout = row.get("tx_pos").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let value = row.get("value").and_then(|v| v.as_u64()).unwrap_or(0);
+            if value == 0 { continue; }
+            let utxo = LegacyUtxo { txid: txid.to_ascii_lowercase(), vout, satoshis: value, address: addr.clone() };
+            if value == 1 { items.push(utxo); } else { cash.push(utxo); }
+        }
+    }
+    Ok((cash, items))
+}
+
+fn broadcast_raw_tx_woc(net: &str, raw_hex: &str) -> Result<(), String> {
+    let url = format!("https://api.whatsonchain.com/v1/bsv/{net}/tx/raw");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("HTTP client init failed: {e}"))?;
+    let resp = client.post(&url).json(&serde_json::json!({ "txhex": raw_hex })).send()
+        .map_err(|e| format!("Sweep broadcast failed: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        let body = resp.text().unwrap_or_default();
+        return Err(format!("Broadcast rejected (HTTP {status}): {body}"));
+    }
+    Ok(())
+}
+
+/// Retry any signed sweeps persisted before an unexpected crash/restart (never-abort-signed).
+pub fn retry_pending_signed_sweeps(services: &AppServices, scope: &AccountScope, src: &mut StoredLegacySource) -> usize {
+    let net = if src.testnet { "test" } else { "main" };
+    let mut recovered = 0usize;
+    let mut changed = false;
+    for rec in &mut src.checkpoint.signed_sweeps {
+        if rec.broadcast_confirmed { continue; }
+        if broadcast_raw_tx_woc(net, &rec.raw_tx_hex).is_ok() {
+            rec.broadcast_confirmed = true;
+            src.last_sweep_txid = Some(rec.txid.clone());
+            recovered += 1;
+            changed = true;
+        }
+    }
+    if changed {
+        src.checkpoint.updated_at_ms = now_ms();
+        let _ = save_source_for_account(services, scope, src.clone());
+    }
+    recovered
+}
+
+/// Scan all derived addresses of a legacy source against WhatsOnChain using bounded concurrency
+/// (`SCAN_CONCURRENCY`), persisting checkpoints to the captured `AccountScope`.
+pub fn scan_source_on_chain(services: &AppServices, scope: &AccountScope, source_id: &str) -> Result<StoredLegacySource, String> {
+    let mut src = get_source_for_account(services, scope, source_id)
+        .ok_or_else(|| "Legacy source not found for this account.".to_string())?;
+    let net = if src.testnet { "test" } else { "main" };
+    let _ = retry_pending_signed_sweeps(services, scope, &mut src);
+    let all_addrs: Vec<String> = src.keys.iter().map(|k| k.address.clone()).collect();
+    let chunk_size = ((all_addrs.len() + SCAN_CONCURRENCY - 1) / SCAN_CONCURRENCY).max(1);
+    let chunks: Vec<&[String]> = all_addrs.chunks(chunk_size).collect();
+    let results: Vec<Result<(Vec<LegacyUtxo>, Vec<LegacyUtxo>), String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = chunks.into_iter().map(|chunk| s.spawn(move || scan_address_chunk(net, chunk))).collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("Scan worker panicked.".into()))).collect()
+    });
+    let mut cash = Vec::new();
+    let mut items = Vec::new();
+    let mut first_err: Option<String> = None;
+    for res in results {
+        match res {
+            Ok((c, i)) => { cash.extend(c); items.extend(i); }
+            Err(e) => { if first_err.is_none() { first_err = Some(e); } }
+        }
+    }
+    if let Some(err) = first_err {
+        src.scan_error = Some(err.clone());
+        src.checkpoint.updated_at_ms = now_ms();
+        let _ = save_source_for_account(services, scope, src);
+        return Err(err);
+    }
+    cash.retain(|u| !src.checkpoint.swept_outpoints.contains(&format!("{}_{}", u.txid, u.vout)));
+    src.cash_utxos = cash;
+    src.item_utxos = items;
+    src.scan_complete = true;
+    src.scan_error = None;
+    src.checkpoint.updated_at_ms = now_ms();
+    save_source_for_account(services, scope, src.clone())?;
+    Ok(src)
+}
+
+/// Build, sign, checkpoint (before broadcast), and broadcast a real BSV sweep transaction.
+/// Enforces BRC-249 holding on the target account and fails closed on ownership checks.
+pub fn sweep_source_coins(
+    services: &AppServices,
+    scope: &AccountScope,
+    source_id: &str,
+    destination_address: &str,
+) -> Result<String, String> {
+    let held_here = services.list_vault_accounts().into_iter().find(|a| a.index == scope.account_index).map(|a| a.held_here).unwrap_or(true);
+    if !held_here {
+        return Err("Active account is held on another device. Switch to a held account before sweeping.".into());
+    }
+    let mut src = get_source_for_account(services, scope, source_id)
+        .ok_or_else(|| "Legacy source not found for this account.".to_string())?;
+    if src.cash_utxos.is_empty() {
+        return Err("No spendable coins found to sweep.".into());
+    }
+    let dest_script = address_to_locking_script(destination_address)
+        .map_err(|e| format!("Invalid destination address: {e}"))?;
+    let mut inputs = Vec::with_capacity(src.cash_utxos.len());
+    let mut input_outpoints = Vec::with_capacity(src.cash_utxos.len());
+    let mut total_in = 0u64;
+    for utxo in &src.cash_utxos {
+        let dk = src.keys.iter().find(|k| k.address == utxo.address)
+            .ok_or_else(|| format!("Missing signing key for {}", utxo.address))?;
+        let pk = dk.privkey.public_key_compressed().map_err(|e| e.to_string())?;
+        let locking_script = p2pkh_locking_script_from_pubkey(&pk);
+        let h160 = hash160(&pk);
+        let (_, expected_h160) = decode_p2pkh_address(&utxo.address)
+            .map_err(|e| format!("Invalid UTXO address {}: {e}", utxo.address))?;
+        if h160 != expected_h160 {
+            return Err(format!("Ownership check refused: signing key does not match {}.", utxo.address));
+        }
+        total_in = total_in.saturating_add(utxo.satoshis);
+        input_outpoints.push(format!("{}_{}", utxo.txid, utxo.vout));
+        inputs.push(SigningInputSpec {
+            prev_txid: utxo.txid.clone(),
+            prev_vout: utxo.vout,
+            satoshis: utxo.satoshis,
+            locking_script,
+            privkey: dk.privkey.clone(),
+        });
+    }
+    let probe_outputs = vec![TxOutput { satoshis: total_in, locking_script: dest_script.clone() }];
+    let fee = estimate_p2pkh_fee(inputs.len(), &probe_outputs, 100);
+    if total_in <= fee {
+        return Err(format!("Balance ({total_in} sats) does not cover transaction fee ({fee} sats)."));
+    }
+    let send_sats = total_in - fee;
+    let (tx, _, _) = build_and_sign_p2pkh_tx(&inputs, vec![TxOutput { satoshis: send_sats, locking_script: dest_script }], None, 100)
+        .map_err(|e| format!("Could not sign sweep transaction: {e}"))?;
+    let raw_bytes = tx.to_bytes().map_err(|e| format!("Could not serialize sweep tx: {e}"))?;
+    let raw_hex = encode_hex(&raw_bytes);
+    let txid = tx.txid_hex().map_err(|e| format!("Could not compute sweep txid: {e}"))?;
+
+    for op in &input_outpoints { src.checkpoint.swept_outpoints.insert(op.clone()); }
+    src.checkpoint.signed_sweeps.push(SignedSweepRecord {
+        txid: txid.clone(), raw_tx_hex: raw_hex.clone(), destination: destination_address.to_string(),
+        input_outpoints, satoshis: send_sats, broadcast_confirmed: false, created_at_ms: now_ms(),
+    });
+    src.checkpoint.updated_at_ms = now_ms();
+    save_source_for_account(services, scope, src.clone())?;
+
+    let net = if src.testnet { "test" } else { "main" };
+    broadcast_raw_tx_woc(net, &raw_hex)?;
+
+    if let Some(last) = src.checkpoint.signed_sweeps.iter_mut().rev().find(|r| r.txid == txid) {
+        last.broadcast_confirmed = true;
+    }
+    src.cash_utxos.clear();
+    src.last_sweep_txid = Some(txid.clone());
+    src.checkpoint.updated_at_ms = now_ms();
+    save_source_for_account(services, scope, src)?;
+    Ok(txid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHARE_ONE: &str = "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi";
+    const SHARE_TWO: &str = "xprv9s21ZrQH143K31xYSDQpPDxsXRTUcvj2iNHm5NUtrGiGG5e2DtALGdso3pGz6ssrdK4PFmM8NSpSBHNqPqm55Qn3LqFtT2emdEXVYsCzC2U";
+
+    #[test]
+    fn handcash_keyring_matches_independent_python_reference_vectors() {
+        let mut keyring = HandCashKeyring::from_extended_keys(SHARE_ONE, SHARE_TWO).unwrap();
+        let vectors = [
+            ("m/0/0", "1LkcACs528gaqBWgvcEUVnYGwQQUKpuePQ", "L3ujiNTFqrvxAEHpHDTbsVy9JDj95rNpFhje4DvocWDYyT7t4i8n"),
+            ("m/3/0", "1P624wXhkRRLXUmNQXsoRPXx4WkNCJ42yt", "L3h8BZ7p3ZLte8QfznvntorpbhHEzAVTiYjmZMCqUd1qsKRysQn6"),
+            ("m/4/12", "125KHQTjxSHApu4D5YHTFt6FcBKcNkyedr", "L1QfhfWRDbQLQbQrGD1hHdYNntJJtc4NyXfyHJBAciyHWtZBiXd2"),
+            ("m/9/7", "198HTBsBXAhc9WHUTaXE8sT5PDJy1MnbuY", "L239TSZ4wkm51KqB613j3bwTUMnVcWBXZXcqcD4a3XEz3c1VoMPB"),
+            ("m/0/2147483647", "1QEFMnKRpaxjfjvtzJonM2YoVYEY4noHpQ", "L28Cg4DkhgyPY8ALFn1byZnZ2aMwQBoU13Pa3w1DjZS15bA3Ujhi"),
+        ];
+        for (path, expected_addr, expected_wif) in vectors {
+            let key = keyring.private_key_at(path).unwrap();
+            assert_eq!(key.p2pkh_address(false).unwrap(), expected_addr, "addr at {path}");
+            assert_eq!(key.to_wif(false).as_str(), expected_wif, "wif at {path}");
+        }
+        let mut swapped = HandCashKeyring::from_extended_keys(SHARE_TWO, SHARE_ONE).unwrap();
+        assert_eq!(
+            swapped.private_key_at("m/3/0").unwrap().to_wif(false).as_str(),
+            keyring.private_key_at("m/3/0").unwrap().to_wif(false).as_str()
+        );
+        assert!(describe_key_pair_problem(SHARE_ONE, SHARE_ONE).unwrap().contains("same key"));
+    }
+
+    #[test]
+    fn verify_utxo_set_is_fail_closed_and_reports_secret_free_script_shapes() {
+        let mut keyring = HandCashKeyring::from_extended_keys(SHARE_ONE, SHARE_TWO).unwrap();
+        let k0 = keyring.private_key_at("m/0/0").unwrap();
+        let addr0 = k0.p2pkh_address(false).unwrap();
+        let (lock0, hash0) = p2pkh_lock_for_address(&addr0).unwrap();
+        let k1 = keyring.private_key_at("m/3/0").unwrap();
+        let addr1 = k1.p2pkh_address(false).unwrap();
+        let (lock1, _) = p2pkh_lock_for_address(&addr1).unwrap();
+        let cosign0 = format!("76a914{hash0}88ad");
+        let tx = "a".repeat(64);
+        let rows = vec![
+            HandCashUtxoRow { txid: tx.clone(), vout: 0, satoshis: 5_000, script: lock0.clone(), address: addr0.clone(), path: "m/0/0".into(), utxo_type: "standard".into(), status: "available".into(), height: Some(800_000) },
+            HandCashUtxoRow { txid: tx.clone(), vout: 1, satoshis: 1, script: format!("{lock0}0063036f726468"), address: addr0.clone(), path: "m/0/0".into(), utxo_type: "ordinal".into(), status: "available".into(), height: Some(800_000) },
+            HandCashUtxoRow { txid: tx.clone(), vout: 2, satoshis: 1, script: cosign0, address: addr0.clone(), path: "m/0/0".into(), utxo_type: "token".into(), status: "available".into(), height: Some(800_000) },
+            HandCashUtxoRow { txid: tx.clone(), vout: 3, satoshis: 100, script: lock0.clone(), address: addr0.clone(), path: "m/44'/236'/0'/0/0".into(), utxo_type: "standard".into(), status: "available".into(), height: None },
+            HandCashUtxoRow { txid: tx.clone(), vout: 4, satoshis: 100, script: lock1.clone(), address: addr0.clone(), path: "m/3/0".into(), utxo_type: "standard".into(), status: "available".into(), height: None },
+            HandCashUtxoRow { txid: tx.clone(), vout: 5, satoshis: 200, script: lock1, address: addr0.clone(), path: "m/0/0".into(), utxo_type: "standard".into(), status: "available".into(), height: None },
+            HandCashUtxoRow { txid: tx, vout: 6, satoshis: 300, script: String::new(), address: addr0, path: "m/0/0".into(), utxo_type: "standard".into(), status: "available".into(), height: None },
+        ];
+        let verified = verify_handcash_utxo_set(&mut keyring, &rows, &BTreeMap::new(), false);
+        assert_eq!(verified.cash_utxos.len(), 1);
+        assert_eq!(verified.item_utxos.len(), 1);
+        assert_eq!(verified.unsupported, 1);
+        assert_eq!(verified.rejected, 4);
+        assert_eq!(verified.rejected_by_path, 1);
+        assert_eq!(verified.rejected_by_address, 1);
+        assert_eq!(verified.rejected_by_script, 2);
+        assert_eq!(verified.script_shape_counts.get("p2pkh-sibling"), Some(&1));
+        assert_eq!(verified.script_shape_counts.get("empty"), Some(&1));
+    }
+
+    #[test]
+    fn durable_sealed_persistence_survives_restart_and_isolates_accounts() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-legacy-durable-{nanos}"));
+        let _ = std::fs::create_dir_all(&dir);
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        svc.create_vault("legacyuser", "password1234", "main").unwrap();
+        let s0 = svc.current_session_summary().unwrap();
+        let scope0 = AccountScope::from_summary(&s0);
+        let parsed = parse_import_secret(
+            ImportSourceKind::HandCash,
+            &SecretFields { primary: SHARE_ONE.into(), secondary: SHARE_TWO.into(), ..Default::default() },
+            false,
+        ).unwrap();
+        let sid = parsed.id.clone();
+        assert!(!save_source_for_account(&svc, &scope0, parsed).unwrap());
+        let raw = svc.durable.get(&scope0.storage_key()).unwrap();
+        assert!(!raw.contains(SHARE_ONE));
+        assert!(!raw.contains(SHARE_TWO));
+        svc.lock();
+        let svc2 = AppServices::open_in(dir.clone(), false).unwrap();
+        svc2.unlock_with_password("password1234").unwrap();
+        let loaded = get_source_for_account(&svc2, &scope0, &sid).expect("survives restart");
+        assert_eq!(loaded.id, sid);
+        assert!(loaded.handcash_keyring().unwrap().is_some());
+        let fake_other = AccountScope { identity_key: "02".to_string() + &"ff".repeat(32), account_index: 1, chain: "main".into() };
+        assert!(get_source_for_account(&svc2, &fake_other, &sid).is_none());
+        assert!(list_sources_for_account(&svc2, &fake_other).is_empty());
+        svc2.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_wif(byte: u8, testnet: bool) -> String {
+        let mut payload = Vec::with_capacity(34);
+        payload.push(if testnet { 0xef } else { 0x80 });
+        payload.extend_from_slice(&[byte; 32]);
+        payload.push(0x01);
+        bs58::encode(payload).with_check().into_string()
+    }
+
+    #[test]
+    fn parses_wif_phrase_and_yours_json_and_rejects_invalid_secrets() {
+        let wif = make_test_wif(0x11, false);
+        let parsed = parse_import_secret(
+            ImportSourceKind::Wif,
+            &SecretFields { primary: wif.clone(), ..Default::default() },
+            false,
+        )
+        .unwrap();
+        assert_eq!(parsed.keys.len(), 1);
+        assert!(parsed.keys[0].address.starts_with('1'));
+
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let from_phrase = parse_import_secret(
+            ImportSourceKind::Phrase,
+            &SecretFields { primary: phrase.into(), ..Default::default() },
+            false,
+        )
+        .unwrap();
+        assert!(from_phrase.keys.len() >= 10);
+
+        let yours_json = serde_json::json!({ "payPk": wif }).to_string();
+        let from_yours = parse_import_secret(
+            ImportSourceKind::Yours,
+            &SecretFields { primary: yours_json, ..Default::default() },
+            false,
+        )
+        .unwrap();
+        assert_eq!(from_yours.keys.len(), 1);
+
+        assert!(parse_import_secret(
+            ImportSourceKind::Wif,
+            &SecretFields { primary: "not-a-valid-wif".into(), ..Default::default() },
+            false,
+        ).is_err());
+        assert!(parse_import_secret(
+            ImportSourceKind::Phrase,
+            &SecretFields { primary: "invalid words only".into(), ..Default::default() },
+            false,
+        ).is_err());
+        assert!(parse_import_secret(
+            ImportSourceKind::HandCash,
+            &SecretFields { primary: "xprv-bad".into(), ..Default::default() },
+            false,
+        ).is_err());
+    }
+}

@@ -80,6 +80,8 @@ fn coin_to_machine_asset(coin: MarketCoin) -> MachineSwapAsset {
         MarketCoin::Btc => MachineSwapAsset::Btc,
         MarketCoin::Doge => MachineSwapAsset::Doge,
         MarketCoin::ArcUsd => MachineSwapAsset::ArcUsd,
+        // Solana is excluded from swaps.
+        MarketCoin::Sol => MachineSwapAsset::Bsv,
     }
 }
 

@@ -1777,6 +1777,93 @@ mod tests {
                 }
             }
 
+            // Verify seamless desktop-to-mobile responsive transition across desktop, boundary,
+            // former mid-size dead zone (821-900px), and mobile widths: right column must stay
+            // visible beside dashboard-main for all wide widths (>= 901px) and cleanly transition
+            // to compact/mobile layout (compact ticker + bottom nav bar) for <= 900px.
+            for (label, w, h, expect_wide) in [
+                ("desktop-1120", 1120.0_f32, 760.0_f32, true),
+                ("wide-edge-901", 901.0_f32, 760.0_f32, true),
+                ("compact-edge-900", 900.0_f32, 760.0_f32, false),
+                ("mid-860", 860.0_f32, 760.0_f32, false),
+                ("mid-821", 821.0_f32, 760.0_f32, false),
+                ("compact-820", 820.0_f32, 760.0_f32, false),
+                ("mobile-420", 420.0_f32, 760.0_f32, false),
+            ] {
+                session.set_viewport(w, h);
+                session.sync();
+                pump_work(&mut session);
+
+                let main_id = find_by_class(&session, "dashboard-main")
+                    .unwrap_or_else(|| panic!("{label}: missing .dashboard-main"));
+                let side_id = find_by_class(&session, "dashboard-side")
+                    .unwrap_or_else(|| panic!("{label}: missing .dashboard-side"));
+                let ticker_id = find_by_class(&session, "compact-only-ticker")
+                    .unwrap_or_else(|| panic!("{label}: missing .compact-only-ticker"));
+                let nav_bar_id = find_by_class(&session, "wallet-nav-bar")
+                    .unwrap_or_else(|| panic!("{label}: missing .wallet-nav-bar"));
+                let top_tabs_id = find_by_class(&session, "wallet-nav-titlebar-tabs")
+                    .unwrap_or_else(|| panic!("{label}: missing .wallet-nav-titlebar-tabs"));
+
+                let main_r = session.layout.get(main_id).expect("main rect").abs_rect;
+                let side_r = session.layout.get(side_id).map(|l| l.abs_rect);
+                let ticker_r = session.layout.get(ticker_id).map(|l| l.abs_rect);
+                let bar_r = session.layout.get(nav_bar_id).map(|l| l.abs_rect);
+                let tabs_r = session.layout.get(top_tabs_id).map(|l| l.abs_rect);
+
+                if expect_wide {
+                    let side_r = side_r.unwrap_or_else(|| {
+                        panic!("{label}: right column (.dashboard-side) not laid out in wide mode: main={main_r:?}")
+                    });
+                    let tabs_r = tabs_r.unwrap_or_else(|| {
+                        panic!("{label}: desktop top nav tabs not laid out in wide mode")
+                    });
+                    assert!(
+                        side_r.width >= 200.0 && side_r.height >= 200.0,
+                        "{label}: right column (.dashboard-side) disappeared in wide mode: side={side_r:?} main={main_r:?}"
+                    );
+                    assert!(
+                        side_r.x >= main_r.x + main_r.width - 1.0 && side_r.x + side_r.width <= w + 2.0,
+                        "{label}: right column must sit to the right of main within viewport: side={side_r:?} main={main_r:?}"
+                    );
+                    assert!(
+                        tabs_r.width > 100.0 && tabs_r.height > 20.0,
+                        "{label}: desktop top nav tabs missing in wide mode: tabs={tabs_r:?}"
+                    );
+                    assert!(
+                        bar_r.is_none_or(|r| r.height <= 1.0),
+                        "{label}: mobile bottom nav bar should be hidden in wide mode: bar={bar_r:?}"
+                    );
+                    assert!(
+                        ticker_r.is_none_or(|r| r.height <= 1.0),
+                        "{label}: compact ticker should be hidden in wide mode: ticker={ticker_r:?}"
+                    );
+                } else {
+                    let ticker_r = ticker_r.unwrap_or_else(|| {
+                        panic!("{label}: compact ticker not laid out in compact mode")
+                    });
+                    let bar_r = bar_r.unwrap_or_else(|| {
+                        panic!("{label}: mobile bottom nav bar not laid out in compact mode")
+                    });
+                    assert!(
+                        side_r.is_none_or(|r| r.width <= 1.0 || r.height <= 1.0),
+                        "{label}: desktop right column should be hidden in compact mode: side={side_r:?}"
+                    );
+                    assert!(
+                        ticker_r.width > 100.0 && ticker_r.height > 20.0,
+                        "{label}: compact ticker should be visible in compact mode: ticker={ticker_r:?}"
+                    );
+                    assert!(
+                        bar_r.width > 100.0 && bar_r.height >= 36.0,
+                        "{label}: mobile bottom nav bar should be visible in compact mode: bar={bar_r:?}"
+                    );
+                    assert!(
+                        tabs_r.is_none_or(|r| r.height <= 1.0),
+                        "{label}: desktop top nav tabs should be hidden in compact mode: tabs={tabs_r:?}"
+                    );
+                }
+            }
+
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

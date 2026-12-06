@@ -10,6 +10,7 @@ members = [
     "crates/handcash-machines",
     "crates/handcash-app",
     "crates/handcash-cli",
+    "crates/handcash-webview",
 ]
 resolver = "2"
 
@@ -29,12 +30,12 @@ handcash-storage = { path = "crates/handcash-storage" }
 handcash-net = { path = "crates/handcash-net" }
 handcash-engine = { path = "crates/handcash-engine" }
 handcash-machines = { path = "crates/handcash-machines" }
-handcash-shell = { path = ".", default-features = false }
+handcash-shell = { path = "." }
 
 # Aeon UI & Dioxus
 aeon-core = "0.4.0"
 aeon-dioxus = "0.5.0"
-aeon-native = "0.2.0"
+aeon-native = "0.2.2"
 aeon-primitives = "0.4.0"
 aeon-ui = "0.5.0"
 dioxus = { version = "0.7.10", default-features = false, features = ["macro", "html", "signals", "hooks"] }
@@ -142,8 +143,11 @@ strip = true
 # Fast optimized profile for local developer installs (keeps full LTO for release builds).
 [profile.local-install]
 inherits = "release"
-lto = "thin"
-codegen-units = 16
+opt-level = 1
+lto = false
+codegen-units = 256
+incremental = true
+strip = false
 
 # Size-optimized profile for mobile (Android / iOS) static/dynamic library builds.
 [profile.mobile-release]
@@ -152,6 +156,3 @@ opt-level = "z"
 lto = "thin"
 codegen-units = 1
 strip = true
-
-[patch.crates-io]
-aeon-native = { path = "../../../aeon-ui/crates/aeon-native" }

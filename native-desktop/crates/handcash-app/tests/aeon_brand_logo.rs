@@ -84,7 +84,7 @@ fn TitlebarBrandHarness() -> Element {
                 "data-hc": "",
                 "data-aeon-mode": "dark",
                 "data-aeon-platform": PLATFORM,
-                div { class: "app-shell", "data-aeon-scope": "app", "data-aeon-state": "ready",
+                div { class: "app-shell", "data-aeon-scope": "app", "data-aeon-state": "ready", "data-app-state": "ready",
                     header { class: "titlebar aeon-titlebar",
                         BrandLogo { size: 28, show_wordmark: true }
                     }

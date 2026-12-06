@@ -24,6 +24,7 @@ pub const HANDCASH_AEON_LAYERS: AeonStyleLayers = AeonStyleLayers {
     data: true,
     conversation: true,
     three: false,
+    brochure: false,
 };
 
 /// Extract base `:root`, derived `[data-aeon-theme]`, mode semantics, and HandCash palettes
@@ -112,9 +113,9 @@ pub fn HandCashThemeProvider(mode: AeonMode, children: Element) -> Element {
 pub const AEON_ELECTRON_CSS: &str =
     include_str!("../assets/styles/electron.css");
 
-/// The real HandCash Desktop stylesheets — rendered natively by aeon-native.
-pub const HANDCASH_CSS: &str = include_str!("../assets/styles/handcash.css");
-pub const LAYOUT_COMPACT_CSS: &str = include_str!("../assets/styles/layout-compact.css");
+/// The real HandCash Desktop stylesheets — single-sourced from `src/styles/` and rendered natively by aeon-native.
+pub const HANDCASH_CSS: &str = include_str!("../../../../src/styles/handcash.css");
+pub const LAYOUT_COMPACT_CSS: &str = include_str!("../../../../src/styles/layout-compact.css");
 
 /// Bundled Syncopate Bold (Apache-2.0) — the exact display typeface loaded in `index.html`
 /// for `.brand-name` (`--hc-display`).
@@ -321,7 +322,7 @@ fn shell_gradient_css(t: &ResolvedTheme) -> String {
 
 /// Generates `:root` + `[data-aeon-theme]` token overrides matching `applyBrandPalette`
 /// plus `markOmarchyTheme` and `html[data-aeon-mode='light']` so `HANDCASH_CSS` renders 1:1
-/// identically to the TS/React app inside Blitz/Stylo.
+/// identically to the TS/React app inside aeon-native.
 pub fn build_theme_override_css(t: &ResolvedTheme) -> String {
     let bg_hsl = hex_to_hsl_channels(&t.bg);
     let fg_hsl = hex_to_hsl_channels(&t.text);
@@ -340,10 +341,10 @@ pub fn build_theme_override_css(t: &ResolvedTheme) -> String {
   --hc-deep: {bg};
   --hc-glow: {bg};
   --hc-nav-select: #1a1a1a;
-  --hc-nav-unselected: #16161b;
+  --hc-nav-unselected: #000000;
   --hc-nav-chrome: #1a1a1a;
   --wallet-nav-select: #0b0b0d;
-  --wallet-nav-unselected: #16161b;
+  --wallet-nav-unselected: #000000;
   --hc-nav-selected-ink: #fafafa;
   --hc-select-3d-bg: #0b0b0d;
   --hc-select-3d: linear-gradient(180deg, #27272b 0%, #151518 47%, #060607 53%, #0e0e11 100%);
@@ -443,6 +444,8 @@ pub fn build_theme_override_css(t: &ResolvedTheme) -> String {
     let shell_gradients = shell_gradient_css(t);
     let shell_reservation = crate::shell::build_shell_reservation_css(cfg!(target_os = "macos"));
     let z_modal = AEON_TOKENS.z_index.modal;
+    let compact_bp = crate::shell::HANDCASH_COMPACT_BREAKPOINT_PX as u32;
+    let wide_bp = compact_bp + 1;
 
     format!(
         r#"
@@ -822,8 +825,8 @@ html, body {{
   display: flex;
   flex-direction: column;
 }}
-/* Compact/Mobile responsive layout (`<= 820px`, matching `css_scope.rs` COMPACT_MEDIA) */
-@media (min-width: 821px) {{
+/* Compact/Mobile responsive layout (`<= {compact_bp}px`, matching `shell.rs`, `css_scope.rs`, and `handcash.css`) */
+@media (min-width: {wide_bp}px) {{
   .wallet-nav-bar {{
     display: none !important;
   }}
@@ -834,7 +837,7 @@ html, body {{
     display: none !important;
   }}
 }}
-@media (max-width: 820px) {{
+@media (max-width: {compact_bp}px) {{
   .stage {{
     padding: 8px 10px 10px !important;
   }}
@@ -1348,7 +1351,7 @@ html, body {{
   background-color: transparent;
   padding: 10px 12px;
 }}
-/* Blitz/Taffy compatibility: replace `display: contents` with explicit flex layout so
+/* Taffy compatibility: replace `display: contents` with explicit flex layout so
    side-column activity rows and wallet-nav slots never collapse or disappear. */
 .wallet-nav-slot {{
   display: flex;
@@ -2223,10 +2226,91 @@ a.history-row-link:focus-visible,
 .permission-meta {{
   display: flex !important;
   flex-direction: column !important;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
   min-width: 0;
   flex-shrink: 0;
+  box-sizing: border-box;
+}}
+.permission-meta > div {{
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: flex-start !important;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+}}
+.permission-meta dt,
+.permission-meta dd {{
+  margin: 0;
+  width: 100%;
+  min-width: 0;
+  text-align: left;
+  white-space: normal;
+  word-break: break-word;
+}}
+.action-amount {{
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  flex-shrink: 0;
+}}
+.permission-item-preview {{
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  flex-shrink: 0;
+}}
+.permission-item-preview-copy {{
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: flex-start;
+  gap: 3px;
+  flex: 1 1 0;
+  min-width: 0;
+}}
+.auto-pay {{
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  flex-shrink: 0;
+}}
+.permission-connect-lede {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  width: 100%;
+  min-width: 0;
+}}
+.permission-connect-lede .permission-lede-compact {{
+  margin: 0;
+  width: auto;
+}}
+.permission-visit-link {{
+  padding: 0;
+  margin: 0;
+  flex-shrink: 0;
+}}
+.permission-origin {{
+  margin: 0;
+  font-size: var(--hc-text-md);
+  line-height: 1.35;
+  width: 100%;
+  min-width: 0;
+  white-space: normal;
+  word-break: break-word;
 }}
 .permission-request-actions {{
   display: flex;
@@ -2234,6 +2318,24 @@ a.history-row-link:focus-visible,
   justify-content: flex-end;
   gap: 10px;
   padding-top: 8px;
+}}
+.permission-modal .wallet-action-bar,
+.permission-modal .permission-request-actions {{
+  margin: 4px 0 0 !important;
+  padding: 12px 0 0 !important;
+  width: 100%;
+  box-sizing: border-box;
+  border-top: 1px solid color-mix(in srgb, var(--hc-accent) 22%, transparent);
+  justify-content: stretch;
+  gap: 10px;
+}}
+.permission-modal .permission-request-actions .btn {{
+  flex: 1 1 0;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
 }}
 .dashboard-side[data-aeon-state="permission"] {{
   gap: 0;
@@ -2375,6 +2477,15 @@ a.history-row-link:focus-visible,
   background: var(--hc-sunken);
   border: var(--hc-border-w) solid var(--hc-border);
 }}
+.history-icon > img.history-item-thumb {{
+  display: block;
+  width: 34px;
+  height: 34px;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: var(--hc-radius);
+}}
 .history-icon-stack {{
   position: absolute;
   top: 0;
@@ -2393,6 +2504,15 @@ a.history-row-link:focus-visible,
   border-radius: 8px;
   overflow: hidden;
   opacity: 0.7;
+}}
+.history-icon-stack-face > img {{
+  display: block;
+  width: 32px;
+  height: 32px;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 8px;
 }}
 .history-action-badge {{
   position: absolute;
@@ -2444,6 +2564,13 @@ a.history-row-link:focus-visible,
   font-size: 8px;
   font-weight: 700;
   line-height: 1;
+}}
+.history-app-badge [data-aeon-part="avatar"] > img {{
+  display: block;
+  width: 12px;
+  height: 12px;
+  object-fit: cover;
+  border-radius: 50%;
 }}
 .history-icon-wrap > .collectable-verify-mark,
 .history-icon-wrap > .history-pending-mark {{
@@ -2536,6 +2663,11 @@ mod tests {
         assert!(css.contains("inset 0 1px 0 rgba(255, 255, 255, 0.14)"));
         // Inverted action bar pill: outer pill carries 3D track, label+selected transparent, unselected caps rounded
         assert!(css.contains("--wallet-nav-pill-radius: calc(var(--radius, 0.5rem) * 1.75);"));
+        assert!(css.contains("--hc-unselected-plate: #000000;"));
+        assert!(css.contains("--hc-nav-unselected: #000000;"));
+        assert!(css.contains("--wallet-nav-unselected: #000000;"));
+        assert!(HANDCASH_CSS.contains("--hc-unselected-plate: #000000;"));
+        assert!(!LAYOUT_COMPACT_CSS.contains(".wallet-nav-tab:not([data-selected]):not([aria-selected='true']):not(.is-active),\nhtml[data-aeon-mode='dark']"));
         assert!(css.contains("border-top-left-radius: calc(var(--wallet-nav-pill-radius) - 2px);"));
         assert!(css.contains("border-top-right-radius: calc(var(--wallet-nav-pill-radius) - 2px);"));
         assert!(css.contains(".wallet-nav-titlebar-label,\n.wallet-nav-titlebar-pill .wallet-nav-titlebar-crumbs"));
@@ -2552,7 +2684,7 @@ mod tests {
         assert!(css.contains("animation: none;"));
         // BSV logo uses object-fit: contain (not cover)
         assert!(css.contains(".bsv-logo {\n  display: block;\n  border-radius: 0;\n  object-fit: contain;"));
-        // Collectables tiles always have a visible surface and disable container-type in Blitz
+        // Collectables tiles always have a visible surface and disable container-type in aeon-native
         assert!(css.contains("container-type: normal;"));
         assert!(css.contains(".collectable-media-fallback {\n  position: absolute;"));
         // Collectables issuer shelf triggers keep all 3 columns (avatar/facepile, body, indicator)

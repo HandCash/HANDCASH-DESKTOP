@@ -57,7 +57,6 @@ pub const BACKUP_DEFERRED_KEY: &str = "handcash.brc100.backupDeferred";
 pub const BACKUP_FORMATS_SAVED_KEY: &str = "handcash.backup.formatsSaved.v1";
 pub const DEVICE_ID_STORAGE_KEY: &str = "handcash.brc100.deviceId.v1";
 pub const DEVICE_WALLETS_STORAGE_KEY: &str = "handcash.brc100.deviceWallets.v1";
-pub const SIGNIN_EMAIL_STORAGE_KEY: &str = "handcash.brc100.signinEmail.v1";
 pub const SUGGESTED_HISTORY_BACKUP_BASE_URL: &str = crate::health::PUBLIC_BRC_CLOUD_ORIGIN;
 pub const APPEARANCE_STORAGE_KEY: &str = "handcash.appearance";
 pub const FIAT_CURRENCY_STORAGE_KEY: &str = "handcash.brc100.fiatCurrency";
@@ -124,15 +123,17 @@ impl AcceptedCoins {
 pub enum LabFeature {
     LocalHandCashHosts,
     ArcUsdc,
+    Solana,
 }
 
 impl LabFeature {
-    pub const ALL: [LabFeature; 2] = [Self::LocalHandCashHosts, Self::ArcUsdc];
+    pub const ALL: [LabFeature; 3] = [Self::LocalHandCashHosts, Self::ArcUsdc, Self::Solana];
 
     pub const fn key(self) -> &'static str {
         match self {
             Self::LocalHandCashHosts => "localHandCashHosts",
             Self::ArcUsdc => "arcUsdc",
+            Self::Solana => "solana",
         }
     }
 
@@ -140,6 +141,7 @@ impl LabFeature {
         match self {
             Self::LocalHandCashHosts => "Local HandCash hosts",
             Self::ArcUsdc => "Wrap USDC (Arc)",
+            Self::Solana => "Solana & SPL tokens",
         }
     }
 
@@ -147,6 +149,7 @@ impl LabFeature {
         match self {
             Self::LocalHandCashHosts => "Treat pages on localhost as HandCash sites for migrate, handle claim and market listing. For local testing only.",
             Self::ArcUsdc => "Experimental: wrap USDC on Arc onto BSV claim units (not Ethereum or other networks). Holding, send and receive do not need this. Off by default; lab wrap credits a local claim ledger (live Arc payout still unfinished).",
+            Self::Solana => "Experimental: hold, send and receive SOL and SPL tokens with per-account Ed25519 keys over a direct Solana RPC (never routed through HandCash servers).",
         }
     }
 }
@@ -191,11 +194,12 @@ pub struct FxRates {
     pub coin_usd_prices: HashMap<String, f64>,
 }
 
-const COIN_MARKET_CACHE_KEYS: [(&str, &str); 4] = [
+const COIN_MARKET_CACHE_KEYS: [(&str, &str); 5] = [
     ("ltc", "handcash.brc100.ltcMarket"),
     ("bch", "handcash.brc100.bchMarket"),
     ("btc", "handcash.brc100.btcMarket"),
     ("doge", "handcash.brc100.dogeMarket"),
+    ("sol", "handcash.brc100.solMarket"),
 ];
 
 impl FxRates {
@@ -730,7 +734,7 @@ impl HeldCoins {
             MarketCoin::Btc => Some(self.btc),
             MarketCoin::Doge => Some(self.doge),
             MarketCoin::ArcUsd => Some(self.arc_usd),
-            MarketCoin::Bsv => None,
+            MarketCoin::Bsv | MarketCoin::Sol => None,
         }
     }
 
@@ -1713,6 +1717,7 @@ pub struct AppServices {
     pub engine: Arc<WalletEngine>,
     pub toolbox: ToolboxDbManager,
     pub brc100: Arc<Brc100Bridge>,
+    pub webview: Arc<crate::embedded_webview::EmbeddedWebviewManager>,
     pub brc39_archive: Brc39Archive,
     pub updater: Arc<ReleaseUpdater>,
     pub host_log: Arc<HostLog>,
@@ -1822,6 +1827,7 @@ impl AppServices {
             engine,
             toolbox,
             brc100,
+            webview: Arc::new(crate::embedded_webview::EmbeddedWebviewManager::new()),
             brc39_archive,
             updater,
             host_log,
@@ -1919,8 +1925,14 @@ impl AppServices {
         let prev = self.current_fx_rates();
         let mut coin_usd_prices = prev.coin_usd_prices.clone();
         coin_usd_prices.entry("arc-usd".into()).or_insert(1.0);
+        let sol_lab = self.lab_enabled(LabFeature::Solana);
+        let cg_ids = if sol_lab {
+            "bitcoin-cash-sv,litecoin,bitcoin-cash,bitcoin,dogecoin,solana"
+        } else {
+            "bitcoin-cash-sv,litecoin,bitcoin-cash,bitcoin,dogecoin"
+        };
         let cg_url = format!(
-            "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin-cash-sv,litecoin,bitcoin-cash,bitcoin,dogecoin&vs_currencies={vs}"
+            "https://api.coingecko.com/api/v3/simple/price?ids={cg_ids}&vs_currencies={vs}"
         );
         if let Ok(resp) = client.get(&cg_url).send().await {
             if resp.status().is_success() {
@@ -1937,7 +1949,11 @@ impl AppServices {
                         ("bitcoin-cash", "bch"),
                         ("bitcoin", "btc"),
                         ("dogecoin", "doge"),
+                        ("solana", "sol"),
                     ] {
+                        if coin_key == "sol" && !sol_lab {
+                            continue;
+                        }
                         if let Some(usd_px) = v
                             .get(gecko_id)
                             .and_then(|o| o.get("usd"))
@@ -2207,6 +2223,7 @@ impl AppServices {
             enabled,
         );
         let _ = self.durable.set(LABS_STORAGE_KEY, &next, false);
+        self.bump_patch();
     }
 
     pub fn load_accepted_coins(&self) -> AcceptedCoins {
@@ -2573,7 +2590,18 @@ impl AppServices {
             return Err("Failed to save connected apps.".into());
         }
         self.invalidate_connected_apps_cache();
-        self.notify_snapshot_changed();
+        if let Some(summary) = self.current_session_summary() {
+            let name = norm.strip_prefix("www.").unwrap_or(&norm);
+            self.record_wallet_event(
+                &summary,
+                Some(origin),
+                "disconnect",
+                &format!("Disconnected {name}"),
+                None,
+            );
+        } else {
+            self.notify_snapshot_changed();
+        }
         Ok(())
     }
 
@@ -2694,6 +2722,7 @@ impl AppServices {
             .engine
             .activate_account(&account_id)
             .map_err(|e| e.to_string())?;
+        crate::brc100_native::revoke_pending_handcash_imports(None);
 
         // Persist `activeIndex` (and ensure the target account entry exists, clearing any
         // persisted `viewedIndex`) in `handcash.vault-accounts.v1:<masterIdentityKey>`.
@@ -3055,6 +3084,16 @@ impl AppServices {
 
     pub fn start_bridge(&self) {
         self.brc100.start_if_needed();
+    }
+
+    pub fn local_bridge_http_url(&self) -> String {
+        let snap = self.brc100.status_snapshot();
+        snap.get("httpUrl")
+            .or_else(|| snap.get("http_url"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "http://127.0.0.1:3321".to_string())
     }
 
     pub fn load_vault_record(&self) -> Option<VaultRecord> {
@@ -3830,6 +3869,8 @@ impl AppServices {
         self.holding_service_running
             .store(false, std::sync::atomic::Ordering::SeqCst);
         crate::brc100_native::cancel_all_pending_permissions();
+        crate::brc100_native::revoke_pending_handcash_imports(None);
+        crate::legacy_import::clear_pending_import_intent();
         self.notify_snapshot_changed();
     }
 
@@ -3964,7 +4005,7 @@ impl AppServices {
 
         // 2c. Fill collectable art from instant local caches (session memory, then durable
         //     `handcash.itemArt.v1`). Missing image origins are prefetched in a bounded
-        //     background batch rather than stalling Blitz on 100 uncached HTTPS <img> loads.
+        //     background batch rather than stalling rendering on 100 uncached HTTPS <img> loads.
         if let Ok(mem) = self.item_art_mem.lock() {
             let art_map = Arc::make_mut(&mut snap.item_art);
             for item in snap.items.iter() {
@@ -6159,12 +6200,53 @@ impl AppServices {
 
     /// Non-destructively seed the active account's `AccountStore` from a read-only legacy
     /// `ToolboxDb` if `AccountStore` has no wallet state yet. Never modifies `toolbox-sqlite/`.
+    /// Also backfills missing BRC-29 `derivation_json` on existing unkeyed funding UTXOs
+    /// seeded before top-level `derivationPrefix`/`derivationSuffix` were preserved.
     pub async fn seed_engine_from_toolbox_if_empty(&self, summary: &SessionSummary) -> Result<bool, String> {
         if self
             .engine
             .has_wallet_state(&summary.account_id, summary.generation)
             .unwrap_or(false)
         {
+            if self
+                .engine
+                .has_unkeyed_funding_utxos(&summary.account_id, summary.generation)
+                .unwrap_or(false)
+            {
+                if let Ok(Some(tb)) = self.toolbox.open_if_exists(&summary.toolbox_db_name) {
+                    if let Ok(outs) = tb.execute_read("findOutputs", &serde_json::json!({}), None) {
+                        if let Some(arr) = outs.as_array() {
+                            let mut entries: Vec<(String, String)> = Vec::new();
+                            for row in arr {
+                                let Some(txid) = row
+                                    .get("txid")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.trim().to_ascii_lowercase())
+                                    .filter(|s| !s.is_empty())
+                                else {
+                                    continue;
+                                };
+                                let Some(vout) = row.get("vout").and_then(|v| v.as_u64()) else {
+                                    continue;
+                                };
+                                if let Some(dj) = handcash_storage::extract_output_derivation_json(row) {
+                                    entries.push((format!("{txid}.{vout}"), dj));
+                                }
+                            }
+                            if !entries.is_empty() {
+                                let _ = self
+                                    .engine
+                                    .backfill_utxo_derivations(
+                                        &summary.account_id,
+                                        summary.generation,
+                                        entries,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
             return Ok(false);
         }
         let Ok(Some(tb)) = self.toolbox.open_if_exists(&summary.toolbox_db_name) else {
@@ -6457,6 +6539,63 @@ impl AppServices {
         }
     }
 
+    fn list_friends_for_account(&self, viewed_index: Option<u32>) -> Vec<FriendRecord> {
+        let scoped = if let Some(idx) = viewed_index {
+            self.view_account_summary(idx)
+                .map(|s| format!("{FRIENDS_STORAGE_KEY}:{}:{}", s.chain, s.identity_key))
+                .unwrap_or_else(|| self.friends_storage_key())
+        } else {
+            self.friends_storage_key()
+        };
+        let raw = self
+            .durable
+            .get(&scoped)
+            .or_else(|| self.durable.get(FRIENDS_STORAGE_KEY));
+        let mut list: Vec<FriendRecord> = raw
+            .and_then(|s| serde_json::from_str::<Vec<FriendRecord>>(&s).ok())
+            .unwrap_or_default();
+        list.sort_by_key(|a| a.label.to_ascii_lowercase());
+        list
+    }
+
+    fn validate_send_recipient(&self, raw: &str, viewed_index: Option<u32>) -> Result<(), String> {
+        let kind = crate::machines::classify_recipient(raw).ok_or_else(|| {
+            "Enter a valid BSV address, peerpay: URI, $handle, or wallet key.".to_string()
+        })?;
+        match kind {
+            crate::machines::RecipientKind::P2pkhAddress(addr) => {
+                address_to_locking_script(&addr)
+                    .map_err(|_| "Invalid BSV P2PKH address.".to_string())?;
+                Ok(())
+            }
+            crate::machines::RecipientKind::PeerPay { identity_key }
+            | crate::machines::RecipientKind::IdentityKey(identity_key) => {
+                handcash_primitives::keys::parse_public_key_hex(&identity_key)
+                    .map_err(|e| format!("Could not derive recipient key: {e}"))?;
+                Ok(())
+            }
+            crate::machines::RecipientKind::Handle(handle) => {
+                let needle = handle.trim_start_matches('$').to_ascii_lowercase();
+                let friends = self.list_friends_for_account(viewed_index);
+                let found = friends.into_iter().find(|f| {
+                    f.handle
+                        .as_deref()
+                        .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
+                        .is_some_and(|h| h == needle)
+                        || f.label.trim().trim_start_matches('$').to_ascii_lowercase() == needle
+                });
+                let Some(friend) = found else {
+                    return Err(format!(
+                        "Handle ${needle} is not in your contacts yet — add them or send to a BSV address or peerpay: URI."
+                    ));
+                };
+                handcash_primitives::keys::parse_public_key_hex(&friend.identity_key)
+                    .map_err(|e| format!("Could not derive recipient key: {e}"))?;
+                Ok(())
+            }
+        }
+    }
+
     /// Execute a native BSV send through `WalletEngine::send_bsv` and `Broadcaster::post_beef`.
     /// Mainnet sends remain gated until a live testnet send txid is verified.
     /// Take ownership of an elsewhere-held viewed account on spend (`takeViewedAccountForSpend`):
@@ -6479,21 +6618,15 @@ impl AppServices {
         if satoshis == 0 {
             return Err("Amount must be greater than 0 satoshis.".into());
         }
-        if let Some(viewed_idx) = self.persisted_viewed_account_index() {
-            self.take_viewed_account_for_spend(viewed_idx).await?;
-        }
-        let (summary, account_id, generation, chain, deriver) = {
+        let chain = {
             let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-            let active = guard.as_ref().ok_or_else(|| "Unlock your wallet first.".to_string())?;
-            (
-                active.summary.clone(),
-                active.summary.account_id.clone(),
-                active.summary.generation,
-                active.summary.chain.clone(),
-                active.deriver.clone(),
-            )
+            guard
+                .as_ref()
+                .ok_or_else(|| "Unlock your wallet first.".to_string())?
+                .summary
+                .chain
+                .clone()
         };
-        let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
         if chain != "test"
             && std::env::var("HANDCASH_ALLOW_MAINNET_NATIVE_SEND").as_deref() != Ok("1")
         {
@@ -6502,6 +6635,22 @@ impl AppServices {
                     .into(),
             );
         }
+        let viewed_idx = self.persisted_viewed_account_index();
+        self.validate_send_recipient(recipient, viewed_idx)?;
+        if let Some(viewed_idx) = viewed_idx {
+            self.take_viewed_account_for_spend(viewed_idx).await?;
+        }
+        let (summary, account_id, generation, deriver) = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard.as_ref().ok_or_else(|| "Unlock your wallet first.".to_string())?;
+            (
+                active.summary.clone(),
+                active.summary.account_id.clone(),
+                active.summary.generation,
+                active.deriver.clone(),
+            )
+        };
+        let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
         let (locking_script, counterparty) = self.resolve_send_recipient(recipient, &deriver)?;
         crate::native_services::ensure_holding_fresh(self).await?;
         let description = if memo.trim().is_empty() {
@@ -6571,23 +6720,18 @@ impl AppServices {
         recipient: &str,
         memo: &str,
     ) -> Result<String, String> {
-        if let Some(viewed_idx) = self.persisted_viewed_account_index() {
-            self.take_viewed_account_for_spend(viewed_idx).await?;
+        if handcash_engine::collectable_send_run::normalize_outpoints(outpoints).is_empty() {
+            return Err("Select at least one collectable first.".into());
         }
-        let (summary, account_id, generation, chain, deriver) = {
+        let chain = {
             let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-            let active = guard
+            guard
                 .as_ref()
-                .ok_or_else(|| "Unlock your wallet first.".to_string())?;
-            (
-                active.summary.clone(),
-                active.summary.account_id.clone(),
-                active.summary.generation,
-                active.summary.chain.clone(),
-                active.deriver.clone(),
-            )
+                .ok_or_else(|| "Unlock your wallet first.".to_string())?
+                .summary
+                .chain
+                .clone()
         };
-        let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
         if chain != "test"
             && std::env::var("HANDCASH_ALLOW_MAINNET_NATIVE_SEND").as_deref() != Ok("1")
         {
@@ -6596,6 +6740,24 @@ impl AppServices {
                     .into(),
             );
         }
+        let viewed_idx = self.persisted_viewed_account_index();
+        self.validate_send_recipient(recipient, viewed_idx)?;
+        if let Some(viewed_idx) = viewed_idx {
+            self.take_viewed_account_for_spend(viewed_idx).await?;
+        }
+        let (summary, account_id, generation, deriver) = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard
+                .as_ref()
+                .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+            (
+                active.summary.clone(),
+                active.summary.account_id.clone(),
+                active.summary.generation,
+                active.deriver.clone(),
+            )
+        };
+        let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
         let (recipient_locking_script, counterparty) =
             self.resolve_send_recipient(recipient, &deriver)?;
         crate::native_services::ensure_holding_fresh(self).await?;
@@ -6645,23 +6807,18 @@ impl AppServices {
         outpoints: &[String],
         memo: &str,
     ) -> Result<String, String> {
-        if let Some(viewed_idx) = self.persisted_viewed_account_index() {
-            self.take_viewed_account_for_spend(viewed_idx).await?;
+        if handcash_engine::collectable_send_run::normalize_outpoints(outpoints).is_empty() {
+            return Err("Select at least one collectable first.".into());
         }
-        let (summary, account_id, generation, chain, deriver) = {
+        let chain = {
             let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-            let active = guard
+            guard
                 .as_ref()
-                .ok_or_else(|| "Unlock your wallet first.".to_string())?;
-            (
-                active.summary.clone(),
-                active.summary.account_id.clone(),
-                active.summary.generation,
-                active.summary.chain.clone(),
-                active.deriver.clone(),
-            )
+                .ok_or_else(|| "Unlock your wallet first.".to_string())?
+                .summary
+                .chain
+                .clone()
         };
-        let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
         if chain != "test"
             && std::env::var("HANDCASH_ALLOW_MAINNET_NATIVE_SEND").as_deref() != Ok("1")
         {
@@ -6670,6 +6827,22 @@ impl AppServices {
                     .into(),
             );
         }
+        if let Some(viewed_idx) = self.persisted_viewed_account_index() {
+            self.take_viewed_account_for_spend(viewed_idx).await?;
+        }
+        let (summary, account_id, generation, deriver) = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard
+                .as_ref()
+                .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+            (
+                active.summary.clone(),
+                active.summary.account_id.clone(),
+                active.summary.generation,
+                active.deriver.clone(),
+            )
+        };
+        let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
         crate::native_services::ensure_holding_fresh(self).await?;
         let description = if memo.trim().is_empty() {
             format!("Burn {} collectable(s)", outpoints.len())
@@ -6738,6 +6911,22 @@ impl AppServices {
         mark_items_dirty: bool,
         record_default_activity: bool,
     ) -> Result<handcash_engine::SendBsvResult, String> {
+        if outputs.is_empty() {
+            return Err("send requires at least one output".into());
+        }
+        let total_out_sats: u64 = outputs
+            .iter()
+            .try_fold(0u64, |acc, o| acc.checked_add(o.satoshis))
+            .ok_or_else(|| "output satoshis overflow".to_string())?;
+        if total_out_sats == 0 {
+            return Err("total output satoshis must be greater than 0".into());
+        }
+        {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                return Err("Unlock your wallet first.".to_string());
+            }
+        }
         if let Some(viewed_idx) = self.persisted_viewed_account_index() {
             self.take_viewed_account_for_spend(viewed_idx).await?;
         }
@@ -6755,7 +6944,6 @@ impl AppServices {
         };
         let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
         crate::native_services::ensure_holding_fresh(self).await?;
-        let total_out_sats: u64 = outputs.iter().map(|o| o.satoshis).sum();
         let res = self
             .engine
             .send_bsv(
@@ -7077,6 +7265,8 @@ impl AppServices {
 
     /// Append or update a durable appActivity entry for `summary` and wake live UI listeners.
     pub fn record_app_activity(&self, summary: &SessionSummary, mut entry: Value) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ACT_SEQ: AtomicU64 = AtomicU64::new(1);
         let scoped = format!(
             "{APP_ACTIVITY_STORAGE_KEY}:{}:{}",
             summary.chain, summary.identity_key
@@ -7087,7 +7277,8 @@ impl AppServices {
                 obj.insert("at".into(), Value::from(now));
             }
             if obj.get("id").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty() {
-                obj.insert("id".into(), Value::from(format!("act-{now}")));
+                let seq = NEXT_ACT_SEQ.fetch_add(1, Ordering::Relaxed);
+                obj.insert("id".into(), Value::from(format!("act-{now}-{seq}")));
             }
         }
         let entry_id = entry
@@ -7111,6 +7302,36 @@ impl AppServices {
             let _ = self.durable.set(&scoped, &serialized, false);
         }
         self.notify_snapshot_changed();
+    }
+
+    /// Record a non-payment wallet event (app connection, approval, signature, encryption,
+    /// certificate, disconnect, etc.) in the durable Activity feed, matching TS `recordWalletEvent`.
+    pub fn record_wallet_event(
+        &self,
+        summary: &SessionSummary,
+        origin: Option<&str>,
+        method: &str,
+        note: &str,
+        txid: Option<&str>,
+    ) {
+        let trimmed_note: String = note.trim().chars().take(160).collect();
+        let origin_val = origin
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("handcash");
+        let mut payload = serde_json::json!({
+            "kind": "event",
+            "method": method,
+            "origin": origin_val,
+            "sats": 0,
+            "status": "complete",
+            "note": trimmed_note,
+            "at": now_ms(),
+        });
+        if let Some(t) = txid.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["txid"] = Value::String(t.to_string());
+        }
+        self.record_app_activity(summary, payload);
     }
 
     /// Decrypt and merge a `.brc39` (or plain `.json` BRC-38) backup into the active account's SQLite WAL store.
@@ -7848,32 +8069,6 @@ impl AppServices {
         peers.retain(|p| p.device_id != device_id);
         if let Ok(json) = serde_json::to_string(&peers) {
             let _ = self.durable.set(DEVICE_WALLETS_STORAGE_KEY, &json, false);
-        }
-    }
-
-    pub fn signin_email(&self) -> Option<String> {
-        let key = self
-            .vault_local_key(SIGNIN_EMAIL_STORAGE_KEY)
-            .unwrap_or_else(|| SIGNIN_EMAIL_STORAGE_KEY.to_string());
-        self.durable
-            .get(&key)
-            .or_else(|| self.durable.get(SIGNIN_EMAIL_STORAGE_KEY))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    }
-
-    pub fn set_signin_email(&self, email: Option<&str>) {
-        let key = self
-            .vault_local_key(SIGNIN_EMAIL_STORAGE_KEY)
-            .unwrap_or_else(|| SIGNIN_EMAIL_STORAGE_KEY.to_string());
-        match email.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(e) => {
-                let _ = self.durable.set(&key, e, false);
-            }
-            None => {
-                self.durable.remove(&key);
-                self.durable.remove(SIGNIN_EMAIL_STORAGE_KEY);
-            }
         }
     }
 
@@ -10409,6 +10604,85 @@ mod tests {
             .unwrap_err();
         assert!(burn_err.contains("Mainnet native collectable burn is gated"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn viewed_account_is_not_taken_when_pre_send_checks_or_gates_fail() {
+        let tmp_main = std::env::temp_dir().join(format!("hc-pre-send-main-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp_main);
+        let svc = AppServices::open_in(tmp_main.clone(), false).expect("open services");
+        let (a0, _) = svc
+            .create_vault("alice", "TestPass123!", "main")
+            .expect("create mainnet vault");
+        let (_row1, a1) = svc.create_vault_account().expect("create sub-account 1");
+        assert_eq!(a1.account_index, 1);
+
+        let store_key = format!("{VAULT_ACCOUNTS_PREFIX}{}", a0.identity_key);
+        let mut v: Value = serde_json::from_str(&svc.durable.get(&store_key).unwrap()).unwrap();
+        if let Some(arr) = v.get_mut("accounts").and_then(Value::as_array_mut) {
+            for item in arr.iter_mut() {
+                if item.get("index").and_then(Value::as_u64) == Some(0) {
+                    item.as_object_mut().unwrap().insert(
+                        "holding".into(),
+                        serde_json::json!({ "kind": "elsewhere", "deviceId": "phone-1" }),
+                    );
+                }
+            }
+        }
+        svc.durable.set(&store_key, &v.to_string(), false);
+        svc.set_persisted_viewed_account_index(Some(0));
+
+        let rt = svc.engine.runtime_handle();
+        let op = format!("{}.0", "aa".repeat(32));
+        let valid_addr = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+
+        assert!(rt.block_on(svc.send_bsv_async(valid_addr, 0, "")).unwrap_err().contains("greater than 0"));
+        assert!(rt.block_on(svc.send_bsv_async(valid_addr, 1_000, "")).unwrap_err().contains("Mainnet native BSV send is gated"));
+        assert!(rt.block_on(svc.transfer_collectables_async(&[], valid_addr, "")).unwrap_err().contains("Select at least one collectable"));
+        assert!(rt.block_on(svc.transfer_collectables_async(&[op.clone()], valid_addr, "")).unwrap_err().contains("Mainnet native collectable transfer is gated"));
+        assert!(rt.block_on(svc.burn_collectables_async(&[], "")).unwrap_err().contains("Select at least one collectable"));
+        assert!(rt.block_on(svc.burn_collectables_async(&[op.clone()], "")).unwrap_err().contains("Mainnet native collectable burn is gated"));
+        assert!(rt.block_on(svc.create_brc100_action_async(Vec::new(), "test".into(), None, false)).unwrap_err().contains("at least one output"));
+        assert!(rt.block_on(svc.create_brc100_action_async(vec![handcash_engine::SendOutputSpec { locking_script: vec![0x6a], satoshis: 0 }], "test".into(), None, false)).unwrap_err().contains("greater than 0"));
+        assert_eq!(svc.persisted_viewed_account_index(), Some(0));
+        assert_eq!(svc.current_session_summary().unwrap().account_index, 1);
+
+        svc.lock();
+        assert!(rt.block_on(svc.send_bsv_async(valid_addr, 1_000, "")).unwrap_err().contains("Unlock your wallet first"));
+        assert!(rt.block_on(svc.transfer_collectables_async(&[op.clone()], valid_addr, "")).unwrap_err().contains("Unlock your wallet first"));
+        assert!(rt.block_on(svc.burn_collectables_async(&[op.clone()], "")).unwrap_err().contains("Unlock your wallet first"));
+        assert!(rt.block_on(svc.create_brc100_action_async(vec![handcash_engine::SendOutputSpec { locking_script: vec![0x6a], satoshis: 1 }], "test".into(), None, false)).unwrap_err().contains("Unlock your wallet first"));
+        svc.unlock_with_password("TestPass123!").expect("re-unlock vault");
+        assert_eq!(svc.persisted_viewed_account_index(), Some(0));
+        assert_eq!(svc.current_session_summary().unwrap().account_index, 1);
+        let _ = std::fs::remove_dir_all(&tmp_main);
+
+        let tmp_test = std::env::temp_dir().join(format!("hc-pre-send-test-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp_test);
+        let svc_t = AppServices::open_in(tmp_test.clone(), false).expect("open testnet services");
+        let (t0, _) = svc_t.create_vault("alice", "TestPass123!", "test").expect("create testnet vault");
+        let (_trow1, t1) = svc_t.create_vault_account().expect("create testnet sub-account 1");
+        assert_eq!(t1.account_index, 1);
+        let t_key = format!("{VAULT_ACCOUNTS_PREFIX}{}", t0.identity_key);
+        let mut tv: Value = serde_json::from_str(&svc_t.durable.get(&t_key).unwrap()).unwrap();
+        if let Some(arr) = tv.get_mut("accounts").and_then(Value::as_array_mut) {
+            for item in arr.iter_mut() {
+                if item.get("index").and_then(Value::as_u64) == Some(0) {
+                    item.as_object_mut().unwrap().insert(
+                        "holding".into(),
+                        serde_json::json!({ "kind": "elsewhere", "deviceId": "phone-1" }),
+                    );
+                }
+            }
+        }
+        svc_t.durable.set(&t_key, &tv.to_string(), false);
+        svc_t.set_persisted_viewed_account_index(Some(0));
+        let rt_t = svc_t.engine.runtime_handle();
+        assert!(rt_t.block_on(svc_t.send_bsv_async("not-a-valid-recipient", 1_000, "")).unwrap_err().contains("valid BSV address"));
+        assert!(rt_t.block_on(svc_t.transfer_collectables_async(&[op], "$unknownhandle", "")).unwrap_err().contains("not in your contacts yet"));
+        assert_eq!(svc_t.persisted_viewed_account_index(), Some(0));
+        assert_eq!(svc_t.current_session_summary().unwrap().account_index, 1);
+        let _ = std::fs::remove_dir_all(&tmp_test);
     }
 
     #[test]

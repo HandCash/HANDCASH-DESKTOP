@@ -231,6 +231,29 @@ pub fn export_brc38_json(store: &AccountStore, exported_at_ms: i64) -> Result<St
             o_obj.insert("spendable".into(), Value::from(spendable));
             o_obj.insert("change".into(), Value::from(is_change != 0));
             if let Some(dj) = derivation_json.filter(|s| !s.is_empty()) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&dj) {
+                    if let Some(dp) = parsed
+                        .get("derivationPrefix")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        o_obj.insert("derivationPrefix".into(), Value::from(dp));
+                    }
+                    if let Some(ds) = parsed
+                        .get("derivationSuffix")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        o_obj.insert("derivationSuffix".into(), Value::from(ds));
+                    }
+                    if let Some(sik) = parsed
+                        .get("senderIdentityKey")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        o_obj.insert("senderIdentityKey".into(), Value::from(sik));
+                    }
+                }
                 o_obj.insert("customInstructions".into(), Value::from(dj));
             }
             if let Some(sb) = load_blob_b64(script_hash) {
@@ -386,6 +409,27 @@ pub fn export_brc38_from_toolbox(tb: &ToolboxDb, exported_at_ms: i64) -> Result<
                 "change".into(),
                 Value::from(o.get("change").and_then(Value::as_bool).unwrap_or(false)),
             );
+            if let Some(dp) = o
+                .get("derivationPrefix")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("derivationPrefix".into(), Value::from(dp));
+            }
+            if let Some(ds) = o
+                .get("derivationSuffix")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("derivationSuffix".into(), Value::from(ds));
+            }
+            if let Some(sik) = o
+                .get("senderIdentityKey")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("senderIdentityKey".into(), Value::from(sik));
+            }
             if let Some(ci) = o
                 .get("customInstructions")
                 .and_then(Value::as_str)

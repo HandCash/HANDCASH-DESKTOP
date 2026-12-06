@@ -66,9 +66,17 @@ pub fn SendPanel(
     mut toast: Signal<Option<ToastNotice>>,
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
+    let solana_enabled = crate::solana::is_enabled(&services);
     let send_chart = use_aeon_machine::<SendMachine>();
+    let mut solana_asset = use_signal(move || {
+        if accepted_coins == AcceptedCoins::All && solana_enabled && initial_coin == MarketCoin::Sol {
+            Some("sol".to_string())
+        } else {
+            None
+        }
+    });
     let mut ui_draft = use_signal(move || {
-        let start_coin = if accepted_coins == AcceptedCoins::All {
+        let start_coin = if accepted_coins == AcceptedCoins::All && initial_coin != MarketCoin::Sol {
             initial_coin
         } else {
             MarketCoin::Bsv
@@ -187,7 +195,7 @@ pub fn SendPanel(
 
     let eta_text = format!("{} · {}", coin_payment_eta(coin), coin.code());
 
-    let picker_options: Vec<NetworkAssetOption> = if accepted_coins == AcceptedCoins::All {
+    let mut picker_options: Vec<NetworkAssetOption> = if accepted_coins == AcceptedCoins::All {
         MarketCoin::ALL
             .iter()
             .map(|&c| {
@@ -219,6 +227,10 @@ pub fn SendPanel(
             disabled: false,
         }]
     };
+    let session_summary = services.current_session_summary();
+    if accepted_coins == AcceptedCoins::All && solana_enabled {
+        picker_options.extend(crate::solana::network_options(&services, session_summary.as_ref()));
+    }
 
     let desired_dock = match current_state {
         SendState::Editing(SendEditingState::Destination) => DockSpec {
@@ -409,9 +421,14 @@ pub fn SendPanel(
                                 .unwrap_or_else(|e| Err(format!("Send task failed: {e}")));
                             match res {
                                 Ok(txid) => {
+                                    let short_txid = if txid.len() > 16 {
+                                        format!("{}…{}", &txid[..8], &txid[txid.len() - 6..])
+                                    } else {
+                                        txid
+                                    };
                                     toast.set(Some(ToastNotice {
                                         title: "Sent BSV".into(),
-                                        body: Some(format!("txid: {txid}")),
+                                        body: Some(format!("Transaction {short_txid}")),
                                         tone: "success",
                                     }));
                                     dock_spec.set(None);
@@ -444,6 +461,49 @@ pub fn SendPanel(
         });
     }
 
+    let active_solana_asset = if accepted_coins == AcceptedCoins::All && solana_enabled {
+        solana_asset.read().clone()
+    } else {
+        None
+    };
+    if let Some(asset_id) = active_solana_asset {
+        if dock_spec.peek().is_some() {
+            dock_spec.set(None);
+        }
+        return rsx! {
+            div {
+                class: "nav-child-panel send-panel",
+                "data-aeon-scope": "send",
+                "data-chain": asset_id.as_str(),
+                NetworkPicker {
+                    label: "Coin".to_string(),
+                    value: asset_id.clone(),
+                    options: Some(picker_options),
+                    on_change: move |next: String| {
+                        if crate::solana::is_solana_asset_id(&next) {
+                            solana_asset.set(Some(next));
+                        } else {
+                            solana_asset.set(None);
+                            let next_coin = parse_send_coin_from_str(&next);
+                            ui_draft.write().0 = next_coin;
+                            send_chart.send(SendEvent::Reset);
+                        }
+                    },
+                }
+                if let Some(profile) = session_summary.clone() {
+                    crate::ui::solana::SolanaSendBody {
+                        profile,
+                        asset_id: asset_id.clone(),
+                        fiat_code,
+                        fx_rates,
+                        nav_child,
+                        toast,
+                    }
+                }
+            }
+        };
+    }
+
     rsx! {
         div {
             class: "nav-child-panel send-panel",
@@ -457,6 +517,10 @@ pub fn SendPanel(
                     value: coin.as_str().to_string(),
                     options: Some(picker_options),
                     on_change: move |next: String| {
+                        if solana_enabled && crate::solana::is_solana_asset_id(&next) {
+                            solana_asset.set(Some(next));
+                            return;
+                        }
                         let next_coin = parse_send_coin_from_str(&next);
                         if next_coin != ui_draft.peek().0 {
                             ui_draft.write().0 = next_coin;

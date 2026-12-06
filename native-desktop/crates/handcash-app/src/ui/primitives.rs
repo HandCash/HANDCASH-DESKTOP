@@ -450,7 +450,7 @@ pub fn TextOverflowCarousel(
     // On aeon-native, mutating an inline `style` attribute every 50ms invalidates the
     // full CSS selector cache and triggers a full-tree relayout at 20Hz (stalling the
     // UI whenever the status pill shows >6 chars like "Syncing" or "Bridge off").
-    // Stay 0Hz on aeon until compositor-only transforms exist; keep the marquee on Blitz.
+    // Stay 0Hz on aeon until compositor-only transforms exist; keep the marquee on mobile/SSR.
     #[cfg(not(feature = "aeon"))]
     use_future(move || async move {
         loop {

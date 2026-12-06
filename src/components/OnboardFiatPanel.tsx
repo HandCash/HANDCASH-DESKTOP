@@ -1,4 +1,5 @@
 import { Button } from '@aeon-ui/react'
+import { DeferredImage } from './DeferredImage'
 import {
   FIAT_OPTIONS,
   getFiatCurrency,
@@ -49,7 +50,7 @@ export function OnboardFiatPanel({ onDone }: { onDone: () => void }) {
             onClick={() => pick(o.code)}
           >
             <span className="onboard-fiat-flag" aria-hidden>
-              <img className="fiat-flag-img" src={o.flagSrc} alt="" width={22} height={22} draggable={false} />
+              <DeferredImage className="fiat-flag-img" src={o.flagSrc} alt="" width={22} height={22} draggable={false} retainDecoded />
             </span>
             <span className="onboard-fiat-iso">{o.iso}</span>
           </button>

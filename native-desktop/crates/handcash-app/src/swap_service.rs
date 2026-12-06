@@ -49,8 +49,8 @@ pub fn exolix_codes(coin: MarketCoin) -> Option<(&'static str, &'static str)> {
         MarketCoin::Bch => Some(("BCH", "BCH")),
         MarketCoin::Btc => Some(("BTC", "BTC")),
         MarketCoin::Doge => Some(("DOGE", "DOGE")),
-        // Arc is not an Exolix network — direct wallet-to-wallet only.
-        MarketCoin::ArcUsd => None,
+        // Arc and Solana are not Exolix swap networks.
+        MarketCoin::ArcUsd | MarketCoin::Sol => None,
     }
 }
 
@@ -63,6 +63,7 @@ pub const fn direct_claim_cost(coin: MarketCoin) -> u128 {
         MarketCoin::Btc => 5_000,
         MarketCoin::Doge => 200_000,
         MarketCoin::ArcUsd => 100_000,
+        MarketCoin::Sol => 0,
     }
 }
 

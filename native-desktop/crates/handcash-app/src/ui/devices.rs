@@ -12,6 +12,7 @@ use crate::ui::EmptyState;
 use aeon_dioxus::use_aeon_machine;
 use aeon_ui::{button, field, status_banner};
 use dioxus::prelude::*;
+use handcash_machines::async_action::{AsyncActionEvent, AsyncActionMachine, AsyncActionState};
 use handcash_machines::device_backup::{
     DeviceBackupEvent, DeviceBackupMachine, DeviceBackupState,
 };
@@ -48,6 +49,13 @@ pub fn QrScanner(
                 status_banner::Copy {
                     status_banner::Title { "Scan QR from image or paste payload" }
                     status_banner::Body { "{hint} — choose a QR image file, read from clipboard, or paste below." }
+                }
+            }
+            if let Some(err) = scanner.context().error.as_ref() {
+                status_banner::Root { tone: status_banner::StatusTone::Danger, status: Some("error".to_string()),
+                    status_banner::Copy {
+                        status_banner::Body { "{err}" }
+                    }
                 }
             }
             div { class: "actions",
@@ -273,8 +281,19 @@ pub fn GoogleLoginPanel(
     #[props(default)] error: Option<String>,
     on_cancel: EventHandler<()>,
 ) -> Element {
-    let st = stage.unwrap_or_else(|| "ready".to_string());
-    let err_text = error.unwrap_or_default();
+    let oauth_action = use_aeon_machine::<AsyncActionMachine>();
+    let live_code = oauth_action.context().action.clone().filter(|s| s.len() == 9);
+    let effective_code = comparison_code.or(live_code);
+    let effective_error = error.or_else(|| oauth_action.context().error.clone());
+    let st = match stage {
+        Some(s) => s,
+        None => match oauth_action.state() {
+            AsyncActionState::Busy => "comparing".to_string(),
+            AsyncActionState::Failure => "failed".to_string(),
+            _ => "ready".to_string(),
+        },
+    };
+    let err_text = effective_error.unwrap_or_default();
     rsx! {
         div {
             class: "wallet-setup-config",
@@ -285,7 +304,7 @@ pub fn GoogleLoginPanel(
                 "Choose the Google account already registered to this vault. HandCash never asks you to type the email address."
             }
             if st == "comparing" {
-                if let Some(code) = comparison_code {
+                if let Some(code) = effective_code {
                     div { class: "split-backup-shares",
                         h3 { "Compare this code" }
                         p { "data-aeon-part": "comparison-code", "{code}" }
@@ -312,7 +331,22 @@ pub fn GoogleLoginPanel(
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary",
                     onclick: move |_| {
-                        let _ = crate::native_media_auth::launch_google_oauth_recovery();
+                        match crate::native_media_auth::launch_google_oauth_recovery() {
+                            Ok(handle) => {
+                                let code = handle.session.comparison_code.clone();
+                                oauth_action.send(AsyncActionEvent::Start { action: code });
+                                std::thread::Builder::new()
+                                    .name("handcash-oauth-wait".into())
+                                    .spawn(move || {
+                                        let _ = handle.wait_for_callback(std::time::Duration::from_secs(300));
+                                    })
+                                    .ok();
+                            }
+                            Err(err) => {
+                                oauth_action.send(AsyncActionEvent::Start { action: "google-oauth".into() });
+                                oauth_action.send(AsyncActionEvent::Fail { error: err });
+                            }
+                        }
                     },
                     button::Label { "Open Google" }
                 }

@@ -8,7 +8,7 @@
 //! - `historyReplica` (BRC-39 backup / local write-once archive; separate from Refresh)
 //! - `balanceView` (spendable / pending change / displayed totals from localState)
 
-use crate::brc100_native::{pending_permission_diagnostics, PendingPermissionsDiagnostics};
+use crate::brc100_native::{pending_import_reviews, pending_permission_diagnostics, PendingPermissionsDiagnostics};
 use crate::health::{dependency_health_alert, DependencyHealthSnapshot, HealthAlert, ProbeStatus};
 use crate::machines::SettingSubpage;
 use crate::state::{
@@ -180,6 +180,25 @@ pub const FAQ_TOPICS: &[FaqTopic] = &[
             "logs", "error", "unreachable", "broadcast",
         ],
         related_setting: Some(SettingSubpage::WalletHealth),
+    },
+    FaqTopic {
+        id: "migration",
+        title: "Migrating a legacy HandCash wallet (BRC-100)",
+        category: SupportCategory::Brc100Bridge,
+        wallet_layer: "custody / localState / BRC-100",
+        summary: "Legacy migration transfers encrypted shares over the local BRC-100 bridge with explicit user approval, durable account-bound checkpoints, and post-migration backup checks.",
+        body: "HandCash Desktop receives legacy shares over the authenticated local BRC-100 bridge only from allowlisted HandCash origins and only after you explicitly approve the one-time, expiring Packet F import prompt on a held account. Imported sources are sealed to the active account on disk with restart-safe scan and sweep checkpoints. Missing 1Sat items without remittance can be claimed by 64-char txid in Settings → Recover from transaction, and after migrating you should confirm both Custody backup and BRC-39 History backup (Refresh does not back up history).",
+        steps: &[
+            "Verify in Diagnostics that the BRC-100 bridge is Online, the active account is Held here, and no stale permission prompt is blocking the queue.",
+            "Approve the import review prompt when initiated from handcash.io, then open Settings → Import to scan and sweep coins.",
+            "If a 1Sat item arrived without remittance, use Settings → Recover from transaction with its 64-char txid.",
+            "After migration completes, confirm both Custody backup (Settings → Backup) and BRC-39 History backup (Settings → History).",
+        ],
+        keywords: &[
+            "migration", "migrate", "legacy", "import", "xprv", "sweep", "packet f",
+            "brc-100", "brc100", "stuck", "partial", "checkpoint",
+        ],
+        related_setting: Some(SettingSubpage::Import),
     },
 ];
 
@@ -571,6 +590,35 @@ pub fn collect_local_diagnostics(
             },
             faq_topic_id: Some("wallet-health-degraded"),
             setting: Some(SettingSubpage::WalletHealth),
+        });
+    }
+    let pending_imports = pending_import_reviews();
+    if !pending_imports.is_empty() {
+        findings.push(DiagnosticFinding {
+            id: "migration-review-pending",
+            title: format!("{} encrypted import review(s) awaiting approval", pending_imports.len()),
+            detail: "Approve or decline the active import permission prompt to complete or cancel the migration.".into(),
+            tone: DiagnosticTone::Warn,
+            faq_topic_id: Some("migration"),
+            setting: Some(SettingSubpage::Import),
+        });
+    }
+    let active_scope = crate::legacy_import::AccountScope::from_summary(profile);
+    let saved_legacy = crate::legacy_import::list_sources_for_account(services, &active_scope);
+    let unswept_sats: u64 = saved_legacy.iter().map(|s| s.cash_sats()).sum();
+    let unconfirmed_sweeps: usize = saved_legacy
+        .iter()
+        .flat_map(|s| s.checkpoint.signed_sweeps.iter())
+        .filter(|r| !r.broadcast_confirmed)
+        .count();
+    if unswept_sats > 0 || unconfirmed_sweeps > 0 {
+        findings.push(DiagnosticFinding {
+            id: "migration-incomplete",
+            title: format!("Legacy migration has {} unswept sats ({} pending sweep(s))", unswept_sats, unconfirmed_sweeps),
+            detail: "Open Settings → Import to finish scanning/sweeping, then confirm Custody and BRC-39 History backups.".into(),
+            tone: DiagnosticTone::Warn,
+            faq_topic_id: Some("migration"),
+            setting: Some(SettingSubpage::Import),
         });
     }
 

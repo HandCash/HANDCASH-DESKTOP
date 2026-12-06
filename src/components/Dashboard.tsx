@@ -73,6 +73,7 @@ import {
   getNavState,
   isMessagesNavChild,
   openReceiveFlow,
+  openSetting,
   openSwapFlow,
   openSendFlow,
   subscribeEmbeddedAppBrowser,
@@ -286,7 +287,15 @@ export function Dashboard({
       if (current) void refreshSelectedWalletBalance(current).catch(() => { /* Keep the cached paint. */ })
       openFlow()
     } catch (error) {
-      toastError('Send', errorText(error))
+      const msg = errorText(error)
+      const isBackupHostError = /backup host|history backup/i.test(msg)
+      toastError(
+        'Send',
+        msg,
+        isBackupHostError
+          ? { label: 'History backup settings', onClick: () => openSetting('history-backup') }
+          : undefined,
+      )
     } finally {
       setTakingViewed(false)
     }

@@ -1,8 +1,6 @@
 export {
   listSigninDevices,
-  registerSigninEmail,
   removeSigninDevice,
-  removeSigninEmail,
   type SigninDevice,
   requestSigninCode,
   signinErrorText,
@@ -27,5 +25,4 @@ export {
   subscribeDeviceSignin,
   type SigninSnapshot,
 } from './service'
-export { getSigninEmail, setSigninEmail, subscribeSigninEmail } from './store'
 export type { SigninRowFace, SigninRowView } from './view'

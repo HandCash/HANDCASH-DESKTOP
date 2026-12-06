@@ -1,10 +1,9 @@
 // Copyright HandCash. Licensed under the Apache License, Version 2.0.
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 //! Cross-platform desktop entrypoint: the shared `HandCashApp` component
-//! and service tree rendered by aeon-native (Taffy + Parley + Vello, no Blitz/Stylo).
-//! Scripts explicitly select `--no-default-features --features aeon` so Cargo's
-//! legacy Blitz default cannot silently select the renderer. Screen parity remains
-//! a separate verification gate; this entrypoint does not imply parity.
+//! and service tree rendered by aeon-native (Taffy + Parley + Vello).
+//! Scripts explicitly select `--no-default-features --features aeon` for desktop
+//! builds (vs `--features mobile` for Android/iOS).
 
 use dioxus::prelude::VirtualDom;
 use handcash_app::{AppServices, HandCashBootstrapApp, StartupHandle, StartupPhase};
@@ -74,7 +73,7 @@ fn main() {
     dom.provide_root_context(StartupHandle { rx });
 
     let window_icon = aeon_native::AeonWindowIcon::from_png_bytes(include_bytes!(
-        "../../assets/brand/handcash-mark-round.png"
+        "../../assets/brand/handcash-logo-black-green.png"
     ));
 
     aeon_native::run_virtual_dom(

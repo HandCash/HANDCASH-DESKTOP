@@ -125,18 +125,6 @@ export function confirmSigninReceived(loginKeyHex: string, binding: string): Pro
   return signed(loginKeyHex, '/v1/signin/received', { body: { binding } })
 }
 
-export function registerSigninEmail(
-  walletKeyHex: string,
-  requestId: string,
-  code: string,
-): Promise<{ ok: true; email: string }> {
-  return signed(walletKeyHex, '/v1/signin/account', { body: { requestId, code } })
-}
-
-export function removeSigninEmail(walletKeyHex: string): Promise<{ ok: true }> {
-  return signed(walletKeyHex, '/v1/signin/account', { method: 'DELETE' })
-}
-
 export function reportSigninPresence(
   walletKeyHex: string,
   deviceId: string,

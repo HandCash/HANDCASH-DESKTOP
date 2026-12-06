@@ -18,7 +18,7 @@ use crate::state::{
 use crate::ui::artwork::ArtworkImage;
 use crate::ui::primitives::LoadingSpinner;
 use crate::ui::EmptyState;
-use aeon_dioxus::use_aeon_machine_with;
+use aeon_dioxus::{use_aeon_machine, use_aeon_machine_with};
 use aeon_ui::button;
 use dioxus::prelude::*;
 use handcash_machines::pairing_code::{
@@ -232,7 +232,7 @@ pub fn HistoryIconCluster(
                     }
                 } else if is_item {
                     if let Some(src) = item_image {
-                        ArtworkImage { src, width: 32, height: 32 }
+                        ArtworkImage { src, class: Some("history-item-thumb".into()), width: 34, height: 34 }
                     } else if is_token {
                         span { class: "history-item-thumb-icon", aria_hidden: true,
                             if let Some(ref sym) = token_badge {
@@ -524,7 +524,8 @@ pub fn ActivityFeed(
 ) -> Element {
     let local_filters_open = use_signal(|| false);
     let local_filters = use_signal(PaymentFilters::default);
-    let mut loading_more = use_signal(|| false);
+    let load_more_chart = use_aeon_machine::<handcash_machines::async_action::AsyncActionMachine>();
+    let is_loading_more = matches!(load_more_chart.state(), handcash_machines::async_action::AsyncActionState::Busy);
     let services_ctx = try_use_context::<std::sync::Arc<AppServices>>();
     let mut filters_open = filters_open_ext.unwrap_or(local_filters_open);
     let mut filters = filters_ext.unwrap_or(local_filters);
@@ -675,17 +676,17 @@ pub fn ActivityFeed(
                             button {
                                 r#type: "button",
                                 class: "history-view-all",
-                                disabled: *loading_more.read(),
+                                disabled: is_loading_more,
                                 onclick: move |_| {
-                                    if *loading_more.peek() { return; }
-                                    loading_more.set(true);
+                                    if matches!(load_more_chart.state(), handcash_machines::async_action::AsyncActionState::Busy) { return; }
+                                    load_more_chart.send(handcash_machines::async_action::AsyncActionEvent::Start { action: "load-more".into() });
                                     let svc = svc_more.clone();
                                     spawn(async move {
                                         let _ = tokio::task::spawn_blocking(move || svc.load_more_activity()).await;
-                                        loading_more.set(false);
+                                        load_more_chart.send(handcash_machines::async_action::AsyncActionEvent::Succeed);
                                     });
                                 },
-                                if *loading_more.read() {
+                                if is_loading_more {
                                     "Loading older activity…"
                                 } else {
                                     "Load older activity ({snap.activity.len()} of {snap.activity_total})"
@@ -1156,7 +1157,7 @@ pub fn PaymentDetailsPanel(
                                             div { class: "history-icon-wrap",
                                                 div { class: "history-icon",
                                                     if let Some(src) = img {
-                                                        ArtworkImage { src, width: 28, height: 28 }
+                                                        ArtworkImage { src, class: Some("history-item-thumb".into()), width: 34, height: 34 }
                                                     } else {
                                                         span { class: "history-item-thumb-icon", aria_hidden: true,
                                                             CollectablesIcon { size: 16 }

@@ -84,6 +84,11 @@ if (useDioxusNative) {
     cwd: crate,
     env: { ...process.env, CARGO_TARGET_DIR: cargoTargetDir },
   })
+  console.log(`==> cargo build ${cargoProfileArgs.join(' ')} -p handcash-webview --bin handcash-webview (embedded webview helper)`)
+  run('cargo', ['build', ...cargoProfileArgs, '-p', 'handcash-webview', '--bin', 'handcash-webview'], {
+    cwd: crate,
+    env: { ...process.env, CARGO_TARGET_DIR: cargoTargetDir },
+  })
 } else {
   console.log(`==> cargo build ${cargoProfileArgs.join(' ')} (native-desktop)`)
   run('cargo', ['build', ...cargoProfileArgs], {
@@ -110,9 +115,18 @@ fs.mkdirSync(outDir, { recursive: true })
 copyFile(binSrc, path.join(outDir, binName))
 if (target !== 'win') fs.chmodSync(path.join(outDir, binName), 0o755)
 
+if (useDioxusNative) {
+  const webviewBinName = target === 'win' ? 'handcash-webview.exe' : 'handcash-webview'
+  const webviewBinSrc = path.join(cargoTargetDir, cargoProfile, webviewBinName)
+  if (fs.existsSync(webviewBinSrc)) {
+    copyFile(webviewBinSrc, path.join(outDir, webviewBinName))
+    if (target !== 'win') fs.chmodSync(path.join(outDir, webviewBinName), 0o755)
+  }
+}
+
 if (target === 'linux') {
-  const iconPng = path.join(root, 'public/brand/handcash-mark-round.png')
-  const iconSvg = path.join(root, 'public/brand/handcash-mark-round.svg')
+  const iconPng = path.join(root, 'public/brand/handcash-logo-black-green.png')
+  const iconSvg = path.join(root, 'public/brand/handcash-logo-black-green.svg')
   if (fs.existsSync(iconPng)) copyFile(iconPng, path.join(outDir, 'handcash.png'))
   if (fs.existsSync(iconSvg)) copyFile(iconSvg, path.join(outDir, 'handcash.svg'))
 }

@@ -35,6 +35,79 @@ fn parse_ts_ms(val: Option<&Value>, fallback: i64) -> i64 {
     crate::parse_timestamp_ms(val).unwrap_or(fallback)
 }
 
+/// Build a UTXO's `derivation_json` from a BRC-38 / Toolbox output row, preserving
+/// `customInstructions` and merging/synthesizing top-level BRC-29 `derivationPrefix`,
+/// `derivationSuffix`, and `senderIdentityKey` fields when present.
+pub fn extract_output_derivation_json(row: &Value) -> Option<String> {
+    let custom = row
+        .get("customInstructions")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let prefix = row
+        .get("derivationPrefix")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let suffix = row
+        .get("derivationSuffix")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sender = row
+        .get("senderIdentityKey")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match (custom, prefix, suffix) {
+        (Some(ci), Some(p), Some(s)) => {
+            if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(ci) {
+                let has_prefix = map
+                    .get("derivationPrefix")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|v| !v.is_empty());
+                let has_suffix = map
+                    .get("derivationSuffix")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|v| !v.is_empty());
+                if !has_prefix {
+                    map.insert("derivationPrefix".into(), Value::String(p.to_string()));
+                }
+                if !has_suffix {
+                    map.insert("derivationSuffix".into(), Value::String(s.to_string()));
+                }
+                if let Some(sik) = sender {
+                    let has_sender = map
+                        .get("senderIdentityKey")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|v| !v.is_empty());
+                    if !has_sender {
+                        map.insert("senderIdentityKey".into(), Value::String(sik.to_string()));
+                    }
+                }
+                return Some(Value::Object(map).to_string());
+            }
+            Some(ci.to_string())
+        }
+        (Some(ci), _, _) => Some(ci.to_string()),
+        (None, Some(p), Some(s)) => {
+            let mut map = serde_json::Map::new();
+            map.insert("type".into(), Value::String("brc29".into()));
+            map.insert("derivationPrefix".into(), Value::String(p.to_string()));
+            map.insert("derivationSuffix".into(), Value::String(s.to_string()));
+            if let Some(sik) = sender {
+                map.insert("senderIdentityKey".into(), Value::String(sik.to_string()));
+            }
+            Some(Value::Object(map).to_string())
+        }
+        _ => None,
+    }
+}
+
 struct ProvenMeta {
     height: Option<i64>,
     merkle_root: Option<String>,
@@ -360,10 +433,7 @@ pub fn import_brc38_json(
                     h
                 });
 
-                let derivation_json = row
-                    .get("customInstructions")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
+                let derivation_json = extract_output_derivation_json(row);
                 let output_id = row.get("outputId").and_then(|v| v.as_i64()).unwrap_or(idx as i64);
 
                 tx.execute(
@@ -373,6 +443,10 @@ pub fn import_brc38_json(
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                      ON CONFLICT(outpoint) DO UPDATE SET
                         state = CASE WHEN utxos.state = 'spent' THEN 'spent' ELSE excluded.state END,
+                        derivation_json = CASE
+                            WHEN utxos.derivation_json IS NULL OR TRIM(utxos.derivation_json) = '' THEN excluded.derivation_json
+                            ELSE utxos.derivation_json
+                        END,
                         spent_by_txid = COALESCE(utxos.spent_by_txid, excluded.spent_by_txid),
                         updated_at_ms = excluded.updated_at_ms",
                     params![
@@ -529,6 +603,68 @@ mod tests {
         // 2026-01-15T12:34:56.789Z = 1768480496789 ms; 2026-01-15T14:34:56+02:00 = 1768480496000 ms
         assert_eq!(page.rows[0].sort_ts_ms, 1_768_480_496_789);
         assert_eq!(page.rows[1].sort_ts_ms, 1_768_480_496_000);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn import_preserves_brc29_derivation_columns_and_backfills_existing_unkeyed_utxo() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hc-brc38-deriv-{nanos}.sqlite3"));
+        let store = AccountStore::open(&path, 2).unwrap();
+
+        let txid = "dd".repeat(32);
+        let unkeyed_doc = serde_json::json!({
+            "brc": 38,
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [
+                    { "transactionId": 1, "txid": txid, "status": "completed", "isOutgoing": true, "satoshis": -100, "description": "Prev" }
+                ],
+                "outputs": [
+                    { "outputId": 1, "transactionId": 1, "vout": 1, "satoshis": 12000, "basketId": 1, "spendable": true, "change": true }
+                ]
+            }
+        });
+        import_brc38_json(&store, &unkeyed_doc.to_string(), 1_000).unwrap();
+        assert!(store.has_unkeyed_funding_utxos().unwrap());
+
+        // Re-importing with top-level BRC-29 derivationPrefix/derivationSuffix (no customInstructions)
+        // must synthesize derivation_json and backfill the previously-unkeyed UTXO.
+        let keyed_doc = serde_json::json!({
+            "brc": 38,
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [
+                    { "transactionId": 1, "txid": txid, "status": "completed", "isOutgoing": true, "satoshis": -100, "description": "Prev" }
+                ],
+                "outputs": [
+                    {
+                        "outputId": 1,
+                        "transactionId": 1,
+                        "vout": 1,
+                        "satoshis": 12000,
+                        "basketId": 1,
+                        "spendable": true,
+                        "change": true,
+                        "derivationPrefix": "cHJl",
+                        "derivationSuffix": "c3Vm",
+                        "senderIdentityKey": "02" .repeat(33)
+                    }
+                ]
+            }
+        });
+        import_brc38_json(&store, &keyed_doc.to_string(), 2_000).unwrap();
+        assert!(!store.has_unkeyed_funding_utxos().unwrap());
+        let utxos = store.list_spendable_funding_utxos().unwrap();
+        assert_eq!(utxos.len(), 1);
+        let dj: Value = serde_json::from_str(utxos[0].derivation_json.as_deref().unwrap()).unwrap();
+        assert_eq!(dj["derivationPrefix"].as_str(), Some("cHJl"));
+        assert_eq!(dj["derivationSuffix"].as_str(), Some("c3Vm"));
+        assert_eq!(dj["senderIdentityKey"].as_str(), Some("02".repeat(33).as_str()));
+
         let _ = std::fs::remove_file(&path);
     }
 }

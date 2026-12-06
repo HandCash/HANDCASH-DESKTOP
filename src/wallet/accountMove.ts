@@ -115,9 +115,12 @@ export type MoveResult =
   | { kind: 'failed'; failure: MoveFailure; message: string }
 
 const FAILURE_COPY: Record<MoveFailure, string> = {
-  'host-unreachable': 'HandCash could not reach your backup host to move this wallet. Check the connection and try again.',
-  'host-unsupported': 'Your backup host cannot record which device holds a wallet, so it cannot move.',
-  'channel-unreachable': 'HandCash could not ask your other device for this wallet. Check the connection and try again.',
+  'host-unreachable':
+    'HandCash could not reach your backup host to move this wallet. Check your connection or Settings → History backup and try again.',
+  'host-unsupported':
+    'Your backup host cannot record which device holds a wallet, so it cannot move. Update your backup host in Settings → History backup.',
+  'channel-unreachable':
+    'HandCash could not ask your other device for this wallet. Check the connection and try again.',
   'take-unavailable': 'HandCash could not move this wallet here. Check the connection and try again.',
   'kept-changing': 'Another device kept taking this wallet. Try again.',
 }

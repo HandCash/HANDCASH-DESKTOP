@@ -9,8 +9,11 @@
 
 use crate::icons::{CloseIcon, CollectablesIcon, FireIcon, ListingIcon, PayIcon, SendIcon};
 use crate::ui::primitives::{DeferredImage, LoadingSpinner};
+use aeon_dioxus::{use_aeon_machine, use_aeon_machine_with};
 use aeon_ui::{button, field};
 use dioxus::prelude::*;
+use handcash_machines::bnt_holdings::{BntHoldingsEvent, BntHoldingsInput, BntHoldingsMachine};
+use handcash_machines::model_viewer::{ModelViewerEvent, ModelViewerMachine, ModelViewerState};
 
 /// 1:1 port of `src/components/FungibleTokenFace.tsx`.
 #[component]
@@ -74,23 +77,61 @@ pub fn DeferredModelViewer(
     alt: String,
     #[props(default)] on_open_external: Option<EventHandler<String>>,
 ) -> Element {
+    let viewer = use_aeon_machine::<ModelViewerMachine>();
+    let decoded = crate::native_media_auth::decode_glb_data_uri(&src)
+        .map(|bytes| crate::native_media_auth::render_glb_wireframe_svg(&bytes, &alt));
+    let has_valid_glb = matches!(&decoded, Some(Ok(_)));
+    let err_msg = match &decoded {
+        Some(Err(e)) => Some(e.clone()),
+        None => Some("Interactive 3D preview requires inline GLB data or opening externally.".to_string()),
+        Some(Ok(_)) => None,
+    };
+    if matches!(viewer.state(), ModelViewerState::Loading) {
+        if has_valid_glb {
+            viewer.send(ModelViewerEvent::Ready);
+        } else if let Some(error) = err_msg.clone() {
+            viewer.send(ModelViewerEvent::Fail { error });
+        }
+    }
     let open_src = src.clone();
-    let preview_svg = crate::native_media_auth::render_model_wireframe_svg(&alt);
     rsx! {
         div {
             class: "collectable-model-viewer",
             "data-aeon-scope": "model-viewer",
             "data-aeon-state": "ready",
-            div { class: "collectable-model-preview", dangerous_inner_html: "{preview_svg}" }
-            div { class: "collectable-model-fallback", role: "status",
-                strong { "{alt}" }
-                span { "3D orthographic preview" }
-                if let Some(cb) = on_open_external {
-                    button::Root {
-                        variant: button::ButtonVariant::Ghost,
-                        class: "btn btn-ghost",
-                        onclick: move |_| cb.call(open_src.clone()),
-                        button::Label { "Open externally" }
+            if let Some(Ok((summary, preview_svg))) = decoded {
+                div { class: "collectable-model-preview", dangerous_inner_html: "{preview_svg}" }
+                div { class: "collectable-model-fallback", role: "status",
+                    strong { "{alt}" }
+                    span { "glTF v{summary.version} · {summary.mesh_count} meshes · {summary.vertex_count} vertices" }
+                    if let Some(cb) = on_open_external {
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            onclick: move |_| cb.call(open_src.clone()),
+                            button::Label { "Open externally" }
+                        }
+                    }
+                }
+            } else {
+                div { class: "collectable-model-fallback", role: "alert",
+                    strong { "3D preview unavailable" }
+                    span { "{viewer.context().error.clone().or_else(|| err_msg.clone()).unwrap_or_default()}" }
+                    div { class: "actions",
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            onclick: move |_| viewer.send(ModelViewerEvent::Retry),
+                            button::Label { "Try again" }
+                        }
+                        if let Some(cb) = on_open_external {
+                            button::Root {
+                                variant: button::ButtonVariant::Ghost,
+                                class: "btn btn-ghost",
+                                onclick: move |_| cb.call(open_src.clone()),
+                                button::Label { "Open externally" }
+                            }
+                        }
                     }
                 }
             }
@@ -344,11 +385,13 @@ pub fn BntShelf(
     #[props(default = "grid".to_string())] view: String,
     #[props(default)] error: Option<String>,
 ) -> Element {
-    let mut composing = use_signal(|| Option::<String>::None);
+    let holdings_chart = use_aeon_machine_with::<BntHoldingsMachine>(BntHoldingsInput {
+        key: "bnt-shelf".to_string(),
+    });
     let mut recipient = use_signal(String::new);
     let mut amount = use_signal(String::new);
-    let open_asset = composing
-        .read()
+    let composing_id = holdings_chart.context().composing.clone();
+    let open_asset = composing_id
         .as_deref()
         .and_then(|id| assets.iter().find(|a| a.asset_id == id).cloned());
     if error.is_none() && open_asset.is_none() && assets.is_empty() {
@@ -371,8 +414,8 @@ pub fn BntShelf(
                     TokenShelf {
                         assets,
                         view,
-                        composing_id: composing.read().clone(),
-                        on_open: move |id| composing.set(Some(id)),
+                        composing_id: composing_id.clone(),
+                        on_open: move |id| holdings_chart.send(BntHoldingsEvent::Open { asset_id: id }),
                     }
                 }
             }
@@ -405,7 +448,7 @@ pub fn BntShelf(
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
-                            onclick: move |_| composing.set(None),
+                            onclick: move |_| holdings_chart.send(BntHoldingsEvent::Close),
                             button::Label { "Cancel" }
                         }
                         button::Root {

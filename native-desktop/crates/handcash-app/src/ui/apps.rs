@@ -598,7 +598,7 @@ pub fn AppDetailsPanel(
                 "open-app" => {
                     if let Err(e) = open_external_url(&orig_act) {
                         toast.set(Some(ToastNotice {
-                            title: "Open app".into(),
+                            title: "Couldn’t open app".into(),
                             body: Some(e),
                             tone: "error",
                         }));
@@ -697,7 +697,7 @@ pub fn AppDetailsPanel(
                         onclick: move |_| {
                             if let Err(e) = open_external_url(&launch_origin) {
                                 toast.set(Some(ToastNotice {
-                                    title: "Open app".into(),
+                                    title: "Couldn’t open app".into(),
                                     body: Some(e),
                                     tone: "error",
                                 }));
@@ -974,8 +974,8 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                     onclick: move |_| {
                                         if copy_to_clipboard(&env_copy).is_ok() {
                                             toast.set(Some(ToastNotice {
-                                                title: "Copied".into(),
-                                                body: Some("Developer key config copied.".into()),
+                                                title: "Copied developer key config".into(),
+                                                body: None,
                                                 tone: "success",
                                             }));
                                         }
@@ -1027,8 +1027,8 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                 onclick: move |_| {
                                                     if copy_to_clipboard(&pk_copy).is_ok() {
                                                         toast.set(Some(ToastNotice {
-                                                            title: "Copied".into(),
-                                                            body: Some("Public key copied.".into()),
+                                                            title: "Copied public key".into(),
+                                                            body: None,
                                                             tone: "success",
                                                         }));
                                                     }

@@ -3,8 +3,8 @@
 
 use crate::HandCashChart;
 
-/// All 61 manifest IDs from `src/machines/machineManifest.ts`.
-pub const TS_MANIFEST_IDS: [&str; 61] = [
+/// All 56 manifest IDs from `src/machines/machineManifest.ts`.
+pub const TS_MANIFEST_IDS: [&str; 56] = [
     "settingsPreferences",
     "actionLifecycle",
     "asyncAction",
@@ -28,7 +28,6 @@ pub const TS_MANIFEST_IDS: [&str; 61] = [
     "historyRecovery",
     "modelViewer",
     "permissionDecision",
-    "qrReveal",
     "qrScanner",
     "update",
     "walletAccountMenu",
@@ -55,14 +54,10 @@ pub const TS_MANIFEST_IDS: [&str; 61] = [
     "txLifecycle",
     "walletCoordinator",
     "accountMove",
-    "relaySignin",
     "pairingCode",
-    "onboardEmail",
     "call",
     "callView",
     "grantExpiry",
-    "entryMesh",
-    "recordingPlayer",
     "fiatCurrencyMenu",
     "importWriteGrant",
     "iptAcceptRequest",
@@ -84,7 +79,7 @@ const fn entry<M: HandCashChart>() -> ChartEntry {
 }
 
 /// All statecharts migrated into `handcash-machines` so far.
-/// Every wave appends here until all 61 entries of [`TS_MANIFEST_IDS`] are present.
+/// Every wave appends here until all 56 entries of [`TS_MANIFEST_IDS`] are present.
 pub fn migrated_charts() -> Vec<ChartEntry> {
     vec![
         // Wave 1 (15 / 15)
@@ -117,12 +112,8 @@ pub fn migrated_charts() -> Vec<ChartEntry> {
         entry::<crate::device_backup::DeviceBackupMachine>(),
         entry::<crate::wallet_job::WalletJobMachine>(),
         entry::<crate::model_viewer::ModelViewerMachine>(),
-        // Wave 3 (11 / 11)
-        entry::<crate::entry_mesh::EntryMeshMachine>(),
-        entry::<crate::onboard_email::OnboardEmailMachine>(),
-        entry::<crate::relay_signin::RelaySigninMachine>(),
+        // Wave 3 (7 / 7)
         entry::<crate::pairing_code::PairingCodeMachine>(),
-        entry::<crate::qr_reveal::QrRevealMachine>(),
         entry::<crate::qr_scanner::QrScannerMachine>(),
         entry::<crate::permission_decision::PermissionDecisionMachine>(),
         entry::<crate::grant_expiry::GrantExpiryMachine>(),
@@ -140,7 +131,6 @@ pub fn migrated_charts() -> Vec<ChartEntry> {
         entry::<crate::chart_apps::ChartAppsMachine>(),
         entry::<crate::call::CallMachine>(),
         entry::<crate::call_view::CallViewMachine>(),
-        entry::<crate::recording_player::RecordingPlayerMachine>(),
         // Wave 5 (11 / 11)
         entry::<crate::offer::OfferMachine>(),
         entry::<crate::market_purchase::MarketPurchaseMachine>(),
@@ -162,13 +152,13 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn ts_manifest_has_61_unique_ids() {
+    fn ts_manifest_has_56_unique_ids() {
         let unique: BTreeSet<&str> = TS_MANIFEST_IDS.iter().copied().collect();
-        assert_eq!(unique.len(), 61);
+        assert_eq!(unique.len(), 56);
     }
 
     #[test]
-    fn every_migrated_chart_matches_ts_manifest_and_all_61_are_present() {
+    fn every_migrated_chart_matches_ts_manifest_and_all_56_are_present() {
         let allowed: BTreeSet<&str> = TS_MANIFEST_IDS.iter().copied().collect();
         let mut seen = BTreeSet::new();
         for chart in migrated_charts() {
@@ -188,7 +178,7 @@ mod tests {
         assert_eq!(
             seen,
             allowed,
-            "all 61 TS statecharts must be registered in handcash-machines"
+            "all 56 TS statecharts must be registered in handcash-machines"
         );
     }
 

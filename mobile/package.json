@@ -4,7 +4,7 @@
   "private": true,
   "description": "HandCash Mobile — Capacitor shell over @handcash/wallet-ui (Desktop src).",
   "type": "module",
-  "license": "Open BSV License",
+  "license": "Apache-2.0",
   "dependencies": {
     "@bsv/sdk": "^2.8.1",
     "@bsv/verifast": "^0.3.6",

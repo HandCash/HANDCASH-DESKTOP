@@ -616,8 +616,8 @@ pub fn FriendDetailsPanel(
                     aria_label: "Copy wallet key",
                     onclick: move |_| match copy_to_clipboard(&key_copy) {
                         Ok(()) => toast.set(Some(ToastNotice {
-                            title: "Copied".into(),
-                            body: Some("Wallet key copied.".into()),
+                            title: "Copied wallet key".into(),
+                            body: None,
                             tone: "success",
                         })),
                         Err(e) => toast.set(Some(ToastNotice {
@@ -755,7 +755,15 @@ pub fn MessagesPanel(
                 if let Some(ref friend) = active_friend {
                     {
                         let fid_send = friend.id.clone();
+                        let fid_attach = friend.id.clone();
                         let fik_pay = friend.identity_key.clone();
+                        let fik_call = friend.identity_key.clone();
+                        let fik_send = friend.identity_key.clone();
+                        let fik_attach = friend.identity_key.clone();
+                        let fik_cmd = friend.identity_key.clone();
+                        let flabel_call = friend.label.clone();
+                        let svc_call = Arc::clone(&services);
+                        let svc_attach = Arc::clone(&services);
                         let peer_prof = services.peer_identity_for(&chain, &friend.identity_key);
                         let img_url = peer_prof.as_ref().and_then(|p| p.image_data_url.clone());
                         let cur_sec = *thread_section.read();
@@ -764,6 +772,14 @@ pub fn MessagesPanel(
                                 friend: friend.clone(),
                                 image_url: img_url.clone(),
                                 on_pay: move |_| nav_child.set(Some(NavChild::Send(Some(fik_pay.clone())))),
+                                on_call: move |_| {
+                                    let _ = crate::p2p_chat_calls::start_outgoing_call(&fik_call, &flabel_call);
+                                    crate::p2p_chat_calls::dispatch_call_signal(
+                                        Arc::clone(&svc_call),
+                                        fik_call.clone(),
+                                        "offer",
+                                    );
+                                },
                             }
                             crate::ui::messages::ChatThreadTabs {
                                 section: cur_sec,
@@ -778,15 +794,49 @@ pub fn MessagesPanel(
                             crate::ui::messages::ChatComposer {
                                 draft: draft.read().clone(),
                                 peer_label: friend.label.clone(),
-                                can_attach: false,
+                                can_attach: true,
                                 on_draft_change: move |next| draft.set(next),
+                                on_attach: move |_| {
+                                    match crate::p2p_chat_calls::pick_chat_attachment() {
+                                        Ok(Some(att)) => {
+                                            let summary = format!("[file: {} ({} B)]", att.filename, att.size_bytes);
+                                            if let Ok(_) = svc_attach.send_chat_message(&fid_attach, &summary) {
+                                                let next = *msg_rev.read() + 1;
+                                                msg_rev.set(next);
+                                            }
+                                            crate::p2p_chat_calls::dispatch_peer_chat_envelope(
+                                                Arc::clone(&svc_attach),
+                                                fik_attach.clone(),
+                                                summary,
+                                                Some(att),
+                                            );
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => toast.set(Some(ToastNotice {
+                                            title: "Attachment failed".into(),
+                                            body: Some(err),
+                                            tone: "error",
+                                        })),
+                                    }
+                                },
                                 on_submit: move |_| {
                                     let text = draft.read().clone();
                                     if text.trim().is_empty() {
                                         return;
                                     }
+                                    if let Some(crate::p2p_chat_calls::ChatSlashCommand::Pay { .. } | crate::p2p_chat_calls::ChatSlashCommand::Tip { .. }) =
+                                        crate::p2p_chat_calls::parse_chat_command(&text)
+                                    {
+                                        nav_child.set(Some(NavChild::Send(Some(fik_cmd.clone()))));
+                                    }
                                     match svc_send.send_chat_message(&fid_send, &text) {
                                         Ok(_) => {
+                                            crate::p2p_chat_calls::dispatch_peer_chat_envelope(
+                                                Arc::clone(&svc_send),
+                                                fik_send.clone(),
+                                                text,
+                                                None,
+                                            );
                                             draft.set(String::new());
                                             let next = *msg_rev.read() + 1;
                                             msg_rev.set(next);

@@ -27,9 +27,9 @@ xattr -cr /Applications/HandCash.app
 codesign --force --deep --sign - /Applications/HandCash.app
 ```
 
-## Licensing assumption
+## License
 
-This BETA is shared with a small group of testers. It uses BSV Association code under the Open BSV License, which BSVA is moving to Apache 2.0 ([ts-stack 4760b26d](https://github.com/bsv-blockchain/ts-stack/commit/4760b26d)). The other-coin features (Litecoin, Bitcoin, Bitcoin Cash, Dogecoin, swaps) assume that move. No public release until we run on BSVA's Apache 2.0 npm packages; see [`docs/bsva-apache-relicense.md`](docs/bsva-apache-relicense.md).
+HandCash Desktop is licensed under the [Apache License, Version 2.0](LICENSE). Third-party dependencies and vendored upstream components (including the legacy Toolbox snapshot in `packages/wallet-engine/`) retain their own licenses and notices; see [`docs/bsva-apache-relicense.md`](docs/bsva-apache-relicense.md) and [`packages/wallet-engine/THIRD_PARTY_NOTICES.md`](packages/wallet-engine/THIRD_PARTY_NOTICES.md).
 
 ## What you get
 

@@ -677,6 +677,7 @@ pub fn WalletAccountMenu(
                                                                 svc_switch.spawn_fetch_viewed_account_cloud_snapshot(idx, false);
                                                             } else {
                                                                 svc_switch.set_persisted_viewed_account_index(None);
+                                                                svc_switch.spawn_recompose_if_empty(false);
                                                             }
                                                             menu_chart.send(WalletAccountMenuEvent::View {
                                                                 account_index: if held_here { None } else { Some(idx) },
@@ -832,7 +833,28 @@ pub fn TickerCoinSelector(
     mut open_menu: Signal<Option<&'static str>>,
 ) -> Element {
     let open = *open_menu.read() == Some("coin");
-    let current = *active_coin.read();
+    let services = try_use_context::<Arc<AppServices>>();
+    let solana_enabled = services
+        .as_ref()
+        .is_some_and(|svc| crate::solana::is_enabled(svc));
+    let visible_coins = crate::solana::visible_market_coins(solana_enabled);
+    let raw_current = *active_coin.read();
+    let current = if raw_current == MarketCoin::Sol && !solana_enabled {
+        MarketCoin::Bsv
+    } else {
+        raw_current
+    };
+    let sol_lamports = if solana_enabled {
+        services
+            .as_ref()
+            .and_then(|svc| {
+                let summary = svc.current_session_summary()?;
+                crate::solana::read_cached_store(svc, &summary).map(|s| s.lamports_u64())
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let bsv_text = format_bsv(bsv_sats);
     let bsv_amount = bsv_text.trim_end_matches(" BSV").to_string();
     let trigger_aria = format!("Choose coin ({})", current.code());
@@ -878,14 +900,16 @@ pub fn TickerCoinSelector(
                     aria_label: "Choose coin",
                     header { class: "wallet-account-heading",
                         div { strong { "Choose coin" } }
-                        span { class: "wallet-account-count", "{MarketCoin::ALL.len()}" }
+                        span { class: "wallet-account-count", "{visible_coins.len()}" }
                     }
                     ul { class: "wallet-account-list", role: "listbox", aria_label: "Coins",
-                        for coin in MarketCoin::ALL {
+                        for coin in visible_coins {
                             {
                                 let selected = coin == current;
                                 let amt_str = if coin == MarketCoin::Bsv {
                                     bsv_amount.clone()
+                                } else if coin == MarketCoin::Sol {
+                                    crate::state::format_coin(sol_lamports, coin.decimals())
                                 } else {
                                     let units = held.units(coin).unwrap_or(0);
                                     crate::state::format_coin(units, coin.decimals())
@@ -893,7 +917,11 @@ pub fn TickerCoinSelector(
                                 let fiat_str = if coin == MarketCoin::Bsv {
                                     bsv_fiat_label.clone()
                                 } else {
-                                    let units = held.units(coin).unwrap_or(0);
+                                    let units = if coin == MarketCoin::Sol {
+                                        sol_lamports
+                                    } else {
+                                        held.units(coin).unwrap_or(0)
+                                    };
                                     if units > 0 {
                                         fx_rates
                                             .format_coin_fiat(coin, units, fiat_code)

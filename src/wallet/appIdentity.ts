@@ -176,6 +176,8 @@ function titleCaseLabel(label: string): string {
 const HANDCASH_NAMED_HOSTS = new Set([
   'handcash.io',
   'www.handcash.io',
+  'app.handcash.io',
+  'iae-app.handcash.io',
   'market.handcash.io',
   'preprod-market.handcash.io',
   'market-v2.handcash.io',

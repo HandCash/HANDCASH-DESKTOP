@@ -2,6 +2,7 @@ import { useState, useSyncExternalStore } from 'react'
 import { Button } from '@aeon-ui/react'
 import { Switch } from '@aeon-ui/ui'
 import { useLab } from '../../hooks/useLab'
+import { errorText } from '../../wallet/errorText'
 import { LAB_FEATURES, setLabEnabled, type LabFeature } from '../../wallet/labs'
 import {
   DEFAULT_SOLANA_RPC_URL,
@@ -32,7 +33,7 @@ function SolanaRpcSetting() {
       playWalletSound('soft')
       toastSuccess('Solana RPC saved', 'Balances and sends will use this direct endpoint.')
     } catch (err) {
-      toastError('Solana RPC', err instanceof Error ? err.message : String(err))
+      toastError('Couldn’t save Solana RPC', errorText(err))
     }
   }
 

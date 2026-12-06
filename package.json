@@ -4,7 +4,7 @@
   "description": "Official HandCash Desktop wallet (BETA) — self-custodial BRC-100, based on BSVA open standards",
   "type": "module",
   "author": "HandCash BRC100",
-  "license": "Open BSV License",
+  "license": "Apache-2.0",
   "homepage": "https://handcash.io",
   "scripts": {
     "triage": "node scripts/triage-logs.mjs",

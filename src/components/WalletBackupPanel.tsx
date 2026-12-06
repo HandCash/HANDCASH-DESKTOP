@@ -26,6 +26,7 @@ import { openSetting } from '../wallet/navStore'
 import { toastError, toastSuccess } from '../wallet/toast'
 import { useAsyncAction } from '../hooks/useAsyncAction'
 import { AsyncActionPrompt } from './AsyncActionPrompt'
+import { ConfirmPasswordGate } from './ConfirmPasswordGate'
 import { KeySliceList, type SliceHandoffMethod } from './KeySliceList'
 import { SettingsFeatureAbout } from './SettingsFeatureAbout'
 
@@ -238,29 +239,21 @@ export function WalletBackupPanel() {
       </Tabs.Root>
 
       {!revealed ? (
-        <div className="confirm-password-gate" data-aeon-scope="reveal-recovery">
-          <div className="confirm-password-copy">
-            <h3 className="confirm-password-title">Show recovery material</h3>
-            <p className="confirm-password-lede">
-              The wallet is unlocked; no password is needed to show backups.
-            </p>
-          </div>
-          <div className="actions" data-aeon-part="reveal-actions" data-aeon-state={backup.stateAttr}>
-            <Button.Root variant="solid"
-              className="btn btn-primary"
-              disabled={backup.busy}
-              onClick={() => void revealRecovery()}
-            >
-              <Button.Label>{backup.running('reveal')
-                ? 'Opening…'
-                : kind === 'split'
-                  ? 'Show slices'
-                  : kind === 'phrase'
-                    ? 'Show phrase'
-                    : 'Show key'}</Button.Label>
-            </Button.Root>
-          </div>
-        </div>
+        <ConfirmPasswordGate
+          id="wallet-backup-password"
+          title="Confirm it’s you"
+          lede="Re-authenticate before showing recovery material."
+          actionLabel={
+            backup.running('reveal')
+              ? 'Opening…'
+              : kind === 'split'
+                ? 'Show slices'
+                : kind === 'phrase'
+                  ? 'Show phrase'
+                  : 'Show key'
+          }
+          onVerified={() => revealRecovery()}
+        />
       ) : null}
 
       {backup.error && !revealed ? (

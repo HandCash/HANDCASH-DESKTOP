@@ -21,7 +21,6 @@ import { deviceBackupMachine } from './deviceBackupMachine'
 import { historyRecoveryMachine } from './historyRecoveryMachine'
 import { modelViewerMachine } from './modelViewerMachine'
 import { permissionDecisionMachine } from './permissionDecisionMachine'
-import { qrRevealMachine } from './qrRevealMachine'
 import { qrScannerMachine } from './qrScannerMachine'
 import { updateMachine } from './updateMachine'
 import { walletAccountMenuMachine } from './walletAccountMenuMachine'
@@ -49,13 +48,9 @@ import { txLifecycleMachine } from '../wallet/txLifecycleMachine'
 import { walletCoordinatorMachine } from '../wallet/walletCoordinatorMachine'
 import { accountMoveMachine } from '../wallet/accountMoveMachine'
 import { pairingCodeMachine } from './pairingCodeMachine'
-import { relaySigninMachine } from './relaySigninMachine'
-import { onboardEmailMachine } from './onboardEmailMachine'
 import { callMachine } from './callMachine'
 import { callViewMachine } from './callViewMachine'
 import { grantExpiryMachine } from './grantExpiryMachine'
-import { entryMeshMachine } from './entryMeshMachine'
-import { recordingPlayerMachine } from './recordingPlayerMachine'
 import { fiatCurrencyMenuMachine } from './fiatCurrencyMenuMachine'
 import { importWriteGrantMachine } from './importWriteGrantMachine'
 import { iptAcceptRequestMachine } from './iptAcceptRequestMachine'
@@ -88,7 +83,6 @@ export const machineManifest = Object.freeze({
   historyRecovery: historyRecoveryMachine,
   modelViewer: modelViewerMachine,
   permissionDecision: permissionDecisionMachine,
-  qrReveal: qrRevealMachine,
   qrScanner: qrScannerMachine,
   update: updateMachine,
   walletAccountMenu: walletAccountMenuMachine,
@@ -115,14 +109,10 @@ export const machineManifest = Object.freeze({
   txLifecycle: txLifecycleMachine,
   walletCoordinator: walletCoordinatorMachine,
   accountMove: accountMoveMachine,
-  relaySignin: relaySigninMachine,
   pairingCode: pairingCodeMachine,
-  onboardEmail: onboardEmailMachine,
   call: callMachine,
   callView: callViewMachine,
   grantExpiry: grantExpiryMachine,
-  entryMesh: entryMeshMachine,
-  recordingPlayer: recordingPlayerMachine,
   fiatCurrencyMenu: fiatCurrencyMenuMachine,
   importWriteGrant: importWriteGrantMachine,
   iptAcceptRequest: iptAcceptRequestMachine,

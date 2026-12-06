@@ -2,10 +2,10 @@
 //! Rust Aeon UI adherence ratchet mirroring `src/machines/aeonAdherence.test.ts`.
 //!
 //! Enforces:
-//! 1. All 61 TypeScript statecharts in `src/machines/machineManifest.ts` exist in `handcash-machines`.
+//! 1. All 56 TypeScript statecharts in `src/machines/machineManifest.ts` exist in `handcash-machines`.
 //! 2. Per-file `use_signal(` ceilings across `handcash-app/src/ui/*.rs` never grow (only ratchet down).
 //! 3. Migrated UI panels bind directly to `aeon_dioxus::use_aeon_machine` / `handcash_machines`.
-//! 4. `StatechartsPanel` SSR renders the live 61-chart catalog.
+//! 4. `StatechartsPanel` SSR renders the live 56-chart catalog.
 
 use dioxus::prelude::*;
 use std::path::Path;
@@ -25,7 +25,7 @@ const UI_USE_SIGNAL_CEILINGS: &[(&str, usize)] = &[
     ("permissions.rs", 5), // wired to PermissionDecisionMachine
     ("send.rs", 4), // ratcheted down 7 -> 4 via SendMachine
     ("activity.rs", 3), // ratcheted down 4 -> 3 via PairingCodeMachine
-    ("collectables_extra.rs", 3),
+    ("collectables_extra.rs", 2), // ratcheted down 3 -> 2 via ModelViewerMachine + BntHoldingsMachine
     ("side.rs", 2), // ratcheted down 3 -> 2 via TickerMachine
     ("devices.rs", 2), // ratcheted down 5 -> 2 via DeviceBackupMachine + QrScannerMachine
     ("chrome.rs", 1), // ratcheted down 3 -> 1 via WalletAccountMenuMachine
@@ -40,18 +40,19 @@ fn ui_dir() -> std::path::PathBuf {
 }
 
 fn count_use_signals(src: &str) -> usize {
-    src.matches("use_signal(").count()
+    let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+    prod.matches("use_signal(").count()
 }
 
 #[test]
-fn all_61_ts_statecharts_are_present_in_handcash_machines() {
+fn all_56_ts_statecharts_are_present_in_handcash_machines() {
     let migrated = handcash_machines::manifest::migrated_charts();
     assert_eq!(
         migrated.len(),
         handcash_machines::manifest::TS_MANIFEST_IDS.len(),
-        "handcash-machines must cover all 61 TS statecharts"
+        "handcash-machines must cover all 56 TS statecharts"
     );
-    assert_eq!(migrated.len(), 61);
+    assert_eq!(migrated.len(), 56);
 }
 
 #[test]
@@ -241,10 +242,49 @@ fn migrated_panels_bind_to_handcash_machines_and_aeon_dioxus() {
         platform_src.contains("use_aeon_machine::<UpdateMachine>()"),
         "ui/platform_extras.rs must drive UpdatePrompt from UpdateMachine"
     );
+    assert!(
+        platform_src.contains("use_aeon_machine::<CallMachine>()"),
+        "ui/platform_extras.rs must drive CallDock from CallMachine"
+    );
+    assert!(
+        platform_src.contains("use_aeon_machine::<CallViewMachine>()"),
+        "ui/platform_extras.rs must drive CallDock view layout from CallViewMachine"
+    );
+
+    let collectables_extra_src = std::fs::read_to_string(dir.join("collectables_extra.rs"))
+        .expect("read collectables_extra.rs");
+    assert!(
+        collectables_extra_src.contains("use_aeon_machine::<ModelViewerMachine>()"),
+        "ui/collectables_extra.rs must drive DeferredModelViewer from ModelViewerMachine"
+    );
+    assert!(
+        collectables_extra_src.contains("use_aeon_machine_with::<BntHoldingsMachine>"),
+        "ui/collectables_extra.rs must drive BntShelf from BntHoldingsMachine"
+    );
+
+    let app_browser_src =
+        std::fs::read_to_string(dir.join("app_browser.rs")).expect("read app_browser.rs");
+    assert!(
+        app_browser_src.contains("use_aeon_machine::<AppBrowserMachine>()"),
+        "ui/app_browser.rs must drive AppBrowserPanel from AppBrowserMachine"
+    );
+    assert!(
+        app_browser_src.contains("use_aeon_machine_with::<AppBrowserPageMachine>"),
+        "ui/app_browser.rs must drive AppBrowserPanel page state from AppBrowserPageMachine"
+    );
+
+    assert!(
+        import_src.contains("use_aeon_machine_with::<ImportItemBrowserMachine>"),
+        "ui/import.rs must drive ImportItemBrowser from ImportItemBrowserMachine"
+    );
+    assert!(
+        devices_src.contains("use_aeon_machine::<AsyncActionMachine>()"),
+        "ui/devices.rs must drive GoogleLoginPanel from AsyncActionMachine"
+    );
 }
 
 #[test]
-fn statecharts_panel_ssr_renders_all_62_migrated_charts() {
+fn statecharts_panel_ssr_renders_all_56_migrated_charts() {
     fn host() -> Element {
         let profile = crate::state::SessionSummary {
             handle: "alice".to_string(),
@@ -266,7 +306,7 @@ fn statecharts_panel_ssr_renders_all_62_migrated_charts() {
     let mut dom = VirtualDom::new(host);
     dom.rebuild_in_place();
     let html = dioxus_ssr::render(&dom);
-    assert!(html.contains("61 / 61"), "expected 61 / 61 badge in StatechartsPanel HTML");
+    assert!(html.contains("56 / 56"), "expected 56 / 56 badge in StatechartsPanel HTML");
     for id in handcash_machines::manifest::TS_MANIFEST_IDS {
         assert!(
             html.contains(id),

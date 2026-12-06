@@ -23,10 +23,11 @@ function toastCopy(
   sideloadManual: boolean,
   productName: string,
 ): ToastCopy | null {
+  const productWithVersion = version ? `${productName} ${version}` : productName
   if (phase === 'ready') {
     return {
       title: 'Update ready',
-      body: `${productName} ${version ?? ''} is ready to install.`,
+      body: `${productWithVersion} is ready to install.`,
       action: 'restart',
       dismissable: true,
       sticky: true,
@@ -36,8 +37,8 @@ function toastCopy(
     return {
       title: sideloadManual ? 'Opening installer…' : 'Downloading update…',
       body: sideloadManual
-        ? `${productName} ${version ?? ''} — follow the download prompt to install.`
-        : `${version ?? 'Update'} — ${percent ?? 0}%`,
+        ? `${productWithVersion} — follow the download prompt to install.`
+        : `${version || 'Update'} — ${percent ?? 0}%`,
       action: null,
       dismissable: false,
       sticky: true,
@@ -49,7 +50,7 @@ function toastCopy(
         title: 'Update available',
         body:
           error ??
-          `${productName} ${version ?? ''} is ready. Download and install the new build.`,
+          `${productWithVersion} is ready. Download and install the new build.`,
         action: 'download',
         dismissable: true,
         sticky: true,
@@ -57,7 +58,7 @@ function toastCopy(
     }
     return {
       title: 'Update available',
-      body: `${productName} ${version ?? ''} is available.`,
+      body: `${productWithVersion} is available.`,
       action: 'download',
       dismissable: true,
       sticky: true,

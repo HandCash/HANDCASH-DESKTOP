@@ -21,6 +21,7 @@ pub mod platform_extras;
 pub mod primitives;
 pub mod send;
 pub mod side;
+pub mod solana;
 pub mod support;
 pub mod swaps;
 
@@ -170,6 +171,10 @@ pub fn HandCashApp() -> Element {
                         })
                         .await;
                     let _ = rx.borrow_and_update();
+                    if crate::legacy_import::consume_pending_import_navigation() {
+                        nav_section.set(NavSection::Settings);
+                        nav_child.set(Some(NavChild::Setting(crate::machines::SettingSubpage::Import)));
+                    }
                     let svc_bg = Arc::clone(&svc);
                     let Ok(next) = svc
                         .engine
@@ -521,6 +526,12 @@ pub fn HandCashApp() -> Element {
 
                 {
                     let live_call = crate::p2p_chat_calls::current_call_snapshot();
+                    let call_peer_accept = live_call.peer_id.clone();
+                    let call_peer_decline = live_call.peer_id.clone();
+                    let call_peer_hangup = live_call.peer_id.clone();
+                    let svc_accept = Arc::clone(&services);
+                    let svc_decline = Arc::clone(&services);
+                    let svc_hangup = Arc::clone(&services);
                     let elapsed = if live_call.state == "active" && live_call.started_at_ms > 0 {
                         crate::state::now_ms().saturating_sub(live_call.started_at_ms) as u64
                     } else {
@@ -547,11 +558,20 @@ pub fn HandCashApp() -> Element {
                             muted: live_call.muted,
                             camera_on: live_call.camera_on,
                             encrypted: live_call.encrypted,
-                            on_accept: move |_| { let _ = crate::p2p_chat_calls::accept_live_call(); },
-                            on_decline: move |_| { let _ = crate::p2p_chat_calls::dismiss_live_call(); },
+                            on_accept: move |_| {
+                                let _ = crate::p2p_chat_calls::accept_live_call();
+                                crate::p2p_chat_calls::dispatch_call_signal(Arc::clone(&svc_accept), call_peer_accept.clone(), "answer");
+                            },
+                            on_decline: move |_| {
+                                let _ = crate::p2p_chat_calls::dismiss_live_call();
+                                crate::p2p_chat_calls::dispatch_call_signal(Arc::clone(&svc_decline), call_peer_decline.clone(), "decline");
+                            },
                             on_toggle_mute: move |_| { let _ = crate::p2p_chat_calls::toggle_call_mute(); },
                             on_toggle_camera: move |_| { let _ = crate::p2p_chat_calls::toggle_call_camera(); },
-                            on_hang_up: move |_| { let _ = crate::p2p_chat_calls::hang_up_live_call(); },
+                            on_hang_up: move |_| {
+                                let _ = crate::p2p_chat_calls::hang_up_live_call();
+                                crate::p2p_chat_calls::dispatch_call_signal(Arc::clone(&svc_hangup), call_peer_hangup.clone(), "hangup");
+                            },
                             on_dismiss: move |_| { let _ = crate::p2p_chat_calls::dismiss_live_call(); },
                         }
                         platform_extras::ScreenshotToast { copied_version: shot_ver }

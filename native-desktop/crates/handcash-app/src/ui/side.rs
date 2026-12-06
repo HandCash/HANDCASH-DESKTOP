@@ -39,6 +39,10 @@ fn coin_about_copy(coin: MarketCoin) -> (&'static str, &'static str) {
             "What is USDC?",
             "USD Coin (Arc) is a digital dollar token redeemable 1:1 for US dollars.",
         ),
+        MarketCoin::Sol => (
+            "What is Solana?",
+            "Solana is a high-throughput blockchain for native SOL and SPL tokens, accessed directly via JSON-RPC.",
+        ),
     }
 }
 
@@ -95,6 +99,12 @@ fn coin_demo_stats(
             "0.0%",
             true,
             "M 0,36 L 40,36 L 80,36 L 120,36 L 160,36 L 200,36 L 240,36 L 280,36",
+        ),
+        (MarketCoin::Sol, _) => (
+            180.00,
+            "+4.2%",
+            true,
+            "M 0,54 L 40,48 L 80,44 L 120,38 L 160,30 L 200,26 L 240,18 L 280,14",
         ),
     }
 }
@@ -221,6 +231,22 @@ pub fn TickerCoinSelectorPanel(
     fx_rates: FxRates,
     on_pick: EventHandler<MarketCoin>,
 ) -> Element {
+    let services = try_use_context::<std::sync::Arc<crate::state::AppServices>>();
+    let solana_enabled = services
+        .as_ref()
+        .is_some_and(|svc| crate::solana::is_enabled(svc));
+    let visible_coins = crate::solana::visible_market_coins(solana_enabled);
+    let sol_lamports = if solana_enabled {
+        services
+            .as_ref()
+            .and_then(|svc| {
+                let summary = svc.current_session_summary()?;
+                crate::solana::read_cached_store(svc, &summary).map(|s| s.lamports_u64())
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let bsv_text = format_bsv(bsv_sats);
     let bsv_amount = bsv_text.trim_end_matches(" BSV").to_string();
     let bsv_fiat_held = fx_rates
@@ -236,13 +262,18 @@ pub fn TickerCoinSelectorPanel(
                 "data-aeon-part": "list",
                 role: "listbox",
                 aria_label: "Choose coin",
-                for coin in MarketCoin::ALL {
+                for coin in visible_coins {
                     {
                         let selected = coin == current_coin;
                         let held_desc = if coin == MarketCoin::Bsv {
                             format!("{} {} · {}", bsv_amount, coin.code(), bsv_fiat_held)
                         } else {
-                            match held.units(coin).filter(|u| *u > 0) {
+                            let units_opt = if coin == MarketCoin::Sol {
+                                (sol_lamports > 0).then_some(sol_lamports)
+                            } else {
+                                held.units(coin).filter(|u| *u > 0)
+                            };
+                            match units_opt {
                                 Some(u) => {
                                     let amt = format_coin_short(u, coin.decimals());
                                     if let Some(fiat) = fx_rates.format_coin_fiat(coin, u, fiat_code) {
@@ -307,12 +338,22 @@ pub fn WhatIsBsvPanel(
     });
     let mut chart_range = use_signal(|| "24h");
 
+    let services_side = try_use_context::<std::sync::Arc<crate::state::AppServices>>();
+    let solana_enabled = services_side
+        .as_ref()
+        .is_some_and(|svc| crate::solana::is_enabled(svc));
+    let visible_coins = crate::solana::visible_market_coins(solana_enabled);
     let multi_coin = accepted_coins == AcceptedCoins::All;
     let is_about = *about_open.read();
     let is_choosing = multi_coin && matches!(ticker.state(), TickerState::Choosing);
     let cur_range = *chart_range.read();
     let current_coin = if multi_coin {
-        *active_coin.read()
+        let c = *active_coin.read();
+        if c == MarketCoin::Sol && !solana_enabled {
+            MarketCoin::Bsv
+        } else {
+            c
+        }
     } else {
         MarketCoin::Bsv
     };
@@ -455,7 +496,7 @@ pub fn WhatIsBsvPanel(
                     }
                     if multi_coin {
                         div { class: "bsv-carousel-dots", "data-aeon-part": "dots",
-                            for coin in MarketCoin::ALL {
+                            for coin in visible_coins.clone() {
                                 button {
                                     key: "{coin.as_str()}",
                                     r#type: "button",
@@ -566,7 +607,7 @@ pub fn WhatIsBsvPanel(
                     }
                     if multi_coin {
                         div { class: "bsv-carousel-dots", "data-aeon-part": "dots",
-                            for coin in MarketCoin::ALL {
+                            for coin in visible_coins {
                                 button {
                                     key: "{coin.as_str()}",
                                     r#type: "button",

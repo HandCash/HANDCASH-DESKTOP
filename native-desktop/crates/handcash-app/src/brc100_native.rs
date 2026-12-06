@@ -4,13 +4,21 @@
 //! Answers BRC-100 requests on `:3321` / `:2121` directly using `KeyDeriver` and
 //! `WalletEngine` with zero WebView round-trips.
 
-use crate::state::{AppServices, APP_VERSION};
+use crate::state::{AppServices, LabFeature, APP_VERSION};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use handcash_primitives::encoding::encode_hex;
 use handcash_primitives::keys::{reserved_key_refusal, Counterparty};
 use handcash_shell::bridge_protocol::BridgeReply;
+use hkdf::Hkdf;
+use ring::agreement::{self, EphemeralPrivateKey, UnparsedPublicKey, ECDH_P256};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
+use sha2::Sha256;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub fn install_direct_handler(services: &Arc<AppServices>) {
     let svc = Arc::clone(services);
@@ -33,14 +41,14 @@ pub fn brc100_version() -> String {
     }
 }
 
-fn json_reply(status: u16, value: Value) -> BridgeReply {
+pub(crate) fn json_reply(status: u16, value: Value) -> BridgeReply {
     BridgeReply {
         status,
         body: value.to_string(),
     }
 }
 
-fn err_reply(status: u16, code: &str, message: &str) -> BridgeReply {
+pub(crate) fn err_reply(status: u16, code: &str, message: &str) -> BridgeReply {
     json_reply(
         status,
         json!({
@@ -92,6 +100,9 @@ pub fn handle_brc100_request(
     body_str: &str,
 ) -> BridgeReply {
     let endpoint = path.split('?').next().unwrap_or(path).trim_matches('/');
+    if let Some(solana_action) = endpoint.strip_prefix("solana-wallet-standard/") {
+        return crate::solana_bridge::handle_request(services, solana_action, headers, body_str);
+    }
     if matches!(endpoint, "getVersion" | "getNetwork" | "getHeight" | "getHeaderForHeight" | "health") {
         return dispatch_brc100_request(services, http_method, path, headers, body_str);
     }
@@ -131,6 +142,13 @@ pub fn handle_brc100_request(
     if !connected {
         let outcome = request_consent(services, &origin, "waitForAuthentication", &body_val, false);
         if !outcome.approved {
+            services.record_wallet_event(
+                &owner,
+                Some(&origin),
+                "connect-deny",
+                &format!("Denied {}", app_display_name(&origin)),
+                None,
+            );
             return err_reply(403, "PERMISSION_DENIED", "Connection was not approved.");
         }
         // Never persist or grant a late approval onto a different account/session.
@@ -163,6 +181,13 @@ pub fn handle_brc100_request(
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(session_grant_key);
         }
+        services.record_wallet_event(
+            &owner,
+            Some(&origin),
+            "connect",
+            &format!("Connected {}", app_display_name(&origin)),
+            None,
+        );
     }
     if let Some(refusal_reply) = pre_dispatch_refusal(services, &owner, &origin, endpoint, &body_val) {
         return refusal_reply;
@@ -172,9 +197,18 @@ pub fn handle_brc100_request(
             .as_ref()
             .and_then(|a| a.accept_incoming_funds)
             .unwrap_or(true);
-    if sensitive_method(endpoint) && !auto_accept_receive {
+    // completeHandCashImport owns its own Packet F review (decrypt-first, TTL-bounded,
+    // wallet-authored prompt, ImportWriteGrantMachine) inside complete_handcash_import.
+    if sensitive_method(endpoint) && !auto_accept_receive && endpoint != "completeHandCashImport" {
         let outcome = request_consent(services, &origin, endpoint, &body_val, true);
         if !outcome.approved {
+            services.record_wallet_event(
+                &owner,
+                Some(&origin),
+                "deny",
+                &action_activity_note(endpoint, &body_val),
+                None,
+            );
             return err_reply(403, "PERMISSION_DENIED", "Action was not approved.");
         }
     }
@@ -186,7 +220,20 @@ pub fn handle_brc100_request(
     }) {
         return err_reply(403, "SESSION_CHANGED", "Wallet session changed during approval.");
     }
-    dispatch_brc100_request(services, http_method, path, headers, body_str)
+    let reply = dispatch_brc100_request(services, http_method, path, headers, body_str);
+    if reply.status == 200
+        && sensitive_method(endpoint)
+        && !records_own_activity_on_success(endpoint, &body_val)
+    {
+        services.record_wallet_event(
+            &owner,
+            Some(&origin),
+            endpoint,
+            &action_activity_note(endpoint, &body_val),
+            None,
+        );
+    }
+    reply
 }
 
 /// Normalize an origin URL or bare host to a lowercase host[:port] key (1:1 with `normalizeAppHost`).
@@ -240,7 +287,7 @@ fn grant_expiry_ms(duration: &str, now_ms: i64) -> Option<i64> {
 }
 
 /// 1:1 with `resolveBridgeCaller` in `src/wallet/bridgeOrigin.ts`.
-fn request_origin(headers: &HashMap<String, String>) -> Option<String> {
+pub(crate) fn request_origin(headers: &HashMap<String, String>) -> Option<String> {
     let header = |name: &str| {
         headers
             .iter()
@@ -288,12 +335,92 @@ fn request_origin(headers: &HashMap<String, String>) -> Option<String> {
 }
 
 fn sensitive_method(method: &str) -> bool {
-    // Only explicitly connected reads are silent. New methods fail closed.
+    // Only explicitly connected reads and migration handshakes are silent. New methods fail closed.
+    // Note: completeHandCashImport is intentionally sensitive and requires explicit user consent.
     !matches!(method, "waitForAuthentication" | "getPublicKey" | "getBalance"
         | "listActions" | "listBntAssets" | "listCountersignedAssets" | "verifyHmac" | "verifySignature" | "listCertificates"
         | "discoverByIdentityKey" | "discoverByAttributes"
         | "verifyMarketListingProvenance" | "getMarketListingStatus"
-        | "markMarketListingPublished" | "markMarketListingPublishFailed")
+        | "markMarketListingPublished" | "markMarketListingPublishFailed"
+        | "getLegacyAddress" | "listMigrationTxids" | "openKeyRecovery" | "beginHandCashImport")
+}
+
+/// True when the endpoint's own handler records a richer tx/item/BNT/market Activity row on 200.
+fn records_own_activity_on_success(endpoint: &str, body: &Value) -> bool {
+    match endpoint {
+        "createAction" => body
+            .get("options")
+            .and_then(|o| o.get("signAndProcess"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        "signAction"
+        | "internalizeAction"
+        | "issueBntAsset"
+        | "issueCountersignedAsset"
+        | "mintBntAsset"
+        | "transferBntAsset"
+        | "transferCountersignedAsset"
+        | "retireCountersignedAsset"
+        | "createMarketListingAdvert"
+        | "purchaseMarketListing" => true,
+        _ => false,
+    }
+}
+
+/// Secret-free human summary for an authorized or denied BRC-100 action in Activity.
+fn action_activity_note(method: &str, body: &Value) -> String {
+    let desc = body
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let proto_name = body
+        .get("protocolID")
+        .and_then(Value::as_array)
+        .and_then(|a| a.get(1))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let basket = body
+        .get("basket")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match method {
+        "createAction" => desc.unwrap_or("Create transaction").to_string(),
+        "signAction" => desc.unwrap_or("Sign transaction").to_string(),
+        "abortAction" => "Abort transaction".to_string(),
+        "internalizeAction" => desc.unwrap_or("Accept incoming funds").to_string(),
+        "createSignature" => match proto_name {
+            Some(p) => format!("Sign data ({p})"),
+            None => "Sign data".to_string(),
+        },
+        "createHmac" => match proto_name {
+            Some(p) => format!("Create HMAC ({p})"),
+            None => "Create HMAC".to_string(),
+        },
+        "encrypt" => match proto_name {
+            Some(p) => format!("Encrypt data ({p})"),
+            None => "Encrypt data".to_string(),
+        },
+        "decrypt" => match proto_name {
+            Some(p) => format!("Decrypt data ({p})"),
+            None => "Decrypt data".to_string(),
+        },
+        "acquireCertificate" => "Acquire certificate".to_string(),
+        "proveCertificate" => "Prove certificate".to_string(),
+        "relinquishCertificate" => "Release certificate".to_string(),
+        "revealCounterpartyKeyLinkage" | "revealSpecificKeyLinkage" => "Reveal key linkage".to_string(),
+        "listOutputs" => match basket {
+            Some("1sat") => "View collectables".to_string(),
+            Some("tokens") | Some("bnt") => "View tokens".to_string(),
+            _ => "View outputs".to_string(),
+        },
+        "relinquishOutput" => "Release output".to_string(),
+        "createMarketPurchaseIntent" => "Sign purchase intent".to_string(),
+        "completeHandCashImport" => "Import encrypted HandCash legacy keys".to_string(),
+        _ => desc.map(ToString::to_string).unwrap_or_else(|| format!("Approved {method}")),
+    }
 }
 
 /// Refusals that must fail immediately before prompting the user for action consent.
@@ -388,6 +515,23 @@ fn pre_dispatch_refusal(
                 return Some(reply);
             }
         }
+        "getLegacyAddress"
+        | "refreshLegacyAddress"
+        | "listMigrationTxids"
+        | "openKeyRecovery"
+        | "beginHandCashImport"
+        | "completeHandCashImport" => {
+            if !is_migration_origin(services, origin) {
+                return Some(migration_origin_denied_reply(origin));
+            }
+            if endpoint == "refreshLegacyAddress" {
+                return Some(err_reply(
+                    403,
+                    "MIGRATION_PENDING_REVIEW_UNAVAILABLE",
+                    "Refreshing the wallet from an app is no longer available. Use Refresh in HandCash, or migrate with the reviewed key import.",
+                ));
+            }
+        }
         _ => {}
     }
     None
@@ -400,13 +544,13 @@ fn connection_grants() -> &'static std::sync::Mutex<std::collections::HashSet<St
 
 /// Immediately clear any in-memory session grant for `origin` when disconnected.
 pub fn revoke_session_grant(origin: &str) {
-    let needle = format!(":{} ", normalize_origin_host(origin));
-    let suffix = format!(":{}", normalize_origin_host(origin));
-    let _ = needle;
+    let host = normalize_origin_host(origin);
+    let suffix = format!(":{host}");
     connection_grants()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|k| !k.ends_with(&suffix));
+    revoke_pending_handcash_imports(Some(&host));
 }
 
 fn dispatch_brc100_request(
@@ -1376,8 +1520,21 @@ fn dispatch_brc100_request(
                 if let Some(entry) = pending.get_mut(reference) {
                     entry.signed = true;
                 }
+                let txid = encode_hex(&handcash_primitives::encoding::sha256(reference.as_bytes()));
+                let note = if description.trim().is_empty() {
+                    "Sign transaction"
+                } else {
+                    description.as_str()
+                };
+                services.record_wallet_event(
+                    &summary,
+                    origin.as_deref(),
+                    "signAction",
+                    note,
+                    Some(&txid),
+                );
                 return json_reply(200, json!({
-                    "txid": encode_hex(&handcash_primitives::encoding::sha256(reference.as_bytes())),
+                    "txid": txid,
                 }));
             }
             match execute_brc100_outputs(
@@ -1447,6 +1604,49 @@ fn dispatch_brc100_request(
         "markMarketListingPublished" => crate::market_native::mark_market_listing_published(&body),
         "markMarketListingPublishFailed" => crate::market_native::mark_market_listing_publish_failed(&body),
         "purchaseMarketListing" => crate::market_native::purchase_market_listing(services, &summary, &deriver, &body),
+        "getLegacyAddress" => json_reply(
+            200,
+            json!({
+                "address": summary.address,
+                "identityKey": summary.identity_key,
+                "handle": summary.handle,
+                "chain": summary.chain,
+            }),
+        ),
+        "refreshLegacyAddress" => err_reply(
+            403,
+            "MIGRATION_PENDING_REVIEW_UNAVAILABLE",
+            "Refreshing the wallet from an app is no longer available. Use Refresh in HandCash, or migrate with the reviewed key import.",
+        ),
+        "listMigrationTxids" => {
+            let txids = read_migration_txids(services, &summary);
+            json_reply(200, json!({ "txids": txids }))
+        }
+        "openKeyRecovery" => {
+            let hints = parse_recovery_hints(body.get("hints"));
+            let has_valid_hints = hints.is_some();
+            if let Some(h) = hints {
+                crate::legacy_import::remember_recovery_hints(h);
+            }
+            crate::legacy_import::request_import_kind(crate::ui::import::ImportSourceKind::HandCash);
+            services.notify_snapshot_changed();
+            json_reply(
+                200,
+                json!({
+                    "opened": true,
+                    "kind": "handcash",
+                    "hints": if has_valid_hints { "accepted" } else { "none" },
+                }),
+            )
+        }
+        "beginHandCashImport" => {
+            let origin = request_origin(headers).unwrap_or_default();
+            begin_handcash_import(&origin, &summary)
+        }
+        "completeHandCashImport" => {
+            let origin = request_origin(headers).unwrap_or_default();
+            complete_handcash_import(services, &origin, &summary, &body)
+        }
         other => err_reply(
             404,
             "UNKNOWN_METHOD",
@@ -1890,9 +2090,9 @@ pub fn subscribe_permissions() -> tokio::sync::watch::Receiver<u64> {
 }
 
 #[derive(Clone, Debug)]
-struct ConsentOutcome {
-    approved: bool,
-    grant_duration: Option<String>,
+pub(crate) struct ConsentOutcome {
+    pub(crate) approved: bool,
+    pub(crate) grant_duration: Option<String>,
 }
 
 struct QueuedPrompt {
@@ -2009,6 +2209,41 @@ pub fn enqueue_demo_permission(modal: PendingPermissionModal) {
     pump_permission_queue_locked(&mut state);
 }
 
+/// Withdraw any active or queued action prompt for `method` (optionally scoped to `host`).
+/// Wakes waiting threads immediately with `approved: false` and advances the queue.
+pub fn withdraw_action_prompts(host: Option<&str>, method: &str) {
+    let target_host = host.map(normalize_origin_host);
+    let matches = |q: &QueuedPrompt| -> bool {
+        if !q.is_action { return false; }
+        if let Some(ref h) = target_host {
+            if q.origin_host != *h { return false; }
+        }
+        matches!(&q.modal, PendingPermissionModal::Action(v) if v.method == method)
+    };
+    let mut state = permission_queue().lock().unwrap_or_else(|e| e.into_inner());
+    let denied = ConsentOutcome { approved: false, grant_duration: None };
+    let mut changed = false;
+    if state.current.as_ref().is_some_and(matches) {
+        if let Some(cur) = state.current.take() {
+            for tx in cur.waiters { let _ = tx.send(denied.clone()); }
+            changed = true;
+        }
+    }
+    let mut kept = std::collections::VecDeque::with_capacity(state.queue.len());
+    while let Some(item) = state.queue.pop_front() {
+        if matches(&item) {
+            for tx in item.waiters { let _ = tx.send(denied.clone()); }
+            changed = true;
+        } else {
+            kept.push_back(item);
+        }
+    }
+    state.queue = kept;
+    if changed {
+        pump_permission_queue_locked(&mut state);
+    }
+}
+
 pub fn cancel_all_pending_permissions() {
     let mut state = permission_queue().lock().unwrap_or_else(|e| e.into_inner());
     let denied = ConsentOutcome { approved: false, grant_duration: None };
@@ -2049,14 +2284,23 @@ fn build_prompt_view(
     use crate::ui::permissions::PendingPromptView;
     let app_name = app_display_name(origin);
     if !action {
+        let is_solana = method == "solana:connect";
         return PendingPromptView {
             id,
             kind: "connect".into(),
             origin: origin.into(),
             app_name: app_name.clone(),
             method: method.into(),
-            title: format!("Connect to {app_name}"),
-            summary: format!("{app_name} wants to connect to this wallet."),
+            title: if is_solana {
+                format!("Connect Solana wallet to {app_name}")
+            } else {
+                format!("Connect to {app_name}")
+            },
+            summary: if is_solana {
+                format!("{app_name} wants to view your Solana address and request signatures.")
+            } else {
+                format!("{app_name} wants to connect to this wallet.")
+            },
             details: vec![],
             grant_duration: "month".into(),
             amount_primary: None,
@@ -2139,6 +2383,7 @@ fn build_prompt_view(
         "retireCountersignedAsset" => "Retire IPT asset".into(),
         "createMarketListingAdvert" => "List collectable".into(),
         "createMarketPurchaseIntent" => "Sign purchase intent".into(),
+        "completeHandCashImport" => "Import encrypted HandCash legacy keys".into(),
         "purchaseMarketListing" => {
             let name = body
                 .get("listing")
@@ -2162,6 +2407,9 @@ fn build_prompt_view(
         "proveCertificate" => "Prove certificate".into(),
         "relinquishCertificate" => "Release certificate".into(),
         "revealCounterpartyKeyLinkage" | "revealSpecificKeyLinkage" => "Reveal key linkage".into(),
+        "solana:signMessage" => "Sign Solana message".into(),
+        "solana:signTransaction" => "Sign Solana transaction".into(),
+        "solana:signAndSendTransaction" => "Sign and send Solana transaction".into(),
         _ => format!("Approve {method}"),
     };
     let summary = desc
@@ -2243,13 +2491,24 @@ fn build_prompt_view(
     }
 }
 
-fn request_consent(
+pub(crate) fn request_consent(
     services: &AppServices,
     origin: &str,
     method: &str,
     body: &Value,
     action: bool,
 ) -> ConsentOutcome {
+    request_consent_bounded(services, origin, method, body, action, std::time::Duration::from_secs(120)).0
+}
+
+pub(crate) fn request_consent_bounded(
+    services: &AppServices,
+    origin: &str,
+    method: &str,
+    body: &Value,
+    action: bool,
+    timeout: std::time::Duration,
+) -> (ConsentOutcome, bool) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let origin_host = normalize_origin_host(origin);
@@ -2314,17 +2573,625 @@ fn request_consent(
         services.brc100.set_prompt_open(true);
         crate::platform::focus_app_window();
     }
-    let outcome = rx
-        .recv_timeout(std::time::Duration::from_secs(120))
-        .unwrap_or(ConsentOutcome {
-            approved: false,
-            grant_duration: None,
-        });
+    let (outcome, timed_out) = match rx.recv_timeout(timeout) {
+        Ok(o) => (o, false),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (
+            ConsentOutcome { approved: false, grant_duration: None },
+            true,
+        ),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => (
+            ConsentOutcome { approved: false, grant_duration: None },
+            false,
+        ),
+    };
     // A timed-out request cannot be approved by a later click.
     let _ = resolve_pending_permission(id, false);
     let still_open = current_pending_permission().is_some();
     services.brc100.set_prompt_open(still_open);
-    outcome
+    (outcome, timed_out)
+}
+
+const HANDCASH_IMPORT_TTL_MS: i64 = 5 * 60_000;
+const HANDCASH_IMPORT_MAX_PENDING: usize = 8;
+const MIGRATION_TXIDS_KEY_PREFIX: &str = "handcash_migration_txids";
+const MIGRATION_MAX_TXIDS: usize = 200;
+
+const HANDCASH_IMPORT_REVIEW_METHOD: &str = "completeHandCashImport";
+
+struct PendingHandCashImport {
+    id: String,
+    origin: String,
+    identity_key: String,
+    chain: String,
+    public_key: String,
+    expires_at: i64,
+    private_key: Option<EphemeralPrivateKey>,
+    fingerprint: Option<String>,
+    receipt: Option<Value>,
+    revoked: bool,
+    in_review: bool,
+}
+
+/// Metadata-only summary of a pending Packet F import review for Connected Apps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingImportReviewSummary {
+    pub host: String,
+    pub expires_at: i64,
+}
+
+fn pending_handcash_imports() -> &'static Mutex<HashMap<String, PendingHandCashImport>> {
+    static PENDING: OnceLock<Mutex<HashMap<String, PendingHandCashImport>>> = OnceLock::new();
+    PENDING.get_or_init(Default::default)
+}
+
+/// List in-flight import reviews (metadata only — never secrets) for Connected Apps.
+pub fn pending_import_reviews() -> Vec<PendingImportReviewSummary> {
+    let now = migration_now_ms();
+    pending_handcash_imports()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|e| e.in_review && !e.revoked && e.expires_at > now)
+        .map(|e| PendingImportReviewSummary { host: e.origin.clone(), expires_at: e.expires_at })
+        .collect()
+}
+
+fn migration_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Clear pending BRC-100 encrypted imports for a host (or all hosts on lock/account switch)
+/// and immediately withdraw any waiting Packet F review prompts.
+pub fn revoke_pending_handcash_imports(host: Option<&str>) {
+    {
+        let mut map = pending_handcash_imports()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(target) = host {
+            let normalized = normalize_origin_host(target);
+            map.retain(|_, entry| {
+                if entry.origin == normalized {
+                    entry.revoked = true;
+                    entry.in_review = false;
+                    entry.private_key = None;
+                    false
+                } else {
+                    true
+                }
+            });
+        } else {
+            for entry in map.values_mut() {
+                entry.revoked = true;
+                entry.in_review = false;
+                entry.private_key = None;
+            }
+            map.clear();
+        }
+    }
+    withdraw_action_prompts(host, HANDCASH_IMPORT_REVIEW_METHOD);
+}
+
+/// Origins allowed to call BRC-100 migration methods (1:1 with `isMigrationOrigin` in `src/wallet/migration.ts`).
+fn is_migration_origin(services: &AppServices, origin: &str) -> bool {
+    let host = normalize_origin_host(origin);
+    let bare = host.split(':').next().unwrap_or(&host).to_ascii_lowercase();
+    if bare == "localhost" || bare == "127.0.0.1" {
+        return services.lab_enabled(LabFeature::LocalHandCashHosts);
+    }
+    matches!(
+        bare.as_str(),
+        "handcash.io"
+            | "www.handcash.io"
+            | "app.handcash.io"
+            | "iae-app.handcash.io"
+            | "market.handcash.io"
+            | "preprod-market.handcash.io"
+    )
+}
+
+fn migration_origin_denied_reply(origin: &str) -> BridgeReply {
+    let host = normalize_origin_host(origin);
+    let bare = host.split(':').next().unwrap_or(&host).to_ascii_lowercase();
+    let is_local = bare == "localhost" || bare == "127.0.0.1";
+    let mut desc = "Migration methods are only available to HandCash web hosts.".to_string();
+    if is_local {
+        desc.push_str(" Enable Settings -> Labs -> Local HandCash hosts to test from localhost.");
+    }
+    err_reply(403, "MIGRATION_ORIGIN_DENIED", &desc)
+}
+
+fn read_migration_txids(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+) -> Vec<String> {
+    let key = format!(
+        "{MIGRATION_TXIDS_KEY_PREFIX}::{}:{}",
+        summary.identity_key, summary.chain
+    );
+    let Some(raw) = services.durable.get(&key) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(&raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .take(MIGRATION_MAX_TXIDS)
+        .collect()
+}
+
+fn parse_recovery_hints(raw: Option<&Value>) -> Option<crate::legacy_import::RecoveryHints> {
+    let obj = raw.and_then(Value::as_object)?;
+    let txids: Vec<String> = obj
+        .get("txids")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|v| v.as_str())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if txids.is_empty() {
+        return None;
+    }
+    Some(crate::legacy_import::RecoveryHints {
+        txids,
+        satoshis: obj.get("satoshis").and_then(Value::as_u64),
+        items_count: obj.get("itemsCount").and_then(Value::as_u64),
+    })
+}
+
+fn handcash_import_context(
+    id: &str,
+    identity_key: &str,
+    chain: &str,
+    public_key: &str,
+    expires_at: i64,
+) -> String {
+    json!([
+        "HandCash-import-v1",
+        id,
+        identity_key,
+        chain,
+        public_key,
+        expires_at
+    ])
+    .to_string()
+}
+
+fn random_import_id() -> Result<String, ()> {
+    let mut bytes = [0u8; 16];
+    SystemRandom::new().fill(&mut bytes).map_err(|_| ())?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = encode_hex(&bytes);
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
+fn begin_handcash_import(
+    origin: &str,
+    summary: &crate::state::SessionSummary,
+) -> BridgeReply {
+    if origin.trim().is_empty() {
+        return err_reply(400, "MIGRATION_ORIGIN_REQUIRED", "Connect from a HandCash origin first.");
+    }
+    let host = normalize_origin_host(origin);
+    let now = migration_now_ms();
+    let mut map = pending_handcash_imports()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, entry| {
+        !entry.revoked
+            && entry.expires_at > now
+            && entry.identity_key == summary.identity_key
+            && entry.chain == summary.chain
+    });
+    if let Some(existing) = map
+        .values()
+        .find(|e| e.origin == host && e.fingerprint.is_none() && e.private_key.is_some())
+    {
+        return json_reply(
+            200,
+            json!({
+                "v": 1,
+                "id": existing.id,
+                "identityKey": existing.identity_key,
+                "chain": existing.chain,
+                "publicKey": existing.public_key,
+                "expiresAt": existing.expires_at,
+            }),
+        );
+    }
+    if map.len() >= HANDCASH_IMPORT_MAX_PENDING {
+        return err_reply(
+            429,
+            "TOO_MANY_IMPORTS",
+            "Too many pending imports. Try again in a few minutes.",
+        );
+    }
+    let rng = SystemRandom::new();
+    let Ok(priv_key) = EphemeralPrivateKey::generate(&ECDH_P256, &rng) else {
+        return err_reply(500, "IMPORT_KEYGEN_FAILED", "Could not prepare import key.");
+    };
+    let Ok(pub_key) = priv_key.compute_public_key() else {
+        return err_reply(500, "IMPORT_KEYGEN_FAILED", "Could not prepare import key.");
+    };
+    let Ok(id) = random_import_id() else {
+        return err_reply(500, "IMPORT_KEYGEN_FAILED", "Could not prepare import id.");
+    };
+    let public_key = BASE64.encode(pub_key.as_ref());
+    let expires_at = now + HANDCASH_IMPORT_TTL_MS;
+    let reply_val = json!({
+        "v": 1,
+        "id": id,
+        "identityKey": summary.identity_key,
+        "chain": summary.chain,
+        "publicKey": public_key,
+        "expiresAt": expires_at,
+    });
+    map.insert(
+        id.clone(),
+        PendingHandCashImport {
+            id,
+            origin: host,
+            identity_key: summary.identity_key.clone(),
+            chain: summary.chain.clone(),
+            public_key,
+            expires_at,
+            private_key: Some(priv_key),
+            fingerprint: None,
+            receipt: None,
+            revoked: false,
+            in_review: false,
+        },
+    );
+    json_reply(200, reply_val)
+}
+
+fn complete_handcash_import(
+    services: &AppServices,
+    origin: &str,
+    summary: &crate::state::SessionSummary,
+    body: &Value,
+) -> BridgeReply {
+    if origin.trim().is_empty() {
+        return err_reply(400, "MIGRATION_ORIGIN_REQUIRED", "Connect from a HandCash origin first.");
+    }
+    let host = normalize_origin_host(origin);
+    let now = migration_now_ms();
+    let Some(id) = body.get("id").and_then(Value::as_str) else {
+        return err_reply(400, "INVALID_IMPORT", "Import connection expired or the receiving wallet changed. Connect again.");
+    };
+    let Some(peer_pub_b64) = body.get("publicKey").and_then(Value::as_str).filter(|s| s.len() <= 128) else {
+        return err_reply(400, "INVALID_IMPORT", "Invalid encrypted import.");
+    };
+    let Some(iv_b64) = body.get("iv").and_then(Value::as_str).filter(|s| s.len() <= 32) else {
+        return err_reply(400, "INVALID_IMPORT", "Invalid encrypted import.");
+    };
+    let Some(ct_b64) = body.get("ciphertext").and_then(Value::as_str).filter(|s| s.len() <= 32_768) else {
+        return err_reply(400, "INVALID_IMPORT", "Invalid encrypted import.");
+    };
+    let fingerprint = json!([peer_pub_b64, iv_b64, ct_b64]).to_string();
+
+    let (priv_key, context) = {
+        let mut map = pending_handcash_imports()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = map.get_mut(id) else {
+            return err_reply(
+                400,
+                "IMPORT_REVIEW_REVOKED",
+                "Import connection expired or the receiving wallet changed. Connect again.",
+            );
+        };
+        if entry.revoked
+            || entry.origin != host
+            || entry.expires_at <= now
+            || entry.identity_key != summary.identity_key
+            || entry.chain != summary.chain
+        {
+            return err_reply(
+                400,
+                "IMPORT_REVIEW_REVOKED",
+                "Import connection expired or the receiving wallet changed. Connect again.",
+            );
+        }
+        if let Some(existing_fp) = &entry.fingerprint {
+            if existing_fp == &fingerprint {
+                if let Some(receipt) = &entry.receipt {
+                    return json_reply(200, receipt.clone());
+                }
+                return err_reply(400, "IMPORT_SAVE_FAILED", "Could not save the encrypted import.");
+            }
+            return err_reply(409, "IMPORT_ALREADY_USED", "This import request was already used.");
+        }
+        let Some(priv_key) = entry.private_key.take() else {
+            return err_reply(400, "IMPORT_REVIEW_REVOKED", "Receiver key expired.");
+        };
+        entry.fingerprint = Some(fingerprint.clone());
+        let ctx = handcash_import_context(
+            &entry.id,
+            &entry.identity_key,
+            &entry.chain,
+            &entry.public_key,
+            entry.expires_at,
+        );
+        (priv_key, ctx)
+    };
+
+    // Decrypt and validate without leaking secret material in any error.
+    let decrypted: Result<crate::legacy_import::StoredLegacySource, ()> = (|| {
+        let peer_pub = BASE64.decode(peer_pub_b64).map_err(|_| ())?;
+        let iv = BASE64.decode(iv_b64).map_err(|_| ())?;
+        let ciphertext = BASE64.decode(ct_b64).map_err(|_| ())?;
+        if iv.len() != 12 {
+            return Err(());
+        }
+        let shared = agreement::agree_ephemeral(
+            priv_key,
+            &UnparsedPublicKey::new(&ECDH_P256, &peer_pub),
+            |key_material| key_material.to_vec(),
+        )
+        .map_err(|_| ())?;
+        let hk = Hkdf::<Sha256>::new(Some(id.as_bytes()), &shared);
+        let mut aes_key = [0u8; 32];
+        hk.expand(context.as_bytes(), &mut aes_key).map_err(|_| ())?;
+        let cipher = Aes256Gcm::new_from_slice(&aes_key).map_err(|_| ())?;
+        let mut plaintext = cipher
+            .decrypt(
+                Nonce::from_slice(&iv),
+                Payload {
+                    msg: &ciphertext,
+                    aad: context.as_bytes(),
+                },
+            )
+            .map_err(|_| ())?;
+        let parsed_json: Value = serde_json::from_slice(&plaintext).map_err(|_| ())?;
+        for b in &mut plaintext {
+            *b = 0;
+        }
+        let cloud = parsed_json
+            .get("cloud")
+            .and_then(Value::as_str)
+            .ok_or(())?
+            .to_string();
+        let trustholder = parsed_json
+            .get("trustholder")
+            .and_then(Value::as_str)
+            .ok_or(())?
+            .to_string();
+        let fields = crate::ui::import::SecretFields {
+            primary: cloud,
+            secondary: trustholder,
+            passphrase: String::new(),
+            label: String::new(),
+        };
+        crate::legacy_import::parse_import_secret(
+            crate::ui::import::ImportSourceKind::HandCash,
+            &fields,
+            summary.chain == "test",
+        )
+        .map_err(|_| ())
+    })();
+
+    let Ok(src) = decrypted else {
+        // Never leak decryption or parsing details (which could include secret material).
+        let was_revoked = pending_handcash_imports()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .is_none_or(|e| e.revoked);
+        if was_revoked {
+            return import_write_refusal_reply(handcash_machines::import_write_grant::ImportWriteRefusal::Revoked);
+        }
+        return import_write_refusal_reply(handcash_machines::import_write_grant::ImportWriteRefusal::Failed);
+    };
+
+    // Enforce BRC-249 cooperative holding: never write imported sources into a read-only elsewhere-held account.
+    let held_here = services
+        .list_vault_accounts()
+        .into_iter()
+        .find(|a| a.index == summary.account_index)
+        .map(|a| a.held_here)
+        .unwrap_or(true);
+    if !held_here {
+        return err_reply(
+            409,
+            "ACCOUNT_HELD_ELSEWHERE",
+            "Active account is held on another device. Switch to a held account before importing.",
+        );
+    }
+
+    // Packet F: drive ImportWriteGrantMachine (user-approved, scoped, one-time, expiring grant)
+    // BEFORE saving anything to durable storage.
+    use handcash_machines::import_write_grant::{
+        ImportReviewDecision, ImportWriteGrantEffect, ImportWriteGrantEvent,
+        ImportWriteGrantInput, ImportWriteGrantMachine, ImportWriteRefusal,
+    };
+    use handcash_machines::{HandCashChart, Statechart};
+
+    let is_authorized = || -> bool {
+        let now_check = migration_now_ms();
+        let entry_ok = pending_handcash_imports()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .is_some_and(|e| {
+                !e.revoked
+                    && e.origin == host
+                    && e.expires_at > now_check
+                    && e.identity_key == summary.identity_key
+                    && e.chain == summary.chain
+            });
+        if !entry_ok { return false; }
+        let session_ok = services.current_session_summary().is_some_and(|cur| {
+            cur.identity_key == summary.identity_key
+                && cur.account_id == summary.account_id
+                && cur.chain == summary.chain
+                && cur.generation == summary.generation
+        });
+        if !session_ok { return false; }
+        services
+            .list_vault_accounts()
+            .into_iter()
+            .find(|a| a.index == summary.account_index)
+            .map(|a| a.held_here)
+            .unwrap_or(true)
+    };
+
+    if !is_authorized() {
+        return import_write_refusal_reply(ImportWriteRefusal::Unauthorized);
+    }
+
+    let remaining_ms = pending_handcash_imports()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(id)
+        .map(|e| {
+            e.in_review = true;
+            (e.expires_at - migration_now_ms()).max(0)
+        })
+        .unwrap_or(0);
+
+    let snap = ImportWriteGrantMachine::initial(ImportWriteGrantInput {
+        authorized: is_authorized(),
+    });
+
+    // Wallet authors the review prompt args; nothing from the app describes the write.
+    let prompt_body = json!({
+        "identityKey": summary.identity_key,
+        "chain": summary.chain,
+    });
+    let (snap, effects) = if remaining_ms == 0 {
+        ImportWriteGrantMachine::step(
+            &snap,
+            ImportWriteGrantEvent::ReviewDone {
+                decision: ImportReviewDecision::Timeout,
+                authorized_now: Some(false),
+            },
+        )
+    } else {
+        let (outcome, timed_out) = request_consent_bounded(
+            services,
+            origin,
+            HANDCASH_IMPORT_REVIEW_METHOD,
+            &prompt_body,
+            true,
+            std::time::Duration::from_millis(remaining_ms as u64),
+        );
+        let was_revoked = pending_handcash_imports()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(id)
+            .map(|e| {
+                e.in_review = false;
+                e.revoked
+            })
+            .unwrap_or(true);
+        if was_revoked {
+            ImportWriteGrantMachine::step(&snap, ImportWriteGrantEvent::Revoke)
+        } else {
+            let decision = if timed_out {
+                ImportReviewDecision::Timeout
+            } else if outcome.approved {
+                ImportReviewDecision::Allow
+            } else {
+                ImportReviewDecision::Deny
+            };
+            ImportWriteGrantMachine::step(
+                &snap,
+                ImportWriteGrantEvent::ReviewDone {
+                    decision,
+                    authorized_now: Some(is_authorized()),
+                },
+            )
+        }
+    };
+
+    if let Some(refusal) = snap.context.refusal {
+        return import_write_refusal_reply(refusal);
+    }
+
+    if !effects.contains(&ImportWriteGrantEffect::Persist) {
+        return import_write_refusal_reply(ImportWriteRefusal::Denied);
+    }
+
+    // Synchronous scope re-check right before durable storage write.
+    if !is_authorized() {
+        return import_write_refusal_reply(ImportWriteRefusal::Unauthorized);
+    }
+
+    let source_id = src.id.clone();
+    let scope = crate::legacy_import::AccountScope::from_summary(summary);
+    let saved = crate::legacy_import::save_source_for_account(services, &scope, src);
+    let (final_snap, _) = match &saved {
+        Ok(_) => ImportWriteGrantMachine::step(&snap, ImportWriteGrantEvent::PersistDone { receipt: source_id.clone() }),
+        Err(_) => ImportWriteGrantMachine::step(&snap, ImportWriteGrantEvent::PersistError),
+    };
+    if let Some(refusal) = final_snap.context.refusal {
+        return import_write_refusal_reply(refusal);
+    }
+    let existing = saved.unwrap_or(false);
+
+    if let Some(hints) = parse_recovery_hints(body.get("hints")) {
+        crate::legacy_import::remember_recovery_hints(hints);
+    }
+    crate::legacy_import::request_imported_source(source_id.clone());
+    services.notify_snapshot_changed();
+    let receipt = json!({
+        "sourceId": source_id,
+        "saved": true,
+        "existing": existing,
+    });
+    if let Some(entry) = pending_handcash_imports()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(id)
+    {
+        entry.receipt = Some(receipt.clone());
+    }
+    json_reply(200, receipt)
+}
+
+fn import_write_refusal_reply(
+    refusal: handcash_machines::import_write_grant::ImportWriteRefusal,
+) -> BridgeReply {
+    use handcash_machines::import_write_grant::ImportWriteRefusal;
+    match refusal {
+        ImportWriteRefusal::Denied => err_reply(
+            403,
+            "IMPORT_REVIEW_DENIED",
+            "The wallet owner did not approve saving these keys.",
+        ),
+        ImportWriteRefusal::Timeout => err_reply(
+            408,
+            "IMPORT_REVIEW_EXPIRED",
+            "The import review expired. Connect again.",
+        ),
+        ImportWriteRefusal::Revoked => err_reply(
+            403,
+            "IMPORT_REVIEW_REVOKED",
+            "The import was cancelled because the app disconnected or the wallet locked.",
+        ),
+        ImportWriteRefusal::Unauthorized => err_reply(
+            403,
+            "IMPORT_REVIEW_REVOKED",
+            "Import connection expired or the receiving wallet changed. Connect again.",
+        ),
+        ImportWriteRefusal::Failed => err_reply(
+            400,
+            "IMPORT_SAVE_FAILED",
+            "Could not save the encrypted import. Reconnect and try again, or import your exported keys in Settings.",
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -3657,17 +4524,55 @@ mod brc100_extended_tests {
         let funding_raw = funding_tx.to_bytes().unwrap();
         let funding_txid = funding_tx.txid_hex().unwrap();
         let funding_raw_b64 = base64::engine::general_purpose::STANDARD.encode(&funding_raw);
+        let mut funding_txid_be = [0u8; 32];
+        funding_txid_be.copy_from_slice(&handcash_primitives::encoding::decode_hex(&funding_txid).unwrap());
+        let funding_bump = handcash_bitcoin::bump::Bump {
+            block_height: 800_000,
+            path: vec![vec![handcash_bitcoin::bump::BumpLeaf {
+                offset: 0,
+                hash: Some(handcash_bitcoin::reverse_32(funding_txid_be)),
+                txid: true,
+                duplicate: false,
+            }]],
+        };
+        let funding_bump_b64 = base64::engine::general_purpose::STANDARD.encode(funding_bump.to_bytes());
+        let mut funding_beef_txs = HashMap::new();
+        funding_beef_txs.insert(
+            funding_txid.clone(),
+            handcash_bitcoin::beef::BeefTx {
+                txid: funding_txid.clone(),
+                tx: Some(funding_tx.clone()),
+                bump_index: Some(0),
+                is_txid_only: false,
+            },
+        );
+        let funding_beef = handcash_bitcoin::beef::Beef {
+            atomic_txid: None,
+            bumps: vec![funding_bump],
+            txs: funding_beef_txs,
+        };
+        let funding_beef_b64 = base64::engine::general_purpose::STANDARD.encode(funding_beef.to_bytes().unwrap());
         let brc38_doc = serde_json::json!({
             "schema": "bsv-wallet-toolbox-storage-v1",
             "tables": {
                 "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "provenTxs": [{
+                    "provenTxId": 1,
+                    "txid": funding_txid,
+                    "height": 800_000,
+                    "merkleRoot": funding_txid,
+                    "rawTx": funding_raw_b64,
+                    "merklePath": funding_bump_b64,
+                }],
                 "transactions": [{
                     "transactionId": 1,
+                    "provenTxId": 1,
                     "txid": funding_txid,
                     "status": "completed",
                     "satoshis": 200_000,
                     "description": "seed funding",
                     "rawTx": funding_raw_b64,
+                    "inputBEEF": funding_beef_b64,
                 }],
                 "outputs": (0..4).map(|vout| serde_json::json!({
                     "outputId": vout + 1,
@@ -3798,6 +4703,512 @@ mod brc100_extended_tests {
         let buy_val: Value = serde_json::from_str(&buy_reply.body).unwrap();
         assert_eq!(buy_val["status"].as_str(), Some("broadcast"));
         assert_eq!(buy_val["txid"].as_str().unwrap().len(), 64);
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn authorization_events_are_logged_in_activity_feed() {
+        let _perm_lock = lock_pending_permissions_for_test();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-auth-act-{nanos}"));
+        let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        svc.create_vault("authactuser", "password1234", "main").unwrap();
+
+        let origin = "https://auth-act.example";
+        let mut headers = HashMap::new();
+        headers.insert("origin".into(), origin.into());
+
+        let run_with_consent = |path: &str, body: Value, expect_action: bool, approve: bool| -> BridgeReply {
+            let s = Arc::clone(&svc);
+            let h = headers.clone();
+            let p = path.to_string();
+            let b = body.to_string();
+            let worker = std::thread::spawn(move || super::handle_brc100_request(&s, "POST", &p, &h, &b));
+            let id = loop {
+                match current_pending_permission() {
+                    Some(PendingPermissionModal::Connect(v)) if !expect_action => break v.id,
+                    Some(PendingPermissionModal::Action(v)) if expect_action => break v.id,
+                    _ => {
+                        if worker.is_finished() {
+                            let early = worker.join().unwrap();
+                            panic!("expected consent prompt for {path}, got early reply {}: {}", early.status, early.body);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+            };
+            assert!(resolve_pending_permission(id, approve));
+            worker.join().unwrap()
+        };
+
+        // 1. Denied connect logs connect-deny
+        let r = run_with_consent("/waitForAuthentication", json!({}), false, false);
+        assert_eq!(r.status, 403);
+
+        // 2. Approved connect logs connect
+        let r = run_with_consent("/waitForAuthentication", json!({}), false, true);
+        assert_eq!(r.status, 200);
+
+        // 3. createSignature
+        let r = run_with_consent(
+            "/createSignature",
+            json!({ "protocolID": [1, "authrite"], "keyID": "k1", "data": [1, 2, 3] }),
+            true,
+            true,
+        );
+        assert_eq!(r.status, 200, "createSignature: {}", r.body);
+
+        // 4. createHmac
+        let r = run_with_consent(
+            "/createHmac",
+            json!({ "protocolID": [1, "hmacproto"], "keyID": "k1", "data": [4, 5, 6] }),
+            true,
+            true,
+        );
+        assert_eq!(r.status, 200, "createHmac: {}", r.body);
+
+        // 5. encrypt & decrypt
+        let r = run_with_consent(
+            "/encrypt",
+            json!({ "protocolID": [1, "encproto"], "keyID": "k1", "plaintext": [7, 8, 9] }),
+            true,
+            true,
+        );
+        assert_eq!(r.status, 200, "encrypt: {}", r.body);
+        let ct = serde_json::from_str::<Value>(&r.body).unwrap()["ciphertext"].clone();
+        let r = run_with_consent(
+            "/decrypt",
+            json!({ "protocolID": [1, "encproto"], "keyID": "k1", "ciphertext": ct }),
+            true,
+            true,
+        );
+        assert_eq!(r.status, 200, "decrypt: {}", r.body);
+
+        // 6. acquireCertificate, proveCertificate, relinquishCertificate
+        let r = run_with_consent(
+            "/acquireCertificate",
+            json!({ "type": "identity", "certifier": "02".repeat(33).chars().take(66).collect::<String>(), "serialNumber": "ser-1", "fields": { "name": "Alice" } }),
+            true,
+            true,
+        );
+        assert_eq!(r.status, 200, "acquireCertificate: {}", r.body);
+        let r = run_with_consent(
+            "/proveCertificate",
+            json!({ "certificate": { "serialNumber": "ser-1" }, "fieldsToReveal": ["name"], "verifier": "anyone" }),
+            true,
+            true,
+        );
+        assert_eq!(r.status, 200, "proveCertificate: {}", r.body);
+        let r = run_with_consent(
+            "/relinquishCertificate",
+            json!({ "type": "identity", "serialNumber": "ser-1" }),
+            true,
+            true,
+        );
+        assert_eq!(r.status, 200, "relinquishCertificate: {}", r.body);
+
+        // 7. revealCounterpartyKeyLinkage & revealSpecificKeyLinkage
+        let peer_pk = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let verifier_pk = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+        let r = run_with_consent(
+            "/revealCounterpartyKeyLinkage",
+            json!({ "counterparty": peer_pk, "verifier": verifier_pk }),
+            true,
+            true,
+        );
+        assert_eq!(r.status, 200, "revealCounterpartyKeyLinkage: {}", r.body);
+        let r = run_with_consent(
+            "/revealSpecificKeyLinkage",
+            json!({ "protocolID": [1, "linkproto"], "keyID": "k1", "counterparty": peer_pk, "verifier": verifier_pk }),
+            true,
+            true,
+        );
+        assert_eq!(r.status, 200, "revealSpecificKeyLinkage: {}", r.body);
+
+        // 8. listOutputs & relinquishOutput
+        let r = run_with_consent("/listOutputs", json!({ "basket": "1sat" }), true, true);
+        assert_eq!(r.status, 200, "listOutputs: {}", r.body);
+        let r = run_with_consent("/relinquishOutput", json!({ "output": "aa".repeat(32) + ".0" }), true, true);
+        assert_eq!(r.status, 200, "relinquishOutput: {}", r.body);
+
+        // 9. createAction (signAndProcess: false) + signAction (empty outputs) + abortAction
+        let r = run_with_consent(
+            "/createAction",
+            json!({ "description": "Draft action", "options": { "signAndProcess": false } }),
+            true,
+            true,
+        );
+        assert_eq!(r.status, 200, "createAction draft: {}", r.body);
+        let ref1 = serde_json::from_str::<Value>(&r.body).unwrap()["signableTransaction"]["reference"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let r = run_with_consent("/signAction", json!({ "reference": ref1 }), true, true);
+        assert_eq!(r.status, 200, "signAction: {}", r.body);
+        let signed_txid = serde_json::from_str::<Value>(&r.body).unwrap()["txid"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let r = run_with_consent(
+            "/createAction",
+            json!({ "description": "Draft to abort", "options": { "signAndProcess": false } }),
+            true,
+            true,
+        );
+        assert_eq!(r.status, 200);
+        let ref2 = serde_json::from_str::<Value>(&r.body).unwrap()["signableTransaction"]["reference"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let r = run_with_consent("/abortAction", json!({ "reference": ref2 }), true, true);
+        assert_eq!(r.status, 200, "abortAction: {}", r.body);
+
+        // 10. Denied action logs deny
+        let r = run_with_consent(
+            "/encrypt",
+            json!({ "protocolID": [1, "deniedproto"], "keyID": "k1", "plaintext": [1] }),
+            true,
+            false,
+        );
+        assert_eq!(r.status, 403);
+
+        // 11. Disconnect logs disconnect
+        svc.revoke_connected_app(origin).unwrap();
+
+        let snap = svc.read_snapshot();
+        let kinds: Vec<&str> = snap.activity.iter().map(|r| r.kind.as_str()).collect();
+        for expected in [
+            "connect-deny",
+            "connect",
+            "createSignature",
+            "createHmac",
+            "encrypt",
+            "decrypt",
+            "acquireCertificate",
+            "proveCertificate",
+            "relinquishCertificate",
+            "revealCounterpartyKeyLinkage",
+            "revealSpecificKeyLinkage",
+            "listOutputs",
+            "relinquishOutput",
+            "createAction",
+            "signAction",
+            "abortAction",
+            "deny",
+            "disconnect",
+        ] {
+            assert!(
+                kinds.contains(&expected),
+                "expected Activity row for {expected}; got: {kinds:?}"
+            );
+        }
+        let sig_row = snap.activity.iter().find(|r| r.kind == "createSignature").unwrap();
+        assert_eq!(sig_row.direction, "event");
+        assert_eq!(sig_row.title, "Sign data (authrite)");
+        assert_eq!(sig_row.app_origin.as_deref(), Some(origin));
+        let sign_row = snap.activity.iter().find(|r| r.kind == "signAction").unwrap();
+        assert_eq!(sign_row.txid.as_deref(), Some(signed_txid.as_str()));
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_origin_allowlist_and_endpoints() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let _guard = lock_pending_permissions_for_test();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("handcash-brc100-mig-{nanos}"));
+        let _ = std::fs::create_dir_all(&dir);
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        svc.create_vault("miguser", "password1234", "test").unwrap();
+
+        // Non-HandCash origin fails closed on migration methods.
+        assert!(!is_migration_origin(&svc, "https://evil.example"));
+        assert!(!is_migration_origin(&svc, "http://localhost:5173"));
+        assert!(is_migration_origin(&svc, "https://handcash.io"));
+        assert!(is_migration_origin(&svc, "https://app.handcash.io"));
+        assert!(is_migration_origin(&svc, "https://iae-app.handcash.io"));
+        assert!(is_migration_origin(&svc, "https://market.handcash.io"));
+        assert!(is_migration_origin(&svc, "https://preprod-market.handcash.io"));
+
+        // Enabling Labs -> LocalHandCashHosts allows localhost for testing.
+        svc.set_lab_enabled(LabFeature::LocalHandCashHosts, true);
+        assert!(is_migration_origin(&svc, "http://localhost:5173"));
+
+        // completeHandCashImport requires explicit user consent.
+        assert!(sensitive_method("completeHandCashImport"));
+        assert!(!sensitive_method("beginHandCashImport"));
+        assert!(!sensitive_method("getLegacyAddress"));
+
+        let mut headers = HashMap::new();
+        headers.insert("origin".into(), "https://handcash.io".into());
+
+        let r = handle_brc100_request(&svc, "POST", "/getLegacyAddress", &headers, "{}");
+        assert_eq!(r.status, 200);
+        let v: Value = serde_json::from_str(&r.body).unwrap();
+        assert!(v["address"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
+        assert_eq!(v["chain"], "test");
+
+        let r = handle_brc100_request(&svc, "POST", "/refreshLegacyAddress", &headers, "{}");
+        assert_eq!(r.status, 403);
+        assert!(r.body.contains("MIGRATION_PENDING_REVIEW_UNAVAILABLE"));
+
+        let r = handle_brc100_request(&svc, "POST", "/listMigrationTxids", &headers, "{}");
+        assert_eq!(r.status, 200);
+        assert_eq!(serde_json::from_str::<Value>(&r.body).unwrap()["txids"], json!([]));
+
+        let r = handle_brc100_request(
+            &svc,
+            "POST",
+            "/openKeyRecovery",
+            &headers,
+            &json!({ "hints": { "txids": ["aa".repeat(32)] } }).to_string(),
+        );
+        assert_eq!(r.status, 200);
+        assert_eq!(serde_json::from_str::<Value>(&r.body).unwrap()["hints"], "accepted");
+        assert!(crate::legacy_import::consume_pending_import_navigation());
+        assert_eq!(
+            crate::legacy_import::take_pending_import_intent().and_then(|i| i.kind),
+            Some(crate::ui::import::ImportSourceKind::HandCash)
+        );
+        assert_eq!(
+            crate::legacy_import::current_recovery_hints().map(|h| h.txids.len()),
+            Some(1)
+        );
+
+        let r = handle_brc100_request(
+            &svc,
+            "POST",
+            "/openKeyRecovery",
+            &headers,
+            &json!({ "hints": { "txids": ["junk"] } }).to_string(),
+        );
+        assert_eq!(r.status, 200);
+        assert_eq!(serde_json::from_str::<Value>(&r.body).unwrap()["hints"], "none");
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_handcash_import_round_trip_and_fail_closed() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let _guard = lock_pending_permissions_for_test();
+        revoke_pending_handcash_imports(None);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("handcash-brc100-imp-{nanos}"));
+        let _ = std::fs::create_dir_all(&dir);
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        svc.create_vault("miguser", "password1234", "test").unwrap();
+
+        let mut headers = HashMap::new();
+        headers.insert("origin".into(), "https://handcash.io".into());
+
+        let begin = handle_brc100_request(&svc, "POST", "/beginHandCashImport", &headers, "{}");
+        assert_eq!(begin.status, 200, "beginHandCashImport: {}", begin.body);
+        let req: Value = serde_json::from_str(&begin.body).unwrap();
+        let id = req["id"].as_str().unwrap().to_string();
+        let ik = req["identityKey"].as_str().unwrap().to_string();
+        let chain = req["chain"].as_str().unwrap().to_string();
+        let wallet_pub_b64 = req["publicKey"].as_str().unwrap().to_string();
+        let expires_at = req["expiresAt"].as_i64().unwrap();
+        let wallet_pub = BASE64.decode(&wallet_pub_b64).unwrap();
+
+        // Build two valid BIP32 xprv shares for the encrypted HandCash export.
+        let xprv1 = "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi";
+        let xprv2 = "xprv9uHRZZhk6KAJC1avXpDAp4MDc3sQKNxDiPvvkX8Br5ngLNv1TxvUxt4cV1rGL5hj6KCesnDYUhd7oWgT11eZG7XnxHrnYeSvkzY7d2bhkJ7";
+        let plaintext = json!({ "cloud": xprv1, "trustholder": xprv2 }).to_string();
+
+        let rng = SystemRandom::new();
+        let sender_priv = EphemeralPrivateKey::generate(&ECDH_P256, &rng).unwrap();
+        let sender_pub_b64 = BASE64.encode(sender_priv.compute_public_key().unwrap().as_ref());
+        let shared = agreement::agree_ephemeral(
+            sender_priv,
+            &UnparsedPublicKey::new(&ECDH_P256, &wallet_pub),
+            |m| m.to_vec(),
+        )
+        .unwrap();
+        let ctx = handcash_import_context(&id, &ik, &chain, &wallet_pub_b64, expires_at);
+        let hk = Hkdf::<Sha256>::new(Some(id.as_bytes()), &shared);
+        let mut aes_key = [0u8; 32];
+        hk.expand(ctx.as_bytes(), &mut aes_key).unwrap();
+        let mut iv = [0u8; 12];
+        rng.fill(&mut iv).unwrap();
+        let ct = Aes256Gcm::new_from_slice(&aes_key)
+            .unwrap()
+            .encrypt(
+                Nonce::from_slice(&iv),
+                Payload {
+                    msg: plaintext.as_bytes(),
+                    aad: ctx.as_bytes(),
+                },
+            )
+            .unwrap();
+
+        let body = json!({
+            "id": id,
+            "publicKey": sender_pub_b64,
+            "iv": BASE64.encode(iv),
+            "ciphertext": BASE64.encode(&ct),
+        })
+        .to_string();
+
+        // Wrong origin fails closed.
+        let mut bad_headers = HashMap::new();
+        bad_headers.insert("origin".into(), "https://market.handcash.io".into());
+        let bad = super::dispatch_brc100_request(&svc, "POST", "/completeHandCashImport", &bad_headers, &body);
+        assert_eq!(bad.status, 400);
+
+        // Valid origin triggers Packet F user review; approving saves to durable account-bound store.
+        let svc_arc = Arc::new(svc);
+        let s_worker = Arc::clone(&svc_arc);
+        let h_worker = headers.clone();
+        let b_worker = body.clone();
+        let worker = std::thread::spawn(move || {
+            super::dispatch_brc100_request(&s_worker, "POST", "/completeHandCashImport", &h_worker, &b_worker)
+        });
+        let prompt_id = loop {
+            if let Some(PendingPermissionModal::Action(v)) = current_pending_permission() {
+                assert_eq!(v.method, "completeHandCashImport");
+                assert_eq!(pending_import_reviews().len(), 1);
+                break v.id;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(resolve_pending_permission(prompt_id, true));
+        let ok = worker.join().unwrap();
+        assert_eq!(ok.status, 200, "completeHandCashImport: {}", ok.body);
+        let receipt: Value = serde_json::from_str(&ok.body).unwrap();
+        assert_eq!(receipt["saved"], true);
+        let source_id = receipt["sourceId"].as_str().unwrap();
+        assert!(crate::legacy_import::get_source_for_active(&svc_arc, source_id).is_some());
+        assert!(crate::legacy_import::consume_pending_import_navigation());
+        assert_eq!(
+            crate::legacy_import::take_pending_import_intent().and_then(|i| i.source_id),
+            Some(source_id.to_string())
+        );
+
+        // Replay with different ciphertext is rejected (409 IMPORT_ALREADY_USED).
+        let tampered_body = json!({
+            "id": id,
+            "publicKey": sender_pub_b64,
+            "iv": BASE64.encode(iv),
+            "ciphertext": BASE64.encode([0u8; 32]),
+        }).to_string();
+        let replay = super::dispatch_brc100_request(&svc_arc, "POST", "/completeHandCashImport", &headers, &tampered_body);
+        assert_eq!(replay.status, 409);
+
+        // Identical retry is idempotent (no second prompt).
+        let retry = super::dispatch_brc100_request(&svc_arc, "POST", "/completeHandCashImport", &headers, &body);
+        assert_eq!(retry.status, 200);
+        assert_eq!(serde_json::from_str::<Value>(&retry.body).unwrap()["sourceId"], source_id);
+
+        // Disconnect revokes pending imports.
+        revoke_session_grant("https://handcash.io");
+        let after_revoke = super::dispatch_brc100_request(&svc_arc, "POST", "/completeHandCashImport", &headers, &body);
+        assert_eq!(after_revoke.status, 400);
+
+        svc_arc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packet_f_import_review_adversarial_deny_revoke_bad_gcm_and_expiry() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let _guard = lock_pending_permissions_for_test();
+        revoke_pending_handcash_imports(None);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("handcash-brc100-pktf-{nanos}"));
+        let _ = std::fs::create_dir_all(&dir);
+        let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        svc.create_vault("pktfuser", "password1234", "main").unwrap();
+
+        let mut headers = HashMap::new();
+        headers.insert("origin".into(), "https://handcash.io".into());
+        let xprv1 = "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi";
+        let xprv2 = "xprv9s21ZrQH143K31xYSDQpPDxsXRTUcvj2iNHm5NUtrGiGG5e2DtALGdso3pGz6ssrdK4PFmM8NSpSBHNqPqm55Qn3LqFtT2emdEXVYsCzC2U";
+        let seal_payload = |req: &Value, pt: &str, corrupt_ct: bool| -> String {
+            let id = req["id"].as_str().unwrap();
+            let ik = req["identityKey"].as_str().unwrap();
+            let chain = req["chain"].as_str().unwrap();
+            let wpub_b64 = req["publicKey"].as_str().unwrap();
+            let exp = req["expiresAt"].as_i64().unwrap();
+            let wpub = BASE64.decode(wpub_b64).unwrap();
+            let rng = SystemRandom::new();
+            let spriv = EphemeralPrivateKey::generate(&ECDH_P256, &rng).unwrap();
+            let spub_b64 = BASE64.encode(spriv.compute_public_key().unwrap().as_ref());
+            let shared = agreement::agree_ephemeral(spriv, &UnparsedPublicKey::new(&ECDH_P256, &wpub), |m| m.to_vec()).unwrap();
+            let ctx = handcash_import_context(id, ik, chain, wpub_b64, exp);
+            let hk = Hkdf::<Sha256>::new(Some(id.as_bytes()), &shared);
+            let mut aes_key = [0u8; 32];
+            hk.expand(ctx.as_bytes(), &mut aes_key).unwrap();
+            let mut iv = [0u8; 12];
+            rng.fill(&mut iv).unwrap();
+            let mut ct = Aes256Gcm::new_from_slice(&aes_key).unwrap().encrypt(Nonce::from_slice(&iv), Payload { msg: pt.as_bytes(), aad: ctx.as_bytes() }).unwrap();
+            if corrupt_ct { ct[0] ^= 0xff; }
+            json!({ "id": id, "publicKey": spub_b64, "iv": BASE64.encode(iv), "ciphertext": BASE64.encode(&ct) }).to_string()
+        };
+        let valid_pt = json!({ "cloud": xprv1, "trustholder": xprv2 }).to_string();
+
+        // 1. Bad GCM tag fails closed with zero secret leakage and never opens a prompt.
+        let req1: Value = serde_json::from_str(&handle_brc100_request(&svc, "POST", "/beginHandCashImport", &headers, "{}").body).unwrap();
+        let bad_gcm = super::dispatch_brc100_request(&svc, "POST", "/completeHandCashImport", &headers, &seal_payload(&req1, &valid_pt, true));
+        assert_eq!(bad_gcm.status, 400);
+        assert!(!bad_gcm.body.contains(xprv1));
+        assert!(!bad_gcm.body.contains(xprv2));
+        assert!(crate::legacy_import::list_sources_for_active(&svc).is_empty());
+
+        // 2. User denies review -> 403 IMPORT_REVIEW_DENIED, nothing saved.
+        revoke_pending_handcash_imports(None);
+        let req2: Value = serde_json::from_str(&handle_brc100_request(&svc, "POST", "/beginHandCashImport", &headers, "{}").body).unwrap();
+        let body2 = seal_payload(&req2, &valid_pt, false);
+        let s2 = Arc::clone(&svc);
+        let h2 = headers.clone();
+        let w2 = std::thread::spawn(move || super::dispatch_brc100_request(&s2, "POST", "/completeHandCashImport", &h2, &body2));
+        let pid2 = loop {
+            if let Some(PendingPermissionModal::Action(v)) = current_pending_permission() { break v.id; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(resolve_pending_permission(pid2, false));
+        let denied = w2.join().unwrap();
+        assert_eq!(denied.status, 403);
+        assert!(denied.body.contains("IMPORT_REVIEW_DENIED"));
+        assert!(crate::legacy_import::list_sources_for_active(&svc).is_empty());
+
+        // 3. Disconnect / lock mid-review revokes and wakes prompt immediately with IMPORT_REVIEW_REVOKED.
+        revoke_pending_handcash_imports(None);
+        let req3: Value = serde_json::from_str(&handle_brc100_request(&svc, "POST", "/beginHandCashImport", &headers, "{}").body).unwrap();
+        let body3 = seal_payload(&req3, &valid_pt, false);
+        let s3 = Arc::clone(&svc);
+        let h3 = headers.clone();
+        let w3 = std::thread::spawn(move || super::dispatch_brc100_request(&s3, "POST", "/completeHandCashImport", &h3, &body3));
+        loop {
+            if let Some(PendingPermissionModal::Action(v)) = current_pending_permission() {
+                if v.method == "completeHandCashImport" { break; }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        revoke_pending_handcash_imports(Some("https://handcash.io"));
+        let revoked = w3.join().unwrap();
+        assert_eq!(revoked.status, 403);
+        assert!(revoked.body.contains("IMPORT_REVIEW_REVOKED"));
+        assert!(crate::legacy_import::list_sources_for_active(&svc).is_empty());
+
+        // 4. Expired TTL fails closed without prompting or saving.
+        revoke_pending_handcash_imports(None);
+        let req4: Value = serde_json::from_str(&handle_brc100_request(&svc, "POST", "/beginHandCashImport", &headers, "{}").body).unwrap();
+        let id4 = req4["id"].as_str().unwrap().to_string();
+        let body4 = seal_payload(&req4, &valid_pt, false);
+        if let Some(e) = pending_handcash_imports().lock().unwrap().get_mut(&id4) {
+            e.expires_at = migration_now_ms() - 1;
+        }
+        let expired = super::dispatch_brc100_request(&svc, "POST", "/completeHandCashImport", &headers, &body4);
+        assert_eq!(expired.status, 400);
+        assert!(crate::legacy_import::list_sources_for_active(&svc).is_empty());
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);

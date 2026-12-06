@@ -17,6 +17,7 @@ use handcash_bitcoin::beef::Beef;
 use handcash_bitcoin::brc150::{
     required_lineage_txids, verify_lineage, Brc150Verdict, DEFAULT_MAX_HOPS,
 };
+use handcash_bitcoin::bump::Bump;
 use handcash_bitcoin::header::BlockHeader;
 use handcash_net::{BroadcastVerdict, Broadcaster, ChainFetcher, HeaderFetcher, TxSourceKind};
 use handcash_storage::{AccountStore, BlockHeaderRow};
@@ -24,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
 const PROOF_POLL_SECS: u64 = 20;
@@ -33,6 +34,7 @@ const DELTA_SEAL_SECS: u64 = 45;
 const MAX_BRC150_FETCH_HOPS_PER_ITEM: usize = 32;
 const MAX_LOCAL_CLOSURE_TXS: usize = 1024;
 const MAX_BRC150_CLOSURE_FETCH_TXS: usize = 256;
+const MAX_BRC150_CLOSURE_NET_SECS: u64 = 25;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -420,8 +422,24 @@ pub async fn verify_brc150_with_hydration_and_beef(
 /// Hydrate `txid` into `beef` from SQLite cold blobs or `ChainFetcher`.
 /// When `prefer_beef` is true, a cached `raw_tx` (or a BEEF without a matching BUMP for `txid`)
 /// triggers a BEEF-only network upgrade attempt before falling back to the raw bytes.
-/// Merge any locally persisted BEEF and/or raw tx bytes for `txid` from SQLite into `beef`.
-/// Also checks `get_tx_raw_bytes` when `beef_blob_hash` holds an `inputBEEF` that omits `txid`.
+/// Attach a locally persisted BUMP (`bump_blob_hash`) for `txid` onto `beef` if present.
+fn merge_local_bump_for_tx(ctx: &BackgroundContext, beef: &mut Beef, txid: &str) -> bool {
+    if beef.has_matching_bump(txid) {
+        return false;
+    }
+    if let Ok(Some(bump_bytes)) = ctx.store.get_tx_bump_bytes(txid) {
+        if let Ok(bump) = Bump::from_bytes(&bump_bytes) {
+            beef.bumps.push(bump);
+            beef.link_matching_bumps();
+            return beef.has_matching_bump(txid);
+        }
+    }
+    false
+}
+
+/// Merge any locally persisted BEEF, raw tx, and/or BUMP bytes for `txid` from SQLite into `beef`.
+/// Also checks `get_tx_raw_bytes` when `beef_blob_hash` holds an `inputBEEF` that omits `txid`,
+/// and `get_tx_bump_bytes` for mined txs stored via `mark_tx_mined` or BRC-38 import.
 fn hydrate_tx_from_local_store(ctx: &BackgroundContext, beef: &mut Beef, txid: &str) -> bool {
     let mut merged_any = false;
     if let Ok(Some((kind, bytes))) = ctx.store.get_tx_source_bytes(txid) {
@@ -441,11 +459,14 @@ fn hydrate_tx_from_local_store(ctx: &BackgroundContext, beef: &mut Beef, txid: &
             }
         }
     }
+    if merge_local_bump_for_tx(ctx, beef, txid) {
+        merged_any = true;
+    }
     merged_any || beef.find_tx(txid).is_some()
 }
 
-/// Drain every locally cached BEEF/raw blob in the provenance closure of `required` from SQLite
-/// (microseconds, zero network calls) before issuing any network requests.
+/// Drain every locally cached BEEF/raw/BUMP blob in the provenance closure of `required` from
+/// SQLite (microseconds, zero network calls) before issuing any network requests.
 fn drain_closure_from_local_store(
     ctx: &BackgroundContext,
     beef: &mut Beef,
@@ -453,9 +474,9 @@ fn drain_closure_from_local_store(
     local_checked: &mut HashSet<String>,
 ) {
     for _ in 0..MAX_LOCAL_CLOSURE_TXS {
-        let (frontier_unproven, missing) = beef.closure_frontier_and_missing(required);
+        let (unproven, missing) = beef.closure_unproven_and_missing(required);
         let mut candidates: Vec<String> = Vec::new();
-        for id in frontier_unproven.into_iter().chain(missing.into_iter()) {
+        for id in unproven.into_iter().chain(missing.into_iter()) {
             if local_checked.insert(id.clone()) {
                 candidates.push(id);
             }
@@ -531,12 +552,22 @@ async fn hydrate_tx_into_beef(
         if let Ok(Some(raw)) = ctx.store.get_tx_raw_bytes(txid) {
             if !prefer_beef {
                 if beef.merge_raw_tx(&raw).is_ok() && beef.find_tx(txid).is_some() {
+                    let _ = merge_local_bump_for_tx(ctx, beef, txid);
                     return true;
                 }
             } else {
                 local_raw_fallback = Some(raw);
             }
         }
+    }
+    // If a local BUMP exists for this txid (from mark_tx_mined / BRC-38 import), attach it
+    // right away so mined ancestors terminate locally with zero network calls.
+    if let Some(ref raw) = local_raw_fallback {
+        if beef.merge_raw_tx(raw).is_ok() && merge_local_bump_for_tx(ctx, beef, txid) {
+            return true;
+        }
+    } else if beef.find_tx(txid).is_some() && merge_local_bump_for_tx(ctx, beef, txid) {
+        return true;
     }
 
     // 2. Try rate-limited, singleflight ChainFetcher.
@@ -652,25 +683,43 @@ async fn verify_brc150_inner(
     let mut attempted_any: HashSet<String> = HashSet::new();
     let mut local_checked: HashSet<String> = HashSet::new();
     let mut net_fetches: usize = 0;
+    let net_deadline = Instant::now() + Duration::from_secs(MAX_BRC150_CLOSURE_NET_SECS);
     loop {
         drain_closure_from_local_store(ctx, &mut beef, &required, &mut local_checked);
         let (frontier_unproven, missing) = beef.closure_frontier_and_missing(&required);
         if missing.is_empty() || net_fetches >= MAX_BRC150_CLOSURE_FETCH_TXS {
             break;
         }
+        let remaining = net_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
 
-        let upgrade_batch: Vec<String> = frontier_unproven
+        let mut upgrade_batch: Vec<String> = frontier_unproven
             .into_iter()
             .filter(|id| !attempted_beef.contains(id))
             .take(MAX_BRC150_CLOSURE_FETCH_TXS - net_fetches)
             .collect();
+        // If a shallow mined ancestor sits above a locally cached wide-fanout raw parent,
+        // frontier_unproven only sees the deeper parent. Upgrade remaining unattempted unproven
+        // ancestors before fanning out into a large missing set.
+        if upgrade_batch.is_empty() && missing.len() > 4 {
+            let (all_unproven, _) = beef.closure_unproven_and_missing(&required);
+            upgrade_batch = all_unproven
+                .into_iter()
+                .filter(|id| !attempted_beef.contains(id))
+                .take((MAX_BRC150_CLOSURE_FETCH_TXS - net_fetches).min(16))
+                .collect();
+        }
         if !upgrade_batch.is_empty() {
             for id in &upgrade_batch {
                 attempted_beef.insert(id.clone());
             }
             net_fetches += upgrade_batch.len();
-            let (found, _) = ctx.fetcher.fetch_batch(&upgrade_batch, false).await;
-            merge_fetched_sources(ctx, &mut beef, found);
+            match tokio::time::timeout(remaining, ctx.fetcher.fetch_batch(&upgrade_batch, false)).await {
+                Ok((found, _)) => merge_fetched_sources(ctx, &mut beef, found),
+                Err(_) => break,
+            }
             continue;
         }
 
@@ -687,8 +736,10 @@ async fn verify_brc150_inner(
             attempted_beef.insert(id.clone());
         }
         net_fetches += fetch_batch_ids.len();
-        let (found, _) = ctx.fetcher.fetch_batch(&fetch_batch_ids, true).await;
-        merge_fetched_sources(ctx, &mut beef, found);
+        match tokio::time::timeout(remaining, ctx.fetcher.fetch_batch(&fetch_batch_ids, true)).await {
+            Ok((found, _)) => merge_fetched_sources(ctx, &mut beef, found),
+            Err(_) => break,
+        }
     }
 
     let pruned = match beef.prune_for_roots(&required) {
@@ -968,5 +1019,137 @@ mod tests {
         let parsed = Beef::from_bytes(&beef_bytes).unwrap();
         assert!(parsed.verify_structural(false).is_ok());
         assert_eq!(parsed.txs.len(), 43); // origin + base_fund + 40 unconfirmed + tip
+    }
+
+    #[tokio::test]
+    async fn brc150_provenance_uses_local_bump_blob_hash_to_stop_before_wide_parent() {
+        let db_path = std::env::temp_dir().join(format!(
+            "handcash-brc150-bump-test-{}-{}.sqlite",
+            std::process::id(),
+            now_ms()
+        ));
+        let store = Arc::new(AccountStore::open(&db_path, 2).unwrap());
+        let ctx = test_ctx(Arc::clone(&store));
+        let ts = now_ms();
+
+        // 1. Wide 99-input parent tx stored locally as raw_tx only (no BUMP), with 99 missing inputs.
+        let wide_parent = Transaction {
+            version: 1,
+            inputs: (0u8..99)
+                .map(|i| TxInput {
+                    prev_txid: format!("{:02x}", i).repeat(32),
+                    prev_vout: 0,
+                    unlocking_script: vec![i],
+                    sequence: 0xffff_ffff,
+                })
+                .collect(),
+            outputs: vec![TxOutput {
+                satoshis: 100_000,
+                locking_script: vec![0x76, 0xa9],
+            }],
+            lock_time: 0,
+        };
+        let wide_parent_id = wide_parent.txid_hex().unwrap();
+        store
+            .upsert_tx_blob(&wide_parent_id, "raw_tx", &wide_parent.to_bytes().unwrap(), ts)
+            .unwrap();
+
+        // 2. Mined ancestor spending wide_parent, stored with raw_blob_hash + bump_blob_hash
+        //    (beef_blob_hash = NULL, exactly as mark_tx_mined / BRC-38 import writes it).
+        let mined_ancestor = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: wide_parent_id.clone(),
+                prev_vout: 0,
+                unlocking_script: vec![0x01],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 90_000,
+                locking_script: vec![0x76, 0xa9],
+            }],
+            lock_time: 0,
+        };
+        let mined_id = mined_ancestor.txid_hex().unwrap();
+        store
+            .upsert_tx_blob(&mined_id, "raw_tx", &mined_ancestor.to_bytes().unwrap(), ts)
+            .unwrap();
+        let bump_bytes = make_bump(&mined_ancestor, 976_218).to_bytes();
+        store
+            .mark_tx_mined(&mined_id, 976_218, &"00".repeat(32), &bump_bytes, ts)
+            .unwrap();
+
+        // 3. Seven unconfirmed change hops on top of mined_ancestor, then unconfirmed ord mint tip.
+        let mut prev_id = mined_id.clone();
+        for i in 0u8..7 {
+            let hop = Transaction {
+                version: 1,
+                inputs: vec![TxInput {
+                    prev_txid: prev_id.clone(),
+                    prev_vout: 0,
+                    unlocking_script: vec![0x10, i],
+                    sequence: 0xffff_ffff,
+                }],
+                outputs: vec![TxOutput {
+                    satoshis: 80_000 - (i as u64) * 100,
+                    locking_script: vec![0x76, 0xa9],
+                }],
+                lock_time: 0,
+            };
+            let hop_id = hop.txid_hex().unwrap();
+            store
+                .upsert_tx_blob(&hop_id, "raw_tx", &hop.to_bytes().unwrap(), ts)
+                .unwrap();
+            prev_id = hop_id;
+        }
+
+        let mint_tip = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: prev_id.clone(),
+                prev_vout: 0,
+                unlocking_script: vec![0x20],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![
+                TxOutput {
+                    satoshis: 1,
+                    locking_script: make_ord_script(),
+                },
+                TxOutput {
+                    satoshis: 70_000,
+                    locking_script: vec![0x76, 0xa9],
+                },
+            ],
+            lock_time: 0,
+        };
+        let mint_tip_id = mint_tip.txid_hex().unwrap();
+        store
+            .upsert_tx_blob(&mint_tip_id, "raw_tx", &mint_tip.to_bytes().unwrap(), ts)
+            .unwrap();
+
+        let t0 = Instant::now();
+        let (verdict, beef_bytes) = verify_brc150_with_hydration_and_beef(
+            &ctx,
+            &format!("{mint_tip_id}.0"),
+            None,
+            None,
+        )
+        .await;
+        let elapsed = t0.elapsed();
+
+        assert!(matches!(verdict, Brc150Verdict::Proven { .. }), "verdict: {verdict:?}");
+        assert!(!beef_bytes.is_empty());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected local bump_blob_hash to terminate closure with zero network calls, took {elapsed:?}"
+        );
+        let parsed = Beef::from_bytes(&beef_bytes).unwrap();
+        assert!(parsed.verify_structural(false).is_ok());
+        // Must stop cleanly at mined_ancestor (1 mined + 7 unconfirmed + 1 mint tip = 9 txs),
+        // never traversing into wide_parent or its 99 missing inputs.
+        assert_eq!(parsed.txs.len(), 9);
+        assert!(parsed.has_matching_bump(&mined_id));
+        assert!(parsed.find_tx(&wide_parent_id).is_none());
     }
 }

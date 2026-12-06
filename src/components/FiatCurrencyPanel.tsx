@@ -1,4 +1,5 @@
 import { stateToAttr } from '@aeon-ui/core'
+import { DeferredImage } from './DeferredImage'
 import { playWalletSound } from '../wallet/soundService'
 import {
   FIAT_OPTIONS,
@@ -46,7 +47,7 @@ export function FiatCurrencyPanel() {
               onClick={() => pick(o.code)}
             >
               <span className="fiat-currency-option-flag" aria-hidden>
-                <img className="fiat-flag-img" src={o.flagSrc} alt="" width={22} height={22} draggable={false} />
+                <DeferredImage className="fiat-flag-img" src={o.flagSrc} alt="" width={22} height={22} draggable={false} retainDecoded />
               </span>
               <span className="fiat-currency-option-copy">
                 <strong>{o.iso}</strong>

@@ -7,10 +7,9 @@ import {
   openAddFriend,
   openSendFlow,
   openSetting,
-  setNavSection,
 } from '../wallet/navStore'
 import { tryParsePairPayload } from '../wallet/deviceWallets'
-import { startScanLoginApproval, tryParseScanLoginPayload } from '../wallet/scanLogin'
+import { tryParseScanLoginPayload } from '../wallet/scanLogin'
 import { tryParseDeviceKeyBackupPackage } from '../wallet/deviceKeyBackup'
 import { setPendingPairScan } from '../wallet/pendingPairScan'
 import { tryParseBrc29SettlementUri } from '../wallet/brc29Uri'
@@ -70,13 +69,12 @@ export function ScanPanel({ placement = 'nav' }: Props) {
   }
 
   const routePairOrBackup = (raw: string): boolean => {
-    const scanLogin = tryParseScanLoginPayload(raw)
-    if (scanLogin) {
-      void startScanLoginApproval(scanLogin)
-      playWalletSound('soft')
-      toastSuccess('Sign-in request', `Compare the code with ${scanLogin.label} in Activity.`)
-      dismiss()
-      setNavSection('activity')
+    if (tryParseScanLoginPayload(raw)) {
+      playWalletSound('error')
+      toastError(
+        'Unsupported QR code',
+        'App sign-in QR codes are no longer supported. Use BRC-100 migration from HandCash web or another HandCash app.',
+      )
       return true
     }
     const pair = tryParsePairPayload(raw)

@@ -21,13 +21,14 @@ pub fn coin_derivation_spec(coin: MarketCoin) -> Option<((u8, &'static str), &'s
         MarketCoin::Btc => Some(((2, "btc coin"), "1")),
         MarketCoin::Doge => Some(((2, "doge coin"), "1")),
         MarketCoin::ArcUsd => Some(((2, "arc usd"), "1")),
+        MarketCoin::Sol => None, // Derived exclusively in crate::solana (Ed25519)
     }
 }
 
 /// Confirmation depth required before received coins become spendable (`COIN_INFO`).
 pub const fn coin_confirmations(coin: MarketCoin) -> u32 {
     match coin {
-        MarketCoin::Bsv | MarketCoin::ArcUsd => 0,
+        MarketCoin::Bsv | MarketCoin::ArcUsd | MarketCoin::Sol => 0,
         MarketCoin::Ltc | MarketCoin::Bch => 6,
         MarketCoin::Btc => 3,
         MarketCoin::Doge => 20,
@@ -39,6 +40,7 @@ pub const fn coin_payment_eta(coin: MarketCoin) -> &'static str {
     match coin {
         MarketCoin::Bsv => "Instant",
         MarketCoin::ArcUsd => "Instant",
+        MarketCoin::Sol => "Instant",
         MarketCoin::Ltc => "One Litecoin block, about 2.5 min",
         MarketCoin::Bch => "One Bitcoin Cash block, about 10 min",
         MarketCoin::Btc => "One Bitcoin block, about 10 min",
@@ -65,6 +67,7 @@ pub const fn coin_address_hint(coin: MarketCoin) -> &'static str {
         MarketCoin::Btc => "bc1… or 3…",
         MarketCoin::Doge => "D… or A…",
         MarketCoin::ArcUsd => "0x… Arc address",
+        MarketCoin::Sol => "Solana address (base58)",
     }
 }
 
@@ -83,6 +86,7 @@ pub const fn coin_receive_subtitle(coin: MarketCoin, peerpay_mode: bool) -> &'st
         MarketCoin::Btc => "BTC address · send only BTC",
         MarketCoin::Doge => "DOGE address · send only DOGE",
         MarketCoin::ArcUsd => "USDC on Arc · send only USDC",
+        MarketCoin::Sol => "Solana address · receives SOL and SPL tokens",
     }
 }
 
@@ -149,6 +153,7 @@ pub fn derive_native_coin_address(
                 .map_err(|e| format!("Arc USDC pubkey failed: {e}"))?;
             eth_address_from_uncompressed_pubkey(&pub_uncompressed)
         }
+        MarketCoin::Sol => Err("Solana addresses are derived exclusively in crate::solana".to_string()),
     }
 }
 
@@ -231,6 +236,13 @@ pub fn validate_coin_address(coin: MarketCoin, raw: &str) -> Result<String, Stri
             }
         }
         MarketCoin::ArcUsd => to_eip55_checksum(trimmed),
+        MarketCoin::Sol => {
+            if crate::solana::is_solana_address(trimmed) {
+                Ok(trimmed.to_string())
+            } else {
+                Err("Not a valid Solana address.".to_string())
+            }
+        }
     }
 }
 

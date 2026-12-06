@@ -477,6 +477,14 @@ export function CollectableDetailsPanel({ outpoint }: Props) {
               Stuck covenant tip (legacy). It cannot be sent. Remove it
               from this wallet — the sat stays locked on chain.
             </p>
+          ) : sendBlocked ? (
+            <p
+              className="collectable-details-app"
+              data-aeon-part="send-blocked-reason"
+              role="status"
+            >
+              {sendTitle}
+            </p>
           ) : null}
           {!isModel && item.imageUrl ? (
             <div className="collectable-details-media-actions">

@@ -52,6 +52,8 @@ export function ReceivePanel({ address, identityKey }: Props) {
   const [dataUrl, setDataUrl] = useState<string | null>(null)
   const [viaId, setViaId] = useState('bsv')
   const [swapCoins, setSwapCoins] = useState<MarketSwapCurrency[]>([])
+  const [swapError, setSwapError] = useState<string | null>(null)
+  const [swapRetryTick, setSwapRetryTick] = useState(0)
   const networkOptions = useNetworkOptions()
   const [coinAddress, setCoinAddress] = useState<{ chain: string; address: string } | null>(null)
   const coin = isCoinChain(viaId) ? viaId : null
@@ -107,13 +109,20 @@ export function ReceivePanel({ address, identityKey }: Props) {
 
   useEffect(() => {
     const ac = new AbortController()
+    setSwapError(null)
     void fetchSwapCurrencies({ signal: ac.signal, limit: 12 })
-      .then(setSwapCoins)
-      .catch(() => {
-        /* Keep BSV Instant only if catalog is unreachable. */
+      .then((coins) => {
+        if (!ac.signal.aborted) {
+          setSwapCoins(coins)
+          setSwapError(null)
+        }
+      })
+      .catch((err: unknown) => {
+        if (ac.signal.aborted) return
+        setSwapError(errorText(err) || 'Could not load swap coins.')
       })
     return () => ac.abort()
-  }, [])
+  }, [swapRetryTick])
 
   const nativeReceive = coin || isArcUsd || isSolana
   const value = nativeReceive
@@ -218,6 +227,21 @@ export function ReceivePanel({ address, identityKey }: Props) {
         ]}
         onChange={onViaChange}
       />
+      {networkOptions.length > 1 && swapError ? (
+        <div className="receive-swap-error" data-aeon-part="swap-error" role="alert">
+          <span>Swap coins unavailable: {swapError}</span>{' '}
+          <Button.Root
+            variant="ghost"
+            className="btn btn-ghost"
+            onClick={() => {
+              playWalletSound('soft')
+              setSwapRetryTick((n) => n + 1)
+            }}
+          >
+            <Button.Label>Retry</Button.Label>
+          </Button.Root>
+        </div>
+      ) : null}
       <div className="receive-layout">
         <header className="receive-panel-intro">
           <h3 className="receive-panel-title">

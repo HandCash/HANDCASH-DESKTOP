@@ -177,6 +177,9 @@ pub fn LabsPanel() -> Element {
                                     if enabled { "On" } else { "Off" }
                                 }
                             }
+                            if feature == LabFeature::Solana && enabled {
+                                crate::ui::solana::SolanaRpcSetting {}
+                            }
                         }
                     }
                 }
@@ -555,20 +558,36 @@ pub fn ReceivePanel(
     mut toast: Signal<Option<ToastNotice>>,
 ) -> Element {
     let services = try_use_context::<Arc<AppServices>>();
+    let solana_enabled = services
+        .as_ref()
+        .is_some_and(|svc| crate::solana::is_enabled(svc));
     let mut receive_state = use_signal(move || {
-        let start_coin = if accepted_coins == AcceptedCoins::All {
+        let start_coin = if accepted_coins == AcceptedCoins::All
+            && (initial_coin != crate::machines::MarketCoin::Sol || solana_enabled)
+        {
             initial_coin
         } else {
             crate::machines::MarketCoin::Bsv
         };
-        ("address", start_coin)
+        ("address", start_coin, start_coin.as_str().to_string())
     });
-    let (current_mode, raw_coin) = *receive_state.read();
-    let coin = if accepted_coins == AcceptedCoins::All {
+    let (current_mode, raw_coin, raw_asset) = receive_state.read().clone();
+    let is_solana_selected = accepted_coins == AcceptedCoins::All
+        && solana_enabled
+        && crate::solana::is_solana_asset_id(&raw_asset);
+    let coin = if accepted_coins == AcceptedCoins::All
+        && (raw_coin != crate::machines::MarketCoin::Sol || solana_enabled)
+    {
         raw_coin
     } else {
         crate::machines::MarketCoin::Bsv
     };
+    let mut picker_opts = crate::ui::swaps::network_options_for(accepted_coins);
+    if accepted_coins == AcceptedCoins::All && solana_enabled {
+        if let Some(svc) = services.as_ref() {
+            picker_opts.extend(crate::solana::network_options(svc, Some(&profile)));
+        }
+    }
     let is_bsv = coin == crate::machines::MarketCoin::Bsv;
     let value = if is_bsv {
         if current_mode == "peerpay" {
@@ -603,19 +622,32 @@ pub fn ReceivePanel(
         div {
             class: "nav-child-panel receive-panel",
             "data-aeon-scope": "receive",
-            "data-chain": coin.as_str(),
+            "data-chain": if is_solana_selected { raw_asset.as_str() } else { coin.as_str() },
             if accepted_coins == AcceptedCoins::All {
                 crate::ui::swaps::NetworkPicker {
                     label: "Coin".to_string(),
-                    value: coin.as_str().to_string(),
-                    options: Some(crate::ui::swaps::network_options_for(accepted_coins)),
+                    value: if is_solana_selected { raw_asset.clone() } else { coin.as_str().to_string() },
+                    options: Some(picker_opts),
                     on_change: move |next: String| {
-                        if let Some(c) = crate::swap_service::parse_swap_asset(&next) {
-                            receive_state.write().1 = c;
+                        if solana_enabled && crate::solana::is_solana_asset_id(&next) {
+                            let mut st = receive_state.write();
+                            st.1 = crate::machines::MarketCoin::Sol;
+                            st.2 = next;
+                        } else if let Some(c) = crate::swap_service::parse_swap_asset(&next) {
+                            let mut st = receive_state.write();
+                            st.1 = c;
+                            st.2 = c.as_str().to_string();
                         }
                     },
                 }
             }
+            if is_solana_selected {
+                crate::ui::solana::SolanaReceiveBody {
+                    profile: profile.clone(),
+                    asset_id: raw_asset.clone(),
+                    toast,
+                }
+            } else {
             div { class: "receive-layout",
                 header { class: "receive-panel-intro",
                     h3 { class: "receive-panel-title", "Receive {coin.code()}" }
@@ -718,6 +750,7 @@ pub fn ReceivePanel(
                     }
                 }
             }
+            }
         }
     }
 }
@@ -744,12 +777,27 @@ pub fn SwapPanel(
 }
 
 #[component]
-pub fn ScanPanel(mut nav_child: Signal<Option<NavChild>>) -> Element {
+pub fn ScanPanel(
+    mut nav_child: Signal<Option<NavChild>>,
+    mut toast: Signal<Option<ToastNotice>>,
+) -> Element {
     rsx! {
         div { class: "nav-child-panel",
             crate::ui::devices::QrScanner {
                 hint: "Point your camera at a QR code".to_string(),
-                on_scan: move |raw: String| nav_child.set(Some(NavChild::Send(Some(raw)))),
+                on_scan: move |raw: String| {
+                    if serde_json::from_str::<crate::scan_login::ScanLoginPayload>(raw.trim()).is_ok() {
+                        toast.set(Some(ToastNotice {
+                            title: "Unsupported QR code".into(),
+                            body: Some(
+                                "App sign-in QR codes are no longer supported. Use BRC-100 migration from HandCash web or another HandCash app.".into(),
+                            ),
+                            tone: "error",
+                        }));
+                        return;
+                    }
+                    nav_child.set(Some(NavChild::Send(Some(raw))));
+                },
                 on_cancel: move |_| nav_child.set(None),
             }
         }
@@ -786,8 +834,8 @@ pub fn IdentityCards(
                             onclick: move |_| {
                                 if copy_to_clipboard(&ik_copy).is_ok() {
                                     toast.set(Some(ToastNotice {
-                                        title: "Copied".into(),
-                                        body: Some("Wallet key copied.".into()),
+                                        title: "Copied wallet key".into(),
+                                        body: None,
                                         tone: "success",
                                     }));
                                 }
@@ -2185,7 +2233,7 @@ const CHART_APPS_DESCRIPTION: &str =
     "Small single-purpose apps your wallet runs itself. Not a replacement for websites.";
 
 /// 1:1 port of `SECURITY_ITEMS` in `src/components/SettingsPanel.tsx`.
-const SECURITY_ITEMS: [(SettingSubpage, &str, &str); 7] = [
+const SECURITY_ITEMS: [(SettingSubpage, &str, &str); 6] = [
     (
         SettingSubpage::Backup,
         "Recovery backup",
@@ -2200,11 +2248,6 @@ const SECURITY_ITEMS: [(SettingSubpage, &str, &str); 7] = [
         SettingSubpage::DeviceHandoff,
         "Device backup",
         "Keep a copy on your other device",
-    ),
-    (
-        SettingSubpage::SigninEmail,
-        "Sign-in email",
-        "For new devices that can\u{2019}t reach this one",
     ),
     (
         SettingSubpage::Import,
@@ -2238,7 +2281,7 @@ fn setting_icon(sub: SettingSubpage) -> Element {
             rsx! { EncryptIcon { size: 20 } }
         }
         SettingSubpage::HistoryBackup => rsx! { DownloadIcon { size: 20 } },
-        SettingSubpage::DeviceHandoff | SettingSubpage::SigninEmail => {
+        SettingSubpage::DeviceHandoff => {
             rsx! { DevicesIcon { size: 20 } }
         }
         SettingSubpage::Import | SettingSubpage::RecoverTx => rsx! { RefreshIcon { size: 20 } },
@@ -3225,7 +3268,8 @@ pub fn SettingSubpagePanel(
         SettingSubpage::Import => {
             let svc_import = Arc::clone(&services);
             rsx! {
-                div { class: "nav-child-panel", style: "display: flex; flex-direction: column; gap: 14px;",
+                crate::ui::import::ImportPanel {}
+                div { class: "nav-child-panel", style: "display: flex; flex-direction: column; gap: 14px; margin-top: 16px;",
                     h3 { "Import BRC-38 / BRC-39 backup" }
                     p { class: "settings-row-desc",
                         "Merge an encrypted .brc39 backup or a BRC-38 JSON backup into this account's SQLite WAL store. Existing outputs and proven items are never removed."
@@ -3312,9 +3356,6 @@ pub fn SettingSubpagePanel(
         },
         SettingSubpage::DeviceHandoff => rsx! {
             DeviceHandoffPanel { nav_child, toast }
-        },
-        SettingSubpage::SigninEmail => rsx! {
-            SigninEmailPanel { toast }
         },
         SettingSubpage::WipeWallet => rsx! {
             WipeWalletPanel {
@@ -4404,127 +4445,6 @@ fn DeviceHandoffPanel(
             SettingsFeatureAbout {
                 tags: &["BRC-108", "BRC-246", "BRC-249"],
                 copy: "Devices share a vault by holding separate accounts and exchanging signed release requests directly over the vault link.",
-            }
-        }
-    }
-}
-
-/// 1:1 port of `src/components/settings/SigninEmailPanel.tsx`.
-#[component]
-fn SigninEmailPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
-    let services = use_context::<Arc<AppServices>>();
-    let mut current_email = use_signal(|| services.signin_email());
-    let mut editing = use_signal(|| false);
-    let mut email_input = use_signal(|| services.signin_email().unwrap_or_default());
-
-    let cur = current_email.read().clone();
-    let is_editing = *editing.read() || cur.is_none();
-    let svc_save = Arc::clone(&services);
-    let svc_remove = Arc::clone(&services);
-
-    rsx! {
-        div {
-            class: "settings-detail settings-detail-compact settings-scroll",
-            "data-aeon-scope": "signin-email",
-            div { class: "confirm-password-copy",
-                h3 { class: "confirm-password-title", "Sign-in email" }
-                p { class: "confirm-password-lede",
-                    "Optional email hint used when requesting a sign-in approval from your other devices."
-                }
-            }
-
-            if let Some(ref saved) = cur {
-                if !is_editing {
-                    ul { class: "settings-list",
-                        li {
-                            list_row::Root { "data-aeon-layout": "control",
-                                list_row::Label { "{saved}" }
-                                list_row::Description { "Stored locally on this device" }
-                                list_row::Trailing {
-                                    div { class: "actions",
-                                        button::Root {
-                                            variant: button::ButtonVariant::Ghost,
-                                            class: "btn btn-ghost",
-                                            onclick: move |_| {
-                                                email_input.set(current_email.read().clone().unwrap_or_default());
-                                                editing.set(true);
-                                            },
-                                            button::Label { "Change" }
-                                        }
-                                        button::Root {
-                                            variant: button::ButtonVariant::Ghost,
-                                            class: "btn btn-ghost",
-                                            onclick: move |_| {
-                                                svc_remove.set_signin_email(None);
-                                                current_email.set(None);
-                                                email_input.set(String::new());
-                                                editing.set(false);
-                                                toast.set(Some(ToastNotice {
-                                                    title: "Sign-in email removed".into(),
-                                                    body: None,
-                                                    tone: "info",
-                                                }));
-                                            },
-                                            button::Label { "Remove" }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if is_editing {
-                form {
-                    class: "confirm-password-gate",
-                    onsubmit: move |e| {
-                        e.prevent_default();
-                        let val = email_input.read().trim().to_string();
-                        if !val.contains('@') {
-                            toast.set(Some(ToastNotice {
-                                title: "Invalid email".into(),
-                                body: Some("Enter a valid email address.".into()),
-                                tone: "error",
-                            }));
-                            return;
-                        }
-                        svc_save.set_signin_email(Some(&val));
-                        current_email.set(Some(val));
-                        editing.set(false);
-                        toast.set(Some(ToastNotice {
-                            title: "Sign-in email saved".into(),
-                            body: None,
-                            tone: "success",
-                        }));
-                    },
-                    label { class: "field",
-                        span { "Email address" }
-                        input {
-                            r#type: "email",
-                            placeholder: "you@example.com",
-                            value: "{email_input}",
-                            oninput: move |e| email_input.set(e.value()),
-                        }
-                    }
-                    div { class: "actions",
-                        button::Root {
-                            variant: button::ButtonVariant::Solid,
-                            button_type: "submit",
-                            class: "btn btn-primary",
-                            disabled: email_input.read().trim().is_empty(),
-                            button::Label { "Save email" }
-                        }
-                        if cur.is_some() {
-                            button::Root {
-                                variant: button::ButtonVariant::Ghost,
-                                class: "btn btn-ghost",
-                                onclick: move |_| editing.set(false),
-                                button::Label { "Cancel" }
-                            }
-                        }
-                    }
-                }
             }
         }
     }

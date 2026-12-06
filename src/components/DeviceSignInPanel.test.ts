@@ -4,15 +4,15 @@ import { describe, expect, it } from 'vitest'
 
 const source = fs.readFileSync(path.join(__dirname, 'DeviceSignInPanel.tsx'), 'utf8')
 
-describe('device sign-in entry', () => {
-  it('is the QR plus the typed code: no email entry, no email code, no relay step', () => {
+describe('BRC-100 migration entry panel', () => {
+  it('retires legacy app sign-in QR and email flows', () => {
     expect(source).not.toMatch(/type="email"/)
     expect(source).not.toMatch(/requestSigninCode|startNewDeviceSignin|autoComplete="one-time-code"/)
-    expect(source).not.toMatch(/step: 'email'|step: 'code'|step: 'relay'/)
+    expect(source).not.toMatch(/startScanLoginSession|runScanLoginRelay|scan-login-qr|signinEmail/)
   })
 
-  it('never hands a signin email to the caller', () => {
-    expect(source).toMatch(/signinEmail: null/)
-    expect(source).not.toMatch(/signinEmail: email/)
+  it('directs existing wallets to BRC-100 secure migration or recovery phrase', () => {
+    expect(source).toContain('BRC-100')
+    expect(source).toContain('Use recovery phrase')
   })
 })

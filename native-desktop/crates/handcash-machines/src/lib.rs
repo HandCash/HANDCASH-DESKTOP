@@ -1,7 +1,7 @@
 // Copyright HandCash. Licensed under the Apache License, Version 2.0.
 //! Lossless pure-Rust HandCash statecharts built on [`aeon_core`] and [`aeon_primitives`].
 //!
-//! Every chart from `src/machines/machineManifest.ts` (61 total) is ported here with:
+//! Every chart from `src/machines/machineManifest.ts` (56 total) is ported here with:
 //! - closed hierarchical / parallel `State` types projecting through `aeon_core::state_to_attr`,
 //! - lossless `Context`, `Event`, and `Input` types,
 //! - pure declarative `Effect` emission via [`HandCashChart::step`] (no hidden I/O inside transitions),
@@ -35,7 +35,6 @@ pub mod collectable_send;
 pub mod collectable_send_run;
 pub mod dev_keys_panel;
 pub mod device_backup;
-pub mod entry_mesh;
 pub mod fiat_currency_menu;
 pub mod grant_expiry;
 pub mod history_recovery;
@@ -51,14 +50,10 @@ pub mod market_seller_settlement;
 pub mod model_viewer;
 pub mod notes;
 pub mod offer;
-pub mod onboard_email;
 pub mod pairing_code;
 pub mod permission_decision;
 pub mod public_identities;
-pub mod qr_reveal;
 pub mod qr_scanner;
-pub mod recording_player;
-pub mod relay_signin;
 pub mod send;
 pub mod server_wallet_recover;
 pub mod settings_preferences;

@@ -274,7 +274,6 @@ pub enum SettingSubpage {
     Backup,
     HistoryBackup,
     DeviceHandoff,
-    SigninEmail,
     Import,
     Unlock,
     WipeWallet,
@@ -296,7 +295,6 @@ impl SettingSubpage {
             Self::Backup => "Recovery backup",
             Self::HistoryBackup => "History",
             Self::DeviceHandoff => "Device backup",
-            Self::SigninEmail => "Sign-in email",
             Self::Import => "Import",
             Self::Unlock => "Unlock",
             Self::WipeWallet => "Wipe wallet",
@@ -392,7 +390,7 @@ impl NavChild {
     }
 }
 
-/// Mirrors `MarketCoin` in `src/wallet/tickerCoin.ts` (`bsv | ltc | bch | btc | doge | arc-usd`).
+/// Mirrors `MarketCoin` in `src/wallet/tickerCoin.ts` (`bsv | ltc | bch | btc | doge | arc-usd | sol`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MarketCoin {
     #[default]
@@ -402,6 +400,7 @@ pub enum MarketCoin {
     Btc,
     Doge,
     ArcUsd,
+    Sol,
 }
 
 impl MarketCoin {
@@ -422,6 +421,7 @@ impl MarketCoin {
             Self::Btc => "btc",
             Self::Doge => "doge",
             Self::ArcUsd => "arc-usd",
+            Self::Sol => "sol",
         }
     }
 
@@ -433,6 +433,7 @@ impl MarketCoin {
             "btc" => Some(Self::Btc),
             "doge" => Some(Self::Doge),
             "arc-usd" | "usdc" => Some(Self::ArcUsd),
+            "sol" | "solana" => Some(Self::Sol),
             _ => None,
         }
     }
@@ -445,6 +446,7 @@ impl MarketCoin {
             Self::Btc => "Bitcoin",
             Self::Doge => "Dogecoin",
             Self::ArcUsd => "USDC (Arc)",
+            Self::Sol => "Solana",
         }
     }
 
@@ -456,6 +458,7 @@ impl MarketCoin {
             Self::Btc => "BTC",
             Self::Doge => "DOGE",
             Self::ArcUsd => "USDC",
+            Self::Sol => "SOL",
         }
     }
 
@@ -466,6 +469,7 @@ impl MarketCoin {
     pub const fn decimals(self) -> u32 {
         match self {
             Self::ArcUsd => 6,
+            Self::Sol => 9,
             _ => 8,
         }
     }
@@ -478,6 +482,7 @@ impl MarketCoin {
             Self::Btc => "What is Bitcoin?",
             Self::Doge => "What is Dogecoin?",
             Self::ArcUsd => "What is USDC (Arc)?",
+            Self::Sol => "What is Solana?",
         }
     }
 
@@ -489,6 +494,7 @@ impl MarketCoin {
             Self::Btc => "Bitcoin is the original decentralized digital currency secured by proof-of-work.",
             Self::Doge => "Dogecoin is an open-source peer-to-peer digital currency favored for fast, low-fee everyday transfers.",
             Self::ArcUsd => "USDC on Arc is a dollar-pegged stablecoin available for experimental wrapping and holding in HandCash.",
+            Self::Sol => "Solana is a high-throughput proof-of-stake blockchain for native SOL and SPL tokens, accessed directly via JSON-RPC.",
         }
     }
 }

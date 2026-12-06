@@ -280,6 +280,28 @@ export function marketOfferLockKey(fields: MarketOfferFields): string {
   return fields.version === 2 ? fields.listingKey! : fields.sellerIdentityKey
 }
 
+/** Bytes signed by the seller to authenticate a BRC-48 market offer. */
+export function marketOfferSignedPayload(fields: MarketOfferFields): number[] {
+  return marketOfferFieldBytes(fields).flat()
+}
+
+/** Encode a BRC-48 PushDrop market offer locking script with an externally produced DER signature. */
+export function encodeMarketOfferWithSignature(
+  fields: MarketOfferFields,
+  signature: number[],
+): string {
+  const normalized = normalizeMarketOfferFields(fields)
+  const offerFields = marketOfferFieldBytes(normalized)
+  const pushes = [...offerFields, signature]
+  const script = new Script()
+  script.writeBin(Utils.toArray(marketOfferLockKey(normalized), 'hex'))
+  script.writeOpCode(OP_CHECKSIG)
+  for (const field of pushes) writeMinimalBin(script, field)
+  for (let i = 0; i < Math.floor(pushes.length / 2); i++) script.writeOpCode(OP_2DROP)
+  if (pushes.length % 2) script.writeOpCode(OP_DROP)
+  return script.toHex()
+}
+
 /**
  * Final BRC-48 PushDrop wire format shared with tm_1sat_market.
  *
@@ -293,24 +315,16 @@ export function encodeMarketOffer(fields: MarketOfferFields, rootKey: PrivateKey
   if (rootKey.toPublicKey().toString() !== normalized.sellerIdentityKey) {
     throw new Error('Offer signing key does not match seller identity')
   }
-  const offerFields = marketOfferFieldBytes(normalized)
   const signer =
     normalized.version === 2
       ? new KeyDeriver(rootKey).derivePrivateKey(MARKET_OFFER_SIGNATURE_PROTOCOL, MARKET_OFFER_SIGNATURE_KEY_ID, 'anyone')
       : rootKey
-  const encodedSignature = signer.sign(offerFields.flat()).toDER()
+  const encodedSignature = signer.sign(marketOfferSignedPayload(normalized)).toDER()
   const signature =
     typeof encodedSignature === 'string'
       ? Utils.toArray(encodedSignature, 'hex')
       : encodedSignature
-  const pushes = [...offerFields, signature]
-  const script = new Script()
-  script.writeBin(Utils.toArray(marketOfferLockKey(normalized), 'hex'))
-  script.writeOpCode(OP_CHECKSIG)
-  for (const field of pushes) writeMinimalBin(script, field)
-  for (let i = 0; i < Math.floor(pushes.length / 2); i++) script.writeOpCode(OP_2DROP)
-  if (pushes.length % 2) script.writeOpCode(OP_DROP)
-  return script.toHex()
+  return encodeMarketOfferWithSignature(normalized, signature)
 }
 
 export function parseMarketOffer(lockingScriptHex: string): MarketOfferFields {

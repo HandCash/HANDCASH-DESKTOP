@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "description": "HandCash wallet UI core — one renderer shared by Desktop and Mobile shells. Do not fork; change HANDCASH-DESKTOP/src and bump this version with Desktop.",
-  "license": "Open BSV License",
+  "license": "Apache-2.0",
   "exports": {
     "./App": "../../src/App.tsx",
     "./App.tsx": "../../src/App.tsx",

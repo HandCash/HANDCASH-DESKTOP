@@ -649,7 +649,7 @@ fn eval_shot(
             if qr.overlaps(&mr, 1.0) {
                 hero_issues.push(format!(".identity-qr ({qr:?}) overlaps .identity-meta ({mr:?})"));
             }
-            if width >= 820 && mr.x + 1.0 < qr.right() {
+            if width > handcash_app::shell::HANDCASH_COMPACT_BREAKPOINT_PX as u32 && mr.x + 1.0 < qr.right() {
                 hero_issues.push(format!(
                     "wide hero should place .identity-meta beside QR (qr.right={:.1}, meta.x={:.1})",
                     qr.right(),
@@ -1251,7 +1251,7 @@ struct NavStepSpec {
     click_title: Option<String>,
 }
 
-fn is_ignorable_node(session: &AeonNativeSession, id: NodeId) -> bool {
+fn is_ignorable_self(session: &AeonNativeSession, id: NodeId) -> bool {
     let Some(n) = session.tree.get(id) else { return true; };
     if n.attr("aria-hidden") == Some("true") {
         return true;
@@ -1270,6 +1270,17 @@ fn is_ignorable_node(session: &AeonNativeSession, id: NodeId) -> bool {
         }
     }
     matches!(n.tag(), Some("style" | "link" | "script" | "canvas"))
+}
+
+fn is_ignorable_node(session: &AeonNativeSession, id: NodeId) -> bool {
+    if is_ignorable_self(session, id) {
+        return true;
+    }
+    session
+        .tree
+        .ancestors(id)
+        .into_iter()
+        .any(|anc| is_ignorable_self(session, anc))
 }
 
 fn node_label(session: &AeonNativeSession, id: NodeId) -> String {
@@ -1628,7 +1639,16 @@ fn eval_screen_shot(
         }
 
         if matches!(node.tag(), Some("button" | "input" | "textarea")) {
-            if rect.w < 12.0 || rect.h < 12.0 {
+            let is_carousel_dot = node.tag() == Some("button")
+                && session.tree.ancestors(node.id).into_iter().any(|anc| {
+                    session.tree.get(anc).is_some_and(|n| {
+                        n.attr("class").is_some_and(|c| {
+                            c.split_whitespace().any(|tok| tok == "bsv-carousel-dots")
+                        })
+                    })
+                });
+            let min_dim = if is_carousel_dot { 3.0 } else { 12.0 };
+            if rect.w < min_dim || rect.h < min_dim {
                 if collapsed.len() < 15 {
                     collapsed.push(format!("{} tiny {:.1}x{:.1}", node_label(&session, node.id), rect.w, rect.h));
                 }
@@ -1681,13 +1701,20 @@ fn eval_screen_shot(
         // Sibling overlap check
         let skip_overlap = pcls.split_whitespace().any(|tok| matches!(
             tok,
-            "status-pill" | "wallet-nav-titlebar-label" | "auth-shell" | "text-overflow-carousel" | "ticker-track" | "ticker-marquee"
+            "status-pill" | "wallet-nav-titlebar-label" | "auth-shell" | "text-overflow-carousel" | "ticker-track" | "ticker-marquee" | "password-field"
         ));
+        let is_swap_pair = parent.attr("data-aeon-part") == Some("pair");
         if !skip_overlap && children.len() >= 2 && children.len() <= 24 {
             for i in 0..children.len() {
                 for j in (i + 1)..children.len() {
                     let (a_id, a) = children[i];
                     let (b_id, b) = children[j];
+                    if is_swap_pair
+                        && (session.tree.get(a_id).and_then(|n| n.attr("data-aeon-part")) == Some("flip")
+                            || session.tree.get(b_id).and_then(|n| n.attr("data-aeon-part")) == Some("flip"))
+                    {
+                        continue;
+                    }
                     let ox = a.right().min(b.right()) - a.x.max(b.x);
                     let oy = a.bottom().min(b.bottom()) - a.y.max(b.y);
                     if ox > 3.0 && oy > 3.0 {
@@ -1861,8 +1888,8 @@ fn eval_screen_shot(
         }
     }
 
-    // (e) Compact bottom nav tabs (420px): all 6 tabs equal height & inside track
-    if width <= 820 {
+    // (e) Compact bottom nav tabs (<= 900px): all 6 tabs equal height & inside track
+    if width <= handcash_app::shell::HANDCASH_COMPACT_BREAKPOINT_PX as u32 {
         if let Some(track) = find_visible_by_class(&session, "wallet-nav-bar-track") {
             if let Some(tr) = node_rect(&session, track) {
                 let tabs: Vec<RectBox> = session.tree.get(track).map(|n| {
@@ -1885,8 +1912,8 @@ fn eval_screen_shot(
         }
     }
 
-    // (f) QR image checks on screens that render a QR code (auth-signin, receive)
-    if spec.name.ends_with("auth-signin") || spec.name.ends_with("receive") {
+    // (f) QR image checks on screens that render a QR code (receive)
+    if spec.name.ends_with("receive") {
         let imgs: Vec<(NodeId, RectBox)> = session.tree.nodes.iter().flatten().filter_map(|n| {
             if n.tag() == Some("img") {
                 let r = node_rect(&session, n.id)?;
@@ -1911,12 +1938,23 @@ fn eval_screen_shot(
             }
         }
     }
+    // (f2) Sign-in / migration panel check on screens/auth-signin
+    if spec.name.ends_with("auth-signin") {
+        let has_panel = session.tree.nodes.iter().flatten().any(|n| {
+            n.attr("data-aeon-scope") == Some("device-signin")
+                && node_rect(&session, n.id).is_some_and(|r| r.w > 120.0 && r.h > 80.0)
+        });
+        if !has_panel {
+            component_issues.push("screens/auth-signin missing visible [data-aeon-scope='device-signin'] panel".into());
+        }
+    }
 
     // (g) Friends cards/rows check on screens/friends
     if spec.name.ends_with("friends") {
-        let friend_cards = find_all_class(&session, "collection-card");
+        let friend_cards = find_all_class(&session, "friend-grid-card");
+        let collection_cards = find_all_class(&session, "collection-card");
         let friend_rows = find_all_class(&session, "friend-row");
-        if friend_cards.is_empty() && friend_rows.is_empty() {
+        if friend_cards.is_empty() && collection_cards.is_empty() && friend_rows.is_empty() {
             component_issues.push("friends screen rendered 0 friend cards/rows despite 2 seeded friends".into());
         }
     }
@@ -2220,6 +2258,28 @@ fn build_demo_permission(kind: &str) -> Option<handcash_app::brc100_native::Pend
             monthly_cap: None,
             signing_required: false,
         })),
+        "signature-long-host" => Some(PendingPermissionModal::Action(PendingPromptView {
+            id: 107,
+            kind: "action".into(),
+            origin: "https://brc-cloud.bcryderman.workers.dev".into(),
+            app_name: "brc-cloud.bcryderman.workers.dev".into(),
+            method: "createSignature".into(),
+            title: "Sign data".into(),
+            summary: "brc-cloud.bcryderman.workers.dev requests createSignature. Approve only if you initiated this request.".into(),
+            details: vec!["protocol: wallet identity proof".into()],
+            grant_duration: "session".into(),
+            amount_primary: None,
+            amount_secondary: None,
+            amount_label: None,
+            amount_note: None,
+            item_outpoint: None,
+            token_id: None,
+            item_name: None,
+            item_image_url: None,
+            preview_kind: None,
+            monthly_cap: None,
+            signing_required: false,
+        })),
         _ => None,
     }
 }
@@ -2421,7 +2481,7 @@ fn eval_permission_shot(
     let mut overlaps: Vec<String> = Vec::new();
     let mut collapsed: Vec<String> = Vec::new();
     let mut occlusions: Vec<String> = Vec::new();
-    let misalignments: Vec<String> = Vec::new();
+    let mut misalignments: Vec<String> = Vec::new();
     let mut visual_issues: Vec<String> = Vec::new();
     let mut component_issues: Vec<String> = Vec::new();
 
@@ -2548,7 +2608,7 @@ fn eval_permission_shot(
     // Mode-specific permission oracle checks
     let is_connect = spec.prompt.starts_with("connect");
     let is_mint = spec.prompt == "mint-token-gated";
-    let is_compact = width <= 820;
+    let is_compact = width <= handcash_app::shell::HANDCASH_COMPACT_BREAKPOINT_PX as u32;
     if active_perm_active {
         if spec.vault == "locked" {
             let scope_name = if is_connect { "connect-permission" } else { "action-permission" };
@@ -2623,6 +2683,57 @@ fn eval_permission_shot(
         }
 
         // Prompt-specific content checks
+        // Structural alignment checks: .permission-meta dt/dd must stack vertically and left-align
+        for meta_id in find_all_class(&session, "permission-meta") {
+            if is_ignorable_node(&session, meta_id) { continue; }
+            let Some(meta_node) = session.tree.get(meta_id) else { continue; };
+            for &row_id in &meta_node.children {
+                let Some(row_node) = session.tree.get(row_id) else { continue; };
+                let mut dt_rect = None;
+                let mut dd_rect = None;
+                for &cid in &row_node.children {
+                    if let Some(cn) = session.tree.get(cid) {
+                        if cn.tag() == Some("dt") { dt_rect = node_rect(&session, cid); }
+                        if cn.tag() == Some("dd") { dd_rect = node_rect(&session, cid); }
+                    }
+                }
+                if let (Some(dt), Some(dd)) = (dt_rect, dd_rect) {
+                    if dd.y < dt.bottom() - 1.5 {
+                        misalignments.push(format!(".permission-meta dt ({:.1}..{:.1}) and dd (y={:.1}) not vertically stacked", dt.y, dt.bottom(), dd.y));
+                    }
+                    if (dt.x - dd.x).abs() > 2.5 {
+                        misalignments.push(format!(".permission-meta dt.x={:.1} != dd.x={:.1}", dt.x, dd.x));
+                    }
+                }
+            }
+        }
+        // Modal action bar must be horizontally centered inside .permission-modal
+        if let (Some(mr), Some(ar)) = (
+            find_visible_by_class(&session, "permission-modal").and_then(|id| node_rect(&session, id)),
+            find_visible_by_class(&session, "permission-request-actions").and_then(|id| node_rect(&session, id)),
+        ) {
+            let left_inset = ar.x - mr.x;
+            let right_inset = mr.right() - ar.right();
+            if (left_inset - right_inset).abs() > 6.0 {
+                misalignments.push(format!(".permission-request-actions asymmetric inside .permission-modal: left={left_inset:.1}px right={right_inset:.1}px"));
+            }
+        }
+        // Grant duration items must all remain visible inside .grant-duration
+        if let Some(gd_id) = find_visible_by_class(&session, "grant-duration") {
+            if let Some(gdr) = node_rect(&session, gd_id) {
+                let items = find_all_part_within(&session, gd_id, "item");
+                if items.len() < 5 {
+                    component_issues.push(format!(".grant-duration expected 5 items, got {}", items.len()));
+                }
+                for item_id in items {
+                    if let Some(ir) = node_rect(&session, item_id) {
+                        if ir.w < 16.0 || ir.h < 20.0 || ir.right() > gdr.right() + 2.0 || ir.x < gdr.x - 2.0 {
+                            clipping.push(format!("grant-duration item ({:.1},{:.1},{:.1}x{:.1}) outside container ({:.1}..{:.1})", ir.x, ir.y, ir.w, ir.h, gdr.x, gdr.right()));
+                        }
+                    }
+                }
+            }
+        }
         if is_connect {
             if find_visible_by_class(&session, "scope-list").is_none() {
                 component_issues.push("Connect prompt missing visible .scope-list".into());

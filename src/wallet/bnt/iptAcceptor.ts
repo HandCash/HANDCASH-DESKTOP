@@ -30,6 +30,8 @@ type Request = {
  * policy and funding. No signature escapes before journaling.
  * A pending request is NOT signed again: a replay returns it still pending.
  */
+export type IptAcceptor = ReturnType<typeof createIptAcceptor>
+
 export function createIptAcceptor(host: {
   journal: IptReservationJournal
   wallet: Pick<WalletInterface, 'decrypt'>

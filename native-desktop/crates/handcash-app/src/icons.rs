@@ -80,15 +80,18 @@ pub fn FiatFlagIcon(
     let src = fiat_flag_data_uri(code);
     let pixels = fiat_flag_image_attr(code);
     rsx! {
-        img {
-            class: "{class}",
-            src: "{src}",
-            "aeon-image": pixels,
-            width: "{size}",
-            height: "{size}",
-            alt: "",
-            aria_hidden: true,
-            draggable: false,
+        span {
+            class: "deferred-image",
+            "data-aeon-state": "ready",
+            img {
+                class: "{class}",
+                src: "{src}",
+                "aeon-image": pixels,
+                width: "{size}",
+                height: "{size}",
+                alt: "",
+                draggable: false,
+            }
         }
     }
 }
@@ -132,7 +135,7 @@ fn bundled_image_attr(
     Some(aeon_native::ImageAttr::new(pixels).into_attr_value())
 }
 
-/// `aeon-image` attribute for the HandCash mark (Alpha renderer only; `None` on Blitz).
+/// `aeon-image` attribute for the HandCash mark (`aeon` feature only; `None` on mobile/SSR builds).
 fn handcash_mark_image_attr() -> Option<dioxus::dioxus_core::AttributeValue> {
     #[cfg(feature = "aeon")]
     {
@@ -143,7 +146,7 @@ fn handcash_mark_image_attr() -> Option<dioxus::dioxus_core::AttributeValue> {
     None
 }
 
-/// `aeon-image` attribute for the BSV logo (Alpha renderer only; `None` on Blitz).
+/// `aeon-image` attribute for the BSV logo (`aeon` feature only; `None` on mobile/SSR builds).
 pub fn bsv_logo_image_attr() -> Option<dioxus::dioxus_core::AttributeValue> {
     #[cfg(feature = "aeon")]
     {
@@ -204,7 +207,7 @@ pub fn HandCashMarkIcon(#[props(default = 24)] size: u32) -> Element {
 }
 
 /// Wide geometric Syncopate Bold `HANDCASH` vector wordmark matching `src/components/BrandLogo.tsx`
-/// and `src/assets/brand/handcash-wordmark.svg` in Blitz without requiring remote Google Fonts.
+/// and `src/assets/brand/handcash-wordmark.svg` natively without requiring remote Google Fonts.
 #[component]
 pub fn HandCashWordmarkSvg() -> Element {
     rsx! {
@@ -816,6 +819,9 @@ pub fn ChainMark(
     #[props(default = 18)] size: u32,
     #[props(default = false)] symbol_only: bool,
 ) -> Element {
+    if coin == "sol" {
+        return rsx! { crate::ui::solana::SolanaMark { size, symbol_only } };
+    }
     let glyphs: Vec<&'static str> = match coin.as_str() {
         "ltc" => vec![CHAIN_GLYPH_LTC],
         "bch" => vec![CHAIN_GLYPH_BCH],
@@ -898,11 +904,17 @@ pub fn CloudUploadIcon(#[props(default = 20)] size: u32) -> Element {
     }
 }
 
-/// TS `TickerCoinMark`: the BSV logo for `bsv`, otherwise the disc chain mark.
+/// TS `TickerCoinMark`: the BSV logo for `bsv`, Solana/SPL marks via `ui::solana`, otherwise the disc chain mark.
 #[component]
 pub fn TickerCoinMark(coin: String, #[props(default = 18)] size: u32) -> Element {
     if coin == "bsv" {
         return rsx! { BsvLogoMark { size } };
+    }
+    if coin == "sol" {
+        return rsx! { crate::ui::solana::SolanaMark { size } };
+    }
+    if let Some(mint) = crate::solana::spl_mint_from_asset_id(&coin) {
+        return rsx! { crate::ui::solana::SplTokenMark { mint: mint.to_string(), size } };
     }
     rsx! { ChainMark { coin, size } }
 }

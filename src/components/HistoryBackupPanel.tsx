@@ -79,6 +79,7 @@ export function HistoryBackupPanel() {
   const [localSnaps, setLocalSnaps] = useState<LocalBrc39ArchiveMeta[]>([])
   const [cloudDetail, setCloudDetail] = useState<string | null>(null)
   const [sides, setSides] = useState<HistorySides | null>(null)
+  const [remoteCorrupt, setRemoteCorrupt] = useState<string | null>(null)
   const canConfirm = exportTick >= 0 && canConfirmHistoryBackup()
   const resolvedUrl = resolveHistoryBackupBaseUrl(prefs)
   const effectiveUrl = resolvedUrl || displayHistoryBackupBaseUrl(prefs)
@@ -177,6 +178,7 @@ export function HistoryBackupPanel() {
   }
 
   const uploaded = async (result: { exportedAt: number }) => {
+    setRemoteCorrupt(null)
     setPrefs(getHistoryBackupPrefs())
     playWalletSound('success')
     toastSuccess('Uploaded', formatWhen(result.exportedAt))
@@ -211,6 +213,39 @@ export function HistoryBackupPanel() {
   }
 
   /**
+   * Operator-confirmed replacement ONLY when the remote backup failed to
+   * decrypt or parse (corrupt cloud copy) so normal merge cannot unblock upload.
+   */
+  const runForceOverwriteCorrupt = async () => {
+    if (!historyUnlocked) return
+    const outcome = await action.run(
+      'upload',
+      async () => {
+        ensureSuggestedHistoryBackupUrl()
+        clearBackupBackoff()
+        retryHistoryHostNow()
+        await uploaded(
+          await uploadBrc39Backup(password ?? '', {
+            passwordAlreadyVerified: true,
+            force: true,
+          }),
+        )
+      },
+      {
+        confirm: {
+          title: 'Overwrite corrupt cloud backup?',
+          body: 'The cloud copy could not be decrypted or parsed. Replacing it uploads this device’s current history and discards the unreadable remote blob.',
+          confirmLabel: 'Replace cloud backup',
+          cancelLabel: 'Cancel',
+        },
+      },
+    )
+    setPrefs(getHistoryBackupPrefs())
+    if (!outcome.ok) return fail('Force upload failed', outcome)
+    await refreshSides()
+  }
+
+  /**
    * The everyday restore: merge the cloud copy into this ledger. Additive —
    * nothing this device holds is dropped — so it runs without a prompt.
    */
@@ -220,6 +255,7 @@ export function HistoryBackupPanel() {
       ensureSuggestedHistoryBackupUrl()
       clearBackupBackoff()
       const result = await downloadAndRestoreBrc39Backup(password)
+      setRemoteCorrupt(null)
       const recomposed = await recomposeWallet({
         password: password ?? undefined,
         history: 'skip',
@@ -232,6 +268,11 @@ export function HistoryBackupPanel() {
           (recomposed.spendableSats != null ? ` · ${recomposed.spendableSats.toLocaleString()} sats` : ''),
       )
     })
+    if (!outcome.ok && outcome.error !== null) {
+      if (/decrypt|corrupt|invalid|json|parse|brc-?3[89]|malformed|truncated|magic/i.test(outcome.error)) {
+        setRemoteCorrupt(outcome.error)
+      }
+    }
     fail('Restore failed', outcome)
     await refreshSides()
   }
@@ -333,6 +374,22 @@ export function HistoryBackupPanel() {
                   <Button.Label>{action.running('restore') ? 'Restoring…' : 'Restore'}</Button.Label>
                 </Button.Root>
               </SettingsControlRow>
+              {remoteCorrupt ? (
+                <SettingsControlRow
+                  label="Replace corrupt cloud backup"
+                  description={`Cloud backup could not be read (${remoteCorrupt}). Replace it with this device’s history.`}
+                >
+                  <Button.Root
+                    variant="ghost"
+                    className="btn btn-ghost"
+                    disabled={busy || !effectiveUrl}
+                    data-aeon-part="force-overwrite-corrupt"
+                    onClick={() => void runForceOverwriteCorrupt()}
+                  >
+                    <Button.Label>{action.running('upload') ? 'Replacing…' : 'Overwrite'}</Button.Label>
+                  </Button.Root>
+                </SettingsControlRow>
+              ) : null}
             </>
           ) : null}
         </ul>

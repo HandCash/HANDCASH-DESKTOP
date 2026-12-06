@@ -1,5 +1,5 @@
 // Copyright HandCash. Licensed under the Apache License, Version 2.0.
-//! Makes the shared TS stylesheets match inside Blitz.
+//! Makes the shared TS stylesheets match inside aeon-native.
 //!
 //! The TS app tags `<html>` (`data-aeon-mode`, `data-aeon-platform`,
 //! `layout-compact`, `platform-darwin`) and ~480 rules in `handcash.css`,
@@ -23,10 +23,12 @@ use crate::theme::{AEON_ELECTRON_CSS, HANDCASH_CSS, LAYOUT_COMPACT_CSS};
 
 /// Class carried by the app root div that stands in for `<html>`.
 pub const ROOT_CLASS: &str = "hc-root";
-/// Width-based compact/wide split so tiled desktop windows (where height > width)
-/// stay in desktop mode and only narrow/mobile viewports enter compact mode.
-pub const COMPACT_MEDIA: &str = "(max-width: 820px)";
-pub const WIDE_MEDIA: &str = "(min-width: 821px)";
+/// Width-based compact/wide split matching `shell::HANDCASH_COMPACT_BREAKPOINT_PX` (900px),
+/// `src/wallet/layoutViewport.ts` (`COMPACT_MAX_WIDTH_PX = 900`), and `src/styles/handcash.css`
+/// (`@media (max-width: 900px)` / `@media (min-width: 901px)`) so tiled desktop windows wider
+/// than 900px stay in 2-column desktop mode and there is no middle-width dead zone.
+pub const COMPACT_MEDIA: &str = "(max-width: 900px)";
+pub const WIDE_MEDIA: &str = "(min-width: 901px)";
 
 /// `data-aeon-platform` value the TS shell puts on `<html>` (`src/main.tsx`).
 pub const PLATFORM: &str = crate::platform::PLATFORM;
@@ -377,7 +379,7 @@ fn normalize_selector_ws(sel: &str) -> String {
     compact.trim().to_string()
 }
 
-/// Rewrites `:has(...)` selectors (unsupported by Stylo 0.8.0 in Blitz) into
+/// Rewrites `:has(...)` selectors (unsupported by Stylo) into
 /// equivalent descendant, state-attribute, or structural selectors.
 fn rewrite_has_clauses(sel: &str) -> Option<String> {
     if !sel.contains(":has(") {

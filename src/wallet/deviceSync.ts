@@ -25,7 +25,6 @@ import { accountKeyScopeFor } from './accountLocalKeys'
  */
 import { listFriends, mergeFriends, type Friend } from './friends'
 import {
-  downloadAndRestoreBrc39Backup,
   replaceLocalHistoryFromCloud,
   fetchRemoteBrc39Meta,
   HistoryThinOverwriteError,
@@ -35,7 +34,6 @@ import {
   getHistoryBackupPrefs,
   historyBackupObjectUrl,
   resolveHistoryBackupBaseUrl,
-  setHistoryBackupPrefs,
 } from './historyBackupPrefs'
 
 import { sessionBackupCredential } from './sessionBackupAuth'
@@ -281,83 +279,6 @@ export function shouldPullRemoteHistory(
   return remoteExportedAt > localUploadedAt
 }
 
-/**
- * Explicit multi-device sync: pull only if remote is newer, then push local.
- * Requires the vault unlock password on this device (operator confirm). BRC-39
- * itself is sealed to the root key; password is also a legacy-decrypt fallback.
- */
-export async function syncDevicesViaBackupUrl(password: string): Promise<{
-  brc39: { inserts: number; updates: number } | null
-  friendsMerged: number
-  activityMerged: number
-  uploaded: boolean
-  pulled: boolean
-  skippedPullReason: string | null
-}> {
-  assertDeviceLinkBackupUrl()
-  const prefs = getHistoryBackupPrefs()
-  let brc39: { inserts: number; updates: number } | null = null
-  let pulled = false
-  let skippedPullReason: string | null = null
-
-  const remote = await fetchRemoteBrc39Meta()
-  if (!remote || !remote.exists) {
-    skippedPullReason = 'no remote history yet'
-  } else if (!shouldPullRemoteHistory(remote.exportedAt, prefs.lastUploadedAt)) {
-    skippedPullReason =
-      remote.exportedAt == null
-        ? 'remote age unknown — refusing pull to protect local history'
-        : 'local history is same or newer than remote'
-    try {
-      const { appendAppLog } = await import('./appLog')
-      appendAppLog('info', `[cloud-backup] skip pull: ${skippedPullReason}`)
-    } catch {
-      /* ignore */
-    }
-  } else {
-    try {
-      const result = await downloadAndRestoreBrc39Backup(password)
-      brc39 = { inserts: result.inserts, updates: result.updates }
-      pulled = true
-    } catch (err) {
-      const msg = errorText(err)
-      if (!/404|No BRC-39/i.test(msg)) throw err
-      skippedPullReason = 'no remote history yet'
-    }
-  }
-
-  const friendsMerged = await downloadAndMergeFriendsBackup()
-  const activityMerged = await downloadAndMergeActivityBackup().catch(() => 0)
-  try {
-    await uploadBrc39Backup(password)
-  } catch (err) {
-    if (err instanceof HistoryThinOverwriteError) {
-      return {
-        brc39,
-        friendsMerged,
-        activityMerged,
-        uploaded: false,
-        pulled,
-        skippedPullReason:
-          skippedPullReason ??
-          `push refused — ${err.message}`,
-      }
-    }
-    throw err
-  }
-  await uploadFriendsBackup()
-  await uploadActivityBackup().catch(() => undefined)
-  setHistoryBackupPrefs({ lastError: null })
-
-  return {
-    brc39,
-    friendsMerged,
-    activityMerged,
-    uploaded: true,
-    pulled,
-    skippedPullReason,
-  }
-}
 
 /**
  * Mark local toolbox history dirty after a P2P spend/receive so BRC-39 can catch up.
