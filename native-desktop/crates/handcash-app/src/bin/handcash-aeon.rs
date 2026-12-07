@@ -69,22 +69,29 @@ fn main() {
         })
         .expect("spawn HandCash bootstrap thread");
 
-    let dom = VirtualDom::new(HandCashBootstrapApp);
-    dom.provide_root_context(StartupHandle { rx });
-
     let window_icon = aeon_native::AeonWindowIcon::from_png_bytes(include_bytes!(
         "../../assets/brand/handcash-logo-black-green.png"
     ));
 
-    aeon_native::run_virtual_dom(
-        dom,
-        aeon_native::AeonAppConfig {
-            title: "HandCash".to_string(),
-            app_id: Some("handcash".to_string()),
-            icon: window_icon,
-            width: 1120.0,
-            height: 760.0,
-            ..Default::default()
-        },
-    );
+    let config = aeon_native::AeonAppConfig {
+        title: "HandCash".to_string(),
+        app_id: Some("handcash".to_string()),
+        icon: window_icon,
+        width: 1120.0,
+        height: 760.0,
+        ..Default::default()
+    };
+
+    let use_pure_tree = std::env::args().any(|a| a == "--tree")
+        || std::env::var("HANDCASH_AEON_TREE").as_deref() == Ok("1");
+    if use_pure_tree {
+        aeon_native::run_tree_app(
+            handcash_app::native_ui::HandCashTreeApp::from_startup_rx(rx),
+            config,
+        );
+    } else {
+        let dom = VirtualDom::new(HandCashBootstrapApp);
+        dom.provide_root_context(StartupHandle { rx });
+        aeon_native::run_virtual_dom(dom, config);
+    }
 }

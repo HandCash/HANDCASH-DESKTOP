@@ -181,7 +181,7 @@ impl HandCashChart for SendMachine {
                 SendState::Editing(SendEditingState::Amount(SendAmountState::Idle))
             }
             (SendState::Confirming, SendEvent::Confirm) => SendState::Handoff,
-            (SendState::Confirming, SendEvent::Fail { error }) => {
+            (SendState::Confirming | SendState::Handoff, SendEvent::Fail { error }) => {
                 ctx.error = Some(error);
                 SendState::Failure
             }
@@ -311,5 +311,24 @@ mod tests {
         }));
         assert_eq!(actor.state_attr(), "editing:amount:checking");
         assert_eq!(actor.context().amount, "0.75");
+    }
+
+    #[test]
+    fn surfaces_failure_when_send_fails_after_confirm_handoff() {
+        let mut actor = drafted();
+        actor.send(SendEvent::Next);
+        actor.send(SendEvent::Review);
+        actor.send(SendEvent::Confirm);
+        assert_eq!(actor.state_attr(), "handoff");
+        actor.send(SendEvent::Fail {
+            error: "Mainnet native BSV send is gated".into(),
+        });
+        assert_eq!(actor.state_attr(), "failure");
+        assert_eq!(
+            actor.context().error.as_deref(),
+            Some("Mainnet native BSV send is gated")
+        );
+        actor.send(SendEvent::Back);
+        assert_eq!(actor.state_attr(), "editing:amount:idle");
     }
 }

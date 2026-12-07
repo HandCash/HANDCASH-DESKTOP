@@ -75,11 +75,12 @@ pub fn HandCashBootstrapApp() -> Element {
         StartupPhase::Failed(err) => {
             let resolved = read_resolved_theme();
             let theme_override_css = cached_theme_override_css(&resolved);
-            let scoped_sheets: &str = &SCOPED_SHEETS;
             rsx! {
                 HandCashThemeProvider {
                     mode: resolved.mode,
-                    style { "{scoped_sheets}" }
+                    if !cfg!(feature = "desktop") {
+                        style { "{SCOPED_SHEETS.as_str()}" }
+                    }
                     style { "{theme_override_css}" }
                     div {
                         class: ROOT_CLASSES,
@@ -108,7 +109,6 @@ pub fn HandCashBootstrapApp() -> Element {
         StartupPhase::Loading { label, step, total } => {
             let resolved = read_resolved_theme();
             let theme_override_css = cached_theme_override_css(&resolved);
-            let scoped_sheets: &str = &SCOPED_SHEETS;
             let pct = if total > 0 {
                 ((step as u32 * 100) / total as u32).min(100)
             } else {
@@ -117,7 +117,9 @@ pub fn HandCashBootstrapApp() -> Element {
             rsx! {
                 HandCashThemeProvider {
                     mode: resolved.mode,
-                    style { "{scoped_sheets}" }
+                    if !cfg!(feature = "desktop") {
+                        style { "{SCOPED_SHEETS.as_str()}" }
+                    }
                     style { "{theme_override_css}" }
                     div {
                         class: ROOT_CLASSES,

@@ -11,11 +11,19 @@ use crate::messagebox::{
     send_message,
 };
 use crate::state::{now_ms, AppServices};
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use handcash_primitives::encoding::{decode_hex, encode_hex, sha256};
 use handcash_primitives::keys::{sign_ecdsa_compact, verify_ecdsa_der, SecretKeyBytes};
 use handcash_shell::log_privacy::LogScrubber;
+use hkdf::Hkdf;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::Sha256;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
@@ -271,6 +279,59 @@ pub async fn upload_brc39_cloud(
     upload_brc39_cloud_with_base(services, &base, ciphertext_bytes, held_here, force_manual).await
 }
 
+const HISTORY_BACKUP_META_PREFIX: &str = "handcash.history-backup.meta.v1.";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryBackupMeta {
+    last_uploaded_at: i64,
+    high_water_spendable_sats: Option<u64>,
+    high_water_action_count: Option<u64>,
+}
+
+fn history_backup_meta_key(chain: &str, identity_key: &str) -> String {
+    format!(
+        "{HISTORY_BACKUP_META_PREFIX}{}.{}",
+        chain.trim().to_ascii_lowercase(),
+        identity_key.trim().to_ascii_lowercase()
+    )
+}
+
+fn read_history_backup_meta(services: &AppServices, chain: &str, identity_key: &str) -> HistoryBackupMeta {
+    let key = history_backup_meta_key(chain, identity_key);
+    services
+        .durable
+        .get(&key)
+        .and_then(|raw| serde_json::from_str::<HistoryBackupMeta>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn record_history_backup_upload(
+    services: &AppServices,
+    chain: &str,
+    identity_key: &str,
+    exported_at: i64,
+    spendable_sats: u64,
+    action_count: u64,
+) {
+    let mut meta = read_history_backup_meta(services, chain, identity_key);
+    meta.last_uploaded_at = exported_at.max(meta.last_uploaded_at);
+    let raise_hw = match (meta.high_water_spendable_sats, meta.high_water_action_count) {
+        (None, _) => true,
+        (Some(prev_sats), Some(prev_act)) => spendable_sats >= prev_sats || action_count > prev_act,
+        (Some(prev_sats), None) => spendable_sats >= prev_sats,
+    };
+    if raise_hw {
+        meta.high_water_spendable_sats = Some(spendable_sats);
+        meta.high_water_action_count = Some(action_count);
+    }
+    if let Ok(raw) = serde_json::to_string(&meta) {
+        let _ = services
+            .durable
+            .set(&history_backup_meta_key(chain, identity_key), &raw, false);
+    }
+}
+
 pub async fn upload_brc39_cloud_with_base(
     services: &AppServices,
     base: &str,
@@ -278,7 +339,7 @@ pub async fn upload_brc39_cloud_with_base(
     held_here: bool,
     force_manual: bool,
 ) -> Result<String, String> {
-    let (root, identity_key, account_id, generation, master_ik, account_index) = {
+    let (root, identity_key, account_id, generation, master_ik, account_index, chain) = {
         let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
         let active = guard.as_ref().ok_or("Wallet is locked.")?;
         (
@@ -288,6 +349,7 @@ pub async fn upload_brc39_cloud_with_base(
             active.summary.generation,
             active.vault.record.identity_key.clone(),
             active.summary.account_index,
+            active.summary.chain.clone(),
         )
     };
     // Never allow a displaced holder to overwrite the new holder's backup (BRC-249).
@@ -305,7 +367,17 @@ pub async fn upload_brc39_cloud_with_base(
         .read_activity_page(&account_id, generation, None, 1)
         .await
         .map_err(|e| e.to_string())?;
-    let local_outputs = if bal.displayed_sats > 0 { 1 } else { 0 };
+    // Handle 0-sat token/item accounts: any active output in any basket (including 0-sat BNT
+    // or 1-sat collectable outputs) means local state is NOT empty.
+    let has_any_outputs = bal.displayed_sats > 0
+        || bal.spendable_utxo_count > 0
+        || bal.item_count > 0
+        || services
+            .engine
+            .has_active_outputs(&account_id, generation)
+            .unwrap_or(false);
+    let local_outputs = if has_any_outputs { 1 } else { 0 };
+    let meta = read_history_backup_meta(services, &chain, &identity_key);
     let url = history_backup_object_url(base, &identity_key);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
@@ -383,8 +455,8 @@ pub async fn upload_brc39_cloud_with_base(
             local_action_count: act.total,
             remote_spendable_sats: remote_sats,
             remote_action_count: remote_actions,
-            high_water_spendable_sats: None,
-            high_water_action_count: None,
+            high_water_spendable_sats: meta.high_water_spendable_sats,
+            high_water_action_count: meta.high_water_action_count,
             force: force_manual,
         },
     );
@@ -425,9 +497,14 @@ pub async fn upload_brc39_cloud_with_base(
         req = req.header(k, v);
     }
     let resp = req.send().await.map_err(|e| format!("Cloud backup upload failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Cloud backup server returned HTTP {}", resp.status().as_u16()));
+    let status = resp.status().as_u16();
+    if status == 412 {
+        return Err("Cloud backup upload rejected (HTTP 412 Precondition Failed: ETag changed).".into());
     }
+    if !resp.status().is_success() {
+        return Err(format!("Cloud backup server returned HTTP {status}"));
+    }
+    record_history_backup_upload(services, &chain, &identity_key, ts, bal.spendable_sats, act.total);
     Ok(format!("Uploaded {} bytes to cloud backup", ciphertext_bytes.len()))
 }
 
@@ -1216,6 +1293,7 @@ fn set_local_holding(
     identity_key: &str,
     holding: &LocalHolding,
 ) {
+    let was_here = read_local_holding(services, master_ik, account_index).is_here();
     let store_key = format!("{}{master_ik}", crate::state::VAULT_ACCOUNTS_PREFIX);
     let mut v = services
         .durable
@@ -1268,7 +1346,12 @@ fn set_local_holding(
             .and_then(|g| g.as_ref().map(|a| a.vault.record.chain.clone()))
         {
             let acct_id = format!("{chain}:{}", identity_key.trim().to_ascii_lowercase());
+            // BRC-249 displaced-holder safety: immediately stop background broadcast/monitor.
+            services.engine.stop_background_for_account(&acct_id);
             services.clear_account_hydrated(&acct_id);
+            if was_here {
+                enqueue_pending_handover(services, master_ik, account_index, identity_key, now_ms());
+            }
         }
     }
     services.notify_snapshot_changed();
@@ -2002,6 +2085,9 @@ pub async fn reconcile_vault_holdings_with_url(
     if takeover && !any_incomplete && only_indices.is_none() {
         clear_vault_takeover_if_discovered(services, &master_ik);
     }
+    // Immediately drain any newly enqueued displaced-holder handovers.
+    let mbox_base = default_messagebox_base(services);
+    flush_pending_handovers_with_urls(services, history_base, &mbox_base).await;
 }
 
 /// Poll `account-holding` once for every locally held account and answer valid `release-request`s
@@ -2020,6 +2106,8 @@ pub async fn serve_holding_channels_with_urls(
     // Drive HoldingFreshness from real holding-service ticks so >15 s pauses
     // trigger FreshnessGap::ServePause and force a fresh holder.json check.
     let _ = services.engine.record_holding_serve_tick(now_ms() as u64);
+    // Retry any pending displaced-holder handovers on every serve tick.
+    flush_pending_handovers_with_urls(services, history_base, messagebox_base).await;
     let rows = services.list_vault_accounts();
     let (master_ik, active_index, held_accounts) = {
         let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
@@ -2063,18 +2151,33 @@ pub async fn serve_holding_channels_with_urls(
         else {
             continue;
         };
+        // Merge any complete BRC-249 handover parts from displaced devices before reading release requests.
+        let handover_msg_ids = receive_handovers_for_account(
+            services,
+            &client,
+            messagebox_base,
+            &key,
+            &ik,
+            &device_id,
+            index == active_index,
+            &messages,
+        )
+        .await;
         let now = now_ms();
         let mut consumed: Vec<String> = Vec::new();
         let mut accepted: Option<(String, ReleaseRequestEnvelope)> = None;
         let mut needs_recheck = false;
         for m in &messages {
+            let msg_id = message_id_from_listed(m);
+            if msg_id.as_deref().is_some_and(|id| handover_msg_ids.contains(id)) {
+                continue;
+            }
             let Some(body) = m.get("body").and_then(serde_json::Value::as_str) else {
                 continue;
             };
             let Some(HoldingMessage::ReleaseRequest(req)) = parse_holding_message(body, &ik) else {
                 continue;
             };
-            let msg_id = message_id_from_listed(m);
             if req.device_id == device_id {
                 if now - req.at > REQUEST_MAX_AGE_MS {
                     if let Some(id) = msg_id {
@@ -2201,14 +2304,24 @@ async fn complete_accepted_release_with_client(
     is_active: bool,
 ) {
     if is_active {
-        if let Ok(bytes) = services.create_brc39_backup_bytes_async().await {
-            if let Err(err) = upload_brc39_cloud_with_base(services, history_base, &bytes, true, false).await {
+        let bytes = match services.create_brc39_backup_bytes_async().await {
+            Ok(b) => b,
+            Err(err) => {
                 services.host_log.append(
                     "warn",
                     "account-holding",
-                    &format!("flush before release a{index} failed: {err}"),
+                    &format!("blocking release a{index}: BRC-39 export failed: {err}"),
                 );
+                return;
             }
+        };
+        if let Err(err) = upload_brc39_cloud_with_base(services, history_base, &bytes, true, false).await {
+            services.host_log.append(
+                "warn",
+                "account-holding",
+                &format!("blocking release a{index}: flush upload failed: {err}"),
+            );
+            return;
         }
     }
     match release_account_record(client, history_base, key, device_id, local_seq).await {
@@ -2232,6 +2345,968 @@ async fn complete_accepted_release_with_client(
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Custody & Notice Journal Parity (`custodyJournal.ts`, `noticeJournal.ts`, `journalReplica.ts`)
+// ---------------------------------------------------------------------------
+
+const CUSTODY_JOURNAL_PREFIX: &str = "handcash.custody-journal.v1.";
+const NOTICE_JOURNAL_PREFIX: &str = "handcash.notice-journal.v1.";
+const CUSTODY_JOURNAL_OBJECT: &str = "custody.journal";
+const NOTICE_JOURNAL_OBJECT: &str = "notices.journal";
+const CUSTODY_JOURNAL_INFO: &str = "handcash-custody-journal-v1";
+const NOTICE_JOURNAL_INFO: &str = "handcash-notice-journal-v1";
+const HANDOVER_SEAL_INFO: &str = "handcash-handover-seal-v1";
+const HANDOVER_PENDING_KEY: &str = "handcash.account-handover.pending.v1";
+pub const HANDOVER_PART_CHARS: usize = 150_000;
+pub const HANDOVER_MAX_PARTS: usize = 40;
+const JOURNAL_CAS_ATTEMPTS: usize = 3;
+const JOURNAL_MEDIA: &str = "application/json";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SealedJournal {
+    pub v: u32,
+    pub identity_key: String,
+    pub root: String,
+    pub iv: String,
+    pub ciphertext: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalSyncOutcome {
+    pub pulled: usize,
+    pub pushed: bool,
+    pub root: String,
+}
+
+fn canonical_json_key(v: &serde_json::Value) -> String {
+    fn normalize(val: &serde_json::Value) -> serde_json::Value {
+        match val {
+            serde_json::Value::Object(map) => {
+                let mut sorted: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+                for (k, v) in map {
+                    sorted.insert(k.clone(), normalize(v));
+                }
+                let mut out = serde_json::Map::new();
+                for (k, v) in sorted {
+                    out.insert(k, v);
+                }
+                serde_json::Value::Object(out)
+            }
+            serde_json::Value::Array(arr) => {
+                serde_json::Value::Array(arr.iter().map(normalize).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    serde_json::to_string(&normalize(v)).unwrap_or_default()
+}
+
+fn journal_entries_root(entries: &[serde_json::Value]) -> String {
+    let mut ids: Vec<String> = entries
+        .iter()
+        .map(|e| encode_hex(&sha256(canonical_json_key(e).as_bytes())))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    let joined = ids.concat();
+    encode_hex(&sha256(joined.as_bytes()))
+}
+
+fn custody_journal_key(chain: &str, identity_key: &str) -> String {
+    format!(
+        "{CUSTODY_JOURNAL_PREFIX}{}.{}",
+        chain.trim().to_ascii_lowercase(),
+        identity_key.trim().to_ascii_lowercase()
+    )
+}
+
+fn notice_journal_key(chain: &str, identity_key: &str) -> String {
+    format!(
+        "{NOTICE_JOURNAL_PREFIX}{}.{}",
+        chain.trim().to_ascii_lowercase(),
+        identity_key.trim().to_ascii_lowercase()
+    )
+}
+
+pub fn custody_journal_entries(
+    services: &AppServices,
+    chain: &str,
+    identity_key: &str,
+) -> Vec<serde_json::Value> {
+    services
+        .durable
+        .get(&custody_journal_key(chain, identity_key))
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("e").and_then(serde_json::Value::as_array).cloned())
+        .unwrap_or_default()
+}
+
+pub fn custody_journal_root(services: &AppServices, chain: &str, identity_key: &str) -> String {
+    journal_entries_root(&custody_journal_entries(services, chain, identity_key))
+}
+
+/// Union `incoming` custody entries into the local grow-only custody journal.
+pub fn append_custody_entries(
+    services: &AppServices,
+    chain: &str,
+    identity_key: &str,
+    incoming: &[serde_json::Value],
+) -> usize {
+    let mut entries = custody_journal_entries(services, chain, identity_key);
+    let mut seen: HashSet<String> = entries.iter().map(canonical_json_key).collect();
+    let mut added = 0usize;
+    for raw in incoming {
+        if !raw.is_object() {
+            continue;
+        }
+        let k = canonical_json_key(raw);
+        if seen.insert(k) {
+            entries.push(raw.clone());
+            added += 1;
+        }
+    }
+    if added > 0 {
+        let doc = json!({ "v": 1, "e": entries });
+        if let Ok(raw) = serde_json::to_string(&doc) {
+            let _ = services
+                .durable
+                .set(&custody_journal_key(chain, identity_key), &raw, false);
+        }
+    }
+    added
+}
+
+pub fn notice_journal_entries(
+    services: &AppServices,
+    chain: &str,
+    identity_key: &str,
+) -> Vec<serde_json::Value> {
+    services
+        .durable
+        .get(&notice_journal_key(chain, identity_key))
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("e").and_then(serde_json::Value::as_array).cloned())
+        .unwrap_or_default()
+}
+
+pub fn notice_journal_root(services: &AppServices, chain: &str, identity_key: &str) -> String {
+    journal_entries_root(&notice_journal_entries(services, chain, identity_key))
+}
+
+/// Union `incoming` notice entries; `done` tombstones supersede and drop matching `owed` entries.
+pub fn append_notice_entries(
+    services: &AppServices,
+    chain: &str,
+    identity_key: &str,
+    incoming: &[serde_json::Value],
+) -> usize {
+    let existing = notice_journal_entries(services, chain, identity_key);
+    let mut by_op: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let mut done_ops: HashSet<String> = HashSet::new();
+    for e in existing {
+        let Some(op) = e.get("op").and_then(serde_json::Value::as_str).map(str::to_ascii_lowercase) else {
+            continue;
+        };
+        let kind = e.get("k").and_then(serde_json::Value::as_str).unwrap_or("");
+        if kind == "done" {
+            done_ops.insert(op.clone());
+            by_op.insert(op, json!({ "k": "done", "op": e["op"] }));
+        } else if kind == "owed" && !done_ops.contains(&op) {
+            by_op.insert(op, e);
+        }
+    }
+    let mut added = 0usize;
+    for raw in incoming {
+        let Some(op) = raw.get("op").and_then(serde_json::Value::as_str).map(str::to_ascii_lowercase) else {
+            continue;
+        };
+        let kind = raw.get("k").and_then(serde_json::Value::as_str).unwrap_or("");
+        if kind == "done" {
+            if done_ops.insert(op.clone()) {
+                by_op.insert(op.clone(), json!({ "k": "done", "op": op }));
+                added += 1;
+            }
+        } else if kind == "owed" && !done_ops.contains(&op) && !by_op.contains_key(&op) {
+            by_op.insert(op, raw.clone());
+            added += 1;
+        }
+    }
+    if added > 0 {
+        let entries: Vec<serde_json::Value> = by_op.into_values().collect();
+        let doc = json!({ "v": 1, "e": entries });
+        if let Ok(raw) = serde_json::to_string(&doc) {
+            let _ = services
+                .durable
+                .set(&notice_journal_key(chain, identity_key), &raw, false);
+        }
+    }
+    added
+}
+
+/// Record an owed BRC-29 payment notice (write-ahead of broadcast).
+#[allow(clippy::too_many_arguments)]
+pub fn journal_owed_notice(
+    services: &AppServices,
+    chain: &str,
+    identity_key: &str,
+    txid: &str,
+    vout: u32,
+    satoshis: u64,
+    payee: &str,
+    prefix: &str,
+    suffix: &str,
+    atomic_beef_b64: Option<&str>,
+) -> bool {
+    let op = format!("{}.{vout}", txid.trim().to_ascii_lowercase());
+    let mut obj = serde_json::Map::new();
+    obj.insert("k".into(), json!("owed"));
+    obj.insert("op".into(), json!(op));
+    obj.insert("sats".into(), json!(satoshis));
+    obj.insert("payee".into(), json!(payee));
+    obj.insert("prefix".into(), json!(prefix));
+    obj.insert("suffix".into(), json!(suffix));
+    if let Some(beef) = atomic_beef_b64 {
+        if !beef.is_empty() && beef.len() <= 200_000 {
+            obj.insert("beef".into(), json!(beef));
+        }
+    }
+    append_notice_entries(services, chain, identity_key, &[serde_json::Value::Object(obj)]) > 0
+}
+
+/// Tombstone all journaled notices for `txids` (voided at displaced-holder handover).
+/// Returns how many journaled notices these transactions had (owed or already done).
+pub fn void_journal_notices(
+    services: &AppServices,
+    chain: &str,
+    identity_key: &str,
+    txids: &[String],
+) -> usize {
+    if txids.is_empty() {
+        return 0;
+    }
+    let id_set: HashSet<String> = txids
+        .iter()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .collect();
+    let entries = notice_journal_entries(services, chain, identity_key);
+    let mut matched_ops: HashSet<String> = HashSet::new();
+    let mut tombstones: Vec<serde_json::Value> = Vec::new();
+    for e in entries {
+        let Some(op) = e.get("op").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let tx_part = op.split('.').next().unwrap_or("").to_ascii_lowercase();
+        if !id_set.contains(&tx_part) {
+            continue;
+        }
+        matched_ops.insert(op.to_ascii_lowercase());
+        if e.get("k").and_then(serde_json::Value::as_str) == Some("owed") {
+            tombstones.push(json!({ "k": "done", "op": op.to_ascii_lowercase() }));
+        }
+    }
+    if !tombstones.is_empty() {
+        append_notice_entries(services, chain, identity_key, &tombstones);
+    }
+    matched_ops.len()
+}
+
+pub fn notice_journal_settled(
+    services: &AppServices,
+    chain: &str,
+    identity_key: &str,
+    txid: &str,
+    vout: u32,
+) -> bool {
+    let target = format!("{}.{vout}", txid.trim().to_ascii_lowercase());
+    notice_journal_entries(services, chain, identity_key)
+        .into_iter()
+        .any(|e| {
+            e.get("k").and_then(serde_json::Value::as_str) == Some("done")
+                && e.get("op")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|op| op.eq_ignore_ascii_case(&target))
+        })
+}
+
+fn derive_journal_aes_key(
+    info: &str,
+    root_key: &SecretKeyBytes,
+    identity_key: &str,
+) -> Result<[u8; 32], String> {
+    let hk = Hkdf::<Sha256>::new(Some(identity_key.as_bytes()), root_key.as_bytes());
+    let mut out = [0u8; 32];
+    hk.expand(info.as_bytes(), &mut out)
+        .map_err(|_| "HKDF expand failed".to_string())?;
+    Ok(out)
+}
+
+/// Seal a grow-only journal with AES-256-GCM under HKDF(account root key), wire-compatible
+/// with `src/wallet/journalReplica.ts`.
+pub fn seal_journal(
+    info: &str,
+    root_key: &SecretKeyBytes,
+    identity_key: &str,
+    root: &str,
+    entries: &[serde_json::Value],
+) -> Result<SealedJournal, String> {
+    let key_bytes = derive_journal_aes_key(info, root_key, identity_key)?;
+    let cipher = Aes256Gcm::new_from_slice(&key_bytes).map_err(|e| e.to_string())?;
+    let mut iv = [0u8; 12];
+    SystemRandom::new()
+        .fill(&mut iv)
+        .map_err(|_| "RNG failure".to_string())?;
+    let plain = serde_json::to_vec(&json!({ "v": 1, "e": entries })).map_err(|e| e.to_string())?;
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&iv), plain.as_slice())
+        .map_err(|_| "AES-GCM encrypt failed".to_string())?;
+    Ok(SealedJournal {
+        v: 1,
+        identity_key: identity_key.to_string(),
+        root: root.to_string(),
+        iv: BASE64.encode(iv),
+        ciphertext: BASE64.encode(ct),
+    })
+}
+
+/// Open a sealed journal object; fails closed on wrong identity or tampered ciphertext.
+pub fn open_journal(
+    info: &str,
+    root_key: &SecretKeyBytes,
+    identity_key: &str,
+    sealed: &SealedJournal,
+) -> Result<Vec<serde_json::Value>, String> {
+    if sealed.v != 1 {
+        return Err("unsupported journal version".into());
+    }
+    if !sealed.identity_key.eq_ignore_ascii_case(identity_key) {
+        return Err("journal belongs to another identity".into());
+    }
+    let key_bytes = derive_journal_aes_key(info, root_key, identity_key)?;
+    let cipher = Aes256Gcm::new_from_slice(&key_bytes).map_err(|e| e.to_string())?;
+    let iv = BASE64
+        .decode(&sealed.iv)
+        .map_err(|e| format!("invalid journal iv: {e}"))?;
+    if iv.len() != 12 {
+        return Err("invalid journal iv length".into());
+    }
+    let ct = BASE64
+        .decode(&sealed.ciphertext)
+        .map_err(|e| format!("invalid journal ciphertext: {e}"))?;
+    let plain = cipher
+        .decrypt(Nonce::from_slice(&iv), ct.as_slice())
+        .map_err(|_| "journal decrypt failed".to_string())?;
+    let body: serde_json::Value =
+        serde_json::from_slice(&plain).map_err(|e| format!("invalid journal json: {e}"))?;
+    Ok(body
+        .get("e")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default())
+}
+
+fn journal_object_url(base_url: &str, identity_key: &str, object: &str) -> String {
+    format!(
+        "{}/v1/wallets/{}/{object}",
+        base_url.trim_end_matches('/'),
+        identity_key.trim().to_ascii_lowercase()
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_grow_only_journal_with_base(
+    services: &AppServices,
+    history_base: &str,
+    chain: &str,
+    key: &SecretKeyBytes,
+    identity_key: &str,
+    object: &str,
+    info: &str,
+    is_notice: bool,
+) -> Result<JournalSyncOutcome, String> {
+    let ik = identity_key.trim().to_ascii_lowercase();
+    let url = journal_object_url(history_base, &ik, object);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut total_pulled = 0usize;
+    for _ in 0..JOURNAL_CAS_ATTEMPTS {
+        let get_headers =
+            signed_identity_request_headers(key, "history", "GET", &url, "", &[], now_ms(), "", "", "")?;
+        let mut get_req = client.get(&url);
+        for (k, v) in get_headers {
+            get_req = get_req.header(k, v);
+        }
+        let resp = get_req
+            .send()
+            .await
+            .map_err(|e| format!("journal GET failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let (remote_etag, remote_root) = if status == 404 {
+            (None, None)
+        } else if resp.status().is_success() {
+            let etag = resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let sealed: SealedJournal = resp
+                .json()
+                .await
+                .map_err(|e| format!("journal parse failed: {e}"))?;
+            let remote_entries = open_journal(info, key, &ik, &sealed)?;
+            let added = if is_notice {
+                append_notice_entries(services, chain, &ik, &remote_entries)
+            } else {
+                append_custody_entries(services, chain, &ik, &remote_entries)
+            };
+            total_pulled += added;
+            (etag, Some(sealed.root))
+        } else {
+            return Err(format!("journal GET returned HTTP {status}"));
+        };
+
+        let local_entries = if is_notice {
+            notice_journal_entries(services, chain, &ik)
+        } else {
+            custody_journal_entries(services, chain, &ik)
+        };
+        let local_root = journal_entries_root(&local_entries);
+        if remote_root.as_deref() == Some(local_root.as_str()) || (remote_root.is_none() && local_entries.is_empty()) {
+            return Ok(JournalSyncOutcome {
+                pulled: total_pulled,
+                pushed: false,
+                root: local_root,
+            });
+        }
+
+        let sealed = seal_journal(info, key, &ik, &local_root, &local_entries)?;
+        let body = serde_json::to_vec(&sealed).map_err(|e| e.to_string())?;
+        let if_match = remote_etag.as_deref().unwrap_or("");
+        let put_headers = signed_identity_request_headers_with_if_match(
+            key,
+            "history",
+            "PUT",
+            &url,
+            JOURNAL_MEDIA,
+            &body,
+            now_ms(),
+            "",
+            "",
+            "",
+            if_match,
+        )?;
+        let mut put_req = client
+            .put(&url)
+            .header("Content-Type", JOURNAL_MEDIA)
+            .body(body);
+        if !if_match.is_empty() {
+            put_req = put_req.header("If-Match", if_match);
+        } else {
+            put_req = put_req.header("If-None-Match", "*");
+        }
+        for (k, v) in put_headers {
+            put_req = put_req.header(k, v);
+        }
+        let put_resp = put_req
+            .send()
+            .await
+            .map_err(|e| format!("journal PUT failed: {e}"))?;
+        let put_status = put_resp.status().as_u16();
+        if put_status == 412 {
+            continue;
+        }
+        if !put_resp.status().is_success() {
+            return Err(format!("journal PUT returned HTTP {put_status}"));
+        }
+        return Ok(JournalSyncOutcome {
+            pulled: total_pulled,
+            pushed: true,
+            root: local_root,
+        });
+    }
+    Err("journal sync exceeded CAS retry limit".into())
+}
+
+pub async fn sync_notice_journal_with_base(
+    services: &AppServices,
+    history_base: &str,
+    chain: &str,
+    key: &SecretKeyBytes,
+    identity_key: &str,
+) -> Result<JournalSyncOutcome, String> {
+    sync_grow_only_journal_with_base(
+        services,
+        history_base,
+        chain,
+        key,
+        identity_key,
+        NOTICE_JOURNAL_OBJECT,
+        NOTICE_JOURNAL_INFO,
+        true,
+    )
+    .await
+}
+
+pub async fn sync_custody_journal_with_base(
+    services: &AppServices,
+    history_base: &str,
+    chain: &str,
+    key: &SecretKeyBytes,
+    identity_key: &str,
+) -> Result<JournalSyncOutcome, String> {
+    sync_grow_only_journal_with_base(
+        services,
+        history_base,
+        chain,
+        key,
+        identity_key,
+        CUSTODY_JOURNAL_OBJECT,
+        CUSTODY_JOURNAL_INFO,
+        false,
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Displaced-Holder Handover (`src/wallet/accountHandover.ts` parity)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingHandoverRecord {
+    master_identity_key: String,
+    index: u32,
+    identity_key: String,
+    until: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoverPart {
+    pub v: u32,
+    #[serde(rename = "type")]
+    pub kind_type: String,
+    pub identity_key: String,
+    pub device_id: String,
+    pub handover_id: String,
+    pub part: usize,
+    pub parts: usize,
+    pub data: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+fn read_pending_handovers(services: &AppServices) -> Vec<PendingHandoverRecord> {
+    services
+        .durable
+        .get(HANDOVER_PENDING_KEY)
+        .and_then(|raw| serde_json::from_str::<Vec<PendingHandoverRecord>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_pending_handovers(services: &AppServices, rows: &[PendingHandoverRecord]) {
+    if let Ok(raw) = serde_json::to_string(rows) {
+        let _ = services.durable.set(HANDOVER_PENDING_KEY, &raw, false);
+    }
+}
+
+fn enqueue_pending_handover(
+    services: &AppServices,
+    master_ik: &str,
+    index: u32,
+    identity_key: &str,
+    until: i64,
+) {
+    let ik = identity_key.trim().to_ascii_lowercase();
+    let mut rows = read_pending_handovers(services);
+    if rows.iter().any(|r| r.identity_key == ik) {
+        return;
+    }
+    rows.push(PendingHandoverRecord {
+        master_identity_key: master_ik.to_string(),
+        index,
+        identity_key: ik,
+        until,
+    });
+    write_pending_handovers(services, &rows);
+}
+
+pub fn seal_handover_to_self(
+    root_key: &SecretKeyBytes,
+    identity_key: &str,
+    plaintext: &str,
+) -> Result<String, String> {
+    let key_bytes = derive_journal_aes_key(HANDOVER_SEAL_INFO, root_key, identity_key)?;
+    let cipher = Aes256Gcm::new_from_slice(&key_bytes).map_err(|e| e.to_string())?;
+    let mut iv = [0u8; 12];
+    SystemRandom::new()
+        .fill(&mut iv)
+        .map_err(|_| "RNG failure".to_string())?;
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&iv), plaintext.as_bytes())
+        .map_err(|_| "handover seal failed".to_string())?;
+    Ok(json!({
+        "v": 1,
+        "seal": "brc78-self",
+        "iv": BASE64.encode(iv),
+        "ct": BASE64.encode(ct),
+    })
+    .to_string())
+}
+
+pub fn open_handover_from_self(
+    root_key: &SecretKeyBytes,
+    identity_key: &str,
+    sealed_body: &str,
+) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(sealed_body).ok()?;
+    if v.get("v").and_then(serde_json::Value::as_u64) != Some(1)
+        || v.get("seal").and_then(serde_json::Value::as_str) != Some("brc78-self")
+    {
+        return None;
+    }
+    let iv = BASE64.decode(v.get("iv")?.as_str()?).ok()?;
+    if iv.len() != 12 {
+        return None;
+    }
+    let ct = BASE64.decode(v.get("ct")?.as_str()?).ok()?;
+    let key_bytes = derive_journal_aes_key(HANDOVER_SEAL_INFO, root_key, identity_key).ok()?;
+    let cipher = Aes256Gcm::new_from_slice(&key_bytes).ok()?;
+    let plain = cipher.decrypt(Nonce::from_slice(&iv), ct.as_slice()).ok()?;
+    String::from_utf8(plain).ok()
+}
+
+fn split_handover_parts(
+    json_str: &str,
+    identity_key: &str,
+    device_id: &str,
+    handover_id: &str,
+    kind: Option<&str>,
+) -> Option<Vec<HandoverPart>> {
+    let chars: Vec<char> = json_str.chars().collect();
+    let total = chars.len().div_ceil(HANDOVER_PART_CHARS).max(1);
+    if total > HANDOVER_MAX_PARTS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(total);
+    for part in 0..total {
+        let start = part * HANDOVER_PART_CHARS;
+        let end = ((part + 1) * HANDOVER_PART_CHARS).min(chars.len());
+        let chunk: String = chars[start..end].iter().collect();
+        out.push(HandoverPart {
+            v: 1,
+            kind_type: "handover".into(),
+            identity_key: identity_key.to_string(),
+            device_id: device_id.to_string(),
+            handover_id: handover_id.to_string(),
+            part,
+            parts: total,
+            data: chunk,
+            kind: kind.map(ToString::to_string),
+        });
+    }
+    Some(out)
+}
+
+fn parse_handover_part(plaintext: &str, identity_key: &str) -> Option<HandoverPart> {
+    let p: HandoverPart = serde_json::from_str(plaintext).ok()?;
+    if p.v != 1 || p.kind_type != "handover" {
+        return None;
+    }
+    if let Some(ref k) = p.kind {
+        if k != "custody" {
+            return None;
+        }
+    }
+    if !p.identity_key.eq_ignore_ascii_case(identity_key) {
+        return None;
+    }
+    if p.parts == 0 || p.parts > HANDOVER_MAX_PARTS || p.part >= p.parts {
+        return None;
+    }
+    Some(p)
+}
+
+/// Flush all pending displaced-holder handovers for the active vault:
+/// 1. Stop background broadcast for the displaced account.
+/// 2. Tombstone BRC-29 notices of unbroadcast txs in the notice journal and push it.
+/// 3. Export BRC-38 delta of `(lastUploadedAt, until]` excluding unbroadcast txs.
+/// 4. Void those unbroadcast txs locally (`abandoned`, fail outbox, clear proof requests).
+/// 5. Seal delta + custody entries to self and post in parts to `account-holding`.
+pub async fn flush_pending_handovers_with_urls(
+    services: &AppServices,
+    history_base: &str,
+    messagebox_base: &str,
+) {
+    let (master_ik, chain, keys_by_index) = {
+        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = guard.as_ref() else {
+            return;
+        };
+        let master_ik = active.vault.record.identity_key.clone();
+        let chain = active.vault.record.chain.clone();
+        let pending_all = read_pending_handovers(services);
+        let mut map = HashMap::new();
+        for p in &pending_all {
+            if p.master_identity_key == master_ik {
+                if let Ok(k) = active.vault.master.account_private_key(p.index) {
+                    map.insert(p.index, k);
+                }
+            }
+        }
+        (master_ik, chain, map)
+    };
+    let owed: Vec<PendingHandoverRecord> = read_pending_handovers(services)
+        .into_iter()
+        .filter(|p| p.master_identity_key == master_ik)
+        .collect();
+    if owed.is_empty() {
+        return;
+    }
+    let device_id = services.get_or_create_device_id();
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    else {
+        return;
+    };
+    for entry in owed {
+        let Some(key) = keys_by_index.get(&entry.index) else {
+            continue;
+        };
+        let acct_id = format!("{chain}:{}", entry.identity_key);
+        services.engine.stop_background_for_account(&acct_id);
+
+        // 1. Tombstone notices of unbroadcast txs BEFORE voiding them; if push fails, defer.
+        let unbroadcast = services
+            .engine
+            .list_unbroadcast_txids(&acct_id)
+            .unwrap_or_default();
+        let settled = void_journal_notices(services, &chain, &entry.identity_key, &unbroadcast);
+        if settled > 0 {
+            if let Err(err) = sync_notice_journal_with_base(
+                services,
+                history_base,
+                &chain,
+                key,
+                &entry.identity_key,
+            )
+            .await
+            {
+                services.host_log.append(
+                    "warn",
+                    "account-holding",
+                    &format!("handover a{} deferred (notice journal push failed): {err}", entry.index),
+                );
+                continue;
+            }
+        }
+
+        // 2. Export BRC-38 delta of (lastUploadedAt, until] excluding unbroadcast txs.
+        let meta = read_history_backup_meta(services, &chain, &entry.identity_key);
+        let delta = services
+            .engine
+            .export_brc38_delta_json(&acct_id, meta.last_uploaded_at, entry.until)
+            .ok()
+            .flatten();
+
+        // 3. Void unbroadcast txs locally so this install never broadcasts them.
+        let voided = services
+            .engine
+            .void_unbroadcast_transactions(&acct_id, now_ms())
+            .unwrap_or_default();
+
+        // 4. Build sealed handover parts (delta + custody journal entries).
+        let handover_id = format!(
+            "{}-{}",
+            &entry.identity_key[..entry.identity_key.len().min(16)],
+            entry.until
+        );
+        let mut parts_to_send: Vec<HandoverPart> = Vec::new();
+        if let Some(delta_json) = delta {
+            if let Some(parts) = split_handover_parts(
+                &delta_json,
+                &entry.identity_key,
+                &device_id,
+                &handover_id,
+                None,
+            ) {
+                parts_to_send.extend(parts);
+            }
+        }
+        let custody = custody_journal_entries(services, &chain, &entry.identity_key);
+        if !custody.is_empty() {
+            if let Ok(custody_json) = serde_json::to_string(&custody) {
+                let custody_id = format!("{handover_id}-custody");
+                if let Some(parts) = split_handover_parts(
+                    &custody_json,
+                    &entry.identity_key,
+                    &device_id,
+                    &custody_id,
+                    Some("custody"),
+                ) {
+                    parts_to_send.extend(parts);
+                }
+            }
+        }
+
+        let mut all_sent = true;
+        for part in &parts_to_send {
+            let Ok(plain) = serde_json::to_string(part) else {
+                all_sent = false;
+                break;
+            };
+            let Ok(sealed) = seal_handover_to_self(key, &entry.identity_key, &plain) else {
+                all_sent = false;
+                break;
+            };
+            if !send_message(
+                &client,
+                messagebox_base,
+                key,
+                &entry.identity_key,
+                ACCOUNT_HOLDING_BOX,
+                &sealed,
+            )
+            .await
+            {
+                all_sent = false;
+                break;
+            }
+        }
+        if all_sent {
+            let remaining: Vec<PendingHandoverRecord> = read_pending_handovers(services)
+                .into_iter()
+                .filter(|r| r.identity_key != entry.identity_key)
+                .collect();
+            write_pending_handovers(services, &remaining);
+            services.host_log.append(
+                "info",
+                "account-holding",
+                &format!(
+                    "handover a{} done: {} part(s), voided {} unbroadcast tx(s)",
+                    entry.index,
+                    parts_to_send.len(),
+                    voided.len()
+                ),
+            );
+        }
+    }
+}
+
+/// Collect complete sealed handover parts from `account-holding`, merge them into local
+/// custody journal or active BRC-38 store, and ACK only after merge succeeds.
+#[allow(clippy::too_many_arguments)]
+async fn receive_handovers_for_account(
+    services: &AppServices,
+    client: &reqwest::Client,
+    messagebox_base: &str,
+    key: &SecretKeyBytes,
+    ik: &str,
+    device_id: &str,
+    is_active: bool,
+    messages: &[serde_json::Value],
+) -> HashSet<String> {
+    let mut seen_ids = HashSet::new();
+    struct Group {
+        parts: BTreeMap<usize, String>,
+        total: usize,
+        msg_ids: Vec<String>,
+        kind: Option<String>,
+    }
+    let mut groups: HashMap<String, Group> = HashMap::new();
+    for m in messages {
+        let Some(body) = m.get("body").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(plain) = open_handover_from_self(key, ik, body) else {
+            continue;
+        };
+        let Some(part) = parse_handover_part(&plain, ik) else {
+            continue;
+        };
+        let Some(msg_id) = message_id_from_listed(m) else {
+            continue;
+        };
+        seen_ids.insert(msg_id.clone());
+        if part.device_id == device_id {
+            continue;
+        }
+        let g = groups.entry(part.handover_id.clone()).or_insert_with(|| Group {
+            parts: BTreeMap::new(),
+            total: part.parts,
+            msg_ids: Vec::new(),
+            kind: part.kind.clone(),
+        });
+        if g.total != part.parts || g.kind != part.kind {
+            continue;
+        }
+        g.parts.insert(part.part, part.data);
+        g.msg_ids.push(msg_id);
+    }
+    let active_ctx = {
+        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|a| (
+            a.summary.chain.clone(),
+            a.summary.account_id.clone(),
+            a.summary.generation,
+        ))
+    };
+    let Some((chain, active_account_id, active_generation)) = active_ctx else {
+        return seen_ids;
+    };
+    for (handover_id, g) in groups {
+        if g.parts.len() < g.total {
+            continue;
+        }
+        let assembled: String = (0..g.total)
+            .map(|i| g.parts.get(&i).map(String::as_str).unwrap_or(""))
+            .collect();
+        let merged = if g.kind.as_deref() == Some("custody") {
+            match serde_json::from_str::<Vec<serde_json::Value>>(&assembled) {
+                Ok(entries) => {
+                    append_custody_entries(services, &chain, ik, &entries);
+                    Ok(())
+                }
+                Err(e) => Err(format!("invalid custody handover json: {e}")),
+            }
+        } else if is_active {
+            services
+                .engine
+                .import_brc38(&active_account_id, active_generation, assembled)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        } else {
+            // Leave in box until this account is active so we can merge safely.
+            continue;
+        };
+        match merged {
+            Ok(()) => {
+                acknowledge_messages(client, messagebox_base, key, ACCOUNT_HOLDING_BOX, &g.msg_ids)
+                    .await;
+                services.host_log.append(
+                    "info",
+                    "account-holding",
+                    &format!("handover {handover_id} merged ({} part(s))", g.total),
+                );
+            }
+            Err(err) => {
+                services.host_log.append(
+                    "warn",
+                    "account-holding",
+                    &format!("handover {handover_id} merge failed (leaving unacked): {err}"),
+                );
+            }
+        }
+    }
+    seen_ids
 }
 
 #[cfg(test)]
@@ -2821,6 +3896,287 @@ mod tests {
             assert_eq!(row.index, 2, "must skip remotely taken a1 and reserve a2");
             assert_eq!(sum.account_index, 2);
             assert!(saw_if_none_match.load(std::sync::atomic::Ordering::SeqCst), "must send If-None-Match: *");
+            server.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn upload_brc39_enforces_head_fail_closed_etag_cas_thin_guard_and_zero_sat_tokens() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Default)]
+        struct MockMode {
+            head_status: u16,
+            head_etag: Option<String>,
+            head_bytes: Option<usize>,
+            head_sats: Option<u64>,
+            head_actions: Option<u64>,
+            put_status: u16,
+            last_if_match: Option<String>,
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mode = Arc::new(Mutex::new(MockMode {
+                head_status: 500,
+                put_status: 200,
+                ..Default::default()
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let m_srv = Arc::clone(&mode);
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let m_srv = Arc::clone(&m_srv);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let header_end = loop {
+                            let Ok(n) = sock.read(&mut tmp).await else { return };
+                            if n == 0 { return; }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        };
+                        let hdr_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let cl: usize = hdr_str
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok()))
+                            .unwrap_or(0);
+                        while buf.len() < header_end + cl {
+                            let Ok(n) = sock.read(&mut tmp).await else { return };
+                            if n == 0 { break; }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        let first = hdr_str.lines().next().unwrap_or("");
+                        let method = first.split_whitespace().next().unwrap_or("");
+                        let resp = {
+                            let mut g = m_srv.lock().unwrap();
+                            if method == "HEAD" {
+                                let mut h = format!("HTTP/1.1 {} Status\r\n", g.head_status);
+                                if let Some(ref e) = g.head_etag {
+                                    h.push_str(&format!("ETag: {e}\r\n"));
+                                }
+                                if let Some(b) = g.head_bytes {
+                                    h.push_str(&format!("Content-Length: {b}\r\n"));
+                                }
+                                if let Some(s) = g.head_sats {
+                                    h.push_str(&format!("X-HandCash-Spendable-Sats: {s}\r\n"));
+                                }
+                                if let Some(a) = g.head_actions {
+                                    h.push_str(&format!("X-HandCash-Action-Count: {a}\r\n"));
+                                }
+                                h.push_str("Connection: close\r\n\r\n");
+                                h
+                            } else {
+                                g.last_if_match = hdr_str.lines().find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("if-match").then(|| v.trim().to_string())
+                                });
+                                format!("HTTP/1.1 {} Status\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}", g.put_status)
+                            }
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let dir = std::env::temp_dir().join(format!("hc-upload-guards-{}", now_ms()));
+            let svc = AppServices::open_in(dir.clone(), true).unwrap();
+            let (sum, _) = svc.create_vault("alice", "Pass1234!", "test").unwrap();
+            let base = format!("http://{addr}");
+
+            // Import a 0-sat token UTXO in `bntft` (0 displayed sats, 0 activity rows).
+            let tok_txid = "33".repeat(32);
+            let brc38 = json!({
+                "brc": 38,
+                "tables": {
+                    "outputBaskets": [{ "basketId": 1, "name": "bntft" }],
+                    "transactions": [{ "transactionId": 1, "txid": tok_txid, "status": "completed", "satoshis": 0 }],
+                    "outputs": [{ "outputId": 1, "transactionId": 1, "txid": tok_txid, "vout": 0, "satoshis": 0, "basketId": 1, "spendable": true, "change": false }]
+                }
+            });
+            svc.engine.import_brc38(&sum.account_id, sum.generation, brc38.to_string()).await.unwrap();
+
+            // 1. HEAD HTTP 500 fails closed.
+            let err = upload_brc39_cloud_with_base(&svc, &base, b"payload", true, false).await.unwrap_err();
+            assert!(err.contains("remote metadata probe failed"), "got: {err}");
+
+            // 2. HEAD 200 without ETag fails closed.
+            {
+                let mut g = mode.lock().unwrap();
+                g.head_status = 200;
+                g.head_etag = None;
+                g.head_bytes = Some(1024);
+                g.head_sats = Some(0);
+                g.head_actions = Some(0);
+            }
+            let err = upload_brc39_cloud_with_base(&svc, &base, b"payload", true, false).await.unwrap_err();
+            assert!(err.contains("no ETag"), "got: {err}");
+
+            // 3. Thin-history overwrite refused when remote has richer balance (50_000 sats vs 0) and at least as many actions.
+            {
+                let mut g = mode.lock().unwrap();
+                g.head_etag = Some("\"e1\"".into());
+                g.head_sats = Some(50_000);
+                g.head_actions = Some(5);
+            }
+            let err = upload_brc39_cloud_with_base(&svc, &base, b"payload", true, false).await.unwrap_err();
+            assert!(err.contains("thin local overwrite"), "got: {err}");
+
+            // 4. 0-sat token account succeeds when remote is 0 sats + valid ETag, sending If-Match.
+            {
+                let mut g = mode.lock().unwrap();
+                g.head_sats = Some(0);
+                g.head_actions = Some(0);
+                g.put_status = 200;
+            }
+            let ok = upload_brc39_cloud_with_base(&svc, &base, b"payload", true, false).await;
+            assert!(ok.is_ok(), "0-sat token account upload must succeed: {ok:?}");
+            assert_eq!(mode.lock().unwrap().last_if_match.as_deref(), Some("\"e1\""));
+
+            // 5. HTTP 412 CAS conflict surfaces cleanly.
+            mode.lock().unwrap().put_status = 412;
+            let err = upload_brc39_cloud_with_base(&svc, &base, b"payload", true, false).await.unwrap_err();
+            assert!(err.contains("412"), "got: {err}");
+
+            server.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn upload_failure_blocks_release_and_displaced_handover_settles_journals_and_voids_unbroadcast() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let saw_holder_put = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let notice_puts = Arc::new(Mutex::new(0usize));
+            let mbox_sent = Arc::new(Mutex::new(Vec::<String>::new()));
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let shp = Arc::clone(&saw_holder_put);
+            let np = Arc::clone(&notice_puts);
+            let ms = Arc::clone(&mbox_sent);
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let shp = Arc::clone(&shp);
+                    let np = Arc::clone(&np);
+                    let ms = Arc::clone(&ms);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let header_end = loop {
+                            let Ok(n) = sock.read(&mut tmp).await else { return };
+                            if n == 0 { return; }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        };
+                        let hdr_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let cl: usize = hdr_str
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok()))
+                            .unwrap_or(0);
+                        while buf.len() < header_end + cl {
+                            let Ok(n) = sock.read(&mut tmp).await else { return };
+                            if n == 0 { break; }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        let first = hdr_str.lines().next().unwrap_or("");
+                        let mut parts = first.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("");
+                        let body = &buf[header_end..];
+                        let (status, resp_body) = if path.ends_with("/wallet.brc39") {
+                            // Simulate BRC-39 upload failure (HEAD 404, PUT 500)
+                            if method == "HEAD" { ("404 Not Found", String::new()) } else { ("500 Internal Server Error", "{}".into()) }
+                        } else if path.ends_with("/holder.json") {
+                            if method == "PUT" {
+                                shp.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            ("200 OK", "{\"ok\":true}".into())
+                        } else if path.ends_with("/notices.journal") {
+                            if method == "GET" {
+                                ("404 Not Found", "{}".into())
+                            } else {
+                                *np.lock().unwrap() += 1;
+                                ("200 OK", "{\"ok\":true}".into())
+                            }
+                        } else if path == "/v1/messagebox/sendMessage" {
+                            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
+                                if let Some(b) = v["message"]["body"].as_str() {
+                                    ms.lock().unwrap().push(b.to_string());
+                                }
+                            }
+                            ("200 OK", "{\"status\":\"success\"}".into())
+                        } else {
+                            ("404 Not Found", "{}".into())
+                        };
+                        let resp = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}", resp_body.len());
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let dir = std::env::temp_dir().join(format!("hc-handover-test-{}", now_ms()));
+            let svc = AppServices::open_in(dir.clone(), true).unwrap();
+            let (sum, _) = svc.create_vault("alice", "Pass1234!", "test").unwrap();
+            let key = {
+                let g = svc.session.lock().unwrap();
+                g.as_ref().unwrap().vault.master.account_private_key(0).unwrap()
+            };
+            let base = format!("http://{addr}");
+            let mbox_base = format!("http://{addr}/v1/messagebox");
+            let client = reqwest::Client::new();
+
+            // 1. Upload failure MUST block release_account_record (holder.json PUT never sent).
+            complete_accepted_release_with_client(
+                &svc, &client, &base, &sum.identity_key, 0, &sum.identity_key, &key, "dev-a", "dev-b", 1, true,
+            ).await;
+            assert!(!saw_holder_put.load(std::sync::atomic::Ordering::SeqCst), "upload failure must block holder.json release");
+            assert!(read_local_holding(&svc, &sum.identity_key, 0).is_here());
+
+            // 2. Seed an unbroadcast tx + owed BRC-29 notice + custody entry, then mark Elsewhere.
+            let unb_txid = "44".repeat(32);
+            // Record owed notice and custody entry.
+            assert!(journal_owed_notice(&svc, "test", &sum.identity_key, &unb_txid, 0, 1000, "02aa", "p", "s", Some("AQID")));
+            assert_eq!(append_custody_entries(&svc, "test", &sum.identity_key, &[json!({ "k": "out", "op": format!("{}.0", "55".repeat(32)), "sats": 1000 })]), 1);
+
+            // Transition to Elsewhere -> enqueues handover and stops background.
+            set_local_holding(&svc, &sum.identity_key, 0, &sum.identity_key, &LocalHolding::Elsewhere { seq: 2, device_id: Some("dev-b".into()) });
+            assert!(!read_pending_handovers(&svc).is_empty());
+
+            // Flush handover -> pushes sealed custody part to account-holding and clears pending list.
+            flush_pending_handovers_with_urls(&svc, &base, &mbox_base).await;
+            assert!(read_pending_handovers(&svc).is_empty());
+            let sent = mbox_sent.lock().unwrap().clone();
+            assert_eq!(sent.len(), 1, "expected 1 sealed custody handover part");
+            let opened = open_handover_from_self(&key, &sum.identity_key, &sent[0]).unwrap();
+            let part = parse_handover_part(&opened, &sum.identity_key).unwrap();
+            assert_eq!(part.kind.as_deref(), Some("custody"));
+
+            // Sealed journal round-trip parity check.
+            let root = notice_journal_root(&svc, "test", &sum.identity_key);
+            let entries = notice_journal_entries(&svc, "test", &sum.identity_key);
+            let sealed = seal_journal(NOTICE_JOURNAL_INFO, &key, &sum.identity_key, &root, &entries).unwrap();
+            let reopened = open_journal(NOTICE_JOURNAL_INFO, &key, &sum.identity_key, &sealed).unwrap();
+            assert_eq!(reopened.len(), entries.len());
+            assert_eq!(void_journal_notices(&svc, "test", &sum.identity_key, &[unb_txid.clone()]), 1);
+            assert!(notice_journal_settled(&svc, "test", &sum.identity_key, &unb_txid, 0));
+            let sync_res = sync_notice_journal_with_base(&svc, &base, "test", &key, &sum.identity_key).await.unwrap();
+            assert!(sync_res.pushed);
+            assert_eq!(*notice_puts.lock().unwrap(), 1);
+
             server.abort();
             let _ = std::fs::remove_dir_all(&dir);
         });

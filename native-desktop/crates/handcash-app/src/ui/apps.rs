@@ -205,10 +205,12 @@ pub fn ConnectedAppsPanel(
     snap: WalletSnapshot,
     view: Signal<CollectionView>,
     mut nav_child: Signal<Option<NavChild>>,
+    #[props(default)] query_ext: Option<Signal<String>>,
 ) -> Element {
     let _ = snap;
     let services = use_context::<Arc<AppServices>>();
-    let mut query = use_signal(String::new);
+    let local_query = use_signal(String::new);
+    let mut query = query_ext.unwrap_or(local_query);
     let launcher = use_aeon_machine::<AppLauncherMachine>();
 
     let apps = services.list_connected_apps();
@@ -264,13 +266,15 @@ pub fn ConnectedAppsPanel(
                 crate::ui::primitives::TitlebarActions {
                     section: crate::machines::NavSection::Apps,
                     class: "connected-panel-head-actions",
-                    div { class: "field", style: "margin: 0;",
-                        input {
-                            r#type: "search",
-                            placeholder: "Search apps or origin…",
-                            value: "{query}",
-                            oninput: move |e| query.set(e.value()),
-                        }
+                    crate::ui::primitives::PanelFilter {
+                        id: "apps-search-input".to_string(),
+                        label: "Search apps or origin".to_string(),
+                        placeholder: "Search apps or origin…".to_string(),
+                        value: query.read().clone(),
+                        on_value_change: move |next| query.set(next),
+                        shown: filtered_apps.len(),
+                        total: apps.len(),
+                        menu_key: Some("apps-search"),
                     }
                     button {
                         r#type: "button",

@@ -5,10 +5,11 @@
 
 use crate::health::{dependency_health_alert, DependencyHealthSnapshot, HealthAlert};
 use crate::icons::{
-    ActivityIcon, AppsIcon, ArcUsdGlyphIcon, CheckIcon, CodeIcon, CoinGlyphIcon, CopyIcon,
-    DarkModeIcon, DevicesIcon, DownloadIcon, EncryptIcon, ExpandMoreIcon, FileIcon,
+    ActivityIcon, AppsIcon, ArcUsdGlyphIcon, BlockIcon, CheckIcon, CodeIcon, CoinGlyphIcon,
+    CopyIcon, DarkModeIcon, DevicesIcon, DownloadIcon, EncryptIcon, ExpandMoreIcon, FileIcon,
     FingerprintIcon, InfoIcon, LaunchIcon, LightModeIcon, LockIcon, LtcGlyphIcon, MonitorIcon,
-    PaletteIcon, RefreshIcon, ScanQrIcon, SystemUpdateIcon, VolumeUpIcon, WarningIcon,
+    PaletteIcon, RefreshIcon, RepeatIcon, ScanQrIcon, ScreenshotIcon, SystemUpdateIcon,
+    TouchAppIcon, VolumeUpIcon, WarningIcon,
 };
 use crate::machines::{FiatCode, NavChild, SettingSubpage, ToastNotice};
 use crate::state::{
@@ -880,12 +881,21 @@ pub fn IdentityCards(
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BuyHandleUiState {
+    input: String,
+    busy: bool,
+    status: Option<String>,
+    error: Option<String>,
+}
+
 /// 1:1 port of `src/components/IdentityPanel.tsx`, `src/components/IdentityCards.tsx`,
-/// and `src/components/PublicIdentitiesPanel.tsx`.
+/// and `src/components/PublicIdentitiesPanel.tsx`, plus pure-Rust Handle Market buy UI.
 #[component]
 pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNotice>>) -> Element {
     let services = use_context::<Arc<AppServices>>();
-    let rev = use_signal(|| 0u64);
+    let mut rev = use_signal(|| 0u64);
+    let mut buy_ui = use_signal(BuyHandleUiState::default);
     let _ = *rev.read();
 
     let details = services.load_identity_details(&profile);
@@ -895,7 +905,18 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
     let has_claimed_handle = services
         .claimed_handle_for(&profile.chain, profile.account_index, &profile.identity_key)
         .is_some();
+    let pending_purchases =
+        crate::handle_market_native::list_pending_handle_purchases(&services, &profile);
     let bap_profile_id = details.bap_profile_id.clone();
+    let buy_state = buy_ui.read().clone();
+    let normalized_input =
+        handcash_engine::handle_market::normalize_handle_name(&buy_state.input);
+    let can_buy = !buy_state.busy
+        && normalized_input.len() >= handcash_engine::handle_market::HANDLE_MARKET_MIN_LENGTH
+        && handcash_engine::handle_market::is_valid_handle(&normalized_input);
+    let has_resumable_paid = pending_purchases
+        .iter()
+        .any(|p| p.state == handcash_engine::handle_market::HandlePurchaseState::Paid);
 
     rsx! {
         div {
@@ -971,6 +992,177 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                             "People pay your wallet key. Your profile ID is the public name they check: a copycat can borrow your name and picture, never this ID."
                         } else {
                             "People pay your wallet key, and your profile is signed by it: a copycat can borrow your name and picture, never this key."
+                        }
+                    }
+                }
+
+                if !has_claimed_handle {
+                    section {
+                        class: "identity-card identity-buy-handle",
+                        "data-aeon-part": "buy-handle",
+                        aria_label: "Buy a handle",
+                        h3 { "Buy a handle" }
+                        p { class: "identity-note",
+                            "Priced by length on BRC-CLOUD. You confirm the exact satoshi quote in the wallet payment prompt before paying."
+                        }
+                        div {
+                            class: "identity-buy-handle-row",
+                            style: "display:flex;flex-direction:row;align-items:center;gap:8px;width:100%;",
+                            input {
+                                class: "input",
+                                r#type: "text",
+                                placeholder: "$yourhandle",
+                                aria_label: "Handle to buy",
+                                value: "{buy_state.input}",
+                                disabled: buy_state.busy,
+                                oninput: move |e| {
+                                    let mut st = buy_ui.write();
+                                    st.input = e.value();
+                                    st.error = None;
+                                },
+                            }
+                            button::Root {
+                                variant: button::ButtonVariant::Solid,
+                                class: "btn btn-primary identity-buy-handle-btn",
+                                disabled: !can_buy,
+                                onclick: {
+                                    let svc_buy = Arc::clone(&services);
+                                    move |_| {
+                                        let raw = buy_ui.read().input.clone();
+                                        {
+                                            let mut st = buy_ui.write();
+                                            st.busy = true;
+                                            st.error = None;
+                                            st.status = Some("Checking availability and quote…".into());
+                                        }
+                                        let svc_task = Arc::clone(&svc_buy);
+                                        spawn(async move {
+                                            match crate::handle_market_native::buy_handle_for_active_account(
+                                                svc_task,
+                                                &raw,
+                                            )
+                                            .await
+                                            {
+                                                Ok(res) => {
+                                                    let mut st = buy_ui.write();
+                                                    st.busy = false;
+                                                    st.input.clear();
+                                                    st.status = Some(format!(
+                                                        "Issued ${} (tx {}…)",
+                                                        res.handle,
+                                                        &res.txid[..res.txid.len().min(10)]
+                                                    ));
+                                                    st.error = None;
+                                                    let next_rev = *rev.read() + 1;
+                                                    rev.set(next_rev);
+                                                    toast.set(Some(ToastNotice {
+                                                        title: "Handle purchased".into(),
+                                                        body: Some(format!("${}", res.handle)),
+                                                        tone: "success",
+                                                    }));
+                                                }
+                                                Err(err) => {
+                                                    let mut st = buy_ui.write();
+                                                    st.busy = false;
+                                                    st.status = None;
+                                                    st.error = Some(err.message.clone());
+                                                    let next_rev = *rev.read() + 1;
+                                                    rev.set(next_rev);
+                                                }
+                                            }
+                                        });
+                                    }
+                                },
+                                button::Label {
+                                    if buy_state.busy { "Buying…" } else { "Buy handle" }
+                                }
+                            }
+                        }
+                        if !normalized_input.is_empty() && normalized_input.len() < handcash_engine::handle_market::HANDLE_MARKET_MIN_LENGTH {
+                            p { class: "identity-note", "Handles must be at least 3 characters." }
+                        }
+                        if let Some(ref status_msg) = buy_state.status {
+                            p { class: "identity-note", "{status_msg}" }
+                        }
+                        if let Some(ref err_msg) = buy_state.error {
+                            p { class: "identity-note", role: "alert", "{err_msg}" }
+                        }
+                    }
+                }
+
+                if !pending_purchases.is_empty() {
+                    section {
+                        class: "identity-card identity-pending-purchases",
+                        "data-aeon-part": "pending-handle-purchases",
+                        aria_label: "Pending handle purchases",
+                        h3 { "Pending handle purchases" }
+                        for purchase in pending_purchases.iter() {
+                            div {
+                                key: "{purchase.order_id}",
+                                class: "identity-pending-purchase-row",
+                                strong { "${purchase.handle}" }
+                                match purchase.state {
+                                    handcash_engine::handle_market::HandlePurchaseState::Paid => rsx! {
+                                        p { class: "identity-note",
+                                            "Paid ({purchase.price_sats} sats, order {purchase.order_id}) — awaiting issuance. Resuming uses the same payment."
+                                        }
+                                    },
+                                    handcash_engine::handle_market::HandlePurchaseState::RefundOwed => {
+                                        let reason = purchase.refund_reason.as_deref().unwrap_or("refused");
+                                        rsx! {
+                                            p { class: "identity-note", role: "alert",
+                                                "Refund owed for order {purchase.order_id} ({reason}). HandCash owes you a refund of {purchase.price_sats} sats."
+                                            }
+                                        }
+                                    }
+                                    handcash_engine::handle_market::HandlePurchaseState::Paying => rsx! {
+                                        p { class: "identity-note",
+                                            "Payment started for order {purchase.order_id} ({purchase.price_sats} sats) — check Activity."
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                        if has_resumable_paid {
+                            button::Root {
+                                variant: button::ButtonVariant::Ghost,
+                                class: "btn btn-ghost identity-resume-purchase-btn",
+                                disabled: buy_state.busy,
+                                onclick: {
+                                    let svc_resume = Arc::clone(&services);
+                                    move |_| {
+                                        {
+                                            let mut st = buy_ui.write();
+                                            st.busy = true;
+                                            st.error = None;
+                                            st.status = Some("Resuming handle issuance…".into());
+                                        }
+                                        let svc_task = Arc::clone(&svc_resume);
+                                        spawn(async move {
+                                            let outcomes =
+                                                crate::handle_market_native::resume_handle_purchases_for_active_account(
+                                                    svc_task,
+                                                )
+                                                .await;
+                                            let mut st = buy_ui.write();
+                                            st.busy = false;
+                                            let issued_count = outcomes.iter().filter(|o| o.result.is_ok()).count();
+                                            if issued_count > 0 {
+                                                st.status = Some(format!("Finished {issued_count} handle purchase(s)."));
+                                                st.error = None;
+                                            } else if let Some(first_err) = outcomes.iter().find_map(|o| o.result.as_ref().err()) {
+                                                st.status = None;
+                                                st.error = Some(first_err.message.clone());
+                                            } else {
+                                                st.status = Some("The handles market is not open yet." .into());
+                                            }
+                                            let next_rev = *rev.read() + 1;
+                                            rev.set(next_rev);
+                                        });
+                                    }
+                                },
+                                button::Label { "Resume issuance" }
+                            }
                         }
                     }
                 }
@@ -1053,8 +1245,16 @@ pub fn PublicIdentitiesPanel(
                 "data-aeon-state": "idle",
                 style: "display: flex; flex-direction: column; gap: 8px; width: 100%; min-width: 0;",
                 if pub_state == PublicIdentitiesState::Browsing {
-                    div { class: "public-identities-head", "data-aeon-part": "head",
+                    div {
+                        class: "public-identities-head",
+                        "data-aeon-part": "head",
                         style: if *more_open.read() { "position: relative; z-index: 50;" } else { "position: relative;" },
+                        onkeydown: move |e: KeyboardEvent| {
+                            if e.key() == Key::Escape && *more_open.read() {
+                                e.stop_propagation();
+                                more_open.set(false);
+                            }
+                        },
                         h3 { class: "identity-compose-title", "Public identities" }
                         button {
                             r#type: "button",
@@ -1072,7 +1272,7 @@ pub fn PublicIdentitiesPanel(
                         if *more_open.read() {
                             div {
                                 class: "wallet-account-dropdown",
-                                style: "position: absolute; left: auto; right: 0; top: 100%; margin-top: 6px; z-index: 60; width: 220px; min-width: 220px; display: flex; flex-direction: column; align-items: stretch; padding: 6px;",
+                                style: "width: 220px; min-width: 220px; padding: 6px;",
                                 role: "menu",
                                 onclick: move |e| e.stop_propagation(),
                                 button {
@@ -1351,8 +1551,14 @@ pub fn PublicIdentitiesPanel(
                                             if row_menu_open {
                                                 div {
                                                     class: "wallet-account-dropdown",
-                                                    style: "position: absolute; left: auto; right: 0; top: 100%; margin-top: 6px; z-index: 60; width: 220px; min-width: 220px; display: flex; flex-direction: column; align-items: stretch; padding: 6px;",
+                                                    style: "width: 220px; min-width: 220px; padding: 6px;",
                                                     role: "menu",
+                                                    onkeydown: move |e: KeyboardEvent| {
+                                                        if e.key() == Key::Escape {
+                                                            e.stop_propagation();
+                                                            row_menu_key.set(None);
+                                                        }
+                                                    },
                                                     onclick: move |e| e.stop_propagation(),
                                                     if !is_issuer {
                                                         button {
@@ -1694,6 +1900,184 @@ pub fn PublicIdentitiesPanel(
     }
 }
 
+/// 1:1 port of `src/components/settings/settingsStatus.ts`.
+struct SettingRowStatus {
+    text: String,
+    tone: &'static str,
+}
+
+const HISTORY_STALE_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+
+fn format_ago_ms(ms: i64) -> String {
+    let days = ms / (24 * 60 * 60 * 1000);
+    if days >= 1 {
+        return format!("{days}d ago");
+    }
+    let hours = ms / (60 * 60 * 1000);
+    if hours >= 1 {
+        format!("{hours}h ago")
+    } else {
+        "just now".to_string()
+    }
+}
+
+fn keys_status(services: &AppServices) -> SettingRowStatus {
+    if services.is_keys_backup_confirmed() {
+        return SettingRowStatus {
+            text: "Confirmed on this device".into(),
+            tone: "ok",
+        };
+    }
+    let deferred = services
+        .vault_local_key(crate::state::BACKUP_DEFERRED_KEY)
+        .and_then(|k| services.durable.get(&k))
+        .as_deref()
+        == Some("1");
+    if deferred {
+        return SettingRowStatus {
+            text: "Do this later — still needed".into(),
+            tone: "warn",
+        };
+    }
+    SettingRowStatus {
+        text: "Not backed up".into(),
+        tone: "warn",
+    }
+}
+
+fn history_status(services: &AppServices) -> SettingRowStatus {
+    let prefs = services.load_history_backup_prefs();
+    let confirmed = services.is_history_backup_confirmed();
+    let url = prefs.effective_base_url().trim().trim_end_matches('/');
+    if url.is_empty() {
+        return if confirmed {
+            SettingRowStatus { text: "File only · no cloud copy".into(), tone: "muted" }
+        } else {
+            SettingRowStatus { text: "Not backed up".into(), tone: "warn" }
+        };
+    }
+    let host = if url == crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL {
+        "HandCash".to_string()
+    } else {
+        let stripped = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .unwrap_or(url);
+        stripped.chars().take(22).collect()
+    };
+    if prefs.last_error.as_deref().is_some_and(|e| !e.trim().is_empty()) {
+        return SettingRowStatus {
+            text: format!("{host} · upload failing"),
+            tone: "warn",
+        };
+    }
+    let Some(last_uploaded) = prefs.last_uploaded_at else {
+        return if confirmed {
+            SettingRowStatus {
+                text: format!("File only · not uploaded to {host}"),
+                tone: "muted",
+            }
+        } else {
+            SettingRowStatus {
+                text: format!("{host} · never uploaded"),
+                tone: "warn",
+            }
+        };
+    };
+    let age = crate::state::now_ms().saturating_sub(last_uploaded).max(0);
+    if age > HISTORY_STALE_MS {
+        SettingRowStatus {
+            text: format!("{host} · last upload {}", format_ago_ms(age)),
+            tone: "warn",
+        }
+    } else {
+        SettingRowStatus {
+            text: format!("{host} · uploaded {}", format_ago_ms(age)),
+            tone: "ok",
+        }
+    }
+}
+
+fn device_handoff_status(services: &AppServices) -> SettingRowStatus {
+    let peers = services.list_peer_devices();
+    if peers.is_empty() {
+        return SettingRowStatus {
+            text: "Not set up".into(),
+            tone: "muted",
+        };
+    }
+    let label = if peers.len() == 1 {
+        "1 device".to_string()
+    } else {
+        format!("{} devices", peers.len())
+    };
+    SettingRowStatus {
+        text: label,
+        tone: "ok",
+    }
+}
+
+fn unlock_status(services: &AppServices) -> SettingRowStatus {
+    match services.device_lock_mode().as_deref() {
+        Some("none") => SettingRowStatus {
+            text: "No lock on this device".into(),
+            tone: "muted",
+        },
+        Some("password") => SettingRowStatus {
+            text: "Password".into(),
+            tone: "ok",
+        },
+        Some("device") => SettingRowStatus {
+            text: "Touch ID".into(),
+            tone: "ok",
+        },
+        Some("both") => SettingRowStatus {
+            text: "Password + Touch ID".into(),
+            tone: "ok",
+        },
+        _ => {
+            if services.is_no_device_lock() {
+                SettingRowStatus {
+                    text: "No lock on this device".into(),
+                    tone: "muted",
+                }
+            } else if services.has_memorable_password() {
+                SettingRowStatus {
+                    text: "Password".into(),
+                    tone: "ok",
+                }
+            } else {
+                SettingRowStatus {
+                    text: "Not set".into(),
+                    tone: "warn",
+                }
+            }
+        }
+    }
+}
+
+fn status_for_setting(services: &AppServices, sub: SettingSubpage) -> Option<SettingRowStatus> {
+    match sub {
+        SettingSubpage::Backup => Some(keys_status(services)),
+        SettingSubpage::HistoryBackup => Some(history_status(services)),
+        SettingSubpage::DeviceHandoff => Some(device_handoff_status(services)),
+        SettingSubpage::Unlock => Some(unlock_status(services)),
+        _ => None,
+    }
+}
+
+fn update_phase_label(phase: &str, error: Option<&str>) -> String {
+    match phase {
+        "checking" => "Checking…".to_string(),
+        "available" => "Update available".to_string(),
+        "downloading" => "Downloading…".to_string(),
+        "ready" => "Ready to restart".to_string(),
+        "not-available" | "notAvailable" => error.unwrap_or("Up to date").to_string(),
+        "error" => error.unwrap_or("Check failed").to_string(),
+        _ => String::new(),
+    }
+}
+
 /// 1:1 port of `src/components/SettingsPanel.tsx`.
 #[component]
 pub fn SettingsPanel(
@@ -1703,6 +2087,7 @@ pub fn SettingsPanel(
     fiat_code: Signal<FiatCode>,
     mut accepted_coins: Signal<AcceptedCoins>,
 ) -> Element {
+    let _ = &snap;
     let services = use_context::<Arc<AppServices>>();
     let app_pref = *appearance.read();
     let accepted_now = *accepted_coins.read();
@@ -1723,15 +2108,42 @@ pub fn SettingsPanel(
     let mut updater_rev = use_signal(|| 0u64);
     let _ = *updater_rev.read();
     let updater_status = services.updater.status();
-    let upd_state = updater_status
-        .get("state")
+    let upd_phase = updater_status
+        .get("phase")
         .and_then(|v| v.as_str())
         .unwrap_or("idle")
         .to_string();
+    let upd_mode = updater_status
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("default")
+        .to_string();
+    let upd_error = updater_status
+        .get("error")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
     let upd_avail_ver = updater_status
         .get("availableVersion")
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
+    let upd_percent = updater_status.get("percent").and_then(|v| v.as_u64());
+    let mut version_parts: Vec<String> = Vec::new();
+    let phase_text = update_phase_label(&upd_phase, upd_error.as_deref());
+    if !phase_text.is_empty() {
+        version_parts.push(phase_text);
+    }
+    if let Some(ref ver) = upd_avail_ver {
+        if ver != APP_VERSION {
+            version_parts.push(format!("{ver} available"));
+        }
+    }
+    if upd_phase == "downloading" {
+        if let Some(pct) = upd_percent {
+            version_parts.push(format!("{pct}%"));
+        }
+    }
+    let version_detail = version_parts.join(" · ");
+    let checking_update = upd_phase == "checking";
     let mut open = move |sub: SettingSubpage| nav_child.set(Some(NavChild::Setting(sub)));
     let health = use_dependency_health();
     {
@@ -1773,13 +2185,22 @@ pub fn SettingsPanel(
                     h3 { class: "settings-group-title", "Security" }
                     ul { class: "settings-list",
                         for (sub, label, description) in SECURITY_ITEMS {
-                            SettingsNavRow {
-                                key: "{label}",
-                                label,
-                                description,
-                                tone: setting_tone(sub),
-                                icon: setting_icon(sub),
-                                onclick: move |_| open(sub),
+                            {
+                                let row_status = status_for_setting(&services, sub);
+                                let status_text = row_status.as_ref().map(|s| s.text.clone());
+                                let status_tone = row_status.as_ref().map(|s| s.tone).unwrap_or("muted");
+                                rsx! {
+                                    SettingsNavRow {
+                                        key: "{label}",
+                                        label,
+                                        description,
+                                        status: status_text,
+                                        status_tone,
+                                        tone: setting_tone(sub),
+                                        icon: setting_icon(sub),
+                                        onclick: move |_| open(sub),
+                                    }
+                                }
                             }
                         }
                     }
@@ -1806,11 +2227,8 @@ pub fn SettingsPanel(
                         crate::ui::primitives::SettingsControlRow {
                             icon: Some(rsx! { PaletteIcon { size: 20 } }),
                             label: "Appearance".to_string(),
-                            description: Some(match app_pref {
-                                AppearancePreference::System => "Follows Omarchy or your system theme.".to_string(),
-                                AppearancePreference::Dark => "HandCash OLED dark sheet.".to_string(),
-                                AppearancePreference::Light => "HandCash light paper sheet.".to_string(),
-                            }),
+                            description: (app_pref == AppearancePreference::System)
+                                .then(|| "Follows Omarchy or your system theme.".to_string()),
                             crate::ui::primitives::SettingsIconToggle {
                                 aria_label: "Appearance".to_string(),
                                 value: match app_pref {
@@ -1916,7 +2334,6 @@ pub fn SettingsPanel(
                                     }
                                 }
                                 list_row::Label { "Sound effects" }
-                                list_row::Description { "Subtle audio feedback for payments and actions." }
                                 list_row::Trailing {
                                     {
                                         let svc_sfx = Arc::clone(&services);
@@ -1943,6 +2360,40 @@ pub fn SettingsPanel(
                             }
                         }
 
+                        crate::ui::primitives::SettingsControlRow {
+                            icon: Some(rsx! { SystemUpdateIcon { size: 20 } }),
+                            label: "Updates".to_string(),
+                            crate::ui::primitives::SettingsIconToggle {
+                                aria_label: "Updates".to_string(),
+                                value: upd_mode.clone(),
+                                on_change: {
+                                    let svc_mode = Arc::clone(&services);
+                                    move |next: String| {
+                                        let _ = svc_mode.updater.mode(&next);
+                                        let rev = *updater_rev.read() + 1;
+                                        updater_rev.set(rev);
+                                    }
+                                },
+                                options: vec![
+                                    crate::ui::primitives::SettingsIconToggleOption {
+                                        value: "default".to_string(),
+                                        label: "Automatic".to_string(),
+                                        icon: rsx! { RepeatIcon { size: 16 } },
+                                    },
+                                    crate::ui::primitives::SettingsIconToggleOption {
+                                        value: "manual".to_string(),
+                                        label: "Manual".to_string(),
+                                        icon: rsx! { TouchAppIcon { size: 16 } },
+                                    },
+                                    crate::ui::primitives::SettingsIconToggleOption {
+                                        value: "none".to_string(),
+                                        label: "Off".to_string(),
+                                        icon: rsx! { BlockIcon { size: 16 } },
+                                    },
+                                ],
+                            }
+                        }
+
                         li {
                             list_row::Root { "data-aeon-layout": "control",
                                 list_row::Leading {
@@ -1951,42 +2402,43 @@ pub fn SettingsPanel(
                                     }
                                 }
                                 list_row::Label { "Version {APP_VERSION}" }
-                                list_row::Description {
-                                    if let Some(ref ver) = upd_avail_ver {
-                                        "Update v{ver} available ({upd_state})"
-                                    } else if upd_state != "idle" {
-                                        "Updater: {upd_state} · Pure-Rust SQLite WAL"
-                                    } else {
-                                        "Pure-Rust SQLite WAL · Engine phase {snap.engine_phase}"
-                                    }
+                                if !version_detail.is_empty() {
+                                    list_row::Description { "{version_detail}" }
                                 }
                                 list_row::Trailing {
                                     {
                                         let svc_upd = Arc::clone(&services);
-                                        let has_avail = upd_avail_ver.is_some() && upd_state == "available";
+                                        let has_avail = upd_avail_ver.is_some() && upd_phase == "available";
+                                        let btn_disabled = upd_mode == "none" || checking_update || upd_phase == "downloading";
                                         rsx! {
                                             button::Root {
-                                                variant: button::ButtonVariant::Ghost,
-                                                class: "btn btn-ghost settings-action-btn",
-                                                disabled: upd_state == "checking" || upd_state == "downloading",
+                                                variant: button::ButtonVariant::Solid,
+                                                class: "btn btn-primary settings-action-btn",
+                                                disabled: btn_disabled,
                                                 onclick: move |_| {
-                                                    if has_avail {
-                                                        svc_upd.updater.download();
-                                                    } else {
-                                                        svc_upd.updater.check(false);
-                                                    }
-                                                    let next = *updater_rev.read() + 1;
-                                                    updater_rev.set(next);
+                                                    let svc_bg = Arc::clone(&svc_upd);
+                                                    spawn(async move {
+                                                        let _ = tokio::task::spawn_blocking(move || {
+                                                            if has_avail {
+                                                                svc_bg.updater.download();
+                                                            } else {
+                                                                svc_bg.updater.check(false);
+                                                            }
+                                                        })
+                                                        .await;
+                                                        let next = *updater_rev.read() + 1;
+                                                        updater_rev.set(next);
+                                                    });
                                                 },
                                                 button::Label {
                                                     if has_avail {
                                                         "Download"
-                                                    } else if upd_state == "checking" {
+                                                    } else if checking_update {
                                                         "Checking…"
-                                                    } else if upd_state == "downloading" {
+                                                    } else if upd_phase == "downloading" {
                                                         "Downloading…"
                                                     } else {
-                                                        "Check updates"
+                                                        "Check update"
                                                     }
                                                 }
                                             }
@@ -2018,12 +2470,6 @@ pub fn SettingsPanel(
                     h3 { class: "settings-group-title", "Support" }
                     ul { class: "settings-list",
                         SettingsNavRow {
-                            label: "Support & troubleshooting",
-                            description: "Searchable FAQ and read-only local wallet diagnostics",
-                            icon: setting_icon(SettingSubpage::Support),
-                            onclick: move |_| open(SettingSubpage::Support),
-                        }
-                        SettingsNavRow {
                             label: "Wallet health",
                             description: if alerting { String::new() } else { health_desc.clone() },
                             status: if alerting { Some(health_desc.clone()) } else { None },
@@ -2044,15 +2490,38 @@ pub fn SettingsPanel(
                         }
                         SettingsNavRow {
                             label: "Session logs",
-                            description: "View, copy, and open log folder",
+                            description: "View, copy, and upload",
                             icon: setting_icon(SettingSubpage::Logs),
                             onclick: move |_| open(SettingSubpage::Logs),
                         }
-                        SettingsNavRow {
-                            label: "Statecharts",
-                            description: "Live app and engine state",
-                            icon: setting_icon(SettingSubpage::Statecharts),
-                            onclick: move |_| open(SettingSubpage::Statecharts),
+                        if crate::platform::IS_DESKTOP {
+                            crate::ui::primitives::SettingsControlRow {
+                                icon: Some(rsx! { ScreenshotIcon { size: 20 } }),
+                                label: "Screenshot".to_string(),
+                                description: Some("Copy this window to the clipboard".to_string()),
+                                span { class: "settings-action-stack",
+                                    button::Root {
+                                        variant: button::ButtonVariant::Solid,
+                                        class: "btn btn-primary settings-action-btn",
+                                        onclick: move |_| {
+                                            spawn(async move {
+                                                let _ = tokio::task::spawn_blocking(
+                                                    crate::native_media_auth::capture_screenshot_to_clipboard,
+                                                )
+                                                .await;
+                                            });
+                                        },
+                                        button::Label { "Take screenshot" }
+                                    }
+                                    crate::ui::primitives::ShortcutHint {
+                                        class: Some("settings-shortcut-hint".to_string()),
+                                        keys: crate::ui::primitives::screenshot_shortcut_keys(Some(crate::platform::PLATFORM))
+                                            .into_iter()
+                                            .map(ToString::to_string)
+                                            .collect(),
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2076,7 +2545,7 @@ pub fn SettingsPanel(
                     ul { class: "settings-list",
                         SettingsNavRow {
                             label: "HandCash",
-                            description: "Desktop wallet",
+                            description: if crate::platform::IS_MOBILE { "Mobile wallet" } else { "Desktop wallet" },
                             icon: setting_icon(SettingSubpage::About),
                             onclick: move |_| open(SettingSubpage::About),
                         }

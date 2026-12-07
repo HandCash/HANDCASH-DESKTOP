@@ -10,11 +10,12 @@ pub mod schema;
 pub mod store;
 pub mod toolbox_db;
 
-pub use brc38_export::{export_brc38_from_toolbox, export_brc38_json};
+pub use brc38_export::{export_brc38_delta_json, export_brc38_from_toolbox, export_brc38_json};
 pub use brc38_import::{extract_output_derivation_json, import_brc38_json, Brc38ImportStats};
 pub use store::{
-    AccountStore, ActivityPage, ActivityRow, ActivityTxAsset, BalanceBreakdown, BlockHeaderRow,
-    CommitSignedTx, FactRecord, FactSegment, ItemCardPage, ItemCardRow, NewOutputSpec, OutboxEntry,
-    ProofRequestRow, StorageError, UtxoRecord, UtxoState, MAX_PAGE_SLICE,
+    pub_key_hash_hex_from_p2pkh, AccountStore, ActivityPage, ActivityRow, ActivityTxAsset,
+    BalanceBreakdown, BlockHeaderRow, CommitSignedTx, FactRecord, FactSegment, ItemCardPage,
+    ItemCardRow, NewOutputSpec, OutboxEntry, ProofRequestRow, SpendingKeyRecord, StorageError,
+    UtxoRecord, UtxoState, MAX_PAGE_SLICE,
 };
 pub use toolbox_db::{parse_iso8601_utc_ms, parse_timestamp_ms, ToolboxDb, ToolboxDbManager};

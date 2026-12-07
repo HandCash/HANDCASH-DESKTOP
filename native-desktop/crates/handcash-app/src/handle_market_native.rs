@@ -1,0 +1,1030 @@
+// Copyright HandCash. Licensed under the Apache License, Version 2.0.
+//! Pure-Rust BRC-CLOUD handles market wiring for `handcash-app`.
+//!
+//! Connects `handcash_engine::handle_market` to:
+//! - BRC-CLOUD `/v1/handle-market/quote`, `/v1/handle-market/orders/:id/fulfil`,
+//!   `/.well-known/metanet-handles/resolve`, and `/v1/claim/challenge` + `/v1/claim`
+//!   with `HandCash-request-v1` identity signatures.
+//! - The native wallet payment prompt (`brc100_native::request_wallet_payment_consent`).
+//! - Native BSV payment (`AppServices::send_bsv_async`).
+//! - Account-scoped durable storage (`services.durable`) so paid purchases survive
+//!   restarts and resume without ever paying twice.
+
+use crate::brc100_native;
+use crate::health::PUBLIC_BRC_CLOUD_ORIGIN;
+use crate::native_services::signed_identity_request_headers;
+use crate::state::{now_ms, AppServices, SessionSummary};
+use handcash_engine::handle_market::{
+    buy_handle, display_handle, parse_purchases_json, resume_handle_purchases,
+    serialize_purchases_json, BoxFuture, HandleIssueError, HandleIssueErrorCode,
+    HandleIssueResult, HandleIssueScope, HandleMarketError, HandleMarketErrorCode,
+    HandleMarketFulfilment, HandleMarketOrder, HandleMarketProvider, HandleMarketServerError,
+    HandlePurchase, HandlePurchaseOutcome, HandlePurchaseResult, HandlePurchaseStore,
+    HANDLE_MARKET_ENABLED, HANDLE_MARKET_SCOPE, HANDLE_PURCHASES_STORAGE_KEY,
+    HOME_HANDLE_DOMAIN,
+};
+use handcash_primitives::keys::SecretKeyBytes;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+
+const WALLET_ORIGIN: &str = "https://handcash.io";
+const PAYMENT_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Whether the handles market is currently enabled (off by default, matching TS).
+pub fn handle_market_enabled() -> bool {
+    HANDLE_MARKET_ENABLED
+        || std::env::var("HANDCASH_HANDLE_MARKET_ENABLED").as_deref() == Ok("1")
+}
+
+/// Account-scoped durable key for pending / refund-owed handle purchases.
+pub fn handle_purchases_storage_key(chain: &str, account_index: u32, identity_key: &str) -> String {
+    let ik = identity_key.trim().to_ascii_lowercase();
+    format!("{HANDLE_PURCHASES_STORAGE_KEY}:wallet:{chain}:{account_index}:{ik}")
+}
+
+/// Read all durable pending or refund-owed handle purchases for `profile`.
+pub fn list_pending_handle_purchases(
+    services: &AppServices,
+    profile: &SessionSummary,
+) -> Vec<HandlePurchase> {
+    let key =
+        handle_purchases_storage_key(&profile.chain, profile.account_index, &profile.identity_key);
+    parse_purchases_json(services.durable.get(&key).as_deref())
+}
+
+/// Persist a newly issued/claimed handle into durable storage so `IdentityPanel`
+/// and `WalletAccountMenu` immediately display `$handle`.
+pub fn save_claimed_handle_record(
+    services: &AppServices,
+    profile: &SessionSummary,
+    issued: &HandleIssueResult,
+) {
+    let ik_lower = profile.identity_key.trim().to_ascii_lowercase();
+    let key = format!(
+        "handcash.brc100.claimedHandle:wallet:{}:{}:{}",
+        profile.chain, profile.account_index, ik_lower
+    );
+    let payload = json!({
+        "handle": issued.handle,
+        "display": issued.display,
+        "identityKey": issued.identity_key,
+        "claimedAt": now_ms(),
+        "certificate": issued.certificate,
+    });
+    if let Ok(raw) = serde_json::to_string(&payload) {
+        let _ = services.durable.set(&key, &raw, false);
+    }
+}
+
+/// Account-scoped durable `HandlePurchaseStore` backed by `services.durable`.
+pub struct AppHandlePurchaseStore {
+    services: Arc<AppServices>,
+    storage_key: String,
+}
+
+impl AppHandlePurchaseStore {
+    pub fn for_profile(services: Arc<AppServices>, profile: &SessionSummary) -> Self {
+        let storage_key = handle_purchases_storage_key(
+            &profile.chain,
+            profile.account_index,
+            &profile.identity_key,
+        );
+        Self {
+            services,
+            storage_key,
+        }
+    }
+
+    fn write(&self, purchases: &[HandlePurchase]) {
+        let raw = serialize_purchases_json(purchases);
+        let _ = self.services.durable.set(&self.storage_key, &raw, false);
+    }
+}
+
+impl HandlePurchaseStore for AppHandlePurchaseStore {
+    fn load(&self) -> Vec<HandlePurchase> {
+        parse_purchases_json(self.services.durable.get(&self.storage_key).as_deref())
+    }
+
+    fn save(&self, purchase: HandlePurchase) {
+        let mut items = self.load();
+        items.retain(|p| p.order_id != purchase.order_id);
+        items.push(purchase);
+        self.write(&items);
+    }
+
+    fn remove(&self, order_id: &str) {
+        let mut items = self.load();
+        items.retain(|p| p.order_id != order_id);
+        self.write(&items);
+    }
+}
+
+type PayOverride = Arc<dyn Fn(&str, u64, &str) -> Result<String, String> + Send + Sync>;
+
+/// Live BRC-CLOUD + wallet provider for `handcash_engine::handle_market`.
+pub struct WalletHandleMarketProvider {
+    services: Arc<AppServices>,
+    store: AppHandlePurchaseStore,
+    base_url: String,
+    enabled: bool,
+    client: reqwest::Client,
+    sleep_scale_ms: Option<u64>,
+    pay_override: Option<PayOverride>,
+}
+
+impl WalletHandleMarketProvider {
+    pub fn new(services: Arc<AppServices>, profile: &SessionSummary) -> Self {
+        let store = AppHandlePurchaseStore::for_profile(Arc::clone(&services), profile);
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            services,
+            store,
+            base_url: PUBLIC_BRC_CLOUD_ORIGIN.trim_end_matches('/').to_string(),
+            enabled: handle_market_enabled(),
+            client,
+            sleep_scale_ms: None,
+            pay_override: None,
+        }
+    }
+
+    /// Configure a custom BRC-CLOUD base URL (used by integration tests and dev hosts).
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    /// Explicitly override whether the market is enabled.
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Cap retry sleep duration (ms) for fast deterministic tests.
+    pub fn with_sleep_cap_ms(mut self, cap_ms: u64) -> Self {
+        self.sleep_scale_ms = Some(cap_ms);
+        self
+    }
+
+    /// Override the payment step for hermetic tests that mock ARC broadcast.
+    pub fn with_pay_override<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&str, u64, &str) -> Result<String, String> + Send + Sync + 'static,
+    {
+        self.pay_override = Some(Arc::new(f));
+        self
+    }
+
+    fn active_root_and_summary(
+        &self,
+        expected_ik: &str,
+    ) -> Result<(SecretKeyBytes, SessionSummary), HandleMarketServerError> {
+        let guard = self
+            .services
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(active) = guard.as_ref() else {
+            return Err(HandleMarketServerError::new(
+                "wrong-identity",
+                403,
+                "HandCash is locked",
+            ));
+        };
+        if !active
+            .summary
+            .identity_key
+            .eq_ignore_ascii_case(expected_ik)
+        {
+            return Err(HandleMarketServerError::new(
+                "wrong-identity",
+                403,
+                "HandCash is not signing with that identity key",
+            ));
+        }
+        Ok((active.deriver.root_key().clone(), active.summary.clone()))
+    }
+
+    async fn market_post_json(
+        &self,
+        path: &str,
+        scope_ik: &str,
+        request_scope: &str,
+        body: &Value,
+    ) -> Result<Value, HandleMarketServerError> {
+        let (root, _) = self.active_root_and_summary(scope_ik)?;
+        let url = format!("{}{path}", self.base_url);
+        let body_bytes = serde_json::to_vec(body).unwrap_or_default();
+        let headers = signed_identity_request_headers(
+            &root,
+            request_scope,
+            "POST",
+            &url,
+            "application/json",
+            &body_bytes,
+            now_ms(),
+            "",
+            "",
+            "",
+        )
+        .map_err(|e| HandleMarketServerError::new("wrong-identity", 403, e))?;
+
+        let mut req = self
+            .client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json");
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let res = req
+            .body(body_bytes)
+            .send()
+            .await
+            .map_err(|e| HandleMarketServerError::transport(e.to_string()))?;
+        let status = res.status().as_u16();
+        let text = res.text().await.unwrap_or_default();
+        let data: Option<Value> = serde_json::from_str(&text).ok();
+        if !(200..300).contains(&status) {
+            let (code, msg) = extract_error_code_and_message(data.as_ref(), status, &text);
+            return Err(HandleMarketServerError::new(code, status, msg));
+        }
+        data.ok_or_else(|| {
+            HandleMarketServerError::new("invalid-json", status, "Invalid JSON from BRC-CLOUD")
+        })
+    }
+}
+
+fn extract_error_code_and_message(data: Option<&Value>, status: u16, raw: &str) -> (String, String) {
+    if let Some(d) = data {
+        if let Some(err) = d.get("error") {
+            if let Some(s) = err.as_str() {
+                return (s.to_string(), s.to_string());
+            }
+            if let Some(obj) = err.as_object() {
+                let code = obj
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("http-{status}"));
+                let msg = obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| code.clone());
+                return (code, msg);
+            }
+        }
+        if let Some(msg) = d.get("message").and_then(Value::as_str) {
+            return (format!("http-{status}"), msg.to_string());
+        }
+    }
+    let fallback = if raw.trim().is_empty() {
+        format!("http-{status}")
+    } else {
+        raw.chars().take(160).collect()
+    };
+    (format!("http-{status}"), fallback)
+}
+
+fn url_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+impl HandleMarketProvider for WalletHandleMarketProvider {
+    fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn sleep(&self, ms: u64) -> BoxFuture<'_, ()> {
+        let wait = self.sleep_scale_ms.map(|c| ms.min(c)).unwrap_or(ms);
+        Box::pin(async move {
+            if wait > 0 {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+            }
+        })
+    }
+
+    fn active_identity_key(&self) -> Option<String> {
+        self.services
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.summary.identity_key.to_ascii_lowercase())
+    }
+
+    fn holder_of(&self, handle: &str) -> BoxFuture<'_, Result<Option<String>, HandleMarketServerError>> {
+        let handle = handle.to_string();
+        let url = format!(
+            "{}/.well-known/metanet-handles/resolve?handle={}",
+            self.base_url,
+            url_encode_component(&handle)
+        );
+        let client = self.client.clone();
+        Box::pin(async move {
+            let res = client
+                .get(&url)
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .map_err(|e| HandleMarketServerError::transport(e.to_string()))?;
+            let status = res.status().as_u16();
+            if status == 404 || status == 410 {
+                return Ok(None);
+            }
+            let text = res.text().await.unwrap_or_default();
+            let data: Option<Value> = serde_json::from_str(&text).ok();
+            if !(200..300).contains(&status) {
+                let (code, msg) = extract_error_code_and_message(data.as_ref(), status, &text);
+                return Err(HandleMarketServerError::new(code, status, msg));
+            }
+            let Some(v) = data else {
+                return Err(HandleMarketServerError::new(
+                    "invalid-resolve",
+                    status,
+                    "Invalid resolve response",
+                ));
+            };
+            let resolved_handle = v
+                .get("handle")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let resolved_ik = v
+                .get("identityKey")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !resolved_handle.eq_ignore_ascii_case(&handle) || resolved_ik.is_empty() {
+                return Err(HandleMarketServerError::new(
+                    "invalid-resolve",
+                    status,
+                    "Resolve answered for a different handle",
+                ));
+            }
+            Ok(Some(resolved_ik.to_ascii_lowercase()))
+        })
+    }
+
+    fn quote(&self, scope: &HandleIssueScope) -> BoxFuture<'_, Result<HandleMarketOrder, HandleMarketServerError>> {
+        let scope = scope.clone();
+        Box::pin(async move {
+            let data = self
+                .market_post_json(
+                    "/v1/handle-market/quote",
+                    &scope.identity_key,
+                    HANDLE_MARKET_SCOPE,
+                    &json!({
+                        "handle": scope.handle,
+                        "identityKey": scope.identity_key,
+                    }),
+                )
+                .await?;
+            let order_val = data.get("order").cloned().unwrap_or(Value::Null);
+            serde_json::from_value::<HandleMarketOrder>(order_val).map_err(|e| {
+                HandleMarketServerError::new("invalid-order", 502, format!("Invalid order: {e}"))
+            })
+        })
+    }
+
+    fn confirm(&self, order: &HandleMarketOrder) -> BoxFuture<'_, Result<bool, String>> {
+        let services = Arc::clone(&self.services);
+        let display = display_handle(&order.handle);
+        let ik = order.identity_key.clone();
+        let short_ik = if ik.len() > 16 {
+            format!("{}…{}", &ik[..8], &ik[ik.len() - 8..])
+        } else {
+            ik
+        };
+        let price_sats = order.price_sats;
+        let summary = format!("Buy {display}");
+        let details = vec![
+            format!("Handle: {display}"),
+            format!("Owner key: {short_ik}"),
+            "Issued to this key once paid; refunded if HandCash cannot issue it".to_string(),
+        ];
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                brc100_native::request_wallet_payment_consent(
+                    &services,
+                    "Buy a handle",
+                    &summary,
+                    price_sats,
+                    details,
+                    PAYMENT_PROMPT_TIMEOUT,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())
+        })
+    }
+
+    fn pay(&self, to: &str, satoshis: u64, description: &str) -> BoxFuture<'_, Result<String, String>> {
+        let to = to.to_string();
+        let description = description.to_string();
+        if let Some(override_fn) = self.pay_override.as_ref().map(Arc::clone) {
+            return Box::pin(async move { override_fn(&to, satoshis, &description) });
+        }
+        let services = Arc::clone(&self.services);
+        Box::pin(async move { services.send_bsv_async(&to, satoshis, &description).await })
+    }
+
+    fn fulfil(&self, purchase: &HandlePurchase) -> BoxFuture<'_, Result<HandleMarketFulfilment, HandleMarketServerError>> {
+        let purchase = purchase.clone();
+        Box::pin(async move {
+            let path = format!(
+                "/v1/handle-market/orders/{}/fulfil",
+                url_encode_component(&purchase.order_id)
+            );
+            let data = self
+                .market_post_json(
+                    &path,
+                    &purchase.identity_key,
+                    HANDLE_MARKET_SCOPE,
+                    &json!({ "txid": purchase.txid }),
+                )
+                .await?;
+            serde_json::from_value::<HandleMarketFulfilment>(data).map_err(|e| {
+                HandleMarketServerError::new("invalid-fulfil", 502, format!("Invalid fulfil response: {e}"))
+            })
+        })
+    }
+
+    fn issue(&self, _origin: &str, scope: &HandleIssueScope) -> BoxFuture<'_, Result<HandleIssueResult, HandleIssueError>> {
+        let scope = scope.clone();
+        Box::pin(async move {
+            let (_, summary) = self
+                .active_root_and_summary(&scope.identity_key)
+                .map_err(|e| HandleIssueError::new(HandleIssueErrorCode::WrongKey, e.message, Some(e.code)))?;
+
+            // 1. Fetch single-use claim challenge from BRC-CLOUD.
+            let challenge_url = format!("{}/v1/claim/challenge", self.base_url);
+            let ch_res = self
+                .client
+                .post(&challenge_url)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .json(&json!({
+                    "handle": scope.handle,
+                    "identityKey": scope.identity_key,
+                }))
+                .send()
+                .await
+                .map_err(|e| HandleIssueError::new(HandleIssueErrorCode::Failed, e.to_string(), None))?;
+            if !ch_res.status().is_success() {
+                return Err(HandleIssueError::new(
+                    HandleIssueErrorCode::Failed,
+                    format!("Handle claim challenge failed ({})", ch_res.status().as_u16()),
+                    None,
+                ));
+            }
+            let ch_json: Value = ch_res
+                .json()
+                .await
+                .map_err(|e| HandleIssueError::new(HandleIssueErrorCode::Failed, e.to_string(), None))?;
+            let challenge = ch_json
+                .get("challenge")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    HandleIssueError::new(
+                        HandleIssueErrorCode::Failed,
+                        "Handle claim challenge was not returned",
+                        None,
+                    )
+                })?
+                .to_string();
+
+            // 2. Submit signed claim to `/v1/claim` with `handle-claim` scope.
+            let claim_data = self
+                .market_post_json(
+                    "/v1/claim",
+                    &scope.identity_key,
+                    "handle-claim",
+                    &json!({
+                        "handle": scope.handle,
+                        "identityKey": scope.identity_key,
+                        "challenge": challenge,
+                    }),
+                )
+                .await
+                .map_err(map_claim_server_error)?;
+
+            let returned_handle = claim_data
+                .get("handle")
+                .and_then(Value::as_str)
+                .unwrap_or(&scope.handle)
+                .to_ascii_lowercase();
+            let returned_ik = claim_data
+                .get("identityKey")
+                .and_then(Value::as_str)
+                .unwrap_or(&scope.identity_key)
+                .to_ascii_lowercase();
+            if returned_handle != scope.handle || returned_ik != scope.identity_key {
+                return Err(HandleIssueError::new(
+                    HandleIssueErrorCode::Failed,
+                    "Another handle claim answered instead of this one. Resolve the handle before trying again.",
+                    None,
+                ));
+            }
+            let domain = claim_data
+                .get("domain")
+                .and_then(Value::as_str)
+                .unwrap_or(HOME_HANDLE_DOMAIN)
+                .to_ascii_lowercase();
+            let display = claim_data
+                .get("display")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| display_handle(&returned_handle));
+            let certificate = claim_data
+                .get("certificate")
+                .cloned()
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| {
+                    HandleIssueError::new(
+                        HandleIssueErrorCode::Failed,
+                        "HandCash bound the handle but returned no certificate. Resolve the handle to fetch it.",
+                        None,
+                    )
+                })?;
+            let issued = HandleIssueResult {
+                handle: returned_handle,
+                domain,
+                display,
+                identity_key: returned_ik,
+                certificate,
+            };
+            save_claimed_handle_record(&self.services, &summary, &issued);
+            Ok(issued)
+        })
+    }
+
+    fn store(&self) -> &dyn HandlePurchaseStore {
+        &self.store
+    }
+}
+
+fn map_claim_server_error(err: HandleMarketServerError) -> HandleIssueError {
+    match err.code.as_str() {
+        "challenge-expired" | "challenge-reused" => HandleIssueError::new(
+            HandleIssueErrorCode::ChallengeRejected,
+            format!("BRC-CLOUD refused the claim challenge ({}). Ask again to get a new one.", err.code),
+            Some(err.code),
+        ),
+        "handle-taken" => HandleIssueError::new(
+            HandleIssueErrorCode::Taken,
+            "Another identity key already holds this handle.",
+            Some(err.code),
+        ),
+        "wrong-identity" => HandleIssueError::new(
+            HandleIssueErrorCode::WrongKey,
+            "The claim was not signed by the key it names.",
+            Some(err.code),
+        ),
+        _ => HandleIssueError::new(
+            HandleIssueErrorCode::Failed,
+            format!("The handle may or may not have been issued: {}. Resolve the handle before trying again.", err.message),
+            Some(err.code),
+        ),
+    }
+}
+
+/// Buy a handle for the currently unlocked active account.
+pub async fn buy_handle_for_active_account(
+    services: Arc<AppServices>,
+    raw_handle: &str,
+) -> Result<HandlePurchaseResult, HandleMarketError> {
+    let profile = {
+        let guard = services
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .map(|s| s.summary.clone())
+            .ok_or_else(|| {
+                HandleMarketError::new(
+                    HandleMarketErrorCode::WrongKey,
+                    "Unlock your wallet before buying a handle.",
+                )
+            })?
+    };
+    let provider = WalletHandleMarketProvider::new(services, &profile);
+    buy_handle(WALLET_ORIGIN, raw_handle, &profile.identity_key, &provider).await
+}
+
+/// Resume any paid, unissued handle purchases stored for the currently active account.
+pub async fn resume_handle_purchases_for_active_account(
+    services: Arc<AppServices>,
+) -> Vec<HandlePurchaseOutcome> {
+    let profile = {
+        let guard = services
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(active) = guard.as_ref() else {
+            return Vec::new();
+        };
+        active.summary.clone()
+    };
+    let provider = WalletHandleMarketProvider::new(services, &profile);
+    resume_handle_purchases(WALLET_ORIGIN, &provider).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use handcash_engine::handle_market::HandlePurchaseState;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("hc-handle-market-{tag}-{nanos}"))
+    }
+
+    fn spawn_mock_brc_cloud(
+        fulfil_not_found_once: bool,
+    ) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind mock server");
+        let addr = server.server_addr().to_ip().expect("ip addr");
+        let base_url = format!("http://{addr}");
+        let fulfil_calls = Arc::new(AtomicUsize::new(0));
+        let claim_calls = Arc::new(AtomicUsize::new(0));
+        let f_cnt = Arc::clone(&fulfil_calls);
+        let c_cnt = Arc::clone(&claim_calls);
+
+        let handle = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                let Ok(Some(mut req)) = server.recv_timeout(Duration::from_millis(50)) else {
+                    continue;
+                };
+                let url = req.url().to_string();
+                let mut body = String::new();
+                let _ = req.as_reader().read_to_string(&mut body);
+                let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let has_sig = req
+                    .headers()
+                    .iter()
+                    .any(|h| h.field.equiv("X-HandCash-Request-Signature"));
+
+                let (status, resp_body) = if url.starts_with("/.well-known/metanet-handles/resolve") {
+                    (404, json!({ "error": "not-found" }).to_string())
+                } else if url == "/v1/handle-market/quote" {
+                    assert!(has_sig, "quote must carry HandCash-request-v1 signature");
+                    let h = parsed["handle"].as_str().unwrap_or("alice");
+                    let ik = parsed["identityKey"].as_str().unwrap_or("");
+                    (
+                        200,
+                        json!({
+                            "order": {
+                                "id": "ord-live-1",
+                                "handle": h,
+                                "identityKey": ik,
+                                "priceSats": 2500,
+                                "payTo": "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
+                                "state": "quoted",
+                                "expiresAt": now_ms() + 600_000,
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if url.starts_with("/v1/handle-market/orders/") && url.ends_with("/fulfil") {
+                    assert!(has_sig, "fulfil must carry HandCash-request-v1 signature");
+                    let n = f_cnt.fetch_add(1, Ordering::SeqCst);
+                    if fulfil_not_found_once && n == 0 {
+                        (
+                            409,
+                            json!({ "error": { "code": "payment-not-found", "message": "tx not seen yet" } })
+                                .to_string(),
+                        )
+                    } else {
+                        let txid = parsed["txid"].as_str().unwrap_or("");
+                        let order_id = url
+                            .trim_start_matches("/v1/handle-market/orders/")
+                            .trim_end_matches("/fulfil");
+                        (
+                            200,
+                            json!({
+                                "order": {
+                                    "id": order_id,
+                                    "handle": "alice",
+                                    "identityKey": "02",
+                                    "priceSats": 2500,
+                                    "payTo": "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
+                                    "state": "paid",
+                                    "expiresAt": now_ms() + 600_000,
+                                    "paymentTxid": txid,
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else if url == "/v1/claim/challenge" {
+                    (200, json!({ "challenge": "chal-123" }).to_string())
+                } else if url == "/v1/claim" {
+                    assert!(has_sig, "claim must carry HandCash-request-v1 signature");
+                    c_cnt.fetch_add(1, Ordering::SeqCst);
+                    let h = parsed["handle"].as_str().unwrap_or("alice");
+                    let ik = parsed["identityKey"].as_str().unwrap_or("");
+                    (
+                        200,
+                        json!({
+                            "handle": h,
+                            "domain": HOME_HANDLE_DOMAIN,
+                            "display": display_handle(h),
+                            "identityKey": ik,
+                            "certificate": {
+                                "type": "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=",
+                                "subject": ik,
+                                "signature": "3045",
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (404, "{}".to_string())
+                };
+
+                let resp = tiny_http::Response::from_string(resp_body)
+                    .with_status_code(status)
+                    .with_header(
+                        tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                            .unwrap(),
+                    );
+                let _ = req.respond(resp);
+            }
+        });
+
+        (base_url, fulfil_calls, claim_calls, handle)
+    }
+
+    #[test]
+    fn durable_store_persists_per_account_and_isolates_accounts() {
+        let dir = temp_dir("store");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (p0, _) = svc.create_vault("user0", "passphrase123", "main").unwrap();
+        let (_, p1) = svc.create_vault_account().unwrap();
+
+        let store0 = AppHandlePurchaseStore::for_profile(Arc::clone(&svc), &p0);
+        let store1 = AppHandlePurchaseStore::for_profile(Arc::clone(&svc), &p1);
+
+        let rec = HandlePurchase {
+            order_id: "ord-1".into(),
+            handle: "alice".into(),
+            identity_key: p0.identity_key.to_ascii_lowercase(),
+            price_sats: 1500,
+            pay_to: "1PayTo".into(),
+            state: HandlePurchaseState::Paid,
+            txid: Some("a".repeat(64)),
+            refund_reason: None,
+        };
+        store0.save(rec.clone());
+        assert_eq!(list_pending_handle_purchases(&svc, &p0), vec![rec]);
+        assert!(list_pending_handle_purchases(&svc, &p1).is_empty());
+        assert!(store1.load().is_empty());
+
+        store0.remove("ord-1");
+        assert!(list_pending_handle_purchases(&svc, &p0).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn end_to_end_quote_prompt_pay_retry_fulfil_and_claim_persists_handle() {
+        let _perm_lock = brc100_native::lock_pending_permissions_for_test();
+        let dir = temp_dir("e2e");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (profile, _) = svc.create_vault("alice_v", "passphrase123", "test").unwrap();
+        let (base_url, fulfil_calls, claim_calls, _server) = spawn_mock_brc_cloud(true);
+
+        // Auto-approve the wallet payment prompt when it appears.
+        let approver = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                if let Some(brc100_native::PendingPermissionModal::Action(view)) =
+                    brc100_native::current_pending_permission()
+                {
+                    assert_eq!(view.method, "walletPayment");
+                    assert_eq!(view.title, "Buy a handle");
+                    assert_eq!(view.amount_primary.as_deref(), Some("2500 sats"));
+                    assert!(brc100_native::resolve_pending_permission(view.id, true));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("wallet payment prompt never appeared");
+        });
+
+        let pay_calls = Arc::new(AtomicUsize::new(0));
+        let pay_cnt = Arc::clone(&pay_calls);
+        let provider = WalletHandleMarketProvider::new(Arc::clone(&svc), &profile)
+            .with_base_url(base_url)
+            .with_enabled(true)
+            .with_sleep_cap_ms(10)
+            .with_pay_override(move |_to, sats, _desc| {
+                assert_eq!(sats, 2500);
+                pay_cnt.fetch_add(1, Ordering::SeqCst);
+                Ok("b".repeat(64))
+            });
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let res = rt
+            .block_on(buy_handle(
+                WALLET_ORIGIN,
+                "$Alice",
+                &profile.identity_key,
+                &provider,
+            ))
+            .unwrap();
+        approver.join().unwrap();
+
+        assert_eq!(res.order_id, "ord-live-1");
+        assert_eq!(res.handle, "alice");
+        assert_eq!(res.price_sats, 2500);
+        assert_eq!(res.txid, "b".repeat(64));
+        assert_eq!(pay_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fulfil_calls.load(Ordering::SeqCst), 2, "409 payment-not-found must retry");
+        assert_eq!(claim_calls.load(Ordering::SeqCst), 1);
+        assert!(list_pending_handle_purchases(&svc, &profile).is_empty());
+        assert_eq!(
+            svc.claimed_handle_for(&profile.chain, profile.account_index, &profile.identity_key)
+                .as_deref(),
+            Some("$alice")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn payment_prompt_denial_pays_nothing() {
+        let _perm_lock = brc100_native::lock_pending_permissions_for_test();
+        let dir = temp_dir("deny");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (profile, _) = svc.create_vault("deny_v", "passphrase123", "test").unwrap();
+        let (base_url, _, _, _server) = spawn_mock_brc_cloud(false);
+
+        let denier = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                if let Some(brc100_native::PendingPermissionModal::Action(view)) =
+                    brc100_native::current_pending_permission()
+                {
+                    assert!(brc100_native::resolve_pending_permission(view.id, false));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("wallet payment prompt never appeared");
+        });
+
+        let pay_calls = Arc::new(AtomicUsize::new(0));
+        let pay_cnt = Arc::clone(&pay_calls);
+        let provider = WalletHandleMarketProvider::new(Arc::clone(&svc), &profile)
+            .with_base_url(base_url)
+            .with_enabled(true)
+            .with_pay_override(move |_, _, _| {
+                pay_cnt.fetch_add(1, Ordering::SeqCst);
+                Ok("c".repeat(64))
+            });
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt
+            .block_on(buy_handle(
+                WALLET_ORIGIN,
+                "alice",
+                &profile.identity_key,
+                &provider,
+            ))
+            .unwrap_err();
+        denier.join().unwrap();
+
+        assert_eq!(err.code, HandleMarketErrorCode::Refused);
+        assert_eq!(pay_calls.load(Ordering::SeqCst), 0);
+        assert!(list_pending_handle_purchases(&svc, &profile).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn durable_pending_purchase_recovers_after_restart_without_repaying() {
+        let dir = temp_dir("recover");
+        let profile = {
+            let svc = AppServices::open_in(dir.clone(), false).unwrap();
+            let (profile, _) = svc.create_vault("rec_v", "passphrase123", "test").unwrap();
+            let store = AppHandlePurchaseStore::for_profile(Arc::clone(&svc), &profile);
+            store.save(HandlePurchase {
+                order_id: "ord-crash-7".into(),
+                handle: "alice".into(),
+                identity_key: profile.identity_key.to_ascii_lowercase(),
+                price_sats: 2500,
+                pay_to: "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".into(),
+                state: HandlePurchaseState::Paid,
+                txid: Some("d".repeat(64)),
+                refund_reason: None,
+            });
+            profile
+        };
+
+        // Reopen fresh AppServices from disk and unlock.
+        let svc2 = AppServices::open_in(dir.clone(), false).unwrap();
+        svc2.unlock_with_password("passphrase123").unwrap();
+        assert_eq!(list_pending_handle_purchases(&svc2, &profile).len(), 1);
+
+        let (base_url, fulfil_calls, claim_calls, _server) = spawn_mock_brc_cloud(false);
+        let pay_calls = Arc::new(AtomicUsize::new(0));
+        let pay_cnt = Arc::clone(&pay_calls);
+        let provider = WalletHandleMarketProvider::new(Arc::clone(&svc2), &profile)
+            .with_base_url(base_url)
+            .with_enabled(true)
+            .with_sleep_cap_ms(10)
+            .with_pay_override(move |_, _, _| {
+                pay_cnt.fetch_add(1, Ordering::SeqCst);
+                Ok("e".repeat(64))
+            });
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let outcomes = rt.block_on(resume_handle_purchases(WALLET_ORIGIN, &provider));
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].order_id, "ord-crash-7");
+        assert!(outcomes[0].result.is_ok());
+        assert_eq!(pay_calls.load(Ordering::SeqCst), 0, "recovery must never pay again");
+        assert_eq!(fulfil_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(claim_calls.load(Ordering::SeqCst), 1);
+        assert!(list_pending_handle_purchases(&svc2, &profile).is_empty());
+        assert_eq!(
+            svc2.claimed_handle_for(&profile.chain, profile.account_index, &profile.identity_key)
+                .as_deref(),
+            Some("$alice")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identity_panel_renders_buy_handle_and_pending_recovery_ui() {
+        use crate::machines::ToastNotice;
+        use dioxus::prelude::*;
+
+        let dir = temp_dir("ui");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (profile, _) = svc.create_vault("ui_v", "passphrase123", "main").unwrap();
+        let store = AppHandlePurchaseStore::for_profile(Arc::clone(&svc), &profile);
+        store.save(HandlePurchase {
+            order_id: "ord-paid-1".into(),
+            handle: "nova".into(),
+            identity_key: profile.identity_key.to_ascii_lowercase(),
+            price_sats: 1500,
+            pay_to: "1PayTo".into(),
+            state: HandlePurchaseState::Paid,
+            txid: Some("f".repeat(64)),
+            refund_reason: None,
+        });
+        store.save(HandlePurchase {
+            order_id: "ord-refund-2".into(),
+            handle: "taken".into(),
+            identity_key: profile.identity_key.to_ascii_lowercase(),
+            price_sats: 2000,
+            pay_to: "1PayTo".into(),
+            state: HandlePurchaseState::RefundOwed,
+            txid: Some("e".repeat(64)),
+            refund_reason: Some("handle-taken".into()),
+        });
+
+        #[component]
+        fn Host(profile: SessionSummary) -> Element {
+            let toast = use_signal(|| Option::<ToastNotice>::None);
+            rsx! {
+                crate::ui::panels::IdentityPanel { profile, toast }
+            }
+        }
+
+        let mut dom = VirtualDom::new_with_props(Host, HostProps { profile });
+        dom.provide_root_context(Arc::clone(&svc));
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+
+        assert!(html.contains("data-aeon-part=\"buy-handle\""));
+        assert!(html.contains("Buy a handle"));
+        assert!(html.contains("Buy handle"));
+        assert!(html.contains("data-aeon-part=\"pending-handle-purchases\""));
+        assert!(html.contains("$nova"));
+        assert!(html.contains("Resume issuance"));
+        assert!(html.contains("Refund owed for order ord-refund-2 (handle-taken)"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

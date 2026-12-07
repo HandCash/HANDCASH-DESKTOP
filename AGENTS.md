@@ -5,7 +5,7 @@
 
 ## Desktop renderer direction
 
-Linux development and packaging use `handcash-aeon` (`--no-default-features --features aeon`), with the shared `HandCashApp` and wallet services in this tree. Do not route new fixes into separate Alpha source or silently reinstall Blitz. The legacy Cargo default is retained only for compatibility checks; it is not the Linux shipping selector. Preserve existing wallet-data folders; changing renderer does not authorize merging or moving profiles. Screen parity still requires verification.
+Linux development and packaging use `handcash-aeon` (`--no-default-features --features aeon`, pure-Rust `aeon-native` Taffy + Parley + Vello), with the shared `HandCashApp` / `native_ui` (`AeonTree`) and wallet services in this tree, while keeping `handcash-desktop` (`--no-default-features --features desktop`) as an opt-in fallback (`--desktop` / `HANDCASH_USE_DESKTOP=1`). Do not route new fixes into separate Alpha source or silently reinstall Blitz. Preserve existing wallet-data folders; changing renderer does not authorize merging or moving profiles. Screen parity still requires verification.
 
 ## Three parts
 

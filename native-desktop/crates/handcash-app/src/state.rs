@@ -340,6 +340,33 @@ impl FxRates {
     }
 }
 
+/// Populate non-USD BSV/fiat rates from a USD-base FX payload (`{"rates": {"EUR": ...}}`).
+pub(crate) fn apply_usd_cross_rates(
+    per_bsv: &mut HashMap<String, f64>,
+    usd_per_bsv: f64,
+    payload: &Value,
+) {
+    if !usd_per_bsv.is_finite() || usd_per_bsv <= 0.0 {
+        return;
+    }
+    let Some(rates) = payload.get("rates").and_then(Value::as_object) else {
+        return;
+    };
+    for code in FiatCode::ALL {
+        let key = code.as_str();
+        if per_bsv.contains_key(key) {
+            continue;
+        }
+        if let Some(mult) = rates
+            .get(code.iso())
+            .and_then(Value::as_f64)
+            .filter(|x| x.is_finite() && *x > 0.0)
+        {
+            per_bsv.insert(key.to_string(), usd_per_bsv * mult);
+        }
+    }
+}
+
 pub fn format_fiat_value(amount: f64, code: FiatCode) -> String {
     let sym = code.symbol();
     let abs = amount.abs();
@@ -1742,6 +1769,8 @@ pub struct AppServices {
     viewed_cloud_snapshots: Mutex<HashMap<String, WalletSnapshot>>,
     /// Elsewhere-held account IDs currently fetching their read-only cloud BRC-39 snapshot.
     viewed_cloud_inflight: Mutex<HashSet<String>>,
+    /// In-memory cache of remote developer server-wallet summaries & refresh state.
+    pub dev_wallet_cache: Mutex<HashMap<String, crate::dev_keys::DevWalletCacheEntry>>,
     /// Epoch ms of the last automatic peer identity sync attempt (30 s cooldown).
     last_peer_identity_sync_ms: std::sync::atomic::AtomicI64,
     /// Guard ensuring at most one BRC-249 background holding service loop runs per unlock session.
@@ -1842,6 +1871,7 @@ impl AppServices {
             meta_backfill_asked: Mutex::new(HashSet::new()),
             viewed_cloud_snapshots: Mutex::new(HashMap::new()),
             viewed_cloud_inflight: Mutex::new(HashSet::new()),
+            dev_wallet_cache: Mutex::new(HashMap::new()),
             last_peer_identity_sync_ms: std::sync::atomic::AtomicI64::new(0),
             holding_service_running: std::sync::atomic::AtomicBool::new(false),
             patch_tx,
@@ -1907,9 +1937,10 @@ impl AppServices {
         snap
     }
 
-    /// Fetch live BSV/fiat exchange rates for all 12 supported currencies and persist to durable store.
+    /// Fetch live BSV/fiat exchange rates for all 25 supported currencies and persist to durable store.
     pub async fn refresh_fx_rates_async(self: Arc<Self>) {
         let client = match reqwest::Client::builder()
+            .user_agent(format!("HandCash-Desktop/{APP_VERSION}"))
             .timeout(std::time::Duration::from_secs(8))
             .build()
         {
@@ -1992,6 +2023,21 @@ impl AppServices {
         let Some(&usd) = per_bsv.get("usd") else {
             return;
         };
+        // If CoinGecko failed or rate-limited and we only got USD (e.g. WhatsOnChain),
+        // fetch USD fiat cross-rates so all 25 supported currencies still convert.
+        if per_bsv.len() <= 1 {
+            if let Ok(resp) = client
+                .get("https://open.er-api.com/v6/latest/USD")
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        apply_usd_cross_rates(&mut per_bsv, usd, &v);
+                    }
+                }
+            }
+        }
         // Preserve any previously known cross-rates rescaled to the new USD rate (matches `fx.ts`).
         if prev.usd_per_bsv > 0.0 {
             for code in FiatCode::ALL {
@@ -2722,6 +2768,14 @@ impl AppServices {
             .engine
             .activate_account(&account_id)
             .map_err(|e| e.to_string())?;
+        if let Ok(bill_root) = active.vault.master.unexposed_bill_root(target_index) {
+            let _ = self.engine.set_active_keys(
+                &account_id,
+                activated.generation,
+                deriver.clone(),
+                bill_root,
+            );
+        }
         crate::brc100_native::revoke_pending_handcash_imports(None);
 
         // Persist `activeIndex` (and ensure the target account entry exists, clearing any
@@ -3499,6 +3553,14 @@ impl AppServices {
             .engine
             .activate_account(&account_id)
             .map_err(|e| e.to_string())?;
+        if let Ok(bill_root) = unlocked.master.unexposed_bill_root(account_index) {
+            let _ = self.engine.set_active_keys(
+                &account_id,
+                activated.generation,
+                deriver.clone(),
+                bill_root,
+            );
+        }
         let derivation = match unlocked.record.derivation {
             Some(handcash_primitives::keys::AccountDerivation::Brc157) => "BRC-157",
             _ => "BRC-42",
@@ -3924,14 +3986,13 @@ impl AppServices {
 
         // 2. Read from AccountStore when it owns live state or when no legacy ToolboxDb exists.
         if engine_has_state || !loaded_from_toolbox {
-            let rt = self.engine.runtime_handle();
-            if let Ok(bal) = rt.block_on(
+            if let Ok(bal) = self.engine.block_on(
                 self.engine
                     .read_balance(&summary.account_id, summary.generation),
             ) {
                 snap.balance = bal.into();
             }
-            if let Ok(items) = rt.block_on(self.engine.read_items_page(
+            if let Ok(items) = self.engine.block_on(self.engine.read_items_page(
                 &summary.account_id,
                 summary.generation,
                 "1sat".to_string(),
@@ -3969,7 +4030,7 @@ impl AppServices {
             let mut cursor: Option<(i64, String)> = None;
             let mut total_activity = 0u64;
             for _ in 0..pages_to_load {
-                match rt.block_on(self.engine.read_activity_page(
+                match self.engine.block_on(self.engine.read_activity_page(
                     &summary.account_id,
                     summary.generation,
                     cursor.clone(),
@@ -5735,8 +5796,7 @@ impl AppServices {
         if txids.is_empty() {
             return;
         }
-        let rt = self.engine.runtime_handle();
-        let Ok(ledger_assets) = rt.block_on(self.engine.read_activity_tx_assets(
+        let Ok(ledger_assets) = self.engine.block_on(self.engine.read_activity_tx_assets(
             &summary.account_id,
             summary.generation,
             txids,
@@ -6149,7 +6209,6 @@ impl AppServices {
         }
         let resolved = self
             .engine
-            .runtime_handle()
             .block_on(self.engine.read_blob(account_id, generation, hash.to_string()))
             .ok()
             .flatten()
@@ -6186,7 +6245,6 @@ impl AppServices {
             .ok_or_else(|| "Unlock your wallet first.".to_string())?;
         let stats = self
             .engine
-            .runtime_handle()
             .block_on(
                 self.engine
                     .import_brc38(&summary.account_id, summary.generation, json),
@@ -6293,7 +6351,6 @@ impl AppServices {
             .map_err(|e| e.to_string())?;
         if let Ok(bal) = self
             .engine
-            .runtime_handle()
             .block_on(self.engine.read_balance(&summary.account_id, summary.generation))
         {
             self.persist_last_trusted_balance(&summary, bal.displayed_sats);
@@ -6354,7 +6411,7 @@ impl AppServices {
     }
 
     pub fn sync_now(&self) -> Result<String, String> {
-        self.engine.runtime_handle().block_on(self.sync_now_async())
+        self.engine.block_on(self.sync_now_async())
     }
 
     /// Active account root secret key (zeroized on drop), if unlocked.
@@ -6597,7 +6654,6 @@ impl AppServices {
     }
 
     /// Execute a native BSV send through `WalletEngine::send_bsv` and `Broadcaster::post_beef`.
-    /// Mainnet sends remain gated until a live testnet send txid is verified.
     /// Take ownership of an elsewhere-held viewed account on spend (`takeViewedAccountForSpend`):
     /// moves the holder record here, switches the active signing session, and merges arrived
     /// cloud history fail-closed before any spend proceeds.
@@ -6618,22 +6674,11 @@ impl AppServices {
         if satoshis == 0 {
             return Err("Amount must be greater than 0 satoshis.".into());
         }
-        let chain = {
-            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .as_ref()
-                .ok_or_else(|| "Unlock your wallet first.".to_string())?
-                .summary
-                .chain
-                .clone()
-        };
-        if chain != "test"
-            && std::env::var("HANDCASH_ALLOW_MAINNET_NATIVE_SEND").as_deref() != Ok("1")
         {
-            return Err(
-                "Mainnet native BSV send is gated until a testnet send txid is verified. Switch to testnet to test broadcast."
-                    .into(),
-            );
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                return Err("Unlock your wallet first.".into());
+            }
         }
         let viewed_idx = self.persisted_viewed_account_index();
         self.validate_send_recipient(recipient, viewed_idx)?;
@@ -6713,7 +6758,7 @@ impl AppServices {
     }
 
     /// Transfer one or more held 1Sat collectables through `WalletEngine::transfer_collectables`
-    /// (backed by `WalletEngine::send_bsv`). Mainnet remains gated until testnet txid verification.
+    /// (backed by `WalletEngine::send_bsv`).
     pub async fn transfer_collectables_async(
         &self,
         outpoints: &[String],
@@ -6723,22 +6768,11 @@ impl AppServices {
         if handcash_engine::collectable_send_run::normalize_outpoints(outpoints).is_empty() {
             return Err("Select at least one collectable first.".into());
         }
-        let chain = {
-            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .as_ref()
-                .ok_or_else(|| "Unlock your wallet first.".to_string())?
-                .summary
-                .chain
-                .clone()
-        };
-        if chain != "test"
-            && std::env::var("HANDCASH_ALLOW_MAINNET_NATIVE_SEND").as_deref() != Ok("1")
         {
-            return Err(
-                "Mainnet native collectable transfer is gated until a testnet send txid is verified. Switch to testnet to test broadcast."
-                    .into(),
-            );
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                return Err("Unlock your wallet first.".into());
+            }
         }
         let viewed_idx = self.persisted_viewed_account_index();
         self.validate_send_recipient(recipient, viewed_idx)?;
@@ -6801,7 +6835,7 @@ impl AppServices {
     }
 
     /// Burn one or more held 1Sat collectables through `WalletEngine::burn_collectables`
-    /// (backed by `WalletEngine::send_bsv`). Mainnet remains gated until testnet txid verification.
+    /// (backed by `WalletEngine::send_bsv`).
     pub async fn burn_collectables_async(
         &self,
         outpoints: &[String],
@@ -6810,22 +6844,11 @@ impl AppServices {
         if handcash_engine::collectable_send_run::normalize_outpoints(outpoints).is_empty() {
             return Err("Select at least one collectable first.".into());
         }
-        let chain = {
-            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .as_ref()
-                .ok_or_else(|| "Unlock your wallet first.".to_string())?
-                .summary
-                .chain
-                .clone()
-        };
-        if chain != "test"
-            && std::env::var("HANDCASH_ALLOW_MAINNET_NATIVE_SEND").as_deref() != Ok("1")
         {
-            return Err(
-                "Mainnet native collectable burn is gated until a testnet send txid is verified. Switch to testnet to test broadcast."
-                    .into(),
-            );
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                return Err("Unlock your wallet first.".into());
+            }
         }
         if let Some(viewed_idx) = self.persisted_viewed_account_index() {
             self.take_viewed_account_for_spend(viewed_idx).await?;
@@ -6911,6 +6934,32 @@ impl AppServices {
         mark_items_dirty: bool,
         record_default_activity: bool,
     ) -> Result<handcash_engine::SendBsvResult, String> {
+        self.create_brc100_action_with_reservation_async(
+            outputs,
+            extra_new_outputs,
+            description,
+            app_origin,
+            broadcast,
+            mark_items_dirty,
+            record_default_activity,
+            None,
+        )
+        .await
+    }
+
+    /// Execute a BRC-100 action spend, optionally consuming a pre-reserved two-step UTXO lease.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_brc100_action_with_reservation_async(
+        &self,
+        outputs: Vec<handcash_engine::SendOutputSpec>,
+        extra_new_outputs: Vec<handcash_storage::NewOutputSpec>,
+        description: String,
+        app_origin: Option<String>,
+        broadcast: bool,
+        mark_items_dirty: bool,
+        record_default_activity: bool,
+        existing_reservation: Option<(String, Vec<handcash_storage::UtxoRecord>)>,
+    ) -> Result<handcash_engine::SendBsvResult, String> {
         if outputs.is_empty() {
             return Err("send requires at least one output".into());
         }
@@ -6924,7 +6973,7 @@ impl AppServices {
         {
             let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
-                return Err("Unlock your wallet first.".to_string());
+                return Err("Unlock your wallet first.".into());
             }
         }
         if let Some(viewed_idx) = self.persisted_viewed_account_index() {
@@ -6946,7 +6995,7 @@ impl AppServices {
         crate::native_services::ensure_holding_fresh(self).await?;
         let res = self
             .engine
-            .send_bsv(
+            .send_bsv_with_reservation(
                 handcash_engine::SendBsvRequest {
                     account_id,
                     generation,
@@ -6962,6 +7011,7 @@ impl AppServices {
                     mark_items_dirty,
                 },
                 &deriver,
+                existing_reservation,
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -7151,8 +7201,8 @@ impl AppServices {
         let summary = self
             .current_session_summary()
             .ok_or_else(|| "Unlock the wallet first.".to_string())?;
-        let rt = self.engine.runtime_handle();
-        let engine_json = rt
+        let engine_json = self
+            .engine
             .block_on(
                 self.engine
                     .export_brc38(&summary.account_id, summary.generation),
@@ -7173,7 +7223,7 @@ impl AppServices {
             if let Ok(Some(tb)) = self.toolbox.open_if_exists(&summary.toolbox_db_name) {
                 if let Ok(tb_json) = export_brc38_from_toolbox(&tb, now_ms()) {
                     // Non-destructively mirror into AccountStore as well.
-                    let _ = rt.block_on(self.engine.import_brc38(
+                    let _ = self.engine.block_on(self.engine.import_brc38(
                         &summary.account_id,
                         summary.generation,
                         tb_json.clone(),
@@ -7198,7 +7248,6 @@ impl AppServices {
         let json = self.export_live_brc38_json()?;
         let bytes = self
             .engine
-            .runtime_handle()
             .block_on(self.engine.encrypt_brc39_async(json, secret))
             .map_err(|e| e.to_string())?;
         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
@@ -7654,8 +7703,7 @@ impl AppServices {
             .active_account_root_key_hex()
             .ok_or_else(|| "Unlock the wallet first.".to_string())?;
         let secret = history_crypto_secret(&root_key)?;
-        let rt = self.engine.runtime_handle();
-        let decrypted_json = match rt.block_on(
+        let decrypted_json = match self.engine.block_on(
             self.engine
                 .decrypt_brc39_async(bytes.to_vec(), secret),
         ) {
@@ -7663,7 +7711,8 @@ impl AppServices {
             Err(root_err) => {
                 let master_try = match self.current_root_key_hex().filter(|m| m != &root_key) {
                     Some(master_hex) => match history_crypto_secret(&master_hex) {
-                        Ok(master_secret) => rt
+                        Ok(master_secret) => self
+                            .engine
                             .block_on(
                                 self.engine
                                     .decrypt_brc39_async(bytes.to_vec(), master_secret),
@@ -7679,7 +7728,7 @@ impl AppServices {
                     let Some(pw) = legacy_password.map(str::trim).filter(|s| !s.is_empty()) else {
                         return Err(root_err.to_string());
                     };
-                    rt.block_on(
+                    self.engine.block_on(
                         self.engine
                             .decrypt_brc39_async(bytes.to_vec(), pw.to_string()),
                     )
@@ -9532,7 +9581,6 @@ impl AppServices {
         };
         let blob_hash = self
             .engine
-            .runtime_handle()
             .block_on(self.engine.write_blob(
                 &account_id,
                 generation,
@@ -9558,7 +9606,6 @@ impl AppServices {
             (active.summary.account_id.clone(), active.summary.generation)
         };
         self.engine
-            .runtime_handle()
             .block_on(self.engine.read_blob(&account_id, generation, blob_hash.to_string()))
             .map_err(|e| format!("Failed to read chat attachment: {e}"))
     }
@@ -10509,6 +10556,26 @@ mod tests {
     }
 
     #[test]
+    fn apply_usd_cross_rates_populates_non_usd_fiats_from_er_api_payload() {
+        let mut per_bsv = HashMap::from([("usd".to_string(), 20.0)]);
+        let payload = serde_json::json!({
+            "result": "success",
+            "rates": { "USD": 1.0, "EUR": 0.92, "JPY": 155.0, "GBP": 0.78, "BAD": -1.0 }
+        });
+        apply_usd_cross_rates(&mut per_bsv, 20.0, &payload);
+        let fx = FxRates {
+            per_bsv,
+            usd_per_bsv: 20.0,
+            fetched_at_ms: 1,
+            coin_usd_prices: HashMap::new(),
+        };
+        assert_eq!(fx.format_sats(100_000_000, FiatCode::Usd).as_deref(), Some("$20.00"));
+        assert_eq!(fx.format_sats(100_000_000, FiatCode::Eur).as_deref(), Some("€18.40"));
+        assert_eq!(fx.format_sats(100_000_000, FiatCode::Gbp).as_deref(), Some("£15.60"));
+        assert_eq!(fx.format_sats(100_000_000, FiatCode::Jpy).as_deref(), Some("¥3,100"));
+    }
+
+    #[test]
     fn public_identities_backup_roundtrips_canonical_ts_format_and_pins_profile() {
         let tmp = std::env::temp_dir().join(format!("hc-prof-backup-{}", now_ms()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -10580,8 +10647,8 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_native_send_transfer_and_burn_remain_gated_off() {
-        let tmp = std::env::temp_dir().join(format!("hc-mainnet-gate-{}", now_ms()));
+    fn mainnet_native_send_transfer_burn_and_brc100_are_not_gated() {
+        let tmp = std::env::temp_dir().join(format!("hc-mainnet-ungated-{}", now_ms()));
         let _ = std::fs::remove_dir_all(&tmp);
         let svc = AppServices::open_in(tmp.clone(), false).expect("open services");
         svc.create_vault("alice", "TestPass123!", "main")
@@ -10590,7 +10657,7 @@ mod tests {
         let send_err = rt
             .block_on(svc.send_bsv_async("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000, ""))
             .unwrap_err();
-        assert!(send_err.contains("Mainnet native BSV send is gated"));
+        assert!(!send_err.contains("gated"), "unexpected gate error: {send_err}");
         let xfer_err = rt
             .block_on(svc.transfer_collectables_async(
                 &[format!("{}.0", "aa".repeat(32))],
@@ -10598,11 +10665,20 @@ mod tests {
                 "",
             ))
             .unwrap_err();
-        assert!(xfer_err.contains("Mainnet native collectable transfer is gated"));
+        assert!(!xfer_err.contains("gated"), "unexpected gate error: {xfer_err}");
         let burn_err = rt
             .block_on(svc.burn_collectables_async(&[format!("{}.0", "aa".repeat(32))], ""))
             .unwrap_err();
-        assert!(burn_err.contains("Mainnet native collectable burn is gated"));
+        assert!(!burn_err.contains("gated"), "unexpected gate error: {burn_err}");
+        let act_err = rt
+            .block_on(svc.create_brc100_action_async(
+                vec![handcash_engine::SendOutputSpec { locking_script: vec![0x6a], satoshis: 1000 }],
+                "test".into(),
+                None,
+                false,
+            ))
+            .unwrap_err();
+        assert!(!act_err.contains("gated"), "unexpected gate error: {act_err}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -10637,11 +10713,10 @@ mod tests {
         let valid_addr = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
 
         assert!(rt.block_on(svc.send_bsv_async(valid_addr, 0, "")).unwrap_err().contains("greater than 0"));
-        assert!(rt.block_on(svc.send_bsv_async(valid_addr, 1_000, "")).unwrap_err().contains("Mainnet native BSV send is gated"));
+        assert!(rt.block_on(svc.send_bsv_async("not-a-valid-recipient", 1_000, "")).unwrap_err().contains("valid BSV address"));
         assert!(rt.block_on(svc.transfer_collectables_async(&[], valid_addr, "")).unwrap_err().contains("Select at least one collectable"));
-        assert!(rt.block_on(svc.transfer_collectables_async(&[op.clone()], valid_addr, "")).unwrap_err().contains("Mainnet native collectable transfer is gated"));
+        assert!(rt.block_on(svc.transfer_collectables_async(&[op.clone()], "$unknownhandle", "")).unwrap_err().contains("not in your contacts yet"));
         assert!(rt.block_on(svc.burn_collectables_async(&[], "")).unwrap_err().contains("Select at least one collectable"));
-        assert!(rt.block_on(svc.burn_collectables_async(&[op.clone()], "")).unwrap_err().contains("Mainnet native collectable burn is gated"));
         assert!(rt.block_on(svc.create_brc100_action_async(Vec::new(), "test".into(), None, false)).unwrap_err().contains("at least one output"));
         assert!(rt.block_on(svc.create_brc100_action_async(vec![handcash_engine::SendOutputSpec { locking_script: vec![0x6a], satoshis: 0 }], "test".into(), None, false)).unwrap_err().contains("greater than 0"));
         assert_eq!(svc.persisted_viewed_account_index(), Some(0));

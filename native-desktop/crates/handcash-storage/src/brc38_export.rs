@@ -283,6 +283,306 @@ pub fn export_brc38_json(store: &AccountStore, exported_at_ms: i64) -> Result<St
     })
 }
 
+/// Export a BRC-38 delta of `(since_ms, until_ms]` excluding never-broadcast or voided
+/// transactions (BRC-249 displaced-holder handover). Returns `Ok(None)` if no rows fall
+/// inside the window.
+pub fn export_brc38_delta_json(
+    store: &AccountStore,
+    since_ms: i64,
+    until_ms: i64,
+) -> Result<Option<String>, StorageError> {
+    store.with_writer(|conn| {
+        let mut basket_id_by_name: HashMap<String, i64> = HashMap::new();
+        let mut output_baskets: Vec<Value> = Vec::new();
+        let mut next_basket_id = 1i64;
+
+        let mut ensure_basket = |name: &str| -> i64 {
+            if let Some(&id) = basket_id_by_name.get(name) {
+                return id;
+            }
+            let id = next_basket_id;
+            next_basket_id += 1;
+            basket_id_by_name.insert(name.to_string(), id);
+            output_baskets.push(json!({
+                "basketId": id,
+                "name": name,
+            }));
+            id
+        };
+        ensure_basket("default");
+        ensure_basket("1sat");
+
+        let mut blob_cache: HashMap<String, String> = HashMap::new();
+        let mut load_blob_b64 = |hash_opt: Option<String>| -> Option<String> {
+            let h = hash_opt?;
+            if let Some(cached) = blob_cache.get(&h) {
+                return Some(cached.clone());
+            }
+            let bytes: Vec<u8> = conn
+                .query_row("SELECT data FROM blobs WHERE sha256 = ?1", [&h], |r| r.get(0))
+                .ok()?;
+            let b64 = BASE64.encode(&bytes);
+            blob_cache.insert(h, b64.clone());
+            Some(b64)
+        };
+
+        // Track unbroadcast/failed txids so their outputs are also excluded from the handover delta.
+        let mut excluded_txids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        {
+            let mut ex_stmt = conn.prepare(
+                "SELECT txid FROM transactions WHERE status IN ('draft', 'signed', 'queued', 'abandoned', 'proven_rejected')",
+            )?;
+            let rows = ex_stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                excluded_txids.insert(row?);
+            }
+        }
+
+        let mut tx_stmt = conn.prepare(
+            "SELECT txid, status, is_outgoing, satoshis, description,
+                    block_height, merkle_root, raw_blob_hash, beef_blob_hash, bump_blob_hash, created_at_ms
+             FROM transactions
+             WHERE status NOT IN ('draft', 'signed', 'queued', 'abandoned', 'proven_rejected')
+               AND updated_at_ms > ?1 AND created_at_ms <= ?2
+             ORDER BY created_at_ms ASC, txid ASC",
+        )?;
+        let tx_rows: Vec<(
+            String,
+            String,
+            i64,
+            i64,
+            String,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+        )> = tx_stmt
+            .query_map(rusqlite::params![since_ms, until_ms], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut proven_txs = Vec::new();
+        let mut transactions = Vec::new();
+        let mut tx_row_id_by_txid: HashMap<String, i64> = HashMap::new();
+        let mut next_proven_id = 1i64;
+
+        for (
+            idx,
+            (
+                txid,
+                status,
+                is_outgoing,
+                satoshis,
+                description,
+                block_height,
+                merkle_root,
+                raw_hash,
+                beef_hash,
+                bump_hash,
+                created_at_ms,
+            ),
+        ) in tx_rows.into_iter().enumerate()
+        {
+            let tx_row_id = (idx + 1) as i64;
+            tx_row_id_by_txid.insert(txid.clone(), tx_row_id);
+            let raw_b64 = load_blob_b64(raw_hash);
+            let beef_b64 = load_blob_b64(beef_hash);
+            let bump_b64 = load_blob_b64(bump_hash);
+
+            let mut proven_id_opt = None;
+            if status == "mined" || block_height.is_some() || bump_b64.is_some() {
+                let pid = next_proven_id;
+                next_proven_id += 1;
+                proven_id_opt = Some(pid);
+                let mut p_obj = Map::new();
+                p_obj.insert("provenTxId".into(), Value::from(pid));
+                p_obj.insert("txid".into(), Value::from(txid.clone()));
+                if let Some(h) = block_height {
+                    p_obj.insert("height".into(), Value::from(h));
+                }
+                if let Some(mr) = merkle_root {
+                    p_obj.insert("merkleRoot".into(), Value::from(mr));
+                }
+                if let Some(ref rb) = raw_b64 {
+                    p_obj.insert("rawTx".into(), Value::from(rb.clone()));
+                }
+                if let Some(bp) = bump_b64 {
+                    p_obj.insert("merklePath".into(), Value::from(bp));
+                }
+                proven_txs.push(Value::Object(p_obj));
+            }
+
+            let brc38_status = match status.as_str() {
+                "mined" => "completed",
+                _ => "unproven",
+            };
+            let mut t_obj = Map::new();
+            t_obj.insert("transactionId".into(), Value::from(tx_row_id));
+            t_obj.insert("txid".into(), Value::from(txid));
+            t_obj.insert("status".into(), Value::from(brc38_status));
+            t_obj.insert("isOutgoing".into(), Value::from(is_outgoing != 0));
+            t_obj.insert("satoshis".into(), Value::from(satoshis));
+            t_obj.insert("description".into(), Value::from(description));
+            t_obj.insert("created_at".into(), Value::from(created_at_ms.to_string()));
+            if let Some(pid) = proven_id_opt {
+                t_obj.insert("provenTxId".into(), Value::from(pid));
+            }
+            if let Some(rb) = raw_b64 {
+                t_obj.insert("rawTx".into(), Value::from(rb));
+            }
+            if let Some(bf) = beef_b64 {
+                t_obj.insert("inputBEEF".into(), Value::from(bf));
+            }
+            transactions.push(Value::Object(t_obj));
+        }
+
+        let mut utxo_stmt = conn.prepare(
+            "SELECT txid, vout, satoshis, basket, state, is_change,
+                    derivation_json, script_blob_hash, spent_by_txid, created_at_ms
+             FROM utxos
+             WHERE updated_at_ms > ?1 AND created_at_ms <= ?2
+             ORDER BY created_at_ms ASC, outpoint ASC",
+        )?;
+        let utxo_rows: Vec<(
+            String,
+            u32,
+            i64,
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+        )> = utxo_stmt
+            .query_map(rusqlite::params![since_ms, until_ms], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut outputs = Vec::new();
+        for (
+            idx,
+            (
+                txid,
+                vout,
+                satoshis,
+                basket,
+                state,
+                is_change,
+                derivation_json,
+                script_hash,
+                spent_by_txid,
+                created_at_ms,
+            ),
+        ) in utxo_rows.into_iter().enumerate()
+        {
+            if excluded_txids.contains(&txid) {
+                continue;
+            }
+            let output_id = if created_at_ms > 0 {
+                created_at_ms
+            } else {
+                (idx + 1) as i64
+            };
+            let basket_id = ensure_basket(&basket);
+            let spendable = state == "spendable" || state == "reserved";
+            let mut o_obj = Map::new();
+            o_obj.insert("outputId".into(), Value::from(output_id));
+            o_obj.insert("txid".into(), Value::from(txid.clone()));
+            if let Some(&tx_row_id) = tx_row_id_by_txid.get(&txid) {
+                o_obj.insert("transactionId".into(), Value::from(tx_row_id));
+            }
+            o_obj.insert("vout".into(), Value::from(vout));
+            o_obj.insert("satoshis".into(), Value::from(satoshis));
+            o_obj.insert("basketId".into(), Value::from(basket_id));
+            o_obj.insert("spendable".into(), Value::from(spendable));
+            o_obj.insert("change".into(), Value::from(is_change != 0));
+            if let Some(dj) = derivation_json.filter(|s| !s.is_empty()) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&dj) {
+                    if let Some(dp) = parsed
+                        .get("derivationPrefix")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        o_obj.insert("derivationPrefix".into(), Value::from(dp));
+                    }
+                    if let Some(ds) = parsed
+                        .get("derivationSuffix")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        o_obj.insert("derivationSuffix".into(), Value::from(ds));
+                    }
+                    if let Some(sik) = parsed
+                        .get("senderIdentityKey")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        o_obj.insert("senderIdentityKey".into(), Value::from(sik));
+                    }
+                }
+                o_obj.insert("customInstructions".into(), Value::from(dj));
+            }
+            if let Some(sb) = load_blob_b64(script_hash) {
+                o_obj.insert("lockingScript".into(), Value::from(sb));
+            }
+            if let Some(spent_txid) = spent_by_txid {
+                if !excluded_txids.contains(&spent_txid) {
+                    if let Some(&spent_row_id) = tx_row_id_by_txid.get(&spent_txid) {
+                        o_obj.insert("spentBy".into(), Value::from(spent_row_id));
+                    }
+                }
+            }
+            outputs.push(Value::Object(o_obj));
+        }
+
+        if transactions.is_empty() && outputs.is_empty() {
+            return Ok(None);
+        }
+
+        let doc = json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "exportedAt": until_ms,
+            "tables": {
+                "outputBaskets": output_baskets,
+                "provenTxs": proven_txs,
+                "provenTxReqs": [],
+                "transactions": transactions,
+                "outputs": outputs,
+            }
+        });
+        Ok(Some(doc.to_string()))
+    })
+}
+
 /// Export the current state of a Wallet Toolbox SQLite database (`ToolboxDb`) as a valid BRC-38 JSON string (no null values).
 pub fn export_brc38_from_toolbox(tb: &ToolboxDb, exported_at_ms: i64) -> Result<String, String> {
     let baskets_res = tb.execute_read("findOutputBaskets", &json!({}), None)?;

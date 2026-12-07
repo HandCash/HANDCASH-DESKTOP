@@ -8,10 +8,13 @@
 //! encryption, and coalesced view projections.
 
 pub mod background;
+pub mod bills;
 pub mod contract;
 pub mod collectables;
 pub mod collectable_send_run;
 pub mod engine;
+pub mod handle_market;
+pub mod inbox_sweep;
 pub mod layers;
 pub mod projector;
 pub mod scheduler;
@@ -19,13 +22,33 @@ pub mod send;
 pub mod spend_pipeline;
 
 pub use background::{BackgroundHandle, BackgroundStats, Lane2SyncSummary};
+pub use bills::{
+    brc100_output_hygiene_tags, classify_utxo_hygiene, decompose_into_bills, extract_p2pkh_hash,
+    is_bare_p2pk_script, issue_denominated_receive_template, shuffle_with_csprng,
+    BillDecomposition, BillPolicy, DenominatedReceiveTemplate, DenominationInventory, HygieneTier,
+    KeyProvenance, ReceiveBillOutput, UtxoHygiene, DEFAULT_BILL_LADDER,
+};
 pub use engine::{
     ActivateAccountResult, BeefVerifyResult, EngineError, HydratedSourcesResult, WalletEngine,
+};
+pub use handle_market::{
+    buy_handle, complete_handle_purchase, display_handle, normalize_handle_name,
+    parse_handle_issue_scope, resume_handle_purchases, HandleIssueError, HandleIssueErrorCode,
+    HandleIssueResult, HandleIssueScope, HandleMarketError, HandleMarketErrorCode,
+    HandleMarketFulfilment, HandleMarketOrder, HandleMarketProvider, HandleMarketServerError,
+    HandleOrderState, HandlePurchase, HandlePurchaseOutcome, HandlePurchaseResult,
+    HandlePurchaseState, HandlePurchaseStore, InMemoryHandlePurchaseStore, HANDLE_MARKET_ENABLED,
+    HANDLE_MARKET_MIN_LENGTH, HANDLE_MARKET_SCOPE, HANDLE_PURCHASES_STORAGE_KEY,
+    HOME_HANDLE_DOMAIN,
+};
+pub use inbox_sweep::{
+    plan_inbox_sweeps, DeferredDustEntry, PlannedSweep, SweepKind, SweepPassSummary, SweepPlan,
 };
 pub use projector::{DirtySlices, EngineViewPatch, ViewProjector};
 pub use scheduler::{Lane, WorkScheduler};
 pub use send::{
-    BurnCollectablesRequest, CoinSelection, PurchaseMarketListingRequest, SendBsvRequest,
+    BurnCollectablesRequest, CancelMarketListingRequest, CoinSelection,
+    PurchaseMarketListingRequest, PurchaseTokenMarketListingRequest, SendBsvRequest,
     SendBsvResult, SendOutputSpec, TransferCollectablesRequest,
 };
 pub use spend_pipeline::{

@@ -141,6 +141,7 @@ function collectBuiltArtifacts(root) {
   const candidates = [
     { name: 'wallet-engine-bundle', rel: 'packages/wallet-engine/dist/index.mjs' },
     { name: 'renderer-index', rel: 'dist/index.html' },
+    { name: 'native-desktop-linux', rel: `native-desktop/target/${cargoProfile}/handcash-desktop` },
     { name: 'native-aeon-linux', rel: `native-desktop/target/${cargoProfile}/handcash-aeon` },
     { name: 'native-shell-linux', rel: `native-desktop/target/${cargoProfile}/handcash-shell` },
     { name: 'native-sidecar-linux', rel: `native-desktop/target/${cargoProfile}/handcash-sidecar` },

@@ -64,6 +64,9 @@ if (process.platform === 'darwin' && !process.env.HANDCASH_ALLOW_CROSS) {
 
 const useWebview =
   process.argv.includes('--webview') || process.env.HANDCASH_USE_WEBVIEW === '1'
+const useDesktopWebview =
+  process.argv.includes('--desktop') || process.env.HANDCASH_USE_DESKTOP === '1'
+const useAeonNative = !useDesktopWebview
 const useDioxusNative = !useWebview
 
 if (!useDioxusNative && process.env.HANDCASH_SKIP_RENDERER !== '1') {
@@ -78,12 +81,20 @@ if (!/^[a-zA-Z0-9_-]+$/.test(cargoProfile)) {
   throw new Error(`invalid HANDCASH_CARGO_PROFILE: ${cargoProfile}`)
 }
 const cargoProfileArgs = cargoProfile === 'release' ? ['--release'] : ['--profile', cargoProfile]
-if (useDioxusNative) {
+if (useDioxusNative && useAeonNative) {
   console.log(`==> cargo build ${cargoProfileArgs.join(' ')} -p handcash-app --no-default-features --features aeon --bin handcash-aeon (aeon-native)`)
   run('cargo', ['build', ...cargoProfileArgs, '-p', 'handcash-app', '--no-default-features', '--features', 'aeon', '--bin', 'handcash-aeon'], {
     cwd: crate,
     env: { ...process.env, CARGO_TARGET_DIR: cargoTargetDir },
   })
+} else if (useDioxusNative) {
+  console.log(`==> cargo build ${cargoProfileArgs.join(' ')} -p handcash-app --no-default-features --features desktop --bin handcash-desktop (dioxus/desktop)`)
+  run('cargo', ['build', ...cargoProfileArgs, '-p', 'handcash-app', '--no-default-features', '--features', 'desktop', '--bin', 'handcash-desktop'], {
+    cwd: crate,
+    env: { ...process.env, CARGO_TARGET_DIR: cargoTargetDir },
+  })
+}
+if (useDioxusNative) {
   console.log(`==> cargo build ${cargoProfileArgs.join(' ')} -p handcash-webview --bin handcash-webview (embedded webview helper)`)
   run('cargo', ['build', ...cargoProfileArgs, '-p', 'handcash-webview', '--bin', 'handcash-webview'], {
     cwd: crate,
@@ -98,9 +109,13 @@ if (useDioxusNative) {
 }
 
 const binName = useDioxusNative
-  ? target === 'win'
-    ? 'handcash-aeon.exe'
-    : 'handcash-aeon'
+  ? useAeonNative
+    ? target === 'win'
+      ? 'handcash-aeon.exe'
+      : 'handcash-aeon'
+    : target === 'win'
+      ? 'handcash-desktop.exe'
+      : 'handcash-desktop'
   : target === 'win'
     ? 'handcash-shell.exe'
     : 'handcash-shell'

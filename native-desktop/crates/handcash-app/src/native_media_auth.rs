@@ -609,7 +609,7 @@ pub fn capture_screenshot_to_clipboard() -> Result<usize, String> {
 /// Decode PNG bytes into RGBA8 and copy them to the desktop clipboard via `arboard`.
 pub fn copy_png_bytes_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
     #[cfg(all(
-        feature = "aeon",
+        any(feature = "aeon", feature = "desktop"),
         any(target_os = "linux", target_os = "macos", target_os = "windows")
     ))]
     {
@@ -629,7 +629,7 @@ pub fn copy_png_bytes_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
         Ok(())
     }
     #[cfg(not(all(
-        feature = "aeon",
+        any(feature = "aeon", feature = "desktop"),
         any(target_os = "linux", target_os = "macos", target_os = "windows")
     )))]
     {

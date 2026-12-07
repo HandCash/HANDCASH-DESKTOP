@@ -250,6 +250,38 @@ pub struct ProofRequestRow {
     pub next_retry_at_ms: i64,
 }
 
+/// BRC-264 / BRC-265 durable spending key lifecycle record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpendingKeyRecord {
+    pub pub_key_hash: String,
+    pub lifecycle_state: String,
+    pub hygiene_tier: String,
+    pub provenance: String,
+    pub role: Option<String>,
+    pub derivation_index: Option<u32>,
+    pub privacy_context: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub retired_at_ms: Option<i64>,
+}
+
+/// Extract the 20-byte P2PKH `pubKeyHash` as 40-char lowercase hex from a standard
+/// 25-byte `OP_DUP OP_HASH160 <20> OP_EQUALVERIFY OP_CHECKSIG` locking script.
+pub fn pub_key_hash_hex_from_p2pkh(script: &[u8]) -> Option<String> {
+    if script.len() == 25
+        && script[0] == 0x76
+        && script[1] == 0xa9
+        && script[2] == 0x14
+        && script[23] == 0x88
+        && script[24] == 0xac
+    {
+        Some(encode_hex(&script[3..23]))
+    } else {
+        None
+    }
+}
+
 /// Per-account SQLite WAL database with 1 serialized writer and N concurrent readers.
 pub struct AccountStore {
     db_path: PathBuf,
@@ -531,6 +563,327 @@ impl AccountStore {
         })
     }
 
+    /// List spendable funding UTXOs along with their raw locking script bytes (if cached)
+    /// and `created_at_ms`, for BRC-264/265 key-group selection, hygiene classification,
+    /// and inbox sweep planning.
+    pub fn list_spendable_funding_utxos_with_scripts(
+        &self,
+    ) -> Result<Vec<(UtxoRecord, Option<Vec<u8>>, i64)>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT u.outpoint, u.txid, u.vout, u.satoshis, u.basket, u.state, u.is_change,
+                        u.derivation_json, u.script_blob_hash, u.spent_by_txid, b.data, u.created_at_ms
+                 FROM utxos u
+                 LEFT JOIN transactions t ON t.txid = u.txid
+                 LEFT JOIN blobs b ON b.sha256 = u.script_blob_hash
+                 WHERE u.is_change = 1 AND u.state IN ('spendable', 'unconfirmed_change') AND u.satoshis > 0
+                 ORDER BY
+                    CASE WHEN (t.raw_blob_hash IS NOT NULL OR t.beef_blob_hash IS NOT NULL) THEN 0 ELSE 1 END,
+                    CASE
+                        WHEN u.state = 'spendable' AND COALESCE(t.status, 'mined') = 'mined' THEN 0
+                        WHEN COALESCE(t.status, '') = 'broadcast' THEN 1
+                        WHEN u.state = 'spendable' THEN 2
+                        ELSE 3
+                    END,
+                    u.satoshis DESC,
+                    u.outpoint ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let state_str: String = r.get(5)?;
+                let is_change_i: i64 = r.get(6)?;
+                let script: Option<Vec<u8>> = r.get(10)?;
+                let created_at_ms: i64 = r.get(11)?;
+                Ok((
+                    UtxoRecord {
+                        outpoint: r.get(0)?,
+                        txid: r.get(1)?,
+                        vout: r.get::<_, i64>(2)? as u32,
+                        satoshis: r.get::<_, i64>(3)?.max(0) as u64,
+                        basket: r.get(4)?,
+                        state: UtxoState::parse(&state_str).unwrap_or(UtxoState::Spendable),
+                        is_change: is_change_i != 0,
+                        derivation_json: r.get(7)?,
+                        script_blob_hash: r.get(8)?,
+                        spent_by_txid: r.get(9)?,
+                    },
+                    script,
+                    created_at_ms,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Atomically allocate the next monotonic hardened derivation index for a BRC-265 role
+    /// (`receive_bills`, `vault_bills`, `change_bills`). Durably persisted before returning
+    /// so no index is ever re-issued across restarts or dropped broadcasts.
+    pub fn allocate_bill_index(&self, role: &str, _now_ms: i64) -> Result<u32, StorageError> {
+        let meta_key = format!("brc265.next_index.{role}");
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current_meta: u32 = tx
+                .query_row("SELECT value FROM meta WHERE key = ?1", [&meta_key], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            let max_recorded: Option<i64> = tx
+                .query_row(
+                    "SELECT MAX(derivation_index) FROM spending_keys WHERE role = ?1",
+                    [role],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let next_idx = current_meta.max(
+                max_recorded
+                    .and_then(|m| u32::try_from(m.saturating_add(1)).ok())
+                    .unwrap_or(0),
+            );
+            let after = next_idx.checked_add(1).ok_or_else(|| {
+                StorageError::Conflict(format!("BRC-265 derivation index overflow for role {role}"))
+            })?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![meta_key, after.to_string()],
+            )?;
+            tx.commit()?;
+            Ok(next_idx)
+        })
+    }
+
+    /// Durably register or advance a spending key's lifecycle state.
+    /// Enforces BRC-264 §1 monotonicity: `spending`, `exposed`, and `retired` keys
+    /// MUST NEVER transition back to `unused` or `assigned`.
+    pub fn register_spending_key(
+        &self,
+        rec: &SpendingKeyRecord,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let pkh = rec.pub_key_hash.trim().to_ascii_lowercase();
+        if pkh.len() != 40 {
+            return Err(StorageError::InvalidInput("pub_key_hash must be 40-char hex".into()));
+        }
+        self.with_writer(|conn| {
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT lifecycle_state FROM spending_keys WHERE pub_key_hash = ?1",
+                    [&pkh],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(prev) = existing.as_deref() {
+                let prev_terminal_or_spent = matches!(prev, "spending" | "exposed" | "retired");
+                let next_early = matches!(rec.lifecycle_state.as_str(), "unused" | "assigned");
+                if prev_terminal_or_spent && next_early {
+                    return Err(StorageError::Conflict(format!(
+                        "BRC-264 violation: cannot regress spending key {pkh} from {prev} to {}",
+                        rec.lifecycle_state
+                    )));
+                }
+            }
+            conn.execute(
+                "INSERT INTO spending_keys (
+                    pub_key_hash, lifecycle_state, hygiene_tier, provenance, role,
+                    derivation_index, privacy_context, created_at_ms, updated_at_ms, retired_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(pub_key_hash) DO UPDATE SET
+                    lifecycle_state = excluded.lifecycle_state,
+                    hygiene_tier = excluded.hygiene_tier,
+                    provenance = excluded.provenance,
+                    role = COALESCE(spending_keys.role, excluded.role),
+                    derivation_index = COALESCE(spending_keys.derivation_index, excluded.derivation_index),
+                    privacy_context = COALESCE(excluded.privacy_context, spending_keys.privacy_context),
+                    updated_at_ms = excluded.updated_at_ms,
+                    retired_at_ms = COALESCE(spending_keys.retired_at_ms, excluded.retired_at_ms)",
+                params![
+                    pkh,
+                    rec.lifecycle_state,
+                    rec.hygiene_tier,
+                    rec.provenance,
+                    rec.role,
+                    rec.derivation_index.map(i64::from),
+                    rec.privacy_context,
+                    if rec.created_at_ms > 0 { rec.created_at_ms } else { now_ms },
+                    now_ms,
+                    rec.retired_at_ms,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Look up a spending key lifecycle record by its 40-char lowercase `pubKeyHash` hex.
+    pub fn get_spending_key(
+        &self,
+        pub_key_hash: &str,
+    ) -> Result<Option<SpendingKeyRecord>, StorageError> {
+        let pkh = pub_key_hash.trim().to_ascii_lowercase();
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT pub_key_hash, lifecycle_state, hygiene_tier, provenance, role,
+                            derivation_index, privacy_context, created_at_ms, updated_at_ms, retired_at_ms
+                     FROM spending_keys WHERE pub_key_hash = ?1",
+                    [&pkh],
+                    |r| {
+                        Ok(SpendingKeyRecord {
+                            pub_key_hash: r.get(0)?,
+                            lifecycle_state: r.get(1)?,
+                            hygiene_tier: r.get(2)?,
+                            provenance: r.get(3)?,
+                            role: r.get(4)?,
+                            derivation_index: r.get::<_, Option<i64>>(5)?.and_then(|v| u32::try_from(v).ok()),
+                            privacy_context: r.get(6)?,
+                            created_at_ms: r.get(7)?,
+                            updated_at_ms: r.get(8)?,
+                            retired_at_ms: r.get(9)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
+    }
+
+    /// List all tracked spending key lifecycle records.
+    pub fn list_spending_keys(&self) -> Result<Vec<SpendingKeyRecord>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT pub_key_hash, lifecycle_state, hygiene_tier, provenance, role,
+                        derivation_index, privacy_context, created_at_ms, updated_at_ms, retired_at_ms
+                 FROM spending_keys ORDER BY created_at_ms ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(SpendingKeyRecord {
+                    pub_key_hash: r.get(0)?,
+                    lifecycle_state: r.get(1)?,
+                    hygiene_tier: r.get(2)?,
+                    provenance: r.get(3)?,
+                    role: r.get(4)?,
+                    derivation_index: r.get::<_, Option<i64>>(5)?.and_then(|v| u32::try_from(v).ok()),
+                    privacy_context: r.get(6)?,
+                    created_at_ms: r.get(7)?,
+                    updated_at_ms: r.get(8)?,
+                    retired_at_ms: r.get(9)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Record incoming funding to `pub_key_hash` per BRC-264 §1 & §4.3.
+    /// If the key is already `spending`, `exposed`, or `retired`, transitions it to `exposed`
+    /// (`tier2_exposed_p2pkh` / `exposed_onchain`) so the sweep engine isolates or quarantines it.
+    /// Returns the resulting lifecycle state (`"funded"` or `"exposed"`).
+    pub fn record_incoming_key_funding(
+        &self,
+        pub_key_hash: &str,
+        hygiene_tier: &str,
+        provenance: &str,
+        role: Option<&str>,
+        privacy_context: Option<&str>,
+        now_ms: i64,
+    ) -> Result<String, StorageError> {
+        let pkh = pub_key_hash.trim().to_ascii_lowercase();
+        if pkh.len() != 40 {
+            return Err(StorageError::InvalidInput("pub_key_hash must be 40-char hex".into()));
+        }
+        self.with_writer(|conn| {
+            let existing: Option<(String, String, String)> = conn
+                .query_row(
+                    "SELECT lifecycle_state, hygiene_tier, provenance FROM spending_keys WHERE pub_key_hash = ?1",
+                    [&pkh],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let (next_state, next_tier, next_prov) = match existing {
+                Some((prev_state, _, _))
+                    if matches!(prev_state.as_str(), "spending" | "exposed" | "retired") =>
+                {
+                    ("exposed", "tier2_exposed_p2pkh", "exposed_onchain")
+                }
+                Some((prev_state, prev_tier, prev_prov)) if prev_state == "assigned" => {
+                    if prev_tier == "tier0_self_hash_locked" && prev_prov == "unexposed_self" {
+                        ("funded", "tier0_self_hash_locked", "unexposed_self")
+                    } else {
+                        ("funded", hygiene_tier, provenance)
+                    }
+                }
+                _ => ("funded", hygiene_tier, provenance),
+            };
+            conn.execute(
+                "INSERT INTO spending_keys (
+                    pub_key_hash, lifecycle_state, hygiene_tier, provenance, role,
+                    derivation_index, privacy_context, created_at_ms, updated_at_ms, retired_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?7, NULL)
+                 ON CONFLICT(pub_key_hash) DO UPDATE SET
+                    lifecycle_state = excluded.lifecycle_state,
+                    hygiene_tier = excluded.hygiene_tier,
+                    provenance = excluded.provenance,
+                    role = COALESCE(spending_keys.role, excluded.role),
+                    privacy_context = COALESCE(excluded.privacy_context, spending_keys.privacy_context),
+                    updated_at_ms = excluded.updated_at_ms",
+                params![pkh, next_state, next_tier, next_prov, role, privacy_context, now_ms],
+            )?;
+            Ok(next_state.to_string())
+        })
+    }
+
+    /// Permanently retire one or more spending keys (BRC-264 §1 & §5.1).
+    pub fn retire_spending_keys(
+        &self,
+        pub_key_hashes: &[String],
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        if pub_key_hashes.is_empty() {
+            return Ok(());
+        }
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for raw in pub_key_hashes {
+                let pkh = raw.trim().to_ascii_lowercase();
+                if pkh.len() != 40 {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO spending_keys (
+                        pub_key_hash, lifecycle_state, hygiene_tier, provenance, role,
+                        derivation_index, privacy_context, created_at_ms, updated_at_ms, retired_at_ms
+                     ) VALUES (?1, 'retired', 'tier2_exposed_p2pkh', 'exposed_onchain', NULL, NULL, NULL, ?2, ?2, ?2)
+                     ON CONFLICT(pub_key_hash) DO UPDATE SET
+                        lifecycle_state = 'retired',
+                        updated_at_ms = excluded.updated_at_ms,
+                        retired_at_ms = COALESCE(spending_keys.retired_at_ms, excluded.retired_at_ms)",
+                    params![pkh, now_ms],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Quarantine an output (e.g. `EXPOSED_DUST` on a retired key) so it is excluded from normal spends.
+    pub fn quarantine_utxo(&self, outpoint: &str, now_ms: i64) -> Result<(), StorageError> {
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE utxos SET state = 'quarantined', lock_owner = NULL, lock_expires_at_ms = NULL, updated_at_ms = ?1
+                 WHERE outpoint = ?2 AND state IN ('spendable', 'unconfirmed_change', 'reserved')",
+                params![now_ms, outpoint],
+            )?;
+            Ok(())
+        })
+    }
+
     /// List all active (spendable / reserved / unconfirmed_change) UTXOs in a basket
     /// along with their optional raw locking script bytes (for BRC-100 `listOutputs`).
     pub fn list_utxos_by_basket(
@@ -598,6 +951,72 @@ impl AccountStore {
                 |r| r.get(0),
             )?;
             Ok(has_act != 0)
+        })
+    }
+
+    /// True when this account store has any active (spendable / reserved / unconfirmed_change)
+    /// UTXOs in any basket — including 0-sat token/item outputs.
+    pub fn has_active_outputs(&self) -> Result<bool, StorageError> {
+        self.with_reader(|conn| {
+            let has: i64 = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM utxos WHERE state IN ('spendable', 'reserved', 'unconfirmed_change') LIMIT 1)",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(has != 0)
+        })
+    }
+
+    /// Txids of transactions that were signed/queued locally but never accepted/mined.
+    pub fn list_unbroadcast_txids(&self) -> Result<Vec<String>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT txid FROM transactions
+                 WHERE status IN ('draft', 'signed', 'queued')
+                 ORDER BY created_at_ms ASC, txid ASC",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Void every unbroadcast transaction locally (BRC-249 displaced-holder handover):
+    /// marks transactions `abandoned`, fails their `outbox` broadcast rows so nothing
+    /// broadcasts them, and clears their pending `proof_requests`. Returns voided txids.
+    pub fn void_unbroadcast_transactions(&self, now_ms: i64) -> Result<Vec<String>, StorageError> {
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut txids = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT txid FROM transactions WHERE status IN ('draft', 'signed', 'queued')",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    txids.push(row?);
+                }
+            }
+            for txid in &txids {
+                tx.execute(
+                    "UPDATE transactions SET status = 'abandoned', updated_at_ms = ?1 WHERE txid = ?2",
+                    params![now_ms, txid],
+                )?;
+                tx.execute(
+                    "UPDATE outbox SET status = 'failed', updated_at_ms = ?1 WHERE txid = ?2 AND status = 'queued'",
+                    params![now_ms, txid],
+                )?;
+                tx.execute("DELETE FROM proof_requests WHERE txid = ?1", [txid])?;
+                tx.execute(
+                    "UPDATE activity_view SET status = 'failed' WHERE txid = ?1 AND status IN ('pending', 'queued', 'signed')",
+                    [txid],
+                )?;
+            }
+            tx.commit()?;
+            Ok(txids)
         })
     }
 
@@ -1218,8 +1637,25 @@ impl AccountStore {
                 ],
             )?;
 
-            // Verify every spent input is owned by this reservation (or spendable) and mark spent.
+            // Verify every spent input is owned by this reservation (or spendable), capture its
+            // P2PKH pubKeyHash for BRC-264 durable retirement, and mark spent.
+            let mut spent_pub_key_hashes: BTreeSet<String> = BTreeSet::new();
             for op in &commit.spent_outpoints {
+                let script_opt: Option<Vec<u8>> = tx
+                    .query_row(
+                        "SELECT b.data FROM utxos u
+                         LEFT JOIN blobs b ON b.sha256 = u.script_blob_hash
+                         WHERE u.outpoint = ?1",
+                        [op],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                if let Some(script) = script_opt.as_deref() {
+                    if let Some(pkh) = pub_key_hash_hex_from_p2pkh(script) {
+                        spent_pub_key_hashes.insert(pkh);
+                    }
+                }
                 let updated = tx.execute(
                     "UPDATE utxos
                      SET state = 'spent', spent_by_txid = ?1, lock_owner = NULL,
@@ -1234,6 +1670,21 @@ impl AccountStore {
                         commit.intent_id
                     )));
                 }
+            }
+
+            // BRC-264 §1.3 & §5.1: durably retire every spent input key BEFORE broadcast.
+            for pkh in &spent_pub_key_hashes {
+                tx.execute(
+                    "INSERT INTO spending_keys (
+                        pub_key_hash, lifecycle_state, hygiene_tier, provenance, role,
+                        derivation_index, privacy_context, created_at_ms, updated_at_ms, retired_at_ms
+                     ) VALUES (?1, 'retired', 'tier2_exposed_p2pkh', 'exposed_onchain', NULL, NULL, NULL, ?2, ?2, ?2)
+                     ON CONFLICT(pub_key_hash) DO UPDATE SET
+                        lifecycle_state = 'retired',
+                        updated_at_ms = excluded.updated_at_ms,
+                        retired_at_ms = COALESCE(spending_keys.retired_at_ms, excluded.retired_at_ms)",
+                    params![pkh, commit.now_ms],
+                )?;
             }
 
             // Record transaction as 'signed'.
@@ -1295,6 +1746,62 @@ impl AccountStore {
                         commit.now_ms,
                     ],
                 )?;
+                // Advance newly funded output keys in spending_keys atomically.
+                if let Some(script) = out.script_bytes.as_deref() {
+                    if let Some(pkh) = pub_key_hash_hex_from_p2pkh(script) {
+                        let parsed = out
+                            .derivation_json
+                            .as_deref()
+                            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+                        let is_brc265 = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("type"))
+                            .and_then(|v| v.as_str())
+                            == Some("brc265_bill");
+                        let tier = if is_brc265 {
+                            "tier0_self_hash_locked"
+                        } else {
+                            "tier1_counterparty_hash_locked"
+                        };
+                        let prov = if is_brc265 {
+                            "unexposed_self"
+                        } else {
+                            "identity_rooted"
+                        };
+                        let role = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("role"))
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string);
+                        let deriv_idx = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("index"))
+                            .and_then(|v| v.as_i64());
+                        tx.execute(
+                            "INSERT INTO spending_keys (
+                                pub_key_hash, lifecycle_state, hygiene_tier, provenance, role,
+                                derivation_index, privacy_context, created_at_ms, updated_at_ms, retired_at_ms
+                             ) VALUES (?1, 'funded', ?2, ?3, ?4, ?5, NULL, ?6, ?6, NULL)
+                             ON CONFLICT(pub_key_hash) DO UPDATE SET
+                                lifecycle_state = CASE
+                                    WHEN spending_keys.lifecycle_state IN ('spending', 'exposed', 'retired') THEN 'exposed'
+                                    ELSE 'funded'
+                                END,
+                                hygiene_tier = CASE
+                                    WHEN spending_keys.lifecycle_state IN ('spending', 'exposed', 'retired') THEN 'tier2_exposed_p2pkh'
+                                    ELSE excluded.hygiene_tier
+                                END,
+                                provenance = CASE
+                                    WHEN spending_keys.lifecycle_state IN ('spending', 'exposed', 'retired') THEN 'exposed_onchain'
+                                    ELSE excluded.provenance
+                                END,
+                                role = COALESCE(spending_keys.role, excluded.role),
+                                derivation_index = COALESCE(spending_keys.derivation_index, excluded.derivation_index),
+                                updated_at_ms = excluded.updated_at_ms",
+                            params![pkh, tier, prov, role, deriv_idx, commit.now_ms],
+                        )?;
+                    }
+                }
             }
 
             // Update materialized Activity view atomically.
@@ -2164,6 +2671,71 @@ mod tests {
         assert_eq!(utxos.len(), 2);
         assert_eq!(utxos[0].txid, mined_txid);
         assert_eq!(utxos[1].txid, ghost_txid);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn has_active_outputs_detects_zero_sat_token_and_void_unbroadcast_clears_outbox() {
+        let path = temp_db("custody-safety");
+        let store = AccountStore::open(&path, 2).unwrap();
+        assert!(!store.has_active_outputs().unwrap());
+
+        // 0-sat token output in non-default basket (`bntft`): displayed_sats=0, item_count=0, but active!
+        let token_txid = "11".repeat(32);
+        let unbroadcast_txid = "22".repeat(32);
+        let doc = serde_json::json!({
+            "brc": 38,
+            "tables": {
+                "outputBaskets": [
+                    { "basketId": 1, "name": "default" },
+                    { "basketId": 2, "name": "bntft" }
+                ],
+                "transactions": [
+                    { "transactionId": 1, "txid": token_txid, "status": "completed", "isOutgoing": false, "satoshis": 0 }
+                ],
+                "outputs": [
+                    { "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 0, "basketId": 2, "spendable": true, "change": false }
+                ]
+            }
+        });
+        crate::import_brc38_json(&store, &doc.to_string(), 1_000).unwrap();
+        let bal = store.balance_summary().unwrap();
+        assert_eq!(bal.displayed_sats, 0);
+        assert!(store.has_active_outputs().unwrap(), "0-sat token UTXO must count as active output");
+
+        // Insert an unbroadcast signed transaction + queued outbox entry + proof request.
+        let commit = CommitSignedTx {
+            intent_id: "intent-unbroadcast".into(),
+            txid: unbroadcast_txid.clone(),
+            raw_tx: vec![1, 2, 3, 4],
+            atomic_beef: vec![5, 6, 7, 8],
+            spent_outpoints: Vec::new(),
+            new_outputs: Vec::new(),
+            kind: "send".into(),
+            net_satoshis: -500,
+            fee_sats: 10,
+            description: "Unbroadcast spend".into(),
+            counterparty: None,
+            app_origin: None,
+            now_ms: 2_000,
+        };
+        store.commit_signed_tx(&commit).unwrap();
+        assert_eq!(store.list_unbroadcast_txids().unwrap(), vec![unbroadcast_txid.clone()]);
+        assert_eq!(store.list_due_outbox(3_000, 10).unwrap().len(), 1);
+
+        // Delta export must exclude unbroadcast tx but include completed token tx.
+        let delta = crate::export_brc38_delta_json(&store, 500, 3_000).unwrap().unwrap();
+        assert!(delta.contains(&token_txid));
+        assert!(!delta.contains(&unbroadcast_txid));
+
+        // Void unbroadcast transactions marks them abandoned and fails outbox.
+        let voided = store.void_unbroadcast_transactions(3_500).unwrap();
+        assert_eq!(voided, vec![unbroadcast_txid.clone()]);
+        assert!(store.list_unbroadcast_txids().unwrap().is_empty());
+        assert!(store.list_due_outbox(4_000, 10).unwrap().is_empty());
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

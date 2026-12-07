@@ -137,6 +137,26 @@ impl DraftPlan {
         })
     }
 
+    /// Wrap an already-held SQLite UTXO reservation (e.g. from two-step `createAction` -> `signAction`)
+    /// without releasing and re-reserving. Releases on Drop if signing fails before commit.
+    pub fn from_existing_reservation(
+        store: Arc<AccountStore>,
+        intent_id: impl Into<String>,
+        reserved: &[UtxoRecord],
+    ) -> Self {
+        let intent_id = intent_id.into();
+        let inputs = reserved.iter().map(SpendInput::from).collect();
+        Self {
+            lease: ReservationLease {
+                store,
+                intent_id: intent_id.clone(),
+                armed: true,
+            },
+            intent_id,
+            inputs,
+        }
+    }
+
     pub fn intent_id(&self) -> &str {
         &self.intent_id
     }

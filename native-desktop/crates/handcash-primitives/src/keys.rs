@@ -549,6 +549,204 @@ impl VaultMaster {
     pub fn account_identity_key(&self, index: u32) -> Result<String, KeyError> {
         self.account_private_key(index)?.public_key_hex()
     }
+
+    /// Derive the BRC-264 / BRC-265 Unexposed Hardened Root (`R_unexposed`) for `account_index`.
+    ///
+    /// - For `Brc157` vaults: derives `m / 265' / 236' / account'` directly from the BIP-39
+    ///   master seed, completely independent of the public Identity Key branch (`m / 0' / account'`).
+    /// - For legacy `Brc42` vaults: derives a domain-separated hardened BIP-32 branch
+    ///   `m / 265' / 236' / account'` from `HMAC-SHA512("BRC-265-unexposed-root-v1", master_key)`
+    ///   so keys remain deterministic, seed-recoverable, and disjoint from all BRC-42 derivations.
+    pub fn unexposed_bill_root(&self, account_index: u32) -> Result<UnexposedBillRoot, KeyError> {
+        match self {
+            Self::Brc157 {
+                key_hex,
+                entropy_length,
+            } => {
+                let full = SecretKeyBytes::from_hex(key_hex)?;
+                let cut = 32usize.saturating_sub(*entropy_length);
+                let entropy = &full.as_bytes()[cut..];
+                let mn = Mnemonic::from_entropy_in(Language::English, entropy)
+                    .map_err(|e| KeyError::InvalidMnemonic(e.to_string()))?;
+                let seed = Zeroizing::new(mn.to_seed(""));
+                UnexposedBillRoot::from_seed(&*seed, account_index)
+            }
+            Self::Brc42 { key_hex } => {
+                let root = SecretKeyBytes::from_hex(key_hex)?;
+                UnexposedBillRoot::from_domain_secret(root.as_bytes(), account_index, false)
+            }
+        }
+    }
+}
+
+// ─── BRC-264 / BRC-265 Unexposed Hardened Root & Bill Role Sub-Branches ─────
+
+/// Hardened BIP-32 purpose index for BRC-265 denominated bills (`m / 265' / 236' / account' / role' / index'`).
+pub const BRC265_PURPOSE_INDEX: u32 = 265;
+/// Hardened BIP-44 coin type index for BSV (`236'`).
+pub const BSV_COIN_TYPE_INDEX: u32 = 236;
+/// Hardened child offset (`2^31`).
+pub const HARDENED_OFFSET: u32 = 0x8000_0000;
+
+/// Hardened role sub-branches under `R_unexposed` (BRC-265 §1.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BillRole {
+    /// `0'` — Fresh keys issued as hash-only receive templates to senders.
+    ReceiveBills,
+    /// `1'` — Fresh keys receiving denominated outputs from automated `TIER_1` vault sweeps and consolidations.
+    VaultBills,
+    /// `2'` — Fresh keys receiving denominated change and remainders from outbound spends.
+    ChangeBills,
+}
+
+impl BillRole {
+    pub const fn role_index(self) -> u32 {
+        match self {
+            Self::ReceiveBills => 0,
+            Self::VaultBills => 1,
+            Self::ChangeBills => 2,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReceiveBills => "receive_bills",
+            Self::VaultBills => "vault_bills",
+            Self::ChangeBills => "change_bills",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "receive_bills" => Some(Self::ReceiveBills),
+            "vault_bills" => Some(Self::VaultBills),
+            "change_bills" => Some(Self::ChangeBills),
+            _ => None,
+        }
+    }
+}
+
+/// BRC-264 / BRC-265 Unexposed Hardened Root (`R_unexposed`) pinned to `m / 265' / 236' / account'`.
+///
+/// By construction, this type exposes NO extended public key (`xpub`) and MUST NEVER be
+/// surfaced through BRC-100 `getPublicKey`. Only 20-byte `HASH160(Q)` commitments and
+/// P2PKH locking scripts leave the root at rest; child private keys are derived strictly
+/// on demand at signing time.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct UnexposedBillRoot {
+    account_node: Bip32Node,
+    #[zeroize(skip)]
+    account_index: u32,
+    #[zeroize(skip)]
+    independent_of_identity: bool,
+}
+
+impl fmt::Debug for UnexposedBillRoot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnexposedBillRoot")
+            .field("account_index", &self.account_index)
+            .field("independent_of_identity", &self.independent_of_identity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl UnexposedBillRoot {
+    /// Derive `m / 265' / 236' / account'` from a raw BIP-39 / master seed (fully independent of Identity Key).
+    pub fn from_seed(seed: &[u8], account_index: u32) -> Result<Self, KeyError> {
+        if account_index >= HARDENED_OFFSET {
+            return Err(KeyError::InvalidPrivateKey("account_index must be < 2^31".into()));
+        }
+        let master = Bip32Node::from_seed(seed)?;
+        let purpose = master.derive_child(HARDENED_OFFSET + BRC265_PURPOSE_INDEX)?;
+        let coin = purpose.derive_child(HARDENED_OFFSET + BSV_COIN_TYPE_INDEX)?;
+        let account_node = coin.derive_child(HARDENED_OFFSET + account_index)?;
+        Ok(Self {
+            account_node,
+            account_index,
+            independent_of_identity: true,
+        })
+    }
+
+    /// Derive `m / 265' / 236' / account'` from a domain-separated secret via HMAC-SHA512.
+    pub fn from_domain_secret(
+        secret: &[u8],
+        account_index: u32,
+        independent_of_identity: bool,
+    ) -> Result<Self, KeyError> {
+        if account_index >= HARDENED_OFFSET {
+            return Err(KeyError::InvalidPrivateKey("account_index must be < 2^31".into()));
+        }
+        let mut mac = <HmacSha512 as Mac>::new_from_slice(b"BRC-265-unexposed-root-v1")
+            .expect("HMAC accepts any key length");
+        mac.update(secret);
+        let derived_seed = Zeroizing::new(mac.finalize().into_bytes());
+        let mut root = Self::from_seed(&derived_seed[..], account_index)?;
+        root.independent_of_identity = independent_of_identity;
+        Ok(root)
+    }
+
+    /// Fallback deterministic hardened root when only an account private key is supplied.
+    pub fn from_account_key_fallback(
+        account_key: &SecretKeyBytes,
+        account_index: u32,
+    ) -> Result<Self, KeyError> {
+        Self::from_domain_secret(account_key.as_bytes(), account_index, false)
+    }
+
+    pub fn account_index(&self) -> u32 {
+        self.account_index
+    }
+
+    pub fn is_independent_of_identity(&self) -> bool {
+        self.independent_of_identity
+    }
+
+    /// Derive the hardened child private key at `m / 265' / 236' / account' / role' / index'`.
+    /// Every level is hardened so post-spend child compromise cannot leak siblings or parents.
+    pub fn derive_bill_private_key(
+        &self,
+        role: BillRole,
+        index: u32,
+    ) -> Result<SecretKeyBytes, KeyError> {
+        if index >= HARDENED_OFFSET {
+            return Err(KeyError::InvalidPrivateKey("bill index must be < 2^31".into()));
+        }
+        let role_node = self
+            .account_node
+            .derive_child(HARDENED_OFFSET + role.role_index())?;
+        let leaf = role_node.derive_child(HARDENED_OFFSET + index)?;
+        leaf.private_key()
+    }
+
+    /// Derive only the 20-byte `HASH160(Q)` commitment for `(role, index)`.
+    /// The child private key is zeroized on drop and raw `Q` is never returned.
+    pub fn derive_bill_pub_key_hash(
+        &self,
+        role: BillRole,
+        index: u32,
+    ) -> Result<[u8; 20], KeyError> {
+        let sk = self.derive_bill_private_key(role, index)?;
+        let pk = sk.public_key_compressed()?;
+        Ok(hash160(&pk))
+    }
+
+    /// Derive the standard 25-byte P2PKH locking script and 20-byte `pubKeyHash` for `(role, index)`.
+    pub fn derive_bill_p2pkh_script(
+        &self,
+        role: BillRole,
+        index: u32,
+    ) -> Result<(Vec<u8>, [u8; 20]), KeyError> {
+        let pkh = self.derive_bill_pub_key_hash(role, index)?;
+        let mut script = Vec::with_capacity(25);
+        script.push(0x76); // OP_DUP
+        script.push(0xa9); // OP_HASH160
+        script.push(0x14); // push 20 bytes
+        script.extend_from_slice(&pkh);
+        script.push(0x88); // OP_EQUALVERIFY
+        script.push(0xac); // OP_CHECKSIG
+        Ok((script, pkh))
+    }
 }
 
 // ─── BRC-42 / BRC-43 KeyDeriver & BRC-2 Symmetric Crypto ─────────────────────

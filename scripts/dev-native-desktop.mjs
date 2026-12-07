@@ -76,13 +76,16 @@ if (process.platform !== 'win32' && process.platform !== 'linux') {
   process.exit(1)
 }
 
-// Linux development uses the same component/service tree and renderer as packaging.
+// Linux development uses the same component/service tree and aeon-native renderer as packaging.
 // Always let Cargo check freshness; never launch a stale side-by-side binary.
 if (process.platform === 'linux') {
+  const useDesktop = process.argv.includes('--desktop') || process.env.HANDCASH_USE_DESKTOP === '1'
+  const feature = useDesktop ? 'desktop' : 'aeon'
+  const bin = useDesktop ? 'handcash-desktop' : 'handcash-aeon'
   await run('cargo', [
     'run', '--manifest-path', path.join(crate, 'Cargo.toml'),
-    '-p', 'handcash-app', '--no-default-features', '--features', 'aeon',
-    '--bin', 'handcash-aeon',
+    '-p', 'handcash-app', '--no-default-features', '--features', feature,
+    '--bin', bin,
   ], {
     cwd: crate,
     env: {

@@ -1054,6 +1054,30 @@ fn item_matches(item: &ItemCardRow, snap: &WalletSnapshot, query: &str) -> bool 
     handcash_engine::collectables::matches(&read_item(item, snap), query)
 }
 
+pub(crate) fn search_suggestions(
+    snap: &WalletSnapshot,
+    query: &str,
+) -> Vec<crate::ui::primitives::SearchSuggestion> {
+    let q = query.trim();
+    if q.is_empty() || snap.items.is_empty() {
+        return Vec::new();
+    }
+    let (terms, draft) = crate::ui::primitives::split_panel_query(q);
+    if draft.is_empty() {
+        return Vec::new();
+    }
+    let held: Vec<_> = snap.items.iter().map(|i| read_item(i, snap)).collect();
+    handcash_engine::collectables::suggestions(&draft, &terms, &held, 6)
+        .into_iter()
+        .map(|s| crate::ui::primitives::SearchSuggestion {
+            term: s.term,
+            label: s.label,
+            kind: s.kind.to_string(),
+            count: s.count,
+        })
+        .collect()
+}
+
 /// 1:1 port of `src/components/InventoryPanel.tsx`: issuer shelves (accordion, one open),
 /// nested collections, "No issuer" section, group select and the selection dock.
 #[component]
@@ -1062,12 +1086,14 @@ pub fn InventoryPanel(
     snap: WalletSnapshot,
     view: Signal<CollectionView>,
     mut nav_child: Signal<Option<NavChild>>,
+    #[props(default)] query_ext: Option<Signal<String>>,
     #[props(default)] selected_outpoints_ext: Option<Signal<BTreeSet<String>>>,
     #[props(default)] dock_spec: Option<Signal<Option<DockSpec>>>,
     #[props(default)] dock_trigger: Option<Signal<DockTrigger>>,
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
-    let mut query = use_signal(String::new);
+    let local_query = use_signal(String::new);
+    let mut query = query_ext.unwrap_or(local_query);
     let local_selected = use_signal(BTreeSet::<String>::new);
     let mut selected_outpoints = selected_outpoints_ext.unwrap_or(local_selected);
     let mut shelf_view = use_signal(|| (Option::<String>::None, BTreeMap::<String, usize>::new()));
@@ -1092,19 +1118,7 @@ pub fn InventoryPanel(
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new())));
     let q = query.read().clone();
     let searching = !q.trim().is_empty();
-    let mut terms: Vec<String> = if searching {
-        q.split(',').map(str::trim).map(ToString::to_string).collect()
-    } else {
-        Vec::new()
-    };
-    let draft = terms.pop().unwrap_or_default();
-    terms.retain(|term| !term.is_empty());
-    let suggestions = if searching {
-        let held: Vec<_> = snap.items.iter().map(|i| read_item(i, &snap)).collect();
-        handcash_engine::collectables::suggestions(&draft, &terms, &held, 6)
-    } else {
-        Vec::new()
-    };
+    let suggestions = search_suggestions(&snap, &q);
     let cur_view = *view.read();
     let grid = cur_view == CollectionView::Grid;
     let open_key = shelf_view.read().0.clone();
@@ -1316,34 +1330,16 @@ pub fn InventoryPanel(
                     section: crate::machines::NavSection::Collectables,
                     class: "connected-panel-head-actions",
                     if !snap.items.is_empty() {
-                        div { class: "field collectables-search-field",
-                            input {
-                                id: "collectables-search-input",
-                                r#type: "search",
-                                aria_label: "Search collectables by name, trait or id",
-                                placeholder: "Name, trait or id",
-                                value: "{query}",
-                                oninput: move |e| query.set(e.value()),
-                            }
-                            if !suggestions.is_empty() {
-                                div { class: "collectables-search-suggestions", role: "group", aria_label: "Search suggestions",
-                                    for suggestion in suggestions {
-                                        {
-                                            let mut next = terms.clone();
-                                            next.push(suggestion.term.clone());
-                                            let next_query = format!("{}, ", next.join(", "));
-                                            rsx! {
-                                                button {
-                                                    r#type: "button",
-                                                    key: "{suggestion.term}",
-                                                    onclick: move |_| query.set(next_query.clone()),
-                                                    "{suggestion.label} · {suggestion.kind} ({suggestion.count})"
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        crate::ui::primitives::PanelFilter {
+                            id: "collectables-search-input".to_string(),
+                            label: "Search collectables by name, trait or id".to_string(),
+                            placeholder: "Name, trait or id".to_string(),
+                            value: q.clone(),
+                            on_value_change: move |next| query.set(next),
+                            suggestions,
+                            shown: active_grouped.as_ref().map_or(snap.items.len(), |g| g.visible_indices.len()),
+                            total: snap.items.len(),
+                            menu_key: Some("collectables-search"),
                         }
                     }
                     CollectionViewToggle { view }

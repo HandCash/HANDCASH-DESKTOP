@@ -6,8 +6,12 @@
 
 use crate::state::{AppServices, SessionSummary};
 use crate::ui::import::{ImportBrowserItem, ImportSourceKind, ImportedSourceView, SecretFields};
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use hkdf::Hkdf;
+use rand::RngCore;
 use handcash_bitcoin::signer::{
     address_to_locking_script, build_and_sign_p2pkh_tx, estimate_p2pkh_fee,
     p2pkh_locking_script_from_pubkey, SigningInputSpec,
@@ -25,6 +29,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const LEGACY_IMPORT_STORE_PREFIX: &str = "handcash.brc100.vault.legacy_imports";
+const JS_IMPORT_STORE_KEY: &str = "handcash.import.sources.v1";
 const LEGACY_IMPORT_ENVELOPE_VERSION: u32 = 1;
 const SCAN_CONCURRENCY: usize = 4;
 
@@ -47,6 +52,23 @@ impl AccountScope {
 
     pub fn storage_key(&self) -> String {
         format!("{LEGACY_IMPORT_STORE_PREFIX}::{}::{}", self.identity_key, self.chain)
+    }
+
+    /// Exact durable key written by JS `src/wallet/import/store.ts` (`accountLocalKeyFor`).
+    pub fn js_storage_key(&self) -> String {
+        format!("{JS_IMPORT_STORE_KEY}:wallet:{}:{}:{}", self.chain, self.account_index, self.identity_key)
+    }
+
+    /// Candidate JS durable keys in priority order (current scoped key, plus historical formats).
+    pub fn js_storage_candidate_keys(&self) -> Vec<String> {
+        let mut keys = vec![
+            self.js_storage_key(),
+            format!("{JS_IMPORT_STORE_KEY}:{}", self.identity_key),
+        ];
+        if self.account_index == 0 {
+            keys.push(JS_IMPORT_STORE_KEY.to_string());
+        }
+        keys
     }
 }
 
@@ -91,20 +113,37 @@ pub struct StoredLegacySource {
     pub id: String,
     pub kind: ImportSourceKind,
     pub label: String,
+    pub handle: Option<String>,
     pub testnet: bool,
     pub keys: Vec<DerivedLegacyKey>,
     pub handcash_shares: Option<(String, String)>,
     pub cash_utxos: Vec<LegacyUtxo>,
     pub item_utxos: Vec<LegacyUtxo>,
+    pub cached_cash_sats: u64,
+    pub cached_item_count: usize,
+    pub has_scan: bool,
     pub scan_complete: bool,
     pub scan_error: Option<String>,
     pub last_sweep_txid: Option<String>,
+    pub last_sweep_summary: Option<String>,
     pub checkpoint: ScanCheckpoint,
 }
 
 impl StoredLegacySource {
     pub fn cash_sats(&self) -> u64 {
-        self.cash_utxos.iter().map(|u| u.satoshis).sum()
+        if !self.cash_utxos.is_empty() {
+            self.cash_utxos.iter().map(|u| u.satoshis).sum()
+        } else {
+            self.cached_cash_sats
+        }
+    }
+
+    pub fn item_count(&self) -> usize {
+        if !self.item_utxos.is_empty() {
+            self.item_utxos.len()
+        } else {
+            self.cached_item_count
+        }
     }
 
     pub fn to_view(&self) -> ImportedSourceView {
@@ -112,9 +151,12 @@ impl StoredLegacySource {
             id: self.id.clone(),
             kind: self.kind,
             label: self.label.clone(),
+            handle: self.handle.clone(),
             cash_sats: self.cash_sats(),
-            item_count: self.item_utxos.len(),
+            item_count: self.item_count(),
+            has_scan: self.has_scan || self.scan_complete,
             scan_complete: self.scan_complete,
+            last_sweep_summary: self.last_sweep_summary.clone(),
         }
     }
 
@@ -185,14 +227,24 @@ struct PersistedSource {
     id: String,
     kind: String,
     label: String,
+    #[serde(default)]
+    handle: Option<String>,
     testnet: bool,
     keys: Vec<PersistedKey>,
     handcash_shares: Option<(String, String)>,
     cash_utxos: Vec<LegacyUtxo>,
     item_utxos: Vec<LegacyUtxo>,
+    #[serde(default)]
+    cached_cash_sats: u64,
+    #[serde(default)]
+    cached_item_count: usize,
+    #[serde(default)]
+    has_scan: bool,
     scan_complete: bool,
     scan_error: Option<String>,
     last_sweep_txid: Option<String>,
+    #[serde(default)]
+    last_sweep_summary: Option<String>,
     #[serde(default)]
     checkpoint: ScanCheckpoint,
 }
@@ -220,6 +272,7 @@ fn to_persisted(src: &StoredLegacySource) -> PersistedSource {
         id: src.id.clone(),
         kind: src.kind.as_str().to_string(),
         label: src.label.clone(),
+        handle: src.handle.clone(),
         testnet: src.testnet,
         keys: src.keys.iter().map(|k| PersistedKey {
             address: k.address.clone(),
@@ -229,9 +282,13 @@ fn to_persisted(src: &StoredLegacySource) -> PersistedSource {
         handcash_shares: src.handcash_shares.clone(),
         cash_utxos: src.cash_utxos.clone(),
         item_utxos: src.item_utxos.clone(),
+        cached_cash_sats: src.cached_cash_sats,
+        cached_item_count: src.cached_item_count,
+        has_scan: src.has_scan,
         scan_complete: src.scan_complete,
         scan_error: src.scan_error.clone(),
         last_sweep_txid: src.last_sweep_txid.clone(),
+        last_sweep_summary: src.last_sweep_summary.clone(),
         checkpoint: src.checkpoint.clone(),
     }
 }
@@ -247,27 +304,34 @@ fn from_persisted(p: PersistedSource) -> Result<StoredLegacySource, String> {
         id: p.id,
         kind: kind_from_str(&p.kind),
         label: p.label,
+        handle: p.handle,
         testnet: p.testnet,
         keys,
         handcash_shares: p.handcash_shares,
         cash_utxos: p.cash_utxos,
         item_utxos: p.item_utxos,
+        cached_cash_sats: p.cached_cash_sats,
+        cached_item_count: p.cached_item_count,
+        has_scan: p.has_scan || p.scan_complete,
         scan_complete: p.scan_complete,
         scan_error: p.scan_error,
         last_sweep_txid: p.last_sweep_txid,
+        last_sweep_summary: p.last_sweep_summary,
         checkpoint: p.checkpoint,
     })
 }
 
+fn active_root_key_bytes(services: &AppServices, scope: &AccountScope) -> Result<[u8; 32], String> {
+    let guard = services.session.lock().map_err(|_| "Session lock poisoned.".to_string())?;
+    let active = guard.as_ref().ok_or_else(|| "Unlock your wallet to access imported sources.".to_string())?;
+    if active.summary.identity_key != scope.identity_key || active.summary.chain != scope.chain {
+        return Err("Active account does not match legacy import scope.".into());
+    }
+    Ok(*active.deriver.root_key().as_bytes())
+}
+
 fn account_sealing_key(services: &AppServices, scope: &AccountScope) -> Result<[u8; 32], String> {
-    let root_bytes = {
-        let guard = services.session.lock().map_err(|_| "Session lock poisoned.".to_string())?;
-        let active = guard.as_ref().ok_or_else(|| "Unlock your wallet to access imported sources.".to_string())?;
-        if active.summary.identity_key != scope.identity_key || active.summary.chain != scope.chain {
-            return Err("Active account does not match legacy import scope.".into());
-        }
-        *active.deriver.root_key().as_bytes()
-    };
+    let root_bytes = active_root_key_bytes(services, scope)?;
     let mut hasher = Sha256::new();
     hasher.update(b"handcash-legacy-import-seal-v1:");
     hasher.update(root_bytes);
@@ -280,7 +344,225 @@ fn account_sealing_key(services: &AppServices, scope: &AccountScope) -> Result<[
     Ok(key)
 }
 
-fn load_account_map_locked(services: &AppServices, scope: &AccountScope) -> Result<BTreeMap<String, StoredLegacySource>, String> {
+/// Exact HKDF-SHA256 key derivation from JS `src/wallet/import/store.ts` (`sealKey`).
+fn js_import_sealing_key(services: &AppServices, scope: &AccountScope) -> Result<[u8; 32], String> {
+    let root_bytes = active_root_key_bytes(services, scope)?;
+    let hk = Hkdf::<Sha256>::new(Some(JS_IMPORT_STORE_KEY.as_bytes()), &root_bytes);
+    let info = format!("{}:{}", scope.chain, scope.identity_key);
+    let mut okm = [0u8; 32];
+    hk.expand(info.as_bytes(), &mut okm)
+        .map_err(|_| "HKDF key derivation failed for JS import store.".to_string())?;
+    Ok(okm)
+}
+
+#[derive(Serialize, Deserialize)]
+struct JsSealedRecord {
+    v: u32,
+    iv: String,
+    ct: String,
+}
+
+fn decode_js_sources_at_key(services: &AppServices, scope: &AccountScope, storage_key: &str) -> Result<Vec<serde_json::Value>, String> {
+    let Some(raw) = services.durable.get(storage_key) else {
+        return Ok(Vec::new());
+    };
+    let record: JsSealedRecord = serde_json::from_str(&raw)
+        .map_err(|_| "JS imported sources record is malformed.".to_string())?;
+    if record.v != 1 {
+        return Err("Saved imports were written by a newer version.".into());
+    }
+    let iv = BASE64.decode(record.iv.trim()).map_err(|_| "Invalid JS import IV.".to_string())?;
+    if iv.len() != 12 {
+        return Err("Invalid JS import nonce length.".into());
+    }
+    let ct = BASE64.decode(record.ct.trim()).map_err(|_| "Invalid JS import ciphertext.".to_string())?;
+    let key = js_import_sealing_key(services, scope)?;
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "Invalid AES-GCM key.".to_string())?;
+    let plain = cipher
+        .decrypt(Nonce::from_slice(&iv), ct.as_slice())
+        .map_err(|_| "Could not decrypt JS imported sources for this account.".to_string())?;
+    let parsed: serde_json::Value = serde_json::from_slice(&plain)
+        .map_err(|_| "Could not parse decrypted JS imported sources.".to_string())?;
+    Ok(parsed.as_array().cloned().unwrap_or_default())
+}
+
+fn decode_js_sources_json(services: &AppServices, scope: &AccountScope) -> Result<Vec<serde_json::Value>, String> {
+    let mut combined = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    for storage_key in scope.js_storage_candidate_keys() {
+        if let Ok(items) = decode_js_sources_at_key(services, scope, &storage_key) {
+            for item in items {
+                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                if id.is_empty() || seen_ids.insert(id) {
+                    combined.push(item);
+                }
+            }
+        }
+    }
+    Ok(combined)
+}
+
+fn write_js_sources_at_key(services: &AppServices, scope: &AccountScope, storage_key: &str, items: &[serde_json::Value]) -> Result<(), String> {
+    if items.is_empty() {
+        services.durable.remove(storage_key);
+        return Ok(());
+    }
+    let key = js_import_sealing_key(services, scope)?;
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "Invalid AES-GCM key.".to_string())?;
+    let mut iv = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut iv);
+    let mut plain = serde_json::to_vec(items).map_err(|e| format!("Could not serialize JS import sources: {e}"))?;
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&iv), plain.as_slice())
+        .map_err(|_| "Could not encrypt JS import sources.".to_string())?;
+    for b in &mut plain { *b = 0; }
+    let record = JsSealedRecord {
+        v: 1,
+        iv: BASE64.encode(iv),
+        ct: BASE64.encode(ct),
+    };
+    let encoded = serde_json::to_string(&record).map_err(|e| format!("Could not encode JS import record: {e}"))?;
+    if !services.durable.set(storage_key, &encoded, false) {
+        return Err("Failed to persist JS import store to disk.".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn write_js_sources_json(services: &AppServices, scope: &AccountScope, items: &[serde_json::Value]) -> Result<(), String> {
+    write_js_sources_at_key(services, scope, &scope.js_storage_key(), items)
+}
+
+fn convert_js_source(val: &serde_json::Value, testnet: bool) -> Option<StoredLegacySource> {
+    let id = val.get("id")?.as_str()?.trim().to_string();
+    if id.is_empty() { return None; }
+    let kind = kind_from_str(val.get("kind").and_then(|v| v.as_str()).unwrap_or("phrase"));
+    let label = val
+        .get("label")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(kind.label())
+        .to_string();
+    let handle = val
+        .get("handle")
+        .and_then(|h| h.get("handle"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let secret = val.get("secret")?;
+    let fields = match kind {
+        ImportSourceKind::HandCash => SecretFields {
+            primary: secret.get("first").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            secondary: secret.get("second").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            passphrase: String::new(),
+            label: label.clone(),
+        },
+        ImportSourceKind::Phrase | ImportSourceKind::Twetch => SecretFields {
+            primary: secret.get("mnemonic").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            secondary: String::new(),
+            passphrase: secret.get("passphrase").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            label: label.clone(),
+        },
+        ImportSourceKind::Wif => {
+            let joined = secret
+                .get("wifs")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            SecretFields { primary: joined, label: label.clone(), ..Default::default() }
+        }
+        ImportSourceKind::Yours => {
+            let mut obj = serde_json::Map::new();
+            if let Some(m) = secret.get("mnemonic").and_then(|v| v.as_str()) {
+                obj.insert("mnemonic".into(), serde_json::Value::String(m.to_string()));
+            }
+            if let Some(keys) = secret.get("keys").and_then(|v| v.as_array()) {
+                for k in keys {
+                    let role = k.get("role").and_then(|v| v.as_str()).unwrap_or_default();
+                    let wif = k.get("wif").and_then(|v| v.as_str()).unwrap_or_default();
+                    let field = match role {
+                        "pay" => "payPk",
+                        "ord" => "ordPk",
+                        "identity" => "identityPk",
+                        _ => continue,
+                    };
+                    obj.insert(field.into(), serde_json::Value::String(wif.to_string()));
+                }
+            }
+            SecretFields {
+                primary: serde_json::Value::Object(obj).to_string(),
+                label: label.clone(),
+                ..Default::default()
+            }
+        }
+    };
+
+    let mut src = parse_import_secret(kind, &fields, testnet).ok()?;
+    src.id = id;
+    src.label = label;
+    src.handle = handle;
+
+    // Preserve any extra HandCash paths discovered during the JS scan so rescans/sweeps cover them.
+    if let Some(scan) = val.get("scan").filter(|s| !s.is_null()) {
+        src.has_scan = true;
+        src.scan_complete = scan.get("complete").and_then(|v| v.as_bool()).unwrap_or(false);
+        if let Some(holdings) = scan.get("holdings").and_then(|v| v.as_array()) {
+            let mut cash_sats = 0u64;
+            let mut item_count = 0usize;
+            for h in holdings {
+                cash_sats = cash_sats.saturating_add(h.get("cashSats").and_then(|v| v.as_u64()).unwrap_or(0));
+                item_count = item_count.saturating_add(h.get("itemCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize);
+            }
+            src.cached_cash_sats = cash_sats;
+            src.cached_item_count = item_count;
+        }
+        if kind == ImportSourceKind::HandCash {
+            if let Ok(Some(mut keyring)) = src.handcash_keyring() {
+                let mut seen: BTreeSet<String> = src.keys.iter().map(|k| k.address.clone()).collect();
+                if let Some(addrs) = scan.get("addresses").and_then(|v| v.as_array()) {
+                    for a in addrs {
+                        let Some(path) = a.get("path").and_then(|v| v.as_str()) else { continue };
+                        if let Ok(sk) = keyring.private_key_at(path) {
+                            if let Ok(addr) = sk.p2pkh_address(testnet) {
+                                if seen.insert(addr.clone()) {
+                                    src.checkpoint.verified_paths.insert(path.to_string(), addr.clone());
+                                    src.keys.push(DerivedLegacyKey { address: addr, privkey: sk, path: path.to_string() });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(last) = val.get("lastSweep").filter(|v| !v.is_null()) {
+        let cash = last.get("cashSats").and_then(|v| v.as_u64()).unwrap_or(0);
+        let items = last.get("items").and_then(|v| v.as_u64()).unwrap_or(0);
+        let failed = last.get("failed").and_then(|v| v.as_u64()).unwrap_or(0);
+        let status = last.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        let mut parts = vec![format!("{} sats", cash), format!("{} items", items)];
+        if failed > 0 { parts.push(format!("{failed} failed")); }
+        let suffix = match status {
+            "paused" => " (paused)",
+            "partial" => " (needs attention)",
+            _ => "",
+        };
+        src.last_sweep_summary = Some(format!("Last import{suffix}: {}", parts.join(" · ")));
+    }
+
+    Some(src)
+}
+
+fn load_rust_account_map_locked(services: &AppServices, scope: &AccountScope) -> Result<BTreeMap<String, StoredLegacySource>, String> {
     let Some(raw) = services.durable.get(&scope.storage_key()) else {
         return Ok(BTreeMap::new());
     };
@@ -297,6 +579,19 @@ fn load_account_map_locked(services: &AppServices, scope: &AccountScope) -> Resu
     for item in persisted {
         let src = from_persisted(item)?;
         map.insert(src.id.clone(), src);
+    }
+    Ok(map)
+}
+
+fn load_account_map_locked(services: &AppServices, scope: &AccountScope) -> Result<BTreeMap<String, StoredLegacySource>, String> {
+    let mut map = load_rust_account_map_locked(services, scope)?;
+    let testnet = scope.chain.eq_ignore_ascii_case("test");
+    if let Ok(js_items) = decode_js_sources_json(services, scope) {
+        for val in &js_items {
+            if let Some(src) = convert_js_source(val, testnet) {
+                map.entry(src.id.clone()).or_insert(src);
+            }
+        }
     }
     Ok(map)
 }
@@ -322,11 +617,37 @@ fn write_account_map_locked(services: &AppServices, scope: &AccountScope, map: &
 
 pub fn save_source_for_account(services: &AppServices, scope: &AccountScope, src: StoredLegacySource) -> Result<bool, String> {
     let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut map = load_account_map_locked(services, scope)?;
+    let mut map = load_rust_account_map_locked(services, scope)?;
     let existing = map.contains_key(&src.id);
     map.insert(src.id.clone(), src);
     write_account_map_locked(services, scope, &map)?;
     Ok(existing)
+}
+
+/// Delete a saved legacy import source from both Rust and JS durable stores for this account.
+pub fn remove_source_for_account(services: &AppServices, scope: &AccountScope, id: &str) -> Result<bool, String> {
+    let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut removed = false;
+    let mut rust_map = load_rust_account_map_locked(services, scope)?;
+    if rust_map.remove(id).is_some() {
+        removed = true;
+        if rust_map.is_empty() {
+            services.durable.remove(&scope.storage_key());
+        } else {
+            write_account_map_locked(services, scope, &rust_map)?;
+        }
+    }
+    for storage_key in scope.js_storage_candidate_keys() {
+        if let Ok(mut js_items) = decode_js_sources_at_key(services, scope, &storage_key) {
+            let before = js_items.len();
+            js_items.retain(|v| v.get("id").and_then(|s| s.as_str()) != Some(id));
+            if js_items.len() != before {
+                removed = true;
+                write_js_sources_at_key(services, scope, &storage_key, &js_items)?;
+            }
+        }
+    }
+    Ok(removed)
 }
 
 pub fn get_source_for_account(services: &AppServices, scope: &AccountScope, id: &str) -> Option<StoredLegacySource> {
@@ -451,6 +772,178 @@ pub fn parse_wif(raw: &str) -> Result<(SecretKeyBytes, bool), String> {
 pub const HANDCASH_UTXO_SET_PROBE_PATHS: &[&str] = &[
     "m/2/0", "m/1/0", "m/0/0", "m/3/0", "m/4/0", "m/5/0", "m/9/0",
 ];
+
+/// HandCash paymail PKI endpoint for legacy handle ownership probing.
+pub const HANDCASH_PKI_BASE_URL: &str = "https://cloud.handcash.io/api/bsvalias/id";
+const HANDLE_PROBE_ROOTS: u32 = 10;
+const HANDLE_PROBE_INDICES: u32 = 5;
+
+/// Result of probing whether a legacy HandCash export owns `$handle` via paymail PKI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandleProbe {
+    pub handle: String,
+    /// Identity key HandCash PKI returned, or None when it did not answer.
+    pub pubkey: Option<String>,
+    /// Share path whose composed key matches `pubkey`.
+    #[serde(rename = "match")]
+    pub matched_path: Option<String>,
+    #[serde(rename = "checkedAt")]
+    pub checked_at: i64,
+    pub error: Option<String>,
+}
+
+/// Normalize a legacy HandCash handle (`$alice`, `alice@handcash.io`, `alice`).
+pub fn normalize_handcash_handle(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let without_dollar = trimmed.strip_prefix('$').unwrap_or(trimmed);
+    let lower = without_dollar.to_ascii_lowercase();
+    let handle = lower.strip_suffix("@handcash.io").unwrap_or(&lower);
+    if handle.is_empty() || handle.len() > 50 {
+        return None;
+    }
+    let bytes = handle.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    if !bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(*b, b'.' | b'_' | b'-')) {
+        return None;
+    }
+    Some(handle.to_string())
+}
+
+/// Paths whose composed key is compared against the handle's PKI identity key.
+pub fn handle_probe_paths() -> Vec<String> {
+    let mut paths = Vec::with_capacity(1 + (HANDLE_PROBE_ROOTS * HANDLE_PROBE_INDICES) as usize);
+    paths.push("m".to_string());
+    for root in 0..HANDLE_PROBE_ROOTS {
+        for i in 0..HANDLE_PROBE_INDICES {
+            paths.push(format!("m/{root}/{i}"));
+        }
+    }
+    paths
+}
+
+/// Compare a HandCash keyring's composed keys against a PKI compressed public key hex.
+pub fn match_handle_key(keyring: &mut HandCashKeyring, pubkey: &str) -> Option<String> {
+    let wanted = pubkey.trim().to_ascii_lowercase();
+    if wanted.len() != 66 || (!wanted.starts_with("02") && !wanted.starts_with("03")) {
+        return None;
+    }
+    for path in handle_probe_paths() {
+        if let Ok(sk) = keyring.private_key_at(&path) {
+            if let Ok(pk) = sk.public_key_hex() {
+                if pk.to_ascii_lowercase() == wanted {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Probe whether `keyring` owns `raw_handle` by querying HandCash paymail PKI.
+pub fn probe_handcash_handle(
+    raw_handle: &str,
+    keyring: &mut HandCashKeyring,
+) -> Result<HandleProbe, String> {
+    probe_handcash_handle_with_base(raw_handle, keyring, HANDCASH_PKI_BASE_URL)
+}
+
+/// Probe handle ownership against a configurable PKI base URL (used by tests).
+pub fn probe_handcash_handle_with_base(
+    raw_handle: &str,
+    keyring: &mut HandCashKeyring,
+    pki_base: &str,
+) -> Result<HandleProbe, String> {
+    let handle = normalize_handcash_handle(raw_handle)
+        .ok_or_else(|| "Enter a HandCash handle, e.g. $alice".to_string())?;
+    let base = HandleProbe {
+        handle: handle.clone(),
+        pubkey: None,
+        matched_path: None,
+        checked_at: now_ms(),
+        error: None,
+    };
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return Ok(HandleProbe { error: Some(e.to_string()), ..base }),
+    };
+    let url = format!("{}/{}@handcash.io", pki_base.trim_end_matches('/'), handle);
+    let resp = match client.get(&url).header("accept", "application/json").send() {
+        Ok(r) => r,
+        Err(e) => return Ok(HandleProbe { error: Some(e.to_string()), ..base }),
+    };
+    if resp.status().as_u16() == 404 {
+        return Ok(HandleProbe {
+            error: Some("HandCash does not know that handle".into()),
+            ..base
+        });
+    }
+    if !resp.status().is_success() {
+        return Ok(HandleProbe {
+            error: Some(format!("HandCash PKI {}", resp.status().as_u16())),
+            ..base
+        });
+    }
+    let body: serde_json::Value = match resp.json() {
+        Ok(v) => v,
+        Err(e) => return Ok(HandleProbe { error: Some(e.to_string()), ..base }),
+    };
+    let pubkey = body
+        .get("pubkey")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| {
+            s.len() == 66
+                && (s.starts_with("02") || s.starts_with("03"))
+                && s.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+    let Some(pubkey) = pubkey else {
+        return Ok(HandleProbe {
+            error: Some("HandCash PKI returned no identity key".into()),
+            ..base
+        });
+    };
+    let matched_path = match_handle_key(keyring, &pubkey);
+    Ok(HandleProbe {
+        pubkey: Some(pubkey),
+        matched_path,
+        ..base
+    })
+}
+
+/// Probe a stored HandCash legacy source against paymail PKI and persist the verified handle.
+pub fn probe_source_handcash_handle(
+    services: &AppServices,
+    scope: &AccountScope,
+    source_id: &str,
+    raw_handle: &str,
+) -> Result<HandleProbe, String> {
+    probe_source_handcash_handle_with_base(services, scope, source_id, raw_handle, HANDCASH_PKI_BASE_URL)
+}
+
+pub fn probe_source_handcash_handle_with_base(
+    services: &AppServices,
+    scope: &AccountScope,
+    source_id: &str,
+    raw_handle: &str,
+    pki_base: &str,
+) -> Result<HandleProbe, String> {
+    let mut src = get_source_for_account(services, scope, source_id)
+        .ok_or_else(|| "Legacy source not found for this account.".to_string())?;
+    let mut keyring = src
+        .handcash_keyring()?
+        .ok_or_else(|| "Handle ownership probing requires a HandCash legacy export.".to_string())?;
+    let probe = probe_handcash_handle_with_base(raw_handle, &mut keyring, pki_base)?;
+    if probe.matched_path.is_some() {
+        src.handle = Some(probe.handle.clone());
+        save_source_for_account(services, scope, src)?;
+    }
+    Ok(probe)
+}
 
 /// Extract every Base58 extended key (`xprv`/`tprv`/`xpub`/`tpub`) from pasted text.
 pub fn extract_extended_keys(text: &str) -> Vec<String> {
@@ -877,14 +1370,19 @@ pub fn parse_import_secret(
         id,
         kind,
         label,
+        handle: None,
         testnet,
         keys,
         handcash_shares,
         cash_utxos: Vec::new(),
         item_utxos: Vec::new(),
+        cached_cash_sats: 0,
+        cached_item_count: 0,
+        has_scan: false,
         scan_complete: false,
         scan_error: None,
         last_sweep_txid: None,
+        last_sweep_summary: None,
         checkpoint,
     })
 }
@@ -984,6 +1482,9 @@ pub fn scan_source_on_chain(services: &AppServices, scope: &AccountScope, source
     cash.retain(|u| !src.checkpoint.swept_outpoints.contains(&format!("{}_{}", u.txid, u.vout)));
     src.cash_utxos = cash;
     src.item_utxos = items;
+    src.cached_cash_sats = 0;
+    src.cached_item_count = 0;
+    src.has_scan = true;
     src.scan_complete = true;
     src.scan_error = None;
     src.checkpoint.updated_at_ms = now_ms();
@@ -1214,5 +1715,146 @@ mod tests {
             &SecretFields { primary: "xprv-bad".into(), ..Default::default() },
             false,
         ).is_err());
+    }
+
+    #[test]
+    fn reads_and_removes_js_sealed_handcash_cloud_import_record() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-legacy-js-interop-{nanos}"));
+        let _ = std::fs::create_dir_all(&dir);
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        svc.create_vault("jsimportuser", "password1234", "main").unwrap();
+        let summary = svc.current_session_summary().unwrap();
+        let scope = AccountScope::from_summary(&summary);
+
+        // Write a real JS-format AES-256-GCM + HKDF-SHA256 sealed `handcash.import.sources.v1` record.
+        let js_source = serde_json::json!({
+            "id": "js-hc-cloud-1",
+            "kind": "handcash",
+            "label": "HandCash wallet",
+            "createdAt": 1760000000000i64,
+            "fingerprint": "1LkcACs528gaqBWgvcEUVnYGwQQUKpuePQ",
+            "secret": {
+                "kind": "handcash",
+                "first": SHARE_ONE,
+                "second": SHARE_TWO
+            },
+            "handle": {
+                "handle": "alice",
+                "pubkey": null,
+                "match": "m/0/0",
+                "checkedAt": 1760000000100i64,
+                "error": null
+            },
+            "scan": {
+                "at": 1760000000200i64,
+                "complete": true,
+                "checked": 12,
+                "addresses": [{ "address": "125KHQTjxSHApu4D5YHTFt6FcBKcNkyedr", "path": "m/4/12" }],
+                "holdings": [{ "address": "125KHQTjxSHApu4D5YHTFt6FcBKcNkyedr", "cashSats": 42_500, "itemCount": 3 }]
+            },
+            "lastSweep": {
+                "at": 1760000000300i64,
+                "cashSats": 10_000,
+                "items": 1,
+                "failed": 0,
+                "status": "completed"
+            }
+        });
+        write_js_sources_json(&svc, &scope, &[js_source]).unwrap();
+
+        let listed = list_sources_for_active(&svc);
+        assert_eq!(listed.len(), 1);
+        let loaded = &listed[0];
+        assert_eq!(loaded.id, "js-hc-cloud-1");
+        assert_eq!(loaded.kind, ImportSourceKind::HandCash);
+        assert_eq!(loaded.label, "HandCash wallet");
+        assert_eq!(loaded.handle.as_deref(), Some("alice"));
+        assert_eq!(loaded.cash_sats(), 42_500);
+        assert_eq!(loaded.item_count(), 3);
+        assert!(loaded.scan_complete);
+        assert!(loaded.keys.iter().any(|k| k.path == "m/4/12"));
+        assert!(loaded.last_sweep_summary.as_deref().unwrap_or("").contains("10000 sats"));
+
+        // Removing deletes from the JS store so it never reappears.
+        assert!(remove_source_for_account(&svc, &scope, "js-hc-cloud-1").unwrap());
+        assert!(list_sources_for_active(&svc).is_empty());
+        assert!(svc.durable.get(&scope.js_storage_key()).is_none());
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handcash_pki_handle_probe_matches_composed_key_and_handles_errors() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        assert_eq!(normalize_handcash_handle("$Alice").as_deref(), Some("alice"));
+        assert_eq!(normalize_handcash_handle("alice@handcash.io").as_deref(), Some("alice"));
+        assert_eq!(normalize_handcash_handle("  $bob_1.2-3@HandCash.IO ").as_deref(), Some("bob_1.2-3"));
+        assert_eq!(normalize_handcash_handle(""), None);
+        assert_eq!(normalize_handcash_handle("-bad"), None);
+        assert_eq!(handle_probe_paths().len(), 51);
+        assert_eq!(handle_probe_paths()[0], "m");
+
+        let mut keyring = HandCashKeyring::from_extended_keys(SHARE_ONE, SHARE_TWO).unwrap();
+        let target_pub = keyring.private_key_at("m/3/2").unwrap().public_key_hex().unwrap().to_ascii_lowercase();
+        assert_eq!(match_handle_key(&mut keyring, &target_pub).as_deref(), Some("m/3/2"));
+        assert_eq!(match_handle_key(&mut keyring, &format!("02{}", "11".repeat(32))), None);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target_pub_srv = target_pub.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
+                let (status, body) = if path.contains("alice@handcash.io") {
+                    ("200 OK", serde_json::json!({ "pubkey": target_pub_srv }).to_string())
+                } else if path.contains("other@handcash.io") {
+                    ("200 OK", serde_json::json!({ "pubkey": format!("02{}", "11".repeat(32)) }).to_string())
+                } else if path.contains("ghost@handcash.io") {
+                    ("404 Not Found", "{}".to_string())
+                } else {
+                    ("200 OK", serde_json::json!({ "pubkey": "not-a-key" }).to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let base = format!("http://{addr}/api/bsvalias/id");
+        // 1. Proven match
+        let matched = probe_handcash_handle_with_base("$alice", &mut keyring, &base).unwrap();
+        assert_eq!(matched.handle, "alice");
+        assert_eq!(matched.pubkey.as_deref(), Some(target_pub.as_str()));
+        assert_eq!(matched.matched_path.as_deref(), Some("m/3/2"));
+        assert!(matched.error.is_none());
+
+        // 2. Different key (no match, no error)
+        let nomatch = probe_handcash_handle_with_base("other", &mut keyring, &base).unwrap();
+        assert_eq!(nomatch.matched_path, None);
+        assert!(nomatch.pubkey.is_some());
+        assert!(nomatch.error.is_none());
+
+        // 3. 404 unknown handle
+        let ghost = probe_handcash_handle_with_base("ghost", &mut keyring, &base).unwrap();
+        assert!(ghost.error.as_deref().unwrap_or("").contains("does not know"));
+
+        // 4. Malformed pubkey
+        let bad = probe_handcash_handle_with_base("broken", &mut keyring, &base).unwrap();
+        assert!(bad.error.as_deref().unwrap_or("").contains("no identity key"));
+
+        // 5. Invalid handle input returns Err
+        assert!(probe_handcash_handle_with_base("", &mut keyring, &base).is_err());
+
+        server.join().unwrap();
     }
 }

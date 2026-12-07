@@ -223,11 +223,25 @@ pub fn UpdatePrompt(
                         }
                     },
                     dialog::Portal {
-                        dialog::Backdrop { class: "permission-backdrop" }
+                        dialog::Backdrop {
+                            class: "permission-backdrop",
+                            "data-hc-dismiss": "true",
+                        }
                         dialog::Positioner { class: "permission-positioner",
-                            prompt::Root {
-                                status: prompt::PromptStatus::Pending,
-                                class: "panel modal update-prompt-modal",
+                            div {
+                                style: "display: flex; max-width: 100%; max-height: 100%;",
+                                onkeydown: move |e: KeyboardEvent| {
+                                    if e.key() == Key::Escape {
+                                        e.stop_propagation();
+                                        if let Some(cb) = on_dismiss { cb.call(()); }
+                                    }
+                                },
+                                prompt::Root {
+                                    status: prompt::PromptStatus::Pending,
+                                    class: "panel modal update-prompt-modal",
+                                    role: "dialog",
+                                    aria_modal: "true",
+                                    tabindex: "-1",
                                 prompt::Eyebrow { "Security" }
                                 h2 { "Restart to Update" }
                                 p {
@@ -251,6 +265,7 @@ pub fn UpdatePrompt(
                                         "Restart to Update"
                                     }
                                 }
+                            }
                             }
                         }
                     }

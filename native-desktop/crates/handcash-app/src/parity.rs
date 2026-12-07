@@ -1349,7 +1349,7 @@ mod tests {
                 ImportPanel {}
                 ImportSecretForm { kind: ImportSourceKind::HandCash, on_submit: move |_| {}, on_back: move |_| {} }
                 ImportSourceView {
-                    source: ImportedSourceView { id: "s1".to_string(), kind: ImportSourceKind::Phrase, label: "Old".to_string(), cash_sats: 1000, item_count: 1, scan_complete: true },
+                    source: ImportedSourceView { id: "s1".to_string(), kind: ImportSourceKind::Phrase, label: "Old".to_string(), handle: None, cash_sats: 1000, item_count: 1, has_scan: true, scan_complete: true, last_sweep_summary: None },
                     on_open_items: move |_| {},
                     on_back: move |_| {},
                 }
@@ -1863,6 +1863,236 @@ mod tests {
                     );
                 }
             }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[cfg(feature = "aeon")]
+    #[test]
+    fn native_search_popover_and_recent_activity_width() {
+        use crate::AppServices;
+        use aeon_native::{AeonNativeSession, NodeId};
+        use dioxus::html::input_data::MouseButton;
+        use handcash_storage::ItemCardRow;
+        use std::future::Future;
+        use std::pin::pin;
+        use std::sync::Arc;
+        use std::task::{Context, Poll};
+
+        let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        let dir = std::env::temp_dir().join(format!(
+            "hc-aeon-search-recent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (summary, _phrase) = svc.create_vault("alice", "supersecret123", "main").unwrap();
+        svc.add_friend("021111111111111111111111111111111111111111111111111111111111111111", Some("Bob"))
+            .unwrap();
+        let _ = svc
+            .engine
+            .runtime_handle()
+            .block_on(svc.engine.upsert_item_with_art(
+                &summary.account_id,
+                summary.generation,
+                ItemCardRow {
+                    outpoint: "a".repeat(64) + ".0",
+                    origin_outpoint: "b".repeat(64) + ".0",
+                    basket: "1sat".into(),
+                    name: "Alpha Fox #1".into(),
+                    mime: "image/png".into(),
+                    issuer_key: None,
+                    authenticity_status: "brc150".into(),
+                    authenticity_reason: None,
+                    verified_at_ms: Some(1_700_000_000_000),
+                    art_blob_hash: None,
+                    sort_key: 1_700_000_000_000,
+                },
+                None,
+            ));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dom = VirtualDom::new(crate::HandCashApp);
+            dom.provide_root_context(Arc::clone(&svc));
+            let mut session = AeonNativeSession::from_virtual_dom(dom, 1230.0, 815.0);
+            fn pump(session: &mut AeonNativeSession) {
+                let waker = std::task::Waker::noop();
+                let mut cx = Context::from_waker(waker);
+                for _ in 0..8 {
+                    let ready = {
+                        let mut fut = pin!(session.dom.wait_for_work());
+                        matches!(fut.as_mut().poll(&mut cx), Poll::Ready(()))
+                    };
+                    if !ready {
+                        break;
+                    }
+                    session.sync();
+                    session.relayout();
+                }
+                session.relayout();
+                let _ = session.paint_scene();
+            }
+            fn click_id(session: &mut AeonNativeSession, id: NodeId) {
+                let r = session.layout.get(id).expect("layout rect").abs_rect;
+                let x = r.x + r.width * 0.5;
+                let y = r.y + r.height * 0.5;
+                session.dispatch_pointer_move(x, y);
+                session.dispatch_pointer_down(x, y, MouseButton::Primary);
+                assert!(
+                    session.dispatch_pointer_up(x, y, MouseButton::Primary),
+                    "click not delivered for {id:?}"
+                );
+                pump(session);
+            }
+            pump(&mut session);
+
+            let has_cls = |n: &aeon_native::NodeData, cls: &str| -> bool {
+                n.attr("class")
+                    .is_some_and(|c| c.split_whitespace().any(|tok| tok == cls))
+            };
+            let find_by_class = |s: &AeonNativeSession, cls: &str| -> Option<NodeId> {
+                s.tree
+                    .nodes
+                    .iter()
+                    .flatten()
+                    .find(|n| has_cls(n, cls))
+                    .map(|n| n.id)
+            };
+
+            // 1) Recent Activity side column must stay <= 320px wide and history-panel must stay within it.
+            let side_id = find_by_class(&session, "dashboard-side").expect("dashboard-side");
+            let hist_id = find_by_class(&session, "history-panel").expect("history-panel");
+            let side_r = session.layout.get(side_id).expect("side rect").abs_rect;
+            let hist_r = session.layout.get(hist_id).expect("hist rect").abs_rect;
+            assert!(
+                side_r.width >= 300.0 && side_r.width <= 322.0,
+                "dashboard-side must be ~320px wide on desktop, got {side_r:?}"
+            );
+            assert!(
+                hist_r.width <= side_r.width + 1.0 && hist_r.x + hist_r.width <= side_r.x + side_r.width + 1.0,
+                "recent activity history-panel must stay within dashboard-side: hist={hist_r:?} side={side_r:?}"
+            );
+
+            // 2) Switch to Connect (Apps) and Friends: verify magnifying dropdown in titlebar and no inline search container.
+            for (tab_title, search_id) in [
+                ("Connect", "apps-search-input"),
+                ("Friends", "friends-search-input"),
+            ] {
+                let tab_id = session
+                    .tree
+                    .nodes
+                    .iter()
+                    .flatten()
+                    .find(|n| {
+                        n.tag() == Some("button")
+                            && n.attr("role") == Some("tab")
+                            && n.attr("title") == Some(tab_title)
+                            && session.layout.get(n.id).is_some_and(|l| l.abs_rect.width > 10.0)
+                    })
+                    .map(|n| n.id)
+                    .unwrap_or_else(|| panic!("missing visible {tab_title} tab"));
+                click_id(&mut session, tab_id);
+
+                // No inline search input visible before opening the magnifying glass dropdown.
+                let inline_input = session
+                    .tree
+                    .nodes
+                    .iter()
+                    .flatten()
+                    .find(|n| n.attr("id") == Some(search_id));
+                assert!(
+                    inline_input.is_none(),
+                    "{tab_title}: search input must only live inside the closed magnifying dropdown, not inline"
+                );
+
+                // Magnifying glass trigger must be visible in the desktop titlebar.
+                let titlebar_actions_id = find_by_class(&session, "wallet-nav-titlebar-actions")
+                    .expect("missing .wallet-nav-titlebar-actions");
+                let mut stack = vec![titlebar_actions_id];
+                let mut trigger_id = None;
+                while let Some(cur) = stack.pop() {
+                    if let Some(n) = session.tree.get(cur) {
+                        if n.tag() == Some("button")
+                            && n.attr("data-aeon-part") == Some("trigger")
+                            && n.attr("title") == Some("Search")
+                        {
+                            trigger_id = Some(n.id);
+                            break;
+                        }
+                        stack.extend(n.children.iter().copied());
+                    }
+                }
+                let trigger_id = trigger_id.unwrap_or_else(|| {
+                    panic!("{tab_title}: missing visible magnifying search button in titlebar");
+                });
+                let trig_r = session.layout.get(trigger_id).unwrap().abs_rect;
+                click_id(&mut session, trigger_id);
+
+                // Popover content must open directly below the magnifying trigger within viewport bounds.
+                let content_id = find_by_class(&session, "panel-search-popover-content")
+                    .unwrap_or_else(|| panic!("{tab_title}: clicking magnifying glass did not open search dropdown"));
+                let cont_r = session.layout.get(content_id).expect("popover rect").abs_rect;
+                assert!(
+                    cont_r.width >= 240.0 && cont_r.height >= 40.0,
+                    "{tab_title}: search dropdown collapsed: {cont_r:?}"
+                );
+                assert!(
+                    cont_r.y >= trig_r.y + trig_r.height - 1.0,
+                    "{tab_title}: search dropdown must open below trigger: cont={cont_r:?} trig={trig_r:?}"
+                );
+                assert!(
+                    cont_r.x >= 0.0 && cont_r.x + cont_r.width <= 1230.0 + 1.0,
+                    "{tab_title}: search dropdown offscreen horizontally: cont={cont_r:?}"
+                );
+                let opened_input = session
+                    .tree
+                    .nodes
+                    .iter()
+                    .flatten()
+                    .find(|n| n.attr("id") == Some(search_id));
+                assert!(
+                    opened_input.is_some(),
+                    "{tab_title}: search input {search_id} missing inside opened dropdown"
+                );
+
+                // Clicking outside on the hero/dashboard closes the dropdown.
+                session.dispatch_pointer_move(100.0, 140.0);
+                session.dispatch_pointer_down(100.0, 140.0, MouseButton::Primary);
+                let _ = session.dispatch_pointer_up(100.0, 140.0, MouseButton::Primary);
+                pump(&mut session);
+                assert!(
+                    find_by_class(&session, "panel-search-popover-content").is_none(),
+                    "{tab_title}: clicking outside did not close search dropdown"
+                );
+            }
+
+            // 3) Collect tab must never render an inline .collectables-search-field container.
+            let collect_tab_id = session
+                .tree
+                .nodes
+                .iter()
+                .flatten()
+                .find(|n| {
+                    n.tag() == Some("button")
+                        && n.attr("role") == Some("tab")
+                        && n.attr("title") == Some("Collect")
+                        && session.layout.get(n.id).is_some_and(|l| l.abs_rect.width > 10.0)
+                })
+                .map(|n| n.id)
+                .expect("missing visible Collect tab");
+            click_id(&mut session, collect_tab_id);
+            assert!(
+                find_by_class(&session, "collectables-search-field").is_none(),
+                "Collect must not render an inline collectables-search-field container"
+            );
 
             let _ = std::fs::remove_dir_all(&dir);
         });

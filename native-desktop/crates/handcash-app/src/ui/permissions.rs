@@ -474,13 +474,36 @@ pub fn IdentityPublishReview(
         prompt::PromptStatus::Pending
     };
     let effective_state = stage_str.as_str();
+    let dismiss_allowed = stage_str != "publishing";
+    let is_refused = stage_str == "refused";
+    let on_backdrop_dismiss = if is_refused { on_dismiss } else { on_cancel };
+    let on_escape_dismiss = on_backdrop_dismiss;
     rsx! {
-        div { class: "permission-backdrop",
-            prompt::Root {
-                status,
-                class: "panel modal permission-modal action-permission-modal",
-                "data-aeon-part": "identity-publish-review",
-                "data-aeon-state": "{effective_state}",
+        div {
+            class: "permission-backdrop",
+            "data-hc-dismiss": if dismiss_allowed { Some("true") } else { None },
+            onclick: move |_| {
+                if dismiss_allowed {
+                    if let Some(cb) = on_backdrop_dismiss { cb.call(()); }
+                }
+            },
+            onkeydown: move |e: KeyboardEvent| {
+                if e.key() == Key::Escape && dismiss_allowed {
+                    e.stop_propagation();
+                    if let Some(cb) = on_escape_dismiss { cb.call(()); }
+                }
+            },
+            div {
+                style: "display: flex; max-width: 100%; max-height: 100%;",
+                onclick: move |e| e.stop_propagation(),
+                prompt::Root {
+                    status,
+                    class: "panel modal permission-modal action-permission-modal",
+                    role: "dialog",
+                    aria_modal: "true",
+                    tabindex: "-1",
+                    "data-aeon-part": "identity-publish-review",
+                    "data-aeon-state": "{effective_state}",
                 h2 { class: "permission-request-title", "{title}" }
                 if stage_str == "refused" {
                     prompt::Effect { role: "alert", "{error.clone().unwrap_or_default()}" }
@@ -541,6 +564,7 @@ pub fn IdentityPublishReview(
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -1209,16 +1233,38 @@ pub fn ConnectPermissionDialog(
             "data-aeon-scope": "connect-permission",
             "data-aeon-state": if open { "pending" } else { "idle" },
             if let Some(p) = pending {
-                div { class: "permission-backdrop",
-                    prompt::Root {
-                        status: prompt::PromptStatus::Pending,
-                        class: "panel modal permission-modal connect-permission-modal",
-                        PermissionRequestPanel {
-                            pending: p,
-                            placement: "inline".to_string(),
-                            on_duration_change,
-                            on_allow,
-                            on_deny,
+                div {
+                    class: "permission-backdrop",
+                    "data-hc-dismiss": "true",
+                    onclick: move |_| {
+                        if let Some(cb) = on_deny {
+                            cb.call(());
+                        }
+                    },
+                    onkeydown: move |e: KeyboardEvent| {
+                        if e.key() == Key::Escape {
+                            e.stop_propagation();
+                            if let Some(cb) = on_deny {
+                                cb.call(());
+                            }
+                        }
+                    },
+                    div {
+                        style: "display: flex; max-width: 100%; max-height: 100%;",
+                        onclick: move |e| e.stop_propagation(),
+                        prompt::Root {
+                            status: prompt::PromptStatus::Pending,
+                            class: "panel modal permission-modal connect-permission-modal",
+                            role: "dialog",
+                            aria_modal: "true",
+                            tabindex: "-1",
+                            PermissionRequestPanel {
+                                pending: p,
+                                placement: "inline".to_string(),
+                                on_duration_change,
+                                on_allow,
+                                on_deny,
+                            }
                         }
                     }
                 }
@@ -1240,16 +1286,38 @@ pub fn ActionPermissionDialog(
             "data-aeon-scope": "action-permission",
             "data-aeon-state": "{state}",
             if let Some(p) = pending {
-                div { class: "permission-backdrop",
-                    prompt::Root {
-                        status: prompt::PromptStatus::Pending,
-                        class: "panel modal permission-modal action-permission-modal",
-                        PermissionRequestPanel {
-                            pending: p,
-                            placement: "inline".to_string(),
-                            secondary_label: Some("Cancel".to_string()),
-                            on_allow,
-                            on_deny,
+                div {
+                    class: "permission-backdrop",
+                    "data-hc-dismiss": "true",
+                    onclick: move |_| {
+                        if let Some(cb) = on_deny {
+                            cb.call(());
+                        }
+                    },
+                    onkeydown: move |e: KeyboardEvent| {
+                        if e.key() == Key::Escape {
+                            e.stop_propagation();
+                            if let Some(cb) = on_deny {
+                                cb.call(());
+                            }
+                        }
+                    },
+                    div {
+                        style: "display: flex; max-width: 100%; max-height: 100%;",
+                        onclick: move |e| e.stop_propagation(),
+                        prompt::Root {
+                            status: prompt::PromptStatus::Pending,
+                            class: "panel modal permission-modal action-permission-modal",
+                            role: "dialog",
+                            aria_modal: "true",
+                            tabindex: "-1",
+                            PermissionRequestPanel {
+                                pending: p,
+                                placement: "inline".to_string(),
+                                secondary_label: Some("Cancel".to_string()),
+                                on_allow,
+                                on_deny,
+                            }
                         }
                     }
                 }

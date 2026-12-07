@@ -551,6 +551,10 @@ fn rewrite_has_clauses(sel: &str) -> Option<String> {
             ".wallet-nav-actions-pill.wallet-hero-identity-chrome:has(.wallet-hero-identity:is(:active, :focus-visible, [aria-expanded='true']))",
             ".wallet-nav-actions-pill.wallet-hero-identity-chrome[data-aeon-state='open']",
         ),
+        (
+            ":not(:has(.collection-view-toggle)):is(:has(> :only-child), :has(> .activity-filter-popover))",
+            "[data-standalone]",
+        ),
     ];
     for (from, to) in HAS_REWRITES {
         if s.contains(from) {
@@ -702,5 +706,6 @@ mod tests {
         assert!(out.contains(".app-shell[data-app-state='ready'] > .stage"));
         assert!(out.contains(".app-shell:not([data-app-state='ready']) > .titlebar"));
         assert!(out.contains(".wallet-hero[data-menu-open] .wallet-hero-main"));
+        assert!(out.contains(".wallet-nav-actions-pill:not(.wallet-hero-metric):not(.wallet-hero-identity-chrome)[data-standalone]"));
     }
 }

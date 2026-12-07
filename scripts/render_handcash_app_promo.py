@@ -40,22 +40,22 @@ SHOTS_DIR = OUT_DIR / "captures"
 KOKORO_DIR = OUT_DIR / "kokoro"
 STILLS_DIR = OUT_DIR / "stills"
 TMP_DIR = OUT_DIR / ".tmp-segments"
-BRAND_MARK_PNG = ROOT / "public" / "brand" / "handcash-mark-green.png"
+BRAND_MARK_PNG = ROOT / "public" / "brand" / "handcash-logo-black-green.png"
 
 W, H = 1280, 720
 FPS = 30
 
-# HandCash brand & dark-UI palette (matches bnt-ipt-promo & aeon-rust-promo)
-BG_DARK = (0.035, 0.047, 0.063, 1.0)        # #090c10
-BG_PANEL = (0.067, 0.090, 0.122, 1.0)       # #11171f
-BG_CARD = (0.086, 0.114, 0.153, 1.0)        # #161d27
-BG_CARD_HI = (0.114, 0.149, 0.200, 1.0)     # #1d2633
+# Official HandCash brand & OLED dark-UI palette (--hc-brand: #57FF97)
+BG_DARK = (0.024, 0.031, 0.043, 1.0)        # #06080b
+BG_PANEL = (0.055, 0.075, 0.102, 1.0)       # #0e131a
+BG_CARD = (0.078, 0.102, 0.137, 1.0)        # #141a23
+BG_CARD_HI = (0.106, 0.137, 0.184, 1.0)     # #1b232f
 BORDER_DIM = (0.180, 0.227, 0.290, 0.85)    # #2e3a4a
 BORDER_HI = (0.278, 0.345, 0.431, 1.0)
 
-GREEN = (0.220, 0.796, 0.486, 1.0)          # #38cb7c HandCash emerald
-GREEN_SOFT = (0.220, 0.796, 0.486, 0.16)
-GREEN_GLOW = (0.220, 0.796, 0.486, 0.35)
+GREEN = (0.341, 1.000, 0.592, 1.0)          # #57ff97 HandCash brand neon
+GREEN_SOFT = (0.341, 1.000, 0.592, 0.15)
+GREEN_GLOW = (0.341, 1.000, 0.592, 0.35)
 BLUE = (0.231, 0.510, 0.965, 1.0)           # #3b82f6
 BLUE_SOFT = (0.231, 0.510, 0.965, 0.16)
 AMBER = (0.961, 0.620, 0.043, 1.0)          # #f59e0b
@@ -63,12 +63,12 @@ AMBER_SOFT = (0.961, 0.620, 0.043, 0.16)
 PURPLE = (0.659, 0.333, 0.969, 1.0)         # #a855f7
 PURPLE_SOFT = (0.659, 0.333, 0.969, 0.16)
 
-TEXT_PRI = (0.945, 0.961, 0.980, 1.0)       # #f1f5fa
-TEXT_SEC = (0.620, 0.686, 0.769, 1.0)       # #9eafc4
-TEXT_MUT = (0.420, 0.486, 0.569, 1.0)       # #6b7c91
+TEXT_PRI = (0.953, 0.969, 0.984, 1.0)       # #f3f7fb
+TEXT_SEC = (0.635, 0.702, 0.784, 1.0)       # #a2b3c8
+TEXT_MUT = (0.435, 0.502, 0.584, 1.0)       # #6f8095
 
-FONT_SANS = "DejaVu Sans"
-FONT_MONO = "DejaVu Sans Mono"
+FONT_SANS = "Liberation Sans"
+FONT_MONO = "JetBrainsMono NF"
 
 _IMG_CACHE: dict[str, cairo.ImageSurface] = {}
 
@@ -252,20 +252,23 @@ def draw_pill(
 
 
 def draw_handcash_mark(ctx: cairo.Context, cx: float, cy: float, size: float, alpha: float = 1.0) -> None:
-    """Draw the official HandCash green mark PNG."""
+    """Draw the official HandCash black-and-neon-green squircle mark."""
+    a = clamp(alpha)
     surf = load_png(BRAND_MARK_PNG)
     sw, sh = surf.get_width(), surf.get_height()
     x, y = cx - size / 2.0, cy - size / 2.0
+    r = size * 0.22
     ctx.save()
-    rounded_rect(ctx, x, y, size, size, size * 0.22)
+    rounded_rect(ctx, x, y, size, size, r)
     ctx.clip()
     ctx.translate(x, y)
     ctx.scale(size / sw, size / sh)
     pat = cairo.SurfacePattern(surf)
     pat.set_filter(cairo.FILTER_BEST)
     ctx.set_source(pat)
-    ctx.paint_with_alpha(clamp(alpha))
+    ctx.paint_with_alpha(a)
     ctx.restore()
+    stroke_rounded(ctx, x, y, size, size, r, with_alpha(GREEN, 0.42 * a), 1.2)
 
 
 def draw_app_window(
@@ -580,18 +583,21 @@ def draw_chrome(ctx: cairo.Context, scene: dict, local_t: float, global_t: float
     ctx.restore()
 
     # Top bar with official HandCash mark
-    draw_handcash_mark(ctx, 58, 42, 30)
-    draw_text(ctx, "HandCash", 82, 31, size=18, color=TEXT_PRI, bold=True)
-    draw_text(ctx, "DESKTOP & MOBILE", 180, 35, size=11, color=TEXT_MUT, bold=True, mono=True)
+    draw_handcash_mark(ctx, 58, 42, 32)
+    draw_text(ctx, "HandCash", 84, 31, size=18.5, color=TEXT_PRI, bold=True)
 
     # Scene tag pill + source
-    draw_pill(ctx, scene["tag"], 325, 29, accent, with_alpha(accent, 0.14), with_alpha(accent, 0.45), size=11, px=11, py=5)
+    draw_pill(ctx, scene["tag"], 194, 29, accent, with_alpha(accent, 0.14), with_alpha(accent, 0.45), size=11, px=11, py=5)
     draw_text(ctx, scene["source"], W - 44, 34, size=12, color=TEXT_MUT, mono=True, align="right")
 
-    # Scene title
+    # Scene title (fades smoothly during closing hero lockup)
     a_title = seg(local_t, 0.0, 0.5)
-    y_off = (1.0 - a_title) * 10.0
-    draw_text(ctx, scene["title"], 44, 72 + y_off, size=30, color=with_alpha(TEXT_PRI, a_title), bold=True)
+    if scene["id"] == "closing":
+        dur_c = float(scene["duration"])
+        a_title *= 1.0 - ease_in_out_cubic(lin_seg(local_t, dur_c * 0.38, dur_c * 0.46))
+    if a_title > 0.01:
+        y_off = (1.0 - seg(local_t, 0.0, 0.5)) * 10.0
+        draw_text(ctx, scene["title"], 44, 72 + y_off, size=30, color=with_alpha(TEXT_PRI, a_title), bold=True)
 
     # Global progress bar along very top
     frac = clamp(global_t / max(total_dur, 0.001))
@@ -636,7 +642,7 @@ def draw_chrome(ctx: cairo.Context, scene: dict, local_t: float, global_t: float
 
 
 # ---------------------------------------------------------------------------
-# 8 Animated Demo Scenes (Desktop + Mobile + Two-Wallet P2P Interactions)
+# 9 Animated Demo Scenes (Desktop + Mobile + Two-Wallet P2P + BNT/IPT)
 # ---------------------------------------------------------------------------
 def render_scene_1(ctx: cairo.Context, t: float, dur: float) -> None:
     """Scene 1: Meet HandCash — Desktop & Mobile hero overview."""
@@ -649,42 +655,42 @@ def render_scene_1(ctx: cairo.Context, t: float, dur: float) -> None:
     mx, my, mw, mh = 638.0, 164.0 + (1.0 - mob_in) * 24.0, 202.0, 421.0
     draw_phone_window(ctx, SHOTS_DIR / "mobile-maya-after/01-activity.png", mx, my, mw, mh, alpha=mob_in, accent=GREEN)
 
-    draw_pill(ctx, "DESKTOP · $NOVA", wx + 10, wy - 28, TEXT_PRI, with_alpha(BG_CARD_HI, 0.95 * win_in), with_alpha(GREEN, 0.6 * win_in), size=10.5, px=10, py=3)
-    draw_pill(ctx, "MOBILE · $MAYA", mx + mw - 6, my - 28, TEXT_PRI, with_alpha(BG_CARD_HI, 0.95 * mob_in), with_alpha(GREEN, 0.6 * mob_in), size=10.5, px=10, py=3, align="right")
+    draw_pill(ctx, "Desktop · $nova", wx + 10, wy - 28, TEXT_PRI, with_alpha(BG_CARD_HI, 0.95 * win_in), with_alpha(GREEN, 0.6 * win_in), size=10.5, px=10, py=3)
+    draw_pill(ctx, "Mobile · $maya", mx + mw - 6, my - 28, TEXT_PRI, with_alpha(BG_CARD_HI, 0.95 * mob_in), with_alpha(GREEN, 0.6 * mob_in), size=10.5, px=10, py=3, align="right")
 
     rx, rw = 858.0, 382.0
     cards = [
-        ("DESKTOP & MOBILE", "One Native Experience", "One fast, native wallet experience across Linux, macOS, Windows, iOS, and Android.", GREEN, 0.7),
-        ("SELF-CUSTODIAL", "Keys Never Leave", "Encrypted local vault with fresh keys per payment and encrypted recovery backups.", BLUE, 2.8),
-        ("TWO-WALLET READY", "Instant Direct P2P", "Send BSV, native tokens, verified collectibles, and sealed chat directly between devices.", PURPLE, 5.2),
+        ("CROSS-PLATFORM", "Desktop & Mobile", "Native performance across Linux, macOS, Windows, iOS, and Android.", GREEN, 0.7),
+        ("LOCAL VAULT", "Keys Stay Private", "Hardware-grade encryption with fresh payment keys and encrypted recovery.", BLUE, 2.8),
+        ("DIRECT P2P", "Two-Wallet Flow", "Send coins, tokens, collectibles, and sealed chat straight between devices.", PURPLE, 5.2),
     ]
     for i, (badge, title, body, col, t0) in enumerate(cards):
         a = seg(t, t0, t0 + 0.7)
-        active = (i == 0 and t < 4.5) or (i == 1 and 4.5 <= t < 8.0) or (i == 2 and t >= 8.0)
+        active = (i == 0 and t < dur * 0.34) or (i == 1 and dur * 0.34 <= t < dur * 0.66) or (i == 2 and t >= dur * 0.66)
         draw_feature_card(ctx, rx, 130.0 + i * 175.0, rw, 159.0, badge, title, body, col, a, active=active)
 
 
 def render_scene_2(ctx: cairo.Context, t: float, dur: float) -> None:
-    """Scene 2: Multi-Coin Balances & Rich Activity."""
+    """Scene 2: Multi-Coin Balances & Activity."""
     win_in = seg(t, 0.1, 0.75)
     wx, wy, ww, wh = 44.0, 130.0 + (1.0 - win_in) * 14.0, 770.0, 509.0
     draw_app_window(ctx, SHOTS_DIR / "dark/01-activity.png", wx, wy, ww, wh, alpha=win_in, accent=GREEN)
 
     a1 = seg(t, 1.0, 1.6) * (1.0 - lin_seg(t, 5.6, 6.2))
-    draw_callout_rect(ctx, wx, wy, ww, wh, 0.03, 0.34, 0.94, 0.095, GREEN, a1, t, "6 ASSETS LIVE")
+    draw_callout_rect(ctx, wx, wy, ww, wh, 0.03, 0.34, 0.94, 0.095, GREEN, a1, t, "6 ASSETS")
 
     a2 = seg(t, 6.0, 6.6) * (1.0 - lin_seg(t, dur - 0.8, dur - 0.2))
-    draw_callout_rect(ctx, wx, wy, ww, wh, 0.025, 0.455, 0.95, 0.52, BLUE, a2, t, "RICH ACTIVITY FEED")
+    draw_callout_rect(ctx, wx, wy, ww, wh, 0.025, 0.455, 0.95, 0.52, BLUE, a2, t, "ACTIVITY FEED")
 
     rx, rw = 836.0, 400.0
     cards = [
-        ("6 COINS LIVE", "BSV + Multi-Coin", "15.00 BSV ($876.30) alongside BTC, BCH, LTC, DOGE, and $1,485.25 USDC.", GREEN, 0.5),
-        ("STACKED DROPS", "Collector Packs", "Multi-item deliveries fold cleanly into one rich row with live artwork thumbnails.", PURPLE, 4.2),
-        ("INSTANT FEED", "Avatars & Direct P2P", "Incoming payouts from $soren and $maya show verified profiles and badges instantly.", BLUE, 7.8),
+        ("MULTI-COIN", "Six Live Assets", "15.00 BSV ($876.30) alongside BTC, BCH, LTC, DOGE, and $1,485.25 USDC.", GREEN, 0.5),
+        ("COLLECTOR PACKS", "Stacked Drops", "Batch deliveries fold neatly into one row with crisp artwork previews.", PURPLE, 4.2),
+        ("REAL-TIME FEED", "Avatars & Payouts", "Incoming transfers from $soren and $maya display verified profiles immediately.", BLUE, 7.8),
     ]
     for i, (badge, title, body, col, t0) in enumerate(cards):
         a = seg(t, t0, t0 + 0.65)
-        active = (i == 0 and t < 5.8) or (i == 1 and 5.8 <= t < 9.4) or (i == 2 and t >= 9.4)
+        active = (i == 0 and t < dur * 0.36) or (i == 1 and dur * 0.36 <= t < dur * 0.68) or (i == 2 and t >= dur * 0.68)
         draw_feature_card(ctx, rx, 130.0 + i * 175.0, rw, 159.0, badge, title, body, col, a, active=active)
 
 
@@ -693,7 +699,7 @@ def render_scene_3(ctx: cairo.Context, t: float, dur: float) -> None:
     win_in = seg(t, 0.1, 0.7)
     dx, dy, dw, dh = 40.0, 162.0 + (1.0 - win_in) * 14.0, 632.0, 418.0
     draw_app_window(ctx, SHOTS_DIR / "dark/06-send.png", dx, dy, dw, dh, alpha=win_in, accent=GREEN)
-    draw_pill(ctx, "WALLET A · DESKTOP ($NOVA)", dx, dy - 30, GREEN, with_alpha(GREEN, 0.15 * win_in), with_alpha(GREEN, 0.55 * win_in), size=10.5, px=10, py=4)
+    draw_pill(ctx, "Desktop · $nova", dx, dy - 30, GREEN, with_alpha(GREEN, 0.15 * win_in), with_alpha(GREEN, 0.55 * win_in), size=10.5, px=10, py=4)
 
     # Highlight $49.66 Send button on desktop right before send
     hl_send = seg(t, 1.3, 1.9) * (1.0 - lin_seg(t, 4.4, 5.0))
@@ -708,14 +714,14 @@ def render_scene_3(ctx: cairo.Context, t: float, dur: float) -> None:
         draw_phone_window(ctx, SHOTS_DIR / "mobile-maya-before/01-activity.png", mx, my, mw, mh, alpha=mob_in * (1.0 - arrive), accent=BLUE)
     if arrive > 0.01:
         draw_phone_window(ctx, SHOTS_DIR / "mobile-maya-after/01-activity.png", mx, my, mw, mh, alpha=mob_in * arrive, accent=GREEN, flash=flash)
-    m_badge = "WALLET B · MOBILE ($MAYA) ✓ RECEIVED" if arrive > 0.5 else "WALLET B · MOBILE ($MAYA)"
+    m_badge = "Mobile · $maya · Received" if arrive > 0.5 else "Mobile · $maya"
     m_col = GREEN if arrive > 0.5 else BLUE
     draw_pill(ctx, m_badge, mx + mw, my - 30, m_col, with_alpha(m_col, 0.15 * mob_in), with_alpha(m_col, 0.55 * mob_in), size=10.5, px=10, py=4, align="right")
 
     # Animated P2P payment transfer arc across center gap
     arc_in = seg(t, 2.2, 2.8)
     tx_prog = ease_in_out_cubic(lin_seg(t, 2.9, 5.3))
-    status = "Deriving fresh local key..." if tx_prog < 0.35 else ("Direct P2P broadcast..." if tx_prog < 0.95 else "✓ Settled on Mobile (< 1s)")
+    status = "Deriving fresh key..." if tx_prog < 0.35 else ("Direct P2P broadcast..." if tx_prog < 0.95 else "✓ Settled in < 1s")
     draw_transfer_arc(
         ctx, dx + dw + 6, 360.0, mx - 6, 360.0,
         arc_lift=76.0, prog=tx_prog, color=GREEN, alpha=arc_in,
@@ -726,9 +732,9 @@ def render_scene_3(ctx: cairo.Context, t: float, dur: float) -> None:
     p_in = seg(t, 3.6, 4.3)
     mid_x = (dx + dw + mx) / 2.0
     if p_in > 0.02:
-        draw_pill(ctx, "FRESH KEY PER PAYMENT", mid_x, 456.0, with_alpha(PURPLE, p_in), with_alpha(PURPLE, 0.13 * p_in), with_alpha(PURPLE, 0.45 * p_in), size=10.5, px=11, py=5, align="center")
-        draw_pill(ctx, "NETWORK FEE < $0.001", mid_x, 494.0, with_alpha(GREEN, p_in), with_alpha(GREEN, 0.13 * p_in), with_alpha(GREEN, 0.45 * p_in), size=10.5, px=11, py=5, align="center")
-        draw_pill(ctx, "ZERO INTERMEDIARIES", mid_x, 532.0, with_alpha(BLUE, p_in), with_alpha(BLUE, 0.13 * p_in), with_alpha(BLUE, 0.45 * p_in), size=10.5, px=11, py=5, align="center")
+        draw_pill(ctx, "FRESH PAYMENT KEY", mid_x, 456.0, with_alpha(PURPLE, p_in), with_alpha(PURPLE, 0.13 * p_in), with_alpha(PURPLE, 0.45 * p_in), size=10.5, px=11, py=5, align="center")
+        draw_pill(ctx, "FEE < $0.001", mid_x, 494.0, with_alpha(GREEN, p_in), with_alpha(GREEN, 0.13 * p_in), with_alpha(GREEN, 0.45 * p_in), size=10.5, px=11, py=5, align="center")
+        draw_pill(ctx, "NO INTERMEDIARIES", mid_x, 532.0, with_alpha(BLUE, p_in), with_alpha(BLUE, 0.13 * p_in), with_alpha(BLUE, 0.45 * p_in), size=10.5, px=11, py=5, align="center")
 
 
 def render_scene_4(ctx: cairo.Context, t: float, dur: float) -> None:
@@ -736,7 +742,7 @@ def render_scene_4(ctx: cairo.Context, t: float, dur: float) -> None:
     win_in = seg(t, 0.1, 0.7)
     dx, dy, dw, dh = 40.0, 162.0 + (1.0 - win_in) * 14.0, 632.0, 418.0
     draw_app_window(ctx, SHOTS_DIR / "dark/02-collectables.png", dx, dy, dw, dh, alpha=win_in, accent=PURPLE)
-    draw_pill(ctx, "WALLET A · DESKTOP GALLERY ($NOVA)", dx, dy - 30, PURPLE, with_alpha(PURPLE, 0.15 * win_in), with_alpha(PURPLE, 0.55 * win_in), size=10.5, px=10, py=4)
+    draw_pill(ctx, "Desktop · $nova", dx, dy - 30, PURPLE, with_alpha(PURPLE, 0.15 * win_in), with_alpha(PURPLE, 0.55 * win_in), size=10.5, px=10, py=4)
 
     # Highlight Solar Astrolabe #007 (column 2, row 1)
     hl_item = seg(t, 1.0, 1.6) * (1.0 - lin_seg(t, 6.2, 6.8))
@@ -747,12 +753,12 @@ def render_scene_4(ctx: cairo.Context, t: float, dur: float) -> None:
     mx, my, mw, mh = 1004.0, 158.0 + (1.0 - mob_in) * 14.0, 228.0, 477.0
     flash = math.sin(math.pi * clamp((t - 5.0) / 1.5)) if 5.0 <= t <= 6.5 else 0.0
     draw_phone_window(ctx, SHOTS_DIR / "mobile-maya-after/02-collectables.png", mx, my, mw, mh, alpha=mob_in, accent=PURPLE, flash=flash)
-    draw_pill(ctx, "WALLET B · MOBILE ($MAYA) ✓ VERIFIED", mx + mw, my - 30, PURPLE, with_alpha(PURPLE, 0.15 * mob_in), with_alpha(PURPLE, 0.55 * mob_in), size=10.5, px=10, py=4, align="right")
+    draw_pill(ctx, "Mobile · $maya · Proven", mx + mw, my - 30, PURPLE, with_alpha(PURPLE, 0.15 * mob_in), with_alpha(PURPLE, 0.55 * mob_in), size=10.5, px=10, py=4, align="right")
 
-    # Animated purple origin-proof transfer arc
+    # Animated purple lineage-proof transfer arc
     arc_in = seg(t, 2.0, 2.6)
     tx_prog = ease_in_out_cubic(lin_seg(t, 2.7, 5.1))
-    status = "Attaching origin proof..." if tx_prog < 0.5 else ("Transferring collectible..." if tx_prog < 0.95 else "✓ Verified on-device!")
+    status = "Attaching lineage proof..." if tx_prog < 0.5 else ("Sending item..." if tx_prog < 0.95 else "✓ Proven on-device")
     draw_transfer_arc(
         ctx, dx + dw + 6, 340.0, mx - 6, 340.0,
         arc_lift=76.0, prog=tx_prog, color=PURPLE, alpha=arc_in,
@@ -762,22 +768,22 @@ def render_scene_4(ctx: cairo.Context, t: float, dur: float) -> None:
     p_in = seg(t, 3.4, 4.1)
     mid_x = (dx + dw + mx) / 2.0
     if p_in > 0.02:
-        draw_pill(ctx, "FULL ORIGIN LINEAGE", mid_x, 444.0, with_alpha(GREEN, p_in), with_alpha(GREEN, 0.13 * p_in), with_alpha(GREEN, 0.45 * p_in), size=10.5, px=11, py=5, align="center")
-        draw_pill(ctx, "ON-DEVICE VERIFICATION", mid_x, 482.0, with_alpha(PURPLE, p_in), with_alpha(PURPLE, 0.13 * p_in), with_alpha(PURPLE, 0.45 * p_in), size=10.5, px=11, py=5, align="center")
-        draw_pill(ctx, "UNPROVEN ITEMS FLAGGED", mid_x, 520.0, with_alpha(AMBER, p_in), with_alpha(AMBER, 0.13 * p_in), with_alpha(AMBER, 0.45 * p_in), size=10.5, px=11, py=5, align="center")
+        draw_pill(ctx, "CREATOR LINEAGE", mid_x, 444.0, with_alpha(GREEN, p_in), with_alpha(GREEN, 0.13 * p_in), with_alpha(GREEN, 0.45 * p_in), size=10.5, px=11, py=5, align="center")
+        draw_pill(ctx, "ON-DEVICE PROOF", mid_x, 482.0, with_alpha(PURPLE, p_in), with_alpha(PURPLE, 0.13 * p_in), with_alpha(PURPLE, 0.45 * p_in), size=10.5, px=11, py=5, align="center")
+        draw_pill(ctx, "UNPROVEN FLAGGED", mid_x, 520.0, with_alpha(AMBER, p_in), with_alpha(AMBER, 0.13 * p_in), with_alpha(AMBER, 0.45 * p_in), size=10.5, px=11, py=5, align="center")
 
 
 def render_scene_5(ctx: cairo.Context, t: float, dur: float) -> None:
-    """Scene 5: Two Wallets — Sealed P2P Chat & Inline Payments ($nova Desktop <-> $maya Mobile)."""
+    """Scene 5: Two Wallets — Sealed P2P Chat & Inline Transfers ($nova Desktop <-> $maya Mobile)."""
     win_in = seg(t, 0.1, 0.7)
     dx, dy, dw, dh = 40.0, 162.0 + (1.0 - win_in) * 14.0, 632.0, 418.0
     draw_app_window(ctx, SHOTS_DIR / "dark/07-messages.png", dx, dy, dw, dh, alpha=win_in, accent=BLUE)
-    draw_pill(ctx, "WALLET A · DESKTOP ($NOVA)", dx, dy - 30, BLUE, with_alpha(BLUE, 0.15 * win_in), with_alpha(BLUE, 0.55 * win_in), size=10.5, px=10, py=4)
+    draw_pill(ctx, "Desktop · $nova", dx, dy - 30, BLUE, with_alpha(BLUE, 0.15 * win_in), with_alpha(BLUE, 0.55 * win_in), size=10.5, px=10, py=4)
 
     mob_in = seg(t, 0.25, 0.85)
     mx, my, mw, mh = 1004.0, 158.0 + (1.0 - mob_in) * 14.0, 228.0, 477.0
     draw_phone_window(ctx, SHOTS_DIR / "mobile-maya-after/07-messages.png", mx, my, mw, mh, alpha=mob_in, accent=BLUE)
-    draw_pill(ctx, "WALLET B · MOBILE ($MAYA)", mx + mw, my - 30, BLUE, with_alpha(BLUE, 0.15 * mob_in), with_alpha(BLUE, 0.55 * mob_in), size=10.5, px=10, py=4, align="right")
+    draw_pill(ctx, "Mobile · $maya", mx + mw, my - 30, BLUE, with_alpha(BLUE, 0.15 * mob_in), with_alpha(BLUE, 0.55 * mob_in), size=10.5, px=10, py=4, align="right")
 
     # Bidirectional encrypted chat + payment channel
     arc_in = seg(t, 1.2, 1.8)
@@ -786,40 +792,40 @@ def render_scene_5(ctx: cairo.Context, t: float, dur: float) -> None:
     draw_transfer_arc(
         ctx, dx + dw + 6, 360.0, mx - 6, 360.0,
         arc_lift=84.0, prog=fwd_p, color=GREEN, alpha=arc_in,
-        packet_label="End-to-End Sealed Channel", sub_label="Messages + Inline Payments",
+        packet_label="Sealed P2P Channel", sub_label="Chat + Inline Transfers",
         bidirectional=True, rev_prog=rev_p, rev_color=BLUE,
     )
 
     p_in = seg(t, 2.6, 3.3)
     mid_x = (dx + dw + mx) / 2.0
     if p_in > 0.02:
-        draw_pill(ctx, "END-TO-END ENCRYPTED", mid_x, 488.0, with_alpha(BLUE, p_in), with_alpha(BLUE, 0.13 * p_in), with_alpha(BLUE, 0.45 * p_in), size=10.5, px=11, py=5, align="center")
+        draw_pill(ctx, "END-TO-END SEALED", mid_x, 488.0, with_alpha(BLUE, p_in), with_alpha(BLUE, 0.13 * p_in), with_alpha(BLUE, 0.45 * p_in), size=10.5, px=11, py=5, align="center")
         draw_pill(ctx, "ZERO CENTRAL CUSTODY", mid_x, 526.0, with_alpha(GREEN, p_in), with_alpha(GREEN, 0.13 * p_in), with_alpha(GREEN, 0.45 * p_in), size=10.5, px=11, py=5, align="center")
 
 
 def render_scene_6(ctx: cairo.Context, t: float, dur: float) -> None:
-    """Scene 6: Connect Apps & Approve Safely (BRC-100 Bridge + Local Approval Modal)."""
+    """Scene 6: Connected Apps & Safe Approval Prompts."""
     win_in = seg(t, 0.1, 0.7)
     wx, wy, ww, wh = 44.0, 130.0 + (1.0 - win_in) * 14.0, 770.0, 509.0
     # Phase 1: Connected Apps -> Phase 2: Real BRC-100 Payment Approval Modal
-    modal_in = ease_in_out_cubic(lin_seg(t, 3.8, 4.5))
+    modal_in = ease_in_out_cubic(lin_seg(t, dur * 0.28, dur * 0.34))
     if modal_in < 0.99:
         draw_app_window(ctx, SHOTS_DIR / "dark/04-apps.png", wx, wy, ww, wh, alpha=win_in * (1.0 - modal_in), accent=BLUE)
     if modal_in > 0.01:
         draw_app_window(ctx, SHOTS_DIR / "prompt-payment/01-activity.png", wx, wy, ww, wh, alpha=win_in * modal_in, accent=AMBER)
 
-    hl = seg(t, 4.0, 4.7) * (1.0 - lin_seg(t, dur - 1.2, dur - 0.5))
-    draw_callout_rect(ctx, wx, wy, ww, wh, 0.25, 0.19, 0.50, 0.62, GREEN, hl, t, "LOCAL APPROVAL PROMPT")
+    hl = seg(t, dur * 0.30, dur * 0.36) * (1.0 - lin_seg(t, dur - 1.2, dur - 0.5))
+    draw_callout_rect(ctx, wx, wy, ww, wh, 0.25, 0.19, 0.50, 0.62, GREEN, hl, t, "APPROVAL PROMPT")
 
     rx, rw = 836.0, 400.0
     cards = [
-        ("6 APPS CONNECTED", "Origin-Scoped Bridge", "HandCash Market, Neon Frontier Arcade, Aether Studio, and Chronicle Swap via local bridge.", BLUE, 0.6),
-        ("CLEAR SIGNING", "Human-Readable Prompts", "Inspect app origin, asset artwork, provenance status, and network fee before signing.", AMBER, 3.8),
-        ("VAULT PROTECTED", "Keys Stay Local", "Every transaction signs inside your encrypted vault — never exposed to web pages.", GREEN, 7.2),
+        ("6 CONNECTED", "Scoped App Bridge", "HandCash Market, Neon Frontier Arcade, Aether Studio, and Chronicle Swap.", BLUE, 0.6),
+        ("CLEAR SIGNING", "Readable Prompts", "Inspect origin, artwork, provenance status, and network fee before confirming.", AMBER, dur * 0.28),
+        ("VAULT LOCKED", "Local Signatures", "Transactions sign inside your encrypted vault — never exposed to web pages.", GREEN, dur * 0.56),
     ]
     for i, (badge, title, body, col, t0) in enumerate(cards):
         a = seg(t, t0, t0 + 0.65)
-        active = (i == 0 and t < 4.2) or (i == 1 and 4.2 <= t < 7.8) or (i == 2 and t >= 7.8)
+        active = (i == 0 and t < dur * 0.30) or (i == 1 and dur * 0.30 <= t < dur * 0.60) or (i == 2 and t >= dur * 0.60)
         draw_feature_card(ctx, rx, 130.0 + i * 175.0, rw, 159.0, badge, title, body, col, a, active=active)
 
 
@@ -905,29 +911,28 @@ def _draw_flow_strip(
 
 
 def render_scene_bnt_ipt(ctx: cairo.Context, t: float, dur: float) -> None:
-    """Scene 7: Native Tokens — Open BNT contexts vs Issuer-Backed IPT & Custodian Recovery."""
+    """Scene 7: Native Tokens — Open BNT vs Issuer-Backed IPT & Custodian Recovery."""
     left_in = seg(t, 0.15, 0.85)
     right_in = seg(t, 0.45, 1.15)
     lx, rx, cy, cw, ch = 44.0, 654.0, 126.0, 582.0, 516.0
 
-    # Highlight phases synced to narration (~37s total):
-    # 0..4s intro | 4..17s BNT focus | 17..27.5s IPT focus | 27.5..37s IPT recovery focus
-    bnt_focus = 4.0 <= t < 17.2
-    ipt_focus = t >= 17.2
-    ipt_recovery = t >= 27.2
+    # Highlight phases scaled proportionally to narration duration
+    bnt_focus = dur * 0.10 <= t < dur * 0.48
+    ipt_focus = t >= dur * 0.48
+    ipt_recovery = t >= dur * 0.76
 
-    # Left column container: BNT (Open Holder-Only Tokens)
+    # Left column container: BNT (Open Tokens)
     l_border = with_alpha(GREEN if bnt_focus else BORDER_DIM, (0.85 if bnt_focus else 0.72) * left_in)
     l_glow = with_alpha(GREEN, 0.16 * left_in) if bnt_focus else None
     card(ctx, lx, cy, cw, ch, r=16, bg=with_alpha(BG_PANEL, 0.92 * left_in), border=l_border, lw=1.8 if bnt_focus else 1.2, glow=l_glow)
-    draw_pill(ctx, "BNT · OPEN HOLDER-ONLY TOKENS", lx + 18, cy + 16, with_alpha(GREEN, left_in), with_alpha(GREEN, 0.15 * left_in), with_alpha(GREEN, 0.5 * left_in), size=10.5, px=10, py=4)
-    draw_pill(ctx, "NO ISSUER GATE", lx + cw - 18, cy + 16, with_alpha(TEXT_SEC, left_in), with_alpha(BG_CARD, left_in), with_alpha(BORDER_DIM, left_in), size=9.5, px=8, py=4, align="right")
+    draw_pill(ctx, "BNT · OPEN TOKENS", lx + 18, cy + 16, with_alpha(GREEN, left_in), with_alpha(GREEN, 0.15 * left_in), with_alpha(GREEN, 0.5 * left_in), size=10.5, px=10, py=4)
+    draw_pill(ctx, "NO GATEKEEPER", lx + cw - 18, cy + 16, with_alpha(TEXT_SEC, left_in), with_alpha(BG_CARD, left_in), with_alpha(BORDER_DIM, left_in), size=9.5, px=8, py=4, align="right")
     draw_text(ctx, "Open Economies & Collectibles", lx + 18, cy + 48, size=19, color=with_alpha(TEXT_PRI, left_in), bold=True, max_w=cw - 36)
 
     bnt_cards = [
-        ("GAME CURRENCIES", "Instant In-Game Economies", "2,400 NEON · Neon Frontier", "Players earn, spend, and trade game tokens peer-to-peer with holder-only signatures.", GREEN, 4.2, 4.2 <= t < 8.5),
-        ("CREATOR COINS & ITEMS", "Origin-Verified Collectibles", "Solar Astrolabe #007", "Creator coins and digital items verify back to issuance on-device — zero indexer needed.", PURPLE, 8.2, 8.5 <= t < 12.6),
-        ("ATOMIC SWAPS", "Trustless Peer-to-Peer Swaps", "500 NEON ⇄ 1.25 BSV", "Swap tokens and BSV in one atomic Bitcoin transaction with no escrow or middleman.", GREEN, 12.2, 12.6 <= t < 17.2),
+        ("GAME CURRENCY", "In-Game Economies", "2,400 NEON", "Earn, spend, and trade peer-to-peer with holder-only signatures.", GREEN, dur * 0.11, dur * 0.11 <= t < dur * 0.24),
+        ("CREATOR ITEMS", "Proven Collectibles", "Astrolabe #007", "Verify creator coins and digital art on-device — no indexer required.", PURPLE, dur * 0.23, dur * 0.24 <= t < dur * 0.36),
+        ("ATOMIC SWAPS", "Trustless Exchange", "500 NEON ⇄ 1.25 BSV", "Swap tokens and BSV in one transaction without escrow or middlemen.", GREEN, dur * 0.35, dur * 0.36 <= t < dur * 0.48),
     ]
     for i, (badge, title, ex, desc, col, t0, active) in enumerate(bnt_cards):
         a = max(seg(t, 0.6 + i * 0.25, 1.2 + i * 0.25) * 0.72, seg(t, t0, t0 + 0.55)) * left_in
@@ -936,75 +941,76 @@ def render_scene_bnt_ipt(ctx: cairo.Context, t: float, dur: float) -> None:
     bnt_prog = ((t * 0.35) % 1.0) if bnt_focus else 0.85
     _draw_flow_strip(
         ctx, lx + 16, cy + 428, cw - 32, 76,
-        "$nova (Holder)", "$maya (Holder)",
+        "$nova", "$maya",
         "Holder-Only Signature  ·  Direct P2P",
-        "Transfers & atomic swaps settle without permission",
+        "Permissionless transfers and swaps",
         GREEN, left_in, bnt_prog,
     )
 
-    # Right column container: IPT (Issuer-Backed Permissioned Assets)
+    # Right column container: IPT (Issuer-Backed)
     r_accent = AMBER if ipt_recovery else BLUE
     r_border = with_alpha(r_accent if ipt_focus else BORDER_DIM, (0.85 if ipt_focus else 0.72) * right_in)
     r_glow = with_alpha(r_accent, 0.16 * right_in) if ipt_focus else None
     card(ctx, rx, cy, cw, ch, r=16, bg=with_alpha(BG_PANEL, 0.92 * right_in), border=r_border, lw=1.8 if ipt_focus else 1.2, glow=r_glow)
-    draw_pill(ctx, "IPT · ISSUER-BACKED ASSETS", rx + 18, cy + 16, with_alpha(r_accent, right_in), with_alpha(r_accent, 0.15 * right_in), with_alpha(r_accent, 0.5 * right_in), size=10.5, px=10, py=4)
-    draw_pill(ctx, "LIVE CO-SIGN + EXIT", rx + cw - 18, cy + 16, with_alpha(TEXT_SEC, right_in), with_alpha(BG_CARD, right_in), with_alpha(BORDER_DIM, right_in), size=9.5, px=8, py=4, align="right")
+    draw_pill(ctx, "IPT · ISSUER-BACKED", rx + 18, cy + 16, with_alpha(r_accent, right_in), with_alpha(r_accent, 0.15 * right_in), with_alpha(r_accent, 0.5 * right_in), size=10.5, px=10, py=4)
+    draw_pill(ctx, "CO-SIGN + EXIT", rx + cw - 18, cy + 16, with_alpha(TEXT_SEC, right_in), with_alpha(BG_CARD, right_in), with_alpha(BORDER_DIM, right_in), size=9.5, px=8, py=4, align="right")
     draw_text(ctx, "Stablecoins, Handles & Compliance", rx + 18, cy + 48, size=19, color=with_alpha(TEXT_PRI, right_in), bold=True, max_w=cw - 36)
 
     ipt_cards = [
-        ("STABLECOINS", "Compliant Dollar-Backed Tokens", "315.00 USDC · Live Co-Sign", "Issuers co-sign transfers in real time for regulated stablecoins and institutional assets.", BLUE, 17.2, 17.2 <= t < 22.0),
-        ("VERIFIED $HANDLES", "Issuer-Backed Identity & Assets", "$nova ✓ · Verified Handle", "Verified $handles, event passes, and regulated instruments stay bound to real ownership.", PURPLE, 21.8, 22.0 <= t < 27.2),
-        ("RECOVERY EXIT", "Built-In Custodian Safety Net", "Issuer Silent? → Safe Exit", "If an issuer ever goes offline, holders recover assets safely via the built-in custodian exit.", AMBER, 27.0, t >= 27.2),
+        ("STABLECOINS", "Dollar-Backed Tokens", "315.00 USDC", "Real-time co-signing for compliant stablecoins and institutional assets.", BLUE, dur * 0.48, dur * 0.48 <= t < dur * 0.62),
+        ("VERIFIED $HANDLES", "Bound Identity", "$nova ✓", "Handles, event passes, and regulated instruments stay tied to true ownership.", PURPLE, dur * 0.61, dur * 0.62 <= t < dur * 0.76),
+        ("RECOVERY EXIT", "Custodian Safety Net", "Silent? → Safe Exit", "If an operator goes offline, holders reclaim funds through the custodian exit.", AMBER, dur * 0.75, t >= dur * 0.76),
     ]
     for i, (badge, title, ex, desc, col, t0, active) in enumerate(ipt_cards):
         a = max(seg(t, 0.8 + i * 0.25, 1.4 + i * 0.25) * 0.72, seg(t, t0, t0 + 0.55)) * right_in
         _draw_token_use_card(ctx, rx + 16, cy + 82 + i * 114, cw - 32, 102, badge, title, ex, desc, col, a, active=active)
 
     if ipt_recovery:
-        rec_prog = ((t - 27.2) * 0.35) % 1.0
+        rec_prog = ((t - dur * 0.76) * 0.35) % 1.0
         _draw_flow_strip(
             ctx, rx + 16, cy + 428, cw - 32, 76,
-            "Issuer Offline", "Holder Safe ✓",
-            "Custodian Recovery Exit Activated",
-            "No frozen funds — holders keep an on-chain exit",
+            "Operator Offline", "Holder Safe ✓",
+            "Custodian Recovery Active",
+            "No frozen funds — on-chain exit",
             AMBER, right_in, rec_prog,
         )
     else:
         ipt_prog = ((t * 0.35) % 1.0) if ipt_focus else 0.85
         _draw_flow_strip(
             ctx, rx + 16, cy + 428, cw - 32, 76,
-            "Holder + Issuer", "Settled Live ✓",
-            "Real-Time Co-Sign  ·  Compliant Settlement",
-            "Issuer approves transfer live on Bitcoin",
+            "Holder + Issuer", "Settled ✓",
+            "Real-Time Co-Sign  ·  Compliant",
+            "Live approval on Bitcoin",
             BLUE, right_in, ipt_prog,
         )
 
 
-def render_scene_7(ctx: cairo.Context, t: float, dur: float) -> None:
-    """Scene 7: Desktop + Mobile Vault Link & Dark / Light UI split-wipe."""
-    # Phase 1 (0..6.6s): Desktop Settings <-> Mobile Vault Link ($nova + $nova-studio)
-    p_wipe = ease_in_out_cubic(lin_seg(t, 6.2, 7.0))
+def render_scene_8(ctx: cairo.Context, t: float, dur: float) -> None:
+    """Scene 8: Desktop + Mobile Vault Link & Dark / Light UI side-by-side."""
+    # Phase 1: Desktop Settings <-> Mobile Vault Link ($nova + $nova-studio)
+    t_swap = dur * 0.48
+    p_wipe = ease_in_out_cubic(lin_seg(t, t_swap, t_swap + 0.8))
     if p_wipe < 0.99:
         a1 = seg(t, 0.1, 0.7) * (1.0 - p_wipe)
         dx, dy, dw, dh = 40.0, 162.0 + (1.0 - seg(t, 0.1, 0.7)) * 14.0, 632.0, 418.0
         mx, my, mw, mh = 1004.0, 158.0 + (1.0 - seg(t, 0.25, 0.85)) * 14.0, 228.0, 477.0
         draw_app_window(ctx, SHOTS_DIR / "dark/05-settings.png", dx, dy, dw, dh, alpha=a1, accent=BLUE)
         draw_phone_window(ctx, SHOTS_DIR / "mobile-nova/05-settings.png", mx, my, mw, mh, alpha=a1, accent=BLUE)
-        draw_pill(ctx, "DESKTOP · $NOVA (ACTIVE)", dx, dy - 30, BLUE, with_alpha(BLUE, 0.15 * a1), with_alpha(BLUE, 0.55 * a1), size=10.5, px=10, py=4)
-        draw_pill(ctx, "MOBILE · $NOVA-STUDIO", mx + mw, my - 30, GREEN, with_alpha(GREEN, 0.15 * a1), with_alpha(GREEN, 0.55 * a1), size=10.5, px=10, py=4, align="right")
+        draw_pill(ctx, "Desktop · $nova (Active)", dx, dy - 30, BLUE, with_alpha(BLUE, 0.15 * a1), with_alpha(BLUE, 0.55 * a1), size=10.5, px=10, py=4)
+        draw_pill(ctx, "Mobile · $nova-studio", mx + mw, my - 30, GREEN, with_alpha(GREEN, 0.15 * a1), with_alpha(GREEN, 0.55 * a1), size=10.5, px=10, py=4, align="right")
 
         fwd = (t * 0.35) % 1.0
         rev = ((t * 0.35) + 0.5) % 1.0
         draw_transfer_arc(
             ctx, dx + dw + 6, 360.0, mx - 6, 360.0,
             arc_lift=80.0, prog=fwd, color=BLUE, alpha=a1,
-            packet_label="Direct Vault Link", sub_label="Shared Vault · Isolated Accounts",
+            packet_label="Private Vault Link", sub_label="Shared Seed · Isolated Accounts",
             bidirectional=True, rev_prog=rev, rev_color=GREEN,
         )
         mid_x = (dx + dw + mx) / 2.0
         draw_pill(ctx, "ENCRYPTED HISTORY BACKUP", mid_x, 488.0, with_alpha(PURPLE, a1), with_alpha(PURPLE, 0.13 * a1), with_alpha(PURPLE, 0.45 * a1), size=10.5, px=11, py=5, align="center")
 
-    # Phase 2 (6.4s..end): Side-by-side full uncropped Dark & Light Desktop windows (zero slicing)
+    # Phase 2: Side-by-side full uncropped Dark & Light Desktop windows (zero slicing)
     if p_wipe > 0.01:
         dw2, dh2 = 584.0, 386.0
         ly = 166.0 + (1.0 - p_wipe) * 14.0
@@ -1012,13 +1018,13 @@ def render_scene_7(ctx: cairo.Context, t: float, dur: float) -> None:
         draw_app_window(ctx, SHOTS_DIR / "dark/01-activity.png", lx1, ly, dw2, dh2, alpha=p_wipe, accent=BLUE)
         draw_app_window(ctx, SHOTS_DIR / "light/01-activity.png", lx2, ly, dw2, dh2, alpha=p_wipe, accent=GREEN)
 
-        draw_pill(ctx, "DARK THEME · DESKTOP", lx1, ly - 30, TEXT_PRI, with_alpha(BG_CARD_HI, 0.94 * p_wipe), with_alpha(BLUE, 0.7 * p_wipe), size=10.5, px=10, py=4)
-        draw_pill(ctx, "LIGHT THEME · DESKTOP", lx2 + dw2, ly - 30, BG_DARK, with_alpha(TEXT_PRI, 0.94 * p_wipe), with_alpha(GREEN, 0.7 * p_wipe), size=10.5, px=10, py=4, align="right")
+        draw_pill(ctx, "Dark Appearance", lx1, ly - 30, TEXT_PRI, with_alpha(BG_CARD_HI, 0.94 * p_wipe), with_alpha(BLUE, 0.7 * p_wipe), size=10.5, px=10, py=4)
+        draw_pill(ctx, "Light Appearance", lx2 + dw2, ly - 30, BG_DARK, with_alpha(TEXT_PRI, 0.94 * p_wipe), with_alpha(GREEN, 0.7 * p_wipe), size=10.5, px=10, py=4, align="right")
 
         pills = [
-            ("MULTI-DEVICE · DESKTOP + MOBILE LINK", BLUE, 6.4),
-            ("ENCRYPTED HISTORY BACKUP", PURPLE, 7.0),
-            ("NATIVE DARK & LIGHT APPEARANCE", GREEN, 7.6),
+            ("DESKTOP + MOBILE SYNC", BLUE, t_swap + 0.2),
+            ("ENCRYPTED BACKUPS", PURPLE, t_swap + 0.7),
+            ("ADAPTIVE DARK & LIGHT", GREEN, t_swap + 1.2),
         ]
         px_positions = [245.0, 640.0, 1035.0]
         for (label, col, t0), px in zip(pills, px_positions):
@@ -1027,11 +1033,12 @@ def render_scene_7(ctx: cairo.Context, t: float, dur: float) -> None:
                 draw_pill(ctx, label, px, 582.0, with_alpha(col, pa), with_alpha(col, 0.14 * pa), with_alpha(col, 0.48 * pa), size=11.0, px=14, py=6, align="center")
 
 
-def render_scene_8(ctx: cairo.Context, t: float, dur: float) -> None:
-    """Scene 8: Desktop & Mobile showcase collage -> Official HandCash hero lockup."""
-    fade_grid = 1.0 - ease_in_out_cubic(lin_seg(t, 5.2, 6.2))
+def render_scene_9(ctx: cairo.Context, t: float, dur: float) -> None:
+    """Scene 9: Desktop & Mobile showcase collage -> Official HandCash hero lockup."""
+    t_hero = dur * 0.42
+    fade_grid = 1.0 - ease_in_out_cubic(lin_seg(t, t_hero - 0.5, t_hero + 0.5))
     if fade_grid > 0.01:
-        # Two large desktop windows on left/center + two mobile phones on right
+        # Four desktop windows on left/center + two mobile phones on right
         a1 = seg(t, 0.15, 0.75) * fade_grid
         a2 = seg(t, 0.45, 1.05) * fade_grid
         a3 = seg(t, 0.75, 1.35) * fade_grid
@@ -1045,15 +1052,15 @@ def render_scene_8(ctx: cairo.Context, t: float, dur: float) -> None:
         draw_phone_window(ctx, SHOTS_DIR / "mobile-maya-after/02-collectables.png", 1032.0, 184.0, 208.0, 434.0, alpha=a4, accent=PURPLE)
 
     # Phase 2: Official HandCash Hero Lockup
-    hero_in = seg(t, 5.8, 6.8)
+    hero_in = seg(t, t_hero + 0.1, t_hero + 1.1)
     if hero_in > 0.01:
         pat = cairo.RadialGradient(W / 2, 340, 20, W / 2, 340, 440)
-        pat.add_color_stop_rgba(0.0, GREEN[0], GREEN[1], GREEN[2], 0.20 * hero_in)
+        pat.add_color_stop_rgba(0.0, GREEN[0], GREEN[1], GREEN[2], 0.22 * hero_in)
         pat.add_color_stop_rgba(1.0, GREEN[0], GREEN[1], GREEN[2], 0.0)
         ctx.set_source(pat)
         ctx.paint()
 
-        draw_handcash_mark(ctx, W / 2, 250, 96, alpha=hero_in)
+        draw_handcash_mark(ctx, W / 2, 246, 104, alpha=hero_in)
         draw_text(
             ctx, "Fast. Native. Self-Custodial.",
             W / 2, 326, size=44, color=with_alpha(TEXT_PRI, hero_in), bold=True, align="center"
@@ -1063,7 +1070,7 @@ def render_scene_8(ctx: cairo.Context, t: float, dur: float) -> None:
             W / 2, 394, size=22, color=with_alpha(GREEN, hero_in), bold=True, align="center"
         )
         draw_pill(
-            ctx, "DESKTOP  ·  MOBILE  ·  BNT  ·  IPT  ·  COLLECTIBLES  ·  P2P CHAT  ·  APPS",
+            ctx, "PAYMENTS  ·  BNT & IPT  ·  COLLECTIBLES  ·  SEALED CHAT  ·  APPS",
             W / 2, 452, with_alpha(TEXT_SEC, hero_in), with_alpha(BG_CARD, hero_in), with_alpha(BORDER_HI, hero_in),
             size=13, px=18, py=8, align="center"
         )
@@ -1077,8 +1084,8 @@ SCENE_RENDERERS = {
     "p2p-chat": (render_scene_5, BLUE),
     "brc100-apps": (render_scene_6, AMBER),
     "bnt-ipt": (render_scene_bnt_ipt, PURPLE),
-    "vault-sync-themes": (render_scene_7, BLUE),
-    "closing": (render_scene_8, GREEN),
+    "vault-sync-themes": (render_scene_8, BLUE),
+    "closing": (render_scene_9, GREEN),
 }
 
 

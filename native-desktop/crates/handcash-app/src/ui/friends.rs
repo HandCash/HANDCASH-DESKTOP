@@ -24,9 +24,11 @@ pub fn FriendsPanel(
     #[props(default = "main".to_string())] chain: String,
     view: Signal<CollectionView>,
     mut nav_child: Signal<Option<NavChild>>,
+    #[props(default)] query_ext: Option<Signal<String>>,
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
-    let mut query = use_signal(String::new);
+    let local_query = use_signal(String::new);
+    let mut query = query_ext.unwrap_or(local_query);
 
     let friends = services.list_friends();
     let q = query.read().trim().to_ascii_lowercase();
@@ -72,6 +74,7 @@ pub fn FriendsPanel(
                             on_value_change: move |next| query.set(next),
                             shown: filtered.len(),
                             total: friends.len(),
+                            menu_key: Some("friends-search"),
                         }
                     }
                     button {

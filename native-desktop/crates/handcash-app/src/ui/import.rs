@@ -49,20 +49,20 @@ impl ImportSourceKind {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::HandCash => "HandCash (legacy)",
+            Self::HandCash => "HandCash",
             Self::Twetch => "Twetch",
             Self::Yours => "Yours Wallet",
             Self::Phrase => "Recovery phrase",
-            Self::Wif => "Private keys (WIF)",
+            Self::Wif => "Private key",
         }
     }
 
     pub const fn hint(self) -> &'static str {
         match self {
-            Self::HandCash => "Two xprv keys exported from a legacy HandCash account",
-            Self::Twetch => "12-word recovery phrase from Twetch",
-            Self::Yours => "Backup JSON exported from Yours Wallet",
-            Self::Phrase => "12- or 24-word BIP39 recovery phrase",
+            Self::HandCash => "The two keys from HandCash → Settings → Export keys",
+            Self::Twetch => "Your 12-word Twetch recovery phrase",
+            Self::Yours => "The key file from Yours → Settings → Export keys",
+            Self::Phrase => "12 or 24 words from any BSV wallet",
             Self::Wif => "One or more WIF private keys",
         }
     }
@@ -140,17 +140,9 @@ pub fn ImportSecretForm(
     on_submit: EventHandler<SecretFields>,
     on_back: EventHandler<()>,
 ) -> Element {
-    let mut primary = use_signal(String::new);
-    let mut secondary = use_signal(String::new);
-    let mut passphrase = use_signal(String::new);
-    let mut label = use_signal(String::new);
+    let mut fields_sig = use_signal(SecretFields::default);
 
-    let fields = SecretFields {
-        primary: primary.read().clone(),
-        secondary: secondary.read().clone(),
-        passphrase: passphrase.read().clone(),
-        label: label.read().clone(),
-    };
+    let fields = fields_sig.read().clone();
     let ready = secret_fields_ready(kind, &fields);
     let submit_fields = fields.clone();
 
@@ -173,10 +165,10 @@ pub fn ImportSecretForm(
                         id: "import-hc-first",
                         class: "input mono",
                         rows: 3,
-                        value: "{primary}",
+                        value: "{fields.primary}",
                         placeholder: "xprv… — or paste the whole export here",
                         disabled: saving,
-                        oninput: move |e| primary.set(e.value()),
+                        oninput: move |e| fields_sig.write().primary = e.value(),
                     }
                 }
                 field::Root { class: "field",
@@ -185,10 +177,10 @@ pub fn ImportSecretForm(
                         id: "import-hc-second",
                         class: "input mono",
                         rows: 3,
-                        value: "{secondary}",
+                        value: "{fields.secondary}",
                         placeholder: "xprv…",
                         disabled: saving,
-                        oninput: move |e| secondary.set(e.value()),
+                        oninput: move |e| fields_sig.write().secondary = e.value(),
                     }
                 }
             } else if matches!(kind, ImportSourceKind::Phrase | ImportSourceKind::Twetch) {
@@ -198,10 +190,10 @@ pub fn ImportSecretForm(
                         id: "import-phrase-words",
                         class: "input mono",
                         rows: 3,
-                        value: "{primary}",
+                        value: "{fields.primary}",
                         placeholder: "twelve words separated by spaces",
                         disabled: saving,
-                        oninput: move |e| primary.set(e.value()),
+                        oninput: move |e| fields_sig.write().primary = e.value(),
                     }
                 }
                 if kind == ImportSourceKind::Phrase {
@@ -211,9 +203,9 @@ pub fn ImportSecretForm(
                             id: "import-phrase-passphrase",
                             class: "input",
                             r#type: "password",
-                            value: "{passphrase}",
+                            value: "{fields.passphrase}",
                             disabled: saving,
-                            oninput: move |e| passphrase.set(e.value()),
+                            oninput: move |e| fields_sig.write().passphrase = e.value(),
                         }
                     }
                 }
@@ -224,10 +216,10 @@ pub fn ImportSecretForm(
                         id: "import-yours-json",
                         class: "input mono",
                         rows: 4,
-                        value: "{primary}",
+                        value: "{fields.primary}",
                         placeholder: "{{\"mnemonic\": \"…\", \"payPk\": \"…\", \"ordPk\": \"…\"}}",
                         disabled: saving,
-                        oninput: move |e| primary.set(e.value()),
+                        oninput: move |e| fields_sig.write().primary = e.value(),
                     }
                 }
             } else {
@@ -237,10 +229,10 @@ pub fn ImportSecretForm(
                         id: "import-wif",
                         class: "input mono",
                         rows: 3,
-                        value: "{primary}",
+                        value: "{fields.primary}",
                         placeholder: "K… / L… / 5… — one per line",
                         disabled: saving,
-                        oninput: move |e| primary.set(e.value()),
+                        oninput: move |e| fields_sig.write().primary = e.value(),
                     }
                 }
             }
@@ -249,10 +241,10 @@ pub fn ImportSecretForm(
                 input {
                     id: "import-label",
                     class: "input",
-                    value: "{label}",
+                    value: "{fields.label}",
                     placeholder: kind.label(),
                     disabled: saving,
-                    oninput: move |e| label.set(e.value()),
+                    oninput: move |e| fields_sig.write().label = e.value(),
                 }
             }
             p { class: "settings-row-desc",
@@ -363,15 +355,57 @@ pub fn ImportItemBrowser(
     }
 }
 
+const MIGRATE_LOGIN_URL: &str = "https://migrate.handcash.io/login";
+
+fn format_bsv_sats(sats: u64) -> String {
+    let whole = sats / 100_000_000;
+    let frac = sats % 100_000_000;
+    if frac == 0 {
+        format!("{whole} BSV")
+    } else {
+        let frac_str = format!("{frac:08}");
+        let trimmed = frac_str.trim_end_matches('0');
+        format!("{whole}.{trimmed} BSV")
+    }
+}
+
+fn source_row_summary(saved: &crate::legacy_import::StoredLegacySource) -> String {
+    let kind = saved.kind.label();
+    if !saved.has_scan && !saved.scan_complete {
+        return format!("{kind} · not scanned yet");
+    }
+    if !saved.scan_complete {
+        return format!("{kind} · scan incomplete — rescan to check remaining assets");
+    }
+    let cash = saved.cash_sats();
+    let items = saved.item_count();
+    let mut held = Vec::new();
+    if cash > 0 {
+        held.push(format_bsv_sats(cash));
+    }
+    if items > 0 {
+        let noun = if items == 1 { "item" } else { "items" };
+        held.push(format!("{items} {noun}"));
+    }
+    if held.is_empty() {
+        format!("{kind} · nothing left to import")
+    } else {
+        format!("{kind} · {}", held.join(" · "))
+    }
+}
+
 /// Summary of one saved legacy import source for `ImportSourceView`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportedSourceView {
     pub id: String,
     pub kind: ImportSourceKind,
     pub label: String,
+    pub handle: Option<String>,
     pub cash_sats: u64,
     pub item_count: usize,
+    pub has_scan: bool,
     pub scan_complete: bool,
+    pub last_sweep_summary: Option<String>,
 }
 
 /// 1:1 port of `src/components/import/ImportSourceView.tsx`.
@@ -379,64 +413,145 @@ pub struct ImportedSourceView {
 pub fn ImportSourceView(
     source: ImportedSourceView,
     #[props(default)] busy: bool,
+    #[props(default)] confirming_remove: bool,
+    #[props(default)] removing: bool,
     #[props(default)] error: Option<String>,
     #[props(default)] sweep_txid: Option<String>,
     #[props(default)] on_sweep_coins: Option<EventHandler<()>>,
     #[props(default)] on_rescan: Option<EventHandler<()>>,
+    #[props(default)] on_remove: Option<EventHandler<()>>,
+    #[props(default)] on_confirm_remove: Option<EventHandler<()>>,
+    #[props(default)] on_cancel_remove: Option<EventHandler<()>>,
     on_open_items: EventHandler<()>,
     on_back: EventHandler<()>,
 ) -> Element {
+    let state_attr = if removing {
+        "removing"
+    } else if confirming_remove {
+        "confirmingRemove"
+    } else if busy {
+        "scanning"
+    } else {
+        "viewing"
+    };
+    let subtitle = match source.handle.as_deref() {
+        Some(h) if !h.is_empty() => format!("{} · ${h}", source.kind.label()),
+        _ => source.kind.label().to_string(),
+    };
+    let coins_display = if source.cash_sats > 0 {
+        format!("{} ({} sats)", format_bsv_sats(source.cash_sats), source.cash_sats)
+    } else {
+        "0 sats".to_string()
+    };
     rsx! {
         div {
             class: "nav-child-panel import-source-view",
             "data-aeon-scope": "import-source",
-            "data-aeon-state": "viewing",
+            "data-aeon-state": "{state_attr}",
             header { class: "import-source-head", "data-aeon-part": "head",
                 ImportSourceIcon { kind: source.kind, size: "lg".to_string() }
                 div {
                     h3 { "{source.label}" }
-                    p { class: "settings-row-desc", "{source.kind.label()}" }
+                    p { class: "settings-row-desc", "{subtitle}" }
                 }
             }
             dl { class: "wallet-details",
                 div { class: "wallet-detail",
-                    span { "Coins" }
-                    span { class: "wallet-detail-value mono", "{source.cash_sats} sats" }
+                    span { "BSV" }
+                    span { class: "wallet-detail-value mono", "{coins_display}" }
                 }
                 div { class: "wallet-detail",
                     span { "Items" }
                     span { class: "wallet-detail-value", "{source.item_count}" }
                 }
             }
-            div { class: "actions",
-                button::Root {
-                    variant: button::ButtonVariant::Solid,
-                    class: "btn btn-primary",
-                    disabled: busy || source.cash_sats == 0,
-                    onclick: move |_| { if let Some(cb) = on_sweep_coins { cb.call(()); } },
-                    button::Label { if busy { "Sweeping..." } else { "Import coins" } }
+            if confirming_remove || removing {
+                div { class: "status-banner", "data-tone": "danger", "data-aeon-part": "remove-confirm",
+                    strong { "Remove {source.label}?" }
+                    p { class: "settings-row-desc",
+                        "The keys are deleted from this device. Anything not imported stays on chain, reachable only with your own copy of these keys."
+                    }
+                    div { class: "actions",
+                        button::Root {
+                            variant: button::ButtonVariant::Solid,
+                            class: "btn btn-danger",
+                            disabled: removing,
+                            onclick: move |_| { if let Some(cb) = on_confirm_remove { cb.call(()); } },
+                            button::Label { if removing { "Removing…" } else { "Remove" } }
+                        }
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            disabled: removing,
+                            onclick: move |_| { if let Some(cb) = on_cancel_remove { cb.call(()); } },
+                            button::Label { "Keep" }
+                        }
+                    }
                 }
-                if let Some(cb) = on_rescan {
+            }
+            if let Some(ref err) = error {
+                p { class: "error", role: "alert", "{err}" }
+            }
+            if let Some(ref summary) = source.last_sweep_summary {
+                p { class: "settings-row-desc", "data-aeon-part": "last-sweep", "{summary}" }
+            } else if let Some(ref txid) = sweep_txid {
+                p { class: "settings-row-desc mono", "data-aeon-part": "last-sweep", "Last sweep tx: {txid}" }
+            }
+            if !busy && !confirming_remove && !removing && source.has_scan && source.cash_sats == 0 && source.item_count == 0 {
+                p { class: "settings-hint", "data-aeon-part": "empty",
+                    if source.scan_complete {
+                        "No compatible assets found in the last scan. Rescan if coins or items arrived since."
+                    } else {
+                        "The scan is incomplete. Rescan to check your remaining assets; an unfinished scan does not mean the old wallet is empty."
+                    }
+                }
+            }
+            if !confirming_remove && !removing {
+                div { class: "actions", "data-aeon-part": "actions",
+                    if source.cash_sats > 0 {
+                        button::Root {
+                            variant: button::ButtonVariant::Solid,
+                            class: "btn btn-primary",
+                            disabled: busy,
+                            onclick: move |_| { if let Some(cb) = on_sweep_coins { cb.call(()); } },
+                            button::Label { if busy { "Sweeping…" } else { "Import coins" } }
+                        }
+                    }
+                    if source.item_count > 0 {
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            disabled: busy,
+                            onclick: move |_| on_open_items.call(()),
+                            button::Label { "Choose items" }
+                        }
+                    }
+                    if let Some(cb) = on_rescan {
+                        button::Root {
+                            variant: if source.cash_sats > 0 { button::ButtonVariant::Ghost } else { button::ButtonVariant::Solid },
+                            class: if source.cash_sats > 0 { "btn btn-ghost" } else { "btn btn-primary" },
+                            disabled: busy,
+                            onclick: move |_| cb.call(()),
+                            button::Label { if busy { "Scanning…" } else if source.has_scan { "Rescan" } else { "Scan" } }
+                        }
+                    }
                     button::Root {
                         variant: button::ButtonVariant::Ghost,
                         class: "btn btn-ghost",
-                        disabled: busy,
-                        onclick: move |_| cb.call(()),
-                        button::Label { "Rescan" }
+                        onclick: move |_| on_back.call(()),
+                        button::Label { "Back" }
                     }
                 }
-                button::Root {
-                    variant: button::ButtonVariant::Ghost,
-                    class: "btn btn-ghost",
-                    disabled: source.item_count == 0,
-                    onclick: move |_| on_open_items.call(()),
-                    button::Label { "Browse items" }
-                }
-                button::Root {
-                    variant: button::ButtonVariant::Ghost,
-                    class: "btn btn-ghost",
-                    onclick: move |_| on_back.call(()),
-                    button::Label { "Back" }
+                if let Some(cb) = on_remove {
+                    div { class: "actions", "data-aeon-part": "danger",
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            disabled: busy,
+                            onclick: move |_| cb.call(()),
+                            button::Label { "Remove this wallet" }
+                        }
+                    }
                 }
             }
         }
@@ -447,9 +562,10 @@ pub fn ImportSourceView(
 #[component]
 pub fn ImportPanel() -> Element {
     let import_chart = use_aeon_machine::<LegacyImportMachine>();
+    let mut sources_rev = use_signal(|| 0u64);
+    let _ = *sources_rev.read();
     use_hook(move || {
         import_chart.send(LegacyImportEvent::Loaded);
-        import_chart.send(LegacyImportEvent::Add);
     });
     let services_for_intent = try_use_context::<Arc<AppServices>>();
     use_effect(move || {
@@ -589,9 +705,12 @@ pub fn ImportPanel() -> Element {
                 id: source_id.clone(),
                 kind: picked_kind.unwrap_or(ImportSourceKind::Phrase),
                 label: if source_id.is_empty() { "Imported wallet".to_string() } else { source_id.clone() },
+                handle: None,
                 cash_sats: 0,
                 item_count: 0,
+                has_scan: false,
                 scan_complete: false,
+                last_sweep_summary: None,
             });
         let items = stored.as_ref().map(|s| s.browser_items()).unwrap_or_default();
         let sweep_txid = stored.as_ref().and_then(|s| s.last_sweep_txid.clone());
@@ -605,12 +724,17 @@ pub fn ImportPanel() -> Element {
             };
         }
         let busy = matches!(sub, LegacyImportSourceState::Scanning | LegacyImportSourceState::Sweeping);
+        let confirming_remove = sub == LegacyImportSourceState::ConfirmingRemove;
+        let removing = sub == LegacyImportSourceState::Removing;
         let sid_rescan = source_id.clone();
         let sid_sweep = source_id.clone();
+        let sid_remove = source_id.clone();
         return rsx! {
             ImportSourceView {
                 source: src,
                 busy,
+                confirming_remove,
+                removing,
                 error: import_ctx.error.clone(),
                 sweep_txid,
                 on_rescan: {
@@ -627,7 +751,11 @@ pub fn ImportPanel() -> Element {
                         })
                         .await;
                         match res {
-                            Ok(Ok(_)) => import_chart.send(LegacyImportEvent::Scanned),
+                            Ok(Ok(_)) => {
+                                let next = *sources_rev.read() + 1;
+                                sources_rev.set(next);
+                                import_chart.send(LegacyImportEvent::Scanned);
+                            }
                             Ok(Err(error)) => import_chart.send(LegacyImportEvent::Fail {
                                 error,
                                 address_walk_available: false,
@@ -666,7 +794,11 @@ pub fn ImportPanel() -> Element {
                         })
                         .await;
                         match res {
-                            Ok(Ok(_)) => import_chart.send(LegacyImportEvent::Swept),
+                            Ok(Ok(_)) => {
+                                let next = *sources_rev.read() + 1;
+                                sources_rev.set(next);
+                                import_chart.send(LegacyImportEvent::Swept);
+                            }
                             Ok(Err(error)) => import_chart.send(LegacyImportEvent::Fail {
                                 error,
                                 address_walk_available: false,
@@ -678,86 +810,100 @@ pub fn ImportPanel() -> Element {
                         }
                     });
                 }},
+                on_remove: move |_| import_chart.send(LegacyImportEvent::Remove),
+                on_cancel_remove: move |_| import_chart.send(LegacyImportEvent::Back),
+                on_confirm_remove: {
+                    let svc_rm = services.clone();
+                    move |_| {
+                        let Some(svc) = svc_rm.clone() else { return; };
+                        let Some(summary) = svc.current_session_summary() else { return; };
+                        let scope = crate::legacy_import::AccountScope::from_summary(&summary);
+                        let sid = sid_remove.clone();
+                        import_chart.send(LegacyImportEvent::Confirm);
+                        match crate::legacy_import::remove_source_for_account(&svc, &scope, &sid) {
+                            Ok(_) => {
+                                let next = *sources_rev.read() + 1;
+                                sources_rev.set(next);
+                                import_chart.send(LegacyImportEvent::Removed);
+                            }
+                            Err(error) => import_chart.send(LegacyImportEvent::Fail {
+                                error,
+                                address_walk_available: false,
+                            }),
+                        }
+                    }
+                },
                 on_open_items: move |_| import_chart.send(LegacyImportEvent::Browse),
                 on_back: move |_| import_chart.send(LegacyImportEvent::Back),
             }
         };
     }
 
-    let saved_sources = services.as_ref().map(|s| crate::legacy_import::list_sources_for_active(s)).unwrap_or_default();
-    let readiness_diag = services.as_ref().and_then(|svc| {
-        let profile = svc.current_session_summary()?;
-        let snap = svc.read_snapshot();
-        Some(crate::support::collect_local_diagnostics(svc, &profile, &snap))
-    });
-    rsx! {
-        div { class: "nav-child-panel", "data-aeon-scope": "legacy-import", "data-aeon-state": "{state_attr}",
-            if let Some(ref diag) = readiness_diag {
-                SettingsSection { title: "Migration readiness".to_string(), part: Some("readiness".to_string()),
-                    dl { class: "wallet-details",
-                        div { class: "wallet-detail",
-                            span { "BRC-100 bridge" }
-                            span { class: "wallet-detail-value", if diag.bridge_online { "Online" } else { "Offline" } }
-                        }
-                        div { class: "wallet-detail",
-                            span { "Account holding (BRC-249)" }
-                            span { class: "wallet-detail-value", if diag.held_here { "Held here" } else { "On another device (read-only)" } }
-                        }
-                        div { class: "wallet-detail",
-                            span { "Pending BRC-100 prompts" }
-                            span { class: "wallet-detail-value", "{diag.pending_brc100.total_count()}" }
-                        }
-                        div { class: "wallet-detail",
-                            span { "Spendable / Pending change" }
-                            span { class: "wallet-detail-value mono", "{diag.spendable_sats} / {diag.pending_change_sats} sats" }
-                        }
-                        div { class: "wallet-detail",
-                            span { "Custody / BRC-39 History backup" }
-                            span { class: "wallet-detail-value",
-                                if diag.custody_backup_confirmed && diag.history_backup_confirmed {
-                                    "Both confirmed"
-                                } else if diag.custody_backup_confirmed {
-                                    "Custody ok · History backup needed"
-                                } else if diag.history_backup_confirmed {
-                                    "Custody backup needed · History ok"
-                                } else {
-                                    "Back up Custody & History after migrating"
-                                }
-                            }
-                        }
-                    }
+    if matches!(import_state, LegacyImportState::AwaitingImport(_)) {
+        let progress_msg = import_ctx
+            .progress
+            .clone()
+            .unwrap_or_else(|| "Waiting for your browser…".to_string());
+        return rsx! {
+            div { class: "nav-section-body settings-detail settings-scroll", "data-aeon-scope": "legacy-import", "data-aeon-state": "{state_attr}",
+                div { class: "status-banner", "data-tone": "info",
+                    strong { "Continue in your browser" }
                     p { class: "settings-row-desc",
-                        "Migrated 1Sat items verify full BRC-150 provenance before being marked proven. If a transfer arrived without remittance, use Settings → Recover from transaction with its 64-char txid."
+                        "Sign in, then choose Import wallet. Return here to review the scan before moving funds."
+                    }
+                    p { class: "settings-hint", role: "status", "{progress_msg}" }
+                    div { class: "actions",
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            onclick: move |_| { let _ = crate::platform::open_external_url(MIGRATE_LOGIN_URL); },
+                            button::Label { "Open sign-in again" }
+                        }
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            onclick: move |_| import_chart.send(LegacyImportEvent::Back),
+                            button::Label { "Back to imports" }
+                        }
                     }
                 }
             }
-            if !saved_sources.is_empty() {
+        };
+    }
+
+    let saved_sources = services.as_ref().map(|s| crate::legacy_import::list_sources_for_active(s)).unwrap_or_default();
+    let is_picking = matches!(import_state, LegacyImportState::Picking);
+    let show_saved_list = !is_picking && !saved_sources.is_empty();
+    let show_kind_picker = is_picking || saved_sources.is_empty();
+    rsx! {
+        div { class: "nav-section-body settings-detail settings-scroll", "data-aeon-scope": "legacy-import", "data-aeon-state": "{state_attr}",
+            if show_saved_list {
                 SettingsSection { title: "Imported wallets".to_string(), part: Some("sources".to_string()),
                     ul { class: "settings-list",
                         for saved in saved_sources {
                             {
                                 let sid = saved.id.clone();
                                 let kind = saved.kind;
-                                let label = saved.label.clone();
-                                let detail = if saved.scan_complete {
-                                    format!("{} sats · {} items", saved.cash_sats(), saved.item_utxos.len())
-                                } else {
-                                    "Ready to scan and sweep".to_string()
+                                let label = match saved.handle.as_deref() {
+                                    Some(h) if !h.is_empty() && !saved.label.contains(h) => format!("{} (${h})", saved.label),
+                                    _ => saved.label.clone(),
                                 };
+                                let detail = source_row_summary(&saved);
                                 rsx! {
-                                    li { key: "{sid}",
+                                    li { key: "{sid}", class: "settings-nav-item",
                                         button {
                                             r#type: "button",
-                                            class: "settings-row",
+                                            class: "settings-nav-row",
+                                            "data-aeon-scope": "listRow",
+                                            "data-aeon-part": "root",
                                             onclick: move |_| {
-                                                import_chart.send(LegacyImportEvent::Back);
                                                 import_chart.send(LegacyImportEvent::Open { source_id: sid.clone() });
                                             },
-                                            ImportSourceIcon { kind }
-                                            div { class: "settings-row-copy",
-                                                strong { "{label}" }
-                                                span { class: "settings-row-desc", "{detail}" }
+                                            span { "aria-hidden": "true", "data-aeon-scope": "listRow", "data-aeon-part": "leading",
+                                                ImportSourceIcon { kind }
                                             }
+                                            aeon_ui::list_row::Label { "{label}" }
+                                            aeon_ui::list_row::Description { "{detail}" }
                                         }
                                     }
                                 }
@@ -765,40 +911,79 @@ pub fn ImportPanel() -> Element {
                         }
                     }
                 }
+                div { class: "actions",
+                    button::Root {
+                        variant: button::ButtonVariant::Ghost,
+                        class: "btn btn-ghost",
+                        onclick: move |_| import_chart.send(LegacyImportEvent::Add),
+                        button::Label { "Add another wallet" }
+                    }
+                }
             }
-            SettingsSection { title: "From a wallet".to_string(), part: Some("kinds".to_string()),
-                ul { class: "settings-list",
-                    for kind in [ImportSourceKind::HandCash, ImportSourceKind::Twetch, ImportSourceKind::Yours] {
-                        li { key: "{kind.as_str()}",
-                            button {
-                                r#type: "button",
-                                class: "settings-row",
-                                onclick: move |_| import_chart.send(LegacyImportEvent::Pick { kind: kind.as_str().to_string() }),
-                                ImportSourceIcon { kind }
-                                div { class: "settings-row-copy",
-                                    strong { "{kind.label()}" }
-                                    span { class: "settings-row-desc", "{kind.hint()}" }
+            if show_kind_picker {
+                SettingsSection { title: "From a wallet".to_string(), part: Some("kinds".to_string()),
+                    ul { class: "settings-list",
+                        for kind in [ImportSourceKind::HandCash, ImportSourceKind::Twetch, ImportSourceKind::Yours] {
+                            li { key: "{kind.as_str()}", class: "settings-nav-item",
+                                button {
+                                    r#type: "button",
+                                    class: "settings-nav-row",
+                                    "data-aeon-scope": "listRow",
+                                    "data-aeon-part": "root",
+                                    onclick: move |_| import_chart.send(LegacyImportEvent::Pick { kind: kind.as_str().to_string() }),
+                                    span { "aria-hidden": "true", "data-aeon-scope": "listRow", "data-aeon-part": "leading",
+                                        ImportSourceIcon { kind }
+                                    }
+                                    aeon_ui::list_row::Label { "{kind.label()}" }
+                                    aeon_ui::list_row::Description { "{kind.hint()}" }
                                 }
                             }
                         }
                     }
                 }
-            }
-            SettingsSection { title: "From a phrase or key".to_string(), part: Some("kinds".to_string()),
-                ul { class: "settings-list",
-                    for kind in [ImportSourceKind::Phrase, ImportSourceKind::Wif] {
-                        li { key: "{kind.as_str()}",
-                            button {
-                                r#type: "button",
-                                class: "settings-row",
-                                onclick: move |_| import_chart.send(LegacyImportEvent::Pick { kind: kind.as_str().to_string() }),
-                                ImportSourceIcon { kind }
-                                div { class: "settings-row-copy",
-                                    strong { "{kind.label()}" }
-                                    span { class: "settings-row-desc", "{kind.hint()}" }
+                SettingsSection { title: "From a phrase or key".to_string(), part: Some("kinds".to_string()),
+                    ul { class: "settings-list",
+                        for kind in [ImportSourceKind::Phrase, ImportSourceKind::Wif] {
+                            li { key: "{kind.as_str()}", class: "settings-nav-item",
+                                button {
+                                    r#type: "button",
+                                    class: "settings-nav-row",
+                                    "data-aeon-scope": "listRow",
+                                    "data-aeon-part": "root",
+                                    onclick: move |_| import_chart.send(LegacyImportEvent::Pick { kind: kind.as_str().to_string() }),
+                                    span { "aria-hidden": "true", "data-aeon-scope": "listRow", "data-aeon-part": "leading",
+                                        ImportSourceIcon { kind }
+                                    }
+                                    aeon_ui::list_row::Label { "{kind.label()}" }
+                                    aeon_ui::list_row::Description { "{kind.hint()}" }
                                 }
                             }
                         }
+                    }
+                }
+                if is_picking {
+                    div { class: "actions",
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            onclick: move |_| import_chart.send(LegacyImportEvent::Back),
+                            button::Label { "Back" }
+                        }
+                    }
+                }
+            }
+            if crate::platform::IS_DESKTOP {
+                div { class: "actions",
+                    button::Root {
+                        variant: button::ButtonVariant::Solid,
+                        class: "btn btn-primary",
+                        onclick: move |_| {
+                            import_chart.send(LegacyImportEvent::SignIn { now_ms: crate::state::now_ms().max(0) as u64 });
+                            if let Err(error) = crate::platform::open_external_url(MIGRATE_LOGIN_URL) {
+                                import_chart.send(LegacyImportEvent::Fail { error, address_walk_available: false });
+                            }
+                        },
+                        button::Label { "Sign in to your old HandCash wallet" }
                     }
                 }
             }

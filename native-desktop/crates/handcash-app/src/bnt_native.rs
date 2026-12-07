@@ -194,7 +194,7 @@ pub fn bnt_row_custom_instructions(
     obj.to_string()
 }
 
-fn bnt_utxo_derivation_json(
+pub(crate) fn bnt_utxo_derivation_json(
     asset_id: Option<&str>,
     fields: &BntDeployFields,
     form: &str,
@@ -387,45 +387,45 @@ pub struct BntIssued {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StoredBntDeploy {
-    asset_id: String,
-    txid: String,
-    vout: u32,
-    fields: BntDeployFields,
-    supply: u64,
-    created_at_ms: i64,
+pub(crate) struct StoredBntDeploy {
+    pub asset_id: String,
+    pub txid: String,
+    pub vout: u32,
+    pub fields: BntDeployFields,
+    pub supply: u64,
+    pub created_at_ms: i64,
     #[serde(default)]
-    countersigned: bool,
+    pub countersigned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    phase: Option<String>,
+    pub phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    release_custody: Option<String>,
+    pub release_custody: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StoredBntRow {
-    outpoint: String,
-    txid: String,
-    vout: u32,
-    asset_id: String,
-    basket: String,
-    form: String,
-    amount: u64,
-    authority: bool,
+pub(crate) struct StoredBntRow {
+    pub outpoint: String,
+    pub txid: String,
+    pub vout: u32,
+    pub asset_id: String,
+    pub basket: String,
+    pub form: String,
+    pub amount: u64,
+    pub authority: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    issued: Option<BntIssued>,
-    locking_script_hex: String,
-    derivation_prefix: String,
-    derivation_suffix: String,
-    spent: bool,
+    pub issued: Option<BntIssued>,
+    pub locking_script_hex: String,
+    pub derivation_prefix: String,
+    pub derivation_suffix: String,
+    pub spent: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct BntLedger {
-    deploys: Vec<StoredBntDeploy>,
-    rows: Vec<StoredBntRow>,
+pub(crate) struct BntLedger {
+    pub deploys: Vec<StoredBntDeploy>,
+    pub rows: Vec<StoredBntRow>,
 }
 
 fn is_compressed_pubkey_hex(s: &str) -> bool {
@@ -1219,7 +1219,7 @@ fn ledger_key(summary: &SessionSummary) -> String {
     )
 }
 
-fn load_ledger(services: &AppServices, summary: &SessionSummary) -> BntLedger {
+pub(crate) fn load_ledger(services: &AppServices, summary: &SessionSummary) -> BntLedger {
     services
         .durable
         .get(&ledger_key(summary))
@@ -1227,20 +1227,20 @@ fn load_ledger(services: &AppServices, summary: &SessionSummary) -> BntLedger {
         .unwrap_or_default()
 }
 
-fn save_ledger(services: &AppServices, summary: &SessionSummary, ledger: &BntLedger) {
+pub(crate) fn save_ledger(services: &AppServices, summary: &SessionSummary, ledger: &BntLedger) {
     if let Ok(raw) = serde_json::to_string(ledger) {
         let _ = services.durable.set(&ledger_key(summary), &raw, false);
     }
 }
 
-fn fresh_derivation(seed: &str) -> (String, String) {
+pub(crate) fn fresh_derivation(seed: &str) -> (String, String) {
     let h = sha256(format!("{seed}:{}", now_ms()).as_bytes());
     let prefix = BASE64.encode(&h[..16]);
     let suffix = BASE64.encode(&h[16..32]);
     (prefix, suffix)
 }
 
-fn derive_holder_pub(
+pub(crate) fn derive_holder_pub(
     deriver: &KeyDeriver,
     mode: BntMode,
     prefix: &str,
@@ -1258,6 +1258,23 @@ fn derive_holder_pub(
     deriver
         .derive_public_key((2, proto), &key_id, cp, for_self)
         .map_err(|e| BntRefusal::new("invalid-build", format!("Key derivation failed: {e}")))
+}
+
+pub(crate) fn derive_holder_privkey(
+    deriver: &KeyDeriver,
+    mode: BntMode,
+    prefix: &str,
+    suffix: &str,
+) -> Result<handcash_primitives::keys::SecretKeyBytes, BntRefusal> {
+    let proto = if mode == BntMode::Open {
+        "bnt holder"
+    } else {
+        "ipt holder"
+    };
+    let key_id = format!("{prefix} {suffix}");
+    deriver
+        .derive_private_key((2, proto), &key_id, Counterparty::SelfParty)
+        .map_err(|e| BntRefusal::new("invalid-build", format!("Holder private key derivation failed: {e}")))
 }
 
 // ── Preflight checks (run BEFORE consent prompt) ───────────────────────────

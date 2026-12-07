@@ -234,16 +234,17 @@ pub fn HandCashApp() -> Element {
 
     let svc_sync = Arc::clone(&services);
     let svc_lock = Arc::clone(&services);
-    let scoped_sheets: &str = &SCOPED_SHEETS;
 
     rsx! {
         HandCashThemeProvider {
             mode: resolved.mode,
-            link {
-                rel: "stylesheet",
-                href: "https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700&family=Syncopate:wght@700&display=swap",
+            if !cfg!(feature = "desktop") {
+                link {
+                    rel: "stylesheet",
+                    href: "https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700&family=Syncopate:wght@700&display=swap",
+                }
+                style { "{SCOPED_SHEETS.as_str()}" }
             }
-            style { "{scoped_sheets}" }
             style { "{theme_override_css}" }
 
             // Stands in for `<html>`, which Dioxus Native cannot tag (see `css_scope`).

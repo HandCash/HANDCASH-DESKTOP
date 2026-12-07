@@ -3,7 +3,7 @@
 
 use rusqlite::Connection;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 /// Apply high-concurrency WAL pragmas for a writer connection.
 pub fn configure_writer(conn: &Connection) -> rusqlite::Result<()> {
@@ -190,6 +190,24 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             nonce INTEGER NOT NULL,
             verified_at_ms INTEGER NOT NULL
         );
+
+        -- BRC-264 / BRC-265 durable spending key lifecycle & hygiene registry.
+        CREATE TABLE IF NOT EXISTS spending_keys (
+            pub_key_hash TEXT PRIMARY KEY NOT NULL,
+            lifecycle_state TEXT NOT NULL,
+            hygiene_tier TEXT NOT NULL,
+            provenance TEXT NOT NULL,
+            role TEXT,
+            derivation_index INTEGER,
+            privacy_context TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            retired_at_ms INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_spending_keys_role_idx
+            ON spending_keys (role, derivation_index DESC) WHERE derivation_index IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_spending_keys_state
+            ON spending_keys (lifecycle_state, hygiene_tier);
         ",
     )?;
     conn.execute(

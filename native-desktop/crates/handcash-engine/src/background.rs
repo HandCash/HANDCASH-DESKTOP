@@ -10,9 +10,12 @@
 //! Every step yields immediately when Lane 0 (`Spend`) is active and terminates
 //! immediately when the account switches or locks.
 
+use crate::bills::BillPolicy;
+use crate::inbox_sweep::run_inbox_sweep_with_context;
 use crate::layers::HoldingFreshness;
 use crate::projector::{DirtySlices, ViewProjector};
 use crate::scheduler::WorkScheduler;
+use crate::send::DEFAULT_SAT_PER_KB;
 use handcash_bitcoin::beef::Beef;
 use handcash_bitcoin::brc150::{
     required_lineage_txids, verify_lineage, Brc150Verdict, DEFAULT_MAX_HOPS,
@@ -20,6 +23,7 @@ use handcash_bitcoin::brc150::{
 use handcash_bitcoin::bump::Bump;
 use handcash_bitcoin::header::BlockHeader;
 use handcash_net::{BroadcastVerdict, Broadcaster, ChainFetcher, HeaderFetcher, TxSourceKind};
+use handcash_primitives::keys::{KeyDeriver, UnexposedBillRoot};
 use handcash_storage::{AccountStore, BlockHeaderRow};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -30,6 +34,7 @@ use tokio::sync::watch;
 
 const PROOF_POLL_SECS: u64 = 20;
 const BRC150_IDLE_SECS: u64 = 30;
+const INBOX_SWEEP_IDLE_SECS: u64 = 25;
 const DELTA_SEAL_SECS: u64 = 45;
 const MAX_BRC150_FETCH_HOPS_PER_ITEM: usize = 32;
 const MAX_LOCAL_CLOSURE_TXS: usize = 1024;
@@ -91,6 +96,7 @@ pub struct BackgroundContext {
     pub generation: u64,
     pub store: Arc<AccountStore>,
     pub holding: Arc<Mutex<HoldingFreshness>>,
+    pub active_keys: Arc<Mutex<Option<(KeyDeriver, UnexposedBillRoot)>>>,
     pub scheduler: WorkScheduler,
     pub fetcher: ChainFetcher,
     pub headers: HeaderFetcher,
@@ -128,11 +134,13 @@ pub fn spawn_background_runtime(
     handle.spawn(async move {
         let mut proof_tick = tokio::time::interval(Duration::from_secs(PROOF_POLL_SECS));
         let mut brc150_tick = tokio::time::interval(Duration::from_secs(BRC150_IDLE_SECS));
+        let mut sweep_tick = tokio::time::interval(Duration::from_secs(INBOX_SWEEP_IDLE_SECS));
         let mut seal_tick = tokio::time::interval(Duration::from_secs(DELTA_SEAL_SECS));
 
         // Skip immediate burst on boot so unlock/paint gets full priority.
         proof_tick.reset();
         brc150_tick.reset();
+        sweep_tick.reset();
         seal_tick.reset();
         let _ = &suspension_gaps;
 
@@ -168,6 +176,35 @@ pub fn spawn_background_runtime(
                     let proven = run_brc150_pass(&ctx, 2).await;
                     if proven > 0 {
                         items_proven.fetch_add(proven, Ordering::AcqRel);
+                    }
+                }
+                _ = sweep_tick.tick() => {
+                    if *cancel_rx.borrow() || ctx.scheduler.is_spend_active() {
+                        continue;
+                    }
+                    let keys = ctx
+                        .active_keys
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some((deriver, bill_root)) = keys {
+                        let policy = BillPolicy::default();
+                        let _ = run_inbox_sweep_with_context(
+                            &ctx.account_id,
+                            ctx.generation,
+                            &ctx.store,
+                            &ctx.holding,
+                            &ctx.scheduler,
+                            &ctx.fetcher,
+                            &ctx.broadcaster,
+                            &ctx.projector,
+                            &deriver,
+                            &bill_root,
+                            &policy,
+                            DEFAULT_SAT_PER_KB,
+                            true,
+                        )
+                        .await;
                     }
                 }
                 _ = seal_tick.tick() => {
@@ -880,6 +917,7 @@ mod tests {
             generation: 1,
             store,
             holding: Arc::new(Mutex::new(HoldingFreshness::default())),
+            active_keys: Arc::new(Mutex::new(None)),
             scheduler: WorkScheduler::new(),
             fetcher,
             headers,

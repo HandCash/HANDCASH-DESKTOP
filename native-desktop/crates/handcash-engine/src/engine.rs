@@ -9,6 +9,10 @@ use crate::background::{
     spawn_background_runtime, verify_brc150_with_hydration, verify_brc150_with_hydration_and_beef,
     BackgroundContext, BackgroundHandle, BackgroundStats, Lane2SyncSummary,
 };
+use crate::bills::{
+    classify_utxo_hygiene, extract_p2pkh_hash, issue_denominated_receive_template, BillPolicy,
+    DenominatedReceiveTemplate, DenominationInventory,
+};
 use crate::contract::{
     AuthenticatedSession, PermissionGrant, RequestGuard, RequestRejection, ScopedRequest,
 };
@@ -22,6 +26,7 @@ use handcash_bitcoin::brc150::Brc150Verdict;
 use handcash_net::{Broadcaster, ChainFetcher, HeaderFetcher, TxSourceKind};
 use handcash_primitives::brc39::{decrypt_brc39, encrypt_brc39};
 use handcash_primitives::encoding::{encode_hex, sha256};
+use handcash_primitives::keys::{KeyDeriver, UnexposedBillRoot};
 use handcash_storage::{
     import_brc38_json, AccountStore, ActivityPage, BalanceBreakdown, Brc38ImportStats,
     FactSegment, ItemCardPage, StorageError,
@@ -107,6 +112,7 @@ pub(crate) struct ActiveRuntime {
     pub(crate) generation: u64,
     pub(crate) store: Arc<AccountStore>,
     pub(crate) holding: Arc<Mutex<HoldingFreshness>>,
+    pub(crate) active_keys: Arc<Mutex<Option<(KeyDeriver, UnexposedBillRoot)>>>,
     #[allow(dead_code)]
     pub(crate) background: BackgroundHandle,
 }
@@ -162,6 +168,25 @@ impl WalletEngine {
 
     pub fn runtime_handle(&self) -> &tokio::runtime::Handle {
         self.rt.handle()
+    }
+
+    /// Safely block on a future using this engine's Tokio runtime, even when called
+    /// from a thread already inside another Tokio runtime (such as `dioxus-desktop`).
+    pub fn block_on<F>(&self, fut: F) -> F::Output
+    where
+        F: std::future::Future + Send,
+        F::Output: Send,
+    {
+        let rt = self.rt.handle();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|s| {
+                s.spawn(move || rt.block_on(fut))
+                    .join()
+                    .expect("WalletEngine::block_on scoped thread panicked")
+            })
+        } else {
+            rt.block_on(fut)
+        }
     }
 
     pub fn scheduler(&self) -> &WorkScheduler {
@@ -222,12 +247,14 @@ impl WalletEngine {
         let mut holding_val = HoldingFreshness::default();
         holding_val.record_gap(FreshnessGap::AccountSwitch);
         let holding = Arc::new(Mutex::new(holding_val));
+        let active_keys = Arc::new(Mutex::new(None));
 
         let bg_ctx = BackgroundContext {
             account_id: trimmed.to_string(),
             generation,
             store: Arc::clone(&store),
             holding: Arc::clone(&holding),
+            active_keys: Arc::clone(&active_keys),
             scheduler: self.scheduler.clone(),
             fetcher: self.fetcher.clone(),
             headers: self.headers.clone(),
@@ -244,6 +271,7 @@ impl WalletEngine {
                 generation,
                 store,
                 holding,
+                active_keys,
                 background,
             });
         }
@@ -256,6 +284,261 @@ impl WalletEngine {
             generation,
             balance,
         })
+    }
+
+    /// Attach the active account's `KeyDeriver` and BRC-264/265 `UnexposedBillRoot`
+    /// so outbound spends use `R_unexposed / change_bills` and background Lane 3
+    /// automatically sweeps eligible `TIER_1` BRC-29 inbox UTXOs into `vault_bills`.
+    pub fn set_active_keys(
+        &self,
+        account_id: &str,
+        generation: u64,
+        deriver: KeyDeriver,
+        bill_root: UnexposedBillRoot,
+    ) -> Result<(), EngineError> {
+        let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let active = guard.as_ref().ok_or(EngineError::NoActiveAccount)?;
+        if active.account_id != account_id {
+            return Err(EngineError::WrongAccount);
+        }
+        if active.generation != generation {
+            return Err(EngineError::StaleGeneration {
+                expected: active.generation,
+                got: generation,
+            });
+        }
+        *active.active_keys.lock().unwrap_or_else(|e| e.into_inner()) = Some((deriver, bill_root));
+        Ok(())
+    }
+
+    /// Retrieve a clone of the active account's `UnexposedBillRoot` if registered.
+    pub fn active_bill_root(&self, account_id: &str, generation: u64) -> Option<UnexposedBillRoot> {
+        let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let active = guard.as_ref()?;
+        if active.account_id != account_id || active.generation != generation {
+            return None;
+        }
+        let out = active
+            .active_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, r)| r.clone());
+        out
+    }
+
+    /// Generate a BRC-265 §3 hash-only denominated receive template for the active account.
+    pub fn issue_denominated_receive_template(
+        &self,
+        account_id: &str,
+        generation: u64,
+        amount_sats: u64,
+        policy: Option<&BillPolicy>,
+    ) -> Result<DenominatedReceiveTemplate, EngineError> {
+        let (store, deriver, bill_root) = {
+            let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard.as_ref().ok_or(EngineError::NoActiveAccount)?;
+            if active.account_id != account_id {
+                return Err(EngineError::WrongAccount);
+            }
+            if active.generation != generation {
+                return Err(EngineError::StaleGeneration {
+                    expected: active.generation,
+                    got: generation,
+                });
+            }
+            let keys = active
+                .active_keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .ok_or_else(|| EngineError::InvalidParam("active bill root not initialized".into()))?;
+            (Arc::clone(&active.store), keys.0, keys.1)
+        };
+        let utxos = store.list_spendable_funding_utxos_with_scripts()?;
+        let key_map: HashMap<String, handcash_storage::SpendingKeyRecord> = store
+            .list_spending_keys()?
+            .into_iter()
+            .map(|r| (r.pub_key_hash.clone(), r))
+            .collect();
+        let id_hex = deriver.root_key().public_key_hex().ok();
+        let classified: Vec<(&handcash_storage::UtxoRecord, crate::bills::UtxoHygiene)> = utxos
+            .iter()
+            .map(|(u, s, _)| {
+                let pkh = s.as_deref().and_then(extract_p2pkh_hash).map(|h| encode_hex(&h));
+                let kr = pkh.as_deref().and_then(|k| key_map.get(k));
+                (u, classify_utxo_hygiene(u, s.as_deref(), kr, id_hex.as_deref()))
+            })
+            .collect();
+        let inventory = DenominationInventory::from_utxos(classified.iter().map(|(u, h)| (*u, h)));
+        let default_policy = BillPolicy::default();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        issue_denominated_receive_template(
+            &bill_root,
+            &store,
+            amount_sats,
+            &inventory,
+            policy.unwrap_or(&default_policy),
+            now,
+        )
+    }
+
+    /// Record incoming funding to a `pubKeyHash` in `spending_keys` (BRC-264 §1 & §4.3).
+    pub fn record_incoming_key_funding(
+        &self,
+        account_id: &str,
+        generation: u64,
+        pub_key_hash: &str,
+        hygiene_tier: &str,
+        provenance: &str,
+        role: Option<&str>,
+        privacy_context: Option<&str>,
+    ) -> Result<String, EngineError> {
+        let store = {
+            let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard.as_ref().ok_or(EngineError::NoActiveAccount)?;
+            if active.account_id != account_id {
+                return Err(EngineError::WrongAccount);
+            }
+            if active.generation != generation {
+                return Err(EngineError::StaleGeneration {
+                    expected: active.generation,
+                    got: generation,
+                });
+            }
+            Arc::clone(&active.store)
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        Ok(store.record_incoming_key_funding(
+            pub_key_hash,
+            hygiene_tier,
+            provenance,
+            role,
+            privacy_context,
+            now,
+        )?)
+    }
+
+    /// Quarantine an output (e.g. `EXPOSED_DUST` on a retired key).
+    pub fn quarantine_utxo(
+        &self,
+        account_id: &str,
+        generation: u64,
+        outpoint: &str,
+    ) -> Result<(), EngineError> {
+        let store = {
+            let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard.as_ref().ok_or(EngineError::NoActiveAccount)?;
+            if active.account_id != account_id {
+                return Err(EngineError::WrongAccount);
+            }
+            if active.generation != generation {
+                return Err(EngineError::StaleGeneration {
+                    expected: active.generation,
+                    got: generation,
+                });
+            }
+            Arc::clone(&active.store)
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        Ok(store.quarantine_utxo(outpoint, now)?)
+    }
+
+    /// Look up a spending key lifecycle record for the active account.
+    pub fn get_spending_key(
+        &self,
+        account_id: &str,
+        generation: u64,
+        pub_key_hash: &str,
+    ) -> Result<Option<handcash_storage::SpendingKeyRecord>, EngineError> {
+        let store = {
+            let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard.as_ref().ok_or(EngineError::NoActiveAccount)?;
+            if active.account_id != account_id {
+                return Err(EngineError::WrongAccount);
+            }
+            if active.generation != generation {
+                return Err(EngineError::StaleGeneration {
+                    expected: active.generation,
+                    got: generation,
+                });
+            }
+            Arc::clone(&active.store)
+        };
+        Ok(store.get_spending_key(pub_key_hash)?)
+    }
+
+    /// List all tracked spending key lifecycle records for the active account.
+    pub fn list_spending_keys(
+        &self,
+        account_id: &str,
+        generation: u64,
+    ) -> Result<Vec<handcash_storage::SpendingKeyRecord>, EngineError> {
+        let store = {
+            let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard.as_ref().ok_or(EngineError::NoActiveAccount)?;
+            if active.account_id != account_id {
+                return Err(EngineError::WrongAccount);
+            }
+            if active.generation != generation {
+                return Err(EngineError::StaleGeneration {
+                    expected: active.generation,
+                    got: generation,
+                });
+            }
+            Arc::clone(&active.store)
+        };
+        Ok(store.list_spending_keys()?)
+    }
+
+    /// Fire-and-forget post-receipt BRC-29 inbox sweep on the engine's Tokio runtime.
+    /// Yields immediately if a user spend is active or keys are not yet attached.
+    pub fn spawn_inbox_sweep_if_ready(self: &Arc<Self>, account_id: String, generation: u64) {
+        let engine = Arc::clone(self);
+        self.rt.spawn(async move {
+            if engine.scheduler.is_spend_active() {
+                return;
+            }
+            let keys = {
+                let guard = engine.active.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(active) = guard.as_ref() else {
+                    return;
+                };
+                if active.account_id != account_id || active.generation != generation {
+                    return;
+                }
+                let cloned = active
+                    .active_keys
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                cloned
+            };
+            let Some((deriver, bill_root)) = keys else {
+                return;
+            };
+            let policy = BillPolicy::default();
+            let _ = engine
+                .run_inbox_sweep_pass(
+                    &account_id,
+                    generation,
+                    &deriver,
+                    &bill_root,
+                    &policy,
+                    crate::send::DEFAULT_SAT_PER_KB,
+                    true,
+                )
+                .await;
+        });
     }
 
     /// Lock / deactivate the current account runtime and cancel all background tasks.
@@ -285,6 +568,7 @@ impl WalletEngine {
             generation: rt.generation,
             store: Arc::clone(&rt.store),
             holding: Arc::clone(&rt.holding),
+            active_keys: Arc::clone(&rt.active_keys),
             scheduler: self.scheduler.clone(),
             fetcher: self.fetcher.clone(),
             headers: self.headers.clone(),
@@ -893,6 +1177,84 @@ impl WalletEngine {
         Ok(run_brc150_pass(&ctx, max_items.clamp(1, 10)).await)
     }
 
+    /// True when the active account's SQLite WAL store has any active (spendable / reserved /
+    /// unconfirmed_change) UTXOs in any basket, including 0-sat token/item outputs.
+    pub fn has_active_outputs(&self, account_id: &str, generation: u64) -> Result<bool, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        Ok(store.has_active_outputs()?)
+    }
+
+    /// Stop the background runtime (header/outbox broadcast/proof/sweep workers) immediately
+    /// when an account is displaced (`LocalHolding::Elsewhere`). Returns true if an active
+    /// runtime for `account_id` was stopped.
+    pub fn stop_background_for_account(&self, account_id: &str) -> bool {
+        let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rt) = guard.as_ref() {
+            if rt.account_id == account_id {
+                rt.background.stop();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn store_for_account_if_exists(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<Arc<AccountStore>>, EngineError> {
+        {
+            let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rt) = guard.as_ref() {
+                if rt.account_id == account_id {
+                    return Ok(Some(Arc::clone(&rt.store)));
+                }
+            }
+        }
+        let trimmed = account_id.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 {
+            return Ok(None);
+        }
+        let db_path = self.db_path_for_account(trimmed);
+        if !db_path.is_file() {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(AccountStore::open(&db_path, 3)?)))
+    }
+
+    /// List unbroadcast transaction IDs (`draft` / `signed` / `queued`) for an account.
+    pub fn list_unbroadcast_txids(&self, account_id: &str) -> Result<Vec<String>, EngineError> {
+        let Some(store) = self.store_for_account_if_exists(account_id)? else {
+            return Ok(Vec::new());
+        };
+        Ok(store.list_unbroadcast_txids()?)
+    }
+
+    /// Void all unbroadcast transactions for an account (`abandoned`, fail outbox rows, clear
+    /// pending proof requests) so a displaced install never broadcasts them.
+    pub fn void_unbroadcast_transactions(
+        &self,
+        account_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>, EngineError> {
+        let Some(store) = self.store_for_account_if_exists(account_id)? else {
+            return Ok(Vec::new());
+        };
+        Ok(store.void_unbroadcast_transactions(now_ms)?)
+    }
+
+    /// Export a BRC-38 delta of `(since_ms, until_ms]` excluding unbroadcast/voided txs.
+    pub fn export_brc38_delta_json(
+        &self,
+        account_id: &str,
+        since_ms: i64,
+        until_ms: i64,
+    ) -> Result<Option<String>, EngineError> {
+        let Some(store) = self.store_for_account_if_exists(account_id)? else {
+            return Ok(None);
+        };
+        Ok(handcash_storage::export_brc38_delta_json(&store, since_ms, until_ms)?)
+    }
+
     /// True when the active account's SQLite WAL store has any persisted wallet rows
     /// (including spent UTXOs or historical transactions).
     pub fn has_wallet_state(&self, account_id: &str, generation: u64) -> Result<bool, EngineError> {
@@ -1293,6 +1655,72 @@ mod tests {
         assert!(engine.holding_needs_check_for("acct-b", a2.generation));
         engine.record_holding_checked_for("acct-a", a1.generation, 2_000);
         assert!(engine.holding_needs_check_for("acct-b", a2.generation));
+
+        engine.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_background_and_action_reservation_prevent_double_reserve() {
+        let dir = std::env::temp_dir().join(format!("hc-engine-custody-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = WalletEngine::open(&dir, true).unwrap();
+        let a1 = engine.activate_account("test:acct-res").unwrap();
+        let sk = handcash_primitives::keys::SecretKeyBytes::random();
+        let deriver = KeyDeriver::new(sk);
+        let pk = handcash_primitives::encoding::decode_hex(&deriver.root_key().public_key_hex().unwrap()).unwrap();
+        let script = handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey(&pk);
+        let tx = handcash_bitcoin::tx::Transaction {
+            version: 1,
+            inputs: vec![handcash_bitcoin::tx::TxInput {
+                prev_txid: "00".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01, 0x01],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![handcash_bitcoin::tx::TxOutput {
+                satoshis: 50_000,
+                locking_script: script.clone(),
+            }],
+            lock_time: 0,
+        };
+        let raw_b64 = BASE64.encode(tx.to_bytes().unwrap());
+        let txid = tx.txid_hex().unwrap();
+        let brc38 = json!({
+            "schema": "bsv-wallet-toolbox-storage-v1",
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [{ "transactionId": 1, "txid": txid, "status": "completed", "satoshis": 50_000, "rawTx": raw_b64 }],
+                "outputs": [{ "outputId": 1, "transactionId": 1, "txid": txid, "vout": 0, "satoshis": 50_000, "basketId": 1, "spendable": true, "change": true }]
+            }
+        });
+        engine
+            .runtime_handle()
+            .block_on(engine.import_brc38("test:acct-res", a1.generation, brc38.to_string()))
+            .unwrap();
+
+        let out = vec![crate::SendOutputSpec { locking_script: script, satoshis: 10_000 }];
+        // 1. Reserve succeeds.
+        let reserved = engine
+            .reserve_action_utxos("test:acct-res", a1.generation, "draft-1", &out, 100, 60_000, &deriver)
+            .unwrap();
+        assert_eq!(reserved.len(), 1);
+
+        // 2. Concurrent reserve fails (UTXO is already reserved).
+        assert!(engine
+            .reserve_action_utxos("test:acct-res", a1.generation, "draft-2", &out, 100, 60_000, &deriver)
+            .is_err());
+
+        // 3. Releasing draft-1 frees the UTXO so draft-2 succeeds.
+        assert_eq!(engine.release_action_reservation("test:acct-res", a1.generation, "draft-1").unwrap(), 1);
+        let reserved2 = engine
+            .reserve_action_utxos("test:acct-res", a1.generation, "draft-2", &out, 100, 60_000, &deriver)
+            .unwrap();
+        assert_eq!(reserved2.len(), 1);
+
+        // 4. Stopping background for this account marks background stopped.
+        assert!(engine.stop_background_for_account("test:acct-res"));
+        assert!(!engine.stop_background_for_account("test:other"));
 
         engine.lock();
         let _ = std::fs::remove_dir_all(&dir);

@@ -325,7 +325,7 @@ mod tests {
             let css = crate::theme::HANDCASH_AEON_CSS.as_str();
             let ov = crate::theme::build_theme_override_css(&crate::theme::ResolvedTheme::dark_handcash());
             rsx! {
-                style { "{css}" }
+                style { "data-aeon-default-styles": "included", "{css}" }
                 style { "{ov}" }
                 div {
                     class: "hc-root",

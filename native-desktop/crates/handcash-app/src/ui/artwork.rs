@@ -532,8 +532,20 @@ pub fn DeferredArtworkImage(
     }
     #[cfg(not(feature = "aeon"))]
     {
-        let _ = (src, alt, class, width, height, ready, skeleton_class);
-        rsx! {}
+        let _ = (ready, skeleton_class);
+        rsx! {
+            span {
+                class: "deferred-image",
+                "data-aeon-state": "ready",
+                img {
+                    src,
+                    alt,
+                    class,
+                    width: width.map(|n| n.to_string()),
+                    height: height.map(|n| n.to_string()),
+                }
+            }
+        }
     }
 }
 

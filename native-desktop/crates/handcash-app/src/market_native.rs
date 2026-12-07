@@ -13,7 +13,19 @@ use handcash_bitcoin::signer::{
     push_script_data, sign_p2pkh_input, SIGHASH_ANYONECANPAY, SIGHASH_FORKID, SIGHASH_SINGLE,
 };
 use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
-use handcash_engine::{PurchaseMarketListingRequest, SendBsvRequest, SendOutputSpec};
+use handcash_engine::{
+    CancelMarketListingRequest, PurchaseMarketListingRequest, PurchaseTokenMarketListingRequest,
+    SendBsvRequest, SendOutputSpec,
+};
+use handcash_machines::market_purchase::{
+    may_abort_market_purchase, may_broadcast_market_purchase, MarketPurchaseEvent,
+    MarketPurchaseMachine, MarketPurchasePath, MarketPurchaseState,
+};
+use handcash_machines::market_seller_settlement::{
+    seller_may_confirm_broadcast, MarketSellerSettlePath, MarketSellerSettlementEvent,
+    MarketSellerSettlementMachine, MarketSellerSettlementState,
+};
+use handcash_machines::Statechart;
 use handcash_primitives::encoding::{decode_hex, encode_hex, sha256};
 use handcash_primitives::keys::{
     anyone_private_key, compress_point, p2pkh_address_from_pubkey, parse_public_key_hex,
@@ -42,10 +54,13 @@ pub const MARKET_FEE_PAY_TO_ADDRESS: &str = "17M4gYpygf4GvbFuS65z4fV6712t9Kth4Y"
 pub const MARKET_FEE_BASIS_POINTS: u64 = 500;
 pub const MARKET_OFFER_DEPOSIT_SATS: u64 = 1;
 pub const MARKET_PURCHASE_INTENT_PROTOCOL: &str = "HandCash-Market-Purchase-Intent-v1";
+pub const MARKET_SETTLEMENT_RECEIPT_PROTOCOL: &str = "HandCash-Market-Settlement-Receipt-v1";
 pub const MARKET_RECORD_SIGNATURE_PROTOCOL: (u8, &str) = (2, "1sat market record");
 pub const MARKET_RECORD_SIGNATURE_KEY_ID: &str = "1";
 pub const MARKET_SETTLEMENT_VERSION: u64 = 2;
 pub const SELLER_SIGHASH_BYTE: u8 = 0xc3;
+const MARKET_AUTHS_KEY_PREFIX: &str = "handcash.market.listingAuths.v1";
+const MARKET_RECEIPTS_KEY_PREFIX: &str = "handcash.market.settlementReceipts.v1";
 const BRC29_PROTOCOL: (u8, &str) = (2, "3241645161d8");
 const PUBLIC_BRC_CLOUD_ORIGIN: &str = "https://brc-cloud.bcryderman.workers.dev";
 const PUBLIC_MESSAGEBOX_URL: &str = "https://brc-cloud.bcryderman.workers.dev/v1/messagebox";
@@ -83,22 +98,162 @@ pub struct MarketOfferFields {
     pub messagebox: String,
 }
 
-#[derive(Debug, Clone)]
-struct LocalMarketListingAuth {
-    outpoint: String,
-    offer_outpoint: String,
-    nonce: String,
-    seller: String,
-    origin: String,
-    price_sats: u64,
-    state: String,
-    txid: String,
-    updated_at: i64,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalMarketListingAuth {
+    pub outpoint: String,
+    pub offer_outpoint: String,
+    pub nonce: String,
+    pub seller: String,
+    pub origin: String,
+    pub price_sats: u64,
+    pub state: String,
+    pub txid: String,
+    pub updated_at: i64,
+    #[serde(default = "default_ordinal_asset_type")]
+    pub asset_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_amount: Option<u64>,
+    #[serde(default)]
+    pub provenance_hash: String,
+    #[serde(default)]
+    pub pay_to: String,
+    #[serde(default)]
+    pub item_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing_beef_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seller_keys: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_txid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish: Option<Value>,
 }
 
-fn local_market_auths() -> &'static Mutex<HashMap<String, LocalMarketListingAuth>> {
-    static AUTHS: OnceLock<Mutex<HashMap<String, LocalMarketListingAuth>>> = OnceLock::new();
-    AUTHS.get_or_init(Default::default)
+fn default_ordinal_asset_type() -> String {
+    "ordinal".to_string()
+}
+
+fn market_auths_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn market_auths_storage_key(summary: &SessionSummary) -> String {
+    format!(
+        "{MARKET_AUTHS_KEY_PREFIX}:{}:{}",
+        summary.chain,
+        summary.identity_key.to_ascii_lowercase()
+    )
+}
+
+fn market_receipts_storage_key(summary: &SessionSummary) -> String {
+    format!(
+        "{MARKET_RECEIPTS_KEY_PREFIX}:{}:{}",
+        summary.chain,
+        summary.identity_key.to_ascii_lowercase()
+    )
+}
+
+fn load_market_auths(
+    services: &AppServices,
+    summary: &SessionSummary,
+) -> HashMap<String, LocalMarketListingAuth> {
+    let _guard = market_auths_lock().lock().unwrap_or_else(|e| e.into_inner());
+    services
+        .durable
+        .get(&market_auths_storage_key(summary))
+        .and_then(|raw| serde_json::from_str::<HashMap<String, LocalMarketListingAuth>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn mutate_market_auths<R>(
+    services: &AppServices,
+    summary: &SessionSummary,
+    f: impl FnOnce(&mut HashMap<String, LocalMarketListingAuth>) -> R,
+) -> R {
+    let _guard = market_auths_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let key = market_auths_storage_key(summary);
+    let mut map = services
+        .durable
+        .get(&key)
+        .and_then(|raw| serde_json::from_str::<HashMap<String, LocalMarketListingAuth>>(&raw).ok())
+        .unwrap_or_default();
+    let res = f(&mut map);
+    if let Ok(raw) = serde_json::to_string(&map) {
+        let _ = services.durable.set(&key, &raw, false);
+    }
+    res
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketSettlementReceipt {
+    pub receipt_id: String,
+    pub intent_id: String,
+    pub outpoint: String,
+    pub buyer: String,
+    pub seller: String,
+    pub settlement_txid: String,
+    pub seller_output_index: u32,
+    pub fee_output_index: u32,
+    pub settled_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buyer_address: Option<String>,
+    pub signature: String,
+}
+
+fn load_market_receipts(
+    services: &AppServices,
+    summary: &SessionSummary,
+) -> HashMap<String, MarketSettlementReceipt> {
+    let _guard = market_auths_lock().lock().unwrap_or_else(|e| e.into_inner());
+    services
+        .durable
+        .get(&market_receipts_storage_key(summary))
+        .and_then(|raw| serde_json::from_str::<HashMap<String, MarketSettlementReceipt>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_market_receipt(
+    services: &AppServices,
+    summary: &SessionSummary,
+    receipt: &MarketSettlementReceipt,
+) {
+    let _guard = market_auths_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let key = market_receipts_storage_key(summary);
+    let mut map = services
+        .durable
+        .get(&key)
+        .and_then(|raw| serde_json::from_str::<HashMap<String, MarketSettlementReceipt>>(&raw).ok())
+        .unwrap_or_default();
+    map.insert(receipt.intent_id.clone(), receipt.clone());
+    if let Ok(raw) = serde_json::to_string(&map) {
+        let _ = services.durable.set(&key, &raw, false);
+    }
+}
+
+pub fn is_token_market_filing(asset_type: &str) -> bool {
+    matches!(asset_type, "bntft" | "bntnft" | "iptft" | "iptnft")
+}
+
+pub fn is_supported_market_asset_type(asset_type: &str) -> bool {
+    asset_type == "ordinal" || is_token_market_filing(asset_type)
+}
+
+pub fn market_settlement_layout(asset_type: &str) -> &'static str {
+    if is_token_market_filing(asset_type) {
+        "token-v2"
+    } else {
+        "ordinal-v2"
+    }
+}
+
+pub fn is_market_payout_index_pair(seller_output_index: u32, fee_output_index: u32) -> bool {
+    (seller_output_index == 2 && fee_output_index == 3)
+        || (seller_output_index == 0 && fee_output_index == 1)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,16 +404,19 @@ pub fn listing_has_buyer_completable_settlement(
     listing: &Value,
     amounts: Option<MarketSettlementAmounts>,
 ) -> Option<(String, String)> {
-    if let Some(asset_type) = listing.get("assetType").and_then(Value::as_str) {
-        if asset_type != "ordinal" {
-            return None;
-        }
+    let asset_type = listing
+        .get("assetType")
+        .and_then(Value::as_str)
+        .unwrap_or("ordinal");
+    if !is_supported_market_asset_type(asset_type) {
+        return None;
     }
+    let expected_layout = market_settlement_layout(asset_type);
     let unlocks = listing.get("settlementUnlocks")?;
     if unlocks.get("version").and_then(Value::as_u64) != Some(MARKET_SETTLEMENT_VERSION) {
         return None;
     }
-    if unlocks.get("layout").and_then(Value::as_str) != Some("ordinal-v2") {
+    if unlocks.get("layout").and_then(Value::as_str) != Some(expected_layout) {
         return None;
     }
     let item_unlock = unlocks.get("itemUnlockingScript").and_then(Value::as_str)?;
@@ -497,6 +655,189 @@ pub fn verify_market_purchase_intent(
         && verify_market_record(&intent.buyer, &intent.signature, &purchase_intent_preimage(intent))
 }
 
+/// 1:1 with `settlementReceiptPreimage` in `src/wallet/marketListing.ts`.
+pub fn settlement_receipt_preimage(receipt: &MarketSettlementReceipt) -> String {
+    let mut parts = vec![
+        MARKET_SETTLEMENT_RECEIPT_PROTOCOL.to_string(),
+        receipt.receipt_id.clone(),
+        receipt.intent_id.clone(),
+        receipt.outpoint.clone(),
+        receipt.buyer.clone(),
+        receipt.seller.clone(),
+        receipt.settlement_txid.clone(),
+        receipt.seller_output_index.to_string(),
+        receipt.fee_output_index.to_string(),
+        receipt.settled_at.to_string(),
+    ];
+    if let Some(ref addr) = receipt.buyer_address {
+        if !addr.is_empty() {
+            parts.push(addr.clone());
+        }
+    }
+    parts.join("\n")
+}
+
+/// 1:1 with `createMarketSettlementReceipt` in `src/wallet/marketListing.ts`.
+pub fn create_market_settlement_receipt(
+    deriver: &KeyDeriver,
+    seller_identity_key: &str,
+    intent: &MarketPurchaseIntent,
+    settlement_txid: &str,
+    seller_output_index: u32,
+    fee_output_index: u32,
+    buyer_address: Option<String>,
+) -> Result<MarketSettlementReceipt, BridgeReply> {
+    if !seller_identity_key.eq_ignore_ascii_case(&intent.seller)
+        || !is_market_payout_index_pair(seller_output_index, fee_output_index)
+    {
+        return Err(err_reply(
+            400,
+            "MARKET_RECEIPT_TERMS_MISMATCH",
+            "Settlement receipt does not match the seller or exact output indices.",
+        ));
+    }
+    let txid = settlement_txid.trim().to_ascii_lowercase();
+    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(err_reply(400, "INVALID_PARAM", "Invalid settlementTxid"));
+    }
+    let random = SecretKeyBytes::random();
+    let mut receipt = MarketSettlementReceipt {
+        receipt_id: encode_hex(&random.as_bytes()[..16]),
+        intent_id: intent.intent_id.clone(),
+        outpoint: intent.outpoint.clone(),
+        buyer: intent.buyer.clone(),
+        seller: intent.seller.clone(),
+        settlement_txid: txid,
+        seller_output_index,
+        fee_output_index,
+        settled_at: now_ms(),
+        buyer_address: buyer_address.filter(|s| !s.trim().is_empty()),
+        signature: String::new(),
+    };
+    let preimage = settlement_receipt_preimage(&receipt);
+    receipt.signature = sign_market_record(deriver, &preimage)?;
+    Ok(receipt)
+}
+
+/// 1:1 with `verifyMarketSettlementReceipt` in `src/wallet/marketListing.ts`.
+pub fn verify_market_settlement_receipt(
+    receipt: &MarketSettlementReceipt,
+    intent: &MarketPurchaseIntent,
+    now: i64,
+) -> bool {
+    receipt.intent_id == intent.intent_id
+        && receipt.outpoint == intent.outpoint
+        && receipt.buyer.eq_ignore_ascii_case(&intent.buyer)
+        && receipt.seller.eq_ignore_ascii_case(&intent.seller)
+        && receipt.settlement_txid.len() == 64
+        && receipt.settlement_txid.bytes().all(|b| b.is_ascii_hexdigit())
+        && is_market_payout_index_pair(receipt.seller_output_index, receipt.fee_output_index)
+        && (now - receipt.settled_at).abs() <= INTENT_TTL_MS
+        && verify_market_record(
+            &receipt.seller,
+            &receipt.signature,
+            &settlement_receipt_preimage(receipt),
+        )
+}
+
+/// Drive `MarketSellerSettlementMachine` to reconcile a broadcast settlement tx on the seller
+/// side, retire the listed item & offer UTXOs, mark the durable listing auth `settled`,
+/// and issue + persist a signed `MarketSettlementReceipt`.
+pub fn settle_market_listing_as_seller(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    intent: &MarketPurchaseIntent,
+    offer_outpoint: &str,
+    settlement_txid: &str,
+    asset_type: &str,
+    buyer_address: Option<String>,
+) -> Result<MarketSettlementReceipt, BridgeReply> {
+    let listing_key = format!("{}:{}", intent.outpoint, intent.nonce);
+    let mut snap = MarketSellerSettlementMachine::initial(());
+    let path = if !summary.identity_key.eq_ignore_ascii_case(&intent.seller) {
+        MarketSellerSettlePath::Refuse {
+            reason: "Active account is not the listing seller".into(),
+        }
+    } else {
+        MarketSellerSettlePath::Execute
+    };
+    snap = MarketSellerSettlementMachine::transition(
+        &snap,
+        MarketSellerSettlementEvent::Start {
+            listing_key,
+            buyer_identity_key: intent.buyer.clone(),
+            path,
+        },
+    );
+    if snap.value == MarketSellerSettlementState::Refused {
+        return Err(err_reply(
+            400,
+            "MARKET_SELLER_REFUSED",
+            snap.context.error.as_deref().unwrap_or("Seller settlement refused"),
+        ));
+    }
+    snap = MarketSellerSettlementMachine::transition(&snap, MarketSellerSettlementEvent::Validated);
+    snap = MarketSellerSettlementMachine::transition(&snap, MarketSellerSettlementEvent::SellerInputsSigned);
+    snap = MarketSellerSettlementMachine::transition(&snap, MarketSellerSettlementEvent::Delivered);
+    if !seller_may_confirm_broadcast(&snap) {
+        return Err(err_reply(500, "MARKET_STATE_ERROR", "Seller machine not awaiting broadcast"));
+    }
+    snap = MarketSellerSettlementMachine::transition(&snap, MarketSellerSettlementEvent::BroadcastConfirmed);
+
+    let (seller_output_index, fee_output_index) = if is_token_market_filing(asset_type) {
+        (0, 1)
+    } else {
+        (2, 3)
+    };
+    let receipt = match create_market_settlement_receipt(
+        deriver,
+        &summary.identity_key,
+        intent,
+        settlement_txid,
+        seller_output_index,
+        fee_output_index,
+        buyer_address,
+    ) {
+        Ok(r) => r,
+        Err(reply) => {
+            let _ = MarketSellerSettlementMachine::transition(
+                &snap,
+                MarketSellerSettlementEvent::Fail {
+                    error: reply.body.clone(),
+                },
+            );
+            return Err(reply);
+        }
+    };
+    save_market_receipt(services, summary, &receipt);
+    snap = MarketSellerSettlementMachine::transition(&snap, MarketSellerSettlementEvent::ProceedsInternalized);
+
+    // Retire the listed item + offer UTXOs locally and mark durable listing auth settled.
+    if let (Ok((itx, ivout)), Ok((otx, ovout))) = (parse_outpoint(&intent.outpoint), parse_outpoint(offer_outpoint)) {
+        let _ = services.engine.reconcile_spent_outpoints(
+            &summary.account_id,
+            summary.generation,
+            &[
+                (format!("{itx}.{ivout}"), Some(settlement_txid.to_string())),
+                (format!("{otx}.{ovout}"), Some(settlement_txid.to_string())),
+            ],
+        );
+        let now = now_ms();
+        let norm_op = format!("{itx}_{ivout}");
+        mutate_market_auths(services, summary, |auths| {
+            if let Some(auth) = auths.get_mut(&norm_op) {
+                auth.state = "settled".into();
+                auth.settled_txid = Some(settlement_txid.to_string());
+                auth.updated_at = now;
+            }
+        });
+    }
+    snap = MarketSellerSettlementMachine::transition(&snap, MarketSellerSettlementEvent::ItemRetired);
+    debug_assert_eq!(snap.value, MarketSellerSettlementState::Settled);
+    Ok(receipt)
+}
+
 fn parse_outpoint(raw: &str) -> Result<(String, u32), BridgeReply> {
     let trimmed = raw.trim();
     let (txid_raw, vout_raw) = trimmed
@@ -610,14 +951,16 @@ pub fn preflight_purchase_market_listing(
     let Some(listing) = body.get("listing").filter(|v| v.is_object()) else {
         return Err(err_reply(400, "INVALID_PARAM", "listing object is required"));
     };
-    if let Some(asset_type) = listing.get("assetType").and_then(Value::as_str) {
-        if asset_type != "ordinal" {
-            return Err(err_reply(
-                400,
-                "MARKET_ASSET_UNSUPPORTED",
-                "Only 1Sat item listings can be bought.",
-            ));
-        }
+    let asset_type = listing
+        .get("assetType")
+        .and_then(Value::as_str)
+        .unwrap_or("ordinal");
+    if !is_supported_market_asset_type(asset_type) {
+        return Err(err_reply(
+            400,
+            "MARKET_ASSET_UNSUPPORTED",
+            "Only 1Sat items and BNT/IPT tokens can be bought.",
+        ));
     }
     let price_sats = listing
         .get("priceSats")
@@ -634,16 +977,21 @@ pub fn preflight_purchase_market_listing(
     let provenance = body
         .get("provenance")
         .filter(|v| v.is_object())
-        .ok_or_else(|| err_reply(400, "ITEM_ORIGIN_UNPROVEN", "Missing BRC-150 provenance"))?;
+        .ok_or_else(|| err_reply(400, "ITEM_ORIGIN_UNPROVEN", "Missing listing provenance"))?;
     let prov_ver = provenance
         .get("v")
         .or_else(|| provenance.get("version"))
         .and_then(Value::as_u64);
-    if prov_ver != Some(2) {
+    let expected_ver = match asset_type {
+        "bntft" | "bntnft" => 255,
+        "iptft" | "iptnft" => 253,
+        _ => 2,
+    };
+    if prov_ver != Some(expected_ver) {
         return Err(err_reply(
             400,
             "ITEM_ORIGIN_UNPROVEN",
-            "Listing provenance must be BRC-150 v2.",
+            "Listing provenance version does not match asset type.",
         ));
     }
     Ok(())
@@ -666,8 +1014,19 @@ pub fn purchase_market_listing(
     let Some(raw_listing) = body.get("listing").filter(|v| v.is_object()) else {
         return err_reply(400, "INVALID_PARAM", "listing object is required");
     };
+    let asset_type = raw_listing
+        .get("assetType")
+        .and_then(Value::as_str)
+        .unwrap_or("ordinal");
+    if !is_supported_market_asset_type(asset_type) {
+        return err_reply(
+            400,
+            "MARKET_ASSET_UNSUPPORTED",
+            "Only 1Sat items and BNT/IPT tokens can be bought.",
+        );
+    }
     let Some(provenance) = body.get("provenance").filter(|v| v.is_object()) else {
-        return err_reply(400, "ITEM_ORIGIN_UNPROVEN", "Missing BRC-150 provenance");
+        return err_reply(400, "ITEM_ORIGIN_UNPROVEN", "Missing listing provenance");
     };
     let price_sats = match raw_listing.get("priceSats").and_then(Value::as_u64) {
         Some(p) => p,
@@ -759,6 +1118,8 @@ pub fn purchase_market_listing(
         }
     };
 
+    let listing_key = format!("{}:{}", intent.outpoint, intent.nonce);
+    let mut purchase_snap = MarketPurchaseMachine::initial(());
     let listing = services
         .engine
         .runtime_handle()
@@ -767,16 +1128,41 @@ pub fn purchase_market_listing(
     let Some((item_unlock_hex, offer_unlock_hex)) =
         listing_has_buyer_completable_settlement(&listing, Some(amounts))
     else {
+        purchase_snap = MarketPurchaseMachine::transition(
+            &purchase_snap,
+            MarketPurchaseEvent::Start {
+                listing_key,
+                path: MarketPurchasePath::Refuse {
+                    reason: "MARKET_SELLER_TIMEOUT".into(),
+                },
+            },
+        );
+        debug_assert_eq!(purchase_snap.value, MarketPurchaseState::Failed);
         return err_reply(
             400,
             "MARKET_SELLER_TIMEOUT",
             "This listing was signed by an older wallet and cannot be bought safely. Ask the seller to list it again. Nothing was charged.",
         );
     };
+    purchase_snap = MarketPurchaseMachine::transition(
+        &purchase_snap,
+        MarketPurchaseEvent::Start {
+            listing_key,
+            path: MarketPurchasePath::Execute,
+        },
+    );
     let Ok(item_unlocking_script) = decode_hex(&item_unlock_hex) else {
+        let _ = MarketPurchaseMachine::transition(
+            &purchase_snap,
+            MarketPurchaseEvent::Fail { error: "Invalid listing itemUnlockingScript hex".into() },
+        );
         return err_reply(400, "INVALID_PARAM", "Invalid listing itemUnlockingScript hex");
     };
     let Ok(offer_unlocking_script) = decode_hex(&offer_unlock_hex) else {
+        let _ = MarketPurchaseMachine::transition(
+            &purchase_snap,
+            MarketPurchaseEvent::Fail { error: "Invalid listing offerUnlockingScript hex".into() },
+        );
         return err_reply(400, "INVALID_PARAM", "Invalid listing offerUnlockingScript hex");
     };
     let pay_to = match listing.get("payTo").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
@@ -811,12 +1197,29 @@ pub fn purchase_market_listing(
                 })
         });
     let Some(listing_beef) = listing_beef else {
+        let _ = MarketPurchaseMachine::transition(
+            &purchase_snap,
+            MarketPurchaseEvent::Fail { error: "MISSING_LISTING_BEEF".into() },
+        );
         return err_reply(
             400,
             "MISSING_LISTING_BEEF",
             "Listing BEEF is unavailable for settlement.",
         );
     };
+
+    purchase_snap = MarketPurchaseMachine::transition(&purchase_snap, MarketPurchaseEvent::Verified);
+    purchase_snap = MarketPurchaseMachine::transition(
+        &purchase_snap,
+        MarketPurchaseEvent::Reserved {
+            reference: intent.intent_id.clone(),
+        },
+    );
+    purchase_snap = MarketPurchaseMachine::transition(&purchase_snap, MarketPurchaseEvent::SellerSigned);
+    purchase_snap = MarketPurchaseMachine::transition(&purchase_snap, MarketPurchaseEvent::Signing);
+    if !may_broadcast_market_purchase(&purchase_snap) {
+        return err_reply(500, "MARKET_STATE_ERROR", "Purchase machine refused broadcast transition");
+    }
 
     let item_name = listing
         .get("name")
@@ -834,65 +1237,229 @@ pub fn purchase_market_listing(
         .to_string();
     let description = format!("Buy {item_name}");
 
-    let sent = services.engine.runtime_handle().block_on(async {
-        let _ = services.seed_engine_from_toolbox_if_empty(summary).await;
-        crate::native_services::ensure_holding_fresh(services).await?;
-        services
-            .engine
-            .purchase_market_listing(
-                PurchaseMarketListingRequest {
-                    account_id: summary.account_id.clone(),
-                    generation: summary.generation,
-                    item_txid: item_txid.clone(),
-                    item_vout,
-                    offer_txid: offer_txid.clone(),
-                    offer_vout,
-                    item_unlocking_script,
-                    offer_unlocking_script,
-                    listing_beef,
-                    price_sats: amounts.price_sats,
-                    seller_sats: amounts.seller_sats,
-                    fee_sats: amounts.fee_sats,
-                    seller_locking_script,
-                    fee_locking_script,
-                    item_origin: item_origin.clone(),
-                    item_name: item_name.clone(),
-                    description: description.clone(),
-                    app_origin: Some("https://market.handcash.io".into()),
-                    sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
-                    broadcast: true,
-                },
-                deriver,
-            )
-            .await
-            .map_err(|e| e.to_string())
-    });
+    // Prepare optional BNT/IPT token purchase output if this is a BRC-254 token-v2 listing.
+    let mut acquired_token_row: Option<(String, String, u64, String, String, String)> = None;
+    let sent = if is_token_market_filing(asset_type) {
+        let token_asset_id = provenance
+            .get("assetId")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                listing
+                    .get("assetId")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+            });
+        let Some(token_asset_id) = token_asset_id else {
+            return err_reply(400, "INVALID_PARAM", "Token listing provenance.assetId is required");
+        };
+        let token_amount: u64 = provenance
+            .get("amt")
+            .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+            .unwrap_or(0);
+        if token_amount == 0 {
+            return err_reply(400, "INVALID_PARAM", "Token listing provenance.amt must be positive");
+        }
+        let mode = if asset_type.starts_with("ipt") {
+            crate::bnt_native::BntMode::Countersign
+        } else {
+            crate::bnt_native::BntMode::Open
+        };
+        let kind = if asset_type.ends_with("nft") {
+            crate::bnt_native::BntKind::Item
+        } else {
+            crate::bnt_native::BntKind::Token
+        };
+        let ledger = crate::bnt_native::load_ledger(services, summary);
+        let deploy_fields = ledger
+            .deploys
+            .iter()
+            .find(|d| d.asset_id.eq_ignore_ascii_case(&token_asset_id))
+            .map(|d| d.fields.clone())
+            .unwrap_or_else(|| crate::bnt_native::BntDeployFields {
+                mode,
+                kind,
+                iss: vec![raw_listing.get("seller").and_then(Value::as_str).unwrap_or("").to_string()],
+                m: 1,
+                bcn: None,
+                rel: None,
+                relk: None,
+                k: None,
+                sil: None,
+                auth: false,
+                max: None,
+                size: None,
+                sym: listing.get("sym").and_then(Value::as_str).map(ToString::to_string),
+                name: Some(item_name.clone()),
+                dec: listing.get("dec").and_then(Value::as_u64).map(|n| n as u8),
+                icon: None,
+                ctype: None,
+                c: None,
+                col: None,
+            });
+        let (prefix, suffix) = crate::bnt_native::fresh_derivation(&format!("market-buy:{token_asset_id}"));
+        let buyer_holder_pub = match crate::bnt_native::derive_holder_pub(deriver, mode, &prefix, &suffix, None) {
+            Ok(p) => p,
+            Err(r) => return r.to_reply(),
+        };
+        let buyer_token_script = match crate::bnt_native::bnt_held_lock(
+            &token_asset_id,
+            token_amount,
+            &deploy_fields,
+            &buyer_holder_pub,
+        ) {
+            Ok(s) => s,
+            Err(r) => return r.to_reply(),
+        };
+        let deriv_json = crate::bnt_native::bnt_utxo_derivation_json(
+            Some(&token_asset_id),
+            &deploy_fields,
+            "held",
+            token_amount,
+            &prefix,
+            &suffix,
+            &summary.identity_key,
+            &description,
+        );
+        let buyer_token_spec = NewOutputSpec {
+            vout: 2,
+            satoshis: 1,
+            basket: asset_type.to_string(),
+            is_change: false,
+            derivation_json: Some(deriv_json),
+            script_bytes: Some(buyer_token_script.clone()),
+        };
+        acquired_token_row = Some((
+            token_asset_id,
+            asset_type.to_string(),
+            token_amount,
+            encode_hex(&buyer_token_script),
+            prefix,
+            suffix,
+        ));
+        services.engine.block_on(async {
+            let _ = services.seed_engine_from_toolbox_if_empty(summary).await;
+            crate::native_services::ensure_holding_fresh(services).await?;
+            services
+                .engine
+                .purchase_token_market_listing(
+                    PurchaseTokenMarketListingRequest {
+                        account_id: summary.account_id.clone(),
+                        generation: summary.generation,
+                        item_txid: item_txid.clone(),
+                        item_vout,
+                        offer_txid: offer_txid.clone(),
+                        offer_vout,
+                        item_unlocking_script,
+                        offer_unlocking_script,
+                        listing_beef,
+                        price_sats: amounts.price_sats,
+                        seller_sats: amounts.seller_sats,
+                        fee_sats: amounts.fee_sats,
+                        seller_locking_script,
+                        fee_locking_script,
+                        buyer_token_locking_script: buyer_token_script,
+                        buyer_token_output_spec: buyer_token_spec,
+                        description: description.clone(),
+                        app_origin: Some("https://market.handcash.io".into()),
+                        sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
+                        broadcast: true,
+                    },
+                    deriver,
+                )
+                .await
+                .map_err(|e| e.to_string())
+        })
+    } else {
+        services.engine.block_on(async {
+            let _ = services.seed_engine_from_toolbox_if_empty(summary).await;
+            crate::native_services::ensure_holding_fresh(services).await?;
+            services
+                .engine
+                .purchase_market_listing(
+                    PurchaseMarketListingRequest {
+                        account_id: summary.account_id.clone(),
+                        generation: summary.generation,
+                        item_txid: item_txid.clone(),
+                        item_vout,
+                        offer_txid: offer_txid.clone(),
+                        offer_vout,
+                        item_unlocking_script,
+                        offer_unlocking_script,
+                        listing_beef,
+                        price_sats: amounts.price_sats,
+                        seller_sats: amounts.seller_sats,
+                        fee_sats: amounts.fee_sats,
+                        seller_locking_script,
+                        fee_locking_script,
+                        item_origin: item_origin.clone(),
+                        item_name: item_name.clone(),
+                        description: description.clone(),
+                        app_origin: Some("https://market.handcash.io".into()),
+                        sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
+                        broadcast: true,
+                    },
+                    deriver,
+                )
+                .await
+                .map_err(|e| e.to_string())
+        })
+    };
 
     match sent {
         Ok(res) => {
+            purchase_snap = MarketPurchaseMachine::transition(&purchase_snap, MarketPurchaseEvent::Broadcasted);
             let now = now_ms();
-            // If self-buying our own listing, mark the spent listing & offer UTXOs spent locally.
+            // If we bought a BNT/IPT token lot, persist it into the durable BNT ledger.
+            if let Some((token_asset_id, basket, token_amount, script_hex, prefix, suffix)) = acquired_token_row {
+                let mut ledger = crate::bnt_native::load_ledger(services, summary);
+                ledger.rows.push(crate::bnt_native::StoredBntRow {
+                    outpoint: format!("{}.2", res.txid),
+                    txid: res.txid.clone(),
+                    vout: 2,
+                    asset_id: token_asset_id,
+                    basket,
+                    form: "held".into(),
+                    amount: token_amount,
+                    authority: false,
+                    issued: None,
+                    locking_script_hex: script_hex,
+                    derivation_prefix: prefix,
+                    derivation_suffix: suffix,
+                    spent: false,
+                });
+                crate::bnt_native::save_ledger(services, summary, &ledger);
+            }
+            // If self-buying our own listing, drive MarketSellerSettlementMachine to retire UTXOs and sign receipt.
+            let mut receipt_opt: Option<MarketSettlementReceipt> = None;
             if raw_listing
                 .get("seller")
                 .and_then(Value::as_str)
                 .is_some_and(|s| s.eq_ignore_ascii_case(&summary.identity_key))
             {
-                let _ = services.engine.reconcile_spent_outpoints(
-                    &summary.account_id,
-                    summary.generation,
-                    &[
-                        (format!("{item_txid}.{item_vout}"), Some(res.txid.clone())),
-                        (format!("{offer_txid}.{offer_vout}"), Some(res.txid.clone())),
-                    ],
-                );
-            }
-            {
-                let mut auths = local_market_auths().lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(auth) = auths.get_mut(&format!("{item_txid}_{item_vout}")) {
-                    auth.state = "sold".into();
-                    auth.updated_at = now;
+                if let Ok(r) = settle_market_listing_as_seller(
+                    services,
+                    summary,
+                    deriver,
+                    &intent,
+                    &format!("{offer_txid}_{offer_vout}"),
+                    &res.txid,
+                    asset_type,
+                    None,
+                ) {
+                    receipt_opt = Some(r);
                 }
+            } else {
+                mutate_market_auths(services, summary, |auths| {
+                    if let Some(auth) = auths.get_mut(&format!("{item_txid}_{item_vout}")) {
+                        auth.state = "settled".into();
+                        auth.settled_txid = Some(res.txid.clone());
+                        auth.updated_at = now;
+                    }
+                });
             }
+            let buyer_vout = if is_token_market_filing(asset_type) { 2 } else { 1 };
             services.record_app_activity(
                 summary,
                 json!({
@@ -921,24 +1488,34 @@ pub fn purchase_market_listing(
                     "item": {
                         "name": item_name,
                         "origin": item_origin,
-                        "outpoint": format!("{}.1", res.txid),
+                        "outpoint": format!("{}.{buyer_vout}", res.txid),
                     },
                     "at": now,
                 }),
             );
+            purchase_snap = MarketPurchaseMachine::transition(&purchase_snap, MarketPurchaseEvent::Committed);
+            debug_assert_eq!(purchase_snap.value, MarketPurchaseState::Committed);
             let beef_nums: Vec<u8> = res.atomic_beef;
-            json_reply(
-                200,
-                json!({
-                    "saleId": intent.intent_id,
-                    "status": "broadcast",
-                    "txid": res.txid,
-                    "intent": intent,
-                    "beef": beef_nums,
-                }),
-            )
+            let mut reply = json!({
+                "saleId": intent.intent_id,
+                "status": "broadcast",
+                "txid": res.txid,
+                "intent": intent,
+                "beef": beef_nums,
+            });
+            if let Some(receipt) = receipt_opt {
+                reply["receipt"] = serde_json::to_value(receipt).unwrap_or(Value::Null);
+            }
+            json_reply(200, reply)
         }
         Err(err) => {
+            purchase_snap = MarketPurchaseMachine::transition(
+                &purchase_snap,
+                MarketPurchaseEvent::Fail { error: err.clone() },
+            );
+            if may_abort_market_purchase(&purchase_snap) {
+                let _ = MarketPurchaseMachine::transition(&purchase_snap, MarketPurchaseEvent::Aborted);
+            }
             let code = if err.to_ascii_lowercase().contains("insufficient") {
                 "INSUFFICIENT_FUNDS"
             } else {
@@ -1385,6 +1962,82 @@ pub fn build_market_settlement_unlocks(
     }))
 }
 
+/// Build BRC-254 `token-v2` list-time settlement unlocks (`vin 0` = token lot -> `vout 0` seller,
+/// `vin 1` = BRC-48 offer -> `vout 1` fee), both signed `SIGHASH_SINGLE|ANYONECANPAY|FORKID` (`0xC3`).
+pub fn build_token_market_settlement_unlocks(
+    listing_txid: &str,
+    lot_locking_script: &[u8],
+    offer_locking_script: &[u8],
+    pay_to: &str,
+    price_sats: u64,
+    fee_pay_to: &str,
+    lot_holder_privkey: &SecretKeyBytes,
+    listing_privkey: &SecretKeyBytes,
+) -> Result<Value, BridgeReply> {
+    let amounts = calculate_market_settlement(price_sats)?;
+    let seller_script = address_to_locking_script(pay_to)
+        .map_err(|e| err_reply(400, "INVALID_PARAM", &format!("Invalid payTo address: {e}")))?;
+    let fee_script = address_to_locking_script(fee_pay_to)
+        .map_err(|e| err_reply(400, "INVALID_PARAM", &format!("Invalid feePayTo address: {e}")))?;
+    let skeleton = Transaction {
+        version: 1,
+        inputs: vec![
+            TxInput {
+                prev_txid: listing_txid.to_ascii_lowercase(),
+                prev_vout: MARKET_ITEM_VOUT,
+                unlocking_script: Vec::new(),
+                sequence: 0xffff_ffff,
+            },
+            TxInput {
+                prev_txid: listing_txid.to_ascii_lowercase(),
+                prev_vout: MARKET_OFFER_VOUT,
+                unlocking_script: Vec::new(),
+                sequence: 0xffff_ffff,
+            },
+        ],
+        outputs: vec![
+            TxOutput { satoshis: amounts.seller_sats, locking_script: seller_script },
+            TxOutput { satoshis: amounts.fee_sats, locking_script: fee_script },
+        ],
+        lock_time: 0,
+    };
+    let sighash = SIGHASH_SINGLE | SIGHASH_FORKID | SIGHASH_ANYONECANPAY;
+    let lot_digest = bip143_sighash(&skeleton, 0, lot_locking_script, 1, sighash)
+        .map_err(|e| err_reply(500, "SIGN_FAILED", &format!("Failed to hash token lot unlock: {e}")))?;
+    let mut lot_sig = sign_ecdsa_der(lot_holder_privkey, &lot_digest)
+        .map_err(|e| err_reply(500, "SIGN_FAILED", &format!("Failed to sign token lot unlock: {e}")))?;
+    lot_sig.push(SELLER_SIGHASH_BYTE);
+    let mut lot_unlock = Vec::with_capacity(lot_sig.len() + 2);
+    push_script_data(&mut lot_unlock, &lot_sig);
+    let item_unlock_hex = encode_hex(&lot_unlock);
+
+    let offer_digest = bip143_sighash(
+        &skeleton,
+        1,
+        offer_locking_script,
+        MARKET_OFFER_DEPOSIT_SATS,
+        sighash,
+    )
+    .map_err(|e| err_reply(500, "SIGN_FAILED", &format!("Failed to hash offer unlock: {e}")))?;
+    let mut offer_sig = sign_ecdsa_der(listing_privkey, &offer_digest)
+        .map_err(|e| err_reply(500, "SIGN_FAILED", &format!("Failed to sign offer unlock: {e}")))?;
+    offer_sig.push(SELLER_SIGHASH_BYTE);
+    let mut offer_unlock = Vec::with_capacity(offer_sig.len() + 2);
+    push_script_data(&mut offer_unlock, &offer_sig);
+    let offer_unlock_hex = encode_hex(&offer_unlock);
+
+    Ok(json!({
+        "version": MARKET_SETTLEMENT_VERSION,
+        "layout": "token-v2",
+        "itemUnlockingScript": item_unlock_hex,
+        "offerUnlockingScript": offer_unlock_hex,
+        "itemSighash": "SINGLE|ANYONECANPAY",
+        "offerSighash": "SINGLE|ANYONECANPAY",
+        "sellerSats": amounts.seller_sats,
+        "feeSats": amounts.fee_sats,
+    }))
+}
+
 fn body_beef_bytes(body: &Value, expected_txid: &str) -> Option<Vec<u8>> {
     let raw = if let Some(arr) = body.get("beef").and_then(Value::as_array) {
         let mut bytes = Vec::with_capacity(arr.len());
@@ -1434,11 +2087,11 @@ pub fn preflight_create_market_listing_advert(
         ));
     }
     if let Some(asset_type) = body.get("assetType").and_then(Value::as_str) {
-        if asset_type != "ordinal" {
+        if !is_supported_market_asset_type(asset_type) {
             return Err(err_reply(
                 400,
                 "UNSUPPORTED_TOKEN_FORMAT",
-                "Only 1Sat items can be listed on the market. Token listings are not supported.",
+                "Only 1Sat items and BNT/IPT tokens can be listed on the market.",
             ));
         }
     }
@@ -1485,12 +2138,13 @@ pub fn create_market_listing_advert(
             "Market settlement is mainnet only.",
         );
     }
-    if let Some(asset_type) = body.get("assetType").and_then(Value::as_str) {
-        if asset_type != "ordinal" {
+    let requested_asset_type = body.get("assetType").and_then(Value::as_str);
+    if let Some(asset_type) = requested_asset_type {
+        if !is_supported_market_asset_type(asset_type) {
             return err_reply(
                 400,
                 "UNSUPPORTED_TOKEN_FORMAT",
-                "Only 1Sat items can be listed on the market. Token listings are not supported.",
+                "Only 1Sat items and BNT/IPT tokens can be listed on the market.",
             );
         }
     }
@@ -1503,6 +2157,15 @@ pub fn create_market_listing_advert(
         Ok(v) => v,
         Err(reply) => return reply,
     };
+    // Route BNT/IPT token listings to the BRC-254 token-v2 listing path.
+    let dot_outpoint_probe = format!("{item_txid}.{item_vout}");
+    let inferred_token = requested_asset_type.is_some_and(is_token_market_filing) || {
+        let ledger = crate::bnt_native::load_ledger(services, summary);
+        ledger.rows.iter().any(|r| !r.spent && r.outpoint == dot_outpoint_probe && r.form == "held")
+    };
+    if inferred_token {
+        return create_token_market_listing_advert(services, summary, deriver, body, &item_txid, item_vout);
+    }
     let price_sats = match body.get("priceSats").and_then(Value::as_u64) {
         Some(p) => p,
         None => {
@@ -1532,7 +2195,7 @@ pub fn create_market_listing_advert(
     let underscore_outpoint = format!("{item_txid}_{item_vout}");
 
     // 1. Load held 1Sat tip and build/verify BRC-150 v2 provenance.
-    let prep = services.engine.runtime_handle().block_on(async {
+    let prep = services.engine.block_on(async {
         let _ = services.seed_engine_from_toolbox_if_empty(summary).await;
         crate::native_services::ensure_holding_fresh(services)
             .await
@@ -1713,7 +2376,7 @@ pub fn create_market_listing_advert(
     .to_string();
 
     // 3. Build, sign, commit, and broadcast the listing transaction (vin 0 = item, vout 0 = held item, vout 1 = BRC-48 offer).
-    let sent = services.engine.runtime_handle().block_on(async {
+    let sent = services.engine.block_on(async {
         services
             .engine
             .send_bsv(
@@ -1806,8 +2469,8 @@ pub fn create_market_listing_advert(
 
     let listed_outpoint = format!("{}_{MARKET_ITEM_VOUT}", sent.txid);
     let offer_outpoint = format!("{}_{MARKET_OFFER_VOUT}", sent.txid);
-    {
-        let mut auths = local_market_auths().lock().unwrap_or_else(|e| e.into_inner());
+    let advert_beef_b64 = BASE64.encode(&advert_beef);
+    mutate_market_auths(services, summary, |auths| {
         auths.insert(
             listed_outpoint.clone(),
             LocalMarketListingAuth {
@@ -1820,9 +2483,19 @@ pub fn create_market_listing_advert(
                 state: "active".into(),
                 txid: sent.txid.clone(),
                 updated_at: listed_at,
+                asset_type: "ordinal".into(),
+                asset_id: None,
+                token_amount: None,
+                provenance_hash: provenance_hash.clone(),
+                pay_to: pay_to.clone(),
+                item_name: item_name.clone(),
+                listing_beef_b64: Some(advert_beef_b64.clone()),
+                seller_keys: Some(seller_keys_json.clone()),
+                settled_txid: None,
+                publish: None,
             },
         );
-    }
+    });
 
     services.record_app_activity(
         summary,
@@ -1888,6 +2561,941 @@ pub fn create_market_listing_advert(
     )
 }
 
+/// BRC-254 `token-v2` listing creation for BNT (`bntft`/`bntnft`) and IPT (`iptft`/`iptnft`).
+fn create_token_market_listing_advert(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    body: &Value,
+    item_txid: &str,
+    item_vout: u32,
+) -> BridgeReply {
+    let price_sats = match body.get("priceSats").and_then(Value::as_u64) {
+        Some(p) => p,
+        None => {
+            return err_reply(
+                400,
+                "INVALID_MARKET_PRICE",
+                "Listing price must be at least 20 satoshis",
+            );
+        }
+    };
+    let amounts = match calculate_market_settlement(price_sats) {
+        Ok(a) => a,
+        Err(reply) => return reply,
+    };
+    let listed_at = now_ms();
+    let expires_at = body.get("expiresAt").and_then(Value::as_i64);
+    if let Some(exp) = expires_at {
+        if exp <= listed_at {
+            return err_reply(400, "INVALID_PARAM", "Listing expiry must be in the future");
+        }
+    }
+    let messagebox = match normalize_messagebox_url(body.get("messagebox").and_then(Value::as_str)) {
+        Ok(u) => u,
+        Err(reply) => return reply,
+    };
+
+    let dot_outpoint = format!("{item_txid}.{item_vout}");
+    let ledger = crate::bnt_native::load_ledger(services, summary);
+    let Some(lot_row) = ledger
+        .rows
+        .iter()
+        .find(|r| !r.spent && r.outpoint == dot_outpoint && r.form == "held")
+        .cloned()
+    else {
+        return err_reply(
+            400,
+            "ITEM_NOT_HELD",
+            &format!("Token lot is not held or already spent: {dot_outpoint}"),
+        );
+    };
+    let Some(deploy) = ledger
+        .deploys
+        .iter()
+        .find(|d| d.asset_id.eq_ignore_ascii_case(&lot_row.asset_id))
+        .cloned()
+    else {
+        return err_reply(400, "ITEM_ORIGIN_UNPROVEN", "Token deploy metadata is missing");
+    };
+    let filing = crate::bnt_native::bnt_basket(deploy.fields.kind, deploy.fields.mode);
+    if let Some(req_at) = body.get("assetType").and_then(Value::as_str) {
+        if req_at != filing {
+            return err_reply(
+                400,
+                "INVALID_PARAM",
+                &format!("assetType {req_at} does not match token filing {filing}"),
+            );
+        }
+    }
+    let listed_amount: u64 = body
+        .get("amount")
+        .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+        .unwrap_or(lot_row.amount);
+    if listed_amount == 0 || listed_amount > lot_row.amount {
+        return err_reply(400, "INVALID_PARAM", "Listed token amount must be between 1 and held lot amount");
+    }
+    if deploy.fields.kind == crate::bnt_native::BntKind::Item && listed_amount != 1 {
+        return err_reply(400, "INVALID_PARAM", "NFT item listing amount must be 1");
+    }
+    let change_amount = lot_row.amount.saturating_sub(listed_amount);
+
+    // Build fresh holder key for listed lot, fresh BRC-29 listing key for offer token, and payout address.
+    let (lot_prefix, lot_suffix) =
+        crate::bnt_native::fresh_derivation(&format!("market-lot:{}", deploy.asset_id));
+    let lot_holder_privkey = match crate::bnt_native::derive_holder_privkey(
+        deriver,
+        deploy.fields.mode,
+        &lot_prefix,
+        &lot_suffix,
+    ) {
+        Ok(k) => k,
+        Err(r) => return r.to_reply(),
+    };
+    let lot_holder_pub = match lot_holder_privkey.public_key_compressed() {
+        Ok(p) => p,
+        Err(e) => return err_reply(500, "SIGN_FAILED", &format!("Lot pubkey failed: {e}")),
+    };
+    let lot_locking_script = match crate::bnt_native::bnt_held_lock(
+        &deploy.asset_id,
+        listed_amount,
+        &deploy.fields,
+        &lot_holder_pub,
+    ) {
+        Ok(s) => s,
+        Err(r) => return r.to_reply(),
+    };
+
+    let rnd1 = SecretKeyBytes::random();
+    let rnd2 = SecretKeyBytes::random();
+    let listing_prefix = BASE64.encode(&rnd1.as_bytes()[..12]);
+    let listing_suffix = BASE64.encode(&rnd1.as_bytes()[12..24]);
+    let payout_suffix = BASE64.encode(&rnd2.as_bytes()[12..24]);
+    let listing_key_id = format!("{listing_prefix} {listing_suffix}");
+    let payout_key_id = format!("{listing_prefix} {payout_suffix}");
+    let listing_privkey = match deriver.derive_private_key(BRC29_PROTOCOL, &listing_key_id, Counterparty::SelfParty) {
+        Ok(k) => k,
+        Err(e) => return err_reply(500, "SIGN_FAILED", &format!("Listing key derivation failed: {e}")),
+    };
+    let listing_pub = match listing_privkey.public_key_compressed() {
+        Ok(p) => p,
+        Err(e) => return err_reply(500, "SIGN_FAILED", &format!("Listing pubkey failed: {e}")),
+    };
+    let listing_key_hex = encode_hex(&listing_pub);
+    let payout_pub = match deriver.derive_public_key(BRC29_PROTOCOL, &payout_key_id, Counterparty::SelfParty, true) {
+        Ok(p) => p,
+        Err(e) => return err_reply(500, "SIGN_FAILED", &format!("Payout key derivation failed: {e}")),
+    };
+    let pay_to = p2pkh_address_from_pubkey(&payout_pub, false);
+    let nonce = encode_hex(&rnd2.as_bytes()[..16]);
+
+    // Build BRC-254 listing proof (v: 255 for open BNT, v: 253 for countersigned IPT).
+    let provenance = if deploy.fields.mode == crate::bnt_native::BntMode::Open {
+        json!({
+            "v": 255,
+            "assetId": deploy.asset_id,
+            "kind": deploy.fields.kind.as_str(),
+            "amt": listed_amount.to_string(),
+            "package": {
+                "deployTxid": deploy.txid,
+                "deployVout": deploy.vout,
+                "sourceOutpoint": dot_outpoint,
+            },
+        })
+    } else {
+        json!({
+            "v": 253,
+            "assetId": deploy.asset_id,
+            "kind": deploy.fields.kind.as_str(),
+            "amt": listed_amount.to_string(),
+        })
+    };
+    let (provenance_hash, provenance_size) = match hash_market_provenance(&provenance) {
+        Ok(v) => v,
+        Err(e) => return err_reply(400, "ITEM_ORIGIN_UNPROVEN", &format!("Invalid token proof JSON: {e}")),
+    };
+
+    let fields = MarketOfferFields {
+        magic: MARKET_OFFER_MAGIC.to_string(),
+        version: MARKET_OFFER_VERSION,
+        item_vout: MARKET_ITEM_VOUT,
+        seller_identity_key: summary.identity_key.to_ascii_lowercase(),
+        listing_key: Some(listing_key_hex.clone()),
+        pay_to: pay_to.clone(),
+        gross_price_sats: price_sats,
+        fee_identity_key: MARKET_FEE_IDENTITY_KEY.to_string(),
+        fee_pay_to: MARKET_FEE_PAY_TO_ADDRESS.to_string(),
+        fee_basis_points: MARKET_FEE_BASIS_POINTS,
+        exact_fee_sats: amounts.fee_sats,
+        provenance_hash: provenance_hash.clone(),
+        provenance_size: provenance_size as u64,
+        provenance_version: MARKET_PROVENANCE_VERSION,
+        expires_at,
+        nonce: nonce.clone(),
+        deposit_sats: MARKET_OFFER_DEPOSIT_SATS,
+        messagebox: messagebox.clone(),
+    };
+    let offer_locking_script_hex = match encode_market_offer(&fields, deriver) {
+        Ok(hex) => hex,
+        Err(reply) => return reply,
+    };
+    let offer_locking_script = match decode_hex(&offer_locking_script_hex) {
+        Ok(b) => b,
+        Err(_) => return err_reply(500, "ENCODE_FAILED", "Failed to decode offer locking script"),
+    };
+
+    let item_name = deploy
+        .fields
+        .name
+        .clone()
+        .or_else(|| deploy.fields.sym.clone())
+        .unwrap_or_else(|| format!("{filing} {}", &deploy.asset_id[..8.min(deploy.asset_id.len())]));
+    let seller_keys_json = json!({
+        "lotHolder": {
+            "derivationPrefix": lot_prefix,
+            "derivationSuffix": lot_suffix,
+            "mode": deploy.fields.mode.as_str(),
+        },
+        "listing": {
+            "derivationPrefix": listing_prefix,
+            "derivationSuffix": listing_suffix,
+            "senderIdentityKey": summary.identity_key.to_ascii_lowercase(),
+        },
+        "payout": {
+            "derivationPrefix": listing_prefix,
+            "derivationSuffix": payout_suffix,
+            "senderIdentityKey": summary.identity_key.to_ascii_lowercase(),
+        },
+    });
+
+    let mut outputs = vec![
+        SendOutputSpec {
+            locking_script: lot_locking_script.clone(),
+            satoshis: 1,
+        },
+        SendOutputSpec {
+            locking_script: offer_locking_script.clone(),
+            satoshis: MARKET_OFFER_DEPOSIT_SATS,
+        },
+    ];
+    let mut extra_new_outputs = vec![
+        NewOutputSpec {
+            vout: MARKET_ITEM_VOUT,
+            satoshis: 1,
+            basket: filing.to_string(),
+            is_change: false,
+            derivation_json: Some(crate::bnt_native::bnt_utxo_derivation_json(
+                Some(&deploy.asset_id),
+                &deploy.fields,
+                "held",
+                listed_amount,
+                &lot_prefix,
+                &lot_suffix,
+                &summary.identity_key,
+                "Listed token lot",
+            )),
+            script_bytes: Some(lot_locking_script.clone()),
+        },
+        NewOutputSpec {
+            vout: MARKET_OFFER_VOUT,
+            satoshis: MARKET_OFFER_DEPOSIT_SATS,
+            basket: "market-offers".to_string(),
+            is_change: false,
+            derivation_json: Some(
+                json!({
+                    "type": "brc29",
+                    "derivationPrefix": listing_prefix,
+                    "derivationSuffix": listing_suffix,
+                    "tags": ["brc48", format!("nonce:{nonce}"), format!("{filing}:{}", deploy.asset_id)],
+                    "fields": fields,
+                    "sellerKeys": seller_keys_json,
+                })
+                .to_string(),
+            ),
+            script_bytes: Some(offer_locking_script.clone()),
+        },
+    ];
+
+    let mut token_change_row: Option<(String, String, Vec<u8>)> = None;
+    if change_amount > 0 {
+        let (chg_prefix, chg_suffix) =
+            crate::bnt_native::fresh_derivation(&format!("market-lot-chg:{}", deploy.asset_id));
+        let chg_pub = match crate::bnt_native::derive_holder_pub(
+            deriver,
+            deploy.fields.mode,
+            &chg_prefix,
+            &chg_suffix,
+            None,
+        ) {
+            Ok(p) => p,
+            Err(r) => return r.to_reply(),
+        };
+        let chg_script = match crate::bnt_native::bnt_held_lock(
+            &deploy.asset_id,
+            change_amount,
+            &deploy.fields,
+            &chg_pub,
+        ) {
+            Ok(s) => s,
+            Err(r) => return r.to_reply(),
+        };
+        outputs.push(SendOutputSpec {
+            locking_script: chg_script.clone(),
+            satoshis: 1,
+        });
+        extra_new_outputs.push(NewOutputSpec {
+            vout: 2,
+            satoshis: 1,
+            basket: filing.to_string(),
+            is_change: false,
+            derivation_json: Some(crate::bnt_native::bnt_utxo_derivation_json(
+                Some(&deploy.asset_id),
+                &deploy.fields,
+                "held",
+                change_amount,
+                &chg_prefix,
+                &chg_suffix,
+                &summary.identity_key,
+                "Token listing change",
+            )),
+            script_bytes: Some(chg_script.clone()),
+        });
+        token_change_row = Some((chg_prefix, chg_suffix, chg_script));
+    }
+
+    let sent = services.engine.runtime_handle().block_on(async {
+        let _ = services.seed_engine_from_toolbox_if_empty(summary).await;
+        crate::native_services::ensure_holding_fresh(services)
+            .await
+            .map_err(|e| e.to_string())?;
+        services
+            .engine
+            .send_bsv(
+                SendBsvRequest {
+                    account_id: summary.account_id.clone(),
+                    generation: summary.generation,
+                    outputs,
+                    description: format!("List {listed_amount} {item_name} ({filing})"),
+                    counterparty: None,
+                    app_origin: Some("https://market.handcash.io".into()),
+                    sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
+                    broadcast: true,
+                    extra_inputs: Vec::new(),
+                    extra_new_outputs,
+                    tx_type: Some("market-list".to_string()),
+                    mark_items_dirty: true,
+                },
+                deriver,
+            )
+            .await
+            .map_err(|e| e.to_string())
+    });
+    let sent = match sent {
+        Ok(s) => s,
+        Err(err) => {
+            let code = if err.to_ascii_lowercase().contains("insufficient") {
+                "INSUFFICIENT_FUNDS"
+            } else {
+                "MARKET_LISTING_FAILED"
+            };
+            return err_reply(400, code, &err);
+        }
+    };
+
+    let settlement_unlocks = match build_token_market_settlement_unlocks(
+        &sent.txid,
+        &lot_locking_script,
+        &offer_locking_script,
+        &pay_to,
+        price_sats,
+        MARKET_FEE_PAY_TO_ADDRESS,
+        &lot_holder_privkey,
+        &listing_privkey,
+    ) {
+        Ok(u) => u,
+        Err(reply) => return reply,
+    };
+
+    // Update durable BNT/IPT ledger: mark old lot spent, add listed lot (vout 0) and optional change (vout 2).
+    let mut updated_ledger = crate::bnt_native::load_ledger(services, summary);
+    for row in &mut updated_ledger.rows {
+        if row.outpoint == dot_outpoint {
+            row.spent = true;
+        }
+    }
+    updated_ledger.rows.push(crate::bnt_native::StoredBntRow {
+        outpoint: format!("{}.{MARKET_ITEM_VOUT}", sent.txid),
+        txid: sent.txid.clone(),
+        vout: MARKET_ITEM_VOUT,
+        asset_id: deploy.asset_id.clone(),
+        basket: filing.to_string(),
+        form: "held".into(),
+        amount: listed_amount,
+        authority: false,
+        issued: None,
+        locking_script_hex: encode_hex(&lot_locking_script),
+        derivation_prefix: lot_prefix,
+        derivation_suffix: lot_suffix,
+        spent: false,
+    });
+    if let Some((chg_prefix, chg_suffix, chg_script)) = token_change_row {
+        updated_ledger.rows.push(crate::bnt_native::StoredBntRow {
+            outpoint: format!("{}.2", sent.txid),
+            txid: sent.txid.clone(),
+            vout: 2,
+            asset_id: deploy.asset_id.clone(),
+            basket: filing.to_string(),
+            form: "held".into(),
+            amount: change_amount,
+            authority: false,
+            issued: None,
+            locking_script_hex: encode_hex(&chg_script),
+            derivation_prefix: chg_prefix,
+            derivation_suffix: chg_suffix,
+            spent: false,
+        });
+    }
+    crate::bnt_native::save_ledger(services, summary, &updated_ledger);
+
+    let listed_outpoint = format!("{}_{MARKET_ITEM_VOUT}", sent.txid);
+    let offer_outpoint = format!("{}_{MARKET_OFFER_VOUT}", sent.txid);
+    let advert_beef_b64 = BASE64.encode(&sent.atomic_beef);
+    mutate_market_auths(services, summary, |auths| {
+        auths.insert(
+            listed_outpoint.clone(),
+            LocalMarketListingAuth {
+                outpoint: listed_outpoint.clone(),
+                offer_outpoint: offer_outpoint.clone(),
+                nonce: nonce.clone(),
+                seller: summary.identity_key.to_ascii_lowercase(),
+                origin: deploy.asset_id.clone(),
+                price_sats,
+                state: "active".into(),
+                txid: sent.txid.clone(),
+                updated_at: listed_at,
+                asset_type: filing.to_string(),
+                asset_id: Some(deploy.asset_id.clone()),
+                token_amount: Some(listed_amount),
+                provenance_hash: provenance_hash.clone(),
+                pay_to: pay_to.clone(),
+                item_name: item_name.clone(),
+                listing_beef_b64: Some(advert_beef_b64.clone()),
+                seller_keys: Some(seller_keys_json.clone()),
+                settled_txid: None,
+                publish: None,
+            },
+        );
+    });
+
+    services.record_app_activity(
+        summary,
+        json!({
+            "id": format!("market-list:{}", sent.txid),
+            "kind": "action",
+            "method": "market-list",
+            "origin": "wallet",
+            "txid": sent.txid,
+            "sats": 0,
+            "status": "complete",
+            "note": format!("Listed {listed_amount} {item_name} for {price_sats} sats"),
+            "at": listed_at,
+        }),
+    );
+    services.notify_snapshot_changed();
+
+    let advert = json!({
+        "outpoint": listed_outpoint,
+        "offerOutpoint": offer_outpoint,
+        "offerLockingScript": offer_locking_script_hex,
+        "assetType": filing,
+        "assetId": deploy.asset_id,
+        "amount": listed_amount.to_string(),
+        "seller": fields.seller_identity_key,
+        "payTo": fields.pay_to,
+        "priceSats": fields.gross_price_sats,
+        "feeIdentityKey": fields.fee_identity_key,
+        "feePayTo": fields.fee_pay_to,
+        "feeBasisPoints": fields.fee_basis_points,
+        "exactFeeSats": fields.exact_fee_sats,
+        "depositSats": fields.deposit_sats,
+        "messagebox": fields.messagebox,
+        "origin": deploy.asset_id,
+        "provenanceHash": fields.provenance_hash,
+        "provenanceSize": fields.provenance_size,
+        "provenanceVersion": fields.provenance_version,
+        "listedAt": listed_at,
+        "expiresAt": fields.expires_at,
+        "nonce": fields.nonce,
+        "listingBeefB64": advert_beef_b64,
+        "settlementUnlocks": settlement_unlocks,
+    });
+
+    json_reply(
+        200,
+        json!({
+            "listing": advert,
+            "provenance": provenance,
+            "txid": sent.txid,
+            "beef": sent.atomic_beef,
+            "token": {
+                "outpoint": offer_outpoint,
+                "outputIndex": MARKET_OFFER_VOUT,
+                "satoshis": MARKET_OFFER_DEPOSIT_SATS,
+                "lockingScript": offer_locking_script_hex,
+                "fields": fields,
+            },
+        }),
+    )
+}
+
+/// Pre-consent validation for `createCancelMarketListingAdvert`.
+pub fn preflight_create_cancel_market_listing_advert(
+    services: &AppServices,
+    summary: &SessionSummary,
+    origin: &str,
+    body: &Value,
+) -> Result<(), BridgeReply> {
+    preflight_market_origin_only(services, origin)?;
+    if summary.chain != "main" {
+        return Err(err_reply(
+            400,
+            "MARKET_CHAIN_MISMATCH",
+            "Market settlement is mainnet only.",
+        ));
+    }
+    let raw_outpoint = body
+        .get("outpoint")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err_reply(400, "INVALID_PARAM", "outpoint is required"))?;
+    let (txid, vout) = parse_outpoint(raw_outpoint)?;
+    let norm_op = format!("{txid}_{vout}");
+    let auths = load_market_auths(services, summary);
+    let Some(auth) = auths.get(&norm_op) else {
+        return Err(err_reply(
+            400,
+            "LISTING_NOT_FOUND",
+            "No local market listing authorization found for this outpoint.",
+        ));
+    };
+    if let Some(nonce) = body.get("nonce").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if !auth.nonce.eq_ignore_ascii_case(nonce) {
+            return Err(err_reply(
+                400,
+                "LISTING_NONCE_MISMATCH",
+                "Listing nonce does not match local authorization.",
+            ));
+        }
+    }
+    if !auth.seller.eq_ignore_ascii_case(&summary.identity_key) {
+        return Err(err_reply(
+            403,
+            "MARKET_SELLER_MISMATCH",
+            "Only the seller who created this listing can cancel it.",
+        ));
+    }
+    if !matches!(auth.state.as_str(), "active" | "reserved" | "publish_failed") {
+        return Err(err_reply(
+            400,
+            "LISTING_NOT_CANCELLABLE",
+            &format!("Listing is already in state '{}' and cannot be cancelled.", auth.state),
+        ));
+    }
+    Ok(())
+}
+
+/// Execute `createCancelMarketListingAdvert` natively through `WalletEngine::cancel_market_listing`.
+pub fn create_cancel_market_listing_advert(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    body: &Value,
+) -> BridgeReply {
+    if summary.chain != "main" {
+        return err_reply(
+            400,
+            "MARKET_CHAIN_MISMATCH",
+            "Market settlement is mainnet only.",
+        );
+    }
+    let (item_txid, item_vout) = match body
+        .get("outpoint")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err_reply(400, "INVALID_PARAM", "outpoint is required"))
+        .and_then(parse_outpoint)
+    {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    let norm_op = format!("{item_txid}_{item_vout}");
+    let auths = load_market_auths(services, summary);
+    let Some(auth) = auths.get(&norm_op).cloned() else {
+        return err_reply(
+            400,
+            "LISTING_NOT_FOUND",
+            "No local market listing authorization found for this outpoint.",
+        );
+    };
+    if let Some(nonce) = body.get("nonce").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if !auth.nonce.eq_ignore_ascii_case(nonce) {
+            return err_reply(
+                400,
+                "LISTING_NONCE_MISMATCH",
+                "Listing nonce does not match local authorization.",
+            );
+        }
+    }
+    if !auth.seller.eq_ignore_ascii_case(&summary.identity_key) {
+        return err_reply(
+            403,
+            "MARKET_SELLER_MISMATCH",
+            "Only the seller who created this listing can cancel it.",
+        );
+    }
+    if !matches!(auth.state.as_str(), "active" | "reserved" | "publish_failed") {
+        return err_reply(
+            400,
+            "LISTING_NOT_CANCELLABLE",
+            &format!("Listing is already in state '{}' and cannot be cancelled.", auth.state),
+        );
+    }
+    let (offer_txid, offer_vout) = match parse_outpoint(&auth.offer_outpoint) {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    let listing_beef = auth
+        .listing_beef_b64
+        .as_deref()
+        .and_then(|b64| BASE64.decode(b64.trim()).ok())
+        .or_else(|| body_beef_bytes(body, &item_txid))
+        .or_else(|| {
+            services
+                .engine
+                .get_tx_source_bytes(&summary.account_id, summary.generation, &item_txid)
+                .ok()
+                .flatten()
+                .and_then(|(kind, bytes)| {
+                    if kind == "beef" {
+                        Some(bytes)
+                    } else {
+                        let mut b = Beef::default();
+                        b.merge_raw_tx(&bytes).ok()?;
+                        b.to_bytes().ok()
+                    }
+                })
+        });
+    let Some(listing_beef) = listing_beef else {
+        return err_reply(
+            400,
+            "MISSING_LISTING_BEEF",
+            "Listing BEEF is unavailable for cancellation.",
+        );
+    };
+
+    // Derive seller listing key (for offer token) and item/lot signing key.
+    let Some(seller_keys) = auth.seller_keys.as_ref() else {
+        return err_reply(
+            400,
+            "MISSING_SELLER_KEYS",
+            "Listing seller keys are unavailable for cancellation.",
+        );
+    };
+    let list_prefix = seller_keys
+        .get("listing")
+        .and_then(|l| l.get("derivationPrefix"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let list_suffix = seller_keys
+        .get("listing")
+        .and_then(|l| l.get("derivationSuffix"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if list_prefix.is_empty() || list_suffix.is_empty() {
+        return err_reply(400, "MISSING_SELLER_KEYS", "Listing key derivation metadata is incomplete.");
+    }
+    let offer_signing_key = match deriver.derive_private_key(
+        BRC29_PROTOCOL,
+        &format!("{list_prefix} {list_suffix}"),
+        Counterparty::SelfParty,
+    ) {
+        Ok(k) => k,
+        Err(e) => return err_reply(500, "SIGN_FAILED", &format!("Offer key derivation failed: {e}")),
+    };
+
+    let is_token = is_token_market_filing(&auth.asset_type);
+    let (item_signing_key, return_locking_script, return_output_spec, returned_token_meta) = if is_token {
+        let lot_prefix = seller_keys
+            .get("lotHolder")
+            .and_then(|l| l.get("derivationPrefix"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let lot_suffix = seller_keys
+            .get("lotHolder")
+            .and_then(|l| l.get("derivationSuffix"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mode = if auth.asset_type.starts_with("ipt") {
+            crate::bnt_native::BntMode::Countersign
+        } else {
+            crate::bnt_native::BntMode::Open
+        };
+        let kind = if auth.asset_type.ends_with("nft") {
+            crate::bnt_native::BntKind::Item
+        } else {
+            crate::bnt_native::BntKind::Token
+        };
+        let lot_sk = match crate::bnt_native::derive_holder_privkey(deriver, mode, lot_prefix, lot_suffix) {
+            Ok(k) => k,
+            Err(r) => return r.to_reply(),
+        };
+        let asset_id = auth.asset_id.clone().unwrap_or_else(|| auth.origin.clone());
+        let amount = auth.token_amount.unwrap_or(1);
+        let ledger = crate::bnt_native::load_ledger(services, summary);
+        let deploy_fields = ledger
+            .deploys
+            .iter()
+            .find(|d| d.asset_id.eq_ignore_ascii_case(&asset_id))
+            .map(|d| d.fields.clone())
+            .unwrap_or_else(|| crate::bnt_native::BntDeployFields {
+                mode,
+                kind,
+                iss: vec![summary.identity_key.clone()],
+                m: 1,
+                bcn: None,
+                rel: None,
+                relk: None,
+                k: None,
+                sil: None,
+                auth: false,
+                max: None,
+                size: None,
+                sym: None,
+                name: Some(auth.item_name.clone()),
+                dec: None,
+                icon: None,
+                ctype: None,
+                c: None,
+                col: None,
+            });
+        let (ret_prefix, ret_suffix) = crate::bnt_native::fresh_derivation(&format!("market-cancel:{asset_id}"));
+        let ret_pub = match crate::bnt_native::derive_holder_pub(deriver, mode, &ret_prefix, &ret_suffix, None) {
+            Ok(p) => p,
+            Err(r) => return r.to_reply(),
+        };
+        let ret_script = match crate::bnt_native::bnt_held_lock(&asset_id, amount, &deploy_fields, &ret_pub) {
+            Ok(s) => s,
+            Err(r) => return r.to_reply(),
+        };
+        let deriv_json = crate::bnt_native::bnt_utxo_derivation_json(
+            Some(&asset_id),
+            &deploy_fields,
+            "held",
+            amount,
+            &ret_prefix,
+            &ret_suffix,
+            &summary.identity_key,
+            "Returned token lot",
+        );
+        let spec = NewOutputSpec {
+            vout: 0,
+            satoshis: 1,
+            basket: auth.asset_type.clone(),
+            is_change: false,
+            derivation_json: Some(deriv_json),
+            script_bytes: Some(ret_script.clone()),
+        };
+        (lot_sk, ret_script.clone(), spec, Some((asset_id, auth.asset_type.clone(), amount, encode_hex(&ret_script), ret_prefix, ret_suffix)))
+    } else {
+        let rnd = SecretKeyBytes::random();
+        let ret_prefix = BASE64.encode(&rnd.as_bytes()[..12]);
+        let ret_suffix = BASE64.encode(&rnd.as_bytes()[12..24]);
+        let ret_pub = match deriver.derive_public_key(
+            BRC29_PROTOCOL,
+            &format!("{ret_prefix} {ret_suffix}"),
+            Counterparty::SelfParty,
+            true,
+        ) {
+            Ok(p) => p,
+            Err(e) => return err_reply(500, "SIGN_FAILED", &format!("Return key derivation failed: {e}")),
+        };
+        let ret_script = p2pkh_locking_script_from_pubkey(&ret_pub);
+        let deriv_json = json!({
+            "type": "brc29",
+            "derivationPrefix": ret_prefix,
+            "derivationSuffix": ret_suffix,
+            "origin": auth.origin,
+            "name": auth.item_name,
+            "tags": ["ordinal", format!("origin:{}", auth.origin.replace('_', "."))],
+        })
+        .to_string();
+        let spec = NewOutputSpec {
+            vout: 0,
+            satoshis: 1,
+            basket: "1sat".to_string(),
+            is_change: false,
+            derivation_json: Some(deriv_json),
+            script_bytes: Some(ret_script.clone()),
+        };
+        (offer_signing_key.clone(), ret_script, spec, None)
+    };
+
+    let sent = services.engine.runtime_handle().block_on(async {
+        let _ = services.seed_engine_from_toolbox_if_empty(summary).await;
+        crate::native_services::ensure_holding_fresh(services)
+            .await
+            .map_err(|e| e.to_string())?;
+        services
+            .engine
+            .cancel_market_listing(
+                CancelMarketListingRequest {
+                    account_id: summary.account_id.clone(),
+                    generation: summary.generation,
+                    item_txid: item_txid.clone(),
+                    item_vout,
+                    offer_txid: offer_txid.clone(),
+                    offer_vout,
+                    item_signing_key,
+                    item_is_p2pkh: !is_token,
+                    offer_signing_key,
+                    listing_beef,
+                    return_locking_script,
+                    return_output_spec,
+                    description: format!("Cancel listing for {}", auth.item_name),
+                    app_origin: Some("https://market.handcash.io".into()),
+                    sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
+                    broadcast: true,
+                },
+                deriver,
+            )
+            .await
+            .map_err(|e| e.to_string())
+    });
+
+    match sent {
+        Ok(res) => {
+            let now = now_ms();
+            let _ = services.engine.reconcile_spent_outpoints(
+                &summary.account_id,
+                summary.generation,
+                &[
+                    (format!("{item_txid}.{item_vout}"), Some(res.txid.clone())),
+                    (format!("{offer_txid}.{offer_vout}"), Some(res.txid.clone())),
+                ],
+            );
+            if let Some((asset_id, basket, amount, script_hex, prefix, suffix)) = returned_token_meta {
+                let mut ledger = crate::bnt_native::load_ledger(services, summary);
+                let listed_dot = format!("{item_txid}.{item_vout}");
+                for row in &mut ledger.rows {
+                    if row.outpoint == listed_dot {
+                        row.spent = true;
+                    }
+                }
+                ledger.rows.push(crate::bnt_native::StoredBntRow {
+                    outpoint: format!("{}.0", res.txid),
+                    txid: res.txid.clone(),
+                    vout: 0,
+                    asset_id,
+                    basket,
+                    form: "held".into(),
+                    amount,
+                    authority: false,
+                    issued: None,
+                    locking_script_hex: script_hex,
+                    derivation_prefix: prefix,
+                    derivation_suffix: suffix,
+                    spent: false,
+                });
+                crate::bnt_native::save_ledger(services, summary, &ledger);
+            }
+            mutate_market_auths(services, summary, |map| {
+                if let Some(a) = map.get_mut(&norm_op) {
+                    a.state = "cancelled".into();
+                    a.updated_at = now;
+                }
+            });
+            services.record_app_activity(
+                summary,
+                json!({
+                    "id": format!("market-cancel:{}", res.txid),
+                    "kind": "action",
+                    "method": "market-cancel",
+                    "origin": "wallet",
+                    "txid": res.txid,
+                    "sats": 0,
+                    "status": "complete",
+                    "note": format!("Cancelled listing for {}", auth.item_name),
+                    "at": now,
+                }),
+            );
+            services.notify_snapshot_changed();
+            json_reply(
+                200,
+                json!({
+                    "action": "cancel",
+                    "itemOutpoint": auth.outpoint,
+                    "offerOutpoint": auth.offer_outpoint,
+                    "txid": res.txid,
+                    "beef": res.atomic_beef,
+                }),
+            )
+        }
+        Err(err) => {
+            let code = if err.to_ascii_lowercase().contains("insufficient") {
+                "INSUFFICIENT_FUNDS"
+            } else {
+                "MARKET_CANCEL_FAILED"
+            };
+            err_reply(400, code, &err)
+        }
+    }
+}
+
+/// `getMarketSettlementReceipt` endpoint: recover or verify a signed `MarketSettlementReceipt`
+/// for the given `intent` from durable storage (or issue one via `MarketSellerSettlementMachine`
+/// when this wallet is the seller of a locally settled listing).
+pub fn get_market_settlement_receipt(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    body: &Value,
+) -> BridgeReply {
+    let Some(raw_intent) = body.get("intent").filter(|v| v.is_object()) else {
+        return err_reply(400, "INVALID_PARAM", "intent object is required");
+    };
+    let intent: MarketPurchaseIntent = match serde_json::from_value(raw_intent.clone()) {
+        Ok(i) => i,
+        Err(_) => return err_reply(400, "INVALID_PURCHASE_INTENT", "Malformed purchase intent"),
+    };
+    let now = now_ms();
+    let receipts = load_market_receipts(services, summary);
+    if let Some(receipt) = receipts.get(&intent.intent_id) {
+        if verify_market_settlement_receipt(receipt, &intent, now) {
+            return json_reply(200, serde_json::to_value(receipt).unwrap_or(Value::Null));
+        }
+    }
+    // If this wallet is the seller and already recorded a settled txid for the listing, issue & persist receipt.
+    if summary.identity_key.eq_ignore_ascii_case(&intent.seller) {
+        let norm_op = intent.outpoint.trim().to_ascii_lowercase().replace('.', "_");
+        let auths = load_market_auths(services, summary);
+        if let Some(auth) = auths.get(&norm_op) {
+            if let Some(ref settled_txid) = auth.settled_txid {
+                if let Ok(receipt) = settle_market_listing_as_seller(
+                    services,
+                    summary,
+                    deriver,
+                    &intent,
+                    &auth.offer_outpoint,
+                    settled_txid,
+                    &auth.asset_type,
+                    None,
+                ) {
+                    return json_reply(200, serde_json::to_value(receipt).unwrap_or(Value::Null));
+                }
+            }
+        }
+    }
+    json_reply(200, Value::Null)
+}
+
 /// Standalone `createMarketPurchaseIntent` BRC-100 endpoint.
 pub fn create_market_purchase_intent_endpoint(
     summary: &SessionSummary,
@@ -1923,10 +3531,12 @@ pub fn verify_market_listing_provenance(body: &Value) -> BridgeReply {
     let Some(listing) = body.get("listing").filter(|v| v.is_object()) else {
         return fail("INVALID_LISTING");
     };
-    if let Some(at) = listing.get("assetType").and_then(Value::as_str) {
-        if at != "ordinal" {
-            return fail("MARKET_ASSET_UNSUPPORTED");
-        }
+    let asset_type = listing
+        .get("assetType")
+        .and_then(Value::as_str)
+        .unwrap_or("ordinal");
+    if !is_supported_market_asset_type(asset_type) {
+        return fail("MARKET_ASSET_UNSUPPORTED");
     }
     let Some(provenance) = body.get("provenance").filter(|v| v.is_object()) else {
         return fail("INVALID_PROVENANCE_VERSION");
@@ -1935,7 +3545,12 @@ pub fn verify_market_listing_provenance(body: &Value) -> BridgeReply {
         .get("v")
         .or_else(|| provenance.get("version"))
         .and_then(Value::as_u64);
-    if prov_ver != Some(2) {
+    let expected_ver = match asset_type {
+        "bntft" | "bntnft" => 255,
+        "iptft" | "iptnft" => 253,
+        _ => 2,
+    };
+    if prov_ver != Some(expected_ver) {
         return fail("INVALID_PROVENANCE_VERSION");
     }
     let Some(offer_hex) = listing.get("offerLockingScript").and_then(Value::as_str) else {
@@ -1957,6 +3572,19 @@ pub fn verify_market_listing_provenance(body: &Value) -> BridgeReply {
     if actual_hash != listed_hash || actual_hash != token.provenance_hash || actual_size as u64 != token.provenance_size {
         return fail("PROVENANCE_COMMITMENT_MISMATCH");
     }
+    if is_token_market_filing(asset_type) {
+        let asset_id = provenance.get("assetId").and_then(Value::as_str).unwrap_or("");
+        let amt_ok = provenance
+            .get("amt")
+            .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+            .is_some_and(|n| n > 0);
+        let expected_kind = if asset_type.ends_with("nft") { "item" } else { "token" };
+        let kind_ok = provenance.get("kind").and_then(Value::as_str) == Some(expected_kind);
+        if asset_id.is_empty() || !amt_ok || !kind_ok {
+            return fail("INVALID_TOKEN_PROOF");
+        }
+        return json_reply(200, json!({ "verified": true, "reason": Value::Null }));
+    }
     let Some(beef_b64) = provenance.get("beefB64").and_then(Value::as_str) else {
         return fail("INVALID_PROVENANCE_BEEF");
     };
@@ -1974,14 +3602,18 @@ pub fn verify_market_listing_provenance(body: &Value) -> BridgeReply {
     }
 }
 
-/// `getMarketListingStatus` endpoint.
-pub fn get_market_listing_status(body: &Value) -> BridgeReply {
+/// `getMarketListingStatus` endpoint (backed by durable storage).
+pub fn get_market_listing_status(
+    services: &AppServices,
+    summary: &SessionSummary,
+    body: &Value,
+) -> BridgeReply {
     let outpoint = body
         .get("outpoint")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase().replace('.', "_"))
         .unwrap_or_default();
-    let auths = local_market_auths().lock().unwrap_or_else(|e| e.into_inner());
+    let auths = load_market_auths(services, summary);
     if let Some(auth) = auths.get(&outpoint) {
         json_reply(
             200,
@@ -1991,9 +3623,11 @@ pub fn get_market_listing_status(body: &Value) -> BridgeReply {
                 "nonce": auth.nonce,
                 "seller": auth.seller,
                 "origin": auth.origin,
+                "assetType": auth.asset_type,
                 "priceSats": auth.price_sats,
                 "state": auth.state,
                 "txid": auth.txid,
+                "publish": auth.publish,
                 "updatedAt": auth.updated_at,
             }),
         )
@@ -2002,36 +3636,57 @@ pub fn get_market_listing_status(body: &Value) -> BridgeReply {
     }
 }
 
-/// `markMarketListingPublished` endpoint.
-pub fn mark_market_listing_published(body: &Value) -> BridgeReply {
+/// `markMarketListingPublished` endpoint (backed by durable storage).
+pub fn mark_market_listing_published(
+    services: &AppServices,
+    summary: &SessionSummary,
+    body: &Value,
+) -> BridgeReply {
     let txid = body
         .get("txid")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
     if !txid.is_empty() {
-        let mut auths = local_market_auths().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(auth) = auths.values_mut().find(|a| a.txid == txid) {
-            auth.state = "active".into();
-            auth.updated_at = now_ms();
-        }
+        let now = now_ms();
+        mutate_market_auths(services, summary, |auths| {
+            if let Some(auth) = auths.values_mut().find(|a| a.txid == txid) {
+                auth.state = "active".into();
+                auth.publish = Some(json!({ "kind": "published", "at": now }));
+                auth.updated_at = now;
+            }
+        });
     }
     json_reply(200, json!({ "ok": true }))
 }
 
-/// `markMarketListingPublishFailed` endpoint.
-pub fn mark_market_listing_publish_failed(body: &Value) -> BridgeReply {
+/// `markMarketListingPublishFailed` endpoint (backed by durable storage).
+pub fn mark_market_listing_publish_failed(
+    services: &AppServices,
+    summary: &SessionSummary,
+    body: &Value,
+) -> BridgeReply {
     let txid = body
         .get("txid")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
+    let reason = body
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Could not publish listing")
+        .to_string();
     if !txid.is_empty() {
-        let mut auths = local_market_auths().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(auth) = auths.values_mut().find(|a| a.txid == txid) {
-            auth.state = "publish_failed".into();
-            auth.updated_at = now_ms();
-        }
+        let now = now_ms();
+        mutate_market_auths(services, summary, |auths| {
+            if let Some(auth) = auths.values_mut().find(|a| a.txid == txid) {
+                auth.state = "publish_failed".into();
+                auth.publish = Some(json!({ "kind": "unpublished", "reason": reason, "at": now }));
+                auth.updated_at = now;
+            }
+        });
     }
     json_reply(200, json!({ "ok": true }))
 }
@@ -2252,5 +3907,280 @@ mod tests {
         )
         .unwrap();
         assert!(verify_ecdsa_der(&listing_pub, &digest, &sig_full[..sig_full.len() - 1]).unwrap());
+    }
+
+    #[test]
+    fn token_v2_settlement_unlocks_verify_with_bip143() {
+        let root = SecretKeyBytes::from_bytes([29u8; 32]).unwrap();
+        let deriver = KeyDeriver::new(root);
+        let seller_ik = deriver.identity_key_hex().unwrap();
+        let lot_sk = crate::bnt_native::derive_holder_privkey(
+            &deriver,
+            crate::bnt_native::BntMode::Open,
+            "lot-p1",
+            "lot-s1",
+        )
+        .unwrap();
+        let lot_pub = lot_sk.public_key_compressed().unwrap();
+        let asset_id = "ab".repeat(20);
+        let deploy_fields = crate::bnt_native::BntDeployFields {
+            mode: crate::bnt_native::BntMode::Open,
+            kind: crate::bnt_native::BntKind::Token,
+            iss: vec![seller_ik.clone()],
+            m: 1,
+            bcn: None,
+            rel: None,
+            relk: None,
+            k: None,
+            sil: None,
+            auth: false,
+            max: None,
+            size: None,
+            sym: Some("TEST".into()),
+            name: Some("Test Token".into()),
+            dec: Some(0),
+            icon: None,
+            ctype: None,
+            c: None,
+            col: None,
+        };
+        let lot_script = crate::bnt_native::bnt_held_lock(&asset_id, 500, &deploy_fields, &lot_pub).unwrap();
+
+        let listing_sk = deriver
+            .derive_private_key(BRC29_PROTOCOL, "tp1 ts1", Counterparty::SelfParty)
+            .unwrap();
+        let listing_pub = listing_sk.public_key_compressed().unwrap();
+        let payout_pk = deriver
+            .derive_public_key(BRC29_PROTOCOL, "tp1 ts2", Counterparty::SelfParty, true)
+            .unwrap();
+        let pay_to = p2pkh_address_from_pubkey(&payout_pk, false);
+
+        let proof = json!({
+            "v": 255,
+            "assetId": asset_id,
+            "kind": "token",
+            "amt": "500",
+            "package": { "deployTxid": "11".repeat(32), "deployVout": 0 }
+        });
+        let (prov_hash, prov_size) = hash_market_provenance(&proof).unwrap();
+        let fields = MarketOfferFields {
+            magic: MARKET_OFFER_MAGIC.into(),
+            version: MARKET_OFFER_VERSION,
+            item_vout: MARKET_ITEM_VOUT,
+            seller_identity_key: seller_ik,
+            listing_key: Some(encode_hex(&listing_pub)),
+            pay_to: pay_to.clone(),
+            gross_price_sats: 2_000,
+            fee_identity_key: MARKET_FEE_IDENTITY_KEY.into(),
+            fee_pay_to: MARKET_FEE_PAY_TO_ADDRESS.into(),
+            fee_basis_points: MARKET_FEE_BASIS_POINTS,
+            exact_fee_sats: 100,
+            provenance_hash: prov_hash.clone(),
+            provenance_size: prov_size as u64,
+            provenance_version: 2,
+            expires_at: None,
+            nonce: "34".repeat(16),
+            deposit_sats: 1,
+            messagebox: PUBLIC_MESSAGEBOX_URL.into(),
+        };
+        let offer_hex = encode_market_offer(&fields, &deriver).unwrap();
+        let offer_script = decode_hex(&offer_hex).unwrap();
+        let listing_txid = "55".repeat(32);
+        let unlocks = build_token_market_settlement_unlocks(
+            &listing_txid,
+            &lot_script,
+            &offer_script,
+            &pay_to,
+            2_000,
+            MARKET_FEE_PAY_TO_ADDRESS,
+            &lot_sk,
+            &listing_sk,
+        )
+        .expect("token unlocks");
+        assert_eq!(unlocks["layout"].as_str(), Some("token-v2"));
+        let listing = json!({
+            "assetType": "bntft",
+            "offerLockingScript": offer_hex,
+            "provenanceHash": prov_hash,
+            "settlementUnlocks": unlocks,
+        });
+        let amounts = calculate_market_settlement(2_000).unwrap();
+        assert!(listing_has_buyer_completable_settlement(&listing, Some(amounts)).is_some());
+
+        // Verify provenance endpoint accepts BNT v255 token proof.
+        let vreply = verify_market_listing_provenance(&json!({
+            "listing": listing,
+            "provenance": proof,
+        }));
+        assert_eq!(vreply.status, 200);
+        let vjson: Value = serde_json::from_str(&vreply.body).unwrap();
+        assert_eq!(vjson["verified"], Value::Bool(true));
+
+        // Verify both token-v2 unlocks against a full buyer settlement tx (vin 0=lot, vin 1=offer, vout 0=seller, vout 1=fee, vout 2=buyer).
+        let item_unlock = decode_hex(unlocks["itemUnlockingScript"].as_str().unwrap()).unwrap();
+        let offer_unlock = decode_hex(unlocks["offerUnlockingScript"].as_str().unwrap()).unwrap();
+        let buyer_tx = Transaction {
+            version: 1,
+            inputs: vec![
+                TxInput { prev_txid: listing_txid.clone(), prev_vout: 0, unlocking_script: item_unlock.clone(), sequence: 0xffff_ffff },
+                TxInput { prev_txid: listing_txid, prev_vout: 1, unlocking_script: offer_unlock.clone(), sequence: 0xffff_ffff },
+                TxInput { prev_txid: "cc".repeat(32), prev_vout: 0, unlocking_script: vec![1, 2], sequence: 0xffff_ffff },
+            ],
+            outputs: vec![
+                TxOutput { satoshis: 1_901, locking_script: address_to_locking_script(&pay_to).unwrap() },
+                TxOutput { satoshis: 100, locking_script: address_to_locking_script(MARKET_FEE_PAY_TO_ADDRESS).unwrap() },
+                TxOutput { satoshis: 1, locking_script: vec![0x51] },
+                TxOutput { satoshis: 5_000, locking_script: vec![0x52] },
+            ],
+            lock_time: 0,
+        };
+        let lot_sig_len = item_unlock[0] as usize;
+        let lot_sig_full = &item_unlock[1..1 + lot_sig_len];
+        assert_eq!(*lot_sig_full.last().unwrap(), SELLER_SIGHASH_BYTE);
+        let lot_digest = bip143_sighash(
+            &buyer_tx,
+            0,
+            &lot_script,
+            1,
+            SIGHASH_SINGLE | SIGHASH_FORKID | SIGHASH_ANYONECANPAY,
+        )
+        .unwrap();
+        assert!(verify_ecdsa_der(&lot_pub, &lot_digest, &lot_sig_full[..lot_sig_full.len() - 1]).unwrap());
+
+        let off_sig_len = offer_unlock[0] as usize;
+        let off_sig_full = &offer_unlock[1..1 + off_sig_len];
+        assert_eq!(*off_sig_full.last().unwrap(), SELLER_SIGHASH_BYTE);
+        let off_digest = bip143_sighash(
+            &buyer_tx,
+            1,
+            &offer_script,
+            1,
+            SIGHASH_SINGLE | SIGHASH_FORKID | SIGHASH_ANYONECANPAY,
+        )
+        .unwrap();
+        assert!(verify_ecdsa_der(&listing_pub, &off_digest, &off_sig_full[..off_sig_full.len() - 1]).unwrap());
+    }
+
+    #[test]
+    fn settlement_receipt_create_and_verify_roundtrip() {
+        let seller_deriver = KeyDeriver::new(SecretKeyBytes::from_bytes([31u8; 32]).unwrap());
+        let buyer_deriver = KeyDeriver::new(SecretKeyBytes::from_bytes([32u8; 32]).unwrap());
+        let seller_ik = seller_deriver.identity_key_hex().unwrap();
+        let buyer_ik = buyer_deriver.identity_key_hex().unwrap();
+        let amounts = calculate_market_settlement(1_000).unwrap();
+        let listing = json!({
+            "outpoint": format!("{}_0", "7".repeat(64)),
+            "seller": seller_ik,
+            "priceSats": 1_000,
+            "provenanceHash": "8".repeat(64),
+            "nonce": "9".repeat(32),
+        });
+        let intent = create_market_purchase_intent(&buyer_deriver, &buyer_ik, &listing, amounts).unwrap();
+        let txid = "f".repeat(64);
+        // Ordinal-v2 payout indices (2, 3)
+        let receipt = create_market_settlement_receipt(
+            &seller_deriver,
+            &seller_ik,
+            &intent,
+            &txid,
+            2,
+            3,
+            Some(MARKET_FEE_PAY_TO_ADDRESS.into()),
+        )
+        .unwrap();
+        assert!(verify_market_settlement_receipt(&receipt, &intent, now_ms()));
+        // Token-v2 payout indices (0, 1)
+        let token_receipt = create_market_settlement_receipt(
+            &seller_deriver,
+            &seller_ik,
+            &intent,
+            &txid,
+            0,
+            1,
+            None,
+        )
+        .unwrap();
+        assert!(verify_market_settlement_receipt(&token_receipt, &intent, now_ms()));
+        // Invalid payout indices rejected
+        assert!(create_market_settlement_receipt(&seller_deriver, &seller_ik, &intent, &txid, 1, 2, None).is_err());
+    }
+
+    #[test]
+    fn durable_market_auths_and_receipt_endpoint_survive_reload() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-market-durable-{nanos}"));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (summary, _) = svc.create_vault("muser", "password1234", "main").unwrap();
+        let deriver = KeyDeriver::new(svc.active_root_secret().unwrap());
+
+        let txid = "a".repeat(64);
+        let outpoint = format!("{txid}_0");
+        let offer_outpoint = format!("{txid}_1");
+        let nonce = "b".repeat(32);
+        mutate_market_auths(&svc, &summary, |map| {
+            map.insert(
+                outpoint.clone(),
+                LocalMarketListingAuth {
+                    outpoint: outpoint.clone(),
+                    offer_outpoint: offer_outpoint.clone(),
+                    nonce: nonce.clone(),
+                    seller: summary.identity_key.to_ascii_lowercase(),
+                    origin: format!("{}_0", "c".repeat(64)),
+                    price_sats: 1_000,
+                    state: "active".into(),
+                    txid: txid.clone(),
+                    updated_at: now_ms(),
+                    asset_type: "ordinal".into(),
+                    asset_id: None,
+                    token_amount: None,
+                    provenance_hash: "d".repeat(64),
+                    pay_to: MARKET_FEE_PAY_TO_ADDRESS.into(),
+                    item_name: "Durable Item".into(),
+                    listing_beef_b64: None,
+                    seller_keys: None,
+                    settled_txid: Some("e".repeat(64)),
+                    publish: None,
+                },
+            );
+        });
+
+        // Reopen a fresh AppServices pointing at the same dir to prove durable persistence.
+        drop(svc);
+        let svc2 = AppServices::open_in(dir.clone(), false).unwrap();
+        let status_reply = get_market_listing_status(&svc2, &summary, &json!({ "outpoint": outpoint }));
+        assert_eq!(status_reply.status, 200);
+        let status_json: Value = serde_json::from_str(&status_reply.body).unwrap();
+        assert_eq!(status_json["state"].as_str(), Some("active"));
+
+        let pub_fail = mark_market_listing_publish_failed(&svc2, &summary, &json!({ "txid": txid, "reason": "overlay timeout" }));
+        assert_eq!(pub_fail.status, 200);
+        let status2: Value = serde_json::from_str(&get_market_listing_status(&svc2, &summary, &json!({ "outpoint": outpoint })).body).unwrap();
+        assert_eq!(status2["state"].as_str(), Some("publish_failed"));
+
+        let pub_ok = mark_market_listing_published(&svc2, &summary, &json!({ "txid": txid }));
+        assert_eq!(pub_ok.status, 200);
+        let status3: Value = serde_json::from_str(&get_market_listing_status(&svc2, &summary, &json!({ "outpoint": outpoint })).body).unwrap();
+        assert_eq!(status3["state"].as_str(), Some("active"));
+
+        // Test getMarketSettlementReceipt recovers + signs receipt via MarketSellerSettlementMachine.
+        let amounts = calculate_market_settlement(1_000).unwrap();
+        let listing = json!({
+            "outpoint": outpoint,
+            "seller": summary.identity_key,
+            "priceSats": 1_000,
+            "provenanceHash": "d".repeat(64),
+            "nonce": nonce,
+        });
+        let intent = create_market_purchase_intent(&deriver, &summary.identity_key, &listing, amounts).unwrap();
+        let r_reply = get_market_settlement_receipt(&svc2, &summary, &deriver, &json!({ "intent": intent }));
+        assert_eq!(r_reply.status, 200);
+        let receipt: MarketSettlementReceipt = serde_json::from_str(&r_reply.body).expect("signed receipt");
+        assert!(verify_market_settlement_receipt(&receipt, &intent, now_ms()));
+        assert_eq!(receipt.settlement_txid, "e".repeat(64));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

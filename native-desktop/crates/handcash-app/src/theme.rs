@@ -4,7 +4,8 @@
 //! `src/wallet/handcashTheme.ts`, and `src/wallet/omarchyTheme.ts`.
 
 use aeon_ui::{
-    aeon_css_layers, install_native_popups, AeonMode, AeonStyleLayers, AeonTheme, AEON_TOKENS,
+    aeon_css_layers, emit_theme_tokens_css, install_native_popups, AeonMode, AeonStyleLayers,
+    AeonTheme, AEON_TOKENS,
 };
 use dioxus::prelude::*;
 use handcash_shell::omarchy_theme;
@@ -27,13 +28,10 @@ pub const HANDCASH_AEON_LAYERS: AeonStyleLayers = AeonStyleLayers {
     brochure: false,
 };
 
-/// Extract base `:root`, derived `[data-aeon-theme]`, mode semantics, and HandCash palettes
-/// from `aeon_ui::styles::TOKENS` without parsing the 11 unused sibling theme palettes.
-fn handcash_tokens_css() -> &'static str {
-    aeon_ui::styles::TOKENS
-        .split("/* ---- Signal ---- */")
-        .next()
-        .unwrap_or(aeon_ui::styles::TOKENS)
+/// Emit base `:root`, derived `[data-aeon-theme]`, mode semantics, and HandCash palettes
+/// directly from `aeon_core::tokens` without parsing unused sibling theme palettes.
+fn handcash_tokens_css() -> String {
+    emit_theme_tokens_css(AeonTheme::Handcash)
 }
 
 /// Strip CSS block comments and per-line indentation/blank lines without altering selectors or values.
@@ -71,9 +69,14 @@ fn compact_css_lines(css: &str) -> String {
 /// `controls`, `overlays`, `feedback`, `data`, and `conversation`).
 pub static HANDCASH_AEON_CSS: LazyLock<String> = LazyLock::new(|| {
     let mut css = String::with_capacity(32 * 1024);
-    css.push_str(handcash_tokens_css());
+    css.push_str(&handcash_tokens_css());
     css.push('\n');
     css.push_str(&aeon_css_layers(HANDCASH_AEON_LAYERS));
+    #[cfg(feature = "desktop")]
+    {
+        css.push('\n');
+        css.push_str(&desktop_webview_css());
+    }
     compact_css_lines(&css)
 });
 
@@ -93,13 +96,36 @@ pub fn cached_theme_override_css(t: &ResolvedTheme) -> std::borrow::Cow<'static,
     }
 }
 
+/// Static `<head>` payload injected once into `dioxus/desktop` via
+/// `Config::with_custom_head`, avoiding per-render VDOM diffing and IPC
+/// re-transmission of ~760 KB of static CSS and fonts on every re-render.
+#[cfg(feature = "desktop")]
+pub fn desktop_custom_head() -> String {
+    let aeon_css: &str = &HANDCASH_AEON_CSS;
+    let scoped_sheets: &str = &crate::css_scope::SCOPED_SHEETS;
+    let mut head = String::with_capacity(aeon_css.len() + scoped_sheets.len() + 512);
+    head.push_str(
+        r#"<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700&family=Syncopate:wght@700&display=swap">"#,
+    );
+    head.push('\n');
+    head.push_str(r#"<style data-aeon-default-styles="included">"#);
+    head.push_str(aeon_css);
+    head.push_str("</style>\n<style data-hc-scoped-sheets=\"included\">");
+    head.push_str(scoped_sheets);
+    head.push_str("</style>\n");
+    head
+}
+
 /// HandCash root theme provider backed by Aeon UI P1 modular CSS layers (`HANDCASH_AEON_LAYERS`).
 #[component]
 pub fn HandCashThemeProvider(mode: AeonMode, children: Element) -> Element {
     use_effect(install_native_popups);
-    let aeon_css: &str = &HANDCASH_AEON_CSS;
+    #[cfg(feature = "desktop")]
+    use_effect(install_handcash_overlays);
     rsx! {
-        style { "{aeon_css}" }
+        if !cfg!(feature = "desktop") {
+            style { "data-aeon-default-styles": "included", "{HANDCASH_AEON_CSS.as_str()}" }
+        }
         div {
             "data-aeon-theme": AeonTheme::Handcash.as_str(),
             "data-aeon-mode": mode.as_str(),
@@ -109,7 +135,7 @@ pub fn HandCashThemeProvider(mode: AeonMode, children: Element) -> Element {
 }
 
 /// Desktop shell fill-height & titlebar drag chrome (tokens, chrome, layout, and component layers
-/// are provided via `aeon-ui 0.5.0` `HANDCASH_AEON_LAYERS`).
+/// are provided via `aeon-ui 0.5.4` `HANDCASH_AEON_LAYERS`).
 pub const AEON_ELECTRON_CSS: &str =
     include_str!("../assets/styles/electron.css");
 
@@ -119,8 +145,205 @@ pub const LAYOUT_COMPACT_CSS: &str = include_str!("../../../../src/styles/layout
 
 /// Bundled Syncopate Bold (Apache-2.0) — the exact display typeface loaded in `index.html`
 /// for `.brand-name` (`--hc-display`).
-#[cfg(feature = "aeon")]
+#[cfg(any(feature = "aeon", feature = "desktop"))]
 const SYNCOPATE_BOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Syncopate-Bold.ttf");
+
+/// Lightweight Alignity-style overlay runtime for `handcash-desktop` WebView:
+/// viewport-clamped fixed positioning for custom dropdowns/menus, focus handoff for
+/// permission modals, and document-level Escape dismissal without animation lag.
+pub const HANDCASH_OVERLAYS_JS: &str = r#"
+(function () {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  if (window.__handcashOverlaysInstalled) return;
+  window.__handcashOverlaysInstalled = true;
+
+  const MARGIN = 8;
+  const GAP = 6;
+
+  function findAnchor(menu) {
+    const host = menu.closest(
+      '.wallet-account-menu, .fiat-currency-menu, .ticker-coin-selector, .public-identities-head, .public-identity-actions, .public-identity-row'
+    );
+    if (host) {
+      const trig = host.querySelector('[data-aeon-part="trigger"], button.public-identity-more');
+      if (trig && trig !== menu) return trig;
+    }
+    let prev = menu.previousElementSibling;
+    while (prev) {
+      if (prev.tagName === 'BUTTON') return prev;
+      const btn = prev.querySelector && prev.querySelector('[data-aeon-part="trigger"], button');
+      if (btn) return btn;
+      prev = prev.previousElementSibling;
+    }
+    return menu.parentElement;
+  }
+
+  function placeDropdown(menu) {
+    if (!menu || !menu.isConnected) return;
+    const anchor = findAnchor(menu);
+    if (!anchor || !anchor.isConnected) return;
+    const ar = anchor.getBoundingClientRect();
+    if (ar.width === 0 && ar.height === 0) return;
+
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const alignLeft =
+      menu.classList.contains('fiat-currency-menu-dropdown') ||
+      menu.classList.contains('ticker-coin-dropdown');
+    const capH = menu.classList.contains('settings-fiat-dropdown')
+      ? 220
+      : alignLeft
+        ? 320
+        : 360;
+
+    menu.style.position = 'fixed';
+    menu.style.marginTop = '0px';
+    menu.style.right = 'auto';
+    menu.style.bottom = 'auto';
+    menu.style.zIndex = '9001';
+
+    const mr = menu.getBoundingClientRect();
+    const naturalH = Math.min(menu.scrollHeight || mr.height || 220, capH);
+    const spaceBelow = Math.max(0, vh - ar.bottom - GAP - MARGIN);
+    const spaceAbove = Math.max(0, ar.top - GAP - MARGIN);
+    const openAbove = naturalH > spaceBelow && spaceAbove > spaceBelow;
+    const avail = Math.max(120, Math.floor(openAbove ? spaceAbove : spaceBelow));
+    const finalH = Math.min(naturalH, avail);
+
+    menu.style.maxHeight = Math.min(capH, avail) + 'px';
+
+    let top = openAbove ? (ar.top - GAP - finalH) : (ar.bottom + GAP);
+    top = Math.max(MARGIN, Math.min(top, vh - finalH - MARGIN));
+
+    const w = Math.min(mr.width || 280, Math.max(160, vw - MARGIN * 2));
+    let left = alignLeft ? ar.left : (ar.right - w);
+    left = Math.max(MARGIN, Math.min(left, vw - w - MARGIN));
+
+    menu.style.left = Math.round(left) + 'px';
+    menu.style.top = Math.round(top) + 'px';
+    menu.dataset.hcPlacement = openAbove ? 'top' : 'bottom';
+  }
+
+  function repositionAll() {
+    const menus = document.querySelectorAll('.wallet-account-dropdown');
+    for (let i = 0; i < menus.length; i++) {
+      placeDropdown(menus[i]);
+    }
+  }
+
+  const MODAL_SELECTOR = '.permission-modal, .update-prompt-modal, [data-aeon-scope="dialog"][data-aeon-part="content"]';
+  const focusedModals = new WeakSet();
+  let flushScheduled = false;
+
+  function flushOverlays() {
+    flushScheduled = false;
+    repositionAll();
+    const modal = document.querySelector(MODAL_SELECTOR);
+    if (modal && !focusedModals.has(modal)) {
+      focusedModals.add(modal);
+      if (!modal.contains(document.activeElement)) {
+        try { modal.focus({ preventScroll: true }); } catch (_) {}
+      }
+    }
+  }
+
+  function scheduleFlush() {
+    if (flushScheduled) return;
+    flushScheduled = true;
+    requestAnimationFrame(flushOverlays);
+  }
+
+  const observer = new MutationObserver(function (records) {
+    for (let i = 0; i < records.length; i++) {
+      if (records[i].addedNodes.length > 0) {
+        scheduleFlush();
+        return;
+      }
+    }
+  });
+
+  if (document.body) {
+    observer.observe(document.body, { childList: true, subtree: true });
+  }
+
+  window.addEventListener('resize', repositionAll, { passive: true });
+  document.addEventListener('scroll', function (e) {
+    const open = document.querySelectorAll('.wallet-account-dropdown');
+    if (!open.length) return;
+    for (let i = 0; i < open.length; i++) {
+      if (e.target === open[i] || (e.target && open[i].contains(e.target))) return;
+    }
+    repositionAll();
+  }, true);
+
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape' || e.defaultPrevented) return;
+    const backdrop = document.querySelector(
+      '.permission-backdrop[data-hc-dismiss="true"], [data-aeon-scope="dialog"][data-aeon-part="backdrop"][data-hc-dismiss="true"]'
+    );
+    if (backdrop) {
+      e.preventDefault();
+      e.stopPropagation();
+      backdrop.click();
+      return;
+    }
+    const openMenu = document.querySelector('.wallet-account-dropdown');
+    if (openMenu) {
+      const host = openMenu.closest('.wallet-account-menu, .fiat-currency-menu, .ticker-coin-selector, .public-identities-head');
+      const target = host || openMenu;
+      if (!document.activeElement || !target.contains(document.activeElement)) {
+        target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      }
+    }
+  }, false);
+})();
+"#;
+
+#[cfg(feature = "desktop")]
+fn install_handcash_overlays() {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
+    spawn(async move {
+        let _ = dioxus::document::eval(HANDCASH_OVERLAYS_JS);
+    });
+}
+
+/// WebView shell CSS for `dioxus/desktop`: embeds Syncopate Bold, ensures full-bleed viewport height,
+/// and applies Alignity-style snappy overlay positioning/transitions without WebKitGTK blur lag.
+#[cfg(feature = "desktop")]
+fn desktop_webview_css() -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(SYNCOPATE_BOLD_TTF);
+    format!(
+        "@font-face {{ font-family: 'Syncopate'; font-style: normal; font-weight: 700; font-display: swap; src: url('data:font/ttf;base64,{b64}') format('truetype'); }}\n\
+         html, body, #main, #main > [data-aeon-theme], .hc-root {{ height: 100%; min-height: 100%; margin: 0; }}\n\
+         body {{ overflow: hidden; }}\n\
+         [data-aeon-scope=\"connect-permission\"][data-aeon-state=\"pending\"],\n\
+         [data-aeon-scope=\"action-permission\"][data-aeon-state=\"pending\"],\n\
+         .permission-backdrop {{ position: fixed; inset: 0; }}\n\
+         .wallet-account-dropdown,\n\
+         .permission-backdrop,\n\
+         .permission-modal,\n\
+         [data-aeon-scope=\"dialog\"][data-aeon-part=\"backdrop\"],\n\
+         [data-aeon-scope=\"toast\"][data-aeon-part=\"root\"] {{ backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }}\n\
+         [data-aeon-scope=\"popover\"][data-aeon-part=\"positioner\"] {{ z-index: 9001; }}\n\
+         .wallet-account-dropdown,\n\
+         .chat-command-menu,\n\
+         [data-aeon-scope=\"popover\"][data-aeon-part=\"content\"],\n\
+         [data-aeon-scope=\"menu\"][data-aeon-part=\"content\"],\n\
+         [data-aeon-scope=\"select\"][data-aeon-part=\"content\"],\n\
+         [data-aeon-scope=\"tooltip\"][data-aeon-part=\"content\"] {{ animation: none !important; transition: none !important; overscroll-behavior: contain; }}\n\
+         .wallet-account-caret {{ transition: transform 90ms ease; }}\n\
+         .permission-backdrop,\n\
+         [data-aeon-scope=\"dialog\"][data-aeon-part=\"backdrop\"] {{ animation: aeon-backdrop-in 75ms ease-out both; }}\n\
+         .permission-modal,\n\
+         .update-prompt-modal,\n\
+         [data-aeon-scope=\"dialog\"][data-aeon-part=\"content\"] {{ max-height: calc(100vh - 32px); overflow-y: auto; overscroll-behavior: contain; pointer-events: auto; animation: aeon-shell-rise 90ms cubic-bezier(0.2, 0, 0, 1) both; }}\n\
+         [data-aeon-scope=\"toast\"][data-aeon-part=\"root\"],\n\
+         .screenshot-toast {{ animation: aeon-toast-in 110ms ease-out both; }}"
+    )
+}
 
 /// Register bundled HandCash display fonts with `aeon-native` so Parley resolves `'Syncopate'`
 /// identically in live `handcash-aeon`, headless `handcash-rsi`, and unit tests.
@@ -820,13 +1043,30 @@ html, body {{
 }}
 .dashboard-side {{
   min-height: 0;
+  min-width: 0;
   height: 100%;
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  box-sizing: border-box;
 }}
 /* Compact/Mobile responsive layout (`<= {compact_bp}px`, matching `shell.rs`, `css_scope.rs`, and `handcash.css`) */
 @media (min-width: {wide_bp}px) {{
+  .dashboard {{
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 320px;
+  }}
+  .dashboard-main {{
+    min-width: 0;
+  }}
+  .dashboard-side {{
+    width: 320px;
+    max-width: 320px;
+    min-width: 0;
+  }}
+  .wallet-nav-stage .connected-panel-head:not(.nav-breadcrumb-head) {{
+    display: none !important;
+  }}
   .wallet-nav-bar {{
     display: none !important;
   }}
@@ -1143,19 +1383,103 @@ html, body {{
   z-index: 100;
   max-height: 360px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 6px;
   background-color: #000000;
   background-image: none;
-  backdrop-filter: blur(10px);
   border: 1.5px solid #2c2c34;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 12px 32px rgba(0, 0, 0, 0.85);
-  animation: aeon-popover-in var(--aeon-duration-fast, 120ms) var(--aeon-ease-out, ease-out) both;
+  animation: none;
 }}
 [data-aeon-mode="light"] .wallet-account-dropdown {{
   background-color: #ffffff;
-  backdrop-filter: blur(10px);
   border-color: var(--hc-border);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 10px 28px rgba(20, 24, 20, 0.14);
+}}
+.wallet-nav-titlebar {{
+  position: relative;
+  z-index: 20;
+  overflow: visible;
+}}
+.wallet-nav-titlebar-actions,
+.wallet-nav-actions-pill {{
+  overflow: visible;
+}}
+.top-bar-popover,
+.panel-search-popover {{
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}}
+[data-aeon-scope="popover"][data-aeon-part="content"],
+.panel-search-popover-content {{
+  position: absolute;
+  top: 100%;
+  margin-top: 6px;
+  right: 0;
+  left: auto;
+  z-index: 120;
+  width: 300px;
+  max-width: calc(100vw - 32px);
+  padding: 10px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background-color: #000000;
+  border: 1.5px solid #2c2c34;
+  border-radius: var(--hc-radius);
+  color: var(--hc-text);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 12px 32px rgba(0, 0, 0, 0.85);
+  overscroll-behavior: contain;
+  animation: none;
+}}
+[data-aeon-mode="light"] [data-aeon-scope="popover"][data-aeon-part="content"],
+[data-aeon-mode="light"] .panel-search-popover-content {{
+  background-color: #ffffff;
+  border-color: var(--hc-border);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 10px 28px rgba(20, 24, 20, 0.14);
+}}
+[data-aeon-scope="tooltip"][data-aeon-part="content"],
+[data-aeon-scope="tooltip"][data-aeon-part="content"][data-aeon-native-popup="true"] {{
+  background-color: #000000;
+  border: 1px solid #2c2c34;
+  border-radius: var(--hc-radius-sm, 6px);
+  color: var(--hc-text);
+  font-family: var(--hc-font);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.72);
+  animation: none;
+}}
+[data-aeon-mode="light"] [data-aeon-scope="tooltip"][data-aeon-part="content"],
+[data-aeon-mode="light"] [data-aeon-scope="tooltip"][data-aeon-part="content"][data-aeon-native-popup="true"] {{
+  background-color: #ffffff;
+  border-color: var(--hc-border);
+  color: var(--hc-text);
+  box-shadow: 0 6px 18px rgba(20, 24, 20, 0.14);
+}}
+[data-aeon-scope="select"][data-aeon-part="content"][data-aeon-native-popup="true"] {{
+  background-color: #000000;
+  border: 1.5px solid #2c2c34;
+  border-radius: var(--hc-radius);
+  color: var(--hc-text);
+  font-family: var(--hc-font);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 12px 32px rgba(0, 0, 0, 0.85);
+  animation: none;
+}}
+[data-aeon-mode="light"] [data-aeon-scope="select"][data-aeon-part="content"][data-aeon-native-popup="true"] {{
+  background-color: #ffffff;
+  border-color: var(--hc-border);
+  color: var(--hc-text);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 10px 28px rgba(20, 24, 20, 0.14);
+}}
+[data-aeon-scope="select"][data-aeon-part="item"][data-aeon-native-popup="true"]:hover,
+[data-aeon-scope="select"][data-aeon-part="item"][data-aeon-native-popup="true"][data-highlighted] {{
+  background-color: var(--hc-hover);
+  color: var(--hc-text);
+}}
+[data-aeon-scope="select"][data-aeon-part="item"][data-aeon-native-popup="true"][data-aeon-state="selected"] {{
+  background-color: var(--hc-select-3d-bg);
+  color: var(--hc-accent);
 }}
 .wallet-account-dropdown.fiat-currency-menu-dropdown,
 .wallet-account-dropdown.ticker-coin-dropdown {{
@@ -1255,16 +1579,38 @@ html, body {{
   flex-direction: column;
 }}
 .nav-section-scroll-body,
-.settings-scroll-body,
-.history-list {{
+.settings-scroll-body {{
   flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
 }}
+.history-list {{
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}}
+.history-list > li {{
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}}
 .dashboard-side > .history-panel {{
   flex: 1 1 0;
   min-height: 0;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -1366,6 +1712,10 @@ html, body {{
   align-items: center;
   gap: 10px;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
 }}
 .dashboard-side > .history-panel .history-row > .history-icon-wrap {{
   flex-shrink: 0;
@@ -2059,7 +2409,7 @@ html, body {{
   .collectables-grid .collectable-card:focus-within .collectable-card-actions > *,
   .collectables-grid .collectable-card.is-selected .collectable-card-actions > *,
   .collectables-grid .collectable-card-actions .collect-select[data-state="checked"],
-  .collectables-grid .collectable-card-actions .collect-select:has(input:checked),
+  .collectables-grid .collectable-card-actions .collect-select[data-checked],
   .collectables-grid .collectable-card-actions .collectable-send-btn:disabled {{
     opacity: 1;
   }}
@@ -2140,7 +2490,7 @@ html, body {{
   box-sizing: border-box;
   background: rgba(0, 0, 0, 0.78);
   backdrop-filter: blur(8px);
-  animation: aeon-backdrop-in var(--aeon-duration-normal, 180ms) var(--aeon-ease-out, ease-out) both;
+  animation: aeon-backdrop-in 90ms var(--aeon-ease-out, ease-out) both;
 }}
 [data-aeon-mode="light"] .permission-backdrop {{
   background: rgba(20, 24, 20, 0.42);
@@ -2156,17 +2506,17 @@ html, body {{
   padding: 20px;
   border-radius: var(--hc-radius);
   background: var(--hc-surface-raised);
-  backdrop-filter: blur(12px);
   border: 1px solid color-mix(in oklab, var(--hc-accent) 35%, var(--hc-border));
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 24px 64px rgba(0, 0, 0, 0.55);
   color: var(--hc-text);
   overflow-y: auto;
-  animation: aeon-shell-rise var(--aeon-duration-slow, 240ms) var(--aeon-ease-out, ease-out) both;
+  overscroll-behavior: contain;
+  outline: none;
+  animation: aeon-shell-rise 110ms var(--aeon-ease-out, ease-out) both;
 }}
 [data-aeon-scope="toast"][data-aeon-part="root"] {{
-  backdrop-filter: blur(10px);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 12px 32px rgba(0, 0, 0, 0.45);
-  animation: aeon-toast-in var(--aeon-duration-normal, 220ms) var(--aeon-ease-out, ease-out) both;
+  animation: aeon-toast-in 120ms var(--aeon-ease-out, ease-out) both;
 }}
 .nav-child-panel {{
   animation: aeon-shell-rise var(--aeon-duration-fast, 160ms) var(--aeon-ease-out, ease-out) both;
@@ -2718,6 +3068,9 @@ mod tests {
         let ticker_pos = dash_rs.find("class: \"compact-only-ticker\"").expect("compact-only-ticker in dashboard.rs");
         let nav_pos = dash_rs.find("class: \"wallet-nav-shell panel\"").expect("wallet-nav-shell in dashboard.rs");
         assert!(ticker_pos < nav_pos, "compact-only-ticker must precede wallet-nav-shell in DOM order");
+        // No slow :has() selectors in emitted HandCash CSS (benefits both WebKitGTK and aeon-native)
+        assert!(!css.contains(":has("), "theme override CSS must not contain :has() selectors");
+        assert!(!HANDCASH_AEON_CSS.contains(":has("), "HANDCASH_AEON_CSS must not contain :has() selectors");
     }
 
     #[cfg(feature = "aeon")]
@@ -2814,10 +3167,30 @@ mod tests {
         // No dark-only hover fallback left on collect-collection-trigger
         assert!(!css.contains("rgb(255 255 255 / 4%)"));
         // Shared CSS light-mode parity checks
+        assert!(HANDCASH_CSS.contains(".fiat-currency-flag > .deferred-image,"));
         assert!(HANDCASH_CSS.contains("html[data-aeon-mode='light'] .wallet-account-option:hover"));
         assert!(HANDCASH_CSS.contains("html[data-aeon-mode='light'] .chat-shell.chat-shell--fullscreen"));
         assert!(HANDCASH_CSS.contains("html[data-aeon-mode='light'] .chat-bubble.is-card"));
         assert!(HANDCASH_CSS.contains("html[data-aeon-mode='light'] .handle-verified-badge"));
         assert!(!HANDCASH_CSS.contains("border: 1px solid rgb(255 255 255 / 8%)"));
+    }
+
+    #[test]
+    fn snappy_native_overlays_and_handcash_surface_invariants() {
+        assert!(HANDCASH_OVERLAYS_JS.contains("__handcashOverlaysInstalled"));
+        assert!(HANDCASH_OVERLAYS_JS.contains("placeDropdown"));
+        assert!(HANDCASH_OVERLAYS_JS.contains("data-hc-dismiss"));
+        let dark = build_theme_override_css(&ResolvedTheme::dark_handcash());
+        assert!(dark.contains("[data-aeon-scope=\"tooltip\"][data-aeon-part=\"content\"][data-aeon-native-popup=\"true\"]"));
+        assert!(dark.contains("[data-aeon-scope=\"select\"][data-aeon-part=\"content\"][data-aeon-native-popup=\"true\"]"));
+        assert!(dark.contains("[data-aeon-scope=\"popover\"][data-aeon-part=\"content\"]"));
+        #[cfg(feature = "desktop")]
+        {
+            let wv = desktop_webview_css();
+            assert!(wv.contains("backdrop-filter: none !important;"));
+            assert!(wv.contains(".permission-backdrop { position: fixed; inset: 0; }"));
+            assert!(wv.contains("animation: aeon-shell-rise 90ms"));
+            assert!(wv.contains("animation: none !important;"));
+        }
     }
 }

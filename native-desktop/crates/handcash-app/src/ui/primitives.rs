@@ -541,11 +541,25 @@ pub fn CommandConfirmPrompt(
                 }
             },
             aeon_ui::dialog::Portal {
-                aeon_ui::dialog::Backdrop { class: "permission-backdrop" }
+                aeon_ui::dialog::Backdrop {
+                    class: "permission-backdrop",
+                    "data-hc-dismiss": if !confirming { Some("true") } else { None },
+                }
                 aeon_ui::dialog::Positioner { class: "permission-positioner",
-                    aeon_ui::prompt::Root {
-                        status,
-                        class: "panel modal permission-modal",
+                    div {
+                        style: "display: flex; max-width: 100%; max-height: 100%;",
+                        onkeydown: move |e: KeyboardEvent| {
+                            if e.key() == Key::Escape && !confirming {
+                                e.stop_propagation();
+                                on_cancel.call(());
+                            }
+                        },
+                        aeon_ui::prompt::Root {
+                            status,
+                            class: "panel modal permission-modal",
+                            role: "dialog",
+                            aria_modal: "true",
+                            tabindex: "-1",
                         aeon_ui::prompt::Eyebrow { "Confirm command" }
                         h2 { "data-aeon-part": "title", "Confirm /{verb}" }
                         aeon_ui::prompt::Verb { "/{verb}" }
@@ -570,6 +584,7 @@ pub fn CommandConfirmPrompt(
                                 if confirming { "Sending…" } else { "Confirm" }
                             }
                         }
+                    }
                     }
                 }
             }
@@ -609,11 +624,25 @@ pub fn AsyncActionPrompt(
                 }
             },
             aeon_ui::dialog::Portal {
-                aeon_ui::dialog::Backdrop { class: "permission-backdrop" }
+                aeon_ui::dialog::Backdrop {
+                    class: "permission-backdrop",
+                    "data-hc-dismiss": "true",
+                }
                 aeon_ui::dialog::Positioner { class: "permission-positioner",
-                    aeon_ui::prompt::Root {
-                        status: aeon_ui::prompt::PromptStatus::Pending,
-                        class: "panel modal permission-modal",
+                    div {
+                        style: "display: flex; max-width: 100%; max-height: 100%;",
+                        onkeydown: move |e: KeyboardEvent| {
+                            if e.key() == Key::Escape {
+                                e.stop_propagation();
+                                on_cancel.call(());
+                            }
+                        },
+                        aeon_ui::prompt::Root {
+                            status: aeon_ui::prompt::PromptStatus::Pending,
+                            class: "panel modal permission-modal",
+                            role: "dialog",
+                            aria_modal: "true",
+                            tabindex: "-1",
                         div { "data-aeon-part": "async-action-confirm", "data-aeon-state": state_attr,
                             h2 { "data-aeon-part": "title", "{spec.title}" }
                             aeon_ui::prompt::Effect { "{spec.body}" }
@@ -630,6 +659,7 @@ pub fn AsyncActionPrompt(
                                 }
                             }
                         }
+                    }
                     }
                 }
             }
@@ -788,7 +818,7 @@ pub fn SearchField(
     }
 }
 
-/// 1:1 port of `src/components/TopBarPopover.tsx` wrapping `aeon_ui::popover`.
+/// 1:1 port of `src/components/TopBarPopover.tsx` with native dropdown positioning.
 #[component]
 pub fn TopBarPopover(
     aria_label: String,
@@ -800,36 +830,73 @@ pub fn TopBarPopover(
     #[props(into, default)] trigger_class: Option<String>,
     #[props(into, default)] content_class: Option<String>,
     #[props(default)] on_trigger: Option<EventHandler<()>>,
+    #[props(default)] menu_key: Option<&'static str>,
 ) -> Element {
-    let mut open = use_signal(|| false);
-    let is_open = *open.read();
+    let mut local_open = use_signal(|| false);
+    let shared_menu = try_use_context::<crate::ui::chrome::OpenMenuSignal>().map(|s| s.0);
+    let is_open = match (menu_key, shared_menu) {
+        (Some(key), Some(sig)) => *sig.read() == Some(key),
+        _ => *local_open.read(),
+    };
+    let root_cls = match class {
+        Some(c) if !c.is_empty() => format!("top-bar-popover {c}"),
+        _ => "top-bar-popover".to_string(),
+    };
+    let trig_cls = trigger_class.unwrap_or_else(|| "wallet-nav-chrome-btn".to_string());
+    let cont_cls = match content_class {
+        Some(c) if !c.is_empty() => format!("top-bar-popover-content {c}"),
+        _ => "top-bar-popover-content".to_string(),
+    };
     rsx! {
-        aeon_ui::popover::Root {
-            open: is_open,
-            on_open_change: move |next| open.set(next),
-            class,
+        div {
+            class: "{root_cls}",
+            "data-aeon-scope": "popover",
+            "data-aeon-part": "root",
+            "data-aeon-state": if is_open { "open" } else { "closed" },
+            onclick: move |e| {
+                e.stop_propagation();
+            },
+            onkeydown: move |e: KeyboardEvent| {
+                if e.key() == Key::Escape && is_open {
+                    match (menu_key, shared_menu) {
+                        (Some(_), Some(mut sig)) => sig.set(None),
+                        _ => local_open.set(false),
+                    }
+                }
+            },
             button {
                 r#type: "button",
-                class: trigger_class,
+                class: "{trig_cls}",
+                "data-aeon-part": "trigger",
                 aria_label: "{aria_label}",
                 title: title,
-                aria_expanded: if is_open { "true" } else { "false" },
                 aria_haspopup: "dialog",
-                "data-aeon-scope": "popover",
-                "data-aeon-part": "trigger",
-                "data-aeon-state": if is_open { "open" } else { "closed" },
-                "data-active": if active { Some("") } else { None },
-                onclick: move |_| {
-                    let next = !*open.read();
-                    open.set(next);
+                aria_expanded: if is_open { "true" } else { "false" },
+                "data-active": if active || is_open { Some("") } else { None },
+                onclick: move |e| {
+                    e.stop_propagation();
+                    match (menu_key, shared_menu) {
+                        (Some(key), Some(mut sig)) => {
+                            let next = if *sig.peek() == Some(key) { None } else { Some(key) };
+                            sig.set(next);
+                        }
+                        _ => {
+                            let next = !*local_open.peek();
+                            local_open.set(next);
+                        }
+                    }
                     if let Some(cb) = on_trigger {
                         cb.call(());
                     }
                 },
                 {trigger}
             }
-            aeon_ui::popover::Positioner {
-                aeon_ui::popover::Content { class: content_class,
+            if is_open {
+                section {
+                    class: "{cont_cls}",
+                    "data-aeon-part": "content",
+                    role: "dialog",
+                    aria_label: "{aria_label}",
                     {children}
                 }
             }
@@ -869,6 +936,7 @@ pub fn PanelFilter(
     #[props(default)] suggestions: Vec<SearchSuggestion>,
     shown: usize,
     total: usize,
+    #[props(default)] menu_key: Option<&'static str>,
 ) -> Element {
     let (terms, draft) = split_panel_query(&value);
     let mut focused = use_signal(|| false);
@@ -902,6 +970,7 @@ pub fn PanelFilter(
             trigger_class: Some("wallet-nav-chrome-btn".to_string()),
             content_class: Some("panel-search-popover-content".to_string()),
             active,
+            menu_key,
             trigger: rsx! {
                 crate::icons::SearchIcon { size: 16 }
                 if active {

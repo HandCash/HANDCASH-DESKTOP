@@ -4,9 +4,9 @@
 //! via `WalletActionBarNav`.
 
 use crate::icons::{
-    ActivityIcon, AppsIcon, BackIcon, ChainMark, CoinGlyphIcon, CollectablesIcon, FilterIcon,
-    FriendsIcon, IdentityIcon, PersonAddIcon, ReceiveIcon, SendIcon, SettingsIcon,
-    SwapIcon,
+    ActivityIcon, AppsIcon, BackIcon, ChainMark, CodeIcon, CoinGlyphIcon, CollectablesIcon,
+    FilterIcon, FriendsIcon, IdentityIcon, MessagesIcon, PersonAddIcon, ReceiveIcon, SendIcon,
+    SettingsIcon, SwapIcon,
 };
 use crate::machines::{
     session_to_wallet_profile, DisplayCurrency, FiatCode, MarketCoin, NavChild, NavSection,
@@ -29,6 +29,37 @@ use handcash_machines::wallet_account_menu::{
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+const fn nav_section_bit(section: NavSection) -> u8 {
+    match section {
+        NavSection::Activity => 1 << 0,
+        NavSection::Apps => 1 << 1,
+        NavSection::Collectables => 1 << 2,
+        NavSection::Friends => 1 << 3,
+        NavSection::Identity => 1 << 4,
+        NavSection::Settings => 1 << 5,
+    }
+}
+
+/// Isolates `open_menu` subscription to the `.wallet-hero` wrapper so opening or
+/// closing a dropdown never re-renders the full `Dashboard` and active tab panel.
+#[component]
+fn WalletHeroFrame(open_menu: Signal<Option<&'static str>>, children: Element) -> Element {
+    let menu_open_attr = if open_menu.read().is_some() {
+        Some("true")
+    } else {
+        None
+    };
+    rsx! {
+        div {
+            class: "panel wallet-hero",
+            "data-aeon-scope": "wallet-hero",
+            "data-aeon-shell": "wide",
+            "data-menu-open": menu_open_attr,
+            {children}
+        }
+    }
+}
 
 /// 1:1 port of `src/components/Dashboard.tsx`.
 #[component]
@@ -66,7 +97,11 @@ pub fn Dashboard(
     let collection_view = use_signal(|| services.load_collection_view());
     let mut activity_filters_open = use_signal(|| false);
     let mut activity_filters = use_signal(PaymentFilters::default);
+    let mut collectables_query = use_signal(String::new);
+    let mut friends_query = use_signal(String::new);
+    let mut apps_query = use_signal(String::new);
     let mut selected_collectables = use_signal(BTreeSet::<String>::new);
+    let mut mounted_sections = use_signal(|| nav_section_bit(*nav_section.peek()));
     let last_display_account =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(profile.account_id.clone())));
     let taking_viewed = use_hook(|| Arc::new(AtomicBool::new(false)));
@@ -91,6 +126,15 @@ pub fn Dashboard(
         }
         if activity_filters.peek().active_count() > 0 {
             activity_filters.set(PaymentFilters::default());
+        }
+        if !collectables_query.peek().is_empty() {
+            collectables_query.set(String::new());
+        }
+        if !friends_query.peek().is_empty() {
+            friends_query.set(String::new());
+        }
+        if !apps_query.peek().is_empty() {
+            apps_query.set(String::new());
         }
         if open_menu.peek().is_some() {
             open_menu.set(None);
@@ -124,6 +168,11 @@ pub fn Dashboard(
     };
     let active_child = nav_child.read().clone();
     let active_section = *nav_section.read();
+    let active_section_bit = nav_section_bit(active_section);
+    let mounted_mask = *mounted_sections.read() | active_section_bit;
+    if (*mounted_sections.peek() & active_section_bit) == 0 {
+        mounted_sections.set(mounted_mask);
+    }
 
     // Clear docked CTAs whenever no child panel is active (or a non-docked child is open).
     let child_supports_dock = matches!(
@@ -145,7 +194,7 @@ pub fn Dashboard(
         && active_section == NavSection::Collectables
         && !selected_collectables.read().is_empty();
     let dock_allowed = child_supports_dock || collect_selection_dock;
-    if !dock_allowed && dock_spec.read().is_some() {
+    if !dock_allowed && dock_spec.peek().is_some() {
         dock_spec.set(None);
     }
     let active_dock = if dock_allowed {
@@ -229,11 +278,6 @@ pub fn Dashboard(
     } else {
         format!("Show in {}", cur_fiat.name())
     };
-    let menu_open_attr = if open_menu.read().is_some() {
-        Some("true")
-    } else {
-        None
-    };
     let has_crumbs_attr = if active_child.is_some() {
         Some("")
     } else {
@@ -258,18 +302,15 @@ pub fn Dashboard(
             "data-aeon-scope": "dashboard",
             "data-aeon-state": "ready",
             onclick: move |_| {
-                if open_menu.read().is_some() {
+                if open_menu.peek().is_some() {
                     open_menu.set(None);
                 }
             },
 
             div { class: "dashboard-main",
                 // ── Wallet Hero Panel (`src/components/Dashboard.tsx` lines 751-869) ──
-                div {
-                    class: "panel wallet-hero",
-                    "data-aeon-scope": "wallet-hero",
-                    "data-aeon-shell": "wide",
-                    "data-menu-open": menu_open_attr,
+                WalletHeroFrame {
+                    open_menu,
 
                     div { class: "connected-panel-head wallet-hero-head",
                         chrome::FiatCurrencyMenu {
@@ -511,6 +552,14 @@ pub fn Dashboard(
                                                     if !selected_collectables.peek().is_empty() {
                                                         selected_collectables.set(BTreeSet::new());
                                                     }
+                                                    let bit = nav_section_bit(sec);
+                                                    let prev = *mounted_sections.peek();
+                                                    if (prev & bit) == 0 {
+                                                        mounted_sections.set(prev | bit);
+                                                    }
+                                                    if open_menu.peek().is_some() {
+                                                        open_menu.set(None);
+                                                    }
                                                     dock_spec.set(None);
                                                     nav_section.set(sec);
                                                     nav_child.set(None);
@@ -533,7 +582,7 @@ pub fn Dashboard(
 
                             div { class: "wallet-nav-titlebar-actions",
                                 if active_child.is_some() {
-                                    div { class: "wallet-nav-actions-pill",
+                                    div { class: "wallet-nav-actions-pill", "data-standalone": "",
                                         button {
                                             r#type: "button",
                                             class: "wallet-nav-chrome-btn",
@@ -547,7 +596,7 @@ pub fn Dashboard(
                                         }
                                     }
                                 } else if active_section == NavSection::Activity {
-                                    div { class: "wallet-nav-actions-pill",
+                                    div { class: "wallet-nav-actions-pill", "data-standalone": "",
                                         button {
                                             r#type: "button",
                                             class: if *activity_filters_open.read() || active_filter_count > 0 {
@@ -579,22 +628,84 @@ pub fn Dashboard(
                                     }
                                 } else if active_section == NavSection::Collectables {
                                     div { class: "wallet-nav-actions-pill",
-                                        collectables::CollectionViewToggle { view: collection_view }
-                                    }
-                                } else if active_section == NavSection::Friends {
-                                    div { class: "wallet-nav-actions-pill",
-                                        button {
-                                            r#type: "button",
-                                            class: "wallet-nav-chrome-btn",
-                                            aria_label: "Add friend",
-                                            title: "Add friend",
-                                            onclick: move |_| nav_child.set(Some(NavChild::AddFriend)),
-                                            PersonAddIcon { size: 16 }
+                                        if !display_snap.items.is_empty() {
+                                            {
+                                                let q = collectables_query.read().clone();
+                                                let suggestions = collectables::search_suggestions(&display_snap, &q);
+                                                rsx! {
+                                                    primitives::PanelFilter {
+                                                        id: "collectables-search-input".to_string(),
+                                                        label: "Search collectables by name, trait or id".to_string(),
+                                                        placeholder: "Name, trait or id".to_string(),
+                                                        value: q,
+                                                        on_value_change: move |next| collectables_query.set(next),
+                                                        suggestions,
+                                                        shown: display_snap.items.len(),
+                                                        total: display_snap.items.len(),
+                                                        menu_key: Some("titlebar-collectables-search"),
+                                                    }
+                                                }
+                                            }
                                         }
                                         collectables::CollectionViewToggle { view: collection_view }
                                     }
+                                } else if active_section == NavSection::Friends {
+                                    {
+                                        let friends_count = services.list_friends().len();
+                                        rsx! {
+                                            div { class: "wallet-nav-actions-pill",
+                                                if friends_count > 0 {
+                                                    primitives::PanelFilter {
+                                                        id: "friends-search-input".to_string(),
+                                                        label: "Search friends by name or wallet key".to_string(),
+                                                        placeholder: "Name or wallet key".to_string(),
+                                                        value: friends_query.read().clone(),
+                                                        on_value_change: move |next| friends_query.set(next),
+                                                        shown: friends_count,
+                                                        total: friends_count,
+                                                        menu_key: Some("titlebar-friends-search"),
+                                                    }
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "wallet-nav-chrome-btn",
+                                                    aria_label: "Open messages",
+                                                    title: "Messages",
+                                                    onclick: move |_| nav_child.set(Some(NavChild::Messages(None))),
+                                                    MessagesIcon { size: 16 }
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "wallet-nav-chrome-btn",
+                                                    aria_label: "Add friend",
+                                                    title: "Add friend",
+                                                    onclick: move |_| nav_child.set(Some(NavChild::AddFriend)),
+                                                    PersonAddIcon { size: 16 }
+                                                }
+                                                collectables::CollectionViewToggle { view: collection_view }
+                                            }
+                                        }
+                                    }
                                 } else if active_section == NavSection::Apps {
                                     div { class: "wallet-nav-actions-pill",
+                                        primitives::PanelFilter {
+                                            id: "apps-search-input".to_string(),
+                                            label: "Search apps or origin".to_string(),
+                                            placeholder: "Search apps or origin…".to_string(),
+                                            value: apps_query.read().clone(),
+                                            on_value_change: move |next| apps_query.set(next),
+                                            shown: 0,
+                                            total: 0,
+                                            menu_key: Some("titlebar-apps-search"),
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "wallet-nav-chrome-btn",
+                                            aria_label: "Developer keys",
+                                            title: "Developer keys",
+                                            onclick: move |_| nav_child.set(Some(NavChild::DevKeys)),
+                                            CodeIcon { size: 16 }
+                                        }
                                         collectables::CollectionViewToggle { view: collection_view }
                                     }
                                 }
@@ -609,6 +720,7 @@ pub fn Dashboard(
                             div {
                                 class: "wallet-nav-stage",
                             "data-compact-permission": if pending_perm.is_some() { Some("") } else { None },
+                            "data-chat": if matches!(active_child, Some(NavChild::Messages(_))) { Some("") } else { None },
                             if let Some(ref modal) = pending_perm {
                                 div { class: "compact-only-permission",
                                     match modal.clone() {
@@ -658,7 +770,7 @@ pub fn Dashboard(
                                     }
                                 }
                             }
-                            if let Some(child) = active_child {
+                            if let Some(child) = active_child.clone() {
                                 div { class: "wallet-nav-panel nav-child-stage",
                                     div { class: "nav-child-body",
                                         match child {
@@ -890,66 +1002,99 @@ pub fn Dashboard(
                                         }
                                     }
                                 }
-                            } else {
-                                div { class: "wallet-nav-panel",
-                                    div { class: "wallet-nav-slot",
-                                        match active_section {
-                                            NavSection::Activity => rsx! {
-                                                activity::ActivityFeed {
-                                                    snap: display_snap.clone(),
-                                                    title: "Activity",
-                                                    embedded: true,
-                                                    show_view_all: false,
-                                                    show_filters: true,
-                                                    filters_open_ext: Some(activity_filters_open),
-                                                    filters_ext: Some(activity_filters),
-                                                    currency: cur,
-                                                    fiat_code: cur_fiat,
-                                                    fx_rates: fx.clone(),
-                                                    nav_section,
-                                                    nav_child,
-                                                }
-                                            },
-                                            NavSection::Apps => rsx! {
-                                                apps::ConnectedAppsPanel {
-                                                    snap: display_snap.clone(),
-                                                    view: collection_view,
-                                                    nav_child,
-                                                }
-                                            },
-                                            NavSection::Collectables => rsx! {
-                                                collectables::InventoryPanel {
-                                                    chain: display_profile.chain.clone(),
-                                                    snap: display_snap.clone(),
-                                                    view: collection_view,
-                                                    nav_child,
-                                                    selected_outpoints_ext: Some(selected_collectables),
-                                                    dock_spec: Some(dock_spec),
-                                                    dock_trigger: Some(dock_trigger),
-                                                }
-                                            },
-                                            NavSection::Friends => rsx! {
-                                                friends::FriendsPanel {
-                                                    chain: display_profile.chain.clone(),
-                                                    view: collection_view,
-                                                    nav_child,
-                                                }
-                                            },
-                                            NavSection::Identity => rsx! {
-                                                panels::IdentityPanel {
-                                                    profile: display_profile.clone(),
-                                                    toast,
-                                                }
-                                            },
-                                            NavSection::Settings => rsx! {
-                                                panels::SettingsPanel {
-                                                    snap: display_snap.clone(),
-                                                    appearance,
-                                                    nav_child,
-                                                    fiat_code,
-                                                    accepted_coins,
-                                                }
-                                            },
+                            }
+                            // Keep-alive section panels: lightweight tabs stay mounted after first visit
+                            // and toggle visibility via `[hidden]` (matching `WalletNav.tsx`), avoiding
+                            // DOM/component teardown on every tab switch or child Back navigation.
+                            // Collectables unmounts when inactive to release decoded ordinal artwork.
+                            div {
+                                class: "wallet-nav-panel",
+                                hidden: active_child.is_some(),
+                                "aria-hidden": if active_child.is_some() { Some("true") } else { None },
+                                if (mounted_mask & nav_section_bit(NavSection::Activity)) != 0 {
+                                    div {
+                                        class: "wallet-nav-slot",
+                                        hidden: active_section != NavSection::Activity,
+                                        "aria-hidden": if active_section != NavSection::Activity { Some("true") } else { None },
+                                        activity::ActivityFeed {
+                                            snap: display_snap.clone(),
+                                            title: "Activity",
+                                            embedded: true,
+                                            show_view_all: false,
+                                            show_filters: true,
+                                            filters_open_ext: Some(activity_filters_open),
+                                            filters_ext: Some(activity_filters),
+                                            currency: cur,
+                                            fiat_code: cur_fiat,
+                                            fx_rates: fx.clone(),
+                                            nav_section,
+                                            nav_child,
+                                        }
+                                    }
+                                }
+                                if (mounted_mask & nav_section_bit(NavSection::Apps)) != 0 {
+                                    div {
+                                        class: "wallet-nav-slot",
+                                        hidden: active_section != NavSection::Apps,
+                                        "aria-hidden": if active_section != NavSection::Apps { Some("true") } else { None },
+                                        apps::ConnectedAppsPanel {
+                                            snap: display_snap.clone(),
+                                            view: collection_view,
+                                            nav_child,
+                                            query_ext: Some(apps_query),
+                                        }
+                                    }
+                                }
+                                if active_section == NavSection::Collectables && active_child.is_none() {
+                                    div {
+                                        class: "wallet-nav-slot",
+                                        collectables::InventoryPanel {
+                                            chain: display_profile.chain.clone(),
+                                            snap: display_snap.clone(),
+                                            view: collection_view,
+                                            nav_child,
+                                            query_ext: Some(collectables_query),
+                                            selected_outpoints_ext: Some(selected_collectables),
+                                            dock_spec: Some(dock_spec),
+                                            dock_trigger: Some(dock_trigger),
+                                        }
+                                    }
+                                }
+                                if (mounted_mask & nav_section_bit(NavSection::Friends)) != 0 {
+                                    div {
+                                        class: "wallet-nav-slot",
+                                        hidden: active_section != NavSection::Friends,
+                                        "aria-hidden": if active_section != NavSection::Friends { Some("true") } else { None },
+                                        friends::FriendsPanel {
+                                            chain: display_profile.chain.clone(),
+                                            view: collection_view,
+                                            nav_child,
+                                            query_ext: Some(friends_query),
+                                        }
+                                    }
+                                }
+                                if (mounted_mask & nav_section_bit(NavSection::Identity)) != 0 {
+                                    div {
+                                        class: "wallet-nav-slot",
+                                        hidden: active_section != NavSection::Identity,
+                                        "aria-hidden": if active_section != NavSection::Identity { Some("true") } else { None },
+                                        panels::IdentityPanel {
+                                            profile: display_profile.clone(),
+                                            toast,
+                                        }
+                                    }
+                                }
+                                if (mounted_mask & nav_section_bit(NavSection::Settings)) != 0 {
+                                    div {
+                                        class: "wallet-nav-slot",
+                                        hidden: active_section != NavSection::Settings,
+                                        "aria-hidden": if active_section != NavSection::Settings { Some("true") } else { None },
+                                        panels::SettingsPanel {
+                                            snap: display_snap.clone(),
+                                            appearance,
+                                            nav_child,
+                                            fiat_code,
+                                            accepted_coins,
                                         }
                                     }
                                 }
@@ -1003,6 +1148,11 @@ pub fn Dashboard(
                                             onclick: move |_| {
                                                 if !selected_collectables.peek().is_empty() {
                                                     selected_collectables.set(BTreeSet::new());
+                                                }
+                                                let bit = nav_section_bit(sec);
+                                                let prev = *mounted_sections.peek();
+                                                if (prev & bit) == 0 {
+                                                    mounted_sections.set(prev | bit);
                                                 }
                                                 dock_spec.set(None);
                                                 nav_section.set(sec);

@@ -20741,6 +20741,14 @@ html[data-aeon-mode='light'] .wallet-hero .wallet-nav-actions-pill .wallet-balan
   width: 20px;
   height: 20px;
 }
+.fiat-currency-flag > .deferred-image,
+.fiat-currency-option-flag > .deferred-image,
+.settings-fiat-flag > .deferred-image,
+.onboard-fiat-flag > .deferred-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
 .fiat-flag-img {
   display: block;
   width: 100%;

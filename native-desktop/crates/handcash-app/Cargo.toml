@@ -10,10 +10,17 @@ publish.workspace = true
 
 [features]
 default = ["aeon"]
-# Native renderer (aeon-native: Taffy + Parley + Vello). Enabled by default.
+# Shipping desktop shell (dioxus/desktop: WebKitGTK on Linux, WKWebView on macOS, WebView2 on Windows).
+desktop = ["dioxus/desktop", "dioxus/document", "dep:image"]
+# Secondary native renderer (aeon-native: Taffy + Parley + Vello).
 aeon = ["dep:aeon-native", "dep:png", "dep:image", "dep:resvg"]
 # Mobile runtime/platform opt-in for Android and iOS builds.
 mobile = []
+
+[[bin]]
+name = "handcash-desktop"
+path = "src/bin/handcash-desktop.rs"
+required-features = ["desktop"]
 
 [[bin]]
 name = "handcash-aeon"
@@ -74,3 +81,4 @@ arboard = { workspace = true, features = ["wayland-data-control"] }
 
 [dev-dependencies]
 dioxus-ssr.workspace = true
+tiny_http.workspace = true

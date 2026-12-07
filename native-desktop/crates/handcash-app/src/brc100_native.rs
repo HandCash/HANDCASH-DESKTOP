@@ -9,8 +9,11 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use handcash_primitives::encoding::encode_hex;
-use handcash_primitives::keys::{reserved_key_refusal, Counterparty};
+use handcash_primitives::encoding::{decode_hex, encode_hex, sha256};
+use handcash_primitives::keys::{
+    anyone_private_key, reserved_key_refusal, sign_ecdsa_compact, verify_ecdsa_der, Counterparty,
+    KeyDeriver, SecretKeyBytes,
+};
 use handcash_shell::bridge_protocol::BridgeReply;
 use hkdf::Hkdf;
 use ring::agreement::{self, EphemeralPrivateKey, UnparsedPublicKey, ECDH_P256};
@@ -199,7 +202,12 @@ pub fn handle_brc100_request(
             .unwrap_or(true);
     // completeHandCashImport owns its own Packet F review (decrypt-first, TTL-bounded,
     // wallet-authored prompt, ImportWriteGrantMachine) inside complete_handcash_import.
-    if sensitive_method(endpoint) && !auto_accept_receive && endpoint != "completeHandCashImport" {
+    // issueHandle owns its own scope-checked, single-use TTL grant prompt inside issue_handle_certificate.
+    if sensitive_method(endpoint)
+        && !auto_accept_receive
+        && endpoint != "completeHandCashImport"
+        && endpoint != "issueHandle"
+    {
         let outcome = request_consent(services, &origin, endpoint, &body_val, true);
         if !outcome.approved {
             services.record_wallet_event(
@@ -341,8 +349,10 @@ fn sensitive_method(method: &str) -> bool {
         | "listActions" | "listBntAssets" | "listCountersignedAssets" | "verifyHmac" | "verifySignature" | "listCertificates"
         | "discoverByIdentityKey" | "discoverByAttributes"
         | "verifyMarketListingProvenance" | "getMarketListingStatus"
+        | "getMarketSettlementReceipt"
         | "markMarketListingPublished" | "markMarketListingPublishFailed"
-        | "getLegacyAddress" | "listMigrationTxids" | "openKeyRecovery" | "beginHandCashImport")
+        | "getLegacyAddress" | "listMigrationTxids" | "openKeyRecovery" | "beginHandCashImport"
+        | "getClaimedCloudHandle")
 }
 
 /// True when the endpoint's own handler records a richer tx/item/BNT/market Activity row on 200.
@@ -362,6 +372,7 @@ fn records_own_activity_on_success(endpoint: &str, body: &Value) -> bool {
         | "transferCountersignedAsset"
         | "retireCountersignedAsset"
         | "createMarketListingAdvert"
+        | "createCancelMarketListingAdvert"
         | "purchaseMarketListing" => true,
         _ => false,
     }
@@ -418,7 +429,12 @@ fn action_activity_note(method: &str, body: &Value) -> String {
         },
         "relinquishOutput" => "Release output".to_string(),
         "createMarketPurchaseIntent" => "Sign purchase intent".to_string(),
+        "createCancelMarketListingAdvert" => "Cancel market listing".to_string(),
         "completeHandCashImport" => "Import encrypted HandCash legacy keys".to_string(),
+        "claimCloudHandle" => "Claim HandCash handle".to_string(),
+        "clearClaimedCloudHandle" => "Clear claimed handle".to_string(),
+        "issueHandle" => "Issue handle certificate".to_string(),
+        "createAdminIdentityProof" => "Open transaction operations".to_string(),
         _ => desc.map(ToString::to_string).unwrap_or_else(|| format!("Approved {method}")),
     }
 }
@@ -501,9 +517,15 @@ fn pre_dispatch_refusal(
                 return Some(reply);
             }
         }
+        "createCancelMarketListingAdvert" => {
+            if let Err(reply) = crate::market_native::preflight_create_cancel_market_listing_advert(services, summary, origin, body) {
+                return Some(reply);
+            }
+        }
         "createMarketPurchaseIntent"
         | "verifyMarketListingProvenance"
         | "getMarketListingStatus"
+        | "getMarketSettlementReceipt"
         | "markMarketListingPublished"
         | "markMarketListingPublishFailed" => {
             if let Err(reply) = crate::market_native::preflight_market_origin_only(services, origin) {
@@ -532,6 +554,29 @@ fn pre_dispatch_refusal(
                 ));
             }
         }
+        "claimCloudHandle" | "clearClaimedCloudHandle" => {
+            if !is_migration_origin(services, origin) {
+                return Some(migration_origin_denied_reply(origin));
+            }
+        }
+        "createAdminIdentityProof" => {
+            if let Err(reply) = preflight_admin_identity_proof(services, origin, body, crate::state::now_ms()) {
+                return Some(reply);
+            }
+        }
+        "issueHandle" => {
+            match parse_handle_issue_scope(body) {
+                Err(err) => return Some(err.to_reply()),
+                Ok(scope) => {
+                    if !summary.identity_key.eq_ignore_ascii_case(&scope.identity_key) {
+                        return Some(HandleIssueError::wrong_key(
+                            "HandCash is not signing with that identity key. Switch to the account that owns it, then ask again.",
+                            None,
+                        ).to_reply());
+                    }
+                }
+            }
+        }
         _ => {}
     }
     None
@@ -551,6 +596,7 @@ pub fn revoke_session_grant(origin: &str) {
         .unwrap_or_else(|e| e.into_inner())
         .retain(|k| !k.ends_with(&suffix));
     revoke_pending_handcash_imports(Some(&host));
+    revoke_handle_issue_grants(Some(&host));
 }
 
 fn dispatch_brc100_request(
@@ -672,7 +718,7 @@ fn dispatch_brc100_request(
             }
         }
         "getBalance" => {
-            match services.engine.runtime_handle().block_on(
+            match services.engine.block_on(
                 services
                     .engine
                     .read_balance(&summary.account_id, summary.generation),
@@ -1293,15 +1339,33 @@ fn dispatch_brc100_request(
                         let prefix = rem.and_then(|r| r.get("derivationPrefix")).and_then(Value::as_str).unwrap_or_default();
                         let suffix = rem.and_then(|r| r.get("derivationSuffix")).and_then(Value::as_str).unwrap_or_default();
                         let sender = rem.and_then(|r| r.get("senderIdentityKey")).and_then(Value::as_str).unwrap_or_default();
+                        let sender_norm = sender.trim().to_ascii_lowercase();
+                        let is_self_sender = sender_norm.is_empty()
+                            || sender_norm == "self"
+                            || sender_norm == summary.identity_key.to_ascii_lowercase();
+                        let provenance = if is_self_sender {
+                            "identity_rooted"
+                        } else {
+                            "unexposed_counterparty"
+                        };
+                        let privacy_context = if is_self_sender {
+                            "identity_self".to_string()
+                        } else {
+                            format!("counterparty:{sender_norm}")
+                        };
                         let deriv_json = json!({
                             "protocol": "wallet payment",
                             "derivationPrefix": prefix,
                             "derivationSuffix": suffix,
                             "senderIdentityKey": sender,
+                            "hygieneTier": "tier1_counterparty_hash_locked",
+                            "provenance": provenance,
+                            "privacyContext": privacy_context,
                         })
                         .to_string();
+                        let outpoint = format!("{tid}.{vout}");
                         let utxo = handcash_storage::UtxoRecord {
-                            outpoint: format!("{tid}.{vout}"),
+                            outpoint: outpoint.clone(),
                             txid: tid.clone(),
                             vout,
                             satoshis: tx_out.satoshis,
@@ -1321,6 +1385,27 @@ fn dispatch_brc100_request(
                             ))
                             .is_ok()
                         {
+                            if let Some(pkh) = handcash_storage::pub_key_hash_hex_from_p2pkh(&tx_out.locking_script) {
+                                if let Ok(key_state) = services.engine.record_incoming_key_funding(
+                                    &summary.account_id,
+                                    summary.generation,
+                                    &pkh,
+                                    "tier1_counterparty_hash_locked",
+                                    provenance,
+                                    Some("brc29_inbox"),
+                                    Some(&privacy_context),
+                                ) {
+                                    // BRC-264 §4.3: unsolicited sub-economic dust to a retired/exposed key -> quarantine.
+                                    let policy = handcash_engine::BillPolicy::default();
+                                    if key_state == "exposed" && tx_out.satoshis < policy.dust_threshold_sats {
+                                        let _ = services.engine.quarantine_utxo(
+                                            &summary.account_id,
+                                            summary.generation,
+                                            &outpoint,
+                                        );
+                                    }
+                                }
+                            }
                             credited_sats = credited_sats.saturating_add(tx_out.satoshis);
                         }
                     } else if protocol == "basket insertion" {
@@ -1390,6 +1475,12 @@ fn dispatch_brc100_request(
                     services.persist_last_trusted_balance(&summary, bal.displayed_sats);
                 }
             }
+            if credited_sats > 0 {
+                services.engine.spawn_inbox_sweep_if_ready(
+                    summary.account_id.clone(),
+                    summary.generation,
+                );
+            }
             if credited_sats > 0 || internalized_item_count == 0 {
                 let id = txid
                     .as_deref()
@@ -1441,16 +1532,16 @@ fn dispatch_brc100_request(
                 .to_string();
             let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
             let reference = encode_hex(&handcash_primitives::encoding::sha256(
-                format!("act:{}:{}", summary.identity_key, crate::state::now_ms()).as_bytes(),
+                format!("act:{}:{}:{}", summary.identity_key, crate::state::now_ms(), encode_hex(&handcash_primitives::keys::SecretKeyBytes::random().as_bytes()[..8])).as_bytes(),
             )[..16]);
+            if parsed_outputs.is_empty() {
+                return err_reply(
+                    400,
+                    "INVALID_PARAM",
+                    "createAction requires at least one output.",
+                );
+            }
             if sign_and_process {
-                if parsed_outputs.is_empty() {
-                    return err_reply(
-                        400,
-                        "INVALID_PARAM",
-                        "createAction requires at least one output when signAndProcess is true.",
-                    );
-                }
                 match execute_brc100_outputs(
                     services,
                     &summary,
@@ -1458,6 +1549,7 @@ fn dispatch_brc100_request(
                     &description,
                     origin.clone(),
                     !no_send,
+                    None,
                 ) {
                     Ok(sent) => {
                         let mut pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
@@ -1465,6 +1557,10 @@ fn dispatch_brc100_request(
                             reference,
                             PendingActionState {
                                 signed: true,
+                                account_id: summary.account_id.clone(),
+                                generation: summary.generation,
+                                reservation_intent_id: None,
+                                reserved_utxos: Vec::new(),
                                 outputs: parsed_outputs,
                                 description,
                                 origin,
@@ -1480,11 +1576,30 @@ fn dispatch_brc100_request(
                     Err(e) => err_reply(400, "ACTION_FAILED", &e),
                 }
             } else {
+                let specs: Vec<handcash_engine::SendOutputSpec> =
+                    parsed_outputs.iter().map(|o| o.spec.clone()).collect();
+                let intent_id = format!("brc100-draft-{reference}");
+                let reserved_utxos = match services.engine.reserve_action_utxos(
+                    &summary.account_id,
+                    summary.generation,
+                    &intent_id,
+                    &specs,
+                    handcash_engine::send::DEFAULT_SAT_PER_KB,
+                    300_000,
+                    &deriver,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => return err_reply(400, "ACTION_FAILED", &e.to_string()),
+                };
                 let mut pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
                 pending.insert(
                     reference.clone(),
                     PendingActionState {
                         signed: false,
+                        account_id: summary.account_id.clone(),
+                        generation: summary.generation,
+                        reservation_intent_id: Some(intent_id),
+                        reserved_utxos,
                         outputs: parsed_outputs,
                         description,
                         origin,
@@ -1500,7 +1615,7 @@ fn dispatch_brc100_request(
             let Some(reference) = body.get("reference").and_then(Value::as_str) else {
                 return err_reply(400, "INVALID_PARAM", "reference is required");
             };
-            let (outputs, description, origin, no_send) = {
+            let (account_id, generation, reservation, outputs, description, origin, no_send) = {
                 let pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
                 let Some(entry) = pending.get(reference) else {
                     return err_reply(404, "UNKNOWN_REFERENCE", "Unknown signableTransaction reference.");
@@ -1508,7 +1623,17 @@ fn dispatch_brc100_request(
                 if entry.signed {
                     return err_reply(409, "ALREADY_SIGNED", "Action has already been signed.");
                 }
+                if entry.account_id != summary.account_id || entry.generation != summary.generation {
+                    return err_reply(409, "SESSION_CHANGED", "Action belongs to another wallet session.");
+                }
+                let res = entry
+                    .reservation_intent_id
+                    .clone()
+                    .map(|id| (id, entry.reserved_utxos.clone()));
                 (
+                    entry.account_id.clone(),
+                    entry.generation,
+                    res,
                     entry.outputs.clone(),
                     entry.description.clone(),
                     entry.origin.clone(),
@@ -1516,27 +1641,16 @@ fn dispatch_brc100_request(
                 )
             };
             if outputs.is_empty() {
-                let mut pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = pending.get_mut(reference) {
-                    entry.signed = true;
+                if let Some((ref intent_id, _)) = reservation {
+                    let _ = services.engine.release_action_reservation(&account_id, generation, intent_id);
                 }
-                let txid = encode_hex(&handcash_primitives::encoding::sha256(reference.as_bytes()));
-                let note = if description.trim().is_empty() {
-                    "Sign transaction"
-                } else {
-                    description.as_str()
-                };
-                services.record_wallet_event(
-                    &summary,
-                    origin.as_deref(),
-                    "signAction",
-                    note,
-                    Some(&txid),
+                return err_reply(
+                    400,
+                    "INVALID_PARAM",
+                    "signAction requires at least one output; cannot fabricate a transaction.",
                 );
-                return json_reply(200, json!({
-                    "txid": txid,
-                }));
             }
+            let intent_for_cleanup = reservation.as_ref().map(|(id, _)| id.clone());
             match execute_brc100_outputs(
                 services,
                 &summary,
@@ -1544,18 +1658,28 @@ fn dispatch_brc100_request(
                 &description,
                 origin,
                 !no_send,
+                reservation,
             ) {
                 Ok(sent) => {
                     let mut pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(entry) = pending.get_mut(reference) {
                         entry.signed = true;
+                        entry.reservation_intent_id = None;
+                        entry.reserved_utxos.clear();
                     }
                     json_reply(200, json!({
                         "txid": sent.txid,
                         "tx": sent.atomic_beef,
                     }))
                 }
-                Err(e) => err_reply(400, "ACTION_FAILED", &e),
+                Err(e) => {
+                    if let Some(intent_id) = intent_for_cleanup {
+                        let _ = services.engine.release_action_reservation(&account_id, generation, &intent_id);
+                    }
+                    let mut pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
+                    pending.remove(reference);
+                    err_reply(400, "ACTION_FAILED", &e)
+                }
             }
         }
         "abortAction" => {
@@ -1568,7 +1692,18 @@ fn dispatch_brc100_request(
                     return err_reply(409, "ALREADY_SIGNED", "Cannot abort an already signed action.");
                 }
             }
-            let removed = pending.remove(reference).is_some();
+            let removed = if let Some(entry) = pending.remove(reference) {
+                if let Some(intent_id) = entry.reservation_intent_id {
+                    let _ = services.engine.release_action_reservation(
+                        &entry.account_id,
+                        entry.generation,
+                        &intent_id,
+                    );
+                }
+                true
+            } else {
+                false
+            };
             json_reply(200, json!({ "aborted": removed }))
         }
         "issueBntAsset" => {
@@ -1598,11 +1733,13 @@ fn dispatch_brc100_request(
         "listBntAssets" => crate::bnt_native::list_bnt_assets(services, &summary),
         "listCountersignedAssets" => crate::bnt_native::list_countersigned_assets(services, &summary),
         "createMarketListingAdvert" => crate::market_native::create_market_listing_advert(services, &summary, &deriver, &body),
+        "createCancelMarketListingAdvert" => crate::market_native::create_cancel_market_listing_advert(services, &summary, &deriver, &body),
         "createMarketPurchaseIntent" => crate::market_native::create_market_purchase_intent_endpoint(&summary, &deriver, &body),
         "verifyMarketListingProvenance" => crate::market_native::verify_market_listing_provenance(&body),
-        "getMarketListingStatus" => crate::market_native::get_market_listing_status(&body),
-        "markMarketListingPublished" => crate::market_native::mark_market_listing_published(&body),
-        "markMarketListingPublishFailed" => crate::market_native::mark_market_listing_publish_failed(&body),
+        "getMarketListingStatus" => crate::market_native::get_market_listing_status(services, &summary, &body),
+        "getMarketSettlementReceipt" => crate::market_native::get_market_settlement_receipt(services, &summary, &deriver, &body),
+        "markMarketListingPublished" => crate::market_native::mark_market_listing_published(services, &summary, &body),
+        "markMarketListingPublishFailed" => crate::market_native::mark_market_listing_publish_failed(services, &summary, &body),
         "purchaseMarketListing" => crate::market_native::purchase_market_listing(services, &summary, &deriver, &body),
         "getLegacyAddress" => json_reply(
             200,
@@ -1646,6 +1783,17 @@ fn dispatch_brc100_request(
         "completeHandCashImport" => {
             let origin = request_origin(headers).unwrap_or_default();
             complete_handcash_import(services, &origin, &summary, &body)
+        }
+        "claimCloudHandle" => claim_cloud_handle(services, &summary, &deriver, &body),
+        "clearClaimedCloudHandle" => clear_claimed_cloud_handle(services, &summary),
+        "getClaimedCloudHandle" => get_claimed_cloud_handle_verified(services, &summary),
+        "issueHandle" => {
+            let origin = request_origin(headers).unwrap_or_default();
+            issue_handle_certificate(services, &origin, &summary, &deriver, &body)
+        }
+        "createAdminIdentityProof" => {
+            let origin = request_origin(headers).unwrap_or_default();
+            create_admin_identity_proof(services, &origin, &deriver, &body)
         }
         other => err_reply(
             404,
@@ -1885,6 +2033,7 @@ fn execute_brc100_outputs(
     description: &str,
     origin: Option<String>,
     broadcast: bool,
+    existing_reservation: Option<(String, Vec<handcash_storage::UtxoRecord>)>,
 ) -> Result<handcash_engine::SendBsvResult, String> {
     let specs: Vec<handcash_engine::SendOutputSpec> =
         parsed_outputs.iter().map(|o| o.spec.clone()).collect();
@@ -1923,7 +2072,7 @@ fn execute_brc100_outputs(
     let sent = services
         .engine
         .runtime_handle()
-        .block_on(services.create_brc100_action_with_outputs_async(
+        .block_on(services.create_brc100_action_with_reservation_async(
             specs,
             extra_new_outputs,
             description.to_string(),
@@ -1931,6 +2080,7 @@ fn execute_brc100_outputs(
             broadcast,
             mark_items_dirty,
             !has_items,
+            existing_reservation,
         ))?;
     for (vout, basket) in item_output_indices {
         if let Some(out) = parsed_outputs.get(vout as usize) {
@@ -2029,6 +2179,10 @@ fn parse_brc100_outputs(body: &Value) -> Result<Vec<ParsedBrc100Output>, BridgeR
 
 struct PendingActionState {
     signed: bool,
+    account_id: String,
+    generation: u64,
+    reservation_intent_id: Option<String>,
+    reserved_utxos: Vec<handcash_storage::UtxoRecord>,
     outputs: Vec<ParsedBrc100Output>,
     description: String,
     origin: Option<String>,
@@ -2382,8 +2536,13 @@ fn build_prompt_view(
         }
         "retireCountersignedAsset" => "Retire IPT asset".into(),
         "createMarketListingAdvert" => "List collectable".into(),
+        "createCancelMarketListingAdvert" => "Cancel listing".into(),
         "createMarketPurchaseIntent" => "Sign purchase intent".into(),
         "completeHandCashImport" => "Import encrypted HandCash legacy keys".into(),
+        "claimCloudHandle" => "Claim HandCash handle".into(),
+        "clearClaimedCloudHandle" => "Clear claimed handle".into(),
+        "issueHandle" => "Issue a handle".into(),
+        "createAdminIdentityProof" => "Open transaction operations".into(),
         "purchaseMarketListing" => {
             let name = body
                 .get("listing")
@@ -2412,10 +2571,30 @@ fn build_prompt_view(
         "solana:signAndSendTransaction" => "Sign and send Solana transaction".into(),
         _ => format!("Approve {method}"),
     };
-    let summary = desc
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("{app_name} requests {method}. Approve only if you initiated this request."));
+    let summary = if method == "issueHandle" {
+        let h = body.get("handle").and_then(Value::as_str).unwrap_or("");
+        format!("Bind @{h}@{HOME_HANDLE_DOMAIN} to your identity key")
+    } else if method == "createAdminIdentityProof" {
+        "Prove this wallet is the configured operations administrator".to_string()
+    } else {
+        desc
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("{app_name} requests {method}. Approve only if you initiated this request."))
+    };
     let mut details = Vec::new();
+    if method == "issueHandle" {
+        let h = body.get("handle").and_then(Value::as_str).unwrap_or("");
+        let ik = body.get("identityKey").and_then(Value::as_str).unwrap_or("");
+        details.push(format!("Handle: @{h}@{HOME_HANDLE_DOMAIN}"));
+        if ik.len() >= 16 {
+            details.push(format!("Owner key: {}…{}", &ik[..8], &ik[ik.len() - 8..]));
+        }
+        details.push("Spends the HandCash claim ticket the app holds for it".to_string());
+        details.push("One use; this approval expires two minutes after you approve".to_string());
+    } else if method == "createAdminIdentityProof" {
+        details.push("Signs a short-lived handcash.io login challenge".to_string());
+        details.push("Does not authorize a payment or reveal private keys".to_string());
+    }
     if let Some(p) = proto_name {
         details.push(format!("Protocol: {p}"));
     }
@@ -2440,7 +2619,7 @@ fn build_prompt_view(
     } else {
         None
     };
-    let (item_outpoint, item_name, item_image_url, preview_kind) = if method == "createMarketListingAdvert" {
+    let (item_outpoint, item_name, item_image_url, preview_kind) = if method == "createMarketListingAdvert" || method == "createCancelMarketListingAdvert" {
         let op = body
             .get("outpoint")
             .and_then(Value::as_str)
@@ -2589,6 +2768,69 @@ pub(crate) fn request_consent_bounded(
     let still_open = current_pending_permission().is_some();
     services.brc100.set_prompt_open(still_open);
     (outcome, timed_out)
+}
+
+/// Show a wallet-initiated payment approval prompt (`approveWalletPayment` in `src/wallet/permissions.ts`).
+/// Never covered by Pay or auto-pay; always queues an explicit Action modal.
+pub fn request_wallet_payment_consent(
+    services: &AppServices,
+    title: &str,
+    summary: &str,
+    amount_sats: u64,
+    details: Vec<String>,
+    timeout: std::time::Duration,
+) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static WALLET_PAY_ID: AtomicU64 = AtomicU64::new(1_000_000);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (id, became_active) = {
+        let mut state = permission_queue().lock().unwrap_or_else(|e| e.into_inner());
+        let was_idle = state.current.is_none();
+        let id = WALLET_PAY_ID.fetch_add(1, Ordering::Relaxed);
+        let view = crate::ui::permissions::PendingPromptView {
+            id,
+            kind: "action".into(),
+            origin: "handcash.io".into(),
+            app_name: "HandCash".into(),
+            method: "walletPayment".into(),
+            title: title.to_string(),
+            summary: summary.to_string(),
+            details,
+            grant_duration: "session".into(),
+            amount_primary: Some(format!("{amount_sats} sats")),
+            amount_secondary: None,
+            amount_label: Some(format!("{amount_sats} sats")),
+            amount_note: None,
+            item_outpoint: None,
+            token_id: None,
+            item_name: None,
+            item_image_url: None,
+            preview_kind: None,
+            monthly_cap: None,
+            signing_required: true,
+        };
+        state.queue.push_back(QueuedPrompt {
+            id,
+            origin_host: "handcash.io".into(),
+            is_action: true,
+            modal: PendingPermissionModal::Action(view),
+            waiters: vec![tx],
+        });
+        pump_permission_queue_locked(&mut state);
+        (id, was_idle)
+    };
+    if became_active {
+        services.brc100.set_prompt_open(true);
+        crate::platform::focus_app_window();
+    }
+    let approved = match rx.recv_timeout(timeout) {
+        Ok(o) => o.approved,
+        Err(_) => false,
+    };
+    let _ = resolve_pending_permission(id, false);
+    let still_open = current_pending_permission().is_some();
+    services.brc100.set_prompt_open(still_open);
+    approved
 }
 
 const HANDCASH_IMPORT_TTL_MS: i64 = 5 * 60_000;
@@ -3194,6 +3436,1237 @@ fn import_write_refusal_reply(
     }
 }
 
+// ---------------------------------------------------------------------------
+// BRC-169 Handle Certificate Verification, Cloud Handle Claiming, issueHandle,
+// and createAdminIdentityProof (pure Rust, zero TypeScript)
+// ---------------------------------------------------------------------------
+
+/// Canonical BRC-169 home handle namespace (`src/wallet/handleDomain.ts`).
+pub const HOME_HANDLE_DOMAIN: &str = "brc-cloud.bcryderman.workers.dev";
+/// BRC-169 §4.5 handle-certificate type (`src/wallet/handleCertificate.ts`).
+pub const BRC169_HANDLE_CERT_TYPE: &str = "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=";
+/// Pinned certifier public key for `HOME_HANDLE_DOMAIN`.
+pub const HOME_HANDLE_CERTIFIER_PUB: &str =
+    "027bf8f661e41618907329e78a0460ffe4a9b3c59dbc9fda49ccb4e08317b7de55";
+const CLAIMED_HANDLE_STORAGE_KEY: &str = "handcash.brc169.claimedHandle.v1";
+const LEGACY_CLAIMED_HANDLE_KEY_BASE: &str = "handcash.brc100.claimedHandle";
+/// Single-use handle-issuance grant lifetime (`src/wallet/handleIssuance.ts`).
+pub const HANDLE_ISSUE_GRANT_TTL_MS: i64 = 120_000;
+const ADMIN_PROOF_MAX_WINDOW_MS: i64 = 5 * 60_000;
+const ADMIN_PROOF_PURPOSE: &str = "Sign in to HandCash transaction operations";
+
+fn is_compressed_pubkey_hex(s: &str) -> bool {
+    s.len() == 66
+        && (s.starts_with("02") || s.starts_with("03"))
+        && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Normalize a BRC-169 / HandCash handle input (`$alice`, `@alice`, `@$alice`, `alice`).
+pub fn normalize_handle_name(raw: &str) -> String {
+    let t = raw.trim();
+    let t = t.strip_prefix("@$").unwrap_or(t);
+    let t = t.strip_prefix('$').unwrap_or(t);
+    let t = t.strip_prefix('@').unwrap_or(t);
+    t.to_ascii_lowercase()
+}
+
+/// Validate a normalized cloud handle against `/^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9])?$/`.
+pub fn normalize_cloud_handle(raw: &str) -> Result<String, String> {
+    let h = normalize_handle_name(raw);
+    let bytes = h.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err("Invalid handle".into());
+    }
+    let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !is_alnum(bytes[0]) || !is_alnum(bytes[bytes.len() - 1]) {
+        return Err("Invalid handle".into());
+    }
+    if !bytes.iter().all(|b| is_alnum(*b) || matches!(*b, b'.' | b'_' | b'-')) {
+        return Err("Invalid handle".into());
+    }
+    Ok(h)
+}
+
+fn format_fully_qualified_handle(handle: &str, domain: &str) -> String {
+    format!("@{handle}@{}", domain.trim().to_ascii_lowercase())
+}
+
+fn decode_canonical_base64(raw: &str) -> Option<Vec<u8>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let bytes = BASE64.decode(raw).ok()?;
+    if BASE64.encode(&bytes) != raw {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// UTF-8 of a canonical Base64 handle-certificate field value.
+pub fn handle_certificate_field(value: &str) -> Option<String> {
+    let bytes = decode_canonical_base64(value)?;
+    String::from_utf8(bytes).ok()
+}
+
+fn write_bitcoin_varint(out: &mut Vec<u8>, n: u64) {
+    if n < 0xfd {
+        out.push(n as u8);
+    } else if n <= 0xffff {
+        out.push(0xfd);
+        out.extend_from_slice(&(n as u16).to_le_bytes());
+    } else if n <= 0xffff_ffff {
+        out.push(0xfe);
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+    } else {
+        out.push(0xff);
+        out.extend_from_slice(&n.to_le_bytes());
+    }
+}
+
+/// Exact BRC-52 `Certificate.toBinary(false)` serialization matching `@bsv/sdk`.
+fn serialize_brc52_certificate_preimage(cert: &Value) -> Option<Vec<u8>> {
+    let cert_type = cert.get("type")?.as_str()?;
+    let serial = cert.get("serialNumber")?.as_str()?;
+    let subject = cert.get("subject")?.as_str()?;
+    let certifier = cert.get("certifier")?.as_str()?;
+    let rev = cert.get("revocationOutpoint")?.as_str()?;
+    let fields = cert.get("fields")?.as_object()?;
+
+    let type_bytes = decode_canonical_base64(cert_type)?;
+    if type_bytes.len() != 32 {
+        return None;
+    }
+    let serial_bytes = decode_canonical_base64(serial)?;
+    if serial_bytes.len() != 32 {
+        return None;
+    }
+    if !is_compressed_pubkey_hex(subject) || !is_compressed_pubkey_hex(certifier) {
+        return None;
+    }
+    let subject_bytes = decode_hex(subject).ok()?;
+    let certifier_bytes = decode_hex(certifier).ok()?;
+
+    let parts: Vec<&str> = rev.split('.').collect();
+    if parts.is_empty() || parts.len() > 2 {
+        return None;
+    }
+    let txid = parts[0];
+    let vout_str = parts.get(1).copied().unwrap_or("0");
+    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let vout: u32 = vout_str.parse().ok()?;
+    if vout_str != vout.to_string() {
+        return None;
+    }
+    let txid_bytes = decode_hex(txid).ok()?;
+
+    let mut field_entries: Vec<(&str, &str)> = Vec::with_capacity(fields.len());
+    for (k, v) in fields {
+        let s = v.as_str()?;
+        if k.is_empty() || k.len() > 50 {
+            return None;
+        }
+        field_entries.push((k.as_str(), s));
+    }
+    field_entries.sort_by(|a, b| a.0.cmp(b.0));
+
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(&type_bytes);
+    out.extend_from_slice(&serial_bytes);
+    out.extend_from_slice(&subject_bytes);
+    out.extend_from_slice(&certifier_bytes);
+    out.extend_from_slice(&txid_bytes);
+    write_bitcoin_varint(&mut out, vout as u64);
+    write_bitcoin_varint(&mut out, field_entries.len() as u64);
+    for (k, v) in field_entries {
+        let kb = k.as_bytes();
+        let vb = v.as_bytes();
+        write_bitcoin_varint(&mut out, kb.len() as u64);
+        out.extend_from_slice(kb);
+        write_bitcoin_varint(&mut out, vb.len() as u64);
+        out.extend_from_slice(vb);
+    }
+    Some(out)
+}
+
+/// Verify a BRC-52 certificate signature using BRC-42 `anyone` derivation.
+fn verify_brc52_certificate_signature(cert: &Value) -> bool {
+    let Some(preimage) = serialize_brc52_certificate_preimage(cert) else {
+        return false;
+    };
+    let Some(cert_type) = cert.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(serial) = cert.get("serialNumber").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(certifier_hex) = cert.get("certifier").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(sig_hex) = cert.get("signature").and_then(Value::as_str) else {
+        return false;
+    };
+    let Ok(sig_der) = decode_hex(sig_hex) else {
+        return false;
+    };
+    if sig_der.is_empty() || sig_der.len() > 72 {
+        return false;
+    }
+    let anyone = KeyDeriver::new(anyone_private_key());
+    let key_id = format!("{cert_type} {serial}");
+    let Ok(derived_pub) = anyone.derive_public_key(
+        (2, "certificate signature"),
+        &key_id,
+        Counterparty::parse(Some(certifier_hex), false),
+        false,
+    ) else {
+        return false;
+    };
+    let digest = sha256(&preimage);
+    verify_ecdsa_der(&derived_pub, &digest, &sig_der).unwrap_or(false)
+}
+
+/// BRC-169 §4.1 handle-certificate verification result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandleCertificateVerdict {
+    Verified(Value),
+    Refused(&'static str),
+}
+
+/// Verify a BRC-169 handle certificate against `(handle, domain, identity_key)` and pinned certifier.
+pub fn verify_handle_certificate(
+    raw: &Value,
+    handle: &str,
+    domain: &str,
+    identity_key: &str,
+    pinned_certifier: Option<&str>,
+) -> HandleCertificateVerdict {
+    if raw.is_null() {
+        return HandleCertificateVerdict::Refused("missing");
+    }
+    let Some(obj) = raw.as_object() else {
+        return HandleCertificateVerdict::Refused("malformed");
+    };
+    if obj.get("_dev").and_then(Value::as_bool) == Some(true)
+        || obj
+            .get("signature")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.starts_with("dev-placeholder"))
+    {
+        return HandleCertificateVerdict::Refused("placeholder");
+    }
+    let req_str = |k: &str| {
+        obj.get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    let (Some(cert_type), Some(serial), Some(subject_raw), Some(certifier_raw), Some(rev), Some(sig), Some(fields_obj)) = (
+        req_str("type"),
+        req_str("serialNumber"),
+        req_str("subject"),
+        req_str("certifier"),
+        req_str("revocationOutpoint"),
+        req_str("signature"),
+        obj.get("fields").and_then(Value::as_object),
+    ) else {
+        return HandleCertificateVerdict::Refused("malformed");
+    };
+    let mut plain_fields = serde_json::Map::new();
+    for (k, v) in fields_obj {
+        let Some(sv) = v.as_str() else {
+            return HandleCertificateVerdict::Refused("malformed");
+        };
+        plain_fields.insert(k.clone(), Value::String(sv.to_string()));
+    }
+    let subject = subject_raw.to_ascii_lowercase();
+    let certifier = certifier_raw.to_ascii_lowercase();
+    if !is_compressed_pubkey_hex(&subject) || !is_compressed_pubkey_hex(&certifier) {
+        return HandleCertificateVerdict::Refused("malformed");
+    }
+    if cert_type != BRC169_HANDLE_CERT_TYPE {
+        return HandleCertificateVerdict::Refused("wrong-type");
+    }
+    let domain_lower = domain.trim().to_ascii_lowercase();
+    let Some(pinned) = pinned_certifier else {
+        return HandleCertificateVerdict::Refused("unknown-domain");
+    };
+    if certifier != pinned.to_ascii_lowercase() {
+        return HandleCertificateVerdict::Refused("wrong-certifier");
+    }
+    if subject != identity_key.trim().to_ascii_lowercase() {
+        return HandleCertificateVerdict::Refused("subject-mismatch");
+    }
+    let field_handle = plain_fields
+        .get("handle")
+        .and_then(Value::as_str)
+        .and_then(handle_certificate_field);
+    let field_domain = plain_fields
+        .get("domain")
+        .and_then(Value::as_str)
+        .and_then(handle_certificate_field);
+    if field_handle.as_deref() != Some(&handle.trim().to_ascii_lowercase())
+        || field_domain.as_deref() != Some(domain_lower.as_str())
+    {
+        return HandleCertificateVerdict::Refused("field-mismatch");
+    }
+    let normalized = json!({
+        "type": cert_type,
+        "serialNumber": serial,
+        "subject": subject,
+        "certifier": certifier,
+        "revocationOutpoint": rev,
+        "fields": Value::Object(plain_fields),
+        "signature": sig,
+    });
+    if !verify_brc52_certificate_signature(&normalized) {
+        return HandleCertificateVerdict::Refused("bad-signature");
+    }
+    HandleCertificateVerdict::Verified(normalized)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimedHandleState {
+    pub handle: String,
+    pub display: String,
+    pub identity_key: String,
+    pub claimed_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<Value>,
+}
+
+fn claimed_handle_storage_keys(summary: &crate::state::SessionSummary) -> [String; 2] {
+    let ik = summary.identity_key.trim().to_ascii_lowercase();
+    [
+        format!("{CLAIMED_HANDLE_STORAGE_KEY}:wallet:{}:{}:{ik}", summary.chain, summary.account_index),
+        format!("{LEGACY_CLAIMED_HANDLE_KEY_BASE}:wallet:{}:{}:{ik}", summary.chain, summary.account_index),
+    ]
+}
+
+fn resolve_handles_base_url(services: &AppServices) -> String {
+    services
+        .durable
+        .get("handcash.walletConfig.v1")
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("historyBaseUrl")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| crate::health::PUBLIC_BRC_CLOUD_ORIGIN.to_string())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// Read the locally persisted claimed handle for the active account.
+pub fn read_claimed_cloud_handle(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+) -> Option<ClaimedHandleState> {
+    for key in claimed_handle_storage_keys(summary) {
+        let Some(raw) = services.durable.get(&key) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(handle) = v.get("handle").and_then(Value::as_str).map(ToString::to_string) else {
+            continue;
+        };
+        let Some(identity_key) = v.get("identityKey").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()) else {
+            continue;
+        };
+        let Some(claimed_at) = v.get("claimedAt").and_then(Value::as_i64) else {
+            continue;
+        };
+        let certificate = v.get("certificate").filter(|c| c.is_object()).cloned();
+        return Some(ClaimedHandleState {
+            display: format_fully_qualified_handle(&handle, HOME_HANDLE_DOMAIN),
+            handle,
+            identity_key,
+            claimed_at,
+            certificate,
+        });
+    }
+    None
+}
+
+fn persist_claimed_cloud_handle(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+    state: &ClaimedHandleState,
+) {
+    if let Ok(encoded) = serde_json::to_string(state) {
+        for key in claimed_handle_storage_keys(summary) {
+            let _ = services.durable.set(&key, &encoded, false);
+        }
+    }
+}
+
+fn sync_held_handle_certificate(
+    services: &AppServices,
+    identity_key: &str,
+    wallet_cert: Option<&Value>,
+    pinned_certifier: &str,
+) {
+    let mut certs = load_certificates(services, identity_key);
+    let valid_cert = wallet_cert.and_then(|raw| {
+        let obj = raw.as_object()?;
+        let cert_type = obj.get("type")?.as_str()?;
+        let serial = obj.get("serialNumber")?.as_str().filter(|s| !s.is_empty())?;
+        let subject = obj.get("subject")?.as_str()?.to_ascii_lowercase();
+        let certifier = obj.get("certifier")?.as_str()?.to_ascii_lowercase();
+        let rev = obj.get("revocationOutpoint")?.as_str().filter(|s| !s.is_empty())?;
+        let sig = obj.get("signature")?.as_str().filter(|s| !s.is_empty())?;
+        let fields = obj.get("fields")?.as_object()?;
+        let keyring = obj.get("keyringForSubject")?.as_object()?;
+        if !fields.values().all(Value::is_string) || !keyring.values().all(Value::is_string) {
+            return None;
+        }
+        if cert_type != BRC169_HANDLE_CERT_TYPE
+            || certifier != pinned_certifier.to_ascii_lowercase()
+            || subject != identity_key.to_ascii_lowercase()
+        {
+            return None;
+        }
+        Some(json!({
+            "type": cert_type,
+            "serialNumber": serial,
+            "subject": subject,
+            "certifier": certifier,
+            "revocationOutpoint": rev,
+            "fields": Value::Object(fields.clone()),
+            "signature": sig,
+            "keyringRevealer": "certifier",
+            "keyringForSubject": Value::Object(keyring.clone()),
+        }))
+    });
+    let wanted_serial = valid_cert
+        .as_ref()
+        .and_then(|c| c.get("serialNumber"))
+        .and_then(Value::as_str);
+    let pinned_lower = pinned_certifier.to_ascii_lowercase();
+    let mut already_held = false;
+    certs.retain(|c| {
+        let is_handle_cert = c.get("type").and_then(Value::as_str) == Some(BRC169_HANDLE_CERT_TYPE)
+            && c.get("certifier")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case(&pinned_lower));
+        if !is_handle_cert {
+            return true;
+        }
+        if let Some(ws) = wanted_serial {
+            if c.get("serialNumber").and_then(Value::as_str) == Some(ws) {
+                already_held = true;
+                return true;
+            }
+        }
+        false
+    });
+    if let Some(cert) = valid_cert {
+        if !already_held {
+            certs.push(cert);
+        }
+    }
+    save_certificates(services, identity_key, &certs);
+}
+
+/// Clear local claimed handle cache and relinquish held handle certificates.
+pub fn clear_claimed_cloud_handle(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+) -> BridgeReply {
+    for key in claimed_handle_storage_keys(summary) {
+        services.durable.remove(&key);
+    }
+    sync_held_handle_certificate(services, &summary.identity_key, None, HOME_HANDLE_CERTIFIER_PUB);
+    json_reply(200, json!({ "cleared": true }))
+}
+
+#[derive(Clone, Debug)]
+struct CloudClaimFailure {
+    status: u16,
+    code: Option<String>,
+    message: String,
+}
+
+fn parse_brc_cloud_error(status: u16, raw: &str) -> CloudClaimFailure {
+    let mut detail = raw.chars().take(160).collect::<String>();
+    let mut code: Option<String> = None;
+    if let Ok(v) = serde_json::from_str::<Value>(raw) {
+        if let Some(err) = v.get("error") {
+            if let Some(s) = err.as_str() {
+                detail = s.to_string();
+                code = Some(s.to_string());
+            } else if let Some(obj) = err.as_object() {
+                if let Some(c) = obj.get("code").and_then(Value::as_str) {
+                    code = Some(c.to_string());
+                    detail = c.to_string();
+                } else if let Some(m) = obj.get("message").and_then(Value::as_str) {
+                    detail = m.to_string();
+                }
+            }
+        } else if let Some(m) = v.get("message").and_then(Value::as_str) {
+            detail = m.to_string();
+        }
+    }
+    let suffix = if detail.is_empty() { String::new() } else { format!(": {detail}") };
+    CloudClaimFailure {
+        status,
+        code,
+        message: format!("Handle claim failed ({status}){suffix}"),
+    }
+}
+
+fn claim_handle_remote(
+    handle: &str,
+    identity_key: &str,
+    root_key: &SecretKeyBytes,
+    base_url: &str,
+    pinned_certifier: &str,
+) -> Result<(String, Value, Option<Value>), CloudClaimFailure> {
+    let base = base_url.trim_end_matches('/');
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| CloudClaimFailure {
+            status: 502,
+            code: None,
+            message: format!("HTTP client init failed: {e}"),
+        })?;
+    let challenge_url = format!("{base}/v1/claim/challenge");
+    let challenge_body = json!({ "handle": handle, "identityKey": identity_key });
+    let challenge_res = client
+        .post(&challenge_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .json(&challenge_body)
+        .send()
+        .map_err(|e| CloudClaimFailure {
+            status: 502,
+            code: None,
+            message: format!("Handle claim challenge failed: {e}"),
+        })?;
+    if !challenge_res.status().is_success() {
+        let status = challenge_res.status().as_u16();
+        return Err(CloudClaimFailure {
+            status,
+            code: None,
+            message: format!("Handle claim challenge failed ({status})"),
+        });
+    }
+    let challenge_json: Value = challenge_res.json().map_err(|e| CloudClaimFailure {
+        status: 502,
+        code: None,
+        message: format!("Invalid handle claim challenge response: {e}"),
+    })?;
+    let challenge = challenge_json
+        .get("challenge")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CloudClaimFailure {
+            status: 502,
+            code: None,
+            message: "Handle claim challenge was not returned".into(),
+        })?;
+
+    let claim_url = format!("{base}/v1/claim");
+    let claim_body_str = json!({
+        "handle": handle,
+        "identityKey": identity_key,
+        "challenge": challenge,
+    })
+    .to_string();
+    let signed_headers = crate::native_services::signed_identity_request_headers(
+        root_key,
+        "handle-claim",
+        "POST",
+        &claim_url,
+        "application/json",
+        claim_body_str.as_bytes(),
+        crate::state::now_ms(),
+        "",
+        "",
+        "",
+    )
+    .map_err(|e| CloudClaimFailure {
+        status: 500,
+        code: None,
+        message: format!("Could not sign handle claim request: {e}"),
+    })?;
+    let mut req = client
+        .post(&claim_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json");
+    for (k, v) in signed_headers {
+        req = req.header(k, v);
+    }
+    let claim_res = req
+        .body(claim_body_str)
+        .send()
+        .map_err(|e| CloudClaimFailure {
+            status: 502,
+            code: None,
+            message: format!("Handle claim failed: {e}"),
+        })?;
+    if !claim_res.status().is_success() {
+        let status = claim_res.status().as_u16();
+        let raw = claim_res.text().unwrap_or_default();
+        return Err(parse_brc_cloud_error(status, &raw));
+    }
+    let data: Value = claim_res.json().map_err(|e| CloudClaimFailure {
+        status: 502,
+        code: None,
+        message: format!("Invalid handle claim response: {e}"),
+    })?;
+    let resp_handle = data
+        .get("handle")
+        .and_then(Value::as_str)
+        .unwrap_or(handle)
+        .to_ascii_lowercase();
+    let resp_domain = data
+        .get("domain")
+        .and_then(Value::as_str)
+        .unwrap_or(HOME_HANDLE_DOMAIN)
+        .to_ascii_lowercase();
+    let resp_ik = data
+        .get("identityKey")
+        .and_then(Value::as_str)
+        .unwrap_or(identity_key)
+        .to_ascii_lowercase();
+    if resp_ik != identity_key.to_ascii_lowercase() {
+        return Err(CloudClaimFailure {
+            status: 502,
+            code: None,
+            message: "Handle claim answered for a different identity key".into(),
+        });
+    }
+    let cert_raw = data.get("certificate").unwrap_or(&Value::Null);
+    let cert = match verify_handle_certificate(
+        cert_raw,
+        &resp_handle,
+        &resp_domain,
+        &resp_ik,
+        if resp_domain == HOME_HANDLE_DOMAIN { Some(pinned_certifier) } else { None },
+    ) {
+        HandleCertificateVerdict::Verified(c) => c,
+        HandleCertificateVerdict::Refused(reason) => {
+            return Err(CloudClaimFailure {
+                status: 502,
+                code: None,
+                message: format!("Handle @{resp_handle}@{resp_domain} has no valid certificate ({reason})"),
+            });
+        }
+    };
+    let display = data
+        .get("display")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format_fully_qualified_handle(&resp_handle, &resp_domain));
+    let wallet_cert = data.get("walletCertificate").filter(|v| !v.is_null()).cloned();
+    Ok((display, cert, wallet_cert))
+}
+
+/// Claim a BRC-169 handle on BRC-CLOUD, verify its certificate, and persist it locally.
+pub fn claim_cloud_handle(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+    deriver: &KeyDeriver,
+    body: &Value,
+) -> BridgeReply {
+    let base = resolve_handles_base_url(services);
+    claim_cloud_handle_with_base(services, summary, deriver, body, &base, HOME_HANDLE_CERTIFIER_PUB)
+}
+
+pub fn claim_cloud_handle_with_base(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+    deriver: &KeyDeriver,
+    body: &Value,
+    base_url: &str,
+    pinned_certifier: &str,
+) -> BridgeReply {
+    let raw_handle = body.get("handle").and_then(Value::as_str).unwrap_or_default();
+    let handle = match normalize_cloud_handle(raw_handle) {
+        Ok(h) => h,
+        Err(e) => return err_reply(400, "INVALID_HANDLE", &e),
+    };
+    let ik = summary.identity_key.to_ascii_lowercase();
+    match claim_handle_remote(&handle, &ik, deriver.root_key(), base_url, pinned_certifier) {
+        Ok((display, cert, wallet_cert)) => {
+            // Never persist if the active account changed mid-claim.
+            if !services.current_session_summary().is_some_and(|now| {
+                now.identity_key.eq_ignore_ascii_case(&summary.identity_key)
+                    && now.account_id == summary.account_id
+                    && now.generation == summary.generation
+            }) {
+                return err_reply(409, "SESSION_CHANGED", "Active wallet account changed during handle claim");
+            }
+            let state = ClaimedHandleState {
+                handle,
+                display,
+                identity_key: ik.clone(),
+                claimed_at: crate::state::now_ms(),
+                certificate: Some(cert),
+            };
+            persist_claimed_cloud_handle(services, summary, &state);
+            if let Some(wc) = wallet_cert.as_ref() {
+                sync_held_handle_certificate(services, &ik, Some(wc), pinned_certifier);
+            }
+            json_reply(200, json!(state))
+        }
+        Err(err) => err_reply(
+            err.status,
+            err.code.as_deref().unwrap_or("HANDLE_CLAIM_FAILED"),
+            &err.message,
+        ),
+    }
+}
+
+/// Return the local claimed handle verified against live BRC-CLOUD resolve.
+pub fn get_claimed_cloud_handle_verified(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+) -> BridgeReply {
+    let base = resolve_handles_base_url(services);
+    get_claimed_cloud_handle_verified_with_base(services, summary, &base, HOME_HANDLE_CERTIFIER_PUB)
+}
+
+pub fn get_claimed_cloud_handle_verified_with_base(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+    base_url: &str,
+    pinned_certifier: &str,
+) -> BridgeReply {
+    let Some(local) = read_claimed_cloud_handle(services, summary) else {
+        return json_reply(200, Value::Null);
+    };
+    let url = format!(
+        "{}/.well-known/metanet-handles/resolve?handle={}",
+        base_url.trim_end_matches('/'),
+        local.handle
+    );
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+    else {
+        return json_reply(200, json!(local));
+    };
+    let Ok(resp) = client.get(&url).header("Accept", "application/json").send() else {
+        return json_reply(200, json!(local));
+    };
+    let status = resp.status().as_u16();
+    if status == 404 || status == 410 {
+        let _ = clear_claimed_cloud_handle(services, summary);
+        return json_reply(200, Value::Null);
+    }
+    if !resp.status().is_success() {
+        return json_reply(200, json!(local));
+    }
+    let Ok(data) = resp.json::<Value>() else {
+        return json_reply(200, json!(local));
+    };
+    let Some(resp_handle) = data.get("handle").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()) else {
+        return json_reply(200, json!(local));
+    };
+    let Some(resp_domain) = data.get("domain").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()) else {
+        return json_reply(200, json!(local));
+    };
+    let Some(resp_ik) = data.get("identityKey").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()) else {
+        return json_reply(200, json!(local));
+    };
+    if resp_handle != local.handle {
+        return json_reply(200, json!(local));
+    }
+    let cert = match verify_handle_certificate(
+        data.get("certificate").unwrap_or(&Value::Null),
+        &resp_handle,
+        &resp_domain,
+        &resp_ik,
+        if resp_domain == HOME_HANDLE_DOMAIN { Some(pinned_certifier) } else { None },
+    ) {
+        HandleCertificateVerdict::Verified(c) => c,
+        HandleCertificateVerdict::Refused(_) => return json_reply(200, json!(local)),
+    };
+    if resp_ik != local.identity_key.to_ascii_lowercase() {
+        let _ = clear_claimed_cloud_handle(services, summary);
+        return json_reply(200, Value::Null);
+    }
+    let next = ClaimedHandleState {
+        handle: local.handle.clone(),
+        display: format_fully_qualified_handle(&resp_handle, &resp_domain),
+        identity_key: local.identity_key.clone(),
+        claimed_at: local.claimed_at,
+        certificate: Some(cert),
+    };
+    if next != local {
+        persist_claimed_cloud_handle(services, summary, &next);
+    }
+    if let Some(wc) = data.get("walletCertificate").filter(|v| !v.is_null()) {
+        sync_held_handle_certificate(services, &local.identity_key, Some(wc), pinned_certifier);
+    }
+    json_reply(200, json!(next))
+}
+
+// ---------------------------------------------------------------------------
+// issueHandle — single-use, TTL-bounded, revocable grant & certificate issuance
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandleIssueScope {
+    pub handle: String,
+    pub identity_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandleIssueGrant {
+    pub id: u64,
+    pub origin: String,
+    pub handle: String,
+    pub identity_key: String,
+    pub granted_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandleIssueGrantState {
+    Live,
+    Used,
+    Revoked,
+}
+
+#[derive(Clone, Debug)]
+struct HandleIssueGrantRecord {
+    grant: HandleIssueGrant,
+    state: HandleIssueGrantState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandleIssueError {
+    pub code: &'static str,
+    pub status: u16,
+    pub message: String,
+    pub reason: Option<String>,
+}
+
+impl HandleIssueError {
+    fn invalid(msg: &str) -> Self {
+        Self { code: "HANDLE_ISSUE_INVALID", status: 400, message: msg.into(), reason: None }
+    }
+    fn wrong_key(msg: &str, reason: Option<String>) -> Self {
+        Self { code: "HANDLE_ISSUE_WRONG_KEY", status: 403, message: msg.into(), reason }
+    }
+    fn refused(msg: &str) -> Self {
+        Self { code: "HANDLE_ISSUE_REFUSED", status: 403, message: msg.into(), reason: None }
+    }
+    fn expired() -> Self {
+        Self {
+            code: "HANDLE_ISSUE_GRANT_EXPIRED",
+            status: 403,
+            message: "The approval expired before the handle was issued. Ask again.".into(),
+            reason: None,
+        }
+    }
+    fn used() -> Self {
+        Self {
+            code: "HANDLE_ISSUE_GRANT_USED",
+            status: 409,
+            message: "This approval was already used. Ask again to issue another handle.".into(),
+            reason: None,
+        }
+    }
+    fn revoked() -> Self {
+        Self {
+            code: "HANDLE_ISSUE_GRANT_REVOKED",
+            status: 403,
+            message: "You revoked this approval before the handle was issued.".into(),
+            reason: None,
+        }
+    }
+    fn to_reply(&self) -> BridgeReply {
+        let mut obj = serde_json::Map::new();
+        obj.insert("status".into(), json!("error"));
+        obj.insert("code".into(), json!(self.code));
+        obj.insert("description".into(), json!(self.message));
+        if let Some(ref r) = self.reason {
+            obj.insert("reason".into(), json!(r));
+        }
+        json_reply(self.status, Value::Object(obj))
+    }
+}
+
+static HANDLE_ISSUE_GRANTS: OnceLock<Mutex<HashMap<u64, HandleIssueGrantRecord>>> = OnceLock::new();
+static NEXT_HANDLE_ISSUE_GRANT_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn handle_issue_grants() -> &'static Mutex<HashMap<u64, HandleIssueGrantRecord>> {
+    HANDLE_ISSUE_GRANTS.get_or_init(Default::default)
+}
+
+pub fn parse_handle_issue_scope(body: &Value) -> Result<HandleIssueScope, HandleIssueError> {
+    let raw_handle = body.get("handle").and_then(Value::as_str).unwrap_or_default();
+    let handle = normalize_cloud_handle(raw_handle)
+        .map_err(|_| HandleIssueError::invalid("Name a valid handle to issue."))?;
+    let identity_key = body
+        .get("identityKey")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !is_compressed_pubkey_hex(&identity_key) {
+        return Err(HandleIssueError::invalid(
+            "Name the identity key that should own the handle, as a compressed public key.",
+        ));
+    }
+    Ok(HandleIssueScope { handle, identity_key })
+}
+
+pub fn grant_handle_issue(origin: &str, scope: &HandleIssueScope, now_ms: i64) -> HandleIssueGrant {
+    let mut map = handle_issue_grants().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, rec| rec.state == HandleIssueGrantState::Live && rec.grant.expires_at > now_ms);
+    let id = NEXT_HANDLE_ISSUE_GRANT_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let grant = HandleIssueGrant {
+        id,
+        origin: origin.to_string(),
+        handle: scope.handle.clone(),
+        identity_key: scope.identity_key.clone(),
+        granted_at: now_ms,
+        expires_at: now_ms.saturating_add(HANDLE_ISSUE_GRANT_TTL_MS),
+    };
+    map.insert(
+        id,
+        HandleIssueGrantRecord {
+            grant: grant.clone(),
+            state: HandleIssueGrantState::Live,
+        },
+    );
+    grant
+}
+
+pub fn take_handle_issue_grant(
+    id: u64,
+    origin: &str,
+    scope: &HandleIssueScope,
+    now_ms: i64,
+) -> Result<(), HandleIssueError> {
+    let mut map = handle_issue_grants().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rec) = map.get_mut(&id) else {
+        return Err(HandleIssueError::used());
+    };
+    if rec.state == HandleIssueGrantState::Used {
+        return Err(HandleIssueError::used());
+    }
+    if rec.state == HandleIssueGrantState::Revoked {
+        return Err(HandleIssueError::revoked());
+    }
+    if rec.grant.origin != origin
+        || rec.grant.handle != scope.handle
+        || rec.grant.identity_key != scope.identity_key
+    {
+        return Err(HandleIssueError::refused(
+            "This approval was given for a different app, handle or key.",
+        ));
+    }
+    if rec.grant.expires_at <= now_ms {
+        map.remove(&id);
+        return Err(HandleIssueError::expired());
+    }
+    rec.state = HandleIssueGrantState::Used;
+    Ok(())
+}
+
+pub fn list_handle_issue_grants(now_ms: i64) -> Vec<HandleIssueGrant> {
+    let map = handle_issue_grants().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<HandleIssueGrant> = map
+        .values()
+        .filter(|r| r.state == HandleIssueGrantState::Live && r.grant.expires_at > now_ms)
+        .map(|r| r.grant.clone())
+        .collect();
+    out.sort_by_key(|g| g.id);
+    out
+}
+
+pub fn revoke_handle_issue_grant(id: u64) -> bool {
+    let mut map = handle_issue_grants().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rec) = map.get_mut(&id) {
+        if rec.state == HandleIssueGrantState::Live {
+            rec.state = HandleIssueGrantState::Revoked;
+            return true;
+        }
+    }
+    false
+}
+
+pub fn revoke_handle_issue_grants(origin_host: Option<&str>) {
+    let mut map = handle_issue_grants().lock().unwrap_or_else(|e| e.into_inner());
+    let target = origin_host.map(normalize_origin_host);
+    for rec in map.values_mut() {
+        if rec.state == HandleIssueGrantState::Live
+            && (target.is_none() || normalize_origin_host(&rec.grant.origin) == *target.as_ref().unwrap())
+        {
+            rec.state = HandleIssueGrantState::Revoked;
+        }
+    }
+}
+
+fn map_claim_failure_for_issue(err: CloudClaimFailure) -> HandleIssueError {
+    match err.code.as_deref() {
+        Some("challenge-expired" | "challenge-reused") => HandleIssueError {
+            code: "HANDLE_ISSUE_CHALLENGE_REJECTED",
+            status: 403,
+            message: format!(
+                "BRC-CLOUD refused the claim challenge ({}). Ask again to get a new one.",
+                err.code.as_deref().unwrap_or("")
+            ),
+            reason: err.code,
+        },
+        Some("handle-taken") => HandleIssueError {
+            code: "HANDLE_ISSUE_TAKEN",
+            status: 409,
+            message: "Another identity key already holds this handle.".into(),
+            reason: err.code,
+        },
+        Some("wrong-identity") => HandleIssueError::wrong_key(
+            "The claim was not signed by the key it names.",
+            err.code,
+        ),
+        _ => HandleIssueError {
+            code: "HANDLE_ISSUE_FAILED",
+            status: 502,
+            message: format!(
+                "The handle may or may not have been issued: {}. Resolve the handle before trying again.",
+                err.message
+            ),
+            reason: err.code,
+        },
+    }
+}
+
+/// Issue a BRC-169 handle certificate with user consent and a single-use TTL grant.
+pub fn issue_handle_certificate(
+    services: &AppServices,
+    origin: &str,
+    summary: &crate::state::SessionSummary,
+    deriver: &KeyDeriver,
+    body: &Value,
+) -> BridgeReply {
+    let base = resolve_handles_base_url(services);
+    issue_handle_certificate_with_base(
+        services,
+        origin,
+        summary,
+        deriver,
+        body,
+        &base,
+        HOME_HANDLE_CERTIFIER_PUB,
+    )
+}
+
+pub fn issue_handle_certificate_with_base(
+    services: &AppServices,
+    origin: &str,
+    summary: &crate::state::SessionSummary,
+    deriver: &KeyDeriver,
+    body: &Value,
+    base_url: &str,
+    pinned_certifier: &str,
+) -> BridgeReply {
+    let scope = match parse_handle_issue_scope(body) {
+        Ok(s) => s,
+        Err(err) => return err.to_reply(),
+    };
+    if !summary.identity_key.eq_ignore_ascii_case(&scope.identity_key) {
+        return HandleIssueError::wrong_key(
+            "HandCash is not signing with that identity key. Switch to the account that owns it, then ask again.",
+            None,
+        )
+        .to_reply();
+    }
+    // Prompt gets the scope alone — never a claim ticket or unrelated fields.
+    let prompt_body = json!({
+        "handle": scope.handle,
+        "identityKey": scope.identity_key,
+    });
+    let outcome = request_consent(services, origin, "issueHandle", &prompt_body, true);
+    if !outcome.approved {
+        services.record_wallet_event(
+            summary,
+            Some(origin),
+            "deny",
+            &action_activity_note("issueHandle", &prompt_body),
+            None,
+        );
+        return HandleIssueError::refused("You refused to issue this handle.").to_reply();
+    }
+    let grant = grant_handle_issue(origin, &scope, crate::state::now_ms());
+    // Re-check active signing key right before consuming the grant.
+    if !services.current_session_summary().is_some_and(|now| {
+        now.identity_key.eq_ignore_ascii_case(&scope.identity_key)
+            && now.account_id == summary.account_id
+            && now.generation == summary.generation
+    }) {
+        revoke_handle_issue_grant(grant.id);
+        return HandleIssueError::wrong_key(
+            "HandCash is not signing with that identity key. Switch to the account that owns it, then ask again.",
+            None,
+        )
+        .to_reply();
+    }
+    if let Err(err) = take_handle_issue_grant(grant.id, origin, &scope, crate::state::now_ms()) {
+        return err.to_reply();
+    }
+    match claim_handle_remote(
+        &scope.handle,
+        &scope.identity_key,
+        deriver.root_key(),
+        base_url,
+        pinned_certifier,
+    ) {
+        Ok((display, cert, wallet_cert)) => {
+            let state = ClaimedHandleState {
+                handle: scope.handle.clone(),
+                display: display.clone(),
+                identity_key: scope.identity_key.clone(),
+                claimed_at: crate::state::now_ms(),
+                certificate: Some(cert.clone()),
+            };
+            persist_claimed_cloud_handle(services, summary, &state);
+            if let Some(wc) = wallet_cert.as_ref() {
+                sync_held_handle_certificate(services, &scope.identity_key, Some(wc), pinned_certifier);
+            }
+            json_reply(
+                200,
+                json!({
+                    "handle": scope.handle,
+                    "domain": HOME_HANDLE_DOMAIN,
+                    "display": display,
+                    "identityKey": scope.identity_key,
+                    "certificate": cert,
+                }),
+            )
+        }
+        Err(err) => map_claim_failure_for_issue(err).to_reply(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// createAdminIdentityProof — HandCash operations administrator challenge proof
+// ---------------------------------------------------------------------------
+
+fn bare_host(origin: &str) -> String {
+    let host = normalize_origin_host(origin);
+    host.split(':').next().unwrap_or(&host).to_ascii_lowercase()
+}
+
+/// Origins allowed to request `createAdminIdentityProof` (`src/wallet/brc100Handler.ts`).
+fn is_admin_proof_origin(services: &AppServices, origin: &str) -> bool {
+    let bare = bare_host(origin);
+    if bare == "localhost" || bare == "127.0.0.1" {
+        return services.lab_enabled(LabFeature::LocalHandCashHosts);
+    }
+    bare == "handcash.io" || bare == HOME_HANDLE_DOMAIN
+}
+
+fn preflight_admin_identity_proof(
+    services: &AppServices,
+    origin: &str,
+    body: &Value,
+    now_ms: i64,
+) -> Result<String, BridgeReply> {
+    let bare = bare_host(origin);
+    let is_local = bare == "localhost" || bare == "127.0.0.1";
+    if !is_admin_proof_origin(services, origin) {
+        let mut msg = "Operations identity proofs are restricted to HandCash.".to_string();
+        if is_local {
+            msg.push_str(" Enable Settings -> Labs -> Local HandCash hosts to test from localhost.");
+        }
+        return Err(err_reply(403, "ADMIN_PROOF_ORIGIN_DENIED", &msg));
+    }
+    let challenge_id = body
+        .get("challengeId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let challenge = body
+        .get("challenge")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if challenge_id.len() != 32
+        || !challenge_id.bytes().all(|b| b.is_ascii_hexdigit())
+        || challenge.is_empty()
+        || challenge.len() > 2048
+    {
+        return Err(err_reply(400, "INVALID_ADMIN_CHALLENGE", "Invalid operations login challenge"));
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(challenge) else {
+        return Err(err_reply(400, "INVALID_ADMIN_CHALLENGE", "Invalid operations login challenge"));
+    };
+    let domain_ok = parsed.get("domain").and_then(Value::as_str) == Some("handcash-ops-login");
+    let version_ok = parsed.get("version").and_then(Value::as_i64) == Some(1);
+    let origin_ok = parsed
+        .get("origin")
+        .and_then(Value::as_str)
+        .map(bare_host)
+        .is_some_and(|co| co == bare);
+    let issued_at = parsed.get("issuedAt").and_then(Value::as_i64);
+    let expires_at = parsed.get("expiresAt").and_then(Value::as_i64);
+    let purpose_ok = parsed.get("purpose").and_then(Value::as_str) == Some(ADMIN_PROOF_PURPOSE);
+    let timing_ok = match (issued_at, expires_at) {
+        (Some(iss), Some(exp)) => exp > now_ms && exp >= iss && (exp - iss) <= ADMIN_PROOF_MAX_WINDOW_MS,
+        _ => false,
+    };
+    if !domain_ok || !version_ok || !origin_ok || !timing_ok || !purpose_ok {
+        return Err(err_reply(
+            400,
+            "INVALID_ADMIN_CHALLENGE",
+            "Invalid or expired operations login challenge",
+        ));
+    }
+    Ok(challenge.to_string())
+}
+
+/// Sign a bounded UTF-8 identity challenge with the active wallet's identity key (compact 64-byte hex).
+pub fn sign_identity_text(root: &SecretKeyBytes, text: &str) -> Result<(String, String), String> {
+    let value = text.trim();
+    if value.is_empty() || value.len() > 2048 {
+        return Err("Invalid identity challenge".into());
+    }
+    let ik = root
+        .public_key_hex()
+        .map_err(|e| e.to_string())?
+        .to_ascii_lowercase();
+    let sig = sign_ecdsa_compact(root, value.as_bytes()).map_err(|e| e.to_string())?;
+    Ok((ik, encode_hex(&sig)))
+}
+
+/// Sign a validated HandCash operations login challenge (`createAdminIdentityProof`).
+pub fn create_admin_identity_proof(
+    services: &AppServices,
+    origin: &str,
+    deriver: &KeyDeriver,
+    body: &Value,
+) -> BridgeReply {
+    let challenge = match preflight_admin_identity_proof(services, origin, body, crate::state::now_ms()) {
+        Ok(c) => c,
+        Err(reply) => return reply,
+    };
+    match sign_identity_text(deriver.root_key(), &challenge) {
+        Ok((identity_key, signature)) => json_reply(
+            200,
+            json!({
+                "identityKey": identity_key,
+                "signature": signature,
+            }),
+        ),
+        Err(e) => err_reply(400, "SIGN_ERROR", &e),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn lock_pending_permissions_for_test() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -3533,17 +5006,11 @@ mod brc100_extended_tests {
         let rel_out = handle_brc100_request(&svc, "POST", "/relinquishOutput", &headers, &json!({ "output": "aa.0" }).to_string());
         assert_eq!(serde_json::from_str::<Value>(&rel_out.body).unwrap()["relinquished"], true);
 
-        // createAction draft + signAction, then verify abortAction refuses already-signed action
-        let draft = handle_brc100_request(&svc, "POST", "/createAction", &headers, &json!({
+        // createAction draft with empty outputs must fail closed (never fabricate a txid in signAction)
+        let empty_draft = handle_brc100_request(&svc, "POST", "/createAction", &headers, &json!({
             "options": { "signAndProcess": false }
         }).to_string());
-        assert_eq!(draft.status, 200);
-        let reference = serde_json::from_str::<Value>(&draft.body).unwrap()["signableTransaction"]["reference"].as_str().unwrap().to_string();
-
-        let signed = handle_brc100_request(&svc, "POST", "/signAction", &headers, &json!({ "reference": reference }).to_string());
-        assert_eq!(signed.status, 200);
-        let abort_signed = handle_brc100_request(&svc, "POST", "/abortAction", &headers, &json!({ "reference": reference }).to_string());
-        assert_eq!(abort_signed.status, 409);
+        assert_eq!(empty_draft.status, 400);
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);
@@ -3693,7 +5160,49 @@ mod brc100_extended_tests {
         let tx1 = beef1.find_tx(&txid1).unwrap();
         assert!(verify_p2pkh_input(tx1, 0, &fund_script, 80_000).unwrap());
 
-        // 2. Two-step createAction (signAndProcess=false) -> signAction spends the BRC-29 change output.
+        // 2. Two-step createAction (signAndProcess=false) reserves UTXOs so concurrent drafts cannot double-reserve,
+        //    abortAction releases the reservation, and signAction spends the reserved BRC-29 change output.
+        let draft_to_abort = handle_brc100_request(
+            &svc,
+            "POST",
+            "/createAction",
+            &headers,
+            &json!({
+                "description": "Draft to abort",
+                "outputs": [{ "lockingScript": dest_hex, "satoshis": 5_000 }],
+                "options": { "noSend": true, "signAndProcess": false }
+            })
+            .to_string(),
+        );
+        assert_eq!(draft_to_abort.status, 200, "draft_to_abort failed: {}", draft_to_abort.body);
+        let abort_ref = serde_json::from_str::<Value>(&draft_to_abort.body).unwrap()["signableTransaction"]
+            ["reference"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // Second concurrent draft must fail while UTXOs are reserved.
+        let double_draft = handle_brc100_request(
+            &svc,
+            "POST",
+            "/createAction",
+            &headers,
+            &json!({
+                "description": "Concurrent draft",
+                "outputs": [{ "lockingScript": dest_hex, "satoshis": 5_000 }],
+                "options": { "noSend": true, "signAndProcess": false }
+            })
+            .to_string(),
+        );
+        assert_eq!(double_draft.status, 400, "concurrent draft must fail while UTXO is reserved");
+        let aborted = handle_brc100_request(
+            &svc,
+            "POST",
+            "/abortAction",
+            &headers,
+            &json!({ "reference": abort_ref }).to_string(),
+        );
+        assert_eq!(aborted.status, 200);
+
         let draft = handle_brc100_request(
             &svc,
             "POST",
@@ -3724,6 +5233,15 @@ mod brc100_extended_tests {
         let txid2 = signed_val["txid"].as_str().unwrap().to_string();
         assert_eq!(txid2.len(), 64);
         assert_ne!(txid2, txid1);
+        // abortAction must refuse an already-signed action.
+        let abort_signed = handle_brc100_request(
+            &svc,
+            "POST",
+            "/abortAction",
+            &headers,
+            &json!({ "reference": reference }).to_string(),
+        );
+        assert_eq!(abort_signed.status, 409);
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);
@@ -4833,37 +6351,16 @@ mod brc100_extended_tests {
         let r = run_with_consent("/relinquishOutput", json!({ "output": "aa".repeat(32) + ".0" }), true, true);
         assert_eq!(r.status, 200, "relinquishOutput: {}", r.body);
 
-        // 9. createAction (signAndProcess: false) + signAction (empty outputs) + abortAction
+        // 9. createAction (signAndProcess: false) with empty outputs refuses (never fabricates txid); abortAction works.
         let r = run_with_consent(
             "/createAction",
             json!({ "description": "Draft action", "options": { "signAndProcess": false } }),
             true,
             true,
         );
-        assert_eq!(r.status, 200, "createAction draft: {}", r.body);
-        let ref1 = serde_json::from_str::<Value>(&r.body).unwrap()["signableTransaction"]["reference"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let r = run_with_consent("/signAction", json!({ "reference": ref1 }), true, true);
-        assert_eq!(r.status, 200, "signAction: {}", r.body);
-        let signed_txid = serde_json::from_str::<Value>(&r.body).unwrap()["txid"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        assert_eq!(r.status, 400, "empty createAction must fail closed: {}", r.body);
 
-        let r = run_with_consent(
-            "/createAction",
-            json!({ "description": "Draft to abort", "options": { "signAndProcess": false } }),
-            true,
-            true,
-        );
-        assert_eq!(r.status, 200);
-        let ref2 = serde_json::from_str::<Value>(&r.body).unwrap()["signableTransaction"]["reference"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let r = run_with_consent("/abortAction", json!({ "reference": ref2 }), true, true);
+        let r = run_with_consent("/abortAction", json!({ "reference": "nonexistent" }), true, true);
         assert_eq!(r.status, 200, "abortAction: {}", r.body);
 
         // 10. Denied action logs deny
@@ -4894,8 +6391,6 @@ mod brc100_extended_tests {
             "revealSpecificKeyLinkage",
             "listOutputs",
             "relinquishOutput",
-            "createAction",
-            "signAction",
             "abortAction",
             "deny",
             "disconnect",
@@ -4909,8 +6404,6 @@ mod brc100_extended_tests {
         assert_eq!(sig_row.direction, "event");
         assert_eq!(sig_row.title, "Sign data (authrite)");
         assert_eq!(sig_row.app_origin.as_deref(), Some(origin));
-        let sign_row = snap.activity.iter().find(|r| r.kind == "signAction").unwrap();
-        assert_eq!(sign_row.txid.as_deref(), Some(signed_txid.as_str()));
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);
@@ -5210,6 +6703,413 @@ mod brc100_extended_tests {
         assert_eq!(expired.status, 400);
         assert!(crate::legacy_import::list_sources_for_active(&svc).is_empty());
 
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn compact_sig_hex_to_der(sig_hex: &str) -> Vec<u8> {
+        let raw = decode_hex(sig_hex).unwrap();
+        assert_eq!(raw.len(), 64);
+        let encode_int = |slice: &[u8]| -> Vec<u8> {
+            let mut i = 0;
+            while i + 1 < slice.len() && slice[i] == 0 {
+                i += 1;
+            }
+            let trimmed = &slice[i..];
+            let mut out = Vec::with_capacity(trimmed.len() + 1);
+            if trimmed[0] & 0x80 != 0 {
+                out.push(0x00);
+            }
+            out.extend_from_slice(trimmed);
+            out
+        };
+        let r = encode_int(&raw[..32]);
+        let s = encode_int(&raw[32..]);
+        let mut body = Vec::with_capacity(r.len() + s.len() + 4);
+        body.push(0x02);
+        body.push(r.len() as u8);
+        body.extend_from_slice(&r);
+        body.push(0x02);
+        body.push(s.len() as u8);
+        body.extend_from_slice(&s);
+        let mut der = Vec::with_capacity(body.len() + 2);
+        der.push(0x30);
+        der.push(body.len() as u8);
+        der.extend_from_slice(&body);
+        der
+    }
+
+    fn sign_test_handle_cert(
+        certifier_sk: &SecretKeyBytes,
+        handle: &str,
+        domain: &str,
+        subject: &str,
+    ) -> Value {
+        let certifier_pub = certifier_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let serial_bytes: Vec<u8> = (0u8..32).map(|i| i.wrapping_mul(7).wrapping_add(handle.len() as u8)).collect();
+        let serial_b64 = BASE64.encode(&serial_bytes);
+        let mut cert = json!({
+            "type": BRC169_HANDLE_CERT_TYPE,
+            "serialNumber": serial_b64,
+            "subject": subject.to_ascii_lowercase(),
+            "certifier": certifier_pub,
+            "revocationOutpoint": format!("{}.0", "00".repeat(32)),
+            "fields": {
+                "domain": BASE64.encode(domain.as_bytes()),
+                "handle": BASE64.encode(handle.as_bytes()),
+            },
+        });
+        let preimage = serialize_brc52_certificate_preimage(&cert).unwrap();
+        let certifier_deriver = KeyDeriver::new(certifier_sk.clone());
+        let key_id = format!("{BRC169_HANDLE_CERT_TYPE} {serial_b64}");
+        let sig_der = certifier_deriver
+            .create_signature((2, "certificate signature"), &key_id, Counterparty::Anyone, Some(&preimage), None)
+            .unwrap();
+        cert.as_object_mut().unwrap().insert("signature".into(), json!(encode_hex(&sig_der)));
+        cert
+    }
+
+    #[test]
+    fn brc169_appendix_a3_certificate_verifies_and_rejects_every_forgery() {
+        let test_certifier_pub = "0371f0ec5992a9d38e09fe528e367890969c66eaebdb01b4d35a2fc0d61251b3f9";
+        let a3 = json!({
+            "type": "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=",
+            "serialNumber": "JMNxKTvlkhOO88EJZRgnpTKL78dC1XwxQ9REUysjy08=",
+            "subject": "0359c5f3bfe249f6c0ca99d0e9cc1517da51a511f3d04f18e47a5d7ae55f04008c",
+            "certifier": test_certifier_pub,
+            "revocationOutpoint": "2b09f724127b5213ead87842deade00ef6cb1a834c951d1612e162f5891fb3cb.0",
+            "fields": { "domain": "bGt1cC5uZXQ=", "handle": "ZGVnZ2Vu" },
+            "signature": "30450221008becb25058954be7cf6f8c46d3a0411a85a9aed55ef90466651fc75374e2bdcf02205a232796a1c2dd0bd7096428a5e6fb766eee404f441a93a261986486ba3b553c",
+        });
+        let subject = a3["subject"].as_str().unwrap();
+        assert!(matches!(
+            verify_handle_certificate(&a3, "deggen", "lkup.net", subject, Some(test_certifier_pub)),
+            HandleCertificateVerdict::Verified(_)
+        ));
+        assert_eq!(
+            verify_handle_certificate(&Value::Null, "deggen", "lkup.net", subject, Some(test_certifier_pub)),
+            HandleCertificateVerdict::Refused("missing")
+        );
+        let mut dev = a3.clone();
+        dev["_dev"] = json!(true);
+        assert_eq!(
+            verify_handle_certificate(&dev, "deggen", "lkup.net", subject, Some(test_certifier_pub)),
+            HandleCertificateVerdict::Refused("placeholder")
+        );
+        let mut bad_type = a3.clone();
+        bad_type["type"] = json!("AAAA");
+        assert_eq!(
+            verify_handle_certificate(&bad_type, "deggen", "lkup.net", subject, Some(test_certifier_pub)),
+            HandleCertificateVerdict::Refused("wrong-type")
+        );
+        assert_eq!(
+            verify_handle_certificate(&a3, "deggen", "lkup.net", subject, None),
+            HandleCertificateVerdict::Refused("unknown-domain")
+        );
+        assert_eq!(
+            verify_handle_certificate(&a3, "deggen", "lkup.net", subject, Some(HOME_HANDLE_CERTIFIER_PUB)),
+            HandleCertificateVerdict::Refused("wrong-certifier")
+        );
+        assert_eq!(
+            verify_handle_certificate(&a3, "deggen", "lkup.net", &format!("02{}", "11".repeat(32)), Some(test_certifier_pub)),
+            HandleCertificateVerdict::Refused("subject-mismatch")
+        );
+        assert_eq!(
+            verify_handle_certificate(&a3, "deggen2", "lkup.net", subject, Some(test_certifier_pub)),
+            HandleCertificateVerdict::Refused("field-mismatch")
+        );
+        let mut tampered = a3.clone();
+        tampered["fields"]["handle"] = json!("ZGVnZ2VuMg==");
+        assert_eq!(
+            verify_handle_certificate(&tampered, "deggen2", "lkup.net", subject, Some(test_certifier_pub)),
+            HandleCertificateVerdict::Refused("bad-signature")
+        );
+    }
+
+    #[test]
+    fn create_admin_identity_proof_enforces_origin_challenge_and_verifiable_signature() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-admin-proof-{nanos}"));
+        let _ = std::fs::create_dir_all(&dir);
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        svc.create_vault("opsadmin", "password1234", "main").unwrap();
+        let summary = svc.current_session_summary().unwrap();
+
+        let now = crate::state::now_ms();
+        let make_challenge = |origin: &str, issued: i64, expires: i64| {
+            json!({
+                "domain": "handcash-ops-login",
+                "version": 1,
+                "origin": origin,
+                "issuedAt": issued,
+                "expiresAt": expires,
+                "purpose": "Sign in to HandCash transaction operations",
+            })
+            .to_string()
+        };
+        let cid = "a".repeat(32);
+        let valid_body = json!({
+            "challengeId": cid,
+            "challenge": make_challenge("https://handcash.io", now - 1000, now + 60_000),
+        })
+        .to_string();
+
+        // 1. Foreign origin refused before prompting
+        let mut evil_headers = HashMap::new();
+        evil_headers.insert("origin".into(), "https://evil.example".into());
+        let denied = handle_brc100_request(&svc, "POST", "/createAdminIdentityProof", &evil_headers, &valid_body);
+        assert_eq!(denied.status, 403);
+        assert!(denied.body.contains("ADMIN_PROOF_ORIGIN_DENIED"));
+
+        // 2. Localhost refused without Lab, allowed with Lab
+        let mut local_headers = HashMap::new();
+        local_headers.insert("origin".into(), "http://localhost:5173".into());
+        let local_body = json!({
+            "challengeId": "b".repeat(32),
+            "challenge": make_challenge("http://localhost:5173", now - 1000, now + 60_000),
+        })
+        .to_string();
+        assert_eq!(handle_brc100_request(&svc, "POST", "/createAdminIdentityProof", &local_headers, &local_body).status, 403);
+        svc.set_lab_enabled(LabFeature::LocalHandCashHosts, true);
+        assert_eq!(handle_brc100_request(&svc, "POST", "/createAdminIdentityProof", &local_headers, &local_body).status, 200);
+
+        // 3. Expired challenge and >5min window rejected
+        let mut hc_headers = HashMap::new();
+        hc_headers.insert("origin".into(), "https://handcash.io".into());
+        let expired_body = json!({
+            "challengeId": "c".repeat(32),
+            "challenge": make_challenge("https://handcash.io", now - 60_000, now - 1),
+        })
+        .to_string();
+        assert_eq!(handle_brc100_request(&svc, "POST", "/createAdminIdentityProof", &hc_headers, &expired_body).status, 400);
+        let long_body = json!({
+            "challengeId": "d".repeat(32),
+            "challenge": make_challenge("https://handcash.io", now, now + 6 * 60_000),
+        })
+        .to_string();
+        assert_eq!(handle_brc100_request(&svc, "POST", "/createAdminIdentityProof", &hc_headers, &long_body).status, 400);
+
+        // 4. Valid handcash.io challenge returns verifiable compact ECDSA signature
+        let ok = handle_brc100_request(&svc, "POST", "/createAdminIdentityProof", &hc_headers, &valid_body);
+        assert_eq!(ok.status, 200, "admin proof: {}", ok.body);
+        let out: Value = serde_json::from_str(&ok.body).unwrap();
+        let ik = out["identityKey"].as_str().unwrap();
+        let sig_hex = out["signature"].as_str().unwrap();
+        assert_eq!(ik, summary.identity_key.to_ascii_lowercase());
+        assert_eq!(sig_hex.len(), 128);
+        let challenge_str = serde_json::from_str::<Value>(&valid_body).unwrap()["challenge"].as_str().unwrap().to_string();
+        let pub_bytes = decode_hex(ik).unwrap();
+        let der = compact_sig_hex_to_der(sig_hex);
+        assert!(verify_ecdsa_der(&pub_bytes, &sha256(challenge_str.as_bytes()), &der).unwrap());
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claim_get_clear_cloud_handle_and_issue_handle_round_trip() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let _guard = lock_pending_permissions_for_test();
+        revoke_handle_issue_grants(None);
+
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-handles-{nanos}"));
+        let _ = std::fs::create_dir_all(&dir);
+        let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        svc.create_vault("handleuser", "password1234", "main").unwrap();
+        let summary = svc.current_session_summary().unwrap();
+        let deriver = svc.session.lock().unwrap().as_ref().unwrap().deriver.clone();
+
+        // Origin gates: claim/clear restricted to HandCash hosts; getClaimedCloudHandle is silent and open.
+        assert!(!sensitive_method("getClaimedCloudHandle"));
+        assert!(sensitive_method("claimCloudHandle"));
+        assert!(sensitive_method("clearClaimedCloudHandle"));
+        assert!(sensitive_method("issueHandle"));
+        assert!(sensitive_method("createAdminIdentityProof"));
+
+        let mut foreign_headers = HashMap::new();
+        foreign_headers.insert("origin".into(), "https://freeradio.bsvb.net".into());
+        assert_eq!(handle_brc100_request(&svc, "POST", "/claimCloudHandle", &foreign_headers, "{\"handle\":\"alice\"}").status, 403);
+        assert_eq!(handle_brc100_request(&svc, "POST", "/clearClaimedCloudHandle", &foreign_headers, "{}").status, 403);
+        let empty_get = handle_brc100_request(&svc, "POST", "/getClaimedCloudHandle", &foreign_headers, "{}");
+        assert_eq!(empty_get.status, 200);
+        assert_eq!(empty_get.body, "null");
+
+        // Spin up mock BRC-CLOUD server signing real BRC-169 certificates.
+        let certifier_sk = SecretKeyBytes::from_hex("2641016ccb8e5602f53467fd6a8d91e2c58d44b8f727bd843da3f5f71e79e4c8").unwrap();
+        let certifier_pub = certifier_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let subject_ik = summary.identity_key.to_ascii_lowercase();
+        let alice_cert = sign_test_handle_cert(&certifier_sk, "alice", HOME_HANDLE_DOMAIN, &subject_ik);
+        let alignity_cert = sign_test_handle_cert(&certifier_sk, "alignity", HOME_HANDLE_DOMAIN, &subject_ik);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ik_srv = subject_ik.clone();
+        let alice_cert_srv = alice_cert.clone();
+        let alignity_cert_srv = alignity_cert.clone();
+        let server = std::thread::spawn(move || {
+            let mut resolve_hits = 0usize;
+            for _ in 0..8 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let (status, body) = if path == "/v1/claim/challenge" {
+                    ("200 OK", json!({ "challenge": "nonce-123456" }).to_string())
+                } else if path == "/v1/claim" {
+                    // Verify signed HandCash-request-v1 headers are present.
+                    assert!(req.to_ascii_lowercase().contains("x-handcash-request-signature:"));
+                    let parsed: Value = serde_json::from_str(body_part).unwrap_or(Value::Null);
+                    let h = parsed["handle"].as_str().unwrap_or("alice");
+                    if h == "taken" {
+                        ("409 Conflict", json!({ "error": { "code": "handle-taken" } }).to_string())
+                    } else if h == "alignity" {
+                        ("200 OK", json!({
+                            "handle": "alignity",
+                            "domain": HOME_HANDLE_DOMAIN,
+                            "identityKey": ik_srv,
+                            "display": format!("@alignity@{HOME_HANDLE_DOMAIN}"),
+                            "certificate": alignity_cert_srv,
+                        }).to_string())
+                    } else {
+                        ("200 OK", json!({
+                            "handle": "alice",
+                            "domain": HOME_HANDLE_DOMAIN,
+                            "identityKey": ik_srv,
+                            "display": format!("@alice@{HOME_HANDLE_DOMAIN}"),
+                            "certificate": alice_cert_srv,
+                        }).to_string())
+                    }
+                } else if path.starts_with("/.well-known/metanet-handles/resolve?handle=alice") {
+                    resolve_hits += 1;
+                    if resolve_hits == 1 {
+                        ("200 OK", json!({
+                            "handle": "alice",
+                            "domain": HOME_HANDLE_DOMAIN,
+                            "identityKey": ik_srv,
+                            "certificate": alice_cert_srv,
+                        }).to_string())
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    }
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let base = format!("http://{addr}");
+        // 1. claimCloudHandle succeeds and persists verified certificate
+        let claimed = claim_cloud_handle_with_base(&svc, &summary, &deriver, &json!({ "handle": "$Alice" }), &base, &certifier_pub);
+        assert_eq!(claimed.status, 200, "claim: {}", claimed.body);
+        let cval: Value = serde_json::from_str(&claimed.body).unwrap();
+        assert_eq!(cval["handle"], "alice");
+        assert_eq!(cval["identityKey"], subject_ik);
+        assert!(read_claimed_cloud_handle(&svc, &summary).is_some());
+
+        // 2. getClaimedCloudHandle verifies live 200 and clears on 404
+        let verified = get_claimed_cloud_handle_verified_with_base(&svc, &summary, &base, &certifier_pub);
+        assert_eq!(verified.status, 200);
+        assert_eq!(serde_json::from_str::<Value>(&verified.body).unwrap()["handle"], "alice");
+        let revoked_live = get_claimed_cloud_handle_verified_with_base(&svc, &summary, &base, &certifier_pub);
+        assert_eq!(revoked_live.status, 200);
+        assert_eq!(revoked_live.body, "null");
+        assert!(read_claimed_cloud_handle(&svc, &summary).is_none());
+
+        // 3. issueHandle wrong key fails 403 before prompting
+        let wrong_key = issue_handle_certificate_with_base(
+            &svc,
+            "https://apps.alignity.test",
+            &summary,
+            &deriver,
+            &json!({ "handle": "alignity", "identityKey": format!("02{}", "99".repeat(32)) }),
+            &base,
+            &certifier_pub,
+        );
+        assert_eq!(wrong_key.status, 403);
+        assert!(wrong_key.body.contains("HANDLE_ISSUE_WRONG_KEY"));
+
+        // 4. issueHandle approved -> returns certificate & single-use grant is spent
+        let svc_w = Arc::clone(&svc);
+        let sum_w = summary.clone();
+        let der_w = deriver.clone();
+        let base_w = base.clone();
+        let cp_w = certifier_pub.clone();
+        let ik_w = subject_ik.clone();
+        let worker = std::thread::spawn(move || {
+            issue_handle_certificate_with_base(
+                &svc_w,
+                "https://apps.alignity.test",
+                &sum_w,
+                &der_w,
+                &json!({ "handle": "alignity", "identityKey": ik_w }),
+                &base_w,
+                &cp_w,
+            )
+        });
+        let pid = loop {
+            if let Some(PendingPermissionModal::Action(v)) = current_pending_permission() {
+                if v.method == "issueHandle" {
+                    assert_eq!(v.summary, format!("Bind @alignity@{HOME_HANDLE_DOMAIN} to your identity key"));
+                    break v.id;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(resolve_pending_permission(pid, true));
+        let issued = worker.join().unwrap();
+        assert_eq!(issued.status, 200, "issueHandle: {}", issued.body);
+        let ival: Value = serde_json::from_str(&issued.body).unwrap();
+        assert_eq!(ival["handle"], "alignity");
+        assert_eq!(ival["domain"], HOME_HANDLE_DOMAIN);
+        assert!(list_handle_issue_grants(crate::state::now_ms()).is_empty());
+
+        // 5. issueHandle maps handle-taken -> 409 HANDLE_ISSUE_TAKEN
+        let svc_w2 = Arc::clone(&svc);
+        let sum_w2 = summary.clone();
+        let der_w2 = deriver.clone();
+        let base_w2 = base.clone();
+        let cp_w2 = certifier_pub.clone();
+        let ik_w2 = subject_ik.clone();
+        let worker2 = std::thread::spawn(move || {
+            issue_handle_certificate_with_base(
+                &svc_w2,
+                "https://apps.alignity.test",
+                &sum_w2,
+                &der_w2,
+                &json!({ "handle": "taken", "identityKey": ik_w2 }),
+                &base_w2,
+                &cp_w2,
+            )
+        });
+        let pid2 = loop {
+            if let Some(PendingPermissionModal::Action(v)) = current_pending_permission() {
+                if v.method == "issueHandle" { break v.id; }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(resolve_pending_permission(pid2, true));
+        let taken = worker2.join().unwrap();
+        assert_eq!(taken.status, 409);
+        assert!(taken.body.contains("HANDLE_ISSUE_TAKEN"));
+
+        // 6. clearClaimedCloudHandle removes persisted state
+        let cleared = clear_claimed_cloud_handle(&svc, &summary);
+        assert_eq!(cleared.status, 200);
+        assert!(read_claimed_cloud_handle(&svc, &summary).is_none());
+
+        server.join().unwrap();
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);
     }
