@@ -10,8 +10,8 @@
 //! - `src/components/BurnAssetPanel.tsx`
 
 use crate::icons::{
-    CheckIcon, CollectablesIcon, ExpandMoreIcon, FireIcon, SendIcon, VerifiedIcon, ViewGridIcon,
-    ViewListIcon, WarningIcon,
+    CheckIcon, CollectablesIcon, CopyIcon, ExpandMoreIcon, FireIcon, LaunchIcon, SendIcon,
+    VerifiedIcon, ViewGridIcon, ViewListIcon, WarningIcon,
 };
 use crate::machines::{classify_recipient, CollectionView, NavChild, RecipientKind, ToastNotice};
 use crate::state::{copy_to_clipboard, truncate_mid, AppServices, WalletSnapshot};
@@ -23,8 +23,8 @@ use crate::ui::primitives::{
 use crate::ui::EmptyState;
 use crate::ui::artwork::{ArtworkImage, SharedArtworkImage, SharedArtworkSrc};
 use crate::ui::collectables_extra::{
-    bnt_asset_view_from_snapshot, AssetHistoryList, BntAssetView, BntShelf, DeferredModelViewer,
-    ItemHistoryEventView, TokenShelf,
+    bnt_asset_view_from_snapshot, AssetHistoryList, BntAssetView, DeferredModelViewer,
+    ItemHistoryEventView, TokenShelf, HANDCASH_MARKET_INVENTORY_URL,
 };
 use aeon_dioxus::use_aeon_machine;
 use base64::Engine as _;
@@ -963,6 +963,213 @@ fn compute_grouped_inventory(
     })
 }
 
+fn set_bnt_selected(
+    mut selected_bnt: Signal<BTreeSet<String>>,
+    selected_outpoints: Signal<BTreeSet<String>>,
+    dock_spec: Option<Signal<Option<DockSpec>>>,
+    asset_id: &str,
+    on: bool,
+) {
+    let mut next = selected_bnt.read().clone();
+    if on {
+        next.insert(asset_id.to_string());
+    } else {
+        next.remove(asset_id);
+    }
+    let total = next.len() + selected_outpoints.peek().len();
+    selected_bnt.set(next);
+    if let Some(mut dock) = dock_spec {
+        let desired = selection_dock_spec(total);
+        if *dock.peek() != desired {
+            dock.set(desired);
+        }
+    }
+}
+
+fn bnt_item_grid_card(
+    asset: &BntAssetView,
+    is_selected: bool,
+    mut nav_child: Signal<Option<NavChild>>,
+    selected_bnt: Signal<BTreeSet<String>>,
+    selected_outpoints: Signal<BTreeSet<String>>,
+    dock_spec: Option<Signal<Option<DockSpec>>>,
+) -> Element {
+    let aid = asset.asset_id.clone();
+    let aid_send = asset.asset_id.clone();
+    let aid_sel = asset.asset_id.clone();
+    let lbl = asset.display_label();
+    let sub = asset.amount_display.clone();
+    rsx! {
+        li {
+            key: "bnt:{asset.asset_id}",
+            class: if is_selected {
+                "collection-grid-card collectable-card is-selected"
+            } else {
+                "collection-grid-card collectable-card"
+            },
+            "data-aeon-part": "bnt-item-card",
+            "data-selected": if is_selected { Some("true") } else { None },
+            button {
+                r#type: "button",
+                class: "collection-grid-main collectable-main",
+                onclick: move |_| {
+                    nav_child.set(Some(NavChild::BntAssetDetails(aid.clone())));
+                },
+                div { class: "collectable-media",
+                    if let Some(ref art_url) = asset.image_url {
+                        ArtworkImage { class: "collectable-img", src: art_url.clone(), alt: lbl.clone(), width: 160, height: 160 }
+                    } else {
+                        span { class: "collectable-media-fallback", "aria-hidden": "true",
+                            CollectablesIcon { size: 36 }
+                        }
+                    }
+                    span {
+                        class: "collectable-verify-mark collectable-verify-mark--done",
+                        aria_label: "Verified BNT",
+                        title: "Verified · BNT",
+                        CheckIcon { size: 10 }
+                    }
+                }
+                MiddleEllipsisName { class: "collection-grid-name", label: lbl.clone() }
+                span { class: "collection-grid-host", "{sub}" }
+            }
+            div { class: "collectable-card-actions",
+                CollectSelect {
+                    class: "collect-select--inline",
+                    checked: is_selected,
+                    disabled: false,
+                    label: if is_selected { format!("Deselect {lbl}") } else { format!("Select {lbl}") },
+                    on_change: move |on: bool| set_bnt_selected(selected_bnt, selected_outpoints, dock_spec, &aid_sel, on),
+                }
+                button {
+                    r#type: "button",
+                    class: "collectable-send-btn",
+                    title: "Send {lbl}",
+                    aria_label: "Send {lbl}",
+                    onclick: move |_| {
+                        nav_child.set(Some(NavChild::BntAssetDetails(aid_send.clone())));
+                    },
+                    SendIcon { size: 14 }
+                }
+            }
+        }
+    }
+}
+
+fn bnt_item_list_row(
+    asset: &BntAssetView,
+    is_selected: bool,
+    mut nav_child: Signal<Option<NavChild>>,
+    selected_bnt: Signal<BTreeSet<String>>,
+    selected_outpoints: Signal<BTreeSet<String>>,
+    dock_spec: Option<Signal<Option<DockSpec>>>,
+) -> Element {
+    let aid = asset.asset_id.clone();
+    let aid_send = asset.asset_id.clone();
+    let aid_sel = asset.asset_id.clone();
+    let lbl = asset.display_label();
+    let sub = asset.amount_display.clone();
+    rsx! {
+        li {
+            key: "bnt:{asset.asset_id}",
+            class: if is_selected {
+                "connected-app-row collectable-row is-selected"
+            } else {
+                "connected-app-row collectable-row"
+            },
+            "data-aeon-part": "bnt-item-row",
+            "data-selected": if is_selected { Some("true") } else { None },
+            button {
+                r#type: "button",
+                class: "connected-app-main collectable-row-main",
+                onclick: move |_| {
+                    nav_child.set(Some(NavChild::BntAssetDetails(aid.clone())));
+                },
+                div { class: "collectable-media collectable-media-sm",
+                    if let Some(ref art_url) = asset.image_url {
+                        ArtworkImage { class: "collectable-img", src: art_url.clone(), alt: lbl.clone(), width: 44, height: 44 }
+                    } else {
+                        span { class: "collectable-media-fallback", "aria-hidden": "true",
+                            CollectablesIcon { size: 22 }
+                        }
+                    }
+                    span {
+                        class: "collectable-verify-mark collectable-verify-mark--done",
+                        aria_label: "Verified BNT",
+                        title: "Verified · BNT",
+                        CheckIcon { size: 10 }
+                    }
+                }
+                div { class: "connected-app-body",
+                    MiddleEllipsisName { class: "connected-app-name", label: lbl.clone() }
+                    span { class: "connected-app-host", "{sub}" }
+                }
+            }
+            div { class: "collectable-row-actions",
+                button {
+                    r#type: "button",
+                    class: "collectable-send-btn collectable-send-btn--row",
+                    title: "Send {lbl}",
+                    aria_label: "Send {lbl}",
+                    onclick: move |_| {
+                        nav_child.set(Some(NavChild::BntAssetDetails(aid_send.clone())));
+                    },
+                    SendIcon { size: 14 }
+                }
+                CollectSelect {
+                    class: "collect-select--row",
+                    checked: is_selected,
+                    disabled: false,
+                    label: if is_selected { format!("Deselect {lbl}") } else { format!("Select {lbl}") },
+                    on_change: move |on: bool| set_bnt_selected(selected_bnt, selected_outpoints, dock_spec, &aid_sel, on),
+                }
+            }
+        }
+    }
+}
+
+fn bnt_items_list(
+    assets: &[BntAssetView],
+    grid: bool,
+    selected_bnt_set: &BTreeSet<String>,
+    nav_child: Signal<Option<NavChild>>,
+    selected_bnt: Signal<BTreeSet<String>>,
+    selected_outpoints: Signal<BTreeSet<String>>,
+    dock_spec: Option<Signal<Option<DockSpec>>>,
+) -> Element {
+    if grid {
+        rsx! {
+            ul { class: "collection-grid collectables-grid",
+                for asset in assets.iter() {
+                    {bnt_item_grid_card(
+                        asset,
+                        selected_bnt_set.contains(&asset.asset_id),
+                        nav_child,
+                        selected_bnt,
+                        selected_outpoints,
+                        dock_spec,
+                    )}
+                }
+            }
+        }
+    } else {
+        rsx! {
+            ul { class: "connected-app-list collectables-list",
+                for asset in assets.iter() {
+                    {bnt_item_list_row(
+                        asset,
+                        selected_bnt_set.contains(&asset.asset_id),
+                        nav_child,
+                        selected_bnt,
+                        selected_outpoints,
+                        dock_spec,
+                    )}
+                }
+            }
+        }
+    }
+}
+
 fn collect_grid_card(
     item: &ItemCardRow,
     art_url: Option<String>,
@@ -1222,14 +1429,16 @@ pub fn InventoryPanel(
     let mut query = query_ext.unwrap_or(local_query);
     let local_selected = use_signal(BTreeSet::<String>::new);
     let mut selected_outpoints = selected_outpoints_ext.unwrap_or(local_selected);
+    let mut selected_bnt = use_signal(BTreeSet::<String>::new);
     let mut shelf_view = use_signal(|| (Option::<String>::None, BTreeMap::<String, usize>::new()));
     let last_prefetch_key =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new((String::new(), 0usize))));
-    let mut bnt_composing = use_signal(|| Option::<String>::None);
     type GroupCacheKey = (usize, usize, usize, usize, String, String);
     let last_grouped =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Option::<Arc<GroupedInventory>>::None)));
     let mut last_seq = use_signal(|| dock_trigger.map(|t| t.read().seq).unwrap_or_default());
+    let selected_bnt_ordered_ref =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new())));
 
     // Trigger bounded background prefetch only when the item list changes, never on
     // every thumbnail arrival, keystroke, shelf toggle, or checkbox click.
@@ -1376,9 +1585,45 @@ pub fn InventoryPanel(
     };
     *selected_ordered_ref.borrow_mut() = selected_ordered.clone();
 
+    let selected_bnt_set = {
+        let cur = selected_bnt.peek();
+        if !cur.is_empty() {
+            let held: std::collections::HashSet<&str> = snap
+                .bnt_assets
+                .iter()
+                .map(|a| a.asset_id.as_str())
+                .collect();
+            let kept: BTreeSet<String> = cur
+                .iter()
+                .filter(|id| held.contains(id.as_str()))
+                .cloned()
+                .collect();
+            let changed = *cur != kept;
+            drop(cur);
+            if changed {
+                selected_bnt.set(kept);
+            }
+        } else {
+            drop(cur);
+        }
+        selected_bnt.read().clone()
+    };
+    let selected_bnt_ordered: Vec<String> = if selected_bnt_set.is_empty() {
+        Vec::new()
+    } else {
+        snap.bnt_assets
+            .iter()
+            .filter(|a| selected_bnt_set.contains(&a.asset_id))
+            .map(|a| a.asset_id.clone())
+            .collect()
+    };
+    *selected_bnt_ordered_ref.borrow_mut() = selected_bnt_ordered.clone();
+
+    let total_selected = selected_ordered.len() + selected_bnt_ordered.len();
+
     // Selection dock: Cancel (danger) · Burn (N) · Send (N), matching TS `InventoryPanel.tsx`.
     if let Some(mut dock) = dock_spec {
-        let desired = selection_dock_spec(selected_ordered.len());
+        let desired = selection_dock_spec(total_selected);
         if *dock.peek() != desired {
             dock.set(desired);
         }
@@ -1393,18 +1638,28 @@ pub fn InventoryPanel(
         }
         last_seq.set(trig.seq);
         let all: Vec<String> = selected_ordered_ref.borrow().clone();
+        let all_bnt: Vec<String> = selected_bnt_ordered_ref.borrow().clone();
         match trig.action_id {
             "cancel-selection" => {
                 selected_outpoints.set(BTreeSet::new());
+                selected_bnt.set(BTreeSet::new());
                 if let Some(mut dock) = dock_spec {
                     dock.set(None);
                 }
             }
-            "burn-selected" if !all.is_empty() => {
-                nav_child.set(Some(NavChild::BurnCollectables(all)))
+            "burn-selected" => {
+                if !all.is_empty() {
+                    nav_child.set(Some(NavChild::BurnCollectables(all)));
+                } else if let Some(first_bnt) = all_bnt.first() {
+                    nav_child.set(Some(NavChild::BntAssetDetails(first_bnt.clone())));
+                }
             }
-            "send-selected" if !all.is_empty() => {
-                nav_child.set(Some(NavChild::SendCollectables(all)))
+            "send-selected" => {
+                if !all.is_empty() {
+                    nav_child.set(Some(NavChild::SendCollectables(all)));
+                } else if let Some(first_bnt) = all_bnt.first() {
+                    nav_child.set(Some(NavChild::BntAssetDetails(first_bnt.clone())));
+                }
             }
             _ => {}
         }
@@ -1495,7 +1750,14 @@ pub fn InventoryPanel(
                                     for shelf in grouped.shelves.iter().take(shelves_shown) {
                                         {
                                             let open = open_key.as_deref() == Some(shelf.key.as_str());
-                                            let shelf_selected = if selected_set.is_empty() {
+                                            let shelf_bnt_ids: Vec<String> = shelf
+                                                .bnt_tokens
+                                                .iter()
+                                                .chain(shelf.bnt_items.iter())
+                                                .map(|a| a.asset_id.clone())
+                                                .collect();
+                                            let shelf_total_selectable = shelf.items.len() + shelf_bnt_ids.len();
+                                            let shelf_selected_items = if selected_set.is_empty() {
                                                 0
                                             } else {
                                                 shelf
@@ -1504,7 +1766,16 @@ pub fn InventoryPanel(
                                                     .filter(|&&idx| selected_set.contains(&snap.items[idx].outpoint))
                                                     .count()
                                             };
-                                            let all_selected = !shelf.items.is_empty() && shelf_selected == shelf.items.len();
+                                            let shelf_selected_bnt = if selected_bnt_set.is_empty() {
+                                                0
+                                            } else {
+                                                shelf_bnt_ids
+                                                    .iter()
+                                                    .filter(|id| selected_bnt_set.contains(id.as_str()))
+                                                    .count()
+                                            };
+                                            let shelf_selected = shelf_selected_items + shelf_selected_bnt;
+                                            let all_selected = shelf_total_selectable > 0 && shelf_selected == shelf_total_selectable;
                                             let some_selected = shelf_selected > 0 && !all_selected;
                                             let shelf_item_indices = Arc::clone(&shelf.items);
                                             let snap_items_arc = Arc::clone(&snap.items);
@@ -1580,21 +1851,28 @@ pub fn InventoryPanel(
                                                         class: "collect-select--group",
                                                         checked: all_selected,
                                                         mixed: some_selected,
-                                                        disabled: shelf.items.is_empty(),
+                                                        disabled: shelf_total_selectable == 0,
                                                         label: if all_selected { format!("Deselect {}", shelf.label) } else { format!("Select {}", shelf.label) },
                                                         on_change: move |_on: bool| {
                                                             let mut next = selected_outpoints.peek().clone();
-                                                            let all_now = !shelf_item_indices.is_empty()
-                                                                && shelf_item_indices.iter().all(|&idx| {
-                                                                    snap_items_arc
-                                                                        .get(idx)
-                                                                        .is_some_and(|it| next.contains(&it.outpoint))
-                                                                });
+                                                            let mut next_bnt = selected_bnt.peek().clone();
+                                                            let all_items_now = shelf_item_indices.iter().all(|&idx| {
+                                                                snap_items_arc
+                                                                    .get(idx)
+                                                                    .is_some_and(|it| next.contains(&it.outpoint))
+                                                            });
+                                                            let all_bnt_now = shelf_bnt_ids
+                                                                .iter()
+                                                                .all(|id| next_bnt.contains(id));
+                                                            let all_now = shelf_total_selectable > 0 && all_items_now && all_bnt_now;
                                                             if all_now {
                                                                 for &idx in shelf_item_indices.iter() {
                                                                     if let Some(it) = snap_items_arc.get(idx) {
                                                                         next.remove(&it.outpoint);
                                                                     }
+                                                                }
+                                                                for id in &shelf_bnt_ids {
+                                                                    next_bnt.remove(id);
                                                                 }
                                                             } else {
                                                                 for &idx in shelf_item_indices.iter() {
@@ -1602,10 +1880,14 @@ pub fn InventoryPanel(
                                                                         next.insert(it.outpoint.clone());
                                                                     }
                                                                 }
+                                                                for id in &shelf_bnt_ids {
+                                                                    next_bnt.insert(id.clone());
+                                                                }
                                                             }
-                                                            let count = next.len();
+                                                            let count = next.len() + next_bnt.len();
                                                             trace_collect_select(&format!("shelf.on_change all_now={all_now} count={count} has_dock={}", dock_spec.is_some()));
                                                             selected_outpoints.set(next);
+                                                            selected_bnt.set(next_bnt);
                                                             if let Some(mut dock) = dock_spec {
                                                                 let desired = selection_dock_spec(count);
                                                                 if *dock.peek() != desired {
@@ -1625,9 +1907,12 @@ pub fn InventoryPanel(
                                                                 TokenShelf {
                                                                     assets: shelf.bnt_tokens.clone(),
                                                                     view: cur_view.as_str().to_string(),
-                                                                    composing_id: bnt_composing.read().clone(),
+                                                                    selected_ids: Some(selected_bnt_set.clone()),
+                                                                    on_toggle_select: Some(EventHandler::new(move |(aid, on): (String, bool)| {
+                                                                        set_bnt_selected(selected_bnt, selected_outpoints, dock_spec, &aid, on);
+                                                                    })),
                                                                     label: Some(format!("{} tokens", shelf.label)),
-                                                                    on_open: move |id| bnt_composing.set(Some(id)),
+                                                                    on_open: move |id| nav_child.set(Some(NavChild::BntAssetDetails(id))),
                                                                 }
                                                             }
                                                         }
@@ -1640,13 +1925,7 @@ pub fn InventoryPanel(
                                                                         "Items"
                                                                     }
                                                                 }
-                                                                TokenShelf {
-                                                                    assets: shelf.bnt_items.clone(),
-                                                                    view: cur_view.as_str().to_string(),
-                                                                    composing_id: bnt_composing.read().clone(),
-                                                                    label: Some(format!("{} BNT items", shelf.label)),
-                                                                    on_open: move |id| bnt_composing.set(Some(id)),
-                                                                }
+                                                                {bnt_items_list(&shelf.bnt_items, grid, &selected_bnt_set, nav_child, selected_bnt, selected_outpoints, dock_spec)}
                                                             }
                                                         }
                                                         for (cid, label, members) in collections.iter() {
@@ -1691,12 +1970,45 @@ pub fn InventoryPanel(
                                 {collect_items_list("ungrouped", &grouped.ungrouped, &snap, grid, &selected_set, nav_child, selected_outpoints, dock_spec, shelf_view)}
                             }
                         }
-                        BntShelf {
-                            assets: grouped.ungrouped_bnt.clone(),
-                            all_assets: (*snap.bnt_assets).clone(),
-                            composing_ext: Some(bnt_composing),
-                            view: cur_view.as_str().to_string(),
-                        }
+                            {
+                                let ungrouped_bnt_items: Vec<BntAssetView> = grouped
+                                    .ungrouped_bnt
+                                    .iter()
+                                    .filter(|a| a.kind == "item")
+                                    .cloned()
+                                    .collect();
+                                let ungrouped_bnt_tokens: Vec<BntAssetView> = grouped
+                                    .ungrouped_bnt
+                                    .iter()
+                                    .filter(|a| a.kind != "item")
+                                    .cloned()
+                                    .collect();
+                                rsx! {
+                                    if !ungrouped_bnt_items.is_empty() {
+                                        section { class: "collect-items-section", "data-aeon-part": "ungrouped-bnt-items",
+                                            h3 { class: "collect-section-title", "BNT items" }
+                                            {bnt_items_list(&ungrouped_bnt_items, grid, &selected_bnt_set, nav_child, selected_bnt, selected_outpoints, dock_spec)}
+                                        }
+                                    }
+                                    if !ungrouped_bnt_tokens.is_empty() {
+                                        section {
+                                            class: "collect-tokens-section",
+                                            aria_label: "BNT tokens without an issuer",
+                                            "data-aeon-part": "holdings",
+                                            h3 { class: "collect-section-title", "Tokens" }
+                                            TokenShelf {
+                                                assets: ungrouped_bnt_tokens,
+                                                view: cur_view.as_str().to_string(),
+                                                selected_ids: Some(selected_bnt_set.clone()),
+                                                on_toggle_select: Some(EventHandler::new(move |(aid, on): (String, bool)| {
+                                                    set_bnt_selected(selected_bnt, selected_outpoints, dock_spec, &aid, on);
+                                                })),
+                                                on_open: move |id| nav_child.set(Some(NavChild::BntAssetDetails(id))),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                     }
                     } else {
                         div { class: "friends-empty", "aria-busy": "true",
@@ -1713,6 +2025,30 @@ pub fn InventoryPanel(
 // CollectableDetailsPanel.tsx
 // ---------------------------------------------------------------------------
 
+fn pretty_trait_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('[') && !trimmed.starts_with('{') {
+        return raw.to_string();
+    }
+    if let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(serde_json::Value::Object(obj)) = arr.first() {
+            if let (Some(dest), Some(pct_raw)) = (
+                obj.get("destination").and_then(serde_json::Value::as_str),
+                obj.get("percentage").and_then(serde_json::Value::as_f64),
+            ) {
+                let pct = if pct_raw <= 1.0 { pct_raw * 100.0 } else { pct_raw };
+                let pct_str = if (pct.fract()).abs() < 1e-6 {
+                    format!("{pct:.0}")
+                } else {
+                    format!("{pct:.1}")
+                };
+                return format!("{pct_str}% · {dest}");
+            }
+        }
+    }
+    raw.to_string()
+}
+
 /// Plain-markup port of the Aeon `MetricStrip` used for Traits / Details.
 #[component]
 fn TraitStrip(title: &'static str, rows: Vec<(String, String)>) -> Element {
@@ -1724,9 +2060,14 @@ fn TraitStrip(title: &'static str, rows: Vec<(String, String)>) -> Element {
             span { class: "field-static-label", "{title}" }
             div { class: "collectable-trait-strip", "data-aeon-part": "root",
                 for (i, (label, value)) in rows.into_iter().enumerate() {
-                    div { key: "{i}", "data-aeon-part": "chip",
-                        span { "data-aeon-part": "value", title: "{value}", "{value}" }
-                        span { "data-aeon-part": "label", "{label}" }
+                    {
+                        let shown = pretty_trait_value(&value);
+                        rsx! {
+                            div { key: "{i}", "data-aeon-part": "chip",
+                                span { "data-aeon-part": "value", title: "{shown}", "{shown}" }
+                                span { "data-aeon-part": "label", "{label}" }
+                            }
+                        }
                     }
                 }
             }
@@ -1734,7 +2075,7 @@ fn TraitStrip(title: &'static str, rows: Vec<(String, String)>) -> Element {
     }
 }
 
-/// TS `MetaRow`: label + click-to-copy mono value.
+/// TS `MetaRow`: label + click-to-copy mono value with copy icon.
 #[component]
 fn MetaRow(label: &'static str, value: String, toast: Signal<Option<ToastNotice>>) -> Element {
     let title = format!("Click to copy {}\n{value}", label.to_ascii_lowercase());
@@ -1747,7 +2088,8 @@ fn MetaRow(label: &'static str, value: String, toast: Signal<Option<ToastNotice>
                 class: "mono collectable-meta-copy",
                 title: "{title}",
                 onclick: move |_| toast_copy(toast, &format!("{label} copied"), &value),
-                "{shown}"
+                span { class: "collectable-meta-copy-text", "{shown}" }
+                CopyIcon { size: 12 }
             }
         }
     }
@@ -1959,13 +2301,12 @@ pub fn CollectableDetailsPanel(
         && issuer
             .as_ref()
             .is_some_and(|v| matches!(v.state, "key" | "claim" | "unconfirmed"));
+    let issuer_trust_row = issuer
+        .as_ref()
+        .filter(|v| v.profile_id.is_some())
+        .map(|v| (v.state, v.title()));
     let svc_sync = Arc::clone(&services);
     let mut toast_sync = toast;
-    let listing_action = use_aeon_machine::<handcash_machines::async_action::AsyncActionMachine>();
-    let price_buf = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(String::new())));
-    let price_buf_input = price_buf.clone();
-    let price_buf_submit = price_buf.clone();
-    let listing_busy = matches!(listing_action.state(), handcash_machines::async_action::AsyncActionState::Busy);
     let is_glb_model = item.mime.to_ascii_lowercase().contains("gltf")
         || item.mime.to_ascii_lowercase().contains("glb")
         || art_url.as_deref().is_some_and(|u| u.starts_with("data:model/gltf"));
@@ -1993,11 +2334,8 @@ pub fn CollectableDetailsPanel(
             asset_name: Some(item.name.clone()),
         })
         .collect();
-    let svc_list = Arc::clone(&services);
-    let mut toast_list = toast;
-    let item_op_list = item.outpoint.clone();
-    let item_origin_list = item.origin_outpoint.clone();
-    let item_name_list = item.name.clone();
+    let art_for_copy = art_url.clone();
+    let mut toast_market = toast;
 
     rsx! {
         div {
@@ -2022,7 +2360,7 @@ pub fn CollectableDetailsPanel(
                             }
                         }
                     } else if let Some(ref art) = art_url {
-                        ArtworkImage { class: "collectable-img", src: art.clone(), alt: item.name.clone() }
+                        ArtworkImage { class: "collectable-img", src: art.clone(), alt: item.name.clone(), width: 96, height: 96 }
                     } else {
                         span { class: "collectable-media-fallback", "aria-hidden": "true",
                             CollectablesIcon { size: 40 }
@@ -2072,116 +2410,53 @@ pub fn CollectableDetailsPanel(
                     p {
                         class: "collectable-authenticity collectable-authenticity-{auth_tone}",
                         title: "{auth_title}",
-                        "{auth_label}"
+                        if auth_tone == "brc150" {
+                            VerifiedIcon { size: 14 }
+                        } else {
+                            WarningIcon { size: 14 }
+                        }
+                        span { "{auth_label}" }
+                    }
+                    div { class: "collectable-details-media-actions",
+                        if !is_glb_model {
+                            if let Some(ref art_copy) = art_for_copy {
+                                {
+                                    let val = art_copy.clone();
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            class: "btn btn-ghost btn-icon",
+                                            "data-aeon-part": "copy-image",
+                                            onclick: move |_| toast_copy(toast, "Image copied", &val),
+                                            CopyIcon { size: 14 }
+                                            span { "Copy image" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "btn btn-ghost btn-icon",
+                            "data-aeon-part": "open-in-market",
+                            onclick: move |_| {
+                                if let Err(e) = crate::state::open_external_url(HANDCASH_MARKET_INVENTORY_URL) {
+                                    toast_market.set(Some(ToastNotice {
+                                        title: "Could not open Market".into(),
+                                        body: Some(e),
+                                        tone: "error",
+                                    }));
+                                }
+                            },
+                            LaunchIcon { size: 14 }
+                            span { "Open in Market" }
+                        }
                     }
                 }
             }
 
             TraitStrip { title: "Traits", rows: meta.traits.clone() }
             TraitStrip { title: "Details", rows: details }
-
-            section { class: "collectable-market-box", "data-aeon-part": "market-offer",
-                h4 { class: "field-static-label", "Market listing / Direct offer" }
-                div { style: "display: flex; gap: 8px; align-items: center; flex-wrap: wrap;",
-                    input {
-                        r#type: "text",
-                        class: "field-input mono",
-                        placeholder: "Price in satoshis (e.g. 50000)",
-                        oninput: move |e| *price_buf_input.borrow_mut() = e.value(),
-                    }
-                    button {
-                        r#type: "button",
-                        class: "btn btn-primary",
-                        disabled: listing_busy,
-                        onclick: move |_| {
-                            let raw_price = price_buf_submit.borrow().trim().to_string();
-                            let Ok(price_sats) = raw_price.parse::<u64>() else {
-                                toast_list.set(Some(ToastNotice {
-                                    title: "Enter a valid satoshi price".into(),
-                                    body: None,
-                                    tone: "error",
-                                }));
-                                return;
-                            };
-                            if price_sats == 0 {
-                                toast_list.set(Some(ToastNotice {
-                                    title: "Price must be greater than 0 sats".into(),
-                                    body: None,
-                                    tone: "error",
-                                }));
-                                return;
-                            }
-                            listing_action.send(handcash_machines::async_action::AsyncActionEvent::Start {
-                                action: "create-direct-offer".into(),
-                            });
-                            let svc = Arc::clone(&svc_list);
-                            let op = item_op_list.clone();
-                            let orig = item_origin_list.clone();
-                            let nm = item_name_list.clone();
-                            let price_clear = price_buf_submit.clone();
-                            spawn(async move {
-                                let body = serde_json::json!({
-                                    "outpoint": op,
-                                    "origin": orig,
-                                    "priceSats": price_sats,
-                                    "name": nm,
-                                })
-                                .to_string();
-                                let headers = std::collections::HashMap::new();
-                                let rt = svc.engine.runtime_handle().clone();
-                                let reply = rt
-                                    .spawn_blocking(move || {
-                                        crate::brc100_native::dispatch_brc100_request(
-                                            &svc,
-                                            "POST",
-                                            "/createDirectOffer",
-                                            &headers,
-                                            &body,
-                                        )
-                                    })
-                                    .await;
-                                match reply {
-                                    Ok(r) if r.status == 200 => {
-                                        price_clear.borrow_mut().clear();
-                                        listing_action.send(handcash_machines::async_action::AsyncActionEvent::Succeed);
-                                        toast_list.set(Some(ToastNotice {
-                                            title: format!("Listed for {price_sats} sats"),
-                                            body: None,
-                                            tone: "success",
-                                        }));
-                                    }
-                                    Ok(r) => {
-                                        let msg = serde_json::from_str::<serde_json::Value>(&r.body)
-                                            .ok()
-                                            .and_then(|v| v.get("description").and_then(|d| d.as_str()).map(ToString::to_string))
-                                            .unwrap_or(r.body);
-                                        listing_action.send(handcash_machines::async_action::AsyncActionEvent::Fail {
-                                            error: msg.clone(),
-                                        });
-                                        toast_list.set(Some(ToastNotice {
-                                            title: "Listing failed".into(),
-                                            body: Some(msg),
-                                            tone: "error",
-                                        }));
-                                    }
-                                    Err(e) => {
-                                        let err = e.to_string();
-                                        listing_action.send(handcash_machines::async_action::AsyncActionEvent::Fail {
-                                            error: err.clone(),
-                                        });
-                                        toast_list.set(Some(ToastNotice {
-                                            title: "Listing failed".into(),
-                                            body: Some(err),
-                                            tone: "error",
-                                        }));
-                                    }
-                                }
-                            });
-                        },
-                        if listing_busy { "Listing…" } else { "Create direct offer" }
-                    }
-                }
-            }
 
             AssetHistoryList { events: history_events }
 
@@ -2191,6 +2466,15 @@ pub fn CollectableDetailsPanel(
                 }
                 if let Some(id) = bap_id {
                     MetaRow { label: "Profile ID", value: id, toast }
+                }
+                if let Some((trust_state, trust_note)) = issuer_trust_row {
+                    dt { "Verification" }
+                    dd {
+                        class: "detail-issuer-trust",
+                        "data-aeon-part": "issuer-trust",
+                        "data-aeon-state": trust_state,
+                        "{trust_note}"
+                    }
                 }
                 if let Some(cid) = collection_id {
                     MetaRow { label: "Collection", value: cid, toast }

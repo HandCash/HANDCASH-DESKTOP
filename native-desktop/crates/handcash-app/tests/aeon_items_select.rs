@@ -368,3 +368,233 @@ fn items_select_grid_list_shelf_and_dock_match_ts_parity() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bnt_nfts_render_as_cards_and_bnt_tokens_are_selectable_and_openable() {
+    let dir = std::env::temp_dir().join(format!(
+        "hc-aeon-bnt-inventory-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let services = AppServices::open_in(dir.clone(), false).expect("open test services");
+    let mut snap = WalletSnapshot::default();
+    let nft_id = "11".repeat(20);
+    let tok_id = "22".repeat(20);
+    snap.bnt_assets = Arc::new(vec![
+        handcash_app::bnt_native::SnapshotBntAsset {
+            asset_id: nft_id.clone(),
+            kind: "item".into(),
+            mode: "open".into(),
+            sym: None,
+            name: Some("Dragon Sword".into()),
+            dec: 0,
+            collection: None,
+            issuers: Vec::new(),
+            balance: "1".into(),
+            locked: None,
+            outputs: 1,
+            authority: false,
+            deploy: format!("{}_0", "a".repeat(64)),
+            image_url: None,
+            supply_policy: "fixed".into(),
+            supply_max: None,
+            supply_size: None,
+            supply_issued_units: None,
+            supply_issued_members: None,
+        },
+        handcash_app::bnt_native::SnapshotBntAsset {
+            asset_id: tok_id.clone(),
+            kind: "token".into(),
+            mode: "open".into(),
+            sym: Some("GOLD".into()),
+            name: Some("Gold Coin".into()),
+            dec: 2,
+            collection: None,
+            issuers: Vec::new(),
+            balance: "25000".into(),
+            locked: None,
+            outputs: 1,
+            authority: false,
+            deploy: format!("{}_0", "b".repeat(64)),
+            image_url: None,
+            supply_policy: "fixed".into(),
+            supply_max: None,
+            supply_size: None,
+            supply_issued_units: None,
+            supply_issued_members: None,
+        },
+    ]);
+
+    let dom = VirtualDom::new_with_props(ItemsSelectHarness, ItemsSelectHarnessProps { snap });
+    dom.provide_root_context(Arc::clone(&services));
+    let mut session = AeonNativeSession::from_virtual_dom(dom, 1120.0, 760.0);
+
+    // 1. BNT NFT renders as a proper card (`data-aeon-part="bnt-item-card"`) with non-zero layout.
+    let nft_card = session
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .find(|n| n.attr("data-aeon-part") == Some("bnt-item-card"))
+        .expect("BNT NFT must render as bnt-item-card")
+        .id;
+    let nft_rect = session.layout.get(nft_card).expect("nft layout").abs_rect;
+    assert!(nft_rect.width >= 80.0 && nft_rect.height >= 80.0, "BNT NFT card collapsed: {nft_rect:?}");
+
+    // 2. BNT token has a selectable checkbox that updates the bottom action dock.
+    let tok_cb = find_by_aria_label(&session, "Select GOLD");
+    click_node(&mut session, tok_cb);
+    let send_btn = find_by_aria_label(&session, "Send (1)");
+    assert_eq!(session.tree.get(send_btn).unwrap().attr("title"), Some("Send 1 collectables"));
+
+    // 3. Clicking the BNT token opens BntAssetDetails immediately.
+    let tok_btn = find_by_aria_label(&session, "GOLD, 250, BNT. Open");
+    click_node(&mut session, tok_btn);
+    assert_eq!(
+        test_attr(&session, "data-test-nav-child"),
+        format!("Some(BntAssetDetails(\"{tok_id}\"))")
+    );
+
+    // 4. Clicking the BNT NFT card opens BntAssetDetails for the NFT.
+    let nft_main = session
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .find(|n| {
+            n.attr("class")
+                .is_some_and(|c| c.contains("collectable-main"))
+        })
+        .expect("BNT NFT card main button")
+        .id;
+    click_node(&mut session, nft_main);
+    assert_eq!(
+        test_attr(&session, "data-test-nav-child"),
+        format!("Some(BntAssetDetails(\"{nft_id}\"))")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[component]
+fn DetailsAndSendHarness(snap: WalletSnapshot, show_send: bool) -> Element {
+    let nav_child = use_signal(|| Option::<NavChild>::None);
+    let dock_spec = use_signal(|| Option::<DockSpec>::None);
+    let dock_trigger = use_signal(DockTrigger::default);
+    let toast = use_signal(|| Option::<handcash_app::machines::ToastNotice>::None);
+    let css = &*SCOPED_SHEETS;
+    let theme = build_theme_override_css(&ResolvedTheme::dark_handcash());
+    let mut fx = handcash_app::state::FxRates::default();
+    fx.usd_per_bsv = 50.0;
+    fx.per_bsv.insert("usd".into(), 50.0);
+
+    rsx! {
+        HandCashThemeProvider {
+            mode: ResolvedTheme::dark_handcash().mode,
+            style { "{css}" }
+            style { "{theme}" }
+            div {
+                class: ROOT_CLASSES,
+                "data-hc": "",
+                "data-aeon-mode": "dark",
+                "data-aeon-platform": PLATFORM,
+                div {
+                    class: "app-shell",
+                    style: "width: 1120px; height: 760px; display: flex; flex-direction: column;",
+                    if show_send {
+                        handcash_app::ui::send::SendPanel {
+                            snap,
+                            initial_recipient: Some("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".to_string()),
+                            fiat_code: handcash_app::machines::FiatCode::Usd,
+                            fx_rates: fx,
+                            nav_child,
+                            dock_spec,
+                            dock_trigger,
+                            toast,
+                        }
+                    } else {
+                        handcash_app::ui::collectables::CollectableDetailsPanel {
+                            outpoint: "alpha.0".to_string(),
+                            chain: "main".to_string(),
+                            snap,
+                            nav_child,
+                            dock_spec,
+                            dock_trigger,
+                            toast,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn item_details_has_open_in_market_and_no_in_app_listing_and_send_defaults_to_usd() {
+    let dir = std::env::temp_dir().join(format!(
+        "hc-aeon-details-send-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let services = AppServices::open_in(dir.clone(), false).expect("open test services");
+    let snap = sample_snapshot();
+
+    // 1. CollectableDetailsPanel: has Open in Market button, icons, and zero in-app listing box.
+    let dom = VirtualDom::new_with_props(
+        DetailsAndSendHarness,
+        DetailsAndSendHarnessProps { snap: snap.clone(), show_send: false },
+    );
+    dom.provide_root_context(Arc::clone(&services));
+    let session = AeonNativeSession::from_virtual_dom(dom, 1120.0, 760.0);
+
+    let market_btn = session
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .find(|n| n.attr("data-aeon-part") == Some("open-in-market"))
+        .expect("CollectableDetailsPanel must have Open in Market button")
+        .id;
+    let market_rect = session.layout.get(market_btn).expect("market btn layout").abs_rect;
+    assert!(market_rect.width > 40.0 && market_rect.height > 18.0, "Open in Market button invalid layout: {market_rect:?}");
+
+    let has_in_app_listing = session
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .any(|n| n.attr("data-aeon-part") == Some("market-offer"));
+    assert!(!has_in_app_listing, "in-app listing box must be removed");
+
+    // Hero media keeps 96x96 dimensions (not clobbered by .collectable-media width:100%).
+    let hero_media = find_class(&session, "collectable-media-md");
+    let media_rect = session.layout.get(hero_media).expect("hero media layout").abs_rect;
+    assert!((media_rect.width - 96.0).abs() <= 2.0 && (media_rect.height - 96.0).abs() <= 2.0, "hero media should be 96x96, got {media_rect:?}");
+
+    // 2. SendPanel defaults to USD (data-active on USD toggle).
+    let dom_send = VirtualDom::new_with_props(
+        DetailsAndSendHarness,
+        DetailsAndSendHarnessProps { snap, show_send: true },
+    );
+    dom_send.provide_root_context(Arc::clone(&services));
+    let send_session = AeonNativeSession::from_virtual_dom(dom_send, 1120.0, 760.0);
+    let usd_active = send_session
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .any(|n| {
+            n.attr("class").is_some_and(|c| c.contains("send-currency-opt"))
+                && n.attr("data-active").is_some()
+                && n.attr("aria-pressed") == Some("true")
+        });
+    assert!(usd_active, "SendPanel must default to USD active");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -966,6 +966,46 @@ impl AccountStore {
         })
     }
 
+    /// List all UTXOs (including spent deploy outputs) in BNT/IPT baskets along with
+    /// their optional raw locking script bytes so BNT snapshot discovery can recover
+    /// deploy metadata and avoid resurrecting spent outputs from legacy ToolboxDb.
+    pub fn list_all_bnt_basket_utxos(&self) -> Result<Vec<(UtxoRecord, Option<Vec<u8>>)>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT u.outpoint, u.txid, u.vout, u.satoshis, u.basket, u.state, u.is_change,
+                        u.derivation_json, u.script_blob_hash, u.spent_by_txid, b.data
+                 FROM utxos u
+                 LEFT JOIN blobs b ON b.sha256 = u.script_blob_hash
+                 WHERE u.basket IN ('bntft', 'bntnft', 'iptft', 'iptnft', 'bnt')
+                 ORDER BY u.created_at_ms DESC, u.outpoint DESC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let state_str: String = r.get(5)?;
+                let is_change_i: i64 = r.get(6)?;
+                Ok((
+                    UtxoRecord {
+                        outpoint: r.get(0)?,
+                        txid: r.get(1)?,
+                        vout: r.get::<_, i64>(2)? as u32,
+                        satoshis: r.get::<_, i64>(3)?.max(0) as u64,
+                        basket: r.get(4)?,
+                        state: UtxoState::parse(&state_str).unwrap_or(UtxoState::Spendable),
+                        is_change: is_change_i != 0,
+                        derivation_json: r.get(7)?,
+                        script_blob_hash: r.get(8)?,
+                        spent_by_txid: r.get(9)?,
+                    },
+                    r.get::<_, Option<Vec<u8>>>(10)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
     /// True when this account store has any persisted wallet rows (including spent UTXOs
     /// or historical transactions). Used to distinguish an authoritative zero balance from an
     /// uninitialized store.

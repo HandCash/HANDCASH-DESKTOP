@@ -2173,6 +2173,140 @@ textarea,
   min-height: 44px;
   flex-shrink: 0;
 }}
+.collectable-media.collectable-media-md {{
+  width: 96px;
+  height: 96px;
+  min-width: 96px;
+  min-height: 96px;
+  flex-shrink: 0;
+}}
+.collectable-details-hero {{
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 14px;
+  width: 100%;
+  min-width: 0;
+}}
+.collectable-details-copy {{
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  flex: 1 1 0%;
+  min-width: 0;
+}}
+.collectable-details-media-actions {{
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}}
+.collectable-details-media-actions .btn-icon {{
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  font-size: var(--hc-text-xs);
+}}
+.collectable-authenticity {{
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  font-size: var(--hc-text-xs);
+  font-weight: 600;
+  color: var(--hc-muted);
+}}
+.collectable-authenticity-brc150 {{
+  color: var(--hc-accent);
+}}
+.collectable-meta-copy {{
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+}}
+.collectable-meta-copy-text {{
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}}
+.item-history-list .history-action-badge {{
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  background: var(--hc-surface-2);
+  border: 1px solid var(--hc-border);
+  color: var(--hc-accent);
+}}
+[data-aeon-scope="collectables"] [data-aeon-part="token-strip"] {{
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 10px;
+  list-style: none;
+  margin: 0;
+  padding: 4px 2px 6px;
+  width: 100%;
+}}
+[data-aeon-scope="collectables"] [data-aeon-part="token"] {{
+  position: relative;
+  flex: 0 0 auto;
+  width: 88px;
+  border-radius: var(--hc-radius);
+  border: 1px solid transparent;
+  box-sizing: border-box;
+}}
+[data-aeon-scope="collectables"] .token-chip.is-selected {{
+  border-color: var(--hc-accent);
+  background: var(--hc-accent-dim);
+}}
+[data-aeon-scope="collectables"] .token-chip-main {{
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  margin: 0;
+  padding: 6px 4px;
+  border: 0;
+  border-radius: var(--hc-radius);
+  background: transparent;
+  color: inherit;
+  text-align: center;
+  cursor: pointer;
+}}
+[data-aeon-scope="collectables"] .collectable-media.token-chip-face {{
+  width: 56px;
+  height: 56px;
+  min-width: 56px;
+  min-height: 56px;
+  border-radius: 999px;
+}}
+[data-aeon-scope="collectables"] [data-aeon-part="token-strip"][data-aeon-state="grid"] .collectable-media.token-chip-face {{
+  width: 72px;
+  height: 72px;
+  min-width: 72px;
+  min-height: 72px;
+}}
+.collect-select--token {{
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  left: auto;
+  z-index: 4;
+}}
 .collection-grid-name {{
   color: var(--hc-text);
   font-size: var(--hc-text-sm);

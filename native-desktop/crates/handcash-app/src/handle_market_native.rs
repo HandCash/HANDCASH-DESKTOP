@@ -643,6 +643,212 @@ pub async fn resume_handle_purchases_for_active_account(
     resume_handle_purchases(WALLET_ORIGIN, &provider).await
 }
 
+// ---------------------------------------------------------------------------
+// BRC-169 §4.3 Handle Forwarding Records (1:1 port of src/wallet/handleForwarding.ts)
+// ---------------------------------------------------------------------------
+
+pub const FORWARDING_PROTOCOL: (u8, &str) = (2, "metanet handles envelope");
+pub const FORWARDING_KEY_ID: &str = "forward";
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardingRecord {
+    pub from: String,
+    pub to_identity_key: String,
+    pub to_handle: String,
+    pub created: String,
+    pub signature: String,
+}
+
+fn is_valid_identity_key(s: &str) -> bool {
+    s.len() == 66
+        && (s.starts_with("02") || s.starts_with("03"))
+        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_valid_qualified_handle(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('@') else {
+        return false;
+    };
+    let Some((local, domain)) = rest.split_once('@') else {
+        return false;
+    };
+    if local.len() < 2 || local.len() > 64 || domain.contains('@') {
+        return false;
+    }
+    let lb = local.as_bytes();
+    let is_alnum = |b: u8| matches!(b, b'a'..=b'z' | b'0'..=b'9');
+    if !is_alnum(lb[0]) || !is_alnum(lb[lb.len() - 1]) {
+        return false;
+    }
+    if !lb.iter().all(|&b| is_alnum(b) || b == b'.' || b == b'_' || b == b'-') {
+        return false;
+    }
+    let Some((host_prefix, tld)) = domain.rsplit_once('.') else {
+        return false;
+    };
+    if host_prefix.is_empty() || tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    domain
+        .bytes()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-'))
+}
+
+fn is_valid_iso_utc(s: &str) -> bool {
+    let Some(base) = s.strip_suffix('Z') else {
+        return false;
+    };
+    let (dt, frac) = match base.split_once('.') {
+        Some((d, f)) => (d, Some(f)),
+        None => (base, None),
+    };
+    if let Some(f) = frac {
+        if f.is_empty() || f.len() > 3 || !f.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    let b = dt.as_bytes();
+    if b.len() != 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return false;
+    }
+    let parse_u32 = |r: std::ops::Range<usize>| dt[r].parse::<u32>().ok();
+    let (Some(_y), Some(mo), Some(d), Some(h), Some(mi), Some(se)) = (
+        parse_u32(0..4),
+        parse_u32(5..7),
+        parse_u32(8..10),
+        parse_u32(11..13),
+        parse_u32(14..16),
+        parse_u32(17..19),
+    ) else {
+        return false;
+    };
+    (1..=12).contains(&mo) && (1..=31).contains(&d) && h <= 23 && mi <= 59 && se <= 59
+}
+
+fn is_valid_der_hex(s: &str) -> bool {
+    s.len() >= 14
+        && s.len() <= 142
+        && s.len() % 2 == 0
+        && s.starts_with("30")
+        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Canonical UTF-8 signing preimage for a BRC-169 §4.3 forwarding record.
+pub fn forwarding_preimage(from: &str, to_identity_key: &str, to_handle: &str, created: &str) -> String {
+    format!("{from}\n{to_identity_key}\n{to_handle}\n{created}\n")
+}
+
+/// Parse and validate a BRC-169 §4.3 forwarding record from JSON.
+pub fn parse_forwarding_record(raw: &Value) -> Option<ForwardingRecord> {
+    let obj = raw.as_object()?;
+    let text = |k: &str| obj.get(k).and_then(Value::as_str).map(|s| s.trim()).unwrap_or_default();
+    let record = ForwardingRecord {
+        from: text("from").to_ascii_lowercase(),
+        to_identity_key: text("toIdentityKey").to_ascii_lowercase(),
+        to_handle: text("toHandle").to_ascii_lowercase(),
+        created: text("created").to_string(),
+        signature: text("signature").to_ascii_lowercase(),
+    };
+    if !is_valid_qualified_handle(&record.from) || !is_valid_qualified_handle(&record.to_handle) {
+        return None;
+    }
+    if record.from == record.to_handle || !is_valid_identity_key(&record.to_identity_key) {
+        return None;
+    }
+    if !is_valid_iso_utc(&record.created) || !is_valid_der_hex(&record.signature) {
+        return None;
+    }
+    Some(record)
+}
+
+fn format_unix_iso_utc(secs: u64) -> String {
+    // Howard Hinnant civil-from-days algorithm (UTC, zero external deps).
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+/// Sign a BRC-169 §4.3 forwarding record with the departing handle subject's root key.
+pub fn sign_forwarding_record(
+    root_key_hex: &str,
+    from: &str,
+    to_identity_key: &str,
+    to_handle: &str,
+    created: Option<&str>,
+) -> Result<ForwardingRecord, String> {
+    use handcash_primitives::encoding::{encode_hex, sha256};
+    use handcash_primitives::keys::{sign_ecdsa_der, Counterparty, KeyDeriver};
+    let from_n = from.trim().to_ascii_lowercase();
+    let to_ik_n = to_identity_key.trim().to_ascii_lowercase();
+    let to_handle_n = to_handle.trim().to_ascii_lowercase();
+    let created_n = match created {
+        Some(c) => c.trim().to_string(),
+        None => format_unix_iso_utc((now_ms().max(0) as u64) / 1000),
+    };
+    let root = SecretKeyBytes::from_hex(root_key_hex.trim()).map_err(|e| e.to_string())?;
+    let signer = KeyDeriver::new(root)
+        .derive_private_key(FORWARDING_PROTOCOL, FORWARDING_KEY_ID, Counterparty::Anyone)
+        .map_err(|e| e.to_string())?;
+    let preimage = forwarding_preimage(&from_n, &to_ik_n, &to_handle_n, &created_n);
+    let digest = sha256(preimage.as_bytes());
+    let sig_der = sign_ecdsa_der(&signer, &digest).map_err(|e| e.to_string())?;
+    let val = json!({
+        "from": from_n,
+        "toIdentityKey": to_ik_n,
+        "toHandle": to_handle_n,
+        "created": created_n,
+        "signature": encode_hex(&sig_der),
+    });
+    parse_forwarding_record(&val)
+        .ok_or_else(|| "Forwarding target is not a fully-qualified handle and identity key".to_string())
+}
+
+/// Return the parsed record iff `previous_identity_key` (the departing subject) signed it.
+pub fn verified_forwarding(raw: &Value, previous_identity_key: &str) -> Option<ForwardingRecord> {
+    use handcash_primitives::encoding::{decode_hex, sha256};
+    use handcash_primitives::keys::{anyone_private_key, verify_ecdsa_der, Counterparty, KeyDeriver};
+    let record = parse_forwarding_record(raw)?;
+    let subject = previous_identity_key.trim().to_ascii_lowercase();
+    if !is_valid_identity_key(&subject) {
+        return None;
+    }
+    let signer_pub = KeyDeriver::new(anyone_private_key())
+        .derive_public_key(
+            FORWARDING_PROTOCOL,
+            FORWARDING_KEY_ID,
+            Counterparty::PublicKeyHex(subject),
+            false,
+        )
+        .ok()?;
+    let sig_bytes = decode_hex(&record.signature).ok()?;
+    let preimage = forwarding_preimage(
+        &record.from,
+        &record.to_identity_key,
+        &record.to_handle,
+        &record.created,
+    );
+    let digest = sha256(preimage.as_bytes());
+    if verify_ecdsa_der(&signer_pub, &digest, &sig_bytes).ok()? {
+        Some(record)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1026,5 +1232,53 @@ mod tests {
         assert!(html.contains("Refund owed for order ord-refund-2 (handle-taken)"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brc169_forwarding_verifies_appendix_a8_vector_and_roundtrips() {
+        // Official BRC-169 Appendix A.8 vector.
+        let vector = json!({
+            "from": "@deggen@lkup.net",
+            "toIdentityKey": "033cef496cd596a9dab13b36335cf51383322056f118c91e71d80be69b87e5db66",
+            "toHandle": "@deggen@nexus.example",
+            "created": "2027-01-15T00:00:00Z",
+            "signature": "3045022100ca5e7b3d97bd589c6b248f789ecef175f8d673631a5a6f653be0c9693ee1b9050220528235f3a2d27334afedcd25f745b1d445cbb746a07919addbf4dd4137f4b048",
+        });
+        let subject = "0359c5f3bfe249f6c0ca99d0e9cc1517da51a511f3d04f18e47a5d7ae55f04008c";
+
+        let verified = verified_forwarding(&vector, subject).expect("A.8 vector must verify");
+        assert_eq!(verified.from, "@deggen@lkup.net");
+        assert_eq!(verified.to_handle, "@deggen@nexus.example");
+        assert!(verified_forwarding(&vector, &verified.to_identity_key).is_none());
+
+        let mut tampered = vector.clone();
+        tampered["toHandle"] = json!("@deggen@evil.example");
+        assert!(verified_forwarding(&tampered, subject).is_none());
+
+        // Sign and verify a fresh record.
+        let root = SecretKeyBytes::from_hex(&"11".repeat(32)).unwrap();
+        let next_ik = SecretKeyBytes::from_hex(&"22".repeat(32))
+            .unwrap()
+            .public_key_hex()
+            .unwrap();
+        let signed = sign_forwarding_record(
+            &root.to_hex(),
+            "@Alice@brc-cloud.bcryderman.workers.dev",
+            &next_ik,
+            "@alice2@brc-cloud.bcryderman.workers.dev",
+            None,
+        )
+        .unwrap();
+        assert_eq!(signed.from, "@alice@brc-cloud.bcryderman.workers.dev");
+        let signed_val = serde_json::to_value(&signed).unwrap();
+        assert_eq!(
+            verified_forwarding(&signed_val, &root.public_key_hex().unwrap()),
+            Some(signed)
+        );
+        assert!(verified_forwarding(&signed_val, &next_ik).is_none());
+
+        // Reject malformed records.
+        assert!(parse_forwarding_record(&Value::Null).is_none());
+        assert!(sign_forwarding_record(&root.to_hex(), "@a1@x.example", &next_ik, "not a handle", None).is_err());
     }
 }

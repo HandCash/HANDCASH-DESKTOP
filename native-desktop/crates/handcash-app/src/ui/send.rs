@@ -22,21 +22,68 @@ use handcash_machines::send::{
 };
 use std::sync::Arc;
 
-fn parse_amount_to_sats(raw: &str, unit: SendUnit) -> Option<u64> {
+fn parse_positive_fiat(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim().replace(',', ".");
+    let cleaned = trimmed.trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.');
+    if cleaned.is_empty() {
+        return None;
+    }
+    cleaned.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn format_fiat_input(value: f64, code: FiatCode) -> String {
+    if !value.is_finite() || value <= 0.0 {
+        return String::new();
+    }
+    let s = if !code.has_decimals() {
+        format!("{:.0}", value.round())
+    } else {
+        format!("{value:.2}")
+    };
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    }
+}
+
+fn parse_amount_to_units(
+    raw: &str,
+    coin: MarketCoin,
+    unit: SendUnit,
+    fiat_code: FiatCode,
+    fx_rates: &FxRates,
+) -> Option<u64> {
     let trimmed = raw.trim().replace(',', ".");
     if trimmed.is_empty() {
         return None;
     }
     match unit {
-        SendUnit::Sats => trimmed.parse::<u64>().ok().filter(|&v| v > 0),
-        SendUnit::Bsv => parse_coin_decimal(MarketCoin::Bsv, &trimmed),
+        SendUnit::Fiat => {
+            let fiat = parse_positive_fiat(&trimmed)?;
+            fx_rates.fiat_to_coin_units(coin, fiat, fiat_code)
+        }
+        SendUnit::Sats if coin == MarketCoin::Bsv => trimmed.parse::<u64>().ok().filter(|&v| v > 0),
+        _ => parse_coin_decimal(coin, &trimmed),
     }
 }
 
-fn format_sats_for_unit(sats: u64, unit: SendUnit) -> String {
+fn format_units_for_unit(
+    units: u64,
+    coin: MarketCoin,
+    unit: SendUnit,
+    fiat_code: FiatCode,
+    fx_rates: &FxRates,
+) -> Option<String> {
+    if units == 0 {
+        return None;
+    }
     match unit {
-        SendUnit::Sats => sats.to_string(),
-        SendUnit::Bsv => format_coin_units(MarketCoin::Bsv, sats as u128),
+        SendUnit::Fiat => fx_rates
+            .coin_fiat_value(coin, units, fiat_code)
+            .map(|v| format_fiat_input(v, fiat_code)),
+        SendUnit::Sats if coin == MarketCoin::Bsv => Some(units.to_string()),
+        _ => Some(format_coin_units(coin, units as u128)),
     }
 }
 
@@ -81,7 +128,7 @@ pub fn SendPanel(
         } else {
             MarketCoin::Bsv
         };
-        (start_coin, SendUnit::Bsv, 0u64, 0u64, dock_trigger.peek().seq)
+        (start_coin, SendUnit::Fiat, 0u64, 0u64, dock_trigger.peek().seq)
     });
     let initial_rec = initial_recipient.unwrap_or_default();
     use_hook(|| {
@@ -136,11 +183,8 @@ pub fn SendPanel(
     };
 
     let raw_amount = current_ctx.amount.clone();
-    let parsed_units = if is_bsv {
-        parse_amount_to_sats(&raw_amount, current_unit)
-    } else {
-        parse_coin_decimal(coin, &raw_amount)
-    };
+    let fiat_rate_available = fx_rates.coin_fiat_rate(coin, fiat_code).is_some();
+    let parsed_units = parse_amount_to_units(&raw_amount, coin, current_unit, fiat_code, &fx_rates);
     let held_units = if is_bsv {
         snap.balance.spendable_sats
     } else {
@@ -148,10 +192,15 @@ pub fn SendPanel(
     };
     let over_held = parsed_units.map(|u| u > held_units).unwrap_or(false);
 
-    let avail_label = if is_bsv {
-        format!("{} · {} sats", format_bsv(held_units), held_units)
+    let avail_fiat = fx_rates.format_coin_fiat(coin, held_units, fiat_code);
+    let avail_coin = if is_bsv {
+        format_bsv(held_units)
     } else {
         format!("{} {}", format_coin_units(coin, held_units as u128), coin.code())
+    };
+    let avail_label = match avail_fiat {
+        Some(f) => format!("{f} · {avail_coin}"),
+        None => avail_coin,
     };
 
     let recipient_label = if is_bsv {
@@ -167,31 +216,42 @@ pub fn SendPanel(
             .unwrap_or_else(|| raw_recipient.trim().to_string())
     };
 
-    let secondary_amount = parsed_units.and_then(|u| {
-        if is_bsv {
-            fx_rates
-                .format_sats(u, fiat_code)
-                .or_else(|| Some(match current_unit {
-                    SendUnit::Sats => format_bsv(u),
-                    SendUnit::Bsv => format!("{u} sats"),
-                }))
+    let secondary_amount = parsed_units.and_then(|u| match current_unit {
+        SendUnit::Fiat => Some(if is_bsv {
+            format_bsv(u)
         } else {
-            fx_rates.format_coin_fiat(coin, u, fiat_code)
-        }
+            format!("{} {}", format_coin_units(coin, u as u128), coin.code())
+        }),
+        SendUnit::Bsv | SendUnit::Sats => fx_rates
+            .format_coin_fiat(coin, u, fiat_code)
+            .or_else(|| {
+                if is_bsv {
+                    Some(match current_unit {
+                        SendUnit::Sats => format_bsv(u),
+                        _ => format!("{u} sats"),
+                    })
+                } else {
+                    None
+                }
+            }),
     });
 
     let primary_amount_label = parsed_units
-        .map(|u| {
-            if is_bsv {
-                match current_unit {
-                    SendUnit::Sats => format!("{u} sats"),
-                    SendUnit::Bsv => format_bsv(u),
-                }
-            } else {
-                format!("{} {}", format_coin_units(coin, u as u128), coin.code())
-            }
+        .map(|u| match current_unit {
+            SendUnit::Fiat => fx_rates
+                .format_coin_fiat(coin, u, fiat_code)
+                .unwrap_or_else(|| format!("{} {}", format_coin_units(coin, u as u128), coin.code())),
+            SendUnit::Sats if is_bsv => format!("{u} sats"),
+            _ if is_bsv => format_bsv(u),
+            _ => format!("{} {}", format_coin_units(coin, u as u128), coin.code()),
         })
-        .unwrap_or_else(|| format!("0 {}", coin.code()));
+        .unwrap_or_else(|| {
+            if current_unit == SendUnit::Fiat {
+                format!("{}0.00", fiat_code.symbol())
+            } else {
+                format!("0 {}", coin.code())
+            }
+        });
 
     let eta_text = format!("{} · {}", coin_payment_eta(coin), coin.code());
 
@@ -313,6 +373,7 @@ pub fn SendPanel(
 
     {
         let svc_review = Arc::clone(&services);
+        let fx_review = fx_rates.clone();
         use_effect(move || {
             let trig = *dock_trigger.read();
             if trig.seq == ui_draft.peek().4 {
@@ -340,11 +401,7 @@ pub fn SendPanel(
                 "review" => {
                     let ctx = send_chart.peek_snapshot().context;
                     let cur_u = ui_draft.peek().1;
-                    let units_opt = if cur_coin == MarketCoin::Bsv {
-                        parse_amount_to_sats(&ctx.amount, cur_u)
-                    } else {
-                        parse_coin_decimal(cur_coin, &ctx.amount)
-                    };
+                    let units_opt = parse_amount_to_units(&ctx.amount, cur_coin, cur_u, fiat_code, &fx_review);
                     let Some(units) = units_opt else {
                         return;
                     };
@@ -395,11 +452,7 @@ pub fn SendPanel(
                 "confirm" => {
                     let ctx = send_chart.peek_snapshot().context;
                     let cur_u = ui_draft.peek().1;
-                    let units_opt = if cur_coin == MarketCoin::Bsv {
-                        parse_amount_to_sats(&ctx.amount, cur_u)
-                    } else {
-                        parse_coin_decimal(cur_coin, &ctx.amount)
-                    };
+                    let units_opt = parse_amount_to_units(&ctx.amount, cur_coin, cur_u, fiat_code, &fx_review);
                     let Some(units) = units_opt else {
                         send_chart.send(SendEvent::Fail {
                             error: "Invalid send amount.".into(),
@@ -523,7 +576,11 @@ pub fn SendPanel(
                         }
                         let next_coin = parse_send_coin_from_str(&next);
                         if next_coin != ui_draft.peek().0 {
-                            ui_draft.write().0 = next_coin;
+                            let mut w = ui_draft.write();
+                            w.0 = next_coin;
+                            if w.1 == SendUnit::Sats && next_coin != MarketCoin::Bsv {
+                                w.1 = SendUnit::Fiat;
+                            }
                             send_chart.send(SendEvent::Reset);
                         }
                     },
@@ -582,10 +639,10 @@ pub fn SendPanel(
                                 label { r#for: "send-amount", class: "send-amount-label", "Amount" }
                                 div { class: "send-amount-row",
                                     span { class: "send-amount-prefix", aria_hidden: true,
-                                        if is_bsv {
-                                            if current_unit == SendUnit::Bsv { "BSV" } else { "sats" }
-                                        } else {
-                                            "{coin.code()}"
+                                        match current_unit {
+                                            SendUnit::Fiat => fiat_code.symbol(),
+                                            SendUnit::Sats if is_bsv => "sats",
+                                            _ => coin.code(),
                                         }
                                     }
                                     input {
@@ -599,50 +656,86 @@ pub fn SendPanel(
                                         })),
                                     }
                                 }
-                                if is_bsv {
-                                    div { class: "send-currency-toggle", role: "group", aria_label: "Amount unit",
-                                        button {
-                                            r#type: "button",
-                                            class: "send-currency-opt",
-                                            "data-active": if current_unit == SendUnit::Bsv { Some("") } else { None },
-                                            aria_pressed: current_unit == SendUnit::Bsv,
-                                            onclick: move |_| {
-                                                if current_unit != SendUnit::Bsv {
-                                                    let cur_val = send_chart.peek_snapshot().context.amount;
-                                                    if let Some(s) = parse_amount_to_sats(&cur_val, current_unit) {
-                                                        send_chart.send(SendEvent::Edit(SendEdit {
-                                                            amount: Some(format_sats_for_unit(s, SendUnit::Bsv)),
-                                                            ..Default::default()
-                                                        }));
+                                {
+                                    let fx_to_fiat = fx_rates.clone();
+                                    let fx_to_coin = fx_rates.clone();
+                                    let fx_to_sats = fx_rates.clone();
+                                    rsx! {
+                                        div { class: "send-currency-toggle", role: "group", aria_label: "Amount currency",
+                                            button {
+                                                r#type: "button",
+                                                class: "send-currency-opt",
+                                                "data-active": if current_unit == SendUnit::Fiat { Some("") } else { None },
+                                                aria_pressed: current_unit == SendUnit::Fiat,
+                                                onclick: move |_| {
+                                                    if current_unit != SendUnit::Fiat {
+                                                        let cur_val = send_chart.peek_snapshot().context.amount;
+                                                        if let Some(u) = parse_amount_to_units(&cur_val, coin, current_unit, fiat_code, &fx_to_fiat) {
+                                                            if let Some(formatted) = format_units_for_unit(u, coin, SendUnit::Fiat, fiat_code, &fx_to_fiat) {
+                                                                send_chart.send(SendEvent::Edit(SendEdit {
+                                                                    amount: Some(formatted),
+                                                                    ..Default::default()
+                                                                }));
+                                                            }
+                                                        }
+                                                        ui_draft.write().1 = SendUnit::Fiat;
                                                     }
-                                                    ui_draft.write().1 = SendUnit::Bsv;
-                                                }
-                                            },
-                                            "BSV"
-                                        }
-                                        button {
-                                            r#type: "button",
-                                            class: "send-currency-opt",
-                                            "data-active": if current_unit == SendUnit::Sats { Some("") } else { None },
-                                            aria_pressed: current_unit == SendUnit::Sats,
-                                            onclick: move |_| {
-                                                if current_unit != SendUnit::Sats {
-                                                    let cur_val = send_chart.peek_snapshot().context.amount;
-                                                    if let Some(s) = parse_amount_to_sats(&cur_val, current_unit) {
-                                                        send_chart.send(SendEvent::Edit(SendEdit {
-                                                            amount: Some(format_sats_for_unit(s, SendUnit::Sats)),
-                                                            ..Default::default()
-                                                        }));
+                                                },
+                                                "{fiat_code.iso()}"
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "send-currency-opt",
+                                                "data-active": if current_unit == SendUnit::Bsv { Some("") } else { None },
+                                                aria_pressed: current_unit == SendUnit::Bsv,
+                                                onclick: move |_| {
+                                                    if current_unit != SendUnit::Bsv {
+                                                        let cur_val = send_chart.peek_snapshot().context.amount;
+                                                        if let Some(u) = parse_amount_to_units(&cur_val, coin, current_unit, fiat_code, &fx_to_coin) {
+                                                            if let Some(formatted) = format_units_for_unit(u, coin, SendUnit::Bsv, fiat_code, &fx_to_coin) {
+                                                                send_chart.send(SendEvent::Edit(SendEdit {
+                                                                    amount: Some(formatted),
+                                                                    ..Default::default()
+                                                                }));
+                                                            }
+                                                        }
+                                                        ui_draft.write().1 = SendUnit::Bsv;
                                                     }
-                                                    ui_draft.write().1 = SendUnit::Sats;
+                                                },
+                                                "{coin.code()}"
+                                            }
+                                            if is_bsv {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "send-currency-opt",
+                                                    "data-active": if current_unit == SendUnit::Sats { Some("") } else { None },
+                                                    aria_pressed: current_unit == SendUnit::Sats,
+                                                    onclick: move |_| {
+                                                        if current_unit != SendUnit::Sats {
+                                                            let cur_val = send_chart.peek_snapshot().context.amount;
+                                                            if let Some(u) = parse_amount_to_units(&cur_val, coin, current_unit, fiat_code, &fx_to_sats) {
+                                                                if let Some(formatted) = format_units_for_unit(u, coin, SendUnit::Sats, fiat_code, &fx_to_sats) {
+                                                                    send_chart.send(SendEvent::Edit(SendEdit {
+                                                                        amount: Some(formatted),
+                                                                        ..Default::default()
+                                                                    }));
+                                                                }
+                                                            }
+                                                            ui_draft.write().1 = SendUnit::Sats;
+                                                        }
+                                                    },
+                                                    "SATS"
                                                 }
-                                            },
-                                            "SATS"
+                                            }
                                         }
                                     }
                                 }
                                 div { class: "send-amount-note", aria_live: "polite",
-                                    if over_held {
+                                    if current_unit == SendUnit::Fiat && !fiat_rate_available {
+                                        span { class: "send-amount-warning",
+                                            "{fiat_code.iso()} rate unavailable — switch to {coin.code()} or refresh"
+                                        }
+                                    } else if over_held {
                                         span { class: "send-amount-warning",
                                             "More than this wallet can send"
                                         }
@@ -681,9 +774,15 @@ pub fn SendPanel(
                         recipient_label.clone()
                     };
                     let fee_summary = if is_bsv {
-                        format!("Est. fee {fee} sat · Total {total} sats")
+                        match fx_rates.format_sats(total, fiat_code) {
+                            Some(total_fiat) => format!("Est. fee {fee} sat · Total {total_fiat} ({})", format_bsv(total)),
+                            None => format!("Est. fee {fee} sat · Total {total} sats"),
+                        }
                     } else {
-                        format!("Est. fee {} {} · Total {} {}", format_coin_units(coin, fee as u128), coin.code(), format_coin_units(coin, total as u128), coin.code())
+                        match fx_rates.format_coin_fiat(coin, total, fiat_code) {
+                            Some(total_fiat) => format!("Est. fee {} {} · Total {total_fiat}", format_coin_units(coin, fee as u128), coin.code()),
+                            None => format!("Est. fee {} {} · Total {} {}", format_coin_units(coin, fee as u128), coin.code(), format_coin_units(coin, total as u128), coin.code()),
+                        }
                     };
 
                     rsx! {

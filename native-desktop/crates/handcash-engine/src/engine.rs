@@ -978,6 +978,20 @@ impl WalletEngine {
             .map_err(EngineError::Storage)
     }
 
+    /// List all UTXOs (including spent deploy outputs) in BNT/IPT baskets with locking scripts.
+    pub async fn list_all_bnt_basket_utxos(
+        &self,
+        account_id: &str,
+        generation: u64,
+    ) -> Result<Vec<(handcash_storage::UtxoRecord, Option<Vec<u8>>)>, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        self.scheduler
+            .run_read(move || store.list_all_bnt_basket_utxos())
+            .await
+            .map_err(EngineError::InvalidParam)?
+            .map_err(EngineError::Storage)
+    }
+
     /// Persist a transaction BEEF or raw tx blob in SQLite (used by BRC-100 `internalizeAction`).
     pub async fn upsert_tx_blob(
         &self,

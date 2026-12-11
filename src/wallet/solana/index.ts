@@ -1,6 +1,14 @@
 export { ed25519PublicKey, ed25519Sign, ed25519Verify, isOnEd25519Curve } from './ed25519'
 export { encodeBase58, decodeBase58, isSolanaAddress, assertSolanaAddress, solanaPublicKeyBytes } from './base58'
-export { SOLANA_KEY_PROTOCOL, SOLANA_KEY_ID, deriveSolanaSeed, solanaKeypairFromRoot, type SolanaKeypair } from './keys'
+export {
+  SOLANA_KEY_PROTOCOL,
+  SOLANA_KEY_ID,
+  deriveSolanaSeed,
+  solanaKeypairFromRoot,
+  deriveLegacyBrc42SolanaSeed,
+  legacyBrc42SolanaKeypairFromRoot,
+  type SolanaKeypair,
+} from './keys'
 export {
   SYSTEM_PROGRAM_ID,
   TOKEN_PROGRAM_ID,

@@ -13,7 +13,7 @@
 //!   (2013/2014 prior art) so `$handle` UTXO payments stay private and work offline
 //!   without address reuse or on-chain `OP_RETURN` bloat.
 
-use crate::encoding::{decode_hex, encode_hex, sha256};
+use crate::encoding::{decode_hex, encode_hex, hkdf_sha256_32, sha256};
 use crate::keys::{Bip32Node, KeyError, SecretKeyBytes, VaultMaster};
 use bip39::{Language, Mnemonic};
 use hmac::{Hmac, Mac};
@@ -516,6 +516,71 @@ pub fn derive_stealth_output_with_ephemeral(
     })
 }
 
+fn dh_stealth_tweak_scalar(
+    shared_compressed: &[u8; 33],
+    salt: &[u8],
+    info: &[u8],
+) -> Result<Scalar, KeyError> {
+    let mut attempt: u8 = 0;
+    loop {
+        let mut full_info = Vec::with_capacity(info.len() + 1);
+        full_info.extend_from_slice(info);
+        if attempt > 0 {
+            full_info.push(attempt);
+        }
+        let digest = Zeroizing::new(hkdf_sha256_32(
+            if salt.is_empty() { None } else { Some(salt) },
+            shared_compressed,
+            &full_info,
+        ));
+        let s = <Scalar as Reduce<U256>>::reduce(U256::from_be_slice(&*digest));
+        if !bool::from(s.is_zero()) {
+            return Ok(s);
+        }
+        attempt = attempt
+            .checked_add(1)
+            .ok_or_else(|| KeyError::CryptoFailed("DH stealth tweak reduced to zero".into()))?;
+    }
+}
+
+/// Derive a counterparty-bound stealth private key `(self_sk + HKDF(ECDH(self_sk, peer_pub))) mod n`
+/// using standard single-DH secp256k1 ECDH + RFC 5869 HKDF-SHA-256 (zero BRC-42).
+pub fn derive_dh_stealth_private_key(
+    self_sk: &SecretKeyBytes,
+    peer_pub_hex: &str,
+    salt: &[u8],
+    info: &[u8],
+) -> Result<SecretKeyBytes, KeyError> {
+    let peer_bytes = parse_compressed_hex(peer_pub_hex)?;
+    let peer_pt = parse_compressed_point(&peer_bytes)?;
+    let self_scalar = self_sk.scalar()?;
+    let shared = compress_point(&(peer_pt * self_scalar))?;
+    let tweak = dh_stealth_tweak_scalar(&shared, salt, info)?;
+    let child_scalar = self_scalar + tweak;
+    if bool::from(child_scalar.is_zero()) {
+        return Err(KeyError::CryptoFailed("derived zero DH stealth scalar".into()));
+    }
+    let mut priv_bytes = Zeroizing::new([0u8; 32]);
+    priv_bytes.copy_from_slice(&child_scalar.to_bytes());
+    SecretKeyBytes::from_bytes(*priv_bytes)
+}
+
+/// Derive a peer's matching stealth public key `peer_pub + HKDF(ECDH(self_sk, peer_pub)) * G`
+/// using standard single-DH secp256k1 ECDH + RFC 5869 HKDF-SHA-256 (zero BRC-42).
+pub fn derive_dh_stealth_public_key(
+    self_sk: &SecretKeyBytes,
+    peer_pub_hex: &str,
+    salt: &[u8],
+    info: &[u8],
+) -> Result<[u8; 33], KeyError> {
+    let peer_bytes = parse_compressed_hex(peer_pub_hex)?;
+    let peer_pt = parse_compressed_point(&peer_bytes)?;
+    let self_scalar = self_sk.scalar()?;
+    let shared = compress_point(&(peer_pt * self_scalar))?;
+    let tweak = dh_stealth_tweak_scalar(&shared, salt, info)?;
+    compress_point(&(peer_pt + ProjectivePoint::GENERATOR * tweak))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,5 +714,22 @@ mod tests {
         assert!(receiver
             .recover_private_key(&out1.ephemeral_pub, Some(&out2.one_time_pub))
             .is_err());
+    }
+
+    #[test]
+    fn dh_stealth_key_derivation_matches_between_maker_and_taker() {
+        let maker_sk = SecretKeyBytes::from_hex(&"55".repeat(32)).unwrap();
+        let taker_sk = SecretKeyBytes::from_hex(&"66".repeat(32)).unwrap();
+        let maker_pub = maker_sk.public_key_hex().unwrap();
+        let taker_pub = taker_sk.public_key_hex().unwrap();
+        let salt = b"0123456789abcdef0123456789abcdef";
+        let info = b"handcash-swap-settle-maker-v2";
+
+        let derived_sk = derive_dh_stealth_private_key(&maker_sk, &taker_pub, salt, info).unwrap();
+        let derived_pub = derive_dh_stealth_public_key(&taker_sk, &maker_pub, salt, info).unwrap();
+        assert_eq!(derived_sk.public_key_compressed().unwrap(), derived_pub);
+
+        let derived_pub_other_salt = derive_dh_stealth_public_key(&taker_sk, &maker_pub, b"other", info).unwrap();
+        assert_ne!(derived_pub, derived_pub_other_salt);
     }
 }

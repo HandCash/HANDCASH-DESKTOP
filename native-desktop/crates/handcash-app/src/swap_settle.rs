@@ -275,6 +275,7 @@ pub enum SettleMessage {
 // ---------------------------------------------------------------------------
 
 const SWAP_SETTLE_HKDF_INFO: &[u8] = b"handcash-swap-settle-key-v2";
+const SWAP_SETTLE_V2_MAKER_HKDF_INFO: &[u8] = b"handcash-swap-settle-maker-v2";
 const SWAP_SECRET_HKDF_INFO: &[u8] = b"handcash-swap-secret-v2";
 
 /// Derive this wallet's per-swap HTLC key using standard RFC 5869 HKDF-SHA-256 (zero BRC-42).
@@ -306,36 +307,39 @@ pub fn swap_settle_pub(root: &SecretKeyBytes, swap_id: &str) -> Result<String, S
         .map_err(|e| e.to_string())
 }
 
+/// Derive this wallet's per-swap claim/refund key (v2 maker uses standard single-DH
+/// secp256k1 ECDH + RFC 5869 HKDF-SHA-256 stealth, zero BRC-42).
 pub fn settle_key_of(
     root: &SecretKeyBytes,
     terms: &SwapTerms,
     role: SwapRole,
 ) -> Result<SecretKeyBytes, String> {
     if role == SwapRole::Maker && terms.v == 2 {
-        return KeyDeriver::new(root.clone())
-            .derive_private_key(
-                SWAP_SETTLE_PROTOCOL,
-                &terms.swap_id,
-                Counterparty::PublicKeyHex(terms.taker.clone()),
-            )
-            .map_err(|e| format!("v2 maker settle key derivation failed: {e}"));
+        return handcash_primitives::standard_hd::derive_dh_stealth_private_key(
+            root,
+            &terms.taker,
+            terms.swap_id.as_bytes(),
+            SWAP_SETTLE_V2_MAKER_HKDF_INFO,
+        )
+        .map_err(|e| format!("v2 maker settle key derivation failed: {e}"));
     }
     swap_settle_key(root, &terms.swap_id)
 }
 
+/// Derive the v2 maker's per-swap public key using standard single-DH secp256k1 ECDH
+/// + RFC 5869 HKDF-SHA-256 stealth (zero BRC-42).
 pub fn maker_settle_pub_for(
     taker_root: &SecretKeyBytes,
     swap_id: &str,
     maker_ik: &str,
 ) -> Result<String, String> {
-    let bytes = KeyDeriver::new(taker_root.clone())
-        .derive_public_key(
-            SWAP_SETTLE_PROTOCOL,
-            swap_id,
-            Counterparty::PublicKeyHex(maker_ik.to_string()),
-            false,
-        )
-        .map_err(|e| format!("maker settle pub derivation failed: {e}"))?;
+    let bytes = handcash_primitives::standard_hd::derive_dh_stealth_public_key(
+        taker_root,
+        maker_ik,
+        swap_id.as_bytes(),
+        SWAP_SETTLE_V2_MAKER_HKDF_INFO,
+    )
+    .map_err(|e| format!("maker settle pub derivation failed: {e}"))?;
     Ok(encode_hex(&bytes))
 }
 

@@ -31,6 +31,10 @@ vi.mock('../vaultAccountHolding', () => ({
   activeAccountSpendRefusal: () => null,
 }))
 
+vi.mock('../accountMove', () => ({
+  ensureHoldingFresh: async () => undefined,
+}))
+
 vi.mock('../paymentPolicy', () => ({
   assertOnlineForPayment: () => undefined,
 }))

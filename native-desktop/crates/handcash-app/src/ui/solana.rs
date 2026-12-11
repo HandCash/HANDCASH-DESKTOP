@@ -316,6 +316,7 @@ pub fn SolanaSendBody(
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
     let send_chart = use_aeon_machine::<SolanaSendMachine>();
+    let mut fiat_mode = use_signal(|| true);
 
     // Refresh Solana balances on mount when lab is on.
     {
@@ -348,15 +349,54 @@ pub fn SolanaSendBody(
     let cur_amount = send_ctx.amount.clone();
     let is_busy = send_state == SolanaSendState::Sending;
     let recipient_ok = is_solana_address(cur_recipient.trim());
-    let parsed_units = parse_units_decimal(&cur_amount, decimals);
+    let unit_fiat_rate: Option<f64> = if let Some(ref tok) = spl_token {
+        tok.usd_peg
+            .and_then(|peg| fx_rates.fiat_per_usd(fiat_code).map(|m| peg * m))
+            .filter(|r| r.is_finite() && *r > 0.0)
+    } else {
+        fx_rates.coin_fiat_rate(crate::machines::MarketCoin::Sol, fiat_code)
+    };
+    let use_fiat = *fiat_mode.read();
+    let parsed_units: Option<u64> = if use_fiat {
+        let cleaned = cur_amount
+            .trim()
+            .replace(',', ".")
+            .trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.')
+            .to_string();
+        let fiat_val = cleaned
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        match (fiat_val, unit_fiat_rate) {
+            (Some(f), Some(rate)) => {
+                let scale = 10f64.powi(decimals as i32);
+                let u = ((f / rate) * scale).round();
+                if u.is_finite() && u >= 1.0 && u <= u64::MAX as f64 {
+                    Some(u as u64)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    } else {
+        parse_units_decimal(&cur_amount, decimals)
+    };
     let can_send = !is_busy
         && recipient_ok
         && parsed_units.is_some_and(|u| u > 0 && u <= available_units);
 
-    let avail_display = if spl_token.is_some() {
+    let avail_coin = if spl_token.is_some() {
         format!("{} {ticker}", format_units(available_units as u128, decimals))
     } else {
         format!("{} SOL", format_lamports(available_units))
+    };
+    let avail_display = match unit_fiat_rate {
+        Some(rate) => {
+            let fiat_avail = (available_units as f64 / 10f64.powi(decimals as i32)) * rate;
+            format!("{} · {avail_coin}", format_fiat_value(fiat_avail, fiat_code))
+        }
+        None => avail_coin,
     };
     let fee_hint = if let Some(est) = send_ctx.spl_fee.clone() {
         if est.needs_ata_creation {
@@ -371,14 +411,18 @@ pub fn SolanaSendBody(
         format!("Plus ~{} SOL network fee. Can't be undone.", format_lamports(SOL_BASE_FEE_LAMPORTS))
     };
 
-    let fiat_preview = parsed_units.and_then(|u| {
-        if let Some(ref tok) = spl_token {
-            tok.usd_peg.map(|peg| {
-                let usd = (u as f64 / 10f64.powi(decimals as i32)) * peg;
-                format_fiat_value(usd, fiat_code)
+    let secondary_preview = parsed_units.and_then(|u| {
+        if use_fiat {
+            Some(if spl_token.is_some() {
+                format!("{} {ticker}", format_units(u as u128, decimals))
+            } else {
+                format!("{} SOL", format_lamports(u))
             })
         } else {
-            fx_rates.format_coin_fiat(crate::machines::MarketCoin::Sol, u, fiat_code)
+            unit_fiat_rate.map(|rate| {
+                let fiat_val = (u as f64 / 10f64.powi(decimals as i32)) * rate;
+                format_fiat_value(fiat_val, fiat_code)
+            })
         }
     });
 
@@ -437,13 +481,65 @@ pub fn SolanaSendBody(
             }
 
             div { class: "field",
-                div { style: "display:flex;justify-content:space-between;align-items:center;",
-                    label { "Amount ({ticker})" }
+                div { style: "display:flex;justify-content:space-between;align-items:center;gap:8px;",
+                    label {
+                        if use_fiat {
+                            "Amount ({fiat_code.iso()})"
+                        } else {
+                            "Amount ({ticker})"
+                        }
+                    }
+                    div { class: "send-currency-toggle", role: "group", aria_label: "Amount currency",
+                        button {
+                            r#type: "button",
+                            class: "send-currency-opt",
+                            "data-active": if use_fiat { Some("") } else { None },
+                            aria_pressed: use_fiat,
+                            onclick: move |_| {
+                                if !*fiat_mode.peek() {
+                                    if let (Some(u), Some(rate)) = (parsed_units, unit_fiat_rate) {
+                                        let val = (u as f64 / 10f64.powi(decimals as i32)) * rate;
+                                        let s = format!("{val:.2}");
+                                        let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+                                        send_chart.send(SolanaSendEvent::EditAmount(s));
+                                    }
+                                    fiat_mode.set(true);
+                                }
+                            },
+                            "{fiat_code.iso()}"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "send-currency-opt",
+                            "data-active": if !use_fiat { Some("") } else { None },
+                            aria_pressed: !use_fiat,
+                            onclick: move |_| {
+                                if *fiat_mode.peek() {
+                                    if let Some(u) = parsed_units {
+                                        send_chart.send(SolanaSendEvent::EditAmount(
+                                            format_units(u as u128, decimals),
+                                        ));
+                                    }
+                                    fiat_mode.set(false);
+                                }
+                            },
+                            "{ticker}"
+                        }
+                    }
                     button {
                         r#type: "button",
                         class: "link-btn",
                         disabled: is_busy || max_units == 0,
                         onclick: move |_| {
+                            if *fiat_mode.peek() {
+                                if let Some(rate) = unit_fiat_rate {
+                                    let val = (max_units as f64 / 10f64.powi(decimals as i32)) * rate;
+                                    let s = format!("{val:.2}");
+                                    let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+                                    send_chart.send(SolanaSendEvent::EditAmount(s));
+                                    return;
+                                }
+                            }
                             send_chart.send(SolanaSendEvent::EditAmount(
                                 format_units(max_units as u128, decimals),
                             ));
@@ -454,12 +550,14 @@ pub fn SolanaSendBody(
                 input {
                     r#type: "text",
                     value: "{cur_amount}",
-                    placeholder: "0.0",
+                    placeholder: if use_fiat { "0.00" } else { "0.0" },
                     disabled: is_busy,
                     oninput: move |e| send_chart.send(SolanaSendEvent::EditAmount(e.value())),
                 }
-                if let Some(fiat) = fiat_preview {
-                    p { class: "field-hint", "≈ {fiat}" }
+                if use_fiat && unit_fiat_rate.is_none() {
+                    p { class: "field-error", "{fiat_code.iso()} rate unavailable — switch to {ticker}" }
+                } else if let Some(sec) = secondary_preview {
+                    p { class: "field-hint", "≈ {sec}" }
                 }
             }
 
@@ -476,7 +574,7 @@ pub fn SolanaSendBody(
                     disabled: !can_send,
                     onclick: move |_| {
                         let snap_ctx = send_chart.peek_snapshot().context;
-                        let Some(units) = parse_units_decimal(&snap_ctx.amount, decimals) else {
+                        let Some(units) = parsed_units else {
                             return;
                         };
                         let to = snap_ctx.recipient.trim().to_string();

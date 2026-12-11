@@ -24,10 +24,14 @@ function storageKey(): string {
   return accountLocalKey(storageRegistry.privateNotes.key)
 }
 
-function accountWallet(): ProtoWallet {
+function accountRootHex(): string {
   const active = getActiveWallet()
   if (!active) throw new Error('No account is open')
-  return new ProtoWallet(PrivateKey.fromHex(active.rootKeyHex))
+  return active.rootKeyHex
+}
+
+function legacyAccountWallet(rootKeyHex: string): ProtoWallet {
+  return new ProtoWallet(PrivateKey.fromHex(rootKeyHex))
 }
 
 function isSealedNote(n: unknown): n is SealedNote {
@@ -64,15 +68,24 @@ function write(key: string, notes: SealedNote[]): void {
 /** Every note of the open account, newest first. A note this account can't open is counted, never dropped. */
 export async function openNotes(): Promise<OpenedNotes> {
   const key = storageKey()
-  const wallet = accountWallet()
+  const rootHex = accountRootHex()
+  let legacyWallet: ProtoWallet | null = null
   const notes: Note[] = []
   let unreadable = 0
   for (const n of read(key)) {
+    const sealedBytes = Uint8Array.from(Utils.toArray(n.sealed, 'base64'))
     try {
-      const body = await openNote(await noteKey(wallet, n.id), n.id, n.savedAt, Uint8Array.from(Utils.toArray(n.sealed, 'base64')))
+      const body = await openNote(await noteKey(rootHex, n.id), n.id, n.savedAt, sealedBytes)
       notes.push({ id: n.id, body, savedAt: n.savedAt })
     } catch {
-      unreadable += 1
+      // Read-only fallback for legacy beta notes sealed before HKDF v2.
+      try {
+        legacyWallet ??= legacyAccountWallet(rootHex)
+        const body = await openNote(await noteKey(legacyWallet, n.id), n.id, n.savedAt, sealedBytes)
+        notes.push({ id: n.id, body, savedAt: n.savedAt })
+      } catch {
+        unreadable += 1
+      }
     }
   }
   if (unreadable > 0) console.warn(`[notes] ${unreadable} could not be opened`)
@@ -88,7 +101,7 @@ export async function saveNote(id: string | null, body: string): Promise<Note | 
   }
   const noteId = id ?? newNoteId()
   const savedAt = Date.now()
-  const sealed = await sealNote(await noteKey(accountWallet(), noteId), noteId, savedAt, body)
+  const sealed = await sealNote(await noteKey(accountRootHex(), noteId), noteId, savedAt, body)
   const next: SealedNote = { id: noteId, savedAt, sealed: Utils.toBase64(Array.from(sealed)) }
   write(key, [next, ...read(key).filter((n) => n.id !== noteId)])
   return { id: noteId, body, savedAt }

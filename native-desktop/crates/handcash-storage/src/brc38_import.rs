@@ -108,6 +108,44 @@ pub fn extract_output_derivation_json(row: &Value) -> Option<String> {
     }
 }
 
+fn merge_output_tags_into_derivation_json(base: Option<String>, tags: &[String]) -> Option<String> {
+    if tags.is_empty() {
+        return base;
+    }
+    let tag_values: Vec<Value> = tags.iter().map(|t| Value::String(t.clone())).collect();
+    match base {
+        Some(raw) => {
+            if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&raw) {
+                let merged = match map.get_mut("tags").and_then(Value::as_array_mut) {
+                    Some(existing) => {
+                        for t in tags {
+                            if !existing.iter().any(|v| v.as_str() == Some(t.as_str())) {
+                                existing.push(Value::String(t.clone()));
+                            }
+                        }
+                        true
+                    }
+                    None => false,
+                };
+                if !merged {
+                    map.insert("tags".into(), Value::Array(tag_values));
+                }
+                Some(Value::Object(map).to_string())
+            } else {
+                let mut map = serde_json::Map::new();
+                map.insert("customInstructions".into(), Value::String(raw));
+                map.insert("tags".into(), Value::Array(tag_values));
+                Some(Value::Object(map).to_string())
+            }
+        }
+        None => {
+            let mut map = serde_json::Map::new();
+            map.insert("tags".into(), Value::Array(tag_values));
+            Some(Value::Object(map).to_string())
+        }
+    }
+}
+
 struct ProvenMeta {
     height: Option<i64>,
     merkle_root: Option<String>,
@@ -144,6 +182,50 @@ pub fn import_brc38_json(
                     row.get("name").and_then(|v| v.as_str()),
                 ) {
                     baskets.insert(id, name.to_string());
+                }
+            }
+        }
+
+        // 1b. OutputTag ID -> tag string & outputId -> Vec<tag> (preserves BNT/IPT metadata tags).
+        let mut output_tags: HashMap<i64, String> = HashMap::new();
+        if let Some(rows) = tables.get("outputTags").and_then(|v| v.as_array()) {
+            for row in rows {
+                let deleted = row.get("isDeleted").and_then(|v| v.as_bool()).unwrap_or(false)
+                    || row.get("isDeleted").and_then(|v| v.as_i64()) == Some(1);
+                if deleted {
+                    continue;
+                }
+                if let (Some(id), Some(tag)) = (
+                    row.get("outputTagId").and_then(|v| v.as_i64()),
+                    row.get("tag").and_then(|v| v.as_str()),
+                ) {
+                    let t = tag.trim();
+                    if !t.is_empty() {
+                        output_tags.insert(id, t.to_string());
+                    }
+                }
+            }
+        }
+        let mut tags_by_output_id: HashMap<i64, Vec<String>> = HashMap::new();
+        for map_key in ["outputTagMap", "outputTagsMap"] {
+            if let Some(rows) = tables.get(map_key).and_then(|v| v.as_array()) {
+                for row in rows {
+                    let deleted = row.get("isDeleted").and_then(|v| v.as_bool()).unwrap_or(false)
+                        || row.get("isDeleted").and_then(|v| v.as_i64()) == Some(1);
+                    if deleted {
+                        continue;
+                    }
+                    if let (Some(out_id), Some(tag_id)) = (
+                        row.get("outputId").and_then(|v| v.as_i64()),
+                        row.get("outputTagId").and_then(|v| v.as_i64()),
+                    ) {
+                        if let Some(tag) = output_tags.get(&tag_id) {
+                            let list = tags_by_output_id.entry(out_id).or_default();
+                            if !list.iter().any(|existing| existing == tag) {
+                                list.push(tag.clone());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -433,8 +515,15 @@ pub fn import_brc38_json(
                     h
                 });
 
-                let derivation_json = extract_output_derivation_json(row);
                 let output_id = row.get("outputId").and_then(|v| v.as_i64()).unwrap_or(idx as i64);
+                let row_tags = tags_by_output_id
+                    .get(&output_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let derivation_json = merge_output_tags_into_derivation_json(
+                    extract_output_derivation_json(row),
+                    row_tags,
+                );
 
                 tx.execute(
                     "INSERT INTO utxos (
@@ -664,6 +753,66 @@ mod tests {
         assert_eq!(dj["derivationPrefix"].as_str(), Some("cHJl"));
         assert_eq!(dj["derivationSuffix"].as_str(), Some("c3Vm"));
         assert_eq!(dj["senderIdentityKey"].as_str(), Some("02".repeat(33).as_str()));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn imports_brc38_output_tags_into_derivation_json_for_bnt_nfts_and_tokens() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hc-brc38-bnt-tags-{nanos}.sqlite3"));
+        let store = AccountStore::open(&path, 2).unwrap();
+
+        let txid = "dd".repeat(32);
+        let asset_id = "ab".repeat(20);
+        let doc = serde_json::json!({
+            "brc": 38,
+            "tables": {
+                "outputBaskets": [{ "basketId": 7, "name": "bntnft" }],
+                "outputTags": [
+                    { "outputTagId": 1, "tag": "bnt", "isDeleted": false },
+                    { "outputTagId": 2, "tag": format!("bntnft:{asset_id}"), "isDeleted": false },
+                    { "outputTagId": 3, "tag": "name:Dragon Sword", "isDeleted": false }
+                ],
+                "outputTagMap": [
+                    { "outputId": 77, "outputTagId": 1, "isDeleted": false },
+                    { "outputId": 77, "outputTagId": 2, "isDeleted": false },
+                    { "outputId": 77, "outputTagId": 3, "isDeleted": false }
+                ],
+                "transactions": [
+                    { "transactionId": 1, "txid": txid, "status": "completed", "isOutgoing": false, "satoshis": 1, "description": "BNT NFT" }
+                ],
+                "outputs": [
+                    {
+                        "outputId": 77,
+                        "transactionId": 1,
+                        "vout": 0,
+                        "satoshis": 1,
+                        "basketId": 7,
+                        "spendable": true,
+                        "change": false,
+                        "customInstructions": "{\"kind\":\"item\"}"
+                    }
+                ]
+            }
+        });
+
+        import_brc38_json(&store, &doc.to_string(), 3_000).unwrap();
+        let rows = store.list_all_bnt_basket_utxos().unwrap();
+        assert_eq!(rows.len(), 1);
+        let dj: Value = serde_json::from_str(rows[0].0.derivation_json.as_deref().unwrap()).unwrap();
+        let tags: Vec<&str> = dj["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(tags.contains(&"bnt"));
+        assert!(tags.contains(&format!("bntnft:{asset_id}").as_str()));
+        assert!(tags.contains(&"name:Dragon Sword"));
 
         let _ = std::fs::remove_file(&path);
     }

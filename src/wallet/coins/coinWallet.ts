@@ -1,5 +1,12 @@
 import { errorText } from '../errorText'
 import { CoinPrivateKey as PrivateKey, coinPublicKey, deriveCoinPrivateKey, deriveCoinPublicKey, type KeyMaterial } from '../primitives/coinCrypto'
+import {
+  deriveStandardSecp256k1KeyFromAccountRoot,
+  deriveStealthKeysFromAccountRoot,
+  recoverStealthPrivateKey,
+  stealthMetaAddressOf,
+  type StealthMetaAddress,
+} from '../primitives/standardHd'
 import { createActor } from 'xstate'
 import { coinMachine } from '../../machines/coinMachine'
 import { accountLocalKey } from '../accountLocalKeys'
@@ -117,7 +124,7 @@ export type Coin = {
   reference?: string
 }
 
-export type CoinSender = { sender: string; keyId: string }
+export type CoinSender = { sender: string; keyId: string; ephemeralPub?: string }
 
 /** The notice a payment to an identity owes its recipient (BRC-213 §7). Delivery never gates the payment. */
 export type CoinNotice = {
@@ -232,7 +239,7 @@ const MAX_INPUTS = 50
 const outputBytes = (script: Uint8Array) => 9 + script.length
 /** The box a payment to an identity is announced in (BRC-213 §7). */
 export const COIN_PAYMENT_BOX = 'coin-payment'
-export type CoinPaymentNotice = { v: 1; t: 'coin-payment'; chain: CoinChainId; txid: string; vout: number; keyId: string; reference?: string }
+export type CoinPaymentNotice = { v: 1; t: 'coin-payment'; chain: CoinChainId; txid: string; vout: number; keyId: string; reference?: string; ephemeralPub?: string }
 const NOTICE_RETRY_MS = [30_000, 2 * 60_000, 10 * 60_000, 60 * 60_000]
 const KEY_ID = /^[0-9a-f]{32}$/
 const IDENTITY_KEY = /^0[23][0-9a-f]{64}$/
@@ -311,7 +318,13 @@ export function createCoinWallet(binding: CoinBinding) {
     throw new CoinRefusalError(chain, reason, message)
   }
 
-  const coinKey = (root: KeyMaterial): PrivateKey => deriveCoinPrivateKey(root, binding.keyProtocol, binding.keyId)
+  /** Standard pre-2016 BIP-84 (BTC/LTC) or BIP-44 (BCH/DOGE) key, wire-identical to Rust multicoin.rs. */
+  const coinKey = (root: KeyMaterial): PrivateKey => deriveStandardSecp256k1KeyFromAccountRoot(root, chain, 0, 0)
+  /** Read-only legacy BRC-42 key for sweeping pre-migration beta funds. */
+  const legacyCoinKey = (root: KeyMaterial): PrivateKey => deriveCoinPrivateKey(root, binding.keyProtocol, binding.keyId)
+  /** Public 2013/2014 Ephemeral Stealth meta-address for private offline receives. */
+  const stealthMetaAddress = (root: KeyMaterial): StealthMetaAddress =>
+    stealthMetaAddressOf(deriveStealthKeysFromAccountRoot(root, chain))
 
   // ── State ────────────────────────────────────────────────────────────────
 
@@ -369,9 +382,18 @@ export function createCoinWallet(binding: CoinBinding) {
     return keyed(coinKey(PrivateKey.fromHex(active.rootKeyHex)))
   }
 
-  /** The key a payment from `paidBy.sender` was locked to: the BRC-42 child the sender derived for this identity. */
+  /**
+   * The key an incoming identity payment was locked to: prefers 2013/2014 Ephemeral
+   * Stealth when `paidBy.ephemeralPub` is present (zero BRC-42, wire-identical to Rust),
+   * with read-only legacy BRC-42 fallback for pre-migration notices.
+   */
   function paidKeyOf(active: ActiveWallet, paidBy: CoinSender): CoinKey {
-    return keyed(deriveCoinPrivateKey(PrivateKey.fromHex(active.rootKeyHex), binding.paymentProtocol, paidBy.keyId, paidBy.sender))
+    const root = PrivateKey.fromHex(active.rootKeyHex)
+    if (paidBy.ephemeralPub) {
+      const kp = deriveStealthKeysFromAccountRoot(root, chain)
+      return keyed(recoverStealthPrivateKey(kp, paidBy.ephemeralPub))
+    }
+    return keyed(deriveCoinPrivateKey(root, binding.paymentProtocol, paidBy.keyId, paidBy.sender))
   }
 
   const coinKeyOf = (active: ActiveWallet, coin: Coin): CoinKey => (coin.paidBy ? paidKeyOf(active, coin.paidBy) : keyOf(active))
@@ -1068,10 +1090,12 @@ export function createCoinWallet(binding: CoinBinding) {
       ) {
         return 'refused'
       }
+      const ephemeralPub = typeof notice.ephemeralPub === 'string' ? notice.ephemeralPub.trim().toLowerCase() : undefined
+      if (ephemeralPub !== undefined && !IDENTITY_KEY.test(ephemeralPub)) return 'refused'
       migrate()
       const key = outpointKey(notice.txid, notice.vout)
       if (readState().coins[key]) return 'recorded'
-      const paidBy: CoinSender = { sender: from, keyId: notice.keyId }
+      const paidBy: CoinSender = { sender: from, keyId: notice.keyId, ...(ephemeralPub ? { ephemeralPub } : {}) }
       const chart = createActor(coinMachine).start()
       chart.send({ type: 'RECEIVE' })
       try {
@@ -1293,6 +1317,8 @@ export function createCoinWallet(binding: CoinBinding) {
   return {
     binding,
     coinKey,
+    legacyCoinKey,
+    stealthMetaAddress,
     activityItem,
     store,
     ensureMigrated: migrate,

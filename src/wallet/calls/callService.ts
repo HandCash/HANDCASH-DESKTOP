@@ -6,7 +6,6 @@
  */
 
 import { sleep } from '../timing'
-import { PrivateKey, ProtoWallet } from '@bsv/sdk'
 import { hasDirectSession, tryDirectDeliver } from '../directSession/session'
 import { isSenderBlocked } from '../blockedSenders'
 import { getFriendByIdentityKey } from '../friends'
@@ -35,7 +34,7 @@ function mayRing(peer: string): boolean {
 function mediaSecret(peer: string, callId: string): Promise<Uint8Array> {
   const wallet = getActiveWallet()
   if (!wallet) return Promise.reject(new Error('No account is open'))
-  return callSecret(new ProtoWallet(PrivateKey.fromHex(wallet.rootKeyHex)), peer, callId)
+  return callSecret(wallet.rootKeyHex, peer, callId)
 }
 
 async function connect(peer: string): Promise<boolean> {

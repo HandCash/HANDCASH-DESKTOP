@@ -31,8 +31,12 @@ function account(): { identityKey: string; rootKeyHex: string } {
   return wallet
 }
 
-/** This recording's key; the account key is used here and dropped. */
+/** This recording's key (RFC 5869 HKDF-SHA-256, zero BRC-2); the account key is used here and dropped. */
 export function callRecordingKey(id: string): Promise<CryptoKey> {
+  return recordingKey(account().rootKeyHex, id)
+}
+
+function legacyCallRecordingKey(id: string): Promise<CryptoKey> {
   return recordingKey(new ProtoWallet(PrivateKey.fromHex(account().rootKeyHex)), id)
 }
 
@@ -56,15 +60,25 @@ export async function openCallRecording(id: string): Promise<OpenedRecording | n
   const { identityKey } = account()
   const read = await b.readCallRecording(identityKey, id)
   if (read.parts.length === 0) return null
-  const key = await callRecordingKey(id)
-  const meta = read.meta ? await openMeta(key, id, read.meta) : null
-  const plain: Uint8Array[] = []
-  for (const [at, part] of read.parts.entries()) {
-    try {
-      plain.push(await openPart(key, id, at, part))
-    } catch {
-      break
+  let key = await callRecordingKey(id)
+  let meta = read.meta ? await openMeta(key, id, read.meta) : null
+  const decryptParts = async (k: CryptoKey): Promise<Uint8Array[]> => {
+    const out: Uint8Array[] = []
+    for (const [at, part] of read.parts.entries()) {
+      try {
+        out.push(await openPart(k, id, at, part))
+      } catch {
+        break
+      }
     }
+    return out
+  }
+  let plain = await decryptParts(key)
+  if (plain.length === 0) {
+    // Read-only fallback for legacy beta recordings sealed before HKDF v2.
+    key = await legacyCallRecordingKey(id)
+    meta = read.meta ? await openMeta(key, id, read.meta) : null
+    plain = await decryptParts(key)
   }
   if (plain.length === 0) return null
   return {

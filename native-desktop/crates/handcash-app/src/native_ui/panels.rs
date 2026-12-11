@@ -477,6 +477,13 @@ pub fn project_collectable_detail(
                     s_id,
                     TreeAction::OpenChild(NavChild::SendCollectable(it.outpoint.clone())),
                 );
+                let m_id = b
+                    .button(row)
+                    .class("btn btn-ghost")
+                    .clickable()
+                    .text("Open in Market")
+                    .finish();
+                actions.on_click(m_id, TreeAction::OpenInMarket);
                 let b_id = b
                     .button(row)
                     .class("btn btn-ghost")

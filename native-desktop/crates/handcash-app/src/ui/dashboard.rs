@@ -18,7 +18,10 @@ use crate::state::{
 };
 use crate::theme::AppearancePreference;
 use crate::ui::chrome::{DockSpec, DockTrigger, WalletActionBarFooter, WalletActionBarNav};
-use crate::ui::{activity, apps, chrome, collectables, friends, panels, permissions, primitives, send, side};
+use crate::ui::{
+    activity, apps, chrome, collectables, collectables_extra, friends, panels, permissions,
+    primitives, send, side,
+};
 use aeon_dioxus::{use_aeon_machine, AeonMachineHandle};
 use aeon_ui::button;
 use dioxus::prelude::*;
@@ -868,6 +871,15 @@ pub fn Dashboard(
                                                     nav_child,
                                                     dock_spec,
                                                     dock_trigger,
+                                                    toast,
+                                                }
+                                            },
+                                            NavChild::BntAssetDetails(asset_id) => rsx! {
+                                                collectables_extra::BntAssetDetailsPanel {
+                                                    asset_id,
+                                                    chain: display_profile.chain.clone(),
+                                                    snap: display_snap.clone(),
+                                                    nav_child,
                                                     toast,
                                                 }
                                             },

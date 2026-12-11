@@ -7,6 +7,7 @@
  * engine — Arc is EVM, not Electrum/burial.
  */
 import { CoinPrivateKey as PrivateKey, deriveCoinPrivateKey, type KeyMaterial } from '../primitives/coinCrypto'
+import { deriveStandardSecp256k1KeyFromAccountRoot } from '../primitives/standardHd'
 import { storageRegistry } from '../../storage/registry'
 import { accountLocalKey } from '../accountLocalKeys'
 import { recordAppActivity, WALLET_ACTIVITY_ORIGIN } from '../appActivity'
@@ -111,7 +112,13 @@ function rpc(): ArcRpc {
   return rpcOverride ?? createArcRpc(network)
 }
 
-export function arcUsdCoinKey(root: KeyMaterial): PrivateKey {
+/** Standard BIP-44 EVM key (m/44'/60'/0'/0/index), wire-identical to Rust multicoin.rs. */
+export function arcUsdCoinKey(root: KeyMaterial, index = 0): PrivateKey {
+  return deriveStandardSecp256k1KeyFromAccountRoot(root, 'arc-usd', 0, index)
+}
+
+/** Read-only legacy BRC-42 Arc USDC key for sweeping pre-migration funds. */
+export function legacyBrc42ArcUsdCoinKey(root: KeyMaterial): PrivateKey {
   return deriveCoinPrivateKey(root, ARC_USD_KEY_PROTOCOL, ARC_USD_KEY_ID)
 }
 
@@ -293,6 +300,7 @@ export const arcUsdWallet = {
   decimals: ARC_USD_DECIMALS,
   paymentEta: ARC_USD_PAYMENT_ETA,
   coinKey: arcUsdCoinKey,
+  legacyCoinKey: legacyBrc42ArcUsdCoinKey,
   getAddress,
   addressForApp,
   readBalance,

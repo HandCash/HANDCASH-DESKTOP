@@ -49,4 +49,14 @@ describe('media keys between two identities', () => {
     const other = await callSecret(alice.wallet, (await person()).key, CALL)
     expect(await safetyCode(other, CALL, ['aa:01', 'bb:02'])).not.toBe(onAlice)
   })
+
+  it('derives symmetric v2 call secret directly from rootKeyHex without BRC-2', async () => {
+    const alicePriv = PrivateKey.fromRandom()
+    const bobPriv = PrivateKey.fromRandom()
+    const a = await callSecret(alicePriv.toHex(), bobPriv.toPublicKey().toString(), CALL)
+    const b = await callSecret(bobPriv.toHex(), alicePriv.toPublicKey().toString(), CALL)
+    expect(a).toHaveLength(32)
+    expect(b).toEqual(a)
+    expect(await callSecret(alicePriv.toHex(), bobPriv.toPublicKey().toString(), CALL, 1)).not.toEqual(a)
+  })
 })

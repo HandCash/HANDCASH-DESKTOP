@@ -1894,22 +1894,14 @@ pub(crate) fn dispatch_brc100_request(
                         }
                     }
                 } else {
-                    // Subject-generated field key when no pre-encrypted certifier keyring was stored.
-                    match deriver.create_hmac(
-                        (2, "certificate field encryption"),
-                        &key_id,
-                        Counterparty::parse(Some("self"), false),
-                        field.as_bytes(),
-                    ) {
-                        Ok(k) => k.to_vec(),
-                        Err(e) => {
-                            return err_reply(
-                                400,
-                                "KEYRING_ERROR",
-                                &format!("Failed to derive field key '{field}': {e}"),
-                            );
-                        }
-                    }
+                    // Subject-generated field key when no pre-encrypted certifier keyring was stored:
+                    // standard RFC 5869 HKDF-SHA-256 (zero BRC-2 `V2C * P2S`).
+                    handcash_primitives::encoding::hkdf_sha256_32(
+                        Some(key_id.as_bytes()),
+                        deriver.root_key().as_bytes(),
+                        b"handcash-cert-field-key-v2",
+                    )
+                    .to_vec()
                 };
                 match deriver.encrypt(
                     (2, "certificate field encryption"),
@@ -3685,6 +3677,7 @@ pub fn set_pending_permission(modal: Option<PendingPermissionModal>) {
 }
 
 fn build_prompt_view(
+    services: &AppServices,
     id: u64,
     origin: &str,
     method: &str,
@@ -3901,10 +3894,13 @@ fn build_prompt_view(
         0
     };
     let display_sats = if market_price_sats > 0 { market_price_sats } else { total_sats };
-    let amount_primary = if display_sats > 0 {
-        Some(format!("{display_sats} sats"))
+    let (amount_primary, amount_secondary) = if display_sats > 0 {
+        let fx = services.current_fx_rates();
+        let fiat = services.load_fiat_currency();
+        let (pri, sec) = fx.format_fiat_or_sats_primary(display_sats, fiat);
+        (Some(pri), sec)
     } else {
-        None
+        (None, None)
     };
     let (item_outpoint, item_name, item_image_url, preview_kind) = if method == "createMarketListingAdvert" || method == "createCancelMarketListingAdvert" {
         let op = body
@@ -3944,7 +3940,7 @@ fn build_prompt_view(
         details,
         grant_duration: "session".into(),
         amount_primary,
-        amount_secondary: None,
+        amount_secondary,
         amount_label: None,
         amount_note: None,
         item_outpoint,
@@ -3996,7 +3992,7 @@ pub(crate) fn request_consent_bounded(
                     (queued.id, false)
                 } else {
                     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-                    let view = build_prompt_view(id, origin, method, body, false);
+                    let view = build_prompt_view(services, id, origin, method, body, false);
                     state.queue.push_back(QueuedPrompt {
                         id,
                         origin_host,
@@ -4009,7 +4005,7 @@ pub(crate) fn request_consent_bounded(
                 }
             } else {
                 let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-                let view = build_prompt_view(id, origin, method, body, false);
+                let view = build_prompt_view(services, id, origin, method, body, false);
                 state.queue.push_back(QueuedPrompt {
                     id,
                     origin_host,
@@ -4023,7 +4019,7 @@ pub(crate) fn request_consent_bounded(
         } else {
             let was_idle = state.current.is_none();
             let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let view = build_prompt_view(id, origin, method, body, true);
+            let view = build_prompt_view(services, id, origin, method, body, true);
             state.queue.push_back(QueuedPrompt {
                 id,
                 origin_host,

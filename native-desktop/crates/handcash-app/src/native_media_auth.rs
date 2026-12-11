@@ -638,6 +638,80 @@ pub fn copy_png_bytes_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Legacy Google Recovery Record Preservation (1:1 port of src/wallet/legacyGoogleRecovery.ts)
+// ---------------------------------------------------------------------------
+
+pub const LEGACY_GOOGLE_RECOVERY_KEY: &str = "handcash.brc250.emailRecovery.v1";
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "derivation")]
+pub enum LegacyGoogleMaster {
+    #[serde(rename = "brc-42")]
+    Brc42,
+    #[serde(rename = "brc-157")]
+    Brc157 {
+        #[serde(rename = "entropyLength")]
+        entropy_length: u32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyGoogleEnrollment {
+    pub v: u32,
+    pub host: String,
+    pub email: String,
+    pub authority_key: String,
+    pub attester_key: String,
+    pub master: LegacyGoogleMaster,
+    pub mailbox_confirmed: bool,
+    pub enrolled_at: u64,
+}
+
+fn legacy_google_storage_key(vault_id: Option<&str>) -> String {
+    match vault_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(vid) => format!("{LEGACY_GOOGLE_RECOVERY_KEY}:{vid}"),
+        None => LEGACY_GOOGLE_RECOVERY_KEY.to_string(),
+    }
+}
+
+/// Read a saved retired BRC-250 Google recovery enrollment record safely (v == 1 only).
+pub fn get_legacy_google_enrollment(
+    durable: &handcash_shell::durable::DurableStore,
+    vault_id: Option<&str>,
+) -> Option<LegacyGoogleEnrollment> {
+    let scoped = legacy_google_storage_key(vault_id);
+    let raw = durable
+        .get(&scoped)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if scoped != LEGACY_GOOGLE_RECOVERY_KEY {
+                durable.get(LEGACY_GOOGLE_RECOVERY_KEY).filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            }
+        })?;
+    let parsed: LegacyGoogleEnrollment = serde_json::from_str(&raw).ok()?;
+    (parsed.v == 1).then_some(parsed)
+}
+
+/// Persist or clear a saved retired BRC-250 Google recovery enrollment record.
+pub fn set_legacy_google_enrollment(
+    durable: &handcash_shell::durable::DurableStore,
+    vault_id: Option<&str>,
+    enrollment: Option<&LegacyGoogleEnrollment>,
+) -> bool {
+    let key = legacy_google_storage_key(vault_id);
+    match enrollment {
+        Some(rec) => match serde_json::to_string(rec) {
+            Ok(json) => durable.set(&key, &json, false),
+            Err(_) => false,
+        },
+        None => durable.set(&key, "", false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -722,5 +796,33 @@ mod tests {
         let _ = stream2.read_to_string(&mut resp2);
         assert!(resp2.contains("400 Bad Request"));
         assert!(handle2.wait_for_callback(Duration::from_secs(2)).is_err());
+    }
+
+    #[test]
+    fn legacy_google_enrollment_reads_v1_and_rejects_corrupt_or_unknown_versions() {
+        let dir = std::env::temp_dir().join(format!("hc-legacy-google-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let durable = handcash_shell::durable::DurableStore::open(dir.clone()).unwrap();
+        let saved = LegacyGoogleEnrollment {
+            v: 1,
+            host: "https://brc250-google.example".into(),
+            email: "ann@gmail.com".into(),
+            authority_key: "02aa".into(),
+            attester_key: "02bb".into(),
+            master: LegacyGoogleMaster::Brc42,
+            mailbox_confirmed: true,
+            enrolled_at: 1,
+        };
+        assert!(get_legacy_google_enrollment(&durable, None).is_none());
+        assert!(set_legacy_google_enrollment(&durable, None, Some(&saved)));
+        assert_eq!(get_legacy_google_enrollment(&durable, None), Some(saved.clone()));
+        assert!(set_legacy_google_enrollment(&durable, None, None));
+        assert!(get_legacy_google_enrollment(&durable, None).is_none());
+        durable.set(LEGACY_GOOGLE_RECOVERY_KEY, "{not json", false);
+        assert!(get_legacy_google_enrollment(&durable, None).is_none());
+        let v2 = LegacyGoogleEnrollment { v: 2, ..saved };
+        assert!(set_legacy_google_enrollment(&durable, None, Some(&v2)));
+        assert!(get_legacy_google_enrollment(&durable, None).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

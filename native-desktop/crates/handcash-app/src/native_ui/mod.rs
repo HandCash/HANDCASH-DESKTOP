@@ -156,6 +156,7 @@ pub enum TreeAction {
     OpenBntComposer(String),
     CloseBntComposer,
     ReviewBntSend,
+    OpenInMarket,
     // Swaps
     SetSwapFrom(MarketCoin),
     SetSwapTo(MarketCoin),
@@ -1254,6 +1255,12 @@ impl HandCashTreeApp {
                     ))
                 };
                 true
+            }
+            TreeAction::OpenInMarket => {
+                let _ = crate::state::open_external_url(
+                    crate::ui::collectables_extra::HANDCASH_MARKET_INVENTORY_URL,
+                );
+                false
             }
             TreeAction::SetSwapFrom(coin) => {
                 self.swap.from = coin;

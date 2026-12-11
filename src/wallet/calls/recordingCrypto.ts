@@ -8,8 +8,11 @@
  */
 
 import type { WalletInterface } from '@bsv/sdk'
+import { hkdf } from '@noble/hashes/hkdf.js'
+import { sha256 } from '@noble/hashes/sha2.js'
 
 const PROTOCOL: [2, string] = [2, 'handcash call recording']
+const RECORDING_HKDF_INFO = new TextEncoder().encode('handcash-call-recording-v2')
 const IV_BYTES = 12
 
 export type RecordingMeta = {
@@ -24,12 +27,28 @@ export type RecordingMeta = {
 
 const text = (s: string) => new TextEncoder().encode(s)
 
+function rootBytesOf(rootKeyHex: string): Uint8Array {
+  const hex = rootKeyHex.trim().padStart(64, '0')
+  const out = new Uint8Array(32)
+  for (let i = 0; i < 32; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16)
+  return out
+}
+
 export function newRecordingId(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('')
 }
 
-export async function recordingKey(wallet: Pick<WalletInterface, 'createHmac'>, id: string): Promise<CryptoKey> {
-  const { hmac } = await wallet.createHmac({
+/**
+ * Derive this recording's AES-256-GCM key.
+ * When passed a `rootKeyHex` string, uses standard RFC 5869 HKDF-SHA-256
+ * (`handcash-call-recording-v2`, zero BRC-2 `V2C * P2S`).
+ */
+export async function recordingKey(source: string | Pick<WalletInterface, 'createHmac'>, id: string): Promise<CryptoKey> {
+  if (typeof source === 'string') {
+    const raw = hkdf(sha256, rootBytesOf(source), text(id), RECORDING_HKDF_INFO, 32)
+    return crypto.subtle.importKey('raw', Uint8Array.from(raw), 'AES-GCM', false, ['encrypt', 'decrypt'])
+  }
+  const { hmac } = await source.createHmac({
     data: Array.from(text(`hc-recording/1 key ${id}`)),
     protocolID: PROTOCOL,
     keyID: id,

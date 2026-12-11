@@ -8,20 +8,35 @@
  */
 
 import type { WalletInterface } from '@bsv/sdk'
+import { hkdf as hkdfSync } from '@noble/hashes/hkdf.js'
+import { sha256 } from '@noble/hashes/sha2.js'
+import { getSharedSecret } from '@noble/secp256k1'
 
 const PROTOCOL: [2, string] = [2, 'handcash call media']
+const CALL_MEDIA_HKDF_INFO = new TextEncoder().encode('handcash-call-media-v2')
 const SALT = new TextEncoder().encode('hc-call/1')
 const SAFETY_DIGITS = 12
 
 export type CallKeys = { send: CryptoKey; receive: CryptoKey }
 
-/** The 32 bytes this identity and `peer` share for `callId`. */
+/**
+ * The 32 bytes this identity and `peer` share for `callId`.
+ * When passed a `rootKeyHex` string, uses standard single-DH secp256k1 ECDH +
+ * RFC 5869 HKDF-SHA-256 (`handcash-call-media-v2`, zero BRC-2 `V2C * P2S`),
+ * wire-identical to Rust `p2p_chat_calls::derive_call_media_key`.
+ */
 export async function callSecret(
-  wallet: Pick<WalletInterface, 'createHmac'>,
+  source: string | Pick<WalletInterface, 'createHmac'>,
   peer: string,
   callId: string,
+  epoch = 0,
 ): Promise<Uint8Array> {
-  const { hmac } = await wallet.createHmac({
+  if (typeof source === 'string') {
+    const shared = getSharedSecret(source.trim().padStart(64, '0'), peer.trim(), true)
+    const salt = new TextEncoder().encode(`${callId}:${epoch}`)
+    return hkdfSync(sha256, shared, salt, CALL_MEDIA_HKDF_INFO, 32)
+  }
+  const { hmac } = await source.createHmac({
     data: Array.from(new TextEncoder().encode(`hc-call/1 media ${callId}`)),
     protocolID: PROTOCOL,
     keyID: callId,

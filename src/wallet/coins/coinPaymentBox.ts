@@ -32,7 +32,10 @@ export function parseCoinPaymentNotice(plaintext: string | null): CoinPaymentNot
   if (n.v !== 1 || n.t !== 'coin-payment' || !isCoinChain(n.chain)) return null
   if (typeof n.txid !== 'string' || typeof n.keyId !== 'string' || typeof n.vout !== 'number') return null
   const reference = coinReferenceOf(n.reference)
-  return { v: 1, t: 'coin-payment', chain: n.chain, txid: n.txid, vout: n.vout, keyId: n.keyId, ...(reference ? { reference } : {}) }
+  const ephemeralPub = typeof n.ephemeralPub === 'string' && /^0[23][0-9a-f]{64}$/i.test(n.ephemeralPub.trim())
+    ? n.ephemeralPub.trim().toLowerCase()
+    : undefined
+  return { v: 1, t: 'coin-payment', chain: n.chain, txid: n.txid, vout: n.vout, keyId: n.keyId, ...(reference ? { reference } : {}), ...(ephemeralPub ? { ephemeralPub } : {}) }
 }
 
 /** One pass over the box, at most every {@link POLL_MS} unless forced. An account held on another device never reads or acknowledges it. */

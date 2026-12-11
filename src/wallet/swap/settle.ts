@@ -1,5 +1,7 @@
+import { hkdf } from '@noble/hashes/hkdf.js'
 import { sha256 } from '@noble/hashes/sha2.js'
-import { CoinPrivateKey, deriveCoinPrivateKey, deriveCoinPublicKey, type KeyMaterial as PrivateKey } from '../primitives/coinCrypto'
+import { CURVE, etc, getSharedSecret, Point } from '@noble/secp256k1'
+import { CoinPrivateKey, type KeyMaterial as PrivateKey } from '../primitives/coinCrypto'
 import { fromHex, toHex, type Bytes } from '../ltc/litecoin'
 import type { SwapAsset } from './assets'
 import { htlcOutput, htlcScript, type HtlcTerms } from './htlc'
@@ -199,20 +201,66 @@ export function legOutputs(terms: AgreedTerms, legId: SwapLegId, feePub = HANDCA
   }
 }
 
-// ── Keys and the secret ───────────────────────────────────────────────────
+// ── Keys and the secret (RFC 5869 HKDF-SHA-256 + single-DH stealth, zero BRC-42) ──
 
-export const swapSettleKey = (root: PrivateKey, swapId: string): CoinPrivateKey => deriveCoinPrivateKey(root, SWAP_SETTLE_PROTOCOL, swapId)
+const UTF8 = new TextEncoder()
+const SWAP_SETTLE_HKDF_INFO = UTF8.encode('handcash-swap-settle-key-v2')
+const SWAP_SETTLE_V2_MAKER_HKDF_INFO = UTF8.encode('handcash-swap-settle-maker-v2')
+const SWAP_SECRET_HKDF_INFO = UTF8.encode('handcash-swap-secret-v2')
+
+function modN(n: bigint): bigint {
+  return ((n % CURVE.n) + CURVE.n) % CURVE.n
+}
+
+function rootBytesOf(root: PrivateKey): Uint8Array {
+  return fromHex(new CoinPrivateKey(root.toHex()).toHex())
+}
+
+function dhStealthTweakScalar(sharedCompressed: Uint8Array, salt: Uint8Array, info: Uint8Array): bigint {
+  for (let attempt = 0; attempt <= 255; attempt++) {
+    const fullInfo = attempt === 0 ? info : new Uint8Array([...info, attempt])
+    const digest = hkdf(sha256, sharedCompressed, salt.length ? salt : undefined, fullInfo, 32)
+    const s = modN(etc.bytesToNumberBE(digest))
+    if (s !== 0n) return s
+  }
+  throw new Error('DH stealth tweak reduced to zero')
+}
+
+/** Derive this wallet's per-swap HTLC key using standard RFC 5869 HKDF-SHA-256 (wire-identical to Rust swap_settle.rs). */
+export function swapSettleKey(root: PrivateKey, swapId: string): CoinPrivateKey {
+  const ikm = rootBytesOf(root)
+  const salt = UTF8.encode(swapId)
+  for (let attempt = 0; attempt <= 255; attempt++) {
+    const fullInfo = attempt === 0 ? SWAP_SETTLE_HKDF_INFO : new Uint8Array([...SWAP_SETTLE_HKDF_INFO, attempt])
+    const candidate = hkdf(sha256, ikm, salt, fullInfo, 32)
+    const n = etc.bytesToNumberBE(candidate)
+    if (n > 0n && n < CURVE.n) return new CoinPrivateKey(toHex(candidate))
+  }
+  throw new Error('swap settle key derivation failed')
+}
 export const swapSettlePub = (root: PrivateKey, swapId: string): string => swapSettleKey(root, swapId).toPublicKey().toString()
 
-/** This wallet's claim / refund key in a swap: the taker's is counterparty self; a v2 maker's is counterparty = the taker. */
+/** This wallet's claim / refund key in a swap: v2 maker uses standard single-DH ECDH + HKDF stealth (zero BRC-42). */
 export function settleKeyOf(root: PrivateKey, terms: SwapTerms, role: SwapRole): CoinPrivateKey {
-  if (role === 'maker' && terms.v === 2) return deriveCoinPrivateKey(root, SWAP_SETTLE_PROTOCOL, terms.swapId, terms.taker)
+  if (role === 'maker' && terms.v === 2) {
+    const keyHex = new CoinPrivateKey(root.toHex()).toHex()
+    const shared = getSharedSecret(keyHex, terms.taker, true)
+    const tweak = dhStealthTweakScalar(shared, UTF8.encode(terms.swapId), SWAP_SETTLE_V2_MAKER_HKDF_INFO)
+    const child = modN(BigInt('0x' + keyHex) + tweak)
+    if (child === 0n) throw new Error('v2 maker settle key derivation failed')
+    return new CoinPrivateKey(child.toString(16).padStart(64, '0'))
+  }
   return swapSettleKey(root, terms.swapId)
 }
 
-/** The v2 maker's per-swap public key, as the taker derives it without asking. */
-export const makerSettlePubFor = (takerRoot: PrivateKey, swapId: string, maker: string): string =>
-  toHex(deriveCoinPublicKey(takerRoot, SWAP_SETTLE_PROTOCOL, swapId, maker))
+/** The v2 maker's per-swap public key, derived via single-DH ECDH + HKDF stealth (zero BRC-42). */
+export function makerSettlePubFor(takerRoot: PrivateKey, swapId: string, maker: string): string {
+  const takerHex = new CoinPrivateKey(takerRoot.toHex()).toHex()
+  const shared = getSharedSecret(takerHex, maker, true)
+  const tweak = dhStealthTweakScalar(shared, UTF8.encode(swapId), SWAP_SETTLE_V2_MAKER_HKDF_INFO)
+  const point = Point.fromHex(maker).add(Point.BASE.multiply(tweak))
+  return toHex(point.toRawBytes(true))
+}
 
 /** The terms with the maker's key, once known: always for v2, after the accept for v1. */
 export const agreedTerms = (terms: SwapTerms, acceptedMakerPub?: string): AgreedTerms | null => {
@@ -221,8 +269,7 @@ export const agreedTerms = (terms: SwapTerms, acceptedMakerPub?: string): Agreed
 }
 
 export function swapSecret(root: PrivateKey, swapId: string): Bytes {
-  const child = deriveCoinPrivateKey(root, SWAP_SECRET_PROTOCOL, swapId)
-  return sha256(fromHex(child.toHex()))
+  return hkdf(sha256, rootBytesOf(root), UTF8.encode(swapId), SWAP_SECRET_HKDF_INFO, 32)
 }
 
 export const secretHash = (secret: Bytes): string => toHex(sha256(secret))

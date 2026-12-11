@@ -336,8 +336,8 @@ fn project_child(
                     .class("field-input")
                     .inline_style("width:100%;min-width:0;max-width:100%;box-sizing:border-box;")
                     .attr("type", "text")
-                    .attr("placeholder", "Amount (satoshis)")
-                    .attr("aria-label", "Amount")
+                    .attr("placeholder", format!("Amount ({})", vm.fiat_code.iso()))
+                    .attr("aria-label", format!("Amount in {}", vm.fiat_code.iso()))
                     .input_value(vm.send_draft.amount_sats.clone())
                     .listener("input")
                     .finish();

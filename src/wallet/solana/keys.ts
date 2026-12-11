@@ -1,15 +1,16 @@
 /**
  * Privacy-first per-account Solana Ed25519 key derivation.
  *
- * Each vault account derives its own isolated 32-byte Ed25519 seed from its
- * account `rootKeyHex` via domain-separated HMAC-SHA512 over the BRC-42
- * coin key `[2, 'solana']` / `'1'`. Works for all vault types and accounts,
- * never retains or exposes the mnemonic, and keeps accounts unlinkable.
+ * Primary derivation uses standard SLIP-0010 Ed25519 (`m/44'/501'/0'/index'`)
+ * over `standardSeedFromAccountRoot` (zero BRC-42, wire-identical to Rust `solana.rs`).
+ * Legacy BRC-42 derivation (`[2, 'solana']` / `'1'`) is retained strictly for
+ * read-only recovery and sweeping of pre-migration beta funds.
  */
 import { hmac } from '@noble/hashes/hmac.js'
 import { sha512 } from '@noble/hashes/sha2.js'
 import { decodeHex } from '../../meridian/encoding'
 import { deriveCoinPrivateKey, type KeyMaterial } from '../primitives/coinCrypto'
+import { deriveSolanaEd25519SeedFromAccountRoot } from '../primitives/standardHd'
 import { encodeBase58 } from './base58'
 import { ed25519PublicKey } from './ed25519'
 
@@ -23,14 +24,26 @@ export type SolanaKeypair = {
   address: string
 }
 
-export function deriveSolanaSeed(root: KeyMaterial): Uint8Array {
+export function deriveSolanaSeed(root: KeyMaterial, index = 0): Uint8Array {
+  return deriveSolanaEd25519SeedFromAccountRoot(root, index)
+}
+
+export function solanaKeypairFromRoot(root: KeyMaterial, index = 0): SolanaKeypair {
+  const seed = deriveSolanaSeed(root, index)
+  const publicKey = ed25519PublicKey(seed)
+  return { seed, publicKey, address: encodeBase58(publicKey) }
+}
+
+/** Read-only legacy BRC-42 Solana seed for sweeping pre-migration funds. */
+export function deriveLegacyBrc42SolanaSeed(root: KeyMaterial): Uint8Array {
   const derived = deriveCoinPrivateKey(root, SOLANA_KEY_PROTOCOL, SOLANA_KEY_ID)
   const digest = hmac(sha512, ED25519_DOMAIN, decodeHex(derived.toHex()))
   return digest.slice(0, 32)
 }
 
-export function solanaKeypairFromRoot(root: KeyMaterial): SolanaKeypair {
-  const seed = deriveSolanaSeed(root)
+/** Read-only legacy BRC-42 Solana keypair for sweeping pre-migration funds. */
+export function legacyBrc42SolanaKeypairFromRoot(root: KeyMaterial): SolanaKeypair {
+  const seed = deriveLegacyBrc42SolanaSeed(root)
   const publicKey = ed25519PublicKey(seed)
   return { seed, publicKey, address: encodeBase58(publicKey) }
 }

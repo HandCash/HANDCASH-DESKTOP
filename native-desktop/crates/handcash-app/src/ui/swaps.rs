@@ -434,6 +434,7 @@ struct SwapFormDraft {
     from: MarketCoin,
     to: MarketCoin,
     amount: String,
+    fiat_mode: bool,
     ranked_routes: Vec<RankedSwapRoute>,
 }
 
@@ -443,6 +444,7 @@ impl Default for SwapFormDraft {
             from: MarketCoin::Bsv,
             to: MarketCoin::Ltc,
             amount: String::new(),
+            fiat_mode: true,
             ranked_routes: Vec::new(),
         }
     }
@@ -499,6 +501,7 @@ pub fn SwapPanel(
             from,
             to,
             amount: String::new(),
+            fiat_mode: true,
             ranked_routes: Vec::new(),
         }
     });
@@ -510,13 +513,38 @@ pub fn SwapPanel(
     let from = d.from;
     let to = d.to;
     let amount = d.amount.clone();
-    let pay_units = parse_coin_decimal(from, &amount).unwrap_or(0) as u128;
+    let fiat_mode = d.fiat_mode;
+    let from_fiat_rate = fx_rates.coin_fiat_rate(from, fiat_code);
+    let pay_units = if fiat_mode {
+        let cleaned = amount
+            .trim()
+            .replace(',', ".")
+            .trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.')
+            .to_string();
+        cleaned
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .and_then(|f| fx_rates.fiat_to_coin_units(from, f, fiat_code))
+            .unwrap_or(0) as u128
+    } else {
+        parse_coin_decimal(from, &amount).unwrap_or(0) as u128
+    };
     let held_from = held_for_coin(&snap, from) as u128;
     let held_to = held_for_coin(&snap, to) as u128;
     let over_balance = pay_units > 0 && pay_units > held_from;
 
-    let pay_fiat = if pay_units > 0 {
-        fx_rates.format_coin_fiat(from, pay_units as u64, fiat_code)
+    let held_label = match fx_rates.format_coin_fiat(from, held_from as u64, fiat_code) {
+        Some(f) => format!("Held {f} · {} {}", format_coin_units(from, held_from), from.code()),
+        None => format!("Held {} {}", format_coin_units(from, held_from), from.code()),
+    };
+
+    let pay_secondary = if pay_units > 0 {
+        if fiat_mode {
+            Some(format!("{} {}", format_coin_units(from, pay_units), from.code()))
+        } else {
+            fx_rates.format_coin_fiat(from, pay_units as u64, fiat_code)
+        }
     } else {
         None
     };
@@ -692,14 +720,18 @@ pub fn SwapPanel(
                             span {
                                 "data-aeon-part": "held",
                                 "data-aeon-state": if over_balance { "over" } else { "ok" },
-                                {format!("Held {} {}", format_coin_units(from, held_from), from.code())}
+                                "{held_label}"
                             }
                         }
                         div { "data-aeon-part": "leg-row",
                             input {
                                 "data-aeon-part": "amount",
-                                placeholder: "0.00",
-                                aria_label: format!("Amount of {} to pay", from.code()),
+                                placeholder: if fiat_mode { format!("{}0.00", fiat_code.symbol()) } else { "0.00".to_string() },
+                                aria_label: if fiat_mode {
+                                    format!("Amount in {} to pay", fiat_code.iso())
+                                } else {
+                                    format!("Amount of {} to pay", from.code())
+                                },
                                 value: "{amount}",
                                 oninput: move |e| {
                                     let val = e.value().replace(',', ".");
@@ -726,8 +758,58 @@ pub fn SwapPanel(
                                 },
                             }
                         }
-                        span { "data-aeon-part": "fiat",
-                            if let Some(ref f) = pay_fiat { "≈ {f}" } else { " " }
+                        div { style: "display:flex;align-items:center;justify-content:space-between;gap:8px;",
+                            span { "data-aeon-part": "fiat",
+                                if fiat_mode && from_fiat_rate.is_none() {
+                                    "{fiat_code.iso()} rate unavailable — switch to {from.code()}"
+                                } else if let Some(ref sec) = pay_secondary {
+                                    "≈ {sec}"
+                                } else {
+                                    " "
+                                }
+                            }
+                            {
+                                let fx_fiat_btn = fx_rates.clone();
+                                rsx! {
+                                    div { class: "send-currency-toggle", role: "group", aria_label: "Swap amount currency",
+                                        button {
+                                            r#type: "button",
+                                            class: "send-currency-opt",
+                                            "data-active": if fiat_mode { Some("") } else { None },
+                                            aria_pressed: fiat_mode,
+                                            onclick: move |_| {
+                                                let mut w = draft.write();
+                                                if !w.fiat_mode {
+                                                    if pay_units > 0 {
+                                                        if let Some(v) = fx_fiat_btn.coin_fiat_value(from, pay_units as u64, fiat_code) {
+                                                            let s = format!("{v:.2}");
+                                                            w.amount = s.trim_end_matches('0').trim_end_matches('.').to_string();
+                                                        }
+                                                    }
+                                                    w.fiat_mode = true;
+                                                }
+                                            },
+                                            "{fiat_code.iso()}"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "send-currency-opt",
+                                            "data-active": if !fiat_mode { Some("") } else { None },
+                                            aria_pressed: !fiat_mode,
+                                            onclick: move |_| {
+                                                let mut w = draft.write();
+                                                if w.fiat_mode {
+                                                    if pay_units > 0 {
+                                                        w.amount = format_coin_units(from, pay_units);
+                                                    }
+                                                    w.fiat_mode = false;
+                                                }
+                                            },
+                                            "{from.code()}"
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 

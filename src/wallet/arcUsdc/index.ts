@@ -32,6 +32,7 @@ export {
   ARC_USD_PAYMENT_ETA,
   ArcUsdRefusalError,
   arcUsdCoinKey,
+  legacyBrc42ArcUsdCoinKey,
   arcUsdWallet,
   setArcUsdRpcForTest,
   type ArcUsdWallet,

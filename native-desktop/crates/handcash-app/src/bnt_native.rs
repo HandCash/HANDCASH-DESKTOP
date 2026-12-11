@@ -3289,40 +3289,90 @@ pub fn read_bnt_assets_for_snapshot(
         );
     }
 
-    // 2. AccountStore SQLite UTXOs across all BNT/IPT baskets (BRC-39/BRC-38 restores,
-    //    BRC-100 `internalizeAction`, or external writes not mirrored in durable ledger).
+    let mut recovered_deploys: Vec<StoredBntDeploy> = Vec::new();
     let engine_has_state = services
         .engine
         .has_wallet_state(&summary.account_id, summary.generation)
         .unwrap_or(false);
-    if engine_has_state {
-        for basket in ["bntft", "bntnft", "iptft", "iptnft", "bnt"] {
-            if let Ok(utxos) = services.engine.block_on(services.engine.list_utxos_by_basket(
+    let engine_bnt_rows = if engine_has_state {
+        services
+            .engine
+            .block_on(services.engine.list_all_bnt_basket_utxos(
                 &summary.account_id,
                 summary.generation,
-                basket.to_string(),
-            )) {
-                for (utxo, script_bytes) in utxos {
-                    let norm = normalize_outpoint_key(&utxo.outpoint);
-                    if !seen_outpoints.insert(norm) {
-                        continue;
+            ))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    // Recover deploy metadata from any BNT/IPT UTXO (including spent deploy outputs)
+    // so BRC-39 / TS-created BNT NFTs and tokens keep their name, issuer, and art.
+    for (utxo, script_bytes) in &engine_bnt_rows {
+        if let Some(ParsedBntScript::Deploy { supply, fields, .. }) =
+            script_bytes.as_deref().and_then(parse_bnt_script_output)
+        {
+            if utxo.txid.len() == 64 && utxo.vout <= u8::MAX as u32 {
+                if let Ok(aid) = bnt_asset_id(&utxo.txid, utxo.vout as u8) {
+                    let aid_low = aid.to_ascii_lowercase();
+                    if !ledger_deploys.contains_key(&aid_low)
+                        && !recovered_deploys
+                            .iter()
+                            .any(|d| d.asset_id.eq_ignore_ascii_case(&aid_low))
+                    {
+                        recovered_deploys.push(StoredBntDeploy {
+                            asset_id: aid_low,
+                            txid: utxo.txid.clone(),
+                            vout: utxo.vout,
+                            countersigned: fields.mode == BntMode::Countersign,
+                            phase: None,
+                            release_custody: None,
+                            fields,
+                            supply,
+                            created_at_ms: 0,
+                        });
                     }
-                    merge_discovered_bnt_row(
-                        &mut agg,
-                        &ledger_deploys,
-                        &utxo.txid,
-                        utxo.vout,
-                        &utxo.basket,
-                        utxo.derivation_json.as_deref(),
-                        None,
-                        &[],
-                        script_bytes.as_deref(),
-                    );
                 }
             }
         }
-    } else if let Ok(Some(tb)) = services.toolbox.open_if_exists(&summary.toolbox_db_name) {
-        // 3. Legacy ToolboxDb fallback for existing TS Beta wallets before AccountStore bootstrap.
+    }
+    let mut combined_deploys = ledger_deploys;
+    for d in &recovered_deploys {
+        combined_deploys
+            .entry(d.asset_id.to_ascii_lowercase())
+            .or_insert(d);
+    }
+
+    // 2. AccountStore SQLite UTXOs across all BNT/IPT baskets (BRC-39/BRC-38 restores,
+    //    BRC-100 `internalizeAction`, or external writes not mirrored in durable ledger).
+    for (utxo, script_bytes) in &engine_bnt_rows {
+        let norm = normalize_outpoint_key(&utxo.outpoint);
+        if !seen_outpoints.insert(norm) {
+            continue;
+        }
+        if !matches!(
+            utxo.state,
+            handcash_storage::UtxoState::Spendable
+                | handcash_storage::UtxoState::Reserved
+                | handcash_storage::UtxoState::UnconfirmedChange
+        ) {
+            continue;
+        }
+        merge_discovered_bnt_row(
+            &mut agg,
+            &combined_deploys,
+            &utxo.txid,
+            utxo.vout,
+            &utxo.basket,
+            utxo.derivation_json.as_deref(),
+            None,
+            &[],
+            script_bytes.as_deref(),
+        );
+    }
+
+    // 3. Legacy ToolboxDb fallback for existing TS Beta wallets (deduplicated against
+    //    all ledger and AccountStore outpoints, including spent ones).
+    if let Ok(Some(tb)) = services.toolbox.open_if_exists(&summary.toolbox_db_name) {
         for row in tb.read_bnt_outputs() {
             let norm = normalize_outpoint_key(&row.outpoint);
             if !seen_outpoints.insert(norm) {
@@ -3330,7 +3380,7 @@ pub fn read_bnt_assets_for_snapshot(
             }
             merge_discovered_bnt_row(
                 &mut agg,
-                &ledger_deploys,
+                &combined_deploys,
                 &row.txid,
                 row.vout,
                 &row.basket,

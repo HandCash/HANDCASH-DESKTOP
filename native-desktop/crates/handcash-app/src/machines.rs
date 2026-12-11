@@ -322,6 +322,7 @@ pub enum NavChild {
     FiatCurrency,
     PaymentDetails(String),
     CollectableDetails(String),
+    BntAssetDetails(String),
     SendCollectable(String),
     SendCollectables(Vec<String>),
     BurnAsset(String),
@@ -363,6 +364,7 @@ impl NavChild {
             Self::FiatCurrency => "Currency",
             Self::PaymentDetails(_) => "Transaction",
             Self::CollectableDetails(_) => "Item",
+            Self::BntAssetDetails(_) => "Asset",
             Self::SendCollectable(_) | Self::SendCollectables(_) => "Send",
             Self::BurnAsset(_) | Self::BurnCollectables(_) => "Burn",
             Self::AddFriend => "Add friend",
@@ -391,6 +393,7 @@ impl NavChild {
             Self::FiatCurrency => "fiat-currency",
             Self::PaymentDetails(_) => "payment",
             Self::CollectableDetails(_) => "collectable",
+            Self::BntAssetDetails(_) => "bnt-asset",
             Self::SendCollectable(_) => "send-collectable",
             Self::SendCollectables(_) => "send-collectables",
             Self::BurnAsset(_) => "burn-collectable",
@@ -836,6 +839,7 @@ impl SendStage {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SendUnit {
     #[default]
+    Fiat,
     Bsv,
     Sats,
 }

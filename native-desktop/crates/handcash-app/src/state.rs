@@ -354,6 +354,56 @@ impl FxRates {
         let rate = self.rate_for(code)?;
         Some(format_fiat_value(rate, code))
     }
+
+    /// Fiat price of 1 whole coin in `code`; `None` if unpriced.
+    pub fn coin_fiat_rate(&self, coin: MarketCoin, code: FiatCode) -> Option<f64> {
+        if coin == MarketCoin::Bsv {
+            return self.rate_for(code);
+        }
+        let usd_price = self.coin_price_usd(coin)?;
+        let mult = self.fiat_per_usd(code)?;
+        let rate = usd_price * mult;
+        (rate.is_finite() && rate > 0.0).then_some(rate)
+    }
+
+    /// Convert a positive fiat amount in `code` to BSV satoshis.
+    pub fn fiat_to_sats(&self, fiat_amount: f64, code: FiatCode) -> Option<u64> {
+        if !fiat_amount.is_finite() || fiat_amount <= 0.0 {
+            return None;
+        }
+        let rate = self.rate_for(code)?;
+        let sats = ((fiat_amount / rate) * 100_000_000.0).round();
+        if !sats.is_finite() || sats < 1.0 || sats > u64::MAX as f64 {
+            return None;
+        }
+        Some(sats as u64)
+    }
+
+    /// Convert a positive fiat amount in `code` to base units of `coin`.
+    pub fn fiat_to_coin_units(&self, coin: MarketCoin, fiat_amount: f64, code: FiatCode) -> Option<u64> {
+        if coin == MarketCoin::Bsv {
+            return self.fiat_to_sats(fiat_amount, code);
+        }
+        if !fiat_amount.is_finite() || fiat_amount <= 0.0 {
+            return None;
+        }
+        let rate = self.coin_fiat_rate(coin, code)?;
+        let scale = 10f64.powi(coin.decimals() as i32);
+        let units = ((fiat_amount / rate) * scale).round();
+        if !units.is_finite() || units < 1.0 || units > u64::MAX as f64 {
+            return None;
+        }
+        Some(units as u64)
+    }
+
+    /// Format satoshis leading with fiat (default USD) when FX is known, with BSV/sats as secondary.
+    pub fn format_fiat_or_sats_primary(&self, sats: u64, code: FiatCode) -> (String, Option<String>) {
+        if let Some(fiat) = self.format_sats(sats, code) {
+            (fiat, Some(format!("{} ({} sats)", format_bsv(sats), sats)))
+        } else {
+            (format_bsv(sats), Some(format!("{sats} sats")))
+        }
+    }
 }
 
 /// Populate non-USD BSV/fiat rates from a USD-base FX payload (`{"rates": {"EUR": ...}}`).
