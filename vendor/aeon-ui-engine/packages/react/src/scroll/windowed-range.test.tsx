@@ -266,7 +266,7 @@ describe('useWindowedRange', () => {
       return (
         <div style={{ overflowY: 'auto' }} data-testid="scroller">
           <div style={{ height: HEADER }} />
-          <ul ref={ref} style={padStyle} data-testid="padded-grid">
+          <ul ref={ref} style={{ display: 'grid', ...padStyle }} data-testid="padded-grid">
             {Array.from({ length: w.end - w.start }, (_, i) => w.start + i).map((n) => (
               <li key={n} data-item={n} style={{ height: ROW }}>
                 Item {n}

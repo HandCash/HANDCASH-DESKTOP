@@ -59,6 +59,7 @@ describe('@aeon-ui/schemas', () => {
     expect(AEON_SYSTEM_PROMPT).toContain('UI = f(state)')
     expect(AEON_SYSTEM_PROMPT).toContain('Build the state machines first')
     expect(AEON_SYSTEM_PROMPT).toContain('data-aeon-state')
+    expect(AEON_SYSTEM_PROMPT).toContain('App store (optional)')
   })
 
   it('derives registry catalog from componentSchemas (no hand list drift)', () => {

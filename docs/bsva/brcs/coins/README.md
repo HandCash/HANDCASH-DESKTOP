@@ -1,5 +1,7 @@
 # Coins of other chains
 
+> For the full end-to-end product, derivation, permissions, and Rust/TS parity guide (including Arc USD, Solana Labs, swaps, and wrapping), see [`docs/multi-coin-and-swaps.md`](../../../multi-coin-and-swaps.md).
+
 Specs for holding, swapping and wrapping coins of other UTXO chains. BRC-213
 (native coins, [#337](https://github.com/bsv-blockchain/BRCs/pull/337)),
 BRC-214 (asset profiles, [#338](https://github.com/bsv-blockchain/BRCs/pull/338))
@@ -12,10 +14,10 @@ is the source, so copy changes from here (absolute BRC links become `../`).
 
 | Doc | What | Code |
 |---|---|---|
-| [BRC-213](./0213.md) | Native coins: the wallet holds its own key on the coin's chain. Burial at each binding's depth on its own header chain; `getCoinAddress` / `listCoins` / `sendCoins`, to an address or, when the recipient's signed record names the chain, to an identity (§7) | `src/wallet/coins/` (engine), `ltc/`, `bch/`, `btc/`, `doge/` (bindings), `coinMethods.ts`, `walletProtocols.ts`, `coins/coinPaymentBox.ts`, chart `coinMachine` |
-| [BRC-256](./0256.md) | Cross-chain atomic swaps between wallets: offers, HTLC legs, BSV refund pre-sign, optional fee output | `src/wallet/swap/` (`offer.ts`, `htlc.ts`, `settle.ts`, `legChains.ts`, `settleRunner.ts`), chart `swapSettleMachine` |
-| [BRC-214](./0214.md) | Asset profiles: every kind of value the wallet holds and how apps reach it (`listAssetProfiles`) | `src/wallet/assetProfiles.ts` |
-| [BRC-212](./0212.md) | Wrapped coins: BSV tokens backed by a reserve on the coin's chain, burial proof per mint | `src/wallet/bnt/backing.ts` |
+| [BRC-213](./0213.md) | Native coins: the wallet holds its own key on the coin's chain. Burial at each binding's depth on its own header chain; `getCoinAddress` / `listCoins` / `sendCoins`, to an address or, when the recipient's signed record names the chain, to an identity (§7) | TS: `src/wallet/coins/`, `{ltc,bch,btc,doge}/`, `coinMethods.ts`, `walletProtocols.ts`, `coins/coinPaymentBox.ts`, chart `coinMachine`; Rust: `native-desktop/crates/handcash-app/src/{coin_wallet,coin_tx,multicoin,brc100_native}.rs`, `handcash-primitives/src/standard_hd.rs` |
+| [BRC-256](./0256.md) | Cross-chain atomic swaps between wallets: offers, HTLC legs, BSV refund pre-sign, optional fee output | TS: `src/wallet/swap/` (`offer.ts`, `htlc.ts`, `settle.ts`, `legChains.ts`, `settleRunner.ts`), chart `swapSettleMachine`; Rust: `native-desktop/crates/handcash-app/src/{swap_service,swap_settle}.rs` |
+| [BRC-214](./0214.md) | Asset profiles: every kind of value the wallet holds and how apps reach it (`listAssetProfiles`) | TS: `src/wallet/assetProfiles.ts`; Rust: `native-desktop/crates/handcash-app/src/coin_wallet.rs` |
+| [BRC-212](./0212.md) | Wrapped coins: BSV tokens backed by a reserve on the coin's chain, burial proof per mint | TS: `src/wallet/bnt/backing.ts`; Rust: `native-desktop/crates/handcash-app/src/{bnt_native,arc_usd}.rs` |
 | [BNT backed tokens](./bnt-backed-tokens.md) | BRC-212 bound to BNT (`bk`, `bntb`); was BRC-255 §15 | `src/wallet/bnt/payload.ts`, `validity.ts` |
 
 ## Arc USD (crypto) and wrap (Labs)
@@ -25,17 +27,14 @@ lists it as `arc-usd`, Send / Receive pick it beside BCH, and BRC-214 exposes a
 payment-scope asset profile with `getArcUsdAddress` / `listArcUsd` / `sendArcUsd`.
 It is not a government fiat. Holding, pricing, send and receive do **not** need Labs.
 
-Native path (`src/wallet/arcUsdc/arcUsdWallet.ts`): BRC-42 key → EIP-55 address,
-ERC-20 balance / `transfer` over Arc JSON-RPC (not the UTXO `createCoinWallet`
-engine — Arc is EVM).
+Native path (TS `src/wallet/arcUsdc/arcUsdWallet.ts`, Rust `native-desktop/crates/handcash-app/src/arc_usd.rs`): standard BIP-44 EVM key (`m/44'/60'/account'/0/index`, zero BRC-42; read-only legacy BRC-42 recovery retained) → EIP-55 address, ERC-20 balance / `transfer` over Arc JSON-RPC (not the UTXO `createCoinWallet` engine — Arc is EVM).
 
-**Wrap** onto BSV claim units is experimental. Settings → Labs → **Wrap Arc USD**
-(`arcUsdc`), off by default. Methods `planArcUsdcFractionalize` /
+**Wrap** onto BSV claim units is experimental. Settings → Labs → **Wrap USDC (Arc)** (`arcUsdc`), off by default (lab wrap currently credits a local claim ledger; live Arc payout is still unfinished). Methods `planArcUsdcFractionalize` /
 `planArcUsdcRedeem` / `executeArcUsdcFractionalize` / `executeArcUsdcRedeem` /
 `listArcUsdcWrapClaims` / `getArcUsdcWrapSpendable` attach when the lab is on.
 
 - **Arc only** — chain id `5042` (mainnet) / `5042002` (testnet); token
-  `0x3600…0000`. Ethereum / Solana / other USDC is refused at the plan gate.
+  `0x3600…0000`. Ethereum mainnet (`ETH` / ERC-20 `USDC`), Solana, and other networks are refused at the plan gate (Ethereum is not supported).
 - Not the BSV Association **ARC** broadcaster (`packages/wallet-engine` ARC
   provider).
 - Execute path mints **BNT-backed** units (`bk: { chain: "arc", reserve }`) with
@@ -43,6 +42,14 @@ engine — Arc is EVM).
   `bnt/backing.ts`). Redeem burns those BNT units then pays USDC on Arc.
   Deposit verify / mint / burn / payout are injectable in tests. Arc proof is
   receipt-based (not PoW burial like LTC).
+
+## Solana & SPL / Token-2022 tokens (Labs)
+
+**Solana** (`sol` / `spl:<mint>`) is experimental under Settings → Labs → **Solana & SPL tokens** (`solana`), off by default. Pure-TS (`src/wallet/solana/`) and pure-Rust (`native-desktop/crates/handcash-app/src/{solana,solana_bridge}.rs`) implement RFC 8032 Ed25519 keys via standard SLIP-0010 (`m/44'/501'/account'/index'`, read-only legacy BRC-42 recovery retained), PDA/ATA derivation, offline privacy-first SPL metadata (including Solana **USDC** and **USDT** at $1 peg, plus JUP/BONK/WIF/PYTH/RAY/mSOL/JitoSOL), direct Solana JSON-RPC 2.0, and a gated embedded webview Solana Wallet Standard bridge.
+
+## Key derivation boundary (standard HD + Ephemeral Stealth)
+
+All non-BSV coins derive keys using standard pre-2016 BIP-84 (`btc` `m/84'/0'`, `ltc` `m/84'/2'`), BIP-44 (`bch` `m/44'/145'`, `doge` `m/44'/3'`, `arc-usd` `m/44'/60'`), and SLIP-0010 (`sol` `m/44'/501'`) paths with zero BRC-42 / zero BRC-2 `V2C * P2S` (`src/wallet/primitives/standardHd.ts`, `native-desktop/crates/handcash-primitives/src/standard_hd.rs`), plus 2013/2014 Ephemeral Stealth Addresses for UTXO identity payments. Read-only legacy BRC-42 recovery helpers remain for sweeping pre-migration beta funds. See [`docs/nchain-patent-pledge-audit.md`](../../../nchain-patent-pledge-audit.md).
 
 Bindings shipped, each with its own key, address form, signature hash, header
 rules and burial depth:
@@ -90,12 +97,13 @@ addresses entered:
   Publishing moves no coin.
 
 - Wallet-to-wallet settlement (`settle.ts`, `htlc.ts`, `legChains.ts`,
-  `settleRunner.ts`, chart `swapSettleMachine`): both legs are hash-locked
+  `settleRunner.ts`, Rust `swap_settle.rs`, chart `swapSettleMachine`): both legs are hash-locked
   to one taker secret. Coin chains use `IF sha256 claim ELSE CLTV refund`
   (P2WSH on LTC/BTC, P2SH on BCH/DOGE); BSV has no CLTV, so its lock adds a
   co-signer and the counterparty pre-signs the refund before the lock goes
-  out. Taker locks first (36 h), maker after the taker's lock is buried
-  (12 h); the taker's claim reveals the secret. Messages ride box
+  out; Arc USD (`arc-usd`) uses ERC-20 HTLC encoding (direct swaps only, not Exolix).
+  Under Terms v2 (default), taker locks first (**72 h**), maker locks after the taker's lock is buried
+  (**48 h**, funded within **28 h**), and the taker's claim (by `T2 - 3 h`) reveals the secret (legacy v1 used `36 h` / `12 h`). Messages ride box
   `swap-settle` (BRC-78 sealed). Each lock is journaled (`swap lock`
   recipe) and replayed on unlock. A maker's wallet answers takes of its own
   published offers without asking; a taker confirms in Swap or Swap › Offers.

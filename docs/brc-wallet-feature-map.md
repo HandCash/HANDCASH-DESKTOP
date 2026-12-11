@@ -78,7 +78,7 @@ Task page: [Permissions and scopes](/brc-wallet/permissions) · [permissions.md]
 | Multiple `receivers` in one `pay` | Multiple `outputs` in one `createAction` | One transaction, one prompt. |
 | `description` shown in the HandCash app | `description` and each `outputDescription` | These are what the user reads in the approval prompt. Keep them specific. |
 | `Connect.getSpendableBalances()` | `wallet.listOutputs({ basket: 'default', limit: 1000 })` and sum `satoshis` | Portable. `POST /getBalance` on the HandCash bridge returns the same number as a convenience; feature-detect it. |
-| `Connect.getBalances()` (multi-currency) | Not available | The BRC wallet holds BSV. Fiat display is the app's concern. |
+| `Connect.getBalances()` (multi-currency) | `POST /listAssetProfiles`, then `listCoins({ chain })` (`ltc`, `bch`, `btc`, `doge`) and `listArcUsd()` | Native multi-coin balances (BRC-213 / BRC-214 / Arc USD). Feature-detect via `listAssetProfiles`; see [`docs/multi-coin-and-swaps.md`](./multi-coin-and-swaps.md). |
 | `Connect.getExchangeRate()` | Not available | Use your own rate source. |
 | `Connect.getPaymentDetails({ transactionId })` | `wallet.listActions({ labels: [...], includeOutputs: true })` | Label every action you create; labels are how you find your own transactions later. |
 | Receiving a payment: nothing to do, HandCash credits the handle | `wallet.internalizeAction({ tx: atomicBeef, outputs: [{ protocol: 'wallet payment', paymentRemittance }] })` | The payer or your service hands the wallet the Atomic BEEF. Do not mark a delivery complete until `accepted` is true. |
@@ -253,6 +253,9 @@ These travel over the same loopback bridge, use the same JSON envelope, and are 
 | --- | --- | --- |
 | `getBalance` | Spendable satoshis in one call | Sum `listOutputs` on basket `default` |
 | `getClaimedCloudHandle` | The `$handle` this device has claimed | Identity key, plus your own handle directory |
+| `listAssetProfiles` (BRC-214) | Discover supported payment currencies (`bsv`, `coin:ltc|bch|btc|doge`, `arc-usd`) and asset profiles without prompting | Feature-detect via `404` check |
+| `getCoinAddress`, `listCoins`, `sendCoins` (BRC-213 §9) | Receive, query, and send native LTC, BCH, BTC, DOGE (shares the per-app fiat-valued payment budget with BSV) | See [`docs/multi-coin-and-swaps.md`](./multi-coin-and-swaps.md) |
+| `getArcUsdAddress`, `listArcUsd`, `sendArcUsd` | Receive, query, and send native Circle USDC on Arc EVM (plus optional `planArcUsdc*`/`executeArcUsdc*` when Labs wrap is enabled; never Ethereum USDC) | See [`docs/multi-coin-and-swaps.md`](./multi-coin-and-swaps.md) |
 | Wallet identity proof (a convention, not a method) | Prove to your back end that this wallet holds an identity key | Already portable: `getPublicKey` + `createSignature` under `protocolID [2, 'wallet identity proof']`, `keyID 'identity-proof:<origin>'`, `counterparty 'anyone'`. The manifest's `oneSat.walletIdentityProof` publishes the challenge rules. |
 
 Methods reserved for HandCash hosts refuse any other origin: market (`createMarketListingAdvert`, `createMarketPurchaseIntent`, `purchaseMarketListing`, `createCancelMarketListingAdvert`, `getTokenIcon` → `403 MARKET_ORIGIN_DENIED`), migration (`getLegacyAddress`, `refreshLegacyAddress`, `listMigrationTxids`) and handle administration (`claimCloudHandle`, `clearClaimedCloudHandle`) → `403 MIGRATION_ORIGIN_DENIED`, and `createAdminIdentityProof` (HandCash operations only).

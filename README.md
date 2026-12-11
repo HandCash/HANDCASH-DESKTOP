@@ -1,10 +1,40 @@
 # HandCash Desktop
 
-Official HandCash **desktop wallet (BETA)** — self-custodial, built on the BSV Association open [BRC-100](https://brc.dev/100) wallet interface (same protocol surface as [bsv-desktop](https://github.com/bsv-blockchain/bsv-desktop)).
+Official HandCash **desktop wallet (BETA)** — self-custodial, multi-coin, built on the BSV Association open [BRC-100](https://brc.dev/100) wallet interface (same protocol surface as [bsv-desktop](https://github.com/bsv-blockchain/bsv-desktop)).
 
-> **BETA — ad-hoc signed Mac build.** Notarization comes later. Builds carry a valid ad-hoc signature, so Gatekeeper asks for confirmation rather than refusing to launch.
+## What you get
+
+- **Self-custodial vault** — AES-GCM + PBKDF2 encrypted local vault with recovery phrase & key-slice backups, plus optional BRC-39 encrypted history backup and automatic multi-device cooperative account holding (BRC-208 / BRC-249 over BRC-246 v2 vault links).
+- **BSV & open BRC-100 app ecosystem** — Local BRC-100 bridge on `http://127.0.0.1:3321` (+ HTTPS `https://127.0.0.1:2121`) for compliant `@bsv/sdk` `WalletClient` apps, with per-origin grants, human-readable approval prompts, BRC-73 spending authorizations, BRC-138 identity proofs, and full Activity audit logging (`ACTION` / `DENIED`).
+- **Native multi-coin support** — Hold, receive, and send **BSV**, **Litecoin (LTC)**, **Bitcoin Cash (BCH)**, **Bitcoin (BTC)**, **Dogecoin (DOGE)** (BRC-213, SPV burial verified on local header chains), **Arc USD** (native Circle USDC on Circle Arc EVM), and experimental **Solana (SOL) & SPL / Token-2022 tokens** (including Solana USDC/USDT, under **Settings → Labs**). Non-BSV coins use standard BIP-44/84 & SLIP-0010 HD derivation with Ephemeral Stealth identity payments; Ethereum mainnet ETH/USDC is not supported. See [`docs/multi-coin-and-swaps.md`](docs/multi-coin-and-swaps.md).
+- **Built-in cross-chain swaps & experimental wrapping** — Swap between BSV, LTC, BCH, BTC, DOGE, and Arc USD via direct wallet-to-wallet atomic HTLC swaps (BRC-256 + offer book + watchtower) or the Exolix fixed-rate route (BSV/LTC/BCH/BTC/DOGE). Experimental Arc USDC → BNT-backed claim unit wrapping is available under **Settings → Labs → Wrap USDC (Arc)**.
+- **Collectables, Tokens & Market** — 1Sat Ordinals (`1sat`, BRC-147/150/164/165 offline ancestry proofs), Bitcoin Native Tokens (`bntft` / `bntnft`, BRC-255), Issuer-Permissioned Tokens (`iptft` / `iptnft`, BRC-253), and decentralized `ordinal-v2` HandCash Market listings.
+- **P2P Messaging & Calls** — Pairwise BRC-33 messagebox and BRC-246 v2 direct channels with BRC-78 sealed envelopes and BRC-218 chat payments.
+- **Statechart-first Aeon UI & pure-Rust desktop app** — Linux development and packaging use pure-Rust `handcash-aeon` (`aeon-native`: Taffy + Parley + Vello, zero Electron/Node runtime), with `handcash-desktop` as an opt-in fallback (`--desktop` / `HANDCASH_USE_DESKTOP=1`) and `native-macos/` + Rust `handcash-sidecar` on macOS. Desktop and Mobile (`mobile/`) share the `@handcash/wallet-ui` core.
+
+## Documentation
+
+| Topic | Document |
+|---|---|
+| Multi-coin support, swaps, wrapping & multi-currency permissions | [`docs/multi-coin-and-swaps.md`](docs/multi-coin-and-swaps.md) |
+| Draft coin BRCs (BRC-213, BRC-214, BRC-256, BRC-212, BNT backed) | [`docs/bsva/brcs/coins/README.md`](docs/bsva/brcs/coins/README.md) |
+| Asset actions, bridge methods & permissions | [`docs/asset-actions-and-permissions.md`](docs/asset-actions-and-permissions.md) |
+| BRC wallet feature map (Connect → BRC-100 integrator guide) | [`docs/brc-wallet-feature-map.md`](docs/brc-wallet-feature-map.md) |
+| Partner BRC-100 bridge FAQ | [`docs/partner-brc100-faq.md`](docs/partner-brc100-faq.md) |
+| Wallet-to-app identity proof (BRC-138) | [`docs/wallet-to-app-identity-proof.md`](docs/wallet-to-app-identity-proof.md) |
+| Unified Rust workspace (Linux / macOS / Windows / Android / iOS) | [`native-desktop/README.md`](native-desktop/README.md) |
+| Product vision & roadmap | [`docs/handcash-product-vision-and-roadmap.md`](docs/handcash-product-vision-and-roadmap.md) |
+| Three-part Desktop/Mobile architecture | [`docs/handcash-three-parts.md`](docs/handcash-three-parts.md) |
+| P2P messaging & messagebox | [`docs/wallet-p2p-messagebox.md`](docs/wallet-p2p-messagebox.md) |
+| Licensing, BSVA Apache-2.0 relicense & patent audit | [`docs/bsva-apache-relicense.md`](docs/bsva-apache-relicense.md) · [`docs/nchain-patent-pledge-audit.md`](docs/nchain-patent-pledge-audit.md) |
+
+## License
+
+HandCash Desktop is licensed under the [Apache License, Version 2.0](LICENSE). Third-party dependencies and vendored upstream components (including the legacy Toolbox snapshot in `packages/wallet-engine/`) retain their own licenses and notices; see [`docs/bsva-apache-relicense.md`](docs/bsva-apache-relicense.md) and [`packages/wallet-engine/THIRD_PARTY_NOTICES.md`](packages/wallet-engine/THIRD_PARTY_NOTICES.md).
 
 ## Mac install (before notarization)
+
+> **BETA — ad-hoc signed Mac build.** Notarization comes later. Builds carry a valid ad-hoc signature, so Gatekeeper asks for confirmation rather than refusing to launch.
 
 1. Download **HandCash-*-mac.dmg** from [GitHub Releases](https://github.com/HandCash/HANDCASH-DESKTOP/releases) (arm64 or x64).
 2. Drag HandCash into **Applications**.
@@ -27,37 +57,41 @@ xattr -cr /Applications/HandCash.app
 codesign --force --deep --sign - /Applications/HandCash.app
 ```
 
-## License
-
-HandCash Desktop is licensed under the [Apache License, Version 2.0](LICENSE). Third-party dependencies and vendored upstream components (including the legacy Toolbox snapshot in `packages/wallet-engine/`) retain their own licenses and notices; see [`docs/bsva-apache-relicense.md`](docs/bsva-apache-relicense.md) and [`packages/wallet-engine/THIRD_PARTY_NOTICES.md`](packages/wallet-engine/THIRD_PARTY_NOTICES.md).
-
-## What you get
-
-- Self-custodial vault (AES-GCM + PBKDF2) stored on device
-- HandCash UI driven by **Aeon UI / XState** machines (`UI = f(state)`)
-- Local BRC-100 HTTPS bridge on `https://127.0.0.1:2121` (+ HTTP `:3321`) for compliant apps
-- Native Rust shell (Windows/Linux, OS WebView) and Swift host + Rust sidecar (Mac): zip on Windows/Linux, DMG + zip on Mac
-
 ## Develop
 
 ```bash
+# TypeScript / shared wallet-ui
 npm install
 npm run dev
+npm test
+
+# Pure-Rust workspace (handcash-aeon, crates, CLI)
+npm run rust:check
+npm run rust:test
+npm run rust:clippy
+npm run rust:build
+
+# Local Linux install (updates ~/Applications/handcash/HandCash)
+./scripts/install-local.sh
+
+# Multi-coin SPV header checkpoints
+npm run ltc:checkpoint
+npm run coin:checkpoint -- <bch|btc|doge>
 ```
 
-## Package (Exodus-style distributables)
+## Package (distributables)
 
 ```bash
 # current platform
 npm run package
 
 # explicit targets
-npm run package:linux      # Linux zip → release/
+npm run package:linux      # Linux zip → release/ (handcash-aeon)
 npm run package:mac        # DMG + zip
 npm run package:win        # Windows zip
 ```
 
-Artifacts land in `release/`. Linux and Windows ship the native shell zip.
+Artifacts land in `release/`.
 
 ### Releases / auto-update
 
@@ -91,24 +125,30 @@ export APPLE_TEAM_ID=...
 ## Architecture
 
 | Layer | Role |
-|-------|------|
-| `native-desktop/` | Rust shell (Windows/Linux) and `handcash-sidecar` (Mac host services): window, updater, BRC-100 HTTP(S) bridge (BSVA pattern) |
-| `native-macos/` | Swift AppKit host for Mac; runs the Rust sidecar |
-| `src/machines/` | Named statecharts before JSX |
-| `src/wallet/` | Layers: custody → localState (IDB) → chainIngest (Refresh) → historyReplica (BRC-39). SSoT: `src/wallet/layers.ts` |
+|---|---|
+| `native-desktop/crates/` | Pure-Rust workspace: `handcash-app` (`handcash-aeon` desktop UI + multi-coin/Arc USD/Solana/swap/BRC-100 services), `handcash-machines`, `handcash-engine`, `handcash-bitcoin`, `handcash-primitives` (incl. standard BIP-44/84 & SLIP-0010 HD), `handcash-storage`, `handcash-net`, `handcash-shell`, `handcash-cli` |
+| `native-macos/` | Swift AppKit host for Mac; runs the Rust `handcash-sidecar` |
+| `mobile/` | Consolidated Capacitor Android/iOS host mounting shared `@handcash/wallet-ui` |
+| `src/machines/` | Named Aeon/XState statecharts before JSX |
+| `src/wallet/` | Wallet layers: custody → localState (IDB) → chainIngest (Refresh) → historyReplica (BRC-39), plus multi-coin (`coins/`, `ltc/`, `bch/`, `btc/`, `doge/`, `arcUsdc/`, `solana/`, `swap/`). SSoT: `src/wallet/layers.ts` |
 | `src/components/` | Surfaces that project `data-aeon-state` |
+
+### Multi-currency & asset discovery on the BRC bridge
+
+Connected apps can discover supported payment currencies and asset profiles without prompting via `POST /listAssetProfiles` (BRC-214) and interact with native UTXO coins (`getCoinAddress`, `listCoins`, `sendCoins`), Arc USD (`getArcUsdAddress`, `listArcUsd`, `sendArcUsd`), and optional Arc wrap Labs methods (`planArcUsdc*` / `executeArcUsdc*`). All coin profiles share one per-app fiat-valued spending budget (Auto-pay / BRC-73 `spendingAuthorization`), while collectables, tokens, and wrap/redeem actions always require per-action consent. Full details: [`docs/multi-coin-and-swaps.md`](docs/multi-coin-and-swaps.md).
 
 ### Migration methods (HandCash extensions on the BRC bridge)
 
-After a site connects via `waitForAuthentication`, HandCash migrate hosts (`handcash.io`, `market.handcash.io`, `preprod-market.handcash.io`, localhost) may call:
+After a site connects via `waitForAuthentication`, HandCash migrate hosts (`handcash.io`, `market.handcash.io`, `preprod-market.handcash.io`, localhost when enabled) may call:
 
 | Method | Returns |
-|--------|---------|
+|---|---|
 | `getLegacyAddress` | `{ address, identityKey, handle, chain }` — Desktop P2PKH destination |
 | `refreshLegacyAddress` | Optional `{ txids, items }` from cloud; 1Sats → basket `1sat`, other UTXOs → funds; **never sweeps satoshis===1** (held until classified); returns `{ address, satoshis, importedCount, importedItemsCount, txids }` |
 | `listMigrationTxids` | `{ txids }` — persisted migration-related txids |
+| `openKeyRecovery`, `beginHandCashImport`, `completeHandCashImport` | Permission-gated legacy key recovery and checkpointed migration import |
 
-Product page: `https://handcash.io/migrate` (items-market).
+Product page: `https://handcash.io/migrate`.
 
 ### Wallet-to-app identity proof
 

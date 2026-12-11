@@ -2,13 +2,13 @@
 
 Every permission an app can hold, and every item, token, market and BSV action the wallet performs, with the module that owns it. The last sections cover what is still missing and the state of countersigned (issuer-accepted) assets.
 
-Related: [`brc-wallet-feature-map.md`](./brc-wallet-feature-map.md) (feature → BRC), [`bnt-tokens.md`](./bnt-tokens.md), [`wallet-p2p-messagebox.md`](./wallet-p2p-messagebox.md).
+Related: [`multi-coin-and-swaps.md`](./multi-coin-and-swaps.md) (multi-coin, Arc USD, Solana Labs, swaps & wrapping), [`brc-wallet-feature-map.md`](./brc-wallet-feature-map.md) (feature → BRC), [`bnt-tokens.md`](./bnt-tokens.md), [`wallet-p2p-messagebox.md`](./wallet-p2p-messagebox.md).
 
 Specs: market listings are [BRC-254](../../BRCs-254/tokens/0254.md) (draft); tokens and issuer items are BNT, [BRC-255](../../BRCs-255/tokens/0255.md) (draft), planned in [`bnt-tokens.md`](./bnt-tokens.md). BRC-162 (BSV-21) and BRC-253 are not supported. This page and the drafts are published at `https://brc-cloud.bcryderman.workers.dev/docs`; paste that address into Apps → Open a web app to read them inside the wallet.
 
 ## 0. Asset profiles
 
-Profiles are specified in BRC-214 ([`docs/bsva/brcs/coins/0214.md`](bsva/brcs/coins/0214.md), held back, not submitted); apps read them with `listAssetProfiles`. Five are coin profiles that share the per-app payment budget: `bsv` (`createAction`), `coin:ltc`, `coin:bch`, `coin:btc` and `coin:doge` (BRC-213, [`docs/bsva/brcs/coins/0213.md`](bsva/brcs/coins/0213.md): native coins, spendable once buried on the wallet's own header chain — 6 confirmations on Litecoin and Bitcoin Cash, 3 on Bitcoin, 20 on Dogecoin — apps use `getCoinAddress` / `listCoins` / `sendCoins` with `chain: "ltc"`, `"bch"`, `"btc"` or `"doge"`; `sendCoins` takes an `identityKey` in place of `address` when the recipient's signed record names the chain, BRC-213 §7). The four asset profiles below are always per-action.
+Profiles are specified in BRC-214 ([`docs/bsva/brcs/coins/0214.md`](bsva/brcs/coins/0214.md), held back, not submitted); apps read them with `listAssetProfiles`. Six are coin/currency profiles that share the per-app payment budget: `bsv` (`createAction`), `coin:ltc`, `coin:bch`, `coin:btc`, `coin:doge` (BRC-213, [`docs/bsva/brcs/coins/0213.md`](bsva/brcs/coins/0213.md): native coins, spendable once buried on the wallet's own header chain — 6 confirmations on Litecoin and Bitcoin Cash, 3 on Bitcoin, 20 on Dogecoin — apps use `getCoinAddress` / `listCoins` / `sendCoins` with `chain: "ltc"`, `"bch"`, `"btc"` or `"doge"`; `sendCoins` takes an `identityKey` in place of `address` when the recipient's signed record names the chain, BRC-213 §7), and `arc-usd` (native Circle USDC on Circle Arc EVM, `getArcUsdAddress` / `listArcUsd` / `sendArcUsd`; optional Labs wrap/redeem methods attach when `Settings → Labs → Wrap USDC (Arc)` is enabled, with `executeArcUsdcFractionalize` / `executeArcUsdcRedeem` always per-action prompted). Experimental **Solana & SPL tokens** (`Settings → Labs → Solana & SPL tokens`) run over direct Solana JSON-RPC and a gated embedded webview Solana Wallet Standard bridge rather than BRC-214 profiles. See [`multi-coin-and-swaps.md`](./multi-coin-and-swaps.md). The four asset profiles below are always per-action.
 
 Every asset the wallet holds belongs to exactly one profile. A profile is a storage basket, an app permission scheme, a tag prefix and a set of actions. Granting one profile never grants another, and no asset changes profile.
 
@@ -27,16 +27,16 @@ Every asset the wallet holds belongs to exactly one profile. A profile is a stor
 
 ## 1. Bridge methods
 
-The bridge listens on `https://127.0.0.1:2121`, with an HTTP fallback on `http://127.0.0.1:3321` (`electron/httpServer.ts`). Gate sets live in `src/contracts/brc100.ts`. A method must also be in the handler manifest `src/contracts/brc100Handlers.ts`, or the bridge answers 404.
+The bridge listens on `https://127.0.0.1:2121`, with HTTP on `http://127.0.0.1:3321` (native Rust `native-desktop/src/brc100_server.rs` + `brc100_native.rs`). Gate sets live in `src/contracts/brc100.ts`. A method must also be in the handler manifest `src/contracts/brc100Handlers.ts`, or the bridge answers 404.
 
 | Gate | Methods | Behaviour |
 |---|---|---|
-| Public | `getVersion`, `getNetwork`, `getHeight`, `getHeaderForHeight` | No origin check |
+| Public | `getVersion`, `getNetwork`, `getHeight`, `getHeaderForHeight`, `health` | No origin check |
 | Silent | `isAuthenticated` | Never prompts |
 | Connect | `waitForAuthentication` | Shows the Connect prompt |
-| Connected | `getPublicKey`, `abortAction`, `listActions`, `listOutputs`, `getBalance`, `createHmac`, `verifyHmac`, `verifySignature`, `listCertificates`, `discoverByIdentityKey`, `discoverByAttributes`, `getClaimedCloudHandle`, `listAssetProfiles`, `listBntAssets`, `getCoinAddress`, `listCoins`, market reads | Connect only. `listOutputs` on an item, token, `iptft` or `iptnft` scope adds a view gate. |
-| Action | `sendCoins`, `withdrawLtc` (rewritten to `sendCoins` on chain `ltc` before any gate), `createAction`, `signAction`, `internalizeAction`, `relinquishOutput`, `relinquishCertificate`, `createSignature`, `encrypt`, `decrypt`, `revealCounterpartyKeyLinkage`, `revealSpecificKeyLinkage`, `proveCertificate`, `acquireCertificate`, `createAdminIdentityProof`, market writes, `issueBntAsset`, `mintBntAsset`, `transferBntAsset` | Connect, then an approval for each call. No two actions share consent. |
-| Migration | `getLegacyAddress`, `refreshLegacyAddress`, `listMigrationTxids`, `openKeyRecovery` | HandCash hosts only (`migration.ts`) |
+| Connected | `getPublicKey`, `abortAction`, `listActions`, `listOutputs`, `getBalance`, `verifyHmac`, `verifySignature`, `listCertificates`, `discoverByIdentityKey`, `discoverByAttributes`, `getClaimedCloudHandle`, `listAssetProfiles`, `listBntAssets`, `getCoinAddress`, `listCoins`, `getLtcDepositAddress`, `listLtcDeposits`, `getArcUsdAddress`, `listArcUsd`, `planArcUsdcFractionalize` / `planArcUsdcRedeem` / `listArcUsdcWrapClaims` / `getArcUsdcWrapSpendable` (Labs), market reads | Connect only. `listOutputs` on an item, token, `iptft` or `iptnft` scope adds a view gate. |
+| Action | `sendCoins`, `withdrawLtc` (rewritten to `sendCoins` on chain `ltc` before any gate), `sendArcUsd`, `executeArcUsdcFractionalize` (Labs), `executeArcUsdcRedeem` (Labs), `createAction`, `signAction`, `internalizeAction`, `relinquishOutput`, `relinquishCertificate`, `createSignature`, `createHmac`, `encrypt`, `decrypt`, `revealCounterpartyKeyLinkage`, `revealSpecificKeyLinkage`, `proveCertificate`, `acquireCertificate`, `createAdminIdentityProof`, market writes, `issueBntAsset`, `mintBntAsset`, `transferBntAsset` | Connect, then an approval for each call. No two actions share consent. |
+| Migration | `getLegacyAddress`, `refreshLegacyAddress`, `listMigrationTxids`, `openKeyRecovery`, `beginHandCashImport`, `completeHandCashImport` | HandCash hosts only (`migration.ts`) |
 
 Origin-limited HandCash methods:
 
@@ -64,12 +64,12 @@ All grants are stored per account (`accountLocalKey`). Grants, prompts and activ
 | **Countersigned item view** | `listOutputs` on `p iptnft all \| asset \| collection \| id` | Same, its own grant | Disconnect |
 | **Item and token receive** | Later item or token `internalizeAction` calls without a prompt | First approved receive | Disconnect |
 | **BSV receive** | Plain BSV `internalizeAction` without a prompt | On by default; "Require receive approval" opts out | Opt-out or disconnect |
-| **Auto-pay** | `createAction` paying up to `maxUsd` (default $10) per `windowHours` (default 24); never `signAction` | App details | Cleared or disconnect |
-| **Spending authorization** (BRC-73) | Replaces the auto-pay window with a monthly cap from the app manifest; auto-pay must be on | Connect, from `metanet.groupPermissions.spendingAuthorization` | Disconnect |
+| **Auto-pay** | Plain coin payments (`createAction`, `sendCoins`, `sendArcUsd`) up to `maxUsd` (default $10) per `windowHours` (default 24), valued at live fiat USD (`coinBudgetSats` / `usdcBudgetSats`); never `signAction` or wrap/redeem | App details | Cleared or disconnect |
+| **Spending authorization** (BRC-73) | Replaces the auto-pay window with a shared monthly cap across BSV and supported payment coins (`coin:*`, `arc-usd`); auto-pay must be on | Connect, from `metanet.groupPermissions.spendingAuthorization` | Disconnect |
 | **Identity proof** | `proveCertificate` without a prompt | Auto inside the fresh-connect window, then for the session in memory | Session end |
 | **Held-row spend label** | `createAction` label `p 1sat input id <key>` names the one held output this action may spend | Per action, inside the action prompt | Single use |
 
-Always prompted, never covered by a grant: item and token sends, mints, identity-signed issuance, every market write, `createSignature`, encryption and key linkage. Prompt wording comes from `summarizeAction` (`permissions.ts`). Market prompts show the item and "Total includes the 5% market fee".
+Always prompted, never covered by a grant: item and token sends, mints, identity-signed issuance, every market write, `executeArcUsdcFractionalize`, `executeArcUsdcRedeem`, `createSignature`, `createHmac`, encryption and key linkage. Prompt wording comes from `summarizeAction` (`permissions.ts`). Market prompts show the item and "Total includes the 5% market fee". Approved actions and denied app view/action requests (such as `View outputs` or `View collectables`) are recorded per origin in Activity (`ACTION` / `DENIED`) for user visibility.
 
 Not implemented: BRC-73 protocol, basket, certificate and counterparty grants. Calls that would use them prompt each time. Persisted grants never expire.
 
@@ -140,15 +140,18 @@ Version 1 signed the asset `NONE|ANYONECANPAY`, and the index served that signat
 
 Minimum price 20 sats. Fee 5% (`MARKET_FEE_BASIS_POINTS`).
 
-## 6. BSV actions
+## 6. BSV, multi-coin, and swap actions
 
 | Action | Owner |
 |---|---|
-| Send to an address | `sendSatsToAddress`, `bsvSendMachine` |
-| Pay an identity (BRC-29) | `sendBrc29ToIdentityKey`, `brc29SendMachine`, outbox retry |
+| Send BSV to an address | `sendSatsToAddress`, `bsvSendMachine` |
+| Pay an identity in BSV (BRC-29) | `sendBrc29ToIdentityKey`, `brc29SendMachine`, outbox retry |
 | Receive BRC-29 | `internalizeBrc29Payment`; `brc29:` and `peerpay:` URIs |
+| Native UTXO coins (LTC, BCH, BTC, DOGE) | `coins/coinWallet.ts`, `coinMethods.ts`, `coinPaymentBox.ts`, Rust `coin_wallet.rs` / `coin_tx.rs` |
+| Native Arc USD (Circle USDC on Arc) & Wrap Lab | `arcUsdc/arcUsdWallet.ts`, `arcUsdc/wrap.ts`, Rust `arc_usd.rs` |
+| Solana & SPL tokens (Labs) | `solana/solanaWallet.ts`, Rust `solana.rs` / `solana_bridge.rs` |
+| Cross-chain coin swaps (P2P HTLC + Exolix) | `swap/` (`routing.ts`, `exolixSwap.ts`, `settle.ts`, `settleRunner.ts`, `swapMachine`, `swapSettleMachine`), Rust `swap_service.rs` / `swap_settle.rs` — see [`multi-coin-and-swaps.md`](./multi-coin-and-swaps.md) |
 | Legacy sweep | `legacySweepPath.ts`, `importLegacyUtxos`, `phraseSweep.ts` |
-| Buy or sell BSV for another coin | `marketSwap.ts` opens the external swap page; nothing is signed in the wallet |
 | Chat payments | BRC-218 `/pay`, `/request`, `/tip` |
 
 ## 7. Missing

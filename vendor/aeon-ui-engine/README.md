@@ -176,9 +176,9 @@ function AsyncSurface() {
 
 See [docs/PRIMITIVE_COVERAGE.md](./docs/PRIMITIVE_COVERAGE.md).
 
-## App data: one store
+## App data: optional store
 
-Each app keeps its data in one `createAeonStore`: every entity once, by id, in its slice. Components never copy it. They read through selectors and show state through `data-aeon-*` attributes. Every change is an event sent to the store.
+Apps **can** keep shared entity data in one `createAeonStore` (optional). Charts, machines, and `data-aeon-state` work without it — HandCash and Alignity stay on their own machines and `createChartCache` until they choose the store. When you do use it: every entity once, by id, in its slice; components read through selectors; every change is an event.
 
 ```tsx
 import { createAeonStore, defineSlice, entityAttrs, queryAttrs, webStorageAdapter } from '@aeon-ui/primitives'
@@ -207,7 +207,7 @@ function PaymentRow({ id }: { id: string }) {
 - **Queries:** `QUERY.FETCH`, `QUERY.REFRESH` and `QUERY.INVALIDATE { query | tag }` run on the chart cache's states (`idle`, `loading`, `ready`, `stale`, `refreshing`, `failed`). `STORE.INVALIDATE` reloads every watched query (for reconnect or window focus). `STORE.CLEAR` drops all data, running loads and the saved copy (for lock or account switch).
 - **Persistence:** only confirmed values are saved, after a short quiet delay. A `version` bump runs `migrate`; without one, older saved data is dropped. Data written during start-up wins over the saved copy. Slices with `persist: false` stay in memory.
 - **Charts:** invoke `store.actor` with `input: { select }` to get `STORE.UPDATE` whenever the selection changes. Store events sent to it are forwarded to the store.
-- **Never stored:** store ids, slice names and entity fields at any depth that name secrets, keys, seeds, passwords or spend are refused.
+- **When used — never stored:** if you adopt the store, ids, slice names and entity fields at any depth that name secrets, keys, seeds, passwords or spend are refused. Apps that skip the store are unaffected.
 
 ## Example
 

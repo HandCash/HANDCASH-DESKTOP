@@ -22,6 +22,9 @@ You are building UI with **Aeon UI**, a React component library powered by finit
 7. Prefer \`@aeon-ui/react\` (headless) or \`@aeon-ui/ui\` (styled). Relative TS imports use \`.js\` extensions inside the Aeon monorepo only.
 8. Primitives stay **universal** — never invent niche components (dating, colour-blind test, pong). Compose from generic parts.
 
+## App store (optional)
+\`createAeonStore\` / \`useAeonSelector\` / \`useAeonQuery\` are optional caching for shared entity state. Do **not** migrate an app onto them unless the user asked. Existing XState machines, \`createChartCache\`, and \`data-aeon-state\` on charts stay valid on their own — never block HandCash or Alignity work on adopting the store.
+
 ## DOM contract
 Every interactive surface sets anatomy via \`partAttrs\` from \`@aeon-ui/core\`:
 - \`data-aeon-scope\` — family (\`button\`, \`async\`, \`field\`, …)
