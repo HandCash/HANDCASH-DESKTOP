@@ -90,6 +90,8 @@ pub struct CollectablesState {
     pub select_mode: bool,
     pub selected: BTreeSet<String>,
     pub send_recipient: String,
+    pub send_reviewing: bool,
+    pub send_busy: bool,
     pub send_status: Option<String>,
     pub burn_confirm: String,
     pub burn_status: Option<String>,
@@ -447,14 +449,19 @@ pub fn project_collectable_detail(
         .text(item.map(|i| i.name.as_str()).unwrap_or("Collectable"));
     if let Some(it) = item {
         let status = if it.authenticity_status == "brc150" {
-            "BRC-150 proven"
+            "Verified · 1sat"
         } else {
             "Unproven (indexer metadata only)"
         };
+        let id_tag = format!("origin:{}", it.origin_outpoint.replace('.', "_"));
         builder
             .p(panel)
             .inline_style("margin:0;font-size:13px;opacity:0.85;")
             .text(format!("Authenticity: {status}"));
+        builder
+            .p(panel)
+            .inline_style("margin:0;font-size:12px;opacity:0.75;")
+            .text(format!("ID tag: {id_tag}"));
         builder
             .p(panel)
             .inline_style("margin:0;font-size:12px;opacity:0.75;")
@@ -550,13 +557,40 @@ pub fn project_send_collectables(
             .inline_style("margin:0;font-size:13px;opacity:0.85;")
             .text(msg.clone());
     }
-    let btn = builder
-        .button(panel)
-        .class("btn btn-primary")
-        .clickable()
-        .text("Review item send")
-        .finish();
-    actions.on_click(btn, TreeAction::ReviewSendCollectables(outpoints.to_vec()));
+    if st.send_reviewing {
+        builder
+            .div(panel)
+            .inline_style("display:flex;gap:8px;")
+            .children(|b, row| {
+                let back_btn = b
+                    .button(row)
+                    .class("btn btn-ghost")
+                    .clickable()
+                    .text("Edit recipient")
+                    .finish();
+                actions.on_click(back_btn, TreeAction::BackFromSendCollectables);
+                let confirm_btn = b
+                    .button(row)
+                    .class("btn btn-primary")
+                    .clickable()
+                    .text(if st.send_busy { "Sending…" } else { "Confirm item send" })
+                    .finish();
+                if !st.send_busy {
+                    actions.on_click(
+                        confirm_btn,
+                        TreeAction::ConfirmSendCollectables(outpoints.to_vec()),
+                    );
+                }
+            });
+    } else {
+        let btn = builder
+            .button(panel)
+            .class("btn btn-primary")
+            .clickable()
+            .text("Review item send")
+            .finish();
+        actions.on_click(btn, TreeAction::ReviewSendCollectables(outpoints.to_vec()));
+    }
 }
 
 pub fn project_burn_collectables(

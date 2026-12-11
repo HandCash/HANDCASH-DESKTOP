@@ -167,6 +167,7 @@ pub struct ItemHistoryEventView {
 #[component]
 pub fn AssetHistoryList(
     events: Vec<ItemHistoryEventView>,
+    #[props(default)] on_open_event: Option<EventHandler<String>>,
     #[props(default)] on_open_contact: Option<EventHandler<String>>,
     #[props(default)] on_open_asset: Option<EventHandler<String>>,
 ) -> Element {
@@ -208,7 +209,23 @@ pub fn AssetHistoryList(
                             }
                         }
                         div { class: "item-history-copy",
-                            strong { "{ev.title}" }
+                            if let Some(cb) = on_open_event {
+                                {
+                                    let ev_id = ev.id.clone();
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            class: "payment-tx-id is-link",
+                                            style: "text-align:left;font-weight:700;",
+                                            title: "View transaction",
+                                            onclick: move |_| cb.call(ev_id.clone()),
+                                            "{ev.title}"
+                                        }
+                                    }
+                                }
+                            } else {
+                                strong { "{ev.title}" }
+                            }
                             span { "{ev.detail}" }
                             if ev.contact_label.is_some() || ev.asset_name.is_some() {
                                 div { class: "item-history-links",
@@ -984,18 +1001,243 @@ pub fn BntAssetDetailsPanel(
     chain: String,
     snap: WalletSnapshot,
     mut nav_child: Signal<Option<NavChild>>,
+    mut dock_spec: Signal<Option<crate::ui::chrome::DockSpec>>,
+    dock_trigger: Signal<crate::ui::chrome::DockTrigger>,
     mut toast: Signal<Option<ToastNotice>>,
 ) -> Element {
+    use crate::ui::chrome::{ActionIcon, ActionTone, DockActionSpec, DockSpec};
     let services = use_context::<Arc<crate::state::AppServices>>();
     let mut recipient = use_signal(String::new);
     let mut amount = use_signal(String::new);
     let action_chart = use_aeon_machine::<handcash_machines::async_action::AsyncActionMachine>();
+    let last_seq = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(dock_trigger.read().seq)));
 
     let asset_opt = snap
         .bnt_assets
         .iter()
         .find(|a| a.asset_id.eq_ignore_ascii_case(&asset_id))
         .cloned();
+
+    let is_busy = matches!(
+        action_chart.state(),
+        handcash_machines::async_action::AsyncActionState::Busy
+    );
+
+    let desired_dock = asset_opt.as_ref().map(|a| {
+        let is_nft = a.kind == "item";
+        let burn = DockActionSpec::new(
+            "burn",
+            if is_nft { "Burn item" } else { "Burn" },
+            ActionTone::Danger,
+            ActionIcon::Fire,
+        )
+        .short_label("Burn")
+        .disabled(is_busy);
+        let send = DockActionSpec::new(
+            "send",
+            if is_nft { "Send item" } else { "Send" },
+            ActionTone::Primary,
+            ActionIcon::Send,
+        )
+        .short_label("Send")
+        .disabled(is_busy);
+        if a.image_url.as_deref().is_some_and(|u| u.starts_with("data:")) {
+            DockSpec::three(
+                if is_nft { "Collectable actions" } else { "Token actions" },
+                burn,
+                DockActionSpec::new(
+                    "save-image",
+                    "Save image",
+                    ActionTone::Secondary,
+                    ActionIcon::Download,
+                )
+                .short_label("Save")
+                .disabled(is_busy),
+                send,
+            )
+        } else {
+            DockSpec {
+                aria_label: if is_nft { "Collectable actions" } else { "Token actions" },
+                secondary: Some(burn),
+                primary: send,
+            }
+        }
+    });
+    if *dock_spec.peek() != desired_dock {
+        dock_spec.set(desired_dock);
+    }
+
+    {
+        let asset_for_dock = asset_opt.clone();
+        let svc_dock = Arc::clone(&services);
+        let last_seq_eff = last_seq.clone();
+        use_effect(move || {
+            let trig = *dock_trigger.read();
+            if trig.seq == last_seq_eff.get() {
+                return;
+            }
+            last_seq_eff.set(trig.seq);
+            let Some(ref a) = asset_for_dock else {
+                return;
+            };
+            let is_nft = a.kind == "item";
+            let lbl = bnt_asset_view_from_snapshot(a).display_label();
+            match trig.action_id {
+                "save-image" => {
+                    if let Some(ref img) = a.image_url {
+                        crate::ui::collectables::save_image(img.clone(), lbl, toast);
+                    }
+                }
+                "burn" => {
+                    let units = if is_nft {
+                        Some("1".to_string())
+                    } else {
+                        parse_token_amount(&amount.read(), a.dec as u32)
+                    };
+                    let Some(units) = units else {
+                        action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail {
+                            error: "Enter a valid positive amount above to burn.".to_string(),
+                        });
+                        return;
+                    };
+                    let svc = Arc::clone(&svc_dock);
+                    let aid = a.asset_id.clone();
+                    action_chart.send(handcash_machines::async_action::AsyncActionEvent::Start {
+                        action: "Burning…".to_string(),
+                    });
+                    spawn(async move {
+                        let svc_inner = Arc::clone(&svc);
+                        let res = svc
+                            .engine
+                            .runtime_handle()
+                            .spawn_blocking(move || {
+                                let active = {
+                                    let guard = svc_inner.session.lock().map_err(|_| "Session locked.".to_string())?;
+                                    let a = guard.as_ref().ok_or_else(|| "Unlock the wallet first.".to_string())?;
+                                    (a.summary.clone(), a.deriver.clone())
+                                };
+                                let reply = crate::bnt_native::burn_bnt_asset(
+                                    &svc_inner,
+                                    &active.0,
+                                    &active.1,
+                                    &serde_json::json!({ "assetId": aid, "amount": units }),
+                                    Some("handcash".to_string()),
+                                );
+                                if reply.status == 200 {
+                                    Ok(())
+                                } else {
+                                    let desc = serde_json::from_str::<serde_json::Value>(&reply.body)
+                                        .ok()
+                                        .and_then(|v| v.get("description").and_then(|d| d.as_str()).map(ToString::to_string))
+                                        .unwrap_or_else(|| reply.body.clone());
+                                    Err(desc)
+                                }
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("Burn task failed: {e}")));
+                        match res {
+                            Ok(()) => {
+                                action_chart.send(handcash_machines::async_action::AsyncActionEvent::Succeed);
+                                toast.set(Some(ToastNotice {
+                                    title: format!("Burned {lbl}"),
+                                    body: None,
+                                    tone: "success",
+                                }));
+                                nav_child.set(None);
+                            }
+                            Err(err) => action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail { error: err }),
+                        }
+                    });
+                }
+                "send" => {
+                    let raw_rec = recipient.read().trim().to_string();
+                    if raw_rec.is_empty() {
+                        action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail {
+                            error: "Enter a recipient ($handle or identity key) above to send.".to_string(),
+                        });
+                        return;
+                    }
+                    let units = if is_nft {
+                        Some("1".to_string())
+                    } else {
+                        parse_token_amount(&amount.read(), a.dec as u32)
+                    };
+                    let Some(units) = units else {
+                        action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail {
+                            error: "Enter a valid positive amount above to send.".to_string(),
+                        });
+                        return;
+                    };
+                    let svc = Arc::clone(&svc_dock);
+                    let aid = a.asset_id.clone();
+                    let mode = a.mode.clone();
+                    action_chart.send(handcash_machines::async_action::AsyncActionEvent::Start {
+                        action: "Sending…".to_string(),
+                    });
+                    spawn(async move {
+                        let svc_inner = Arc::clone(&svc);
+                        let res = svc
+                            .engine
+                            .runtime_handle()
+                            .spawn_blocking(move || {
+                                let active = {
+                                    let guard = svc_inner.session.lock().map_err(|_| "Session locked.".to_string())?;
+                                    let a = guard.as_ref().ok_or_else(|| "Unlock the wallet first.".to_string())?;
+                                    (a.summary.clone(), a.deriver.clone())
+                                };
+                                let recipient_key = resolve_bnt_recipient_key(&svc_inner, &active.0, &raw_rec)?;
+                                let body = serde_json::json!({
+                                    "assetId": aid,
+                                    "recipient": recipient_key,
+                                    "amount": units,
+                                });
+                                let reply = if mode == "countersign" {
+                                    crate::bnt_native::transfer_countersigned_asset(
+                                        &svc_inner,
+                                        &active.0,
+                                        &active.1,
+                                        &body,
+                                        Some("handcash".to_string()),
+                                    )
+                                } else {
+                                    crate::bnt_native::transfer_bnt_asset(
+                                        &svc_inner,
+                                        &active.0,
+                                        &active.1,
+                                        &body,
+                                        Some("handcash".to_string()),
+                                    )
+                                };
+                                if reply.status == 200 {
+                                    Ok(())
+                                } else {
+                                    let desc = serde_json::from_str::<serde_json::Value>(&reply.body)
+                                        .ok()
+                                        .and_then(|v| v.get("description").and_then(|d| d.as_str()).map(ToString::to_string))
+                                        .unwrap_or_else(|| reply.body.clone());
+                                    Err(desc)
+                                }
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("Transfer task failed: {e}")));
+                        match res {
+                            Ok(()) => {
+                                action_chart.send(handcash_machines::async_action::AsyncActionEvent::Succeed);
+                                toast.set(Some(ToastNotice {
+                                    title: format!("Sent {lbl}"),
+                                    body: None,
+                                    tone: "success",
+                                }));
+                                nav_child.set(None);
+                            }
+                            Err(err) => action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail { error: err }),
+                        }
+                    });
+                }
+                _ => {}
+            }
+        });
+    }
 
     let Some(asset) = asset_opt else {
         return rsx! {
@@ -1044,10 +1286,6 @@ pub fn BntAssetDetailsPanel(
             }
         });
 
-    let is_busy = matches!(
-        action_chart.state(),
-        handcash_machines::async_action::AsyncActionState::Busy
-    );
     let status_msg = if is_busy {
         action_chart.context().action.clone()
     } else {
@@ -1056,17 +1294,11 @@ pub fn BntAssetDetailsPanel(
 
     let asset_id_copy = asset.asset_id.clone();
     let asset_id_meta = asset.asset_id.clone();
+    let id_tag_meta = format!("{basket_name}:{}", asset.asset_id);
+    let id_tag_display = truncate_mid(&id_tag_meta, 16);
     let deploy_meta = asset.deploy.clone();
     let col_meta = asset.collection.clone();
     let first_issuer_meta = asset.issuers.first().cloned();
-    let asset_id_send = asset.asset_id.clone();
-    let asset_id_burn = asset.asset_id.clone();
-    let asset_mode_send = asset.mode.clone();
-    let asset_dec = asset.dec;
-    let svc_send = Arc::clone(&services);
-    let svc_burn = Arc::clone(&services);
-    let label_send = label.clone();
-    let label_burn = label.clone();
 
     rsx! {
         div {
@@ -1175,164 +1407,42 @@ pub fn BntAssetDetailsPanel(
                 if let Some(ref text) = status_msg {
                     p { class: "settings-row-desc", "{text}" }
                 }
-                div { class: "actions",
-                    button {
-                        r#type: "button",
-                        class: "btn btn-ghost btn-icon",
-                        disabled: is_busy,
-                        onclick: move |_| {
-                            let units = if is_item {
-                                Some("1".to_string())
-                            } else {
-                                parse_token_amount(&amount.read(), asset_dec as u32)
-                            };
-                            let Some(units) = units else {
-                                action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail {
-                                    error: "Enter a valid positive amount to burn.".to_string(),
-                                });
-                                return;
-                            };
-                            let svc = Arc::clone(&svc_burn);
-                            let aid = asset_id_burn.clone();
-                            let lbl = label_burn.clone();
-                            action_chart.send(handcash_machines::async_action::AsyncActionEvent::Start {
-                                action: "Burning…".to_string(),
-                            });
-                            spawn(async move {
-                                let svc_inner = Arc::clone(&svc);
-                                let res = svc
-                                    .engine
-                                    .runtime_handle()
-                                    .spawn_blocking(move || {
-                                        let active = {
-                                            let guard = svc_inner.session.lock().map_err(|_| "Session locked.".to_string())?;
-                                            let a = guard.as_ref().ok_or_else(|| "Unlock the wallet first.".to_string())?;
-                                            (a.summary.clone(), a.deriver.clone())
-                                        };
-                                        let reply = crate::bnt_native::burn_bnt_asset(
-                                            &svc_inner,
-                                            &active.0,
-                                            &active.1,
-                                            &serde_json::json!({ "assetId": aid, "amount": units }),
-                                            Some("handcash".to_string()),
-                                        );
-                                        if reply.status == 200 {
-                                            Ok(())
-                                        } else {
-                                            let desc = serde_json::from_str::<serde_json::Value>(&reply.body)
-                                                .ok()
-                                                .and_then(|v| v.get("description").and_then(|d| d.as_str()).map(ToString::to_string))
-                                                .unwrap_or_else(|| reply.body.clone());
-                                            Err(desc)
-                                        }
-                                    })
-                                    .await
-                                    .unwrap_or_else(|e| Err(format!("Burn task failed: {e}")));
-                                match res {
-                                    Ok(()) => {
-                                        action_chart.send(handcash_machines::async_action::AsyncActionEvent::Succeed);
-                                        toast.set(Some(ToastNotice {
-                                            title: format!("Burned {lbl}"),
-                                            body: None,
-                                            tone: "success",
-                                        }));
-                                        nav_child.set(None);
-                                    }
-                                    Err(err) => action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail { error: err }),
-                                }
-                            });
-                        },
-                        FireIcon { size: 15 }
-                        span { "Burn" }
-                    }
-                    button {
-                        r#type: "button",
-                        class: "btn btn-primary btn-icon",
-                        disabled: is_busy,
-                        onclick: move |_| {
-                            let units = if is_item {
-                                Some("1".to_string())
-                            } else {
-                                parse_token_amount(&amount.read(), asset_dec as u32)
-                            };
-                            let Some(units) = units else {
-                                action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail {
-                                    error: "Enter a valid positive amount to send.".to_string(),
-                                });
-                                return;
-                            };
-                            let raw_rec = recipient.read().clone();
-                            let svc = Arc::clone(&svc_send);
-                            let aid = asset_id_send.clone();
-                            let mode = asset_mode_send.clone();
-                            let lbl = label_send.clone();
-                            action_chart.send(handcash_machines::async_action::AsyncActionEvent::Start {
-                                action: "Sending…".to_string(),
-                            });
-                            spawn(async move {
-                                let svc_inner = Arc::clone(&svc);
-                                let res = svc
-                                    .engine
-                                    .runtime_handle()
-                                    .spawn_blocking(move || {
-                                        let active = {
-                                            let guard = svc_inner.session.lock().map_err(|_| "Session locked.".to_string())?;
-                                            let a = guard.as_ref().ok_or_else(|| "Unlock the wallet first.".to_string())?;
-                                            (a.summary.clone(), a.deriver.clone())
-                                        };
-                                        let recipient_key = resolve_bnt_recipient_key(&svc_inner, &active.0, &raw_rec)?;
-                                        let body = serde_json::json!({
-                                            "assetId": aid,
-                                            "recipient": recipient_key,
-                                            "amount": units,
-                                        });
-                                        let reply = if mode == "countersign" {
-                                            crate::bnt_native::transfer_countersigned_asset(
-                                                &svc_inner,
-                                                &active.0,
-                                                &active.1,
-                                                &body,
-                                                Some("handcash".to_string()),
-                                            )
-                                        } else {
-                                            crate::bnt_native::transfer_bnt_asset(
-                                                &svc_inner,
-                                                &active.0,
-                                                &active.1,
-                                                &body,
-                                                Some("handcash".to_string()),
-                                            )
-                                        };
-                                        if reply.status == 200 {
-                                            Ok(())
-                                        } else {
-                                            let desc = serde_json::from_str::<serde_json::Value>(&reply.body)
-                                                .ok()
-                                                .and_then(|v| v.get("description").and_then(|d| d.as_str()).map(ToString::to_string))
-                                                .unwrap_or_else(|| reply.body.clone());
-                                            Err(desc)
-                                        }
-                                    })
-                                    .await
-                                    .unwrap_or_else(|e| Err(format!("Transfer task failed: {e}")));
-                                match res {
-                                    Ok(()) => {
-                                        action_chart.send(handcash_machines::async_action::AsyncActionEvent::Succeed);
-                                        toast.set(Some(ToastNotice {
-                                            title: format!("Sent {lbl}"),
-                                            body: None,
-                                            tone: "success",
-                                        }));
-                                        nav_child.set(None);
-                                    }
-                                    Err(err) => action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail { error: err }),
-                                }
-                            });
-                        },
-                        SendIcon { size: 15 }
-                        span { "Send" }
-                    }
-                }
+            }
+
+            AssetHistoryList {
+                events: {
+                    let now_ts = crate::state::now_ms();
+                    let dep_tx = asset.deploy.split(['_', '.']).next().unwrap_or("");
+                    snap.activity
+                        .iter()
+                        .filter(|row| {
+                            let m = snap.activity_meta.get(&row.activity_id);
+                            (!dep_tx.is_empty() && row.txid.as_deref() == Some(dep_tx))
+                                || m.is_some_and(|x| {
+                                    x.token_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&asset.asset_id))
+                                        || x.item_origin.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&asset.asset_id))
+                                })
+                                || (!label.trim().is_empty() && row.title.contains(&label))
+                        })
+                        .take(25)
+                        .map(|row| ItemHistoryEventView {
+                            id: row.activity_id.clone(),
+                            kind: row.kind.clone(),
+                            title: crate::ui::activity::activity_row_title(row, snap.activity_meta.get(&row.activity_id)),
+                            detail: row
+                                .txid
+                                .as_deref()
+                                .map(|t| truncate_mid(t, 10))
+                                .unwrap_or_default(),
+                            when_label: Some(crate::ui::activity::format_activity_when(row.sort_ts_ms, now_ts)),
+                            contact_label: row.counterparty.clone(),
+                            asset_name: None,
+                        })
+                        .collect()
+                },
+                on_open_event: Some(EventHandler::new(move |aid: String| {
+                    nav_child.set(Some(NavChild::PaymentDetails(aid)));
+                })),
             }
 
             dl { class: "collectable-details-meta",
@@ -1374,9 +1484,49 @@ pub fn BntAssetDetailsPanel(
                 }
                 dt { "Basket" }
                 dd { span { class: "mono", "{basket_name}" } }
+                dt { "ID tag" }
+                dd {
+                    button {
+                        r#type: "button",
+                        class: "mono collectable-meta-copy",
+                        title: "Click to copy ID tag\n{id_tag_meta}",
+                        onclick: move |_| {
+                            let _ = copy_to_clipboard(&id_tag_meta);
+                            toast.set(Some(ToastNotice {
+                                title: "ID tag copied".into(),
+                                body: Some(truncate_mid(&id_tag_meta, 14)),
+                                tone: "success",
+                            }));
+                        },
+                        span { class: "collectable-meta-copy-text", "{id_tag_display}" }
+                        CopyIcon { size: 12 }
+                    }
+                }
                 if let Some(col) = col_meta {
-                    dt { "Collection" }
-                    dd { span { class: "mono", "{truncate_mid(&col, 14)}" } }
+                    {
+                        let col_copy = col.clone();
+                        let col_short = truncate_mid(&col, 14);
+                        rsx! {
+                            dt { "Collection" }
+                            dd {
+                                button {
+                                    r#type: "button",
+                                    class: "mono collectable-meta-copy",
+                                    title: "Click to copy collection\n{col_copy}",
+                                    onclick: move |_| {
+                                        let _ = copy_to_clipboard(&col_copy);
+                                        toast.set(Some(ToastNotice {
+                                            title: "Collection copied".into(),
+                                            body: Some(truncate_mid(&col_copy, 12)),
+                                            tone: "success",
+                                        }));
+                                    },
+                                    span { class: "collectable-meta-copy-text", "{col_short}" }
+                                    CopyIcon { size: 12 }
+                                }
+                            }
+                        }
+                    }
                 }
                 if let Some(iss_k) = first_issuer_meta {
                     dt { "Issuer" }

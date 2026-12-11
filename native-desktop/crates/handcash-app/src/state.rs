@@ -690,12 +690,23 @@ impl<'a> IssuerDisplayContext<'a> {
             let known_names = self
                 .known_names
                 .get_or_insert_with(|| self.services.known_identity_names(self.chain));
+            let filtered_known: Vec<(String, String)> = known_names
+                .iter()
+                .filter(|(id, _)| {
+                    !id.eq_ignore_ascii_case(&norm_key)
+                        && !bap
+                            .linked_identity_keys
+                            .iter()
+                            .any(|k| k.eq_ignore_ascii_case(id))
+                })
+                .cloned()
+                .collect();
             let trust = compute_issuer_trust_state(
                 &bap.bap_id,
                 &bap.name,
                 Some(&bap.bap_id),
                 verified_list,
-                known_names,
+                &filtered_known,
             );
             ResolvedIssuerDisplay {
                 identity_key: norm_key,
@@ -1496,6 +1507,178 @@ fn resolve_activity_image(
     None
 }
 
+/// True when an inscription origin is an in-flight placeholder (`<txid>_pending`).
+fn is_pending_origin_placeholder(raw: Option<&str>) -> bool {
+    raw.is_some_and(|s| s.trim().to_ascii_lowercase().ends_with("_pending"))
+}
+
+fn asset_real_keys(a: &ActivityAssetDetail) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(ref tid) = a.token_id {
+        let t = tid.trim().to_ascii_lowercase();
+        if !t.is_empty() {
+            keys.push(format!("tok:{t}"));
+        }
+    }
+    if let Some(ref o) = a.origin {
+        if !is_pending_origin_placeholder(Some(o)) {
+            let k = origin_art_key(o);
+            if !k.is_empty() {
+                keys.push(k);
+            }
+        }
+    }
+    if let Some(ref op) = a.outpoint {
+        if !is_pending_origin_placeholder(Some(op)) {
+            let k = origin_art_key(op);
+            if !k.is_empty() && !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+    }
+    keys
+}
+
+fn merge_asset_detail(dst: &mut ActivityAssetDetail, src: ActivityAssetDetail) {
+    if dst.name.trim().is_empty() || dst.name.eq_ignore_ascii_case("collectable") {
+        if !src.name.trim().is_empty() && !src.name.eq_ignore_ascii_case("collectable") {
+            dst.name = src.name;
+        }
+    }
+    if dst.outpoint.is_none() || is_pending_origin_placeholder(dst.outpoint.as_deref()) {
+        if src.outpoint.is_some() && !is_pending_origin_placeholder(src.outpoint.as_deref()) {
+            dst.outpoint = src.outpoint;
+        }
+    }
+    if dst.origin.is_none() || is_pending_origin_placeholder(dst.origin.as_deref()) {
+        if src.origin.is_some() && !is_pending_origin_placeholder(src.origin.as_deref()) {
+            dst.origin = src.origin;
+        }
+    }
+    let upgrade_img = src.image.as_deref().is_some_and(|u| u.starts_with("data:"))
+        && dst.image.as_deref().is_none_or(|u| !u.starts_with("data:"));
+    if dst.image.is_none() || upgrade_img {
+        dst.image = src.image;
+    }
+    if dst.app.is_none() {
+        dst.app = src.app;
+    }
+    dst.proven |= src.proven;
+    if dst.role.as_deref() == Some("spent") && src.role.as_deref().is_some_and(|r| r != "spent") {
+        dst.role = src.role;
+    }
+}
+
+/// Mirror TS `activityRecords.ts` `distinctAssetGroups`: deduplicate non-token collectable
+/// legs belonging to the same item (shared origin/outpoint across legs, `_pending` placeholders,
+/// or a purchase + receive leg pair naming the same single item) and recompute `batch_count`.
+fn dedup_item_assets(meta: &mut ActivityDisplayMeta) {
+    if meta.is_token || !meta.is_item {
+        return;
+    }
+    let mut deduped: Vec<ActivityAssetDetail> = Vec::with_capacity(meta.assets.len());
+    for incoming in std::mem::take(&mut meta.assets) {
+        let inc_keys = asset_real_keys(&incoming);
+        let inc_pending = is_pending_origin_placeholder(incoming.origin.as_deref())
+            && incoming.outpoint.is_none();
+        let inc_generic_name = incoming.name.trim().is_empty()
+            || incoming.name.eq_ignore_ascii_case("collectable");
+        // 1. Match by any shared normalized key (origin or outpoint, including cross-field).
+        let mut target_idx = if !inc_keys.is_empty() {
+            deduped.iter().position(|existing| {
+                let ex_keys = asset_real_keys(existing);
+                inc_keys.iter().any(|k| ex_keys.iter().any(|ek| ek == k))
+            })
+        } else {
+            None
+        };
+        // 2. Fold keyless / `_pending` placeholder legs into an existing real item leg.
+        if target_idx.is_none() && (inc_keys.is_empty() || inc_pending) && !deduped.is_empty() {
+            target_idx = deduped
+                .iter()
+                .position(|ex| !inc_generic_name && ex.name.eq_ignore_ascii_case(&incoming.name))
+                .or(Some(0));
+        }
+        // 3. Fold purchase + receive legs of one item where one has only origin and the other has
+        //    only the newly created tip outpoint (same non-generic item name or placeholder).
+        if target_idx.is_none() && !inc_generic_name {
+            target_idx = deduped.iter().position(|ex| {
+                ex.name.eq_ignore_ascii_case(&incoming.name)
+                    && ((ex.origin.is_some() && incoming.origin.is_none())
+                        || (ex.origin.is_none() && incoming.origin.is_some())
+                        || (ex.outpoint.is_some() && incoming.outpoint.is_none())
+                        || (ex.outpoint.is_none() && incoming.outpoint.is_some())
+                        || is_pending_origin_placeholder(ex.origin.as_deref()))
+            });
+        }
+        // 4. If an earlier placeholder leg had no real keys, merge incoming into it.
+        if target_idx.is_none() {
+            target_idx = deduped.iter().position(|ex| {
+                let ex_keys = asset_real_keys(ex);
+                ex_keys.is_empty()
+                    && (ex.name.eq_ignore_ascii_case("collectable")
+                        || ex.name.eq_ignore_ascii_case(&incoming.name))
+            });
+        }
+        if let Some(idx) = target_idx {
+            merge_asset_detail(&mut deduped[idx], incoming);
+        } else {
+            deduped.push(incoming);
+        }
+    }
+    // Drop trailing duplicate keys if two groups became linked after merging.
+    let mut merged: Vec<ActivityAssetDetail> = Vec::with_capacity(deduped.len());
+    for item in deduped {
+        let keys = asset_real_keys(&item);
+        if let Some(idx) = merged.iter().position(|ex| {
+            let ex_keys = asset_real_keys(ex);
+            !keys.is_empty() && keys.iter().any(|k| ex_keys.iter().any(|ek| ek == k))
+        }) {
+            merge_asset_detail(&mut merged[idx], item);
+        } else {
+            merged.push(item);
+        }
+    }
+    meta.assets = merged;
+    meta.batch_count = meta.assets.len().max(1) as u32;
+    meta.stack_images.clear();
+    if let Some(first) = meta.assets.first() {
+        if meta.item_name.is_none()
+            || meta.item_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("collectable"))
+        {
+            if !first.name.eq_ignore_ascii_case("collectable") {
+                meta.item_name = Some(first.name.clone());
+            }
+        }
+        if meta.item_origin.is_none() || is_pending_origin_placeholder(meta.item_origin.as_deref()) {
+            if first.origin.is_some() {
+                meta.item_origin = first.origin.clone();
+            }
+        }
+        if meta.item_outpoint.is_none() {
+            meta.item_outpoint = first.outpoint.clone();
+        }
+        let upgrade_img = first.image.as_deref().is_some_and(|u| u.starts_with("data:"))
+            && meta.item_image.as_deref().is_none_or(|u| !u.starts_with("data:"));
+        if meta.item_image.is_none() || upgrade_img {
+            meta.item_image = first.image.clone();
+        }
+        meta.item_proven |= first.proven;
+    }
+    for a in meta.assets.iter().skip(1) {
+        if meta.stack_images.len() >= 2 {
+            break;
+        }
+        if let Some(ref img) = a.image {
+            if meta.item_image.as_deref() != Some(img.as_str())
+                && !meta.stack_images.iter().any(|u| u == img)
+            {
+                meta.stack_images.push(img.clone());
+            }
+        }
+    }
+}
+
 fn is_generic_activity_title(title: &str) -> bool {
     let t = title.trim();
     if t.is_empty() {
@@ -1505,6 +1688,7 @@ fn is_generic_activity_title(title: &str) -> bool {
     matches!(
         low.as_str(),
         "tx" | "payment" | "collectable" | "sent bsv" | "received bsv"
+            | "sent coins" | "received coins" | "activity"
             | "wallet action" | "import 1sat ordinal" | "sent collectable" | "received collectable"
     ) || low.starts_with("migrate ordinal ")
         || (low.starts_with("migrate ") && low.contains(" ordinal"))
@@ -6134,9 +6318,9 @@ impl AppServices {
                 })
                 .or_else(|| note.clone())
                 .unwrap_or_else(|| match kind.as_str() {
-                    "spent" => if is_item { "Sent collectable".into() } else { "Sent BSV".into() },
-                    "earned" => if is_item { "Received collectable".into() } else { "Received BSV".into() },
-                    _ => "Wallet action".into(),
+                    "spent" => if is_item { "Sent collectable".into() } else { "Sent coins".into() },
+                    "earned" => if is_item { "Received collectable".into() } else { "Received coins".into() },
+                    _ => "Activity".into(),
                 });
             let direction = match kind.as_str() {
                 "spent" => "out",
@@ -6207,21 +6391,18 @@ impl AppServices {
                     if let Some(&existing_idx) = batch_by_key.get(&bkey) {
                         let existing_id = rows[existing_idx].activity_id.clone();
                         let existing_meta = activity_meta.entry(existing_id).or_default();
-                        existing_meta.batch_count = existing_meta.batch_count.max(1) + 1;
-                        if let Some(ref img) = item_image {
-                            if existing_meta.item_image.is_none() {
-                                existing_meta.item_image = Some(img.clone());
-                            } else if existing_meta.stack_images.len() < 2
-                                && existing_meta.item_image.as_deref() != Some(img.as_str())
-                                && !existing_meta.stack_images.iter().any(|u| u == img)
-                            {
-                                existing_meta.stack_images.push(img.clone());
-                            }
-                        }
+                        existing_meta.is_item = true;
                         existing_meta.assets.extend(meta.assets);
-                        let names: Vec<String> = existing_meta.assets.iter().map(|a| a.name.clone()).collect();
-                        if let Some(series) = series_batch_label(&names) {
-                            rows[existing_idx].title = format!("{} {series}", existing_meta.batch_count);
+                        dedup_item_assets(existing_meta);
+                        if existing_meta.batch_count > 1 {
+                            let names: Vec<String> = existing_meta.assets.iter().map(|a| a.name.clone()).collect();
+                            if let Some(series) = series_batch_label(&names) {
+                                rows[existing_idx].title = format!("{} {series}", existing_meta.batch_count);
+                            }
+                        } else if let Some(ref nm) = existing_meta.item_name {
+                            if is_generic_activity_title(&rows[existing_idx].title) {
+                                rows[existing_idx].title = nm.clone();
+                            }
                         }
                         continue;
                     }
@@ -6308,37 +6489,12 @@ impl AppServices {
                     let target_id = row.activity_id.clone();
                     if let Some(prev) = activity_meta.get_mut(&target_id) {
                         if meta.is_item && !meta.is_token && prev.is_item && !prev.is_token {
-                            let same_origin = meta.item_origin.as_deref().zip(prev.item_origin.as_deref())
-                                .is_some_and(|(a, b)| !a.is_empty() && origin_art_key(a) == origin_art_key(b));
-                            let same_outpoint = meta.item_outpoint.as_deref().zip(prev.item_outpoint.as_deref())
-                                .is_some_and(|(a, b)| !a.is_empty() && origin_art_key(a) == origin_art_key(b));
-                            if same_origin || same_outpoint {
-                                if prev.method.is_none() { prev.method = meta.method; }
-                                if prev.note.is_none() { prev.note = meta.note; }
-                                if prev.item_name.is_none() || prev.item_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("collectable")) {
-                                    if meta.item_name.is_some() { prev.item_name = meta.item_name; }
-                                }
-                                if prev.item_origin.is_none() { prev.item_origin = meta.item_origin; }
-                                if prev.item_outpoint.is_none() { prev.item_outpoint = meta.item_outpoint; }
-                                let upgrade_img = meta.item_image.as_deref().is_some_and(|u| u.starts_with("data:"))
-                                    && prev.item_image.as_deref().is_none_or(|u| !u.starts_with("data:"));
-                                if prev.item_image.is_none() || upgrade_img {
-                                    prev.item_image = meta.item_image;
-                                }
-                                prev.item_proven |= meta.item_proven;
-                            } else {
-                                prev.batch_count = prev.batch_count.max(1) + 1;
-                                if let Some(ref img) = meta.item_image {
-                                    if prev.item_image.is_none() {
-                                        prev.item_image = Some(img.clone());
-                                    } else if prev.stack_images.len() < 2
-                                        && prev.item_image.as_deref() != Some(img.as_str())
-                                    {
-                                        prev.stack_images.push(img.clone());
-                                    }
-                                }
-                                prev.assets.extend(meta.assets);
-                            }
+                            if prev.method.is_none() { prev.method = meta.method; }
+                            if prev.note.is_none() { prev.note = meta.note; }
+                            if prev.item_app.is_none() { prev.item_app = meta.item_app; }
+                            prev.item_proven |= meta.item_proven;
+                            prev.assets.extend(meta.assets);
+                            dedup_item_assets(prev);
                         } else {
                             if prev.method.is_none() { prev.method = meta.method; }
                             if prev.sender_name.is_none() { prev.sender_name = meta.sender_name; }
@@ -6912,44 +7068,10 @@ impl AppServices {
 
                 if !built_assets.is_empty() {
                     meta.is_item = true;
-                    meta.item_proven = any_proven;
-                    let count = built_assets.len() as u32;
-                    if meta.batch_count < count {
-                        meta.batch_count = count;
-                    }
-                    if let Some(first) = built_assets.first() {
-                        if meta.item_name.is_none() || meta.item_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("collectable")) {
-                            if !first.name.eq_ignore_ascii_case("collectable") {
-                                meta.item_name = Some(first.name.clone());
-                            }
-                        }
-                        if meta.item_app.is_none() {
-                            meta.item_app = first.app.clone();
-                        }
-                        if meta.item_outpoint.is_none() {
-                            meta.item_outpoint = first.outpoint.clone();
-                        }
-                        if meta.item_origin.is_none() {
-                            meta.item_origin = first.origin.clone();
-                        }
-                        let upgrade_img = first.image.as_deref().is_some_and(|u| u.starts_with("data:"))
-                            && meta.item_image.as_deref().is_none_or(|u| !u.starts_with("data:"));
-                        if meta.item_image.is_none() || upgrade_img {
-                            meta.item_image = first.image.clone();
-                        }
-                    }
-                    for a in built_assets.iter().skip(1) {
-                        if meta.stack_images.len() >= 2 {
-                            break;
-                        }
-                        if let Some(ref img) = a.image {
-                            if meta.item_image.as_deref() != Some(img.as_str())
-                                && !meta.stack_images.iter().any(|u| u == img)
-                            {
-                                meta.stack_images.push(img.clone());
-                            }
-                        }
-                    }
+                    meta.item_proven |= any_proven;
+                    meta.assets.extend(built_assets);
+                    dedup_item_assets(meta);
+                    let count = meta.batch_count;
                     if meta.method.is_none() {
                         meta.method = Some(if all_spent {
                             "send-collectable".into()
@@ -6959,7 +7081,7 @@ impl AppServices {
                     }
                     if is_generic_activity_title(&row.title) {
                         if count > 1 {
-                            let names: Vec<String> = built_assets.iter().map(|a| a.name.clone()).collect();
+                            let names: Vec<String> = meta.assets.iter().map(|a| a.name.clone()).collect();
                             if let Some(series) = series_batch_label(&names) {
                                 row.title = format!("{count} {series}");
                             } else {
@@ -6968,9 +7090,6 @@ impl AppServices {
                         } else if let Some(ref name) = meta.item_name {
                             row.title = name.clone();
                         }
-                    }
-                    if meta.assets.len() < built_assets.len() {
-                        meta.assets = built_assets;
                     }
                 }
             }
@@ -7800,15 +7919,17 @@ impl AppServices {
         }
     }
 
-    /// Transfer one or more held 1Sat collectables through `WalletEngine::transfer_collectables`
-    /// (backed by `WalletEngine::send_bsv`).
+    /// Transfer one or more held 1Sat collectables through `WalletEngine::transfer_collectables_with_outputs`
+    /// (backed by `WalletEngine::send_bsv`), handling external addresses, self-sends (`1sat` basket
+    /// persistence), and peer BRC-29 sends (per-output derived keys + BRC-33 `inbox` item notice).
     pub async fn transfer_collectables_async(
         &self,
         outpoints: &[String],
         recipient: &str,
         memo: &str,
     ) -> Result<String, String> {
-        if handcash_engine::collectable_send_run::normalize_outpoints(outpoints).is_empty() {
+        let normalized = handcash_engine::collectable_send_run::normalize_outpoints(outpoints);
+        if normalized.is_empty() {
             return Err("Select at least one collectable first.".into());
         }
         {
@@ -7835,32 +7956,298 @@ impl AppServices {
             )
         };
         let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
-        let (recipient_locking_script, counterparty) =
-            self.resolve_send_recipient(recipient, &deriver)?;
+        let snap_before = self.read_snapshot();
+        let source_cards: Vec<Option<handcash_storage::ItemCardRow>> = normalized
+            .iter()
+            .map(|op| snap_before.items.iter().find(|i| &i.outpoint == op).cloned())
+            .collect();
+        let source_collection_ids: Vec<Option<String>> = normalized
+            .iter()
+            .map(|op| {
+                snap_before
+                    .item_meta
+                    .get(op)
+                    .and_then(|m| m.collection_id.clone())
+            })
+            .collect();
+
+        let kind = crate::machines::classify_recipient(recipient).ok_or_else(|| {
+            "Enter a valid BSV address, peerpay: URI, $handle, or wallet key.".to_string()
+        })?;
+        let own_ik_low = summary.identity_key.trim().to_ascii_lowercase();
+        let own_root_script = address_to_locking_script(summary.address.trim()).ok();
+
+        let mut per_item_scripts: Vec<Vec<u8>> = Vec::with_capacity(normalized.len());
+        let mut self_new_outputs: Vec<handcash_storage::NewOutputSpec> = Vec::new();
+        let mut peer_notice_target: Option<(String, Option<String>)> = None;
+        let mut peer_notice_outputs: Vec<crate::messagebox::StoredPeerItemOutput> = Vec::new();
+        let counterparty: Option<String>;
+
+        enum ResolvedItemTarget {
+            ExternalScript(Vec<u8>, String),
+            SelfBrc29(String),
+            PeerBrc29 {
+                peer_ik: String,
+                messagebox: Option<String>,
+                counterparty: String,
+            },
+        }
+        let resolved_target = match kind {
+            crate::machines::RecipientKind::P2pkhAddress(addr) => {
+                let script = address_to_locking_script(&addr)
+                    .map_err(|_| "Invalid BSV P2PKH address.".to_string())?;
+                if own_root_script.as_deref() == Some(script.as_slice()) {
+                    ResolvedItemTarget::SelfBrc29(addr)
+                } else {
+                    ResolvedItemTarget::ExternalScript(script, addr)
+                }
+            }
+            crate::machines::RecipientKind::PeerPay { identity_key }
+            | crate::machines::RecipientKind::IdentityKey(identity_key) => {
+                let norm_ik = identity_key.trim().to_ascii_lowercase();
+                if norm_ik == own_ik_low {
+                    ResolvedItemTarget::SelfBrc29(identity_key)
+                } else {
+                    let peer_mb = self
+                        .list_friends()
+                        .into_iter()
+                        .find(|f| f.identity_key.trim().eq_ignore_ascii_case(&norm_ik))
+                        .and_then(|f| f.messagebox);
+                    ResolvedItemTarget::PeerBrc29 {
+                        peer_ik: norm_ik,
+                        messagebox: peer_mb,
+                        counterparty: identity_key,
+                    }
+                }
+            }
+            crate::machines::RecipientKind::Handle(handle) => {
+                let needle = handle.trim_start_matches('$').to_ascii_lowercase();
+                let own_handle = summary
+                    .handle
+                    .trim()
+                    .trim_start_matches('$')
+                    .to_ascii_lowercase();
+                if !own_handle.is_empty() && needle == own_handle {
+                    ResolvedItemTarget::SelfBrc29(format!("${needle}"))
+                } else {
+                    let found = self.list_friends().into_iter().find(|f| {
+                        f.handle
+                            .as_deref()
+                            .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
+                            .is_some_and(|h| h == needle)
+                            || f.label.trim().trim_start_matches('$').to_ascii_lowercase() == needle
+                    });
+                    let Some(friend) = found else {
+                        return Err(format!(
+                            "Handle ${needle} is not in your contacts yet — add them or send to a BSV address or peerpay: URI."
+                        ));
+                    };
+                    let norm_ik = friend.identity_key.trim().to_ascii_lowercase();
+                    if norm_ik == own_ik_low {
+                        ResolvedItemTarget::SelfBrc29(format!("${needle}"))
+                    } else {
+                        ResolvedItemTarget::PeerBrc29 {
+                            peer_ik: norm_ik,
+                            messagebox: friend.messagebox,
+                            counterparty: format!("${needle}"),
+                        }
+                    }
+                }
+            }
+        };
+
+        let mut fallback_script = Vec::new();
+        let mut is_self_transfer = false;
+        match resolved_target {
+            ResolvedItemTarget::ExternalScript(script, cp) => {
+                fallback_script = script;
+                counterparty = Some(cp);
+            }
+            ResolvedItemTarget::SelfBrc29(cp) => {
+                is_self_transfer = true;
+                counterparty = Some(cp);
+                let rand_prefix = handcash_primitives::keys::SecretKeyBytes::random();
+                let prefix = base64::engine::general_purpose::STANDARD
+                    .encode(&rand_prefix.as_bytes()[..16]);
+                for (idx, op) in normalized.iter().enumerate() {
+                    let rand_suffix = handcash_primitives::keys::SecretKeyBytes::random();
+                    let suffix = base64::engine::general_purpose::STANDARD
+                        .encode(&rand_suffix.as_bytes()[..16]);
+                    let key_id = format!("{prefix} {suffix}");
+                    let pk = deriver
+                        .derive_public_key(
+                            handcash_engine::send::BRC29_PROTOCOL,
+                            &key_id,
+                            handcash_primitives::keys::Counterparty::SelfParty,
+                            true,
+                        )
+                        .map_err(|e| format!("Could not derive self recipient key: {e}"))?;
+                    let script = handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey(&pk);
+                    let card = source_cards[idx].as_ref();
+                    let origin = card
+                        .map(|c| c.origin_outpoint.clone())
+                        .unwrap_or_else(|| op.clone());
+                    let name = card
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "Collectable".into());
+                    let deriv_json = serde_json::json!({
+                        "type": "brc29",
+                        "protocol": "wallet payment",
+                        "derivationPrefix": prefix,
+                        "derivationSuffix": suffix,
+                        "senderIdentityKey": "self",
+                        "origin": origin,
+                        "name": name,
+                    })
+                    .to_string();
+                    per_item_scripts.push(script.clone());
+                    self_new_outputs.push(handcash_storage::NewOutputSpec {
+                        vout: idx as u32,
+                        satoshis: 1,
+                        basket: "1sat".into(),
+                        is_change: false,
+                        derivation_json: Some(deriv_json),
+                        script_bytes: Some(script),
+                    });
+                }
+            }
+            ResolvedItemTarget::PeerBrc29 {
+                peer_ik,
+                messagebox,
+                counterparty: cp,
+            } => {
+                counterparty = Some(cp);
+                peer_notice_target = Some((peer_ik.clone(), messagebox));
+                let rand_prefix = handcash_primitives::keys::SecretKeyBytes::random();
+                let prefix = base64::engine::general_purpose::STANDARD
+                    .encode(&rand_prefix.as_bytes()[..16]);
+                for (idx, op) in normalized.iter().enumerate() {
+                    let rand_suffix = handcash_primitives::keys::SecretKeyBytes::random();
+                    let suffix = base64::engine::general_purpose::STANDARD
+                        .encode(&rand_suffix.as_bytes()[..16]);
+                    let key_id = format!("{prefix} {suffix}");
+                    let pk = deriver
+                        .derive_public_key(
+                            handcash_engine::send::BRC29_PROTOCOL,
+                            &key_id,
+                            handcash_primitives::keys::Counterparty::PublicKeyHex(peer_ik.clone()),
+                            false,
+                        )
+                        .map_err(|e| format!("Could not derive recipient key: {e}"))?;
+                    let script = handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey(&pk);
+                    per_item_scripts.push(script);
+                    let card = source_cards[idx].as_ref();
+                    let origin = card
+                        .map(|c| c.origin_outpoint.clone())
+                        .unwrap_or_else(|| op.clone());
+                    let name = card
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "Collectable".into());
+                    peer_notice_outputs.push(crate::messagebox::StoredPeerItemOutput {
+                        vout: idx as u32,
+                        name,
+                        origin,
+                        derivation_prefix: prefix.clone(),
+                        derivation_suffix: suffix,
+                        collection_id: source_collection_ids[idx].clone(),
+                    });
+                }
+            }
+        }
+
         crate::native_services::ensure_holding_fresh(self).await?;
         let description = if memo.trim().is_empty() {
-            format!("Transfer {} collectable(s)", outpoints.len())
+            if normalized.len() == 1 {
+                source_cards[0]
+                    .as_ref()
+                    .map(|c| format!("Send {}", c.name))
+                    .unwrap_or_else(|| "Transfer 1 collectable".into())
+            } else {
+                format!("Transfer {} collectables", normalized.len())
+            }
         } else {
             memo.trim().to_string()
         };
         let res = self
             .engine
-            .transfer_collectables(
+            .transfer_collectables_with_outputs(
                 handcash_engine::TransferCollectablesRequest {
-                    account_id,
+                    account_id: account_id.clone(),
                     generation,
-                    outpoints: outpoints.to_vec(),
-                    recipient_locking_script,
+                    outpoints: normalized.clone(),
+                    recipient_locking_script: fallback_script,
                     description,
                     counterparty,
                     app_origin: None,
                     sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
                     broadcast: true,
                 },
+                per_item_scripts,
+                self_new_outputs,
                 &deriver,
             )
             .await
             .map_err(|e| e.to_string())?;
+        let rejected = matches!(
+            &res.broadcast_verdict,
+            Some(handcash_net::BroadcastVerdict::ProvenRejected { .. })
+        );
+        if is_self_transfer && !rejected {
+            let now = now_ms();
+            for (idx, card_opt) in source_cards.into_iter().enumerate() {
+                let new_outpoint = format!("{}.{idx}", res.txid);
+                let new_card = match card_opt {
+                    Some(mut c) => {
+                        c.outpoint = new_outpoint;
+                        c.sort_key = now;
+                        c
+                    }
+                    None => handcash_storage::ItemCardRow {
+                        outpoint: new_outpoint.clone(),
+                        origin_outpoint: normalized[idx].clone(),
+                        basket: "1sat".into(),
+                        authenticity_status: "unproven".into(),
+                        authenticity_reason: None,
+                        verified_at_ms: None,
+                        issuer_key: None,
+                        name: "Collectable".into(),
+                        mime: String::new(),
+                        art_blob_hash: None,
+                        sort_key: now,
+                    },
+                };
+                let _ = self
+                    .engine
+                    .upsert_item_with_art(&account_id, generation, new_card, None)
+                    .await;
+            }
+        }
+        if let (Some((peer_ik, peer_mb)), false) = (peer_notice_target, rejected) {
+            let notice = crate::messagebox::StoredPeerItemNotice {
+                txid: res.txid.clone(),
+                recipient_identity_key: peer_ik,
+                messagebox: peer_mb,
+                items: peer_notice_outputs,
+                status: "pending".into(),
+                created_at_ms: now_ms(),
+                delivered_at_ms: None,
+            };
+            crate::messagebox::save_brc29_item_notice(
+                self,
+                &summary.chain,
+                &summary.identity_key,
+                notice.clone(),
+            );
+            let _ = crate::messagebox::deliver_brc29_item_notice(
+                self,
+                deriver.root_key(),
+                &summary.chain,
+                &summary.identity_key,
+                &notice,
+                Some(&res.atomic_beef),
+            )
+            .await;
+        }
         if let Ok(bal) = self
             .engine
             .read_balance(&summary.account_id, summary.generation)
@@ -9581,7 +9968,7 @@ impl AppServices {
             for e in entries {
                 if let Some(ik) = e.get("identityKey").and_then(Value::as_str) {
                     if let Some(p) = self.identity_profile_for(chain, ik) {
-                        keyed.insert(p.identity_key.clone());
+                        keyed.insert(p.identity_key.to_ascii_lowercase());
                         out.push((p.identity_key, p.name));
                     }
                 }
@@ -9597,7 +9984,11 @@ impl AppServices {
             for e in entries {
                 if let Some(bap_id) = e.get("bapId").and_then(Value::as_str) {
                     if let Some(bap) = self.bap_identity_for(chain, bap_id) {
-                        if !bap.linked_identity_keys.iter().any(|k| keyed.contains(k)) {
+                        if !bap
+                            .linked_identity_keys
+                            .iter()
+                            .any(|k| keyed.contains(&k.to_ascii_lowercase()))
+                        {
                             out.push((bap.bap_id, bap.name));
                         }
                     }
@@ -12297,5 +12688,60 @@ mod tests {
         assert!(spec_h.is_some());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dedup_item_assets_prevents_single_purchase_from_counting_as_two() {
+        // 1. market-purchase (genesis origin) + market-purchase-receive (new tip outpoint) of the same item
+        let mut meta = ActivityDisplayMeta {
+            is_item: true,
+            batch_count: 2,
+            assets: vec![
+                ActivityAssetDetail {
+                    name: "Pixel Fox #7".into(),
+                    origin: Some(format!("{}_0", "aa".repeat(32))),
+                    outpoint: None,
+                    ..Default::default()
+                },
+                ActivityAssetDetail {
+                    name: "Pixel Fox #7".into(),
+                    origin: Some(format!("{}_pending", "bb".repeat(32))),
+                    outpoint: Some(format!("{}.0", "bb".repeat(32))),
+                    proven: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        dedup_item_assets(&mut meta);
+        assert_eq!(meta.batch_count, 1);
+        assert_eq!(meta.assets.len(), 1);
+        assert_eq!(meta.assets[0].origin.as_deref(), Some(format!("{}_0", "aa".repeat(32)).as_str()));
+        assert_eq!(meta.assets[0].outpoint.as_deref(), Some(format!("{}.0", "bb".repeat(32)).as_str()));
+        assert!(meta.assets[0].proven);
+        assert!(meta.stack_images.is_empty());
+
+        // 2. Two genuinely distinct items stay batch_count = 2
+        let mut batch_meta = ActivityDisplayMeta {
+            is_item: true,
+            assets: vec![
+                ActivityAssetDetail {
+                    name: "Pixel Fox #1".into(),
+                    origin: Some(format!("{}_0", "11".repeat(32))),
+                    outpoint: Some(format!("{}.0", "cc".repeat(32))),
+                    ..Default::default()
+                },
+                ActivityAssetDetail {
+                    name: "Pixel Fox #2".into(),
+                    origin: Some(format!("{}_0", "22".repeat(32))),
+                    outpoint: Some(format!("{}.1", "cc".repeat(32))),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        dedup_item_assets(&mut batch_meta);
+        assert_eq!(batch_meta.batch_count, 2);
+        assert_eq!(batch_meta.assets.len(), 2);
     }
 }

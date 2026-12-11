@@ -469,6 +469,132 @@ fn records_own_activity_on_success(endpoint: &str, body: &Value) -> bool {
 }
 
 /// Secret-free human summary for an authorized or denied BRC-100 action in Activity.
+fn coin_label_from_chain(chain: Option<&str>) -> &'static str {
+    match chain.map(|c| c.trim().to_ascii_lowercase()).as_deref() {
+        Some("ltc" | "litecoin") => "Litecoin",
+        Some("bch" | "bitcoin cash") => "Bitcoin Cash",
+        Some("btc" | "bitcoin") => "Bitcoin",
+        Some("doge" | "dogecoin") => "Dogecoin",
+        Some("sol" | "solana") => "Solana",
+        Some("bsv") => "BSV",
+        _ => "coin",
+    }
+}
+
+/// Human-readable title, summary, and scope lines for BRC-100 `listOutputs` requests.
+/// Never surfaces raw protocol terms like "listOutputs", "outputs", or "p 1sat all".
+fn describe_list_outputs_scope(body: &Value) -> (String, String, Vec<String>) {
+    let raw_basket = body
+        .get("basket")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let lower = raw_basket.to_ascii_lowercase();
+    let tags: Vec<String> = body
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let tagged = |prefix: &str| -> Vec<String> {
+        tags.iter()
+            .filter_map(|t| {
+                let l = t.to_ascii_lowercase();
+                if l.starts_with(prefix) {
+                    let val = t[prefix.len()..].trim();
+                    if !val.is_empty() {
+                        return Some(val.to_string());
+                    }
+                }
+                None
+            })
+            .collect()
+    };
+
+    let is_ordinals = lower == "1sat" || lower == "p 1sat" || lower.starts_with("p 1sat ");
+    let is_compact_items = lower == "bntnft"
+        || lower == "p bntnft"
+        || lower.starts_with("p bntnft ")
+        || lower == "iptnft"
+        || lower == "p iptnft"
+        || lower.starts_with("p iptnft ");
+    let is_tokens = matches!(lower.as_str(), "tokens" | "bnt" | "bntft" | "iptft")
+        || lower.starts_with("p bntft")
+        || lower.starts_with("p iptft")
+        || lower == "p bnt"
+        || lower == "p ipt";
+
+    if is_ordinals || is_compact_items {
+        let scope_word = lower
+            .strip_prefix("p ")
+            .and_then(|rest| rest.split_whitespace().nth(1))
+            .unwrap_or("all");
+        let collections = tagged("collection:");
+        let apps = tagged("app:");
+        let creators = tagged("creator:");
+        let ids = tagged("id:");
+        let mut details = Vec::new();
+        let summary = if scope_word == "collection" || !collections.is_empty() {
+            details.push("Scope: Specific collections".to_string());
+            for c in collections.iter().take(4) {
+                details.push(format!("Collection: {c}"));
+            }
+            "See Ordinals from specific collections in your wallet".to_string()
+        } else if scope_word == "app" || !apps.is_empty() {
+            details.push("Scope: Specific apps".to_string());
+            for a in apps.iter().take(4) {
+                details.push(format!("App: {a}"));
+            }
+            "See Ordinals from specific apps in your wallet".to_string()
+        } else if scope_word == "creator" || !creators.is_empty() {
+            details.push("Scope: Specific creators".to_string());
+            for c in creators.iter().take(4) {
+                details.push(format!("Creator: {c}"));
+            }
+            "See Ordinals from specific creators in your wallet".to_string()
+        } else if scope_word == "id" || !ids.is_empty() {
+            details.push("Scope: Specific Ordinals".to_string());
+            for id in ids.iter().take(4) {
+                details.push(format!("Item: {id}"));
+            }
+            "See specific Ordinals in your wallet".to_string()
+        } else {
+            details.push("Scope: All Ordinals (all collections and creators)".to_string());
+            "See all Ordinals in your wallet".to_string()
+        };
+        details.push("Read-only — cannot spend or transfer".to_string());
+        return ("View Ordinals".to_string(), summary, details);
+    }
+
+    if is_tokens {
+        let token_ids = tagged("token:");
+        let ids = tagged("id:");
+        let mut details = Vec::new();
+        let summary = if !token_ids.is_empty() || !ids.is_empty() {
+            details.push("Scope: Specific tokens".to_string());
+            for t in token_ids.iter().chain(ids.iter()).take(4) {
+                details.push(format!("Token: {t}"));
+            }
+            "See specific token balances in your wallet".to_string()
+        } else {
+            details.push("Scope: All tokens".to_string());
+            "See all token balances in your wallet".to_string()
+        };
+        details.push("Read-only — cannot spend or transfer".to_string());
+        return ("View tokens".to_string(), summary, details);
+    }
+
+    let label = if raw_basket.is_empty() { "wallet items" } else { raw_basket };
+    (format!("View {label}"), format!("See {label} in your wallet"), vec![format!("Scope: {label}"), "Read-only — cannot spend or transfer".to_string()])
+}
+
 fn action_activity_note(method: &str, body: &Value) -> String {
     let desc = body
         .get("description")
@@ -479,11 +605,6 @@ fn action_activity_note(method: &str, body: &Value) -> String {
         .get("protocolID")
         .and_then(Value::as_array)
         .and_then(|a| a.get(1))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let basket = body
-        .get("basket")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -511,17 +632,13 @@ fn action_activity_note(method: &str, body: &Value) -> String {
         "acquireCertificate" => "Acquire certificate".to_string(),
         "proveCertificate" => "Prove certificate".to_string(),
         "relinquishCertificate" => "Release certificate".to_string(),
-        "getBalance" => "View wallet balance".to_string(),
+        "getBalance" => "View BSV balance".to_string(),
         "listActions" => "View activity history".to_string(),
         "listCertificates" => "View certificates".to_string(),
         "discoverByIdentityKey" | "discoverByAttributes" => "Discover identity certificates".to_string(),
         "revealCounterpartyKeyLinkage" | "revealSpecificKeyLinkage" => "Reveal key linkage".to_string(),
-        "listOutputs" => match basket {
-            Some("1sat") => "View collectables".to_string(),
-            Some("tokens") | Some("bnt") => "View tokens".to_string(),
-            _ => "View outputs".to_string(),
-        },
-        "relinquishOutput" => "Release output".to_string(),
+        "listOutputs" => describe_list_outputs_scope(body).0,
+        "relinquishOutput" => "Release item".to_string(),
         "createMarketPurchaseIntent" => "Sign purchase intent".to_string(),
         "createCancelMarketListingAdvert" => "Cancel market listing".to_string(),
         "createDirectOffer" => "Create direct offer".to_string(),
@@ -533,10 +650,10 @@ fn action_activity_note(method: &str, body: &Value) -> String {
         "clearClaimedCloudHandle" => "Clear claimed handle".to_string(),
         "issueHandle" => "Issue handle certificate".to_string(),
         "createAdminIdentityProof" => "Open transaction operations".to_string(),
-        "listCoins" => "View coin balance".to_string(),
+        "listCoins" => format!("View {} balance", coin_label_from_chain(body.get("chain").and_then(Value::as_str))),
         "listLtcDeposits" => "View Litecoin balance".to_string(),
-        "listArcUsd" => "View Arc USDC balance".to_string(),
-        "sendCoins" => "Send coin payment".to_string(),
+        "listArcUsd" => "View USDC balance".to_string(),
+        "sendCoins" => format!("Send {} payment", coin_label_from_chain(body.get("chain").and_then(Value::as_str))),
         "withdrawLtc" => "Withdraw Litecoin".to_string(),
         "sendArcUsd" => "Send Arc USDC".to_string(),
         "executeArcUsdcFractionalize" => "Wrap Arc USDC".to_string(),
@@ -3769,9 +3886,12 @@ fn build_prompt_view(
         "createAction" => if total_sats > 0 { "Pay app" } else { "Create transaction" }.into(),
         "signAction" => "Sign transaction".into(),
         "internalizeAction" => "Accept incoming funds".into(),
-        "getBalance" => "Share wallet balance".into(),
-        "listActions" => "Share activity history".into(),
-        "listCertificates" => "Share certificates".into(),
+        "getBalance" => "View BSV balance".into(),
+        "listCoins" => format!("View {} balance", coin_label_from_chain(body.get("chain").and_then(Value::as_str))),
+        "listLtcDeposits" => "View Litecoin balance".into(),
+        "listArcUsd" => "View USDC balance".into(),
+        "listActions" => "View activity history".into(),
+        "listCertificates" => "View certificates".into(),
         "discoverByIdentityKey" | "discoverByAttributes" => "Discover certificates".into(),
         "issueBntAsset" | "issueCountersignedAsset" => {
             let kind = body.get("kind").and_then(Value::as_str).unwrap_or("token");
@@ -3832,12 +3952,8 @@ fn build_prompt_view(
         "createSignature" | "createHmac" => "Sign data".into(),
         "encrypt" => "Encrypt data".into(),
         "decrypt" => "Decrypt data".into(),
-        "listOutputs" => match basket {
-            Some("1sat") => "View collectables".into(),
-            Some("tokens") | Some("bnt") => "View tokens".into(),
-            _ => "View outputs".into(),
-        },
-        "relinquishOutput" => "Release output".into(),
+        "listOutputs" => describe_list_outputs_scope(body).0,
+        "relinquishOutput" => "Release item".into(),
         "acquireCertificate" => "Acquire certificate".into(),
         "proveCertificate" => "Prove certificate".into(),
         "relinquishCertificate" => "Release certificate".into(),
@@ -3852,6 +3968,20 @@ fn build_prompt_view(
         format!("Bind @{h}@{HOME_HANDLE_DOMAIN} to your identity key")
     } else if method == "createAdminIdentityProof" {
         "Prove this wallet is the configured operations administrator".to_string()
+    } else if method == "listOutputs" {
+        describe_list_outputs_scope(body).1
+    } else if method == "getBalance" {
+        "See your BSV balance".to_string()
+    } else if method == "listCoins" {
+        format!("See your {} balance", coin_label_from_chain(body.get("chain").and_then(Value::as_str)))
+    } else if method == "listLtcDeposits" {
+        "See your Litecoin balance".to_string()
+    } else if method == "listArcUsd" {
+        "See your USDC balance".to_string()
+    } else if method == "listActions" {
+        "See recent transactions in your wallet".to_string()
+    } else if method == "listCertificates" {
+        "See identity certificates in your wallet".to_string()
     } else {
         desc
             .map(ToString::to_string)
@@ -3870,12 +4000,24 @@ fn build_prompt_view(
     } else if method == "createAdminIdentityProof" {
         details.push("Signs a short-lived handcash.io login challenge".to_string());
         details.push("Does not authorize a payment or reveal private keys".to_string());
+    } else if method == "listOutputs" {
+        details.extend(describe_list_outputs_scope(body).2);
+    } else if method == "getBalance" {
+        details.push("Scope: BSV balance (read-only)".to_string());
+    } else if method == "listCoins" {
+        details.push(format!("Scope: {} balance (read-only)", coin_label_from_chain(body.get("chain").and_then(Value::as_str))));
+    } else if method == "listLtcDeposits" {
+        details.push("Scope: Litecoin balance (read-only)".to_string());
+    } else if method == "listArcUsd" {
+        details.push("Scope: USDC balance (read-only)".to_string());
     }
     if let Some(p) = proto_name {
         details.push(format!("Protocol: {p}"));
     }
-    if let Some(b) = basket {
-        details.push(format!("Basket: {b}"));
+    if method != "listOutputs" {
+        if let Some(b) = basket {
+            details.push(format!("Basket: {b}"));
+        }
     }
     if let Some(outs) = body.get("outputs").and_then(Value::as_array) {
         if !outs.is_empty() {
@@ -8570,5 +8712,37 @@ mod brc100_extended_tests {
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn human_permission_copy_for_ordinals_and_balances() {
+        let (title, summary, details) = super::describe_list_outputs_scope(&json!({
+            "basket": "p 1sat all"
+        }));
+        assert_eq!(title, "View Ordinals");
+        assert_eq!(summary, "See all Ordinals in your wallet");
+        assert!(details.iter().any(|d| d.contains("Scope: All Ordinals")));
+        assert!(details.iter().any(|d| d.contains("Read-only")));
+
+        let (title, summary, details) = super::describe_list_outputs_scope(&json!({
+            "basket": "p 1sat collection",
+            "tags": ["collection:col-123"]
+        }));
+        assert_eq!(title, "View Ordinals");
+        assert!(summary.contains("specific collections"));
+        assert!(details.iter().any(|d| d == "Collection: col-123"));
+
+        let (title, _, details) = super::describe_list_outputs_scope(&json!({
+            "basket": "p bntft all"
+        }));
+        assert_eq!(title, "View tokens");
+        assert!(details.iter().any(|d| d == "Scope: All tokens"));
+
+        assert_eq!(super::action_activity_note("listOutputs", &json!({ "basket": "p 1sat all" })), "View Ordinals");
+        assert_eq!(super::action_activity_note("getBalance", &json!({})), "View BSV balance");
+        assert_eq!(super::action_activity_note("listCoins", &json!({ "chain": "ltc" })), "View Litecoin balance");
+        assert_eq!(super::action_activity_note("listCoins", &json!({ "chain": "btc" })), "View Bitcoin balance");
+        assert_eq!(super::action_activity_note("listLtcDeposits", &json!({})), "View Litecoin balance");
+        assert_eq!(super::action_activity_note("listArcUsd", &json!({})), "View USDC balance");
     }
 }

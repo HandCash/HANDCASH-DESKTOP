@@ -12,7 +12,7 @@ use crate::machines::{
     PaymentStatusFilter, PaymentTimeFilter, ToastNotice,
 };
 use crate::state::{
-    copy_to_clipboard, format_bsv, format_relative_time, now_ms, open_external_url, truncate_mid,
+    copy_to_clipboard, format_bsv, now_ms, open_external_url, truncate_mid,
     tx_explorer_url, AccountProfileView, ActivityDisplayMeta, AppServices, FxRates, WalletSnapshot,
 };
 use crate::ui::artwork::ArtworkImage;
@@ -637,48 +637,664 @@ pub fn HistoryIconCluster(
     }
 }
 
-fn signed_amount_label(
+/// 1:1 port of TS `formatWhen(at)` (`src/components/RecentActivity.tsx:227-249`).
+pub fn format_activity_when(ts_ms: i64, now: i64) -> String {
+    const MIN_VALID_EPOCH_MS: i64 = 946_684_800_000;
+    if ts_ms <= 0 {
+        return "—".into();
+    }
+    let normalized_ms = if (1_000_000_000..100_000_000_000).contains(&ts_ms) {
+        ts_ms.saturating_mul(1000)
+    } else {
+        ts_ms
+    };
+    if normalized_ms < MIN_VALID_EPOCH_MS {
+        return "—".into();
+    }
+    let diff_ms = (now - normalized_ms).max(0);
+    let minutes = diff_ms / 60_000;
+    if minutes < 1 {
+        return "Just now".into();
+    }
+    if minutes == 1 {
+        return "1 minute ago".into();
+    }
+    if minutes < 60 {
+        return format!("{minutes} minutes ago");
+    }
+    let hours = minutes / 60;
+    if hours == 1 {
+        return "1 hour ago".into();
+    }
+    if hours < 24 {
+        return format!("{hours} hours ago");
+    }
+    let days = hours / 24;
+    if days == 1 {
+        return "1 day ago".into();
+    }
+    if days < 30 {
+        return format!("{days} days ago");
+    }
+    let months = days / 30;
+    if months == 1 {
+        return "1 month ago".into();
+    }
+    if months < 12 {
+        return format!("{months} months ago");
+    }
+    let years = days / 365;
+    if years <= 1 {
+        "1 year ago".into()
+    } else {
+        format!("{years} years ago")
+    }
+}
+
+fn format_u64_commas(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, &b) in bytes.iter().enumerate() {
+        let rem = bytes.len() - idx;
+        if idx > 0 && rem % 3 == 0 {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+/// 1:1 port of TS `formatBsvSignificant(sats, maxSignificant)` (`src/wallet/session.ts:1118-1142`).
+pub fn format_bsv_significant(sats: u64, max_significant: usize) -> String {
+    if sats < 10_000 {
+        return format!("{} sats", format_u64_commas(sats));
+    }
+    let bsv = (sats as f64) / 1e8;
+    let sig = max_significant.max(1);
+    let mag = bsv.abs().log10().floor() as i32;
+    let decimals = ((sig as i32) - 1 - mag).max(0) as usize;
+    let mut raw = format!("{bsv:.decimals$}");
+    if raw.contains('.') {
+        while raw.ends_with('0') {
+            raw.pop();
+        }
+        if raw.ends_with('.') {
+            raw.pop();
+        }
+    }
+    let (int_part, frac_part) = match raw.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (raw.as_str(), None),
+    };
+    let grouped = int_part
+        .parse::<u64>()
+        .map(format_u64_commas)
+        .unwrap_or_else(|_| int_part.to_string());
+    match frac_part {
+        Some(f) => format!("{grouped}.{f} BSV"),
+        None => format!("{grouped} BSV"),
+    }
+}
+
+fn is_wallet_origin(origin: Option<&str>) -> bool {
+    match origin.map(str::trim) {
+        None | Some("") => true,
+        Some(o) => o.eq_ignore_ascii_case("handcash") || o.eq_ignore_ascii_case("wallet"),
+    }
+}
+
+fn activity_app_display_name(origin: &str) -> String {
+    let trimmed = origin.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let host_port = without_scheme.split('/').next().unwrap_or(without_scheme);
+    let host = host_port.split(':').next().unwrap_or(host_port);
+    host.strip_prefix("www.").unwrap_or(host).to_string()
+}
+
+fn strip_trailing_long_paren(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(open) = s.rfind(" (") {
+        if s.ends_with(')') {
+            let inner = s[open + 2..s.len() - 1].trim();
+            if inner.len() >= 34 || (inner.len() == 64 && inner.bytes().all(|b| b.is_ascii_hexdigit())) {
+                return s[..open].trim().to_string();
+            }
+        }
+    }
+    s.to_string()
+}
+
+fn extract_recipient_from_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let rest = if low.starts_with("sent ") || low.starts_with("sending ") {
+        let idx = low.find(" to ")?;
+        trimmed[idx + 4..].trim()
+    } else if low.starts_with("received from ") {
+        trimmed[14..].trim()
+    } else {
+        return None;
+    };
+    let cleaned = strip_trailing_long_paren(rest);
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.eq_ignore_ascii_case("me") {
+        Some("myself".into())
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn is_raw_compressed_pubkey(s: &str) -> bool {
+    let t = s.trim();
+    t.len() == 66
+        && (t.starts_with("02") || t.starts_with("03"))
+        && t.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn activity_recipient_label(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> Option<String> {
+    if let Some(cp) = row.counterparty.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_raw_compressed_pubkey(cp) {
+            let cleaned = strip_trailing_long_paren(cp);
+            if cleaned.eq_ignore_ascii_case("me") {
+                return Some("myself".into());
+            }
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+    if !is_spent(row) {
+        if let Some(sender) = meta
+            .and_then(|m| m.sender_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(sender.to_string());
+        }
+    }
+    if let Some(note) = meta.and_then(|m| m.note.as_deref()) {
+        if let Some(r) = extract_recipient_from_text(note) {
+            return Some(r);
+        }
+    }
+    extract_recipient_from_text(&row.title)
+}
+
+fn is_generic_title_text(t: &str) -> bool {
+    let low = t.trim().to_ascii_lowercase();
+    low.is_empty()
+        || matches!(
+            low.as_str(),
+            "tx" | "payment" | "collectable" | "sent bsv" | "received bsv"
+                | "sent coins" | "received coins" | "wallet action" | "activity"
+                | "import 1sat ordinal" | "sent collectable" | "received collectable"
+        )
+        || low.starts_with("migrate ordinal ")
+}
+
+fn strip_leading_activity_verb(title: &str) -> &str {
+    let t = title.trim();
+    for prefix in [
+        "Sent ", "Received ", "Minted ", "Issued ", "Burned ", "Bought ", "Sold ",
+        "Listed ", "Cancelled ", "Imported ", "Sending ", "Receiving ", "Burning ",
+        "Listing ", "Cancelling ",
+    ] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    t
+}
+
+fn bare_token_qty(disp: &str, sym: &str) -> Option<String> {
+    let trimmed = disp
+        .trim()
+        .trim_start_matches('+')
+        .trim_start_matches('-')
+        .trim_start_matches('−')
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !sym.trim().is_empty() {
+        let low = trimmed.to_ascii_lowercase();
+        let suffix = format!(" {}", sym.trim().to_ascii_lowercase());
+        if low.ends_with(&suffix) {
+            let num = trimmed[..trimmed.len() - suffix.len()].trim();
+            if !num.is_empty() {
+                return Some(num.to_string());
+            }
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+fn extract_sats_price(note: &str) -> Option<&str> {
+    let idx = note.find("for ")?;
+    let after = &note[idx + 4..];
+    let end = after.find(" sats")?;
+    let digits = after[..end].trim();
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit() || b == b',') {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
+fn extract_unit_after<'a>(note: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
+    let idx = note.find(prefix)?;
+    let after = &note[idx + prefix.len()..];
+    let end = after.find(suffix)?;
+    let num = after[..end].trim();
+    if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        Some(num)
+    } else {
+        None
+    }
+}
+
+/// 1:1 port of TS `eventAmountLabel(entry)` (`src/components/RecentActivity.tsx:838-860`).
+pub fn event_amount_label(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> String {
+    let method = meta
+        .and_then(|m| m.method.as_deref())
+        .unwrap_or(row.kind.as_str())
+        .trim()
+        .to_ascii_lowercase();
+    let note = meta.and_then(|m| m.note.as_deref()).unwrap_or("");
+    match method.as_str() {
+        "utxo-heal" => "Heal".into(),
+        "connect" | "approve" => "Allowed".into(),
+        "connect-deny" | "deny" => "Denied".into(),
+        "disconnect" => "Removed".into(),
+        "add-friend" => "Friend".into(),
+        "forget-collectable" => "Forgot".into(),
+        "market-list" | "direct-offer-list" => "Listed".into(),
+        "market-cancel" | "direct-offer-cancel" => "Cancelled".into(),
+        "wltc-credit" => extract_unit_after(note, "Credited ", " wLTC")
+            .map(|n| format!("+{n} wLTC"))
+            .unwrap_or_else(|| "Deposit".into()),
+        "wltc-withdraw" => extract_unit_after(note, "Withdrew ", " LTC")
+            .map(|n| format!("−{n} LTC"))
+            .unwrap_or_else(|| "Withdrawal".into()),
+        _ => "Action".into(),
+    }
+}
+
+/// 1:1 port of TS `activityEntryTitle(entry)` (`src/wallet/appActivity.ts:2878-2995`).
+pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> String {
+    let method = meta
+        .and_then(|m| m.method.as_deref())
+        .unwrap_or(row.kind.as_str())
+        .trim()
+        .to_ascii_lowercase();
+    let note = meta
+        .and_then(|m| m.note.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let spent = is_spent(row);
+    let failed = is_failed(row);
+    let pending = is_pending(row);
+    let is_item = meta.is_some_and(|m| m.is_item);
+    let is_token = meta.is_some_and(|m| m.is_token);
+    let event = is_event(row) && !is_item;
+    let is_burn = method.contains("burn");
+    let is_mint = method.contains("mint") || method.contains("issue");
+    let item_subject_name = || -> Option<String> {
+        if let Some(m) = meta {
+            if m.batch_count > 1 {
+                let stripped = strip_leading_activity_verb(&row.title);
+                let expected_prefix = format!("{} ", m.batch_count);
+                if stripped.starts_with(&expected_prefix) {
+                    return Some(stripped.to_string());
+                }
+                return Some(format!("{} collectables", m.batch_count));
+            }
+            if let Some(nm) = m.item_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(nm.to_string());
+            }
+        }
+        if is_item && !is_generic_title_text(&row.title) {
+            return Some(strip_leading_activity_verb(&row.title).to_string());
+        }
+        None
+    };
+
+    if failed {
+        if method == "utxo-heal" {
+            return "Balance heal failed".into();
+        }
+        if is_burn {
+            return item_subject_name()
+                .map(|n| format!("{n} not burned"))
+                .unwrap_or_else(|| "Burn failed".into());
+        }
+        if method == "market-list" {
+            return item_subject_name()
+                .map(|n| format!("{n} listing failed"))
+                .unwrap_or_else(|| "Listing failed".into());
+        }
+        if method == "market-cancel" {
+            return item_subject_name()
+                .map(|n| format!("{n} cancel failed"))
+                .unwrap_or_else(|| "Cancel listing failed".into());
+        }
+        if let Some(n) = item_subject_name() {
+            return format!("{n} not sent");
+        }
+        if event {
+            return format!("{} failed", note.unwrap_or("Request"));
+        }
+        return "Send failed".into();
+    }
+
+    if pending && (spent || method == "market-list" || method == "market-cancel") {
+        if is_burn {
+            return item_subject_name()
+                .map(|n| format!("Burning {n}…"))
+                .unwrap_or_else(|| "Burning…".into());
+        }
+        if method == "market-list" {
+            return item_subject_name()
+                .map(|n| format!("Listing {n}…"))
+                .unwrap_or_else(|| "Listing…".into());
+        }
+        if method == "market-cancel" {
+            return item_subject_name()
+                .map(|n| format!("Cancelling {n}…"))
+                .unwrap_or_else(|| "Cancelling…".into());
+        }
+        if let Some(n) = item_subject_name() {
+            return format!("Sending {n}…");
+        }
+        if let Some(n) = note {
+            return n.to_string();
+        }
+        if !is_generic_title_text(&row.title) {
+            return row.title.trim().to_string();
+        }
+        return if row.txid.is_some() {
+            "Unconfirmed".into()
+        } else {
+            "Sending…".into()
+        };
+    }
+
+    if pending && !spent && !event {
+        if let Some(n) = item_subject_name() {
+            return format!("Receiving {n}…");
+        }
+        return if row.txid.is_some() {
+            "Unconfirmed".into()
+        } else {
+            "Receiving…".into()
+        };
+    }
+
+    if pending && event {
+        if method == "utxo-heal" {
+            return "Healing balance…".into();
+        }
+        if method == "index-install" {
+            return item_subject_name()
+                .map(|n| format!("Installing {n}…"))
+                .unwrap_or_else(|| "Installing catalog…".into());
+        }
+        if method == "index-sync" {
+            return item_subject_name()
+                .map(|n| format!("Syncing {n}…"))
+                .unwrap_or_else(|| "Syncing catalog…".into());
+        }
+    }
+
+    if event {
+        if method == "utxo-heal" {
+            let abs = row.satoshis.unsigned_abs();
+            if abs > 0 {
+                return format!("Recovered {} sats", format_u64_commas(abs));
+            }
+            return note.unwrap_or("Balance heal complete").to_string();
+        }
+        if method == "market-list" {
+            if let Some(name) = item_subject_name().filter(|n| !n.eq_ignore_ascii_case("collectable")) {
+                if let Some(price) = note.and_then(extract_sats_price) {
+                    return format!("Listed {name} for {price} sats");
+                }
+                return format!("Listed {name}");
+            }
+        }
+        if method == "wltc-credit" {
+            return "Litecoin deposit".into();
+        }
+        if let Some(n) = note {
+            return n.to_string();
+        }
+        if !is_generic_title_text(&row.title) {
+            return row.title.trim().to_string();
+        }
+        if !method.is_empty() && method != "event" {
+            return method;
+        }
+        return "Activity".into();
+    }
+
+    if is_token {
+        let name = meta
+            .and_then(|m| m.token_symbol.as_deref().or(m.item_name.as_deref()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Token");
+        let qty = meta
+            .and_then(|m| m.token_amount_display.as_deref())
+            .and_then(|d| bare_token_qty(d, name));
+        let with_qty = match qty.as_deref() {
+            Some(q) => format!("{q} {name}"),
+            None => name.to_string(),
+        };
+        if method == "wltc-credit" {
+            return match qty.as_deref() {
+                Some(q) => format!("Deposited {q} LTC"),
+                None => "Litecoin deposit".into(),
+            };
+        }
+        if method == "wltc-withdraw" {
+            return match qty.as_deref() {
+                Some(q) => format!("Withdrew {q} LTC"),
+                None => "Litecoin withdrawal".into(),
+            };
+        }
+        if is_mint {
+            return format!("Minted {with_qty}");
+        }
+        if is_burn {
+            return format!("Burned {with_qty}");
+        }
+        if method == "market-purchase-receive" {
+            return format!("Bought {with_qty}");
+        }
+        if method == "market-sale" {
+            return format!("Sold {with_qty}");
+        }
+        if method == "market-list" {
+            return format!("Listed {with_qty}");
+        }
+        if spent || method == "send-token" {
+            return format!("Sent {with_qty}");
+        }
+        return format!("Received {with_qty}");
+    }
+
+    if is_item {
+        let name = item_subject_name().unwrap_or_else(|| "Collectable".into());
+        if is_mint {
+            return format!("Minted {name}");
+        }
+        if is_burn {
+            return format!("Burned {name}");
+        }
+        if method == "market-sale" {
+            return format!("Sold {name}");
+        }
+        if method == "market-purchase-receive" {
+            return format!("Bought {name}");
+        }
+        if method == "market-list" {
+            return format!("Listed {name}");
+        }
+        if method == "market-cancel" {
+            return format!("Cancelled {name}");
+        }
+        let is_import = method.contains("import")
+            || note.is_some_and(|n| {
+                n.eq_ignore_ascii_case("Imported collectable")
+                    || n.eq_ignore_ascii_case("Import 1Sat ordinal")
+                    || n.to_ascii_lowercase().starts_with("migrate ordinal ")
+            });
+        if is_import {
+            return format!("Imported {name}");
+        }
+        if is_wallet_origin(row.app_origin.as_deref()) {
+            return if spent {
+                format!("Sent {name}")
+            } else {
+                format!("Received {name}")
+            };
+        }
+        if let Some(n) = note.filter(|n| !is_generic_title_text(n)) {
+            return n.to_string();
+        }
+        return if spent {
+            format!("Sent {name}")
+        } else {
+            format!("Received {name}")
+        };
+    }
+
+    if method == "send-collectable" {
+        if let Some(n) = note {
+            return n.to_string();
+        }
+    }
+
+    if is_wallet_origin(row.app_origin.as_deref()) {
+        if let Some(recipient) = activity_recipient_label(row, meta) {
+            return if spent {
+                format!("Sent to {recipient}")
+            } else {
+                format!("Received from {recipient}")
+            };
+        }
+        return if spent {
+            "Sent coins".into()
+        } else {
+            "Received coins".into()
+        };
+    }
+
+    let app_name = activity_app_display_name(row.app_origin.as_deref().unwrap_or(""));
+    if let Some(n) = note.filter(|n| !is_generic_title_text(n)) {
+        return n.to_string();
+    }
+    if !is_generic_title_text(&row.title) {
+        return row.title.trim().to_string();
+    }
+    if spent {
+        format!("Paid {app_name}")
+    } else {
+        format!("From {app_name}")
+    }
+}
+
+pub fn signed_amount_label(
     row: &ActivityRow,
     meta: Option<&ActivityDisplayMeta>,
     currency: DisplayCurrency,
     fiat_code: FiatCode,
     fx_rates: &FxRates,
 ) -> String {
+    let lc_state = activity_lifecycle_state(row, meta);
+    if lc_state == "invalidated" {
+        return "Invalidated".into();
+    }
     if is_failed(row) {
         return "Failed".into();
     }
-    if let Some(m) = meta {
-        if m.is_token {
-            if let Some(ref disp) = m.token_amount_display {
-                let sign = if is_spent(row) { "−" } else { "+" };
-                return format!("{sign}{disp}");
-            }
-        }
-        if m.is_item {
-            if m.batch_count > 1 {
-                return format!("{} items", m.batch_count);
-            }
-            let abs_sats = row.satoshis.unsigned_abs();
-            if abs_sats <= 1 {
-                return String::new();
-            }
-        }
-    }
+    let method = meta
+        .and_then(|m| m.method.as_deref())
+        .unwrap_or(row.kind.as_str())
+        .trim()
+        .to_ascii_lowercase();
     let abs_sats = row.satoshis.unsigned_abs();
-    if abs_sats == 0 {
-        return if row.kind == "tx" || row.kind == "payment" {
-            String::new()
+    let utxo_heal_done = method == "utxo-heal" && abs_sats > 0;
+    if utxo_heal_done {
+        let primary = if currency == DisplayCurrency::Usd {
+            fx_rates
+                .format_sats(abs_sats, fiat_code)
+                .unwrap_or_else(|| "—".into())
         } else {
-            row.kind.clone()
+            format_bsv_significant(abs_sats, 4)
         };
+        return if primary == "—" {
+            primary
+        } else {
+            format!("+{primary}")
+        };
+    }
+    let is_item = meta.is_some_and(|m| m.is_item);
+    let is_token = meta.is_some_and(|m| m.is_token);
+    if is_event(row) && !is_item {
+        return event_amount_label(row, meta);
+    }
+    if is_token {
+        let is_mint = method.contains("mint") || method.contains("issue");
+        if let Some(disp) = meta.and_then(|m| m.token_amount_display.as_deref()).filter(|s| !s.trim().is_empty()) {
+            let sign = if is_mint || !is_spent(row) { "+" } else { "−" };
+            return format!("{sign}{disp}");
+        }
+        if is_mint {
+            return "Minted".into();
+        }
+        return if is_spent(row) { "Sent".into() } else { "Received".into() };
+    }
+    if is_item {
+        if abs_sats <= 1 {
+            return "Item".into();
+        }
+        // Composed market purchase/sale money leg: price the row from its BSV leg.
+        let sign = if is_spent(row) { "−" } else { "+" };
+        if currency == DisplayCurrency::Usd {
+            return fx_rates
+                .format_sats(abs_sats, fiat_code)
+                .map(|f| format!("{sign}{f}"))
+                .unwrap_or_else(|| "—".into());
+        }
+        return format!("{sign}{}", format_bsv_significant(abs_sats, 4));
+    }
+    if abs_sats == 0 {
+        if is_pending(row) {
+            return "…".into();
+        }
+        return event_amount_label(row, meta);
     }
     let sign = if is_spent(row) { "−" } else { "+" };
     if currency == DisplayCurrency::Usd {
-        if let Some(fiat) = fx_rates.format_sats(abs_sats, fiat_code) {
-            return format!("{sign}{fiat}");
-        }
+        return fx_rates
+            .format_sats(abs_sats, fiat_code)
+            .map(|f| format!("{sign}{f}"))
+            .unwrap_or_else(|| "—".into());
     }
-    format!("{sign}{abs_sats} sats")
+    format!("{sign}{}", format_bsv_significant(abs_sats, 4))
 }
 
 /// 1:1 port of `src/components/PaymentFiltersPanel.tsx`.
@@ -887,20 +1503,28 @@ pub fn ActivityFeed(
                         let failed = is_failed(row);
                         let row_meta = snap.activity_meta.get(&row.activity_id).cloned();
                         let lc_state = activity_lifecycle_state(row, row_meta.as_ref());
+                        let display_title = activity_row_title(row, row_meta.as_ref());
                         let amount_str = signed_amount_label(row, row_meta.as_ref(), currency, fiat_code, &fx_rates);
-                        let rel_time = format_relative_time(row.sort_ts_ms, now);
-                        let right_sub = activity_row_state_label(row, row_meta.as_ref())
-                            .unwrap_or_else(|| {
-                                if rel_time != "—" {
-                                    rel_time
+                        let show_when = !show_view_all;
+                        let right_sub: Option<String> = activity_row_state_label(row, row_meta.as_ref())
+                            .or_else(|| {
+                                if show_when {
+                                    let w = format_activity_when(row.sort_ts_ms, now);
+                                    if w != "—" { Some(w) } else { None }
                                 } else {
-                                    "Confirmed".into()
+                                    None
                                 }
                             });
                         let subtitle: Option<String> = activity_row_subtitle(row, row_meta.as_ref());
                         let row_clone = (*row).clone();
                         let own_prof = snap.own_profile.clone();
-                        let is_item_or_zero = failed || row.satoshis.unsigned_abs() <= 1 || row_meta.as_ref().is_some_and(|m| m.is_item);
+                        let is_item_row = row_meta.as_ref().is_some_and(|m| m.is_item);
+                        let has_money_leg = is_item_row && row.satoshis.unsigned_abs() > 1 && !row_meta.as_ref().is_some_and(|m| m.is_token);
+                        let is_item_or_zero = !has_money_leg
+                            && (failed
+                                || lc_state == "invalidated"
+                                || row.satoshis.unsigned_abs() <= 1
+                                || (is_item_row && !row_meta.as_ref().is_some_and(|m| m.is_token)));
                         rsx! {
                             li {
                                 key: "{row.activity_id}",
@@ -909,7 +1533,7 @@ pub fn ActivityFeed(
                                 "data-activity-failed": if failed || lc_state == "invalidated" { Some("") } else { None },
                                 button {
                                     r#type: "button",
-                                    class: if failed { "history-row history-row-btn is-failed" } else { "history-row history-row-btn" },
+                                    class: if failed || lc_state == "invalidated" { "history-row history-row-btn is-failed" } else { "history-row history-row-btn" },
                                     onclick: move |_| {
                                         nav_child.set(Some(NavChild::PaymentDetails(aid.clone())));
                                     },
@@ -917,7 +1541,7 @@ pub fn ActivityFeed(
                                     div { class: "history-body history-progress-body",
                                         strong { class: "history-title",
                                             crate::ui::primitives::TextOverflowCarousel {
-                                                label: row.title.clone(),
+                                                label: display_title,
                                                 class: "history-title-text".to_string(),
                                                 max_fit_chars: 28,
                                             }
@@ -943,8 +1567,10 @@ pub fn ActivityFeed(
                                                 "{amount_str}"
                                             }
                                         }
-                                        span { class: "history-when", "data-aeon-part": "row-state",
-                                            "{right_sub}"
+                                        if let Some(ref rs) = right_sub {
+                                            span { class: "history-when", "data-aeon-part": "row-state",
+                                                "{rs}"
+                                            }
                                         }
                                     }
                                 }
@@ -1107,30 +1733,71 @@ pub fn PaymentDetailsPanel(
     let is_token = meta.as_ref().is_some_and(|m| m.is_token);
     let batch_count = meta.as_ref().map(|m| m.batch_count).unwrap_or(0);
 
-    let held_outpoint_for = |op: Option<&str>, orig: Option<&str>| -> Option<String> {
+    let resolve_held_nav = |op: Option<&str>,
+                            orig: Option<&str>,
+                            tok_id: Option<&str>,
+                            sym_hint: Option<&str>,
+                            txid_hint: Option<&str>| -> Option<(NavChild, String)> {
         let norm = |s: &str| s.trim().to_ascii_lowercase().replace('.', "_");
-        let op_k = op.map(norm);
-        let orig_k = orig.map(norm);
-        snap.items.iter().find_map(|it| {
+        let op_k = op.map(norm).filter(|s| !s.is_empty());
+        let orig_k = orig.map(norm).filter(|s| !s.is_empty());
+        let tok_k = tok_id.map(norm).filter(|s| !s.is_empty());
+        let tx_k = txid_hint
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| t.len() == 64);
+
+        // 1. Check held 1Sat collectables by outpoint, origin, or txid prefix.
+        if let Some(it) = snap.items.iter().find(|it| {
             let it_op = norm(&it.outpoint);
             let it_orig = norm(&it.origin_outpoint);
-            if op_k.as_deref() == Some(it_op.as_str())
+            op_k.as_deref() == Some(it_op.as_str())
                 || orig_k.as_deref() == Some(it_orig.as_str())
-            {
-                Some(it.outpoint.clone())
+                || op_k.as_deref() == Some(it_orig.as_str())
+                || orig_k.as_deref() == Some(it_op.as_str())
+                || tx_k.as_deref().is_some_and(|tx| {
+                    it_op.starts_with(tx) || it_orig.starts_with(tx)
+                })
+        }) {
+            let lbl = if it.name.trim().is_empty() {
+                "Item".to_string()
             } else {
-                None
-            }
-        })
-    };
-    let primary_held_outpoint = if is_item && !is_token {
-        held_outpoint_for(
-            meta.as_ref().and_then(|m| m.item_outpoint.as_deref()),
-            meta.as_ref().and_then(|m| m.item_origin.as_deref()),
-        )
-    } else {
+                it.name.clone()
+            };
+            return Some((NavChild::CollectableDetails(it.outpoint.clone()), lbl));
+        }
+
+        // 2. Check held BNT/IPT NFTs and tokens by asset_id, deploy, txid prefix, or symbol.
+        if let Some(asset) = snap.bnt_assets.iter().find(|a| {
+            let aid = norm(&a.asset_id);
+            let dep = norm(&a.deploy);
+            tok_k.as_deref() == Some(aid.as_str())
+                || op_k.as_deref() == Some(aid.as_str())
+                || orig_k.as_deref() == Some(aid.as_str())
+                || op_k.as_deref() == Some(dep.as_str())
+                || orig_k.as_deref() == Some(dep.as_str())
+                || tx_k.as_deref().is_some_and(|tx| dep.starts_with(tx) || aid.starts_with(tx))
+                || sym_hint.is_some_and(|s| {
+                    a.sym.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(s))
+                        || a.name.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(s))
+                })
+        }) {
+            let lbl = asset
+                .name
+                .clone()
+                .or_else(|| asset.sym.clone())
+                .unwrap_or_else(|| "Asset".to_string());
+            return Some((NavChild::BntAssetDetails(asset.asset_id.clone()), lbl));
+        }
         None
     };
+    let primary_held_target = resolve_held_nav(
+        meta.as_ref().and_then(|m| m.item_outpoint.as_deref()),
+        meta.as_ref().and_then(|m| m.item_origin.as_deref()),
+        meta.as_ref().and_then(|m| m.token_id.as_deref()),
+        meta.as_ref()
+            .and_then(|m| m.token_symbol.as_deref().or(m.item_name.as_deref())),
+        row.txid.as_deref(),
+    );
 
     let (primary, secondary) = if is_token {
         let sign = if spent { "−" } else { "+" };
@@ -1208,7 +1875,8 @@ pub fn PaymentDetailsPanel(
         };
         (p, s)
     };
-    let when_str = format_relative_time(row.sort_ts_ms, now_ms());
+    let when_str = format_activity_when(row.sort_ts_ms, now_ms());
+    let detail_title = activity_row_title(&row, meta.as_ref());
     let lc_state = activity_lifecycle_state(&row, meta.as_ref());
     let is_double_spent = activity_is_double_spent(&row, meta.as_ref());
     let status_label = activity_status_label(&row, meta.as_ref());
@@ -1261,7 +1929,17 @@ pub fn PaymentDetailsPanel(
                 div { class: "payment-details-copy",
                     style: "display:flex;flex-direction:column;flex:1;min-width:0;gap:2px;",
                     div { class: "payment-details-title-row",
-                        strong { class: "payment-details-title", "{row.title}" }
+                        strong { class: "payment-details-title", "{detail_title}" }
+                        if let (Some((target, _)), Some(mut nav_sig)) = (primary_held_target.clone(), nav_child) {
+                            button {
+                                r#type: "button",
+                                class: "payment-details-woc",
+                                "data-aeon-part": "open-tx-item",
+                                onclick: move |_| nav_sig.set(Some(target.clone())),
+                                CollectablesIcon { size: 14 }
+                                span { if is_token { "View asset" } else { "View item" } }
+                            }
+                        }
                         if let Some(ref url) = explorer_url {
                             {
                                 let url_open = url.clone();
@@ -1534,7 +2212,18 @@ pub fn PaymentDetailsPanel(
                 if is_token {
                     if let Some(ref sym) = meta.as_ref().and_then(|m| m.token_symbol.clone()) {
                         dt { "Token" }
-                        dd { "{sym}" }
+                        dd {
+                            if let (Some((target, _)), Some(mut nav_sig)) = (primary_held_target.clone(), nav_child) {
+                                button {
+                                    r#type: "button",
+                                    class: "payment-tx-id is-link",
+                                    onclick: move |_| nav_sig.set(Some(target.clone())),
+                                    "{sym}"
+                                }
+                            } else {
+                                "{sym}"
+                            }
+                        }
                     }
                     if let Some(ref disp) = meta.as_ref().and_then(|m| m.token_amount_display.clone()) {
                         dt { "Amount" }
@@ -1566,14 +2255,18 @@ pub fn PaymentDetailsPanel(
                         } }
                     }
                 } else if is_item {
-                    if let Some(ref name) = meta.as_ref().and_then(|m| m.item_name.clone()) {
+                    if let Some(ref name) = meta
+                        .as_ref()
+                        .and_then(|m| m.item_name.clone())
+                        .or_else(|| primary_held_target.as_ref().map(|(_, lbl)| lbl.clone()))
+                    {
                         dt { "Asset" }
                         dd {
-                            if let (Some(held_op), Some(mut nav_sig)) = (primary_held_outpoint.clone(), nav_child) {
+                            if let (Some((target, _)), Some(mut nav_sig)) = (primary_held_target.clone(), nav_child) {
                                 button {
                                     r#type: "button",
                                     class: "payment-tx-id is-link",
-                                    onclick: move |_| nav_sig.set(Some(NavChild::CollectableDetails(held_op.clone()))),
+                                    onclick: move |_| nav_sig.set(Some(target.clone())),
                                     "{name}"
                                 }
                             } else {
@@ -1588,7 +2281,7 @@ pub fn PaymentDetailsPanel(
                     dt { "Authenticity" }
                     dd {
                         if meta.as_ref().is_some_and(|m| m.item_proven) {
-                            "Verified (BRC-150)"
+                            "Verified (1sat)"
                         } else {
                             "Unproven"
                         }
@@ -1634,14 +2327,71 @@ pub fn PaymentDetailsPanel(
                 dt { "Network" }
                 dd { "{network_label}" }
 
+                if !is_item && !is_token {
+                    if let (Some((target, lbl)), Some(mut nav_sig)) = (primary_held_target.clone(), nav_child) {
+                        dt { "Item" }
+                        dd {
+                            button {
+                                r#type: "button",
+                                class: "payment-tx-id is-link",
+                                onclick: move |_| nav_sig.set(Some(target.clone())),
+                                "{lbl}"
+                            }
+                        }
+                    }
+                }
+
                 if let Some(ref cp) = row.counterparty {
-                    dt { "Counterparty" }
-                    dd { class: "mono", "{cp}" }
+                    {
+                        let matched_friend = services_ctx.as_ref().and_then(|svc| {
+                            let low = cp.trim().to_ascii_lowercase();
+                            svc.list_friends().into_iter().find(|f| {
+                                f.label.eq_ignore_ascii_case(cp.trim())
+                                    || f.identity_key.eq_ignore_ascii_case(&low)
+                            })
+                        });
+                        rsx! {
+                            dt { "Counterparty" }
+                            dd {
+                                if let (Some(friend), Some(mut nav_sig)) = (matched_friend, nav_child) {
+                                    button {
+                                        r#type: "button",
+                                        class: "payment-tx-id is-link",
+                                        onclick: move |_| nav_sig.set(Some(NavChild::FriendDetails(friend.id.clone()))),
+                                        "{friend.label}"
+                                    }
+                                } else {
+                                    span { class: "mono", "{cp}" }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if let Some(ref origin) = row.app_origin {
-                    dt { "App" }
-                    dd { "{origin}" }
+                    {
+                        let orig_nav = origin.clone();
+                        let is_external_app = !is_wallet_origin(Some(origin));
+                        rsx! {
+                            dt { "App" }
+                            dd {
+                                if is_external_app {
+                                    if let Some(mut nav_sig) = nav_child {
+                                        button {
+                                            r#type: "button",
+                                            class: "payment-tx-id is-link",
+                                            onclick: move |_| nav_sig.set(Some(NavChild::AppDetails(orig_nav.clone()))),
+                                            "{origin}"
+                                        }
+                                    } else {
+                                        "{origin}"
+                                    }
+                                } else {
+                                    "{origin}"
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if let Some(ref txid) = row.txid {
@@ -1683,11 +2433,13 @@ pub fn PaymentDetailsPanel(
                         ul { class: "history-list",
                             for (idx, asset) in m.assets.iter().enumerate() {
                                 {
-                                    let held_op = if !asset.is_token {
-                                        held_outpoint_for(asset.outpoint.as_deref(), asset.origin.as_deref())
-                                    } else {
-                                        None
-                                    };
+                                    let asset_target = resolve_held_nav(
+                                        asset.outpoint.as_deref(),
+                                        asset.origin.as_deref(),
+                                        asset.token_id.as_deref(),
+                                        asset.token_symbol.as_deref().or(Some(asset.name.as_str())),
+                                        None,
+                                    );
                                     let sub = asset
                                         .app
                                         .clone()
@@ -1709,11 +2461,11 @@ pub fn PaymentDetailsPanel(
                                                 }
                                             }
                                             div { class: "history-body",
-                                                if let (Some(op), Some(mut nav_sig)) = (held_op, nav_child) {
+                                                if let (Some((target, _)), Some(mut nav_sig)) = (asset_target, nav_child) {
                                                     button {
                                                         r#type: "button",
                                                         class: "history-title is-link",
-                                                        onclick: move |_| nav_sig.set(Some(NavChild::CollectableDetails(op.clone()))),
+                                                        onclick: move |_| nav_sig.set(Some(target.clone())),
                                                         "{name}"
                                                     }
                                                 } else {
@@ -2539,9 +3291,11 @@ mod activity_subcomponent_tests {
         dom.rebuild_in_place();
         let html = dioxus_ssr::render(&dom);
         assert!(html.contains("+1,000 REF"), "token amount must render in feed and details");
+        assert!(html.contains("Minted 1,000 REF"), "token row title must match TS activityEntryTitle");
         assert!(html.contains("Token ID"), "token details must show Token ID");
-        assert!(html.contains("2 items"), "NFT batch row must show item count");
-        assert!(html.contains("Verified (BRC-150)"), "NFT details must show BRC-150 verification status");
+        assert!(html.contains("Imported 2 Pixel Foxes"), "NFT batch title must carry TS verb + series count");
+        assert!(html.contains(">Item<"), "NFT batch right-side amount must match TS Item label");
+        assert!(html.contains("Verified (1sat)"), "NFT details must show 1sat verification status");
         assert!(html.contains("Items in this transaction (2)"), "NFT batch details must list all moved assets");
         assert!(html.contains("Pixel Fox #2"), "breakdown must include second batch asset");
         assert!(html.contains("Import 1Sat ordinal"), "original description must be preserved as Note");
@@ -2873,5 +3627,72 @@ mod activity_subcomponent_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn activity_labels_match_ts_recent_activity_parity() {
+        let row = |kind: &str, dir: &str, sats: i64, status: &str, title: &str, cp: Option<&str>, origin: Option<&str>| ActivityRow {
+            activity_id: "r1".into(),
+            txid: Some("aa".repeat(32)),
+            kind: kind.into(),
+            direction: dir.into(),
+            satoshis: sats,
+            status: status.into(),
+            title: title.into(),
+            counterparty: cp.map(ToString::to_string),
+            app_origin: origin.map(ToString::to_string),
+            sort_ts_ms: 1_700_000_000_000,
+        };
+
+        // Default coin rows match TS Sent coins / Received coins
+        assert_eq!(activity_row_title(&row("payment", "out", -5000, "confirmed", "Sent BSV", None, None), None), "Sent coins");
+        assert_eq!(activity_row_title(&row("payment", "in", 5000, "confirmed", "Received BSV", None, None), None), "Received coins");
+
+        // Recipient & self-send labels
+        assert_eq!(activity_row_title(&row("payment", "out", -5000, "confirmed", "Sent BSV", Some("$bob"), None), None), "Sent to $bob");
+        assert_eq!(activity_row_title(&row("payment", "out", -5000, "confirmed", "Sent BSV", Some("me"), None), None), "Sent to myself");
+        assert_eq!(activity_row_title(&row("payment", "in", 5000, "confirmed", "Received BSV", Some("$alice"), None), None), "Received from $alice");
+
+        // External app payment fallback
+        assert_eq!(activity_row_title(&row("payment", "out", -5000, "confirmed", "", None, Some("https://www.market.handcash.io/buy")), None), "Paid market.handcash.io");
+        assert_eq!(activity_row_title(&row("payment", "in", 5000, "confirmed", "", None, Some("https://market.handcash.io")), None), "From market.handcash.io");
+
+        // Collectable & batch titles always carry TS verbs
+        let item_meta = ActivityDisplayMeta {
+            method: Some("send-collectable".into()),
+            is_item: true,
+            item_name: Some("Pixel Fox #1".into()),
+            ..Default::default()
+        };
+        assert_eq!(activity_row_title(&row("item", "out", -1, "confirmed", "Pixel Fox #1", None, None), Some(&item_meta)), "Sent Pixel Fox #1");
+        assert_eq!(signed_amount_label(&row("item", "out", -1, "confirmed", "Pixel Fox #1", None, None), Some(&item_meta), DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Item");
+
+        // Event amount labels match TS eventAmountLabel
+        assert_eq!(signed_amount_label(&row("connect", "event", 0, "confirmed", "Connected", None, Some("app.io")), None, DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Allowed");
+        assert_eq!(signed_amount_label(&row("deny", "event", 0, "confirmed", "Denied", None, Some("app.io")), None, DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Denied");
+        assert_eq!(signed_amount_label(&row("market-list", "event", 0, "confirmed", "Listed", None, None), None, DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Listed");
+        assert_eq!(signed_amount_label(&row("utxo-heal", "event", 0, "confirmed", "Heal", None, None), None, DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Heal");
+
+        // Invalidated overrides amount slot
+        assert_eq!(signed_amount_label(&row("payment", "out", -5000, "invalidated", "Sent BSV", None, None), None, DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Invalidated");
+
+        // BSV significant formatting matches TS formatBsvSignificant
+        assert_eq!(format_bsv_significant(500, 4), "500 sats");
+        assert_eq!(format_bsv_significant(9_999, 4), "9,999 sats");
+        assert_eq!(format_bsv_significant(10_000, 4), "0.0001 BSV");
+        assert_eq!(format_bsv_significant(12_345_678, 4), "0.1235 BSV");
+
+        // Relative timestamps match TS formatWhen
+        let now = 1_750_000_000_000i64;
+        assert_eq!(format_activity_when(now - 10_000, now), "Just now");
+        assert_eq!(format_activity_when(now - 60_000, now), "1 minute ago");
+        assert_eq!(format_activity_when(now - 5 * 60_000, now), "5 minutes ago");
+        assert_eq!(format_activity_when(now - 3_600_000, now), "1 hour ago");
+        assert_eq!(format_activity_when(now - 3 * 3_600_000, now), "3 hours ago");
+        assert_eq!(format_activity_when(now - 86_400_000, now), "1 day ago");
+        assert_eq!(format_activity_when(now - 5 * 86_400_000, now), "5 days ago");
+        assert_eq!(format_activity_when(now - 30 * 86_400_000, now), "1 month ago");
+        assert_eq!(format_activity_when(now - 65 * 86_400_000, now), "2 months ago");
+        assert_eq!(format_activity_when(now - 400 * 86_400_000, now), "1 year ago");
     }
 }

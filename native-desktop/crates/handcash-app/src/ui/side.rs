@@ -14,6 +14,27 @@ use aeon_dioxus::use_aeon_machine_with;
 use dioxus::prelude::*;
 use handcash_machines::ticker::{TickerEvent, TickerInput, TickerMachine, TickerState};
 
+fn clamp_toast_text(raw: &str, max_chars: usize) -> String {
+    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = compact.chars();
+    let mut out = String::new();
+    for _ in 0..max_chars {
+        match chars.next() {
+            Some(c) => out.push(c),
+            None => return compact,
+        }
+    }
+    if chars.next().is_some() {
+        if let Some(pos) = out.rfind(' ') {
+            if pos > max_chars / 2 {
+                out.truncate(pos);
+            }
+        }
+        out.push('…');
+    }
+    out
+}
+
 fn coin_about_copy(coin: MarketCoin) -> (&'static str, &'static str) {
     match coin {
         MarketCoin::Bsv => (
@@ -424,10 +445,10 @@ pub fn WhatIsBsvPanel(
     let (about_title, about_body) = coin_about_copy(current_coin);
 
     let state_attr = if let Some(ref t) = active_toast {
-        if t.tone == "error" {
-            "toast-error"
-        } else {
-            "toast-success"
+        match t.normalized_tone() {
+            "error" => "toast-error",
+            "neutral" => "toast-neutral",
+            _ => "toast-success",
         }
     } else if is_choosing {
         "choosing"
@@ -679,16 +700,25 @@ pub fn WhatIsBsvPanel(
             }
 
             if let Some(t) = active_toast {
-                button {
-                    r#type: "button",
-                    class: "bsv-toast-cover",
-                    "data-aeon-part": "toast-cover",
-                    "data-tone": t.tone,
-                    title: "Dismiss",
-                    onclick: move |_| toast.set(None),
-                    strong { class: "bsv-toast-title", "{t.title}" }
-                    if let Some(b) = t.body {
-                        span { class: "bsv-toast-body", "{b}" }
+                {
+                    let tone = t.normalized_tone();
+                    let body_text = t.body.as_deref().map(|b| {
+                        let limit = if compact { 68 } else { 116 };
+                        clamp_toast_text(b, limit)
+                    });
+                    rsx! {
+                        button {
+                            r#type: "button",
+                            class: "bsv-toast-cover",
+                            "data-aeon-part": "toast-cover",
+                            "data-tone": tone,
+                            title: "Dismiss",
+                            onclick: move |_| toast.set(None),
+                            strong { class: "bsv-toast-title", "{t.title}" }
+                            if let Some(b) = body_text {
+                                span { class: "bsv-toast-body", "{b}" }
+                            }
+                        }
                     }
                 }
             }

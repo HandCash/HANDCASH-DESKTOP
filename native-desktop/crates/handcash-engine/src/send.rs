@@ -1697,20 +1697,49 @@ impl WalletEngine {
         req: TransferCollectablesRequest,
         deriver: &KeyDeriver,
     ) -> Result<SendBsvResult, EngineError> {
-        if req.recipient_locking_script.is_empty() {
-            return Err(EngineError::InvalidParam(
-                "Invalid recipient locking script.".into(),
-            ));
-        }
+        self.transfer_collectables_with_outputs(req, Vec::new(), Vec::new(), deriver)
+            .await
+    }
+
+    /// Transfer one or more held 1Sat collectables to per-item locking scripts (e.g. distinct
+    /// BRC-29 derived outputs for peers or self-owned `1sat` outputs) via `send_bsv`.
+    pub async fn transfer_collectables_with_outputs(
+        &self,
+        req: TransferCollectablesRequest,
+        per_item_locking_scripts: Vec<Vec<u8>>,
+        extra_new_outputs: Vec<NewOutputSpec>,
+        deriver: &KeyDeriver,
+    ) -> Result<SendBsvResult, EngineError> {
         let store = self.active_store_for(&req.account_id, req.generation)?;
         let tips = load_and_validate_collectable_tips(&store, &req.outpoints)?;
-        let outputs: Vec<SendOutputSpec> = tips
-            .iter()
-            .map(|_| SendOutputSpec {
-                locking_script: req.recipient_locking_script.clone(),
-                satoshis: 1,
-            })
-            .collect();
+        let outputs: Vec<SendOutputSpec> = if per_item_locking_scripts.is_empty() {
+            if req.recipient_locking_script.is_empty() {
+                return Err(EngineError::InvalidParam(
+                    "Invalid recipient locking script.".into(),
+                ));
+            }
+            tips.iter()
+                .map(|_| SendOutputSpec {
+                    locking_script: req.recipient_locking_script.clone(),
+                    satoshis: 1,
+                })
+                .collect()
+        } else {
+            if per_item_locking_scripts.len() != tips.len()
+                || per_item_locking_scripts.iter().any(|s| s.is_empty())
+            {
+                return Err(EngineError::InvalidParam(
+                    "Recipient locking script count must match selected collectables.".into(),
+                ));
+            }
+            per_item_locking_scripts
+                .into_iter()
+                .map(|locking_script| SendOutputSpec {
+                    locking_script,
+                    satoshis: 1,
+                })
+                .collect()
+        };
         self.send_bsv(
             SendBsvRequest {
                 account_id: req.account_id,
@@ -1722,7 +1751,7 @@ impl WalletEngine {
                 sat_per_kb: req.sat_per_kb,
                 broadcast: req.broadcast,
                 extra_inputs: tips,
-                extra_new_outputs: Vec::new(),
+                extra_new_outputs,
                 tx_type: Some("transfer".into()),
                 mark_items_dirty: true,
             },

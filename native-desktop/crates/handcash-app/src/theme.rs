@@ -1097,10 +1097,52 @@ textarea,
   width: 100%;
   height: 100%;
 }}
+.wallet-nav-titlebar-tabs[data-permission] .wallet-action-bar.wallet-action-bar--nav {{
+  display: inline-flex;
+  flex: 0 0 auto;
+  width: auto;
+  height: 100%;
+}}
 .wallet-action-slot {{
   display: flex;
   flex: 1 1 0;
   min-width: 0;
+}}
+.wallet-nav-titlebar-tabs[data-permission] .wallet-action-slot {{
+  flex: 0 0 auto;
+  width: auto;
+}}
+.wallet-nav-titlebar-tabs[data-permission] .wallet-nav-tab {{
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: auto;
+  min-width: 0;
+  height: 100%;
+  padding: 0 11px;
+  white-space: nowrap;
+}}
+.wallet-nav-titlebar-tabs[data-permission] .wallet-nav-tab-icon {{
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: auto;
+  flex-shrink: 0;
+}}
+.wallet-nav-titlebar-tabs[data-permission] .wallet-nav-tab-label {{
+  display: none !important;
+}}
+.wallet-nav-titlebar-tabs[data-permission] .wallet-nav-tab-label-short {{
+  display: inline !important;
+  font-family: var(--hc-display);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  line-height: 1;
+  white-space: nowrap;
 }}
 .wallet-action-slot--neutral > .wallet-nav-tab {{
   background-color: var(--hc-unselected-plate);
@@ -3256,6 +3298,292 @@ a.history-row-link:focus-visible,
 }}
 [data-aeon-mode="light"] .history-batch-count {{
   color: #ffffff;
+}}
+/* Fix aeon-native tall single-char vertical text stacking in grids, dl/dt/dd, and .mono */
+.mono {{
+  min-width: 0;
+  overflow-wrap: break-word;
+  word-break: normal;
+}}
+.collectable-details,
+.collectable-traits,
+.item-history,
+.item-history-list,
+.item-history-copy,
+.payment-attempt-actions,
+.auth-copy,
+.wallet-setup-list,
+.settings-form {{
+  grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+  min-width: 0;
+}}
+.collectable-details-meta {{
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
+  column-gap: 12px;
+  row-gap: 8px;
+  align-items: start;
+  width: 100%;
+  min-width: 0;
+}}
+.collectable-details-meta dt {{
+  margin: 0;
+  min-width: 0;
+  white-space: nowrap;
+}}
+.collectable-details-meta dd {{
+  display: block;
+  margin: 0;
+  width: 100%;
+  min-width: 0;
+}}
+.collectable-details-meta dd > .mono,
+.collectable-details-meta dd > span {{
+  display: block;
+  width: 100%;
+  min-width: 0;
+  overflow-wrap: break-word;
+  word-break: normal;
+  white-space: normal;
+}}
+.collectable-meta-copy {{
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+}}
+.collectable-meta-copy-text {{
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  word-break: normal;
+}}
+.collectable-trait-strip [data-aeon-part="value"] {{
+  display: block;
+  width: 100%;
+  min-width: 0;
+  overflow-wrap: break-word;
+  word-break: normal;
+}}
+.item-history-copy span,
+.item-history-copy time {{
+  display: block;
+  width: 100%;
+  min-width: 0;
+  overflow-wrap: break-word;
+  word-break: normal;
+}}
+/* aeon-native 0.2.5 does not implement CSS subgrid; lay out wallet-details cleanly at full width */
+.wallet-details {{
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}}
+.wallet-detail {{
+  display: grid;
+  grid-template-columns: 6.5rem minmax(0, 1fr);
+  column-gap: 12px;
+  align-items: start;
+  width: 100%;
+  min-width: 0;
+  min-height: 24px;
+}}
+.wallet-detail > span:first-child {{
+  white-space: nowrap;
+}}
+.wallet-detail-value {{
+  display: block;
+  width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}}
+.qr-value {{
+  display: block;
+  width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}}
+.identity-key {{
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+}}
+.identity-key > span {{
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}}
+/* Rich JS-parity notification toast cover in WhatIsBsvPanel (replaces unsupported ::before/::after & clamp()) */
+.what-is-bsv {{
+  position: relative;
+}}
+.what-is-bsv[data-aeon-state^="toast-"] .bsv-market-body {{
+  opacity: 0;
+  pointer-events: none;
+}}
+.bsv-toast-cover {{
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 18px 20px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: inherit;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  text-align: center;
+  cursor: pointer;
+  overflow: hidden;
+  opacity: 1;
+  pointer-events: auto;
+}}
+.bsv-toast-cover[data-tone="success"] {{
+  background: radial-gradient(ellipse 90% 75% at 50% 25%, color-mix(in srgb, hsl(var(--hc-brand)) 62%, #d8ffea) 0%, color-mix(in srgb, hsl(var(--hc-brand)) 88%, #1d8a50) 100%);
+  color: #07140d;
+  border-color: rgba(255, 255, 255, 0.34);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.38), inset 0 -18px 32px rgba(0, 0, 0, 0.14);
+}}
+.bsv-toast-cover[data-tone="error"] {{
+  background: radial-gradient(ellipse 90% 75% at 50% 25%, color-mix(in srgb, hsl(var(--destructive, 0 72% 51%)) 88%, #ff7b7b) 0%, color-mix(in srgb, hsl(var(--destructive, 0 72% 51%)) 74%, #1a0606) 100%);
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.20);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 -18px 32px rgba(0, 0, 0, 0.28);
+}}
+.bsv-toast-cover[data-tone="neutral"] {{
+  background: radial-gradient(ellipse 90% 75% at 50% 25%, color-mix(in srgb, var(--hc-surface-raised) 70%, var(--hc-accent)) 0%, color-mix(in srgb, var(--hc-surface-raised) 88%, var(--hc-accent)) 100%);
+  color: var(--hc-text);
+  border-color: color-mix(in srgb, var(--hc-accent) 36%, var(--hc-border));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20), inset 0 -16px 28px rgba(0, 0, 0, 0.18);
+}}
+[data-aeon-mode="light"] .bsv-toast-cover,
+[data-aeon-mode="light"] .bsv-toast-cover[data-tone="success"],
+[data-aeon-mode="light"] .bsv-toast-cover[data-tone="neutral"] {{
+  background: radial-gradient(ellipse 90% 75% at 50% 25%, color-mix(in srgb, var(--hc-cta, #38cb7b) 72%, #d8ffea) 0%, var(--hc-cta, #38cb7b) 100%);
+  color: var(--hc-cta-ink, #0a120e);
+  border: 1px solid color-mix(in srgb, var(--hc-cta, #38cb7b) 70%, #0a3d22);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.42), inset 0 -14px 24px rgba(0, 0, 0, 0.08);
+}}
+[data-aeon-mode="light"] .bsv-toast-cover[data-tone="error"] {{
+  background: radial-gradient(ellipse 90% 75% at 50% 25%, color-mix(in srgb, hsl(var(--destructive, 0 72% 51%)) 76%, #ffffff) 0%, color-mix(in srgb, hsl(var(--destructive, 0 72% 51%)) 90%, #fff0f0) 100%);
+  color: #450a0a;
+  border: 1px solid color-mix(in srgb, hsl(var(--destructive, 0 72% 51%)) 55%, #7f1d1d);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.36);
+}}
+.bsv-toast-title {{
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0;
+  font-family: var(--hc-display);
+  font-size: 16px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  line-height: 1.25;
+  color: inherit;
+  text-align: center;
+  overflow-wrap: break-word;
+  word-break: normal;
+}}
+.bsv-toast-body {{
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0;
+  font-family: var(--hc-font);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.38;
+  color: inherit;
+  opacity: 0.9;
+  text-align: center;
+  overflow-wrap: break-word;
+  word-break: normal;
+}}
+[data-aeon-scope="what-is-bsv"][data-aeon-shell="compact"] .bsv-toast-cover {{
+  padding: 8px 14px;
+  gap: 2px;
+}}
+[data-aeon-scope="what-is-bsv"][data-aeon-shell="compact"] .bsv-toast-title {{
+  font-size: 13px;
+  line-height: 1.2;
+}}
+[data-aeon-scope="what-is-bsv"][data-aeon-shell="compact"] .bsv-toast-body {{
+  font-size: 12px;
+  line-height: 1.25;
+}}
+/* Inline explanation for issuer folder caution badges (imitation / shared-name) */
+.collect-issuer-caution-hint {{
+  color: var(--hc-warn, #f5b942);
+  font-weight: 600;
+}}
+.collect-issuer-caution {{
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0 0 8px;
+  padding: 10px 12px;
+  border-radius: var(--hc-radius);
+  border: 1px solid color-mix(in srgb, var(--hc-warn, #f5b942) 45%, var(--hc-border));
+  background: color-mix(in srgb, var(--hc-warn, #f5b942) 10%, var(--hc-sunken));
+  color: var(--hc-text);
+}}
+.collect-issuer-caution-icon {{
+  display: inline-flex;
+  flex: 0 0 auto;
+  margin-top: 1px;
+  color: var(--hc-warn, #f5b942);
+}}
+.collect-issuer-caution-copy {{
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 0;
+  min-width: 0;
+}}
+.collect-issuer-caution-copy strong {{
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--hc-text);
+}}
+.collect-issuer-caution-copy p {{
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--hc-muted);
+  overflow-wrap: break-word;
+  word-break: normal;
 }}
 {shell_gradients}
 {shell_reservation}

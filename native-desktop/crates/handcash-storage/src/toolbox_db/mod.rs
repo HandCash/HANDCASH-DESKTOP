@@ -491,9 +491,9 @@ impl ToolboxDb {
                     };
                     let title = if description.trim().is_empty() {
                         if direction == "outgoing" {
-                            "Sent BSV".into()
+                            "Sent coins".into()
                         } else {
-                            "Received BSV".into()
+                            "Received coins".into()
                         }
                     } else {
                         description

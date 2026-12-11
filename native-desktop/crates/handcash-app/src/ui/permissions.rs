@@ -78,9 +78,9 @@ pub fn get_permission_scope(scope_id: &str) -> Option<PermissionScopeInfo> {
         }),
         "items-view" => Some(PermissionScopeInfo {
             id: "items-view",
-            label: "View collectables",
-            description: "Lets this app list matching collectables held in your wallet.",
-            allows: &["Read collectable titles, origins, and metadata"],
+            label: "View Ordinals",
+            description: "Lets this app list matching Ordinals held in your wallet.",
+            allows: &["Read Ordinal titles, origins, and metadata"],
         }),
         "tokens-view" => Some(PermissionScopeInfo {
             id: "tokens-view",
@@ -669,10 +669,32 @@ pub fn human_action_copy(method: &str, title: Option<&str>) -> (&'static str, &'
     if title_str == "Receive item" {
         return ("Receive item", "wants to add a collectable to your inventory");
     }
-    if title_str == "View items" || method == "listOutputs" {
-        return ("View items", "wants to see collectables in your wallet");
+    if title_str == "View tokens" {
+        return ("View tokens", "wants to see tokens in your wallet");
+    }
+    if title_str == "View Ordinals" || title_str == "View items" || method == "listOutputs" {
+        return ("View Ordinals", "wants to see Ordinals in your wallet");
     }
     match method {
+        "getBalance" => ("View BSV balance", "wants to see your BSV balance"),
+        "listLtcDeposits" => ("View Litecoin balance", "wants to see your Litecoin balance"),
+        "listArcUsd" => ("View USDC balance", "wants to see your USDC balance"),
+        "listCoins" => {
+            let lower = title_str.to_ascii_lowercase();
+            if lower.contains("litecoin") || lower.contains("ltc") {
+                ("View Litecoin balance", "wants to see your Litecoin balance")
+            } else if lower.contains("bitcoin cash") || lower.contains("bch") {
+                ("View Bitcoin Cash balance", "wants to see your Bitcoin Cash balance")
+            } else if lower.contains("bitcoin") || lower.contains("btc") {
+                ("View Bitcoin balance", "wants to see your Bitcoin balance")
+            } else if lower.contains("dogecoin") || lower.contains("doge") {
+                ("View Dogecoin balance", "wants to see your Dogecoin balance")
+            } else if lower.contains("solana") || lower.contains("sol") {
+                ("View Solana balance", "wants to see your Solana balance")
+            } else {
+                ("View coin balance", "wants to see your coin balance")
+            }
+        }
         "createAction" => ("Payment request", "wants to make a payment"),
         "sendCoins" => {
             let lower = title_str.to_ascii_lowercase();
@@ -1422,6 +1444,12 @@ mod tests {
         assert_eq!(human_action_copy("createAction", Some("Mint token")), ("Identity mint", "wants to mint a token backed by your identity"));
         assert_eq!(human_action_copy("createSignature", Some("Prove wallet identity")), ("Identity proof", "wants proof that this wallet approved its challenge"));
         assert_eq!(human_action_copy("internalizeAction", Some("Accept incoming funds")), ("Incoming funds", "wants to add funds to your wallet"));
+        assert_eq!(human_action_copy("listOutputs", Some("View Ordinals")), ("View Ordinals", "wants to see Ordinals in your wallet"));
+        assert_eq!(human_action_copy("listOutputs", Some("View tokens")), ("View tokens", "wants to see tokens in your wallet"));
+        assert_eq!(human_action_copy("getBalance", Some("View BSV balance")), ("View BSV balance", "wants to see your BSV balance"));
+        assert_eq!(human_action_copy("listCoins", Some("View Litecoin balance")), ("View Litecoin balance", "wants to see your Litecoin balance"));
+        assert_eq!(human_action_copy("listLtcDeposits", Some("View Litecoin balance")), ("View Litecoin balance", "wants to see your Litecoin balance"));
+        assert_eq!(human_action_copy("listArcUsd", Some("View USDC balance")), ("View USDC balance", "wants to see your USDC balance"));
         assert_eq!(app_homepage("https://market.handcash.io"), Some("https://market.handcash.io".to_string()));
         assert_eq!(app_homepage("app://local"), None);
     }

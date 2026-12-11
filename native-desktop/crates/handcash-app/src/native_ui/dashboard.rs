@@ -12,7 +12,7 @@ use crate::native_ui::panels::{
     CollectablesState, DevicesState, LegacyImportState, MessagesState, SettingsSubState, SwapDraft,
 };
 use crate::native_ui::{project_text_overflow, ActionRegistry, InputField, TreeAction};
-use crate::state::{format_bsv, format_relative_time, now_ms, AppServices, FxRates, SessionSummary, WalletSnapshot};
+use crate::state::{format_bsv, now_ms, AppServices, FxRates, SessionSummary, WalletSnapshot};
 use crate::theme::AppearancePreference;
 use aeon_native::{ImageAttr, NodeId, TreeBuilder};
 
@@ -217,11 +217,15 @@ pub fn project_dashboard(
                                                     .role("tablist")
                                                     .inline_style("display:flex;gap:4px;")
                                                     .children(|b, tabs| {
+                                                        let effective_section = vm
+                                                            .nav_child
+                                                            .as_ref()
+                                                            .map(NavChild::parent_section)
+                                                            .unwrap_or(vm.nav_section);
                                                         for (idx, sec) in NavSection::ALL.into_iter().enumerate() {
-                                                            let is_sel = !has_child && vm.nav_section == sec;
-                                                            let before_sel = !has_child
-                                                                && NavSection::ALL.get(idx + 1)
-                                                                    == Some(&vm.nav_section);
+                                                            let is_sel = effective_section == sec;
+                                                            let before_sel = NavSection::ALL.get(idx + 1)
+                                                                == Some(&effective_section);
                                                             let mut btn = b
                                                                 .button(tabs)
                                                                 .class("wallet-nav-tab")
@@ -285,11 +289,28 @@ pub fn project_dashboard(
                                             .text(format!("Fiat ({}): {fiat_label}", vm.fiat_code.iso()));
                                     });
                                 if let Some(ref toast) = vm.toast {
+                                    let tone = toast.normalized_tone();
+                                    let bg = match tone {
+                                        "error" => "rgba(220,38,38,0.22)",
+                                        "neutral" => "rgba(148,163,184,0.18)",
+                                        _ => "rgba(34,197,94,0.18)",
+                                    };
+                                    let toast_style = format!("padding:12px 14px;border-radius:10px;background:{bg};display:flex;flex-direction:column;gap:4px;text-align:center;");
                                     b.div(side)
                                         .class("toast-banner")
                                         .role("status")
-                                        .inline_style("padding:10px 12px;border-radius:10px;background:rgba(34,197,94,0.14);font-size:13px;")
-                                        .text(toast.title.clone());
+                                        .attr("data-tone", tone)
+                                        .inline_style(&toast_style)
+                                        .children(|b, box_id| {
+                                            b.span(box_id)
+                                                .inline_style("font-size:14px;font-weight:800;")
+                                                .text(toast.title.clone());
+                                            if let Some(ref body) = toast.body {
+                                                b.span(box_id)
+                                                    .inline_style("font-size:12px;opacity:0.88;")
+                                                    .text(body.clone());
+                                            }
+                                        });
                                 }
                             });
                     });
@@ -404,26 +425,19 @@ fn project_section(
                     for row in vm.snap.activity.iter().take(25) {
                         let meta = vm.snap.activity_meta.get(&row.activity_id);
                         let subtitle = crate::ui::activity::activity_row_subtitle(row, meta);
-                        let title = if row.title.trim().is_empty() {
-                            format!("{} ({})", row.kind, row.direction)
-                        } else {
-                            row.title.clone()
-                        };
-                        let abs_sats = row.satoshis.unsigned_abs();
-                        let amount_str = if abs_sats > 0 {
-                            let sign = if row.direction == "out" || row.satoshis < 0 { "−" } else { "+" };
-                            format!("{sign}{abs_sats} sats")
-                        } else {
-                            String::new()
-                        };
-                        let rel = format_relative_time(row.sort_ts_ms, now);
-                        let when_str = if rel != "—" {
-                            rel
-                        } else if !row.status.trim().is_empty() {
-                            row.status.clone()
-                        } else {
-                            "Confirmed".to_string()
-                        };
+                        let title = crate::ui::activity::activity_row_title(row, meta);
+                        let amount_str = crate::ui::activity::signed_amount_label(
+                            row,
+                            meta,
+                            vm.currency,
+                            vm.fiat_code,
+                            vm.fx,
+                        );
+                        let when_str = crate::ui::activity::activity_row_state_label(row, meta)
+                            .unwrap_or_else(|| {
+                                let w = crate::ui::activity::format_activity_when(row.sort_ts_ms, now);
+                                if w != "—" { w } else { String::new() }
+                            });
                         b.li(ul)
                             .scope("activity-row")
                             .state(&row.status)

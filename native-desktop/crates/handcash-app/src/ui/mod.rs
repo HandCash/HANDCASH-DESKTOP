@@ -109,6 +109,34 @@ pub fn HandCashApp() -> Element {
     let mut toast = use_signal(|| Option::<ToastNotice>::None);
     let mut fresh_mnemonic = use_signal(|| Option::<String>::None);
 
+    // Auto-dismiss toasts on the exact TS schedule (`src/wallet/toast.ts`):
+    // copied=4.5s, success=5.5s, neutral=10.5s, error=14s. A newer toast or
+    // manual dismiss bumps `toast_gen` so an older timer never clears it.
+    {
+        let svc_toast = Arc::clone(&services);
+        let toast_gen = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(0u64)));
+        use_effect(move || {
+            let current = toast.read().clone();
+            let gen = toast_gen.get().wrapping_add(1);
+            toast_gen.set(gen);
+            if let Some(notice) = current {
+                let dur = std::time::Duration::from_millis(notice.duration_ms());
+                let gen_ref = std::rc::Rc::clone(&toast_gen);
+                let rt = svc_toast.engine.runtime_handle().clone();
+                spawn(async move {
+                    let _ = rt
+                        .spawn(async move {
+                            tokio::time::sleep(dur).await;
+                        })
+                        .await;
+                    if gen_ref.get() == gen {
+                        toast.set(None);
+                    }
+                });
+            }
+        });
+    }
+
     let initial_auth_mode = if existing_vault.is_some() {
         AuthFormMode::Unlock
     } else {

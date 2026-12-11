@@ -1161,10 +1161,8 @@ pub fn compute_issuer_trust_state(
 ) -> &'static str {
     let norm_name = normalize_trust_name(name);
     if let Some(bid) = bap_id {
-        if let Some(listed) = verified_list.iter().find(|e| e.bap_id == bid) {
-            if normalize_trust_name(&listed.name) == norm_name {
-                return "listed";
-            }
+        if verified_list.iter().any(|e| e.bap_id == bid) {
+            return "listed";
         }
     }
     if !norm_name.is_empty() {

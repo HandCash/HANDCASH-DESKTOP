@@ -596,5 +596,118 @@ fn item_details_has_open_in_market_and_no_in_app_listing_and_send_defaults_to_us
         });
     assert!(usd_active, "SendPanel must default to USD active");
 
+    // 3. NavChild::parent_section maps every child to its canonical TS parent section
+    assert_eq!(
+        NavChild::PaymentDetails("tx:1".into()).parent_section(),
+        handcash_app::machines::NavSection::Activity
+    );
+    assert_eq!(
+        NavChild::CollectableDetails("alpha.0".into()).parent_section(),
+        handcash_app::machines::NavSection::Collectables
+    );
+    assert_eq!(
+        NavChild::BntAssetDetails("nft-1".into()).parent_section(),
+        handcash_app::machines::NavSection::Collectables
+    );
+    assert_eq!(
+        NavChild::FriendDetails("f1".into()).parent_section(),
+        handcash_app::machines::NavSection::Friends
+    );
+    assert_eq!(
+        NavChild::AppDetails("app.io".into()).parent_section(),
+        handcash_app::machines::NavSection::Apps
+    );
+
+    // 4. BntAssetDetailsPanel registers the unified Burn / Save image / Send item action bar
+    #[derive(Clone, PartialEq)]
+    struct BntDockHarnessProps {
+        snap: WalletSnapshot,
+    }
+    #[component]
+    fn BntDockHarness(props: BntDockHarnessProps) -> Element {
+        let css = &*SCOPED_SHEETS;
+        let theme = build_theme_override_css(&ResolvedTheme::dark_handcash());
+        let nav_child = use_signal(|| Some(NavChild::BntAssetDetails("bntnft_asset_1".to_string())));
+        let dock_spec = use_signal(|| Option::<DockSpec>::None);
+        let dock_trigger = use_signal(DockTrigger::default);
+        let toast = use_signal(|| Option::<handcash_app::machines::ToastNotice>::None);
+        let active_dock = dock_spec.read().clone();
+        rsx! {
+            style { "{css}" }
+            style { "{theme}" }
+            div { class: "hc-root", "data-hc": "", "data-aeon-mode": "dark", style: "width: 1120px; height: 760px; display: flex; flex-direction: column;",
+                div { class: "wallet-nav-titlebar", "data-has-crumbs": "",
+                    div { class: "wallet-nav-titlebar-pill",
+                        if let Some(spec) = active_dock {
+                            handcash_app::ui::chrome::WalletActionBarNav { spec, trigger: dock_trigger }
+                        }
+                    }
+                }
+                handcash_app::ui::collectables_extra::BntAssetDetailsPanel {
+                    asset_id: "bntnft_asset_1".to_string(),
+                    chain: "main".to_string(),
+                    snap: props.snap.clone(),
+                    nav_child,
+                    dock_spec,
+                    dock_trigger,
+                    toast,
+                }
+            }
+        }
+    }
+    let mut bnt_snap = sample_snapshot();
+    let mut bnt_assets = (*bnt_snap.bnt_assets).clone();
+    bnt_assets.push(handcash_app::bnt_native::SnapshotBntAsset {
+        asset_id: "bntnft_asset_1".into(),
+        kind: "item".into(),
+        mode: "direct".into(),
+        sym: None,
+        name: Some("Cosmic Fox #1".into()),
+        dec: 0,
+        collection: Some("c1".repeat(32)),
+        issuers: vec![],
+        balance: "1".into(),
+        locked: None,
+        outputs: 1,
+        authority: false,
+        deploy: format!("{}_0", "d".repeat(64)),
+        image_url: Some("data:image/png;base64,iVBORw0KGgo=".into()),
+        supply_policy: "fixed".into(),
+        supply_max: None,
+        supply_size: None,
+        supply_issued_units: None,
+        supply_issued_members: None,
+    });
+    bnt_snap.bnt_assets = Arc::new(bnt_assets);
+    let dom_bnt = VirtualDom::new_with_props(BntDockHarness, BntDockHarnessProps { snap: bnt_snap });
+    dom_bnt.provide_root_context(Arc::clone(&services));
+    let mut bnt_session = AeonNativeSession::from_virtual_dom(dom_bnt, 1120.0, 760.0);
+    bnt_session.sync();
+    let dock_buttons: Vec<String> = bnt_session
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .filter(|n| n.attr("class").is_some_and(|c| c.contains("wallet-nav-tab")))
+        .filter_map(|n| n.attr("aria-label").map(ToString::to_string))
+        .collect();
+    assert_eq!(dock_buttons, vec!["Burn item", "Save image", "Send item"]);
+
+    // Verify all 3 docked action buttons have clean non-overlapping row rects in titlebar pill
+    let dock_rects: Vec<aeon_native::Rect> = bnt_session
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .filter(|n| n.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|t| t == "wallet-nav-tab")))
+        .filter_map(|n| bnt_session.layout.get(n.id).map(|l| l.abs_rect))
+        .collect();
+    assert_eq!(dock_rects.len(), 3);
+    for r in &dock_rects {
+        assert!(r.width >= 40.0 && r.height >= 20.0, "dock button collapsed: {r:?}");
+    }
+    assert!(dock_rects[0].x + dock_rects[0].width <= dock_rects[1].x + 0.5, "dock buttons 0/1 overlap: {dock_rects:?}");
+    assert!(dock_rects[1].x + dock_rects[1].width <= dock_rects[2].x + 0.5, "dock buttons 1/2 overlap: {dock_rects:?}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -134,9 +134,9 @@ function authenticityView(
     getProvenVerdict(item.outpoint)?.tier === 'brc150'
   ) {
     return {
-      label: 'Verified · BRC-150',
+      label: 'Verified · 1sat',
       tone: 'brc150',
-      title: 'BRC-150 tip-to-origin lineage verified',
+      title: '1sat tip-to-origin lineage verified',
     }
   }
   if (isOutpointVerifying(item.outpoint, verification)) {
@@ -154,7 +154,7 @@ function authenticityView(
     return {
       label: 'Cannot be verified',
       tone: 'unproven',
-      title: `BRC-150 lineage ${failure.reason}`,
+      title: `1sat lineage ${failure.reason}`,
     }
   }
   return {
@@ -537,6 +537,11 @@ export function CollectableDetailsPanel({ outpoint }: Props) {
             onCopy={() => void copy('collection', item.collectionId!)}
           />
         ) : null}
+        <MetaRow
+          label="ID tag"
+          value={`origin:${item.origin.replace('.', '_')}`}
+          onCopy={() => void copy('ID tag', `origin:${item.origin.replace('.', '_')}`)}
+        />
         <MetaRow
           label="Origin"
           value={item.origin}

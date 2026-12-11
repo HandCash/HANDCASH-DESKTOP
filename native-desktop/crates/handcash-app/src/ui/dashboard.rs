@@ -136,6 +136,7 @@ pub fn Dashboard(
     let mut friends_query = section_queries.friends;
     let mut apps_query = section_queries.apps;
     let mut selected_collectables = use_signal(BTreeSet::<String>::new);
+    let mut selected_bnt = use_signal(BTreeSet::<String>::new);
     let mounted_sections = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(nav_section_bit(*nav_section.peek()))));
     let last_display_account =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(profile.account_id.clone())));
@@ -152,6 +153,9 @@ pub fn Dashboard(
         *last_display_account.borrow_mut() = display_profile.account_id.clone();
         if !selected_collectables.peek().is_empty() {
             selected_collectables.set(BTreeSet::new());
+        }
+        if !selected_bnt.peek().is_empty() {
+            selected_bnt.set(BTreeSet::new());
         }
         if dock_spec.peek().is_some() {
             dock_spec.set(None);
@@ -194,7 +198,14 @@ pub fn Dashboard(
         MarketCoin::Bsv
     };
     let active_child = nav_child.read().clone();
-    let active_section = *nav_section.read();
+    let raw_section = *nav_section.read();
+    let active_section = active_child
+        .as_ref()
+        .map(NavChild::parent_section)
+        .unwrap_or(raw_section);
+    if active_section != raw_section {
+        nav_section.set(active_section);
+    }
     let active_section_bit = nav_section_bit(active_section);
     let mounted_mask = mounted_sections.get() | active_section_bit;
     if mounted_mask != mounted_sections.get() {
@@ -207,6 +218,7 @@ pub fn Dashboard(
         Some(
             NavChild::Send(_)
                 | NavChild::CollectableDetails(_)
+                | NavChild::BntAssetDetails(_)
                 | NavChild::SendCollectable(_)
                 | NavChild::SendCollectables(_)
                 | NavChild::BurnAsset(_)
@@ -216,10 +228,10 @@ pub fn Dashboard(
                 | NavChild::AppDetails(_)
         )
     );
-    // Collect's root selection dock (Cancel · Burn · Send) while items are selected.
+    // Collect's root selection dock (Cancel · Burn · Send) while 1Sat or BNT items/tokens are selected.
     let collect_selection_dock = active_child.is_none()
         && active_section == NavSection::Collectables
-        && !selected_collectables.read().is_empty();
+        && (!selected_collectables.read().is_empty() || !selected_bnt.read().is_empty());
     let dock_allowed = child_supports_dock || collect_selection_dock;
     if !dock_allowed && dock_spec.peek().is_some() {
         dock_spec.set(None);
@@ -551,9 +563,32 @@ pub fn Dashboard(
                                     }
                                 }
                                 if let Some(ref child) = active_child {
-                                    nav { class: "nav-breadcrumb wallet-nav-titlebar-crumbs",
-                                        span { class: "nav-breadcrumb-sep nav-breadcrumb-sep--leading", "/" }
-                                        span { class: "nav-breadcrumb-current", "{child.label()}" }
+                                    {
+                                        let crumb_label: String = match child {
+                                            NavChild::CollectableDetails(op) => display_snap
+                                                .items
+                                                .iter()
+                                                .find(|i| i.outpoint == *op)
+                                                .map(|i| i.name.clone())
+                                                .filter(|n| !n.trim().is_empty())
+                                                .unwrap_or_else(|| "Item".to_string()),
+                                            NavChild::BntAssetDetails(aid) => display_snap
+                                                .bnt_assets
+                                                .iter()
+                                                .find(|a| a.asset_id.eq_ignore_ascii_case(aid))
+                                                .map(|a| a.name.clone().or_else(|| a.sym.clone()).unwrap_or_else(|| "Asset".to_string()))
+                                                .filter(|n| !n.trim().is_empty())
+                                                .unwrap_or_else(|| "Asset".to_string()),
+                                            NavChild::SendCollectables(ops) => format!("{} items · Send", ops.len()),
+                                            NavChild::BurnCollectables(ops) => format!("{} items · Burn", ops.len()),
+                                            _ => child.label().to_string(),
+                                        };
+                                        rsx! {
+                                            nav { class: "nav-breadcrumb wallet-nav-titlebar-crumbs",
+                                                span { class: "nav-breadcrumb-sep nav-breadcrumb-sep--leading", "/" }
+                                                span { class: "nav-breadcrumb-current", "{crumb_label}" }
+                                            }
+                                        }
                                     }
                                 }
                                 if let Some(spec) = active_dock.clone() {
@@ -572,12 +607,15 @@ pub fn Dashboard(
                                                 role: "tab",
                                                 class: "wallet-nav-tab",
                                                 title: "{sec.label()}",
-                                                aria_selected: active_section == sec && has_crumbs_attr.is_none(),
-                                                "data-selected": if active_section == sec && has_crumbs_attr.is_none() { Some("") } else { None },
-                                                "data-before-selected": if has_crumbs_attr.is_none() && NavSection::ALL.get(idx + 1) == Some(&active_section) { Some("") } else { None },
+                                                aria_selected: active_section == sec,
+                                                "data-selected": if active_section == sec { Some("") } else { None },
+                                                "data-before-selected": if NavSection::ALL.get(idx + 1) == Some(&active_section) { Some("") } else { None },
                                                 onclick: move |_| {
                                                     if !selected_collectables.peek().is_empty() {
                                                         selected_collectables.set(BTreeSet::new());
+                                                    }
+                                                    if !selected_bnt.peek().is_empty() {
+                                                        selected_bnt.set(BTreeSet::new());
                                                     }
                                                     if open_menu.peek().is_some() {
                                                         open_menu.set(None);
@@ -880,6 +918,8 @@ pub fn Dashboard(
                                                     chain: display_profile.chain.clone(),
                                                     snap: display_snap.clone(),
                                                     nav_child,
+                                                    dock_spec,
+                                                    dock_trigger,
                                                     toast,
                                                 }
                                             },
@@ -1165,6 +1205,7 @@ pub fn Dashboard(
                                             nav_child,
                                             query_ext: Some(collectables_query),
                                             selected_outpoints_ext: Some(selected_collectables),
+                                            selected_bnt_ext: Some(selected_bnt),
                                             dock_spec: Some(dock_spec),
                                             dock_trigger: Some(dock_trigger),
                                         }
@@ -1252,12 +1293,15 @@ pub fn Dashboard(
                                             role: "tab",
                                             class: "wallet-nav-tab",
                                             title: "{sec.label()}",
-                                            aria_selected: active_section == sec && has_crumbs_attr.is_none(),
-                                            "data-selected": if active_section == sec && has_crumbs_attr.is_none() { Some("") } else { None },
-                                            "data-before-selected": if has_crumbs_attr.is_none() && NavSection::ALL.get(idx + 1) == Some(&active_section) { Some("") } else { None },
+                                            aria_selected: active_section == sec,
+                                            "data-selected": if active_section == sec { Some("") } else { None },
+                                            "data-before-selected": if NavSection::ALL.get(idx + 1) == Some(&active_section) { Some("") } else { None },
                                             onclick: move |_| {
                                                 if !selected_collectables.peek().is_empty() {
                                                     selected_collectables.set(BTreeSet::new());
+                                                }
+                                                if !selected_bnt.peek().is_empty() {
+                                                    selected_bnt.set(BTreeSet::new());
                                                 }
                                                 dock_spec.set(None);
                                                 nav_section.set(sec);

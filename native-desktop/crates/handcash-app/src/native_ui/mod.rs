@@ -152,6 +152,8 @@ pub enum TreeAction {
     OpenSendSelectedCollectables,
     OpenBurnSelectedCollectables,
     ReviewSendCollectables(Vec<String>),
+    BackFromSendCollectables,
+    ConfirmSendCollectables(Vec<String>),
     ConfirmBurnCollectables(Vec<String>),
     OpenBntComposer(String),
     CloseBntComposer,
@@ -336,6 +338,12 @@ enum SwapAsyncEvent {
     OfferCancelled(String),
     OfferCancelFailed(String),
     SwapsRefreshed,
+    CollectableSendDone {
+        txid: String,
+        count: usize,
+        recipient: String,
+    },
+    CollectableSendFailed(String),
 }
 
 impl HandCashTreeApp {
@@ -657,6 +665,38 @@ impl HandCashTreeApp {
                 }
                 SwapAsyncEvent::SwapsRefreshed => {
                     self.swap.status = Some("Swap statuses refreshed.".into());
+                }
+                SwapAsyncEvent::CollectableSendDone {
+                    txid,
+                    count,
+                    recipient,
+                } => {
+                    self.collectables.send_busy = false;
+                    self.collectables.send_reviewing = false;
+                    self.collectables.send_recipient.clear();
+                    self.collectables.selected.clear();
+                    let short_txid = if txid.len() > 16 {
+                        format!("{}…{}", &txid[..8], &txid[txid.len() - 6..])
+                    } else {
+                        txid
+                    };
+                    self.collectables.send_status = Some(format!(
+                        "Sent {count} item(s) to {recipient} ({short_txid})."
+                    ));
+                    self.toast = Some(ToastNotice {
+                        title: if count == 1 {
+                            "Collectable sent".into()
+                        } else {
+                            format!("{count} collectables sent")
+                        },
+                        body: Some(format!("To {recipient} · {short_txid}")),
+                        tone: "success",
+                    });
+                    self.nav_child = None;
+                }
+                SwapAsyncEvent::CollectableSendFailed(err) => {
+                    self.collectables.send_busy = false;
+                    self.collectables.send_status = Some(err);
                 }
             }
         }
@@ -1067,6 +1107,11 @@ impl HandCashTreeApp {
             }
             TreeAction::OpenChild(child) => {
                 self.settings_sub.clear_reveal();
+                if matches!(child, NavChild::SendCollectable(_) | NavChild::SendCollectables(_)) {
+                    self.collectables.send_reviewing = false;
+                    self.collectables.send_busy = false;
+                    self.collectables.send_status = None;
+                }
                 let load_offers = matches!(child, NavChild::SwapOffers);
                 self.nav_child = Some(child);
                 if load_offers {
@@ -1195,6 +1240,8 @@ impl HandCashTreeApp {
                 if ops.is_empty() {
                     return false;
                 }
+                self.collectables.send_reviewing = false;
+                self.collectables.send_busy = false;
                 self.collectables.send_status = None;
                 self.nav_child = Some(NavChild::SendCollectables(ops));
                 true
@@ -1211,16 +1258,62 @@ impl HandCashTreeApp {
             }
             TreeAction::ReviewSendCollectables(ops) => {
                 let rec = self.collectables.send_recipient.trim();
-                self.collectables.send_status = if rec.is_empty() {
-                    Some("Enter a recipient first.".to_string())
+                if rec.is_empty() {
+                    self.collectables.send_reviewing = false;
+                    self.collectables.send_status = Some("Enter a recipient first.".to_string());
                 } else if ops.is_empty() {
-                    Some("No items selected.".to_string())
+                    self.collectables.send_reviewing = false;
+                    self.collectables.send_status = Some("No items selected.".to_string());
                 } else {
-                    Some(format!(
-                        "Ready to send {} item(s) to {rec} (signing remains gated).",
+                    self.collectables.send_reviewing = true;
+                    self.collectables.send_status = Some(format!(
+                        "Ready to send {} item(s) to {rec}.",
                         ops.len()
-                    ))
+                    ));
+                }
+                true
+            }
+            TreeAction::BackFromSendCollectables => {
+                if self.collectables.send_busy {
+                    return false;
+                }
+                self.collectables.send_reviewing = false;
+                self.collectables.send_status = None;
+                true
+            }
+            TreeAction::ConfirmSendCollectables(ops) => {
+                if self.collectables.send_busy || ops.is_empty() {
+                    return false;
+                }
+                let rec = self.collectables.send_recipient.trim().to_string();
+                if rec.is_empty() {
+                    self.collectables.send_status = Some("Enter a recipient first.".to_string());
+                    return true;
+                }
+                let Some(svc) = self.services.clone() else {
+                    return false;
                 };
+                self.collectables.send_busy = true;
+                self.collectables.send_status = Some("Signing and broadcasting transfer…".into());
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let count = ops.len();
+                let rec_for_ev = rec.clone();
+                let svc_run = Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    let ev = match svc_run.transfer_collectables_async(&ops, &rec, "").await {
+                        Ok(txid) => SwapAsyncEvent::CollectableSendDone {
+                            txid,
+                            count,
+                            recipient: rec_for_ev,
+                        },
+                        Err(err) => SwapAsyncEvent::CollectableSendFailed(err),
+                    };
+                    let _ = tx.send(ev);
+                    if let Some(w) = wake {
+                        w.wake();
+                    }
+                });
                 true
             }
             TreeAction::ConfirmBurnCollectables(ops) => {

@@ -301,10 +301,24 @@ export function humanActionCopy(
   if (title === 'Receive item') {
     return { eyebrow: 'Receive item', verb: 'wants to add a collectable to your inventory' }
   }
-  if (title === 'View items' || method === 'listOutputs') {
-    return { eyebrow: 'View items', verb: 'wants to see collectables in your wallet' }
+  if (title === 'View tokens') {
+    return { eyebrow: 'View tokens', verb: 'wants to see tokens in your wallet' }
+  }
+  if (title === 'View Ordinals' || title === 'View items' || method === 'listOutputs') {
+    return { eyebrow: 'View Ordinals', verb: 'wants to see Ordinals in your wallet' }
   }
   switch (method) {
+    case 'getBalance':
+      return { eyebrow: 'View BSV balance', verb: 'wants to see your BSV balance' }
+    case 'listLtcDeposits':
+      return { eyebrow: 'View Litecoin balance', verb: 'wants to see your Litecoin balance' }
+    case 'listArcUsd':
+      return { eyebrow: 'View USDC balance', verb: 'wants to see your USDC balance' }
+    case 'listCoins': {
+      const chain = coinChainOfApprovalTitle(title)
+      const label = chain ? COIN_INFO[chain].label : 'coin'
+      return { eyebrow: `View ${label} balance`, verb: `wants to see your ${label} balance` }
+    }
     case 'createAction':
       return { eyebrow: 'Payment request', verb: 'wants to make a payment' }
     case 'sendCoins': {

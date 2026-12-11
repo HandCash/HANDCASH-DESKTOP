@@ -411,6 +411,36 @@ impl NavChild {
             Self::Setting(_) => "setting",
         }
     }
+
+    /// Canonical parent section for this child panel (`src/wallet/navStore.ts`).
+    pub const fn parent_section(&self) -> NavSection {
+        match self {
+            Self::Send(_)
+            | Self::Receive
+            | Self::Swap
+            | Self::SwapOffers
+            | Self::SwapDetail(_)
+            | Self::Scan
+            | Self::TickerCoins
+            | Self::FiatCurrency
+            | Self::PaymentDetails(_) => NavSection::Activity,
+            Self::CollectableDetails(_)
+            | Self::BntAssetDetails(_)
+            | Self::SendCollectable(_)
+            | Self::SendCollectables(_)
+            | Self::BurnAsset(_)
+            | Self::BurnCollectables(_) => NavSection::Collectables,
+            Self::AddFriend | Self::FriendDetails(_) | Self::Messages(_) => NavSection::Friends,
+            Self::AppDetails(_)
+            | Self::AppLaunch { .. }
+            | Self::AppBrowser { .. }
+            | Self::Permission { .. }
+            | Self::Notes
+            | Self::DevKeys
+            | Self::ChartApp(_) => NavSection::Apps,
+            Self::Setting(_) => NavSection::Settings,
+        }
+    }
 }
 
 /// Mirrors `MarketCoin` in `src/wallet/tickerCoin.ts` (`bsv | ltc | bch | btc | doge | arc-usd | sol`).
@@ -1073,6 +1103,33 @@ pub struct ToastNotice {
     pub title: String,
     pub body: Option<String>,
     pub tone: &'static str,
+}
+
+impl ToastNotice {
+    /// Normalize legacy `"info"` / unknown tones onto TS `ToastTone` (`"success" | "error" | "neutral"`).
+    pub fn normalized_tone(&self) -> &'static str {
+        match self.tone {
+            "error" => "error",
+            "neutral" | "info" => "neutral",
+            _ => "success",
+        }
+    }
+
+    /// Auto-dismiss duration matching `src/wallet/toast.ts` (`showToast` / `toastCopied`).
+    pub fn duration_ms(&self) -> u64 {
+        match self.normalized_tone() {
+            "error" => 14_000,
+            "neutral" => 10_500,
+            _ => {
+                let low = self.title.trim().to_ascii_lowercase();
+                if low.starts_with("copied") || low.ends_with("copied") {
+                    4_500
+                } else {
+                    5_500
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -33,6 +33,7 @@ use handcash_machines::asset_burn_ui::{
     AssetBurnUiEvent, AssetBurnUiMachine, AssetBurnUiState,
 };
 use handcash_machines::asset_send::{AssetSendEvent, AssetSendMachine, AssetSendState};
+use handcash_machines::async_action::{AsyncActionEvent, AsyncActionMachine, AsyncActionState};
 use handcash_storage::ItemCardRow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -41,7 +42,7 @@ use std::sync::Arc;
 /// only complete BRC-150 proofs display as verified; indexer/marker claims stay `unproven`.
 pub fn authenticity_display(status: &str) -> (&'static str, &'static str) {
     match status.trim().to_ascii_lowercase().as_str() {
-        "brc150" | "proven_brc150" | "brc156" => ("Verified · BRC-150", "brc150"),
+        "brc150" | "proven_brc150" | "brc156" => ("Verified · 1sat", "brc150"),
         "verifying" | "pending" => ("Verifying…", "verifying"),
         "invalid" => ("Cannot be verified", "unproven"),
         _ => ("Unverified identity", "unproven"),
@@ -130,8 +131,8 @@ pub fn CollectableVerifyMark(authenticity_status: String) -> Element {
     rsx! {
         span {
             class: "collectable-verify-mark collectable-verify-mark--done",
-            aria_label: "Verified BRC-150",
-            title: "Verified · BRC-150",
+            aria_label: "Verified 1sat",
+            title: "Verified · 1sat",
             CheckIcon { size: 10 }
         }
     }
@@ -153,9 +154,30 @@ pub struct IssuerView {
     pub issuer_attested: bool,
 }
 
+/// Plain-English explanation + actionable fix for issuer trust caution badges (`imitation` / `shared-name`).
+pub fn issuer_caution_explanation(state: &str, label: &str) -> Option<(&'static str, &'static str, String)> {
+    match state {
+        "imitation" => Some((
+            "Unverified look-alike",
+            "Looks like a verified issuer",
+            format!(
+                "“{label}” reads like a HandCash-verified issuer, but its Profile ID does not match. Compare the Profile ID above to verify who minted these items. If this is your own identity, rename it in Identity to clear this warning."
+            ),
+        )),
+        "shared-name" => Some((
+            "Duplicate name",
+            "Name shared with another identity",
+            format!(
+                "Another identity on this device also uses the name “{label}” under a different Profile ID. Compare the Profile ID above to tell them apart. If both are yours, rename or remove the duplicate profile in Identity to clear this notice."
+            ),
+        )),
+        _ => None,
+    }
+}
+
 impl IssuerView {
     /// TS `issuerTrustNote` + `issuerViewTitle`.
-    fn title(&self) -> String {
+    pub(crate) fn title(&self) -> String {
         match self.profile_id {
             Some(ref id) => {
                 let head = if self.state == "unconfirmed" {
@@ -166,6 +188,8 @@ impl IssuerView {
                 let note = match self.state {
                     "unconfirmed" => "No identity package on this device proves this signer speaks for the profile ID, so its name and image stay hidden.",
                     "listed" => "Verified by HandCash.",
+                    "imitation" => "Not verified. Its name reads like a HandCash-verified issuer under a different profile ID — compare the profile ID.",
+                    "shared-name" => "Not verified. Another identity on this device uses the same name — compare the profile ID, or rename the duplicate in Identity.",
                     _ => "Its identity package proves the signer. Not on HandCash’s verified list; compare the profile ID.",
                 };
                 format!("{head} · {note}")
@@ -1421,6 +1445,7 @@ pub fn InventoryPanel(
     mut nav_child: Signal<Option<NavChild>>,
     #[props(default)] query_ext: Option<Signal<String>>,
     #[props(default)] selected_outpoints_ext: Option<Signal<BTreeSet<String>>>,
+    #[props(default)] selected_bnt_ext: Option<Signal<BTreeSet<String>>>,
     #[props(default)] dock_spec: Option<Signal<Option<DockSpec>>>,
     #[props(default)] dock_trigger: Option<Signal<DockTrigger>>,
 ) -> Element {
@@ -1429,7 +1454,8 @@ pub fn InventoryPanel(
     let mut query = query_ext.unwrap_or(local_query);
     let local_selected = use_signal(BTreeSet::<String>::new);
     let mut selected_outpoints = selected_outpoints_ext.unwrap_or(local_selected);
-    let mut selected_bnt = use_signal(BTreeSet::<String>::new);
+    let local_selected_bnt = use_signal(BTreeSet::<String>::new);
+    let mut selected_bnt = selected_bnt_ext.unwrap_or(local_selected_bnt);
     let mut shelf_view = use_signal(|| (Option::<String>::None, BTreeMap::<String, usize>::new()));
     let last_prefetch_key =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new((String::new(), 0usize))));
@@ -1838,6 +1864,13 @@ pub fn InventoryPanel(
                                                                     }
                                                                 }
                                                                 "{shelf.quantity_label}"
+                                                                if let Some((short_hint, _, _)) = issuer_caution_explanation(shelf.trust_state, &shelf.label) {
+                                                                    span {
+                                                                        class: "collect-issuer-caution-hint",
+                                                                        "data-aeon-state": shelf.trust_state,
+                                                                        " · {short_hint}"
+                                                                    }
+                                                                }
                                                                 if shelf_selected > 0 {
                                                                     " · {shelf_selected} selected"
                                                                 }
@@ -1899,6 +1932,21 @@ pub fn InventoryPanel(
                                                 }
                                                 if open {
                                                     div { class: "collect-collection-body-content",
+                                                        if let Some((_, heading, detail)) = issuer_caution_explanation(shelf.trust_state, &shelf.label) {
+                                                            div {
+                                                                class: "collect-issuer-caution",
+                                                                "data-aeon-part": "issuer-caution",
+                                                                "data-aeon-state": shelf.trust_state,
+                                                                role: "note",
+                                                                span { class: "collect-issuer-caution-icon", "aria-hidden": "true",
+                                                                    WarningIcon { size: 15 }
+                                                                }
+                                                                div { class: "collect-issuer-caution-copy",
+                                                                    strong { "{heading}" }
+                                                                    p { "{detail}" }
+                                                                }
+                                                            }
+                                                        }
                                                         if !shelf.bnt_tokens.is_empty() {
                                                             section { class: "collect-nested-collection", "data-aeon-part": "issuer-tokens",
                                                                 if !shelf.items.is_empty() || !shelf.bnt_items.is_empty() {
@@ -2132,7 +2180,7 @@ fn safe_file_stem(name: &str) -> String {
 }
 
 /// Saves a data-URL image through the native save dialog.
-fn save_image(art_url: String, name: String, mut toast: Signal<Option<ToastNotice>>) {
+pub(crate) fn save_image(art_url: String, name: String, mut toast: Signal<Option<ToastNotice>>) {
     let Some((mime, bytes)) = data_url_bytes(&art_url) else {
         toast.set(Some(ToastNotice {
             title: "Save failed".into(),
@@ -2182,7 +2230,10 @@ pub fn CollectableDetailsPanel(
         .as_ref()
         .and_then(|i| snap.item_art.get(&i.outpoint).cloned());
 
-    let desired_dock = item.as_ref().map(|_| {
+    let desired_dock = item.as_ref().map(|it| {
+        let is_model = it.mime.to_ascii_lowercase().contains("gltf")
+            || it.mime.to_ascii_lowercase().contains("glb")
+            || art_url.as_deref().is_some_and(|u| u.starts_with("data:model/gltf"));
         let burn = DockActionSpec::new("burn", "Burn item", ActionTone::Danger, ActionIcon::Fire)
             .short_label("Burn");
         let send = DockActionSpec::new("send", "Send item", ActionTone::Primary, ActionIcon::Send)
@@ -2193,7 +2244,7 @@ pub fn CollectableDetailsPanel(
                 burn,
                 DockActionSpec::new(
                     "save-image",
-                    "Save image",
+                    if is_model { "Save model" } else { "Save image" },
                     ActionTone::Secondary,
                     ActionIcon::Download,
                 )
@@ -2256,9 +2307,9 @@ pub fn CollectableDetailsPanel(
     let (auth_label, auth_tone) = authenticity_display(&item.authenticity_status);
     let reason = non_empty(item.authenticity_reason.as_deref()).map(ToString::to_string);
     let auth_title = match (auth_tone, item.authenticity_status.trim()) {
-        ("brc150", _) => "BRC-150 tip-to-origin lineage verified".to_string(),
+        ("brc150", _) => "1sat tip-to-origin lineage verified".to_string(),
         (_, "invalid") => format!(
-            "BRC-150 lineage {}",
+            "1sat lineage {}",
             reason.clone().unwrap_or_else(|| "could not be verified".into())
         ),
         _ => match reason {
@@ -2458,7 +2509,12 @@ pub fn CollectableDetailsPanel(
             TraitStrip { title: "Traits", rows: meta.traits.clone() }
             TraitStrip { title: "Details", rows: details }
 
-            AssetHistoryList { events: history_events }
+            AssetHistoryList {
+                events: history_events,
+                on_open_event: Some(EventHandler::new(move |aid: String| {
+                    nav_child.set(Some(NavChild::PaymentDetails(aid)));
+                })),
+            }
 
             dl { class: "collectable-details-meta",
                 if let Some(key) = issuer_key {
@@ -2478,6 +2534,11 @@ pub fn CollectableDetailsPanel(
                 }
                 if let Some(cid) = collection_id {
                     MetaRow { label: "Collection", value: cid, toast }
+                }
+                MetaRow {
+                    label: "ID tag",
+                    value: format!("origin:{}", item.origin_outpoint.replace('.', "_")),
+                    toast,
                 }
                 MetaRow { label: "Origin", value: item.origin_outpoint.clone(), toast }
                 MetaRow { label: "Outpoint", value: item.outpoint.clone(), toast }
@@ -2570,32 +2631,87 @@ pub fn SendCollectablePanel(
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
     let send_chart = use_aeon_machine::<AssetSendMachine>();
+    let exec_chart = use_aeon_machine::<AsyncActionMachine>();
     let mut last_seq = use_signal(|| dock_trigger.read().seq);
 
     let items = pick_items(&snap, &outpoints);
     let batch = items.len() > 1;
-    let raw_to = send_chart.context().to.clone();
+    let send_state = send_chart.state();
+    let send_ctx = send_chart.context();
+    let raw_to = send_ctx.to.clone();
+    let send_error = send_ctx.error.clone();
     let parsed = classify_recipient(&raw_to);
-    let is_confirming = matches!(send_chart.state(), AssetSendState::Confirming);
-    let state_attr = send_chart.state_attr();
+    let is_sending = matches!(exec_chart.state(), AsyncActionState::Busy);
+    let is_failure = matches!(send_state, AssetSendState::Failure);
+    let is_confirming = matches!(send_state, AssetSendState::Confirming | AssetSendState::Handoff);
+    let state_attr = if is_sending {
+        "sending".to_string()
+    } else {
+        send_chart.state_attr()
+    };
+
+    let friends = services.list_friends();
+    let q = raw_to.trim().trim_start_matches('$').to_ascii_lowercase();
+    let matching_friends: Vec<_> = if !is_confirming && !is_failure && !q.is_empty() && parsed.is_none() || (!is_confirming && !is_failure && raw_to.trim().starts_with('$')) {
+        friends
+            .iter()
+            .filter(|f| {
+                let handle_match = f
+                    .handle
+                    .as_deref()
+                    .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
+                    .is_some_and(|h| !h.is_empty() && h.contains(&q));
+                let label_match = f.label.to_ascii_lowercase().contains(&q);
+                let exact_handle = f
+                    .handle
+                    .as_deref()
+                    .map(|h| format!("${}", h.trim().trim_start_matches('$').to_ascii_lowercase()))
+                    .is_some_and(|h| h == raw_to.trim().to_ascii_lowercase());
+                !exact_handle && (handle_match || label_match)
+            })
+            .take(5)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let desired_dock = (!items.is_empty()).then(|| {
-        if is_confirming {
+        if is_failure {
             DockSpec {
-                aria_label: "Confirm collectable transfer",
+                aria_label: "Collectable send failure actions",
                 secondary: Some(DockActionSpec::new(
                     "cancel",
-                    "Cancel",
+                    "Close",
                     ActionTone::Danger,
                     ActionIcon::Close,
                 )),
                 primary: DockActionSpec::new(
+                    "back",
+                    "Edit",
+                    ActionTone::Primary,
+                    ActionIcon::Back,
+                ),
+            }
+        } else if is_confirming {
+            DockSpec {
+                aria_label: "Confirm collectable transfer",
+                secondary: Some(
+                    DockActionSpec::new(
+                        "back",
+                        "Back",
+                        ActionTone::Secondary,
+                        ActionIcon::Back,
+                    )
+                    .disabled(is_sending),
+                ),
+                primary: DockActionSpec::new(
                     "confirm",
-                    "Confirm",
+                    if is_sending { "Sending…" } else { "Confirm" },
                     ActionTone::Primary,
                     ActionIcon::Check,
                 )
-                .disabled(true),
+                .disabled(is_sending),
             }
         } else {
             DockSpec {
@@ -2620,8 +2736,14 @@ pub fn SendCollectablePanel(
         dock_spec.set(desired_dock);
     }
 
+    let send_outpoints: Vec<String> = items.iter().map(|i| i.outpoint.clone()).collect();
+    let first_item_name = items
+        .first()
+        .map(|i| i.name.clone())
+        .unwrap_or_else(|| "Collectable".to_string());
     {
         let first = items.first().map(|i| i.outpoint.clone());
+        let svc_send = Arc::clone(&services);
         use_effect(move || {
             let trig = *dock_trigger.read();
             if trig.seq == *last_seq.peek() {
@@ -2629,13 +2751,95 @@ pub fn SendCollectablePanel(
             }
             last_seq.set(trig.seq);
             match trig.action_id {
-                "cancel" => match (batch, first.clone()) {
-                    (false, Some(op)) => nav_child.set(Some(NavChild::CollectableDetails(op))),
-                    _ => nav_child.set(None),
-                },
+                "cancel" => {
+                    if matches!(exec_chart.peek_snapshot().value, AsyncActionState::Busy) {
+                        return;
+                    }
+                    dock_spec.set(None);
+                    match (batch, first.clone()) {
+                        (false, Some(op)) => nav_child.set(Some(NavChild::CollectableDetails(op))),
+                        _ => nav_child.set(None),
+                    }
+                }
                 "review" => send_chart.send(AssetSendEvent::Review),
+                "back" => {
+                    if matches!(exec_chart.peek_snapshot().value, AsyncActionState::Busy) {
+                        return;
+                    }
+                    exec_chart.send(AsyncActionEvent::Reset);
+                    send_chart.send(AssetSendEvent::Back);
+                }
                 "confirm" => {
-                    // Gated until native 1Sat broadcast + crypto review (Phase 9).
+                    if matches!(exec_chart.peek_snapshot().value, AsyncActionState::Busy)
+                        || !matches!(send_chart.peek_snapshot().value, AssetSendState::Confirming)
+                        || send_outpoints.is_empty()
+                    {
+                        return;
+                    }
+                    let ctx = send_chart.peek_snapshot().context;
+                    let to = ctx.to.trim().to_string();
+                    if to.is_empty() {
+                        send_chart.send(AssetSendEvent::Fail {
+                            error: "Enter a recipient first.".into(),
+                        });
+                        return;
+                    }
+                    let rec_label = classify_recipient(&to)
+                        .as_ref()
+                        .map(RecipientKind::display_label)
+                        .unwrap_or_else(|| to.clone());
+                    exec_chart.send(AsyncActionEvent::Start {
+                        action: "Sending…".into(),
+                    });
+                    let svc = Arc::clone(&svc_send);
+                    let ops = send_outpoints.clone();
+                    let count = ops.len();
+                    let item_name = first_item_name.clone();
+                    spawn(async move {
+                        let svc_bg = Arc::clone(&svc);
+                        let ops_bg = ops.clone();
+                        let to_bg = to.clone();
+                        let res = svc
+                            .engine
+                            .runtime_handle()
+                            .spawn(async move {
+                                svc_bg.transfer_collectables_async(&ops_bg, &to_bg, "").await
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("Send task failed: {e}")));
+                        match res {
+                            Ok(txid) => {
+                                let short_txid = if txid.len() > 16 {
+                                    format!("{}…{}", &txid[..8], &txid[txid.len() - 6..])
+                                } else {
+                                    txid
+                                };
+                                exec_chart.send(AsyncActionEvent::Succeed);
+                                send_chart.send(AssetSendEvent::Confirm);
+                                toast.set(Some(ToastNotice {
+                                    title: if count == 1 {
+                                        "Collectable sent".into()
+                                    } else {
+                                        format!("{count} collectables sent")
+                                    },
+                                    body: Some(if count == 1 {
+                                        format!("{item_name} → {rec_label} · {short_txid}")
+                                    } else {
+                                        format!("To {rec_label} · {short_txid}")
+                                    }),
+                                    tone: "success",
+                                }));
+                                dock_spec.set(None);
+                                nav_child.set(None);
+                            }
+                            Err(error) => {
+                                exec_chart.send(AsyncActionEvent::Fail {
+                                    error: error.clone(),
+                                });
+                                send_chart.send(AssetSendEvent::Fail { error });
+                            }
+                        }
+                    });
                 }
                 _ => {}
             }
@@ -2679,7 +2883,16 @@ pub fn SendCollectablePanel(
             "data-aeon-scope": "send-collectable",
             "data-aeon-state": "{state_attr}",
 
-            if !is_confirming {
+            if is_failure {
+                div { class: "send-stage send-stage-failure",
+                    div { class: "send-stage-body send-stage-body-center",
+                        p { class: "send-status-title", "Couldn’t send" }
+                        p { class: "error send-failure-error", role: "alert",
+                            "{send_error.as_deref().unwrap_or(\"The transfer was refused.\")}"
+                        }
+                    }
+                }
+            } else if !is_confirming {
                 div { class: "send-stage send-stage-edit",
                     div { class: "send-layout",
                         div { class: "send-amount-hero send-collectable-hero",
@@ -2727,9 +2940,47 @@ pub fn SendCollectablePanel(
                                         "Sending to "
                                         strong { "{kind.display_label()}" }
                                     }
-                                } else if !raw_to.trim().is_empty() {
+                                } else if !raw_to.trim().is_empty() && matching_friends.is_empty() {
                                     p { class: "error", role: "status",
                                         "Enter a valid BSV address, $handle, or wallet key."
+                                    }
+                                }
+                                if !matching_friends.is_empty() {
+                                    ul { class: "friend-suggest-list send-friend-suggest", role: "listbox",
+                                        for friend in matching_friends {
+                                            {
+                                                let target = friend
+                                                    .handle
+                                                    .as_deref()
+                                                    .map(str::trim)
+                                                    .filter(|h| !h.is_empty())
+                                                    .map(|h| format!("${}", h.trim_start_matches('$')))
+                                                    .unwrap_or_else(|| friend.identity_key.clone());
+                                                let flabel = friend.label.clone();
+                                                let fik = friend.identity_key.clone();
+                                                let short_ik = truncate_mid(&fik, 12);
+                                                rsx! {
+                                                    li { key: "{friend.id}",
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "friend-suggest-item",
+                                                            onclick: move |_| {
+                                                                send_chart.send(AssetSendEvent::Edit {
+                                                                    to: Some(target.clone()),
+                                                                    quantity: None,
+                                                                    friend_label: Some(Some(flabel.clone())),
+                                                                    payee_identity_key: Some(Some(fik.clone())),
+                                                                });
+                                                            },
+                                                            span { class: "friend-suggest-copy",
+                                                                strong { "{friend.label}" }
+                                                                span { class: "mono", "{short_ik}" }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2761,8 +3012,12 @@ pub fn SendCollectablePanel(
                             }
                             p {
                                 class: "send-confirm-note",
-                                "data-aeon-state": "ready",
-                                "Ready to sign and broadcast collectable transfer."
+                                "data-aeon-state": if is_sending { "sending" } else { "ready" },
+                                if is_sending {
+                                    "Signing and broadcasting collectable transfer…"
+                                } else {
+                                    "Ready to sign and broadcast collectable transfer."
+                                }
                             }
                         }
                     }
@@ -4019,6 +4274,215 @@ mod burn_economics_ts_port_tests {
                 "send batch (count={count}, w={viewport_w}): facepile right={media_right} overlaps text name={name_r:?}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "aeon")]
+    #[test]
+    fn aeon_meta_dl_mono_does_not_stack_vertically_and_toast_durations_match_ts() {
+        use aeon_native::{AeonTree, LayoutEngine, TreeMutationWriter};
+
+        // 1. Toast duration & tone normalization match TS src/wallet/toast.ts
+        assert_eq!(ToastNotice { title: "Copied address".into(), body: None, tone: "success" }.duration_ms(), 4_500);
+        assert_eq!(ToastNotice { title: "Asset ID copied".into(), body: None, tone: "success" }.duration_ms(), 4_500);
+        assert_eq!(ToastNotice { title: "Synced".into(), body: None, tone: "success" }.duration_ms(), 5_500);
+        assert_eq!(ToastNotice { title: "Broadcast queued".into(), body: None, tone: "info" }.normalized_tone(), "neutral");
+        assert_eq!(ToastNotice { title: "Broadcast queued".into(), body: None, tone: "info" }.duration_ms(), 10_500);
+        assert_eq!(ToastNotice { title: "Send failed".into(), body: None, tone: "error" }.duration_ms(), 14_000);
+
+        // 2. dl.collectable-details-meta with span.mono (Basket: bntnft, Collection) never collapses to 1-char vertical column
+        #[component]
+        fn MetaScene() -> Element {
+            let css = &*crate::css_scope::SCOPED_SHEETS;
+            let theme = crate::theme::build_theme_override_css(&crate::theme::ResolvedTheme::dark_handcash());
+            rsx! {
+                style { "{css}" }
+                style { "{theme}" }
+                div { class: "hc-root", "data-hc": "", "data-aeon-mode": "dark", style: "width: 480px; height: 420px; display: flex; flex-direction: column;",
+                    div { class: "nav-child-panel collectable-details",
+                        dl { class: "collectable-details-meta",
+                            dt { "Basket" }
+                            dd { class: "test-dd-basket", span { class: "mono", "bntnft" } }
+                            dt { "Collection" }
+                            dd { class: "test-dd-col", span { class: "mono", "ddc72a311563e4…7ee290" } }
+                        }
+                    }
+                }
+            }
+        }
+        let mut dom = VirtualDom::new(MetaScene);
+        let mut tree = AeonTree::new();
+        dom.rebuild(&mut TreeMutationWriter::new(&mut tree));
+        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+        let mut engine = LayoutEngine::new();
+        let layout = engine.compute(&tree.nodes, tree.root, 480.0, 420.0, &tokens);
+        for cls in ["test-dd-basket", "test-dd-col"] {
+            let r = tree.nodes.iter().flatten()
+                .find(|n| n.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|t| t == cls)))
+                .and_then(|n| layout.get(n.id).map(|l| l.abs_rect))
+                .unwrap_or_else(|| panic!("missing {cls}"));
+            assert!(r.width >= 200.0, "{cls} collapsed horizontally in aeon-native: {r:?}");
+            assert!(r.height <= 36.0, "{cls} stacked vertically into needlessly tall box in aeon-native: {r:?}");
+        }
+    }
+
+    #[cfg(feature = "aeon")]
+    #[test]
+    fn send_collectable_confirm_button_is_enabled_and_wired() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hc-send-collect-confirm-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let services = AppServices::open_in(tmp.clone(), false).expect("open services");
+        let _ = services.create_vault("alice", "TestPass123!", "main").expect("create vault");
+
+        let op = format!("{}.0", "aa".repeat(32));
+        let mut snap = WalletSnapshot::default();
+        snap.items = Arc::new(vec![ItemCardRow {
+            outpoint: op.clone(),
+            origin_outpoint: op.clone(),
+            basket: "1sat".into(),
+            name: "Alpha Sword".into(),
+            mime: "image/png".into(),
+            authenticity_status: "brc150".into(),
+            authenticity_reason: None,
+            verified_at_ms: Some(1),
+            issuer_key: None,
+            art_blob_hash: None,
+            sort_key: 1,
+        }]);
+
+        let observed_dock: Arc<std::sync::Mutex<Option<DockSpec>>> = Arc::new(std::sync::Mutex::new(None));
+        let trigger_slot: Arc<std::sync::Mutex<Option<Signal<DockTrigger>>>> = Arc::new(std::sync::Mutex::new(None));
+
+        #[derive(Clone)]
+        struct SendFlowProps {
+            op: String,
+            snap: WalletSnapshot,
+            observed_dock: Arc<std::sync::Mutex<Option<DockSpec>>>,
+            trigger_slot: Arc<std::sync::Mutex<Option<Signal<DockTrigger>>>>,
+        }
+        impl PartialEq for SendFlowProps {
+            fn eq(&self, other: &Self) -> bool {
+                self.op == other.op
+            }
+        }
+
+        #[component]
+        fn SendFlowScene(props: SendFlowProps) -> Element {
+            let nav_child = use_hook(|| Signal::new(Some(NavChild::SendCollectable(props.op.clone()))));
+            let dock_spec = use_hook(|| Signal::new(None::<DockSpec>));
+            let dock_trigger = use_hook(|| Signal::new(DockTrigger::default()));
+            let toast = use_hook(|| Signal::new(None::<ToastNotice>));
+            *props.trigger_slot.lock().unwrap() = Some(dock_trigger);
+            *props.observed_dock.lock().unwrap() = dock_spec.read().clone();
+            rsx! {
+                SendCollectablePanel {
+                    outpoints: vec![props.op.clone()],
+                    chain: "main".to_string(),
+                    snap: props.snap.clone(),
+                    nav_child,
+                    dock_spec,
+                    dock_trigger,
+                    toast,
+                }
+            }
+        }
+
+        let dom = VirtualDom::new_with_props(
+            SendFlowScene,
+            SendFlowProps {
+                op: op.clone(),
+                snap: snap.clone(),
+                observed_dock: Arc::clone(&observed_dock),
+                trigger_slot: Arc::clone(&trigger_slot),
+            },
+        );
+        dom.provide_root_context(Arc::clone(&services));
+        let mut session = aeon_native::AeonNativeSession::from_virtual_dom(dom, 900.0, 640.0);
+        let settle = |s: &mut aeon_native::AeonNativeSession| {
+            for _ in 0..4 {
+                s.sync();
+            }
+        };
+        settle(&mut session);
+        // 1. Editing state: Review is disabled until a valid recipient is entered.
+        let d0 = observed_dock.lock().unwrap().clone().expect("dock spec");
+        assert_eq!(d0.primary.id, "review");
+        assert!(d0.primary.disabled);
+
+        // Type a valid BSV address into #collectable-to.
+        let input_id = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| n.attr("id") == Some("collectable-to"))
+            .expect("collectable-to input")
+            .id;
+        session.tree.set_focus(Some(input_id));
+        session.dispatch_key_down(
+            dioxus::html::Key::Character("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".into()),
+            dioxus::html::Code::Unidentified,
+            Some("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"),
+            false,
+        );
+        settle(&mut session);
+        let d1 = observed_dock.lock().unwrap().clone().expect("dock spec");
+        assert_eq!(d1.primary.id, "review");
+        assert!(!d1.primary.disabled, "Review must enable once recipient is valid");
+
+        // 2. Click Review -> Confirm page must have an ENABLED Confirm button and Back button.
+        {
+            let mut trig = trigger_slot.lock().unwrap().unwrap();
+            trig.set(DockTrigger { seq: 1, action_id: "review" });
+        }
+        settle(&mut session);
+        let d2 = observed_dock.lock().unwrap().clone().expect("dock spec");
+        assert_eq!(d2.primary.id, "confirm");
+        assert!(!d2.primary.disabled, "Confirm button must NOT be disabled on confirm screen");
+        assert_eq!(d2.secondary.as_ref().map(|s| s.id), Some("back"));
+
+        // 3. Back returns to Editing with Review still enabled (recipient preserved).
+        {
+            let mut trig = trigger_slot.lock().unwrap().unwrap();
+            trig.set(DockTrigger { seq: 2, action_id: "back" });
+        }
+        settle(&mut session);
+        let d3 = observed_dock.lock().unwrap().clone().expect("dock spec");
+        assert_eq!(d3.primary.id, "review");
+        assert!(!d3.primary.disabled);
+
+        // 4. Review -> Confirm dispatches transfer_collectables_async (never stuck!).
+        {
+            let mut trig = trigger_slot.lock().unwrap().unwrap();
+            trig.set(DockTrigger { seq: 3, action_id: "review" });
+        }
+        settle(&mut session);
+        {
+            let mut trig = trigger_slot.lock().unwrap().unwrap();
+            trig.set(DockTrigger { seq: 4, action_id: "confirm" });
+        }
+        for _ in 0..40 {
+            settle(&mut session);
+            if observed_dock
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|d| d.aria_label == "Collectable send failure actions")
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let d4 = observed_dock.lock().unwrap().clone().expect("dock spec");
+        assert_eq!(d4.aria_label, "Collectable send failure actions");
+        assert_eq!(d4.primary.id, "back");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
