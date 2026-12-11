@@ -24,6 +24,8 @@ export type Remittance = {
 
 const REMITTANCE_RE = /^\S{1,128}$/
 const KEY_RE = /^0[23][0-9a-f]{64}$/
+/** Canonical secp256k1 generator point (public key of BRC-42 `'anyone'`, scalar 1). */
+const ANYONE_PUBLIC_KEY = '0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798'
 
 export function brc29KeyID(derivationPrefix: string, derivationSuffix: string): string {
   if (!REMITTANCE_RE.test(derivationPrefix) || !REMITTANCE_RE.test(derivationSuffix)) {
@@ -150,7 +152,13 @@ export function readRemittance(value: unknown): Remittance | null {
   const v = value as Record<string, unknown>
   const prefix = v.derivationPrefix
   const suffix = v.derivationSuffix
-  const sender = typeof v.senderIdentityKey === 'string' ? v.senderIdentityKey.trim().toLowerCase() : ''
+  const rawSender =
+    typeof v.senderIdentityKey === 'string'
+      ? v.senderIdentityKey.trim().toLowerCase()
+      : typeof v.counterparty === 'string'
+        ? v.counterparty.trim().toLowerCase()
+        : ''
+  const sender = rawSender === 'anyone' ? ANYONE_PUBLIC_KEY : rawSender
   if (typeof prefix !== 'string' || typeof suffix !== 'string') return null
   if (!REMITTANCE_RE.test(prefix) || !REMITTANCE_RE.test(suffix) || !KEY_RE.test(sender)) return null
   return { derivationPrefix: prefix, derivationSuffix: suffix, senderIdentityKey: sender }

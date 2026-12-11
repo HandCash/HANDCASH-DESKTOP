@@ -2,6 +2,7 @@
 //! 1:1 port of `src/components/DashboardSideColumn.tsx`, `src/components/WhatIsBsvPanel.tsx`,
 //! and `src/components/TickerCoinSelector.tsx`.
 
+use crate::coin_market::{format_pct, sparkline_svg_path, ChartRange};
 use crate::icons::{BsvLogoMark, CheckIcon, ExpandMoreIcon, TickerCoinMark};
 use crate::machines::{DisplayCurrency, FiatCode, MarketCoin, NavChild, NavSection, ToastNotice};
 use crate::state::{
@@ -42,69 +43,6 @@ fn coin_about_copy(coin: MarketCoin) -> (&'static str, &'static str) {
         MarketCoin::Sol => (
             "What is Solana?",
             "Solana is a high-throughput blockchain for native SOL and SPL tokens, accessed directly via JSON-RPC.",
-        ),
-    }
-}
-
-fn coin_demo_stats(
-    coin: MarketCoin,
-    range: &str,
-    bsv_usd: f64,
-) -> (f64, &'static str, bool, &'static str) {
-    match (coin, range) {
-        (MarketCoin::Bsv, "7D") => (
-            bsv_usd,
-            "+6.8%",
-            true,
-            "M 0,58 L 40,52 L 80,49 L 120,44 L 160,36 L 200,29 L 240,22 L 280,14",
-        ),
-        (MarketCoin::Bsv, "1M") => (
-            bsv_usd,
-            "+14.2%",
-            true,
-            "M 0,62 L 40,56 L 80,51 L 120,46 L 160,39 L 200,31 L 240,20 L 280,12",
-        ),
-        (MarketCoin::Bsv, _) => (
-            bsv_usd,
-            "+2.4%",
-            true,
-            "M 0,54 L 35,48 L 70,50 L 105,38 L 140,41 L 175,28 L 210,32 L 245,18 L 280,14",
-        ),
-        (MarketCoin::Ltc, _) => (
-            84.50,
-            "+1.8%",
-            true,
-            "M 0,50 L 40,46 L 80,48 L 120,40 L 160,35 L 200,32 L 240,24 L 280,20",
-        ),
-        (MarketCoin::Bch, _) => (
-            412.00,
-            "+3.1%",
-            true,
-            "M 0,56 L 40,50 L 80,45 L 120,42 L 160,34 L 200,28 L 240,22 L 280,16",
-        ),
-        (MarketCoin::Btc, _) => (
-            89400.00,
-            "+1.2%",
-            true,
-            "M 0,48 L 40,45 L 80,42 L 120,44 L 160,36 L 200,30 L 240,26 L 280,22",
-        ),
-        (MarketCoin::Doge, _) => (
-            0.28,
-            "-0.9%",
-            false,
-            "M 0,22 L 40,26 L 80,28 L 120,34 L 160,38 L 200,44 L 240,48 L 280,52",
-        ),
-        (MarketCoin::ArcUsd, _) => (
-            1.00,
-            "0.0%",
-            true,
-            "M 0,36 L 40,36 L 80,36 L 120,36 L 160,36 L 200,36 L 240,36 L 280,36",
-        ),
-        (MarketCoin::Sol, _) => (
-            180.00,
-            "+4.2%",
-            true,
-            "M 0,54 L 40,48 L 80,44 L 120,38 L 160,30 L 200,26 L 240,18 L 280,14",
         ),
     }
 }
@@ -232,6 +170,17 @@ pub fn TickerCoinSelectorPanel(
     on_pick: EventHandler<MarketCoin>,
 ) -> Element {
     let services = try_use_context::<std::sync::Arc<crate::state::AppServices>>();
+    {
+        let svc_board = services.clone();
+        use_hook(move || {
+            if let Some(svc) = svc_board {
+                let svc_bg = std::sync::Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    svc_bg.refresh_market_board_async(false).await;
+                });
+            }
+        });
+    }
     let solana_enabled = services
         .as_ref()
         .is_some_and(|svc| crate::solana::is_enabled(svc));
@@ -318,6 +267,21 @@ pub fn TickerCoinSelectorPanel(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TickerPanelView {
+    about_open: bool,
+    chart_range: ChartRange,
+}
+
+impl Default for TickerPanelView {
+    fn default() -> Self {
+        Self {
+            about_open: false,
+            chart_range: ChartRange::H24,
+        }
+    }
+}
+
 /// 1:1 port of `src/components/WhatIsBsvPanel.tsx` + attached `src/components/TickerCoinSelector.tsx`.
 /// Supports both desktop (`compact = false`, `data-aeon-shell="wide"`) and mobile (`compact = true`, `data-aeon-shell="compact"`).
 #[component]
@@ -332,21 +296,46 @@ pub fn WhatIsBsvPanel(
     #[props(default = false)] compact: bool,
     #[props(default)] on_open_in_main: Option<EventHandler<()>>,
 ) -> Element {
-    let mut about_open = use_signal(|| false);
+    let mut panel_view = use_signal(TickerPanelView::default);
     let ticker = use_aeon_machine_with::<TickerMachine>(TickerInput {
         compact_shell: compact,
     });
-    let mut chart_range = use_signal(|| "24h");
 
     let services_side = try_use_context::<std::sync::Arc<crate::state::AppServices>>();
+    let mut market_board = use_signal(|| {
+        services_side
+            .as_ref()
+            .map(|svc| svc.current_market_board())
+            .unwrap_or_default()
+    });
+    {
+        let svc_sub = services_side.clone();
+        use_future(move || {
+            let svc_opt = svc_sub.clone();
+            async move {
+                let Some(svc) = svc_opt else {
+                    return;
+                };
+                let mut rx = svc.subscribe_market();
+                let latest = rx.borrow_and_update().clone();
+                if *market_board.peek() != latest {
+                    market_board.set(latest);
+                }
+                while rx.changed().await.is_ok() {
+                    market_board.set(rx.borrow().clone());
+                }
+            }
+        });
+    }
     let solana_enabled = services_side
         .as_ref()
         .is_some_and(|svc| crate::solana::is_enabled(svc));
     let visible_coins = crate::solana::visible_market_coins(solana_enabled);
     let multi_coin = accepted_coins == AcceptedCoins::All;
-    let is_about = *about_open.read();
+    let view = *panel_view.read();
+    let is_about = view.about_open;
     let is_choosing = multi_coin && matches!(ticker.state(), TickerState::Choosing);
-    let cur_range = *chart_range.read();
+    let cur_range = view.chart_range;
     let current_coin = if multi_coin {
         let c = *active_coin.read();
         if c == MarketCoin::Sol && !solana_enabled {
@@ -357,18 +346,80 @@ pub fn WhatIsBsvPanel(
     } else {
         MarketCoin::Bsv
     };
+    {
+        let svc_eff = services_side.clone();
+        use_effect(move || {
+            let raw_coin = *active_coin.read();
+            let range = panel_view.read().chart_range;
+            let Some(ref svc) = svc_eff else {
+                return;
+            };
+            let coin = if accepted_coins == AcceptedCoins::All {
+                if raw_coin == MarketCoin::Sol && !crate::solana::is_enabled(svc) {
+                    MarketCoin::Bsv
+                } else {
+                    raw_coin
+                }
+            } else {
+                MarketCoin::Bsv
+            };
+            let board = svc.current_market_board();
+            let now = crate::state::now_ms();
+            let missing_range = board
+                .get(coin)
+                .map(|s| s.sparkline_for_range(range).len() < 2)
+                .unwrap_or(true);
+            let need_board = !board.is_board_fresh(&[coin], now);
+            let need_30d = range == ChartRange::D30
+                && (missing_range || board.needs_30d_chart(coin, now));
+            if need_board || need_30d {
+                let svc_bg = std::sync::Arc::clone(svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    if need_board {
+                        svc_bg.clone().refresh_market_board_async(false).await;
+                    }
+                    if need_30d {
+                        svc_bg.refresh_coin_market_chart_async(coin, missing_range).await;
+                    }
+                });
+            }
+        });
+    }
     let active_toast = toast.read().clone();
 
-    let bsv_usd = fx_rates.rate_for(FiatCode::Usd).unwrap_or(48.20);
-    let (coin_usd, pct_label, is_up, spark_path) =
-        coin_demo_stats(current_coin, cur_range, bsv_usd);
-    let fiat_mult = fx_rates
-        .rate_for(fiat_code)
-        .map(|r| r / bsv_usd.max(0.01))
-        .unwrap_or(1.0);
-    let price_label = fx_rates
-        .format_coin_price(current_coin, fiat_code)
-        .unwrap_or_else(|| format_fiat_value(coin_usd * fiat_mult, fiat_code));
+    let market_snap = market_board.read();
+    let coin_stats = market_snap.get(current_coin);
+    let spark_values = coin_stats
+        .map(|s| s.sparkline_for_range(cur_range))
+        .unwrap_or(&[]);
+    let change_pct = coin_stats.and_then(|s| s.change_pct_for_range(cur_range));
+    let is_up = coin_stats.map(|s| s.is_up(cur_range)).unwrap_or(true);
+    let pct_label = format_pct(change_pct);
+    let change_class = match change_pct {
+        None => "bsv-change",
+        Some(_) if is_up => "bsv-change is-up",
+        Some(_) => "bsv-change is-down",
+    };
+    let spark_path = sparkline_svg_path(spark_values);
+    let range_label = cur_range.label();
+    let price_label = coin_stats
+        .filter(|s| s.price_usd.is_finite() && s.price_usd > 0.0)
+        .and_then(|s| {
+            fx_rates
+                .fiat_per_usd(fiat_code)
+                .map(|mult| format_fiat_value(s.price_usd * mult, fiat_code))
+        })
+        .or_else(|| fx_rates.format_coin_price(current_coin, fiat_code))
+        .or_else(|| {
+            (fiat_code == FiatCode::Usd)
+                .then(|| {
+                    coin_stats
+                        .filter(|s| s.price_usd.is_finite() && s.price_usd > 0.0)
+                        .map(|s| format_fiat_value(s.price_usd, FiatCode::Usd))
+                })
+                .flatten()
+        })
+        .unwrap_or_else(|| "—".to_string());
 
     let (about_title, about_body) = coin_about_copy(current_coin);
 
@@ -460,36 +511,37 @@ pub fn WhatIsBsvPanel(
                                 }
                             }
 
-                            svg {
-                                class: if is_up { "bsv-spark bsv-spark-up bsv-spark--compact" } else { "bsv-spark bsv-spark-down bsv-spark--compact" },
-                                view_box: "0 0 280 72",
-                                preserve_aspect_ratio: "none",
-                                path {
-                                    d: "{spark_path}",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "3",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
+                            if let Some(ref d) = spark_path {
+                                svg {
+                                    class: if is_up { "bsv-spark bsv-spark-up bsv-spark--compact" } else { "bsv-spark bsv-spark-down bsv-spark--compact" },
+                                    view_box: "0 0 280 72",
+                                    preserve_aspect_ratio: "none",
+                                    path {
+                                        d: "{d}",
+                                        fill: "none",
+                                        stroke: "currentColor",
+                                        stroke_width: "3",
+                                        stroke_linecap: "round",
+                                        stroke_linejoin: "round",
+                                    }
                                 }
+                            } else {
+                                div { class: "bsv-spark bsv-spark-empty bsv-spark--compact", aria_hidden: true }
                             }
 
                             div { class: "bsv-compact-quote",
                                 strong { class: "bsv-price", "{price_label}" }
                                 button {
                                     r#type: "button",
-                                    class: if is_up { "bsv-change is-up" } else { "bsv-change is-down" },
+                                    class: "{change_class}",
                                     title: "Click to cycle 24h → 7D → 1M",
                                     onclick: move |evt| {
                                         evt.stop_propagation();
-                                        let next = match *chart_range.read() {
-                                            "24h" => "7D",
-                                            "7D" => "1M",
-                                            _ => "24h",
-                                        };
-                                        chart_range.set(next);
+                                        let mut cur = *panel_view.read();
+                                        cur.chart_range = cur.chart_range.next();
+                                        panel_view.set(cur);
                                     },
-                                    "{pct_label} · {cur_range}"
+                                    "{pct_label} · {range_label}"
                                 }
                             }
                         }
@@ -559,30 +611,31 @@ pub fn WhatIsBsvPanel(
                                 div { class: "bsv-stage-panel bsv-stage-chart", aria_hidden: is_about,
                                     button {
                                         r#type: "button",
-                                        class: if is_up { "bsv-change is-up" } else { "bsv-change is-down" },
+                                        class: "{change_class}",
                                         title: "Click to cycle 24h → 7D → 1M",
                                         onclick: move |_| {
-                                            let next = match *chart_range.read() {
-                                                "24h" => "7D",
-                                                "7D" => "1M",
-                                                _ => "24h",
-                                            };
-                                            chart_range.set(next);
+                                            let mut cur = *panel_view.read();
+                                            cur.chart_range = cur.chart_range.next();
+                                            panel_view.set(cur);
                                         },
-                                        "{pct_label} · {cur_range}"
+                                        "{pct_label} · {range_label}"
                                     }
-                                    svg {
-                                        class: if is_up { "bsv-spark bsv-spark-up" } else { "bsv-spark bsv-spark-down" },
-                                        view_box: "0 0 280 72",
-                                        preserve_aspect_ratio: "none",
-                                        path {
-                                            d: "{spark_path}",
-                                            fill: "none",
-                                            stroke: "currentColor",
-                                            stroke_width: "2.5",
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
+                                    if let Some(ref d) = spark_path {
+                                        svg {
+                                            class: if is_up { "bsv-spark bsv-spark-up" } else { "bsv-spark bsv-spark-down" },
+                                            view_box: "0 0 280 72",
+                                            preserve_aspect_ratio: "none",
+                                            path {
+                                                d: "{d}",
+                                                fill: "none",
+                                                stroke: "currentColor",
+                                                stroke_width: "2.5",
+                                                stroke_linecap: "round",
+                                                stroke_linejoin: "round",
+                                            }
                                         }
+                                    } else {
+                                        div { class: "bsv-spark bsv-spark-empty", aria_hidden: true }
                                     }
                                 }
                                 div { class: "bsv-stage-panel bsv-stage-about", aria_hidden: !is_about,
@@ -595,7 +648,11 @@ pub fn WhatIsBsvPanel(
                                     button {
                                         r#type: "button",
                                         class: if is_about { "bsv-about-trigger is-open" } else { "bsv-about-trigger" },
-                                        onclick: move |_| about_open.set(!is_about),
+                                        onclick: move |_| {
+                                            let mut cur = *panel_view.read();
+                                            cur.about_open = !cur.about_open;
+                                            panel_view.set(cur);
+                                        },
                                         "{about_title}"
                                         span { class: "bsv-about-indicator",
                                             ExpandMoreIcon { size: 18 }

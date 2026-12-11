@@ -12,6 +12,7 @@
 
 use base64::Engine as _;
 use handcash_primitives::keys::{Counterparty, KeyDeriver, SecretKeyBytes};
+use handcash_primitives::standard_hd::derive_solana_ed25519_seed_from_account_root;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256, Sha512};
@@ -659,7 +660,41 @@ pub struct SolanaKeypair {
     pub address: String,
 }
 
+/// Derive a standard SLIP-0010 Ed25519 Solana seed at `m/44'/501'/0'/index'` (zero BRC-42).
+pub fn derive_solana_seed_at(root: &SecretKeyBytes, index: u32) -> Result<[u8; 32], String> {
+    let seed = derive_solana_ed25519_seed_from_account_root(root, index)
+        .map_err(|e| format!("Solana SLIP-0010 key derivation failed: {e}"))?;
+    Ok(*seed)
+}
+
+/// Derive the account's primary SLIP-0010 Solana Ed25519 seed (`index = 0`).
 pub fn derive_solana_seed(root: &SecretKeyBytes) -> Result<[u8; 32], String> {
+    derive_solana_seed_at(root, 0)
+}
+
+/// Derive the account's primary SLIP-0010 Solana keypair (`index = 0`).
+pub fn solana_keypair_from_root(root: &SecretKeyBytes) -> Result<SolanaKeypair, String> {
+    solana_keypair_from_root_at(root, 0)
+}
+
+/// Derive a SLIP-0010 Solana keypair at `index`.
+pub fn solana_keypair_from_root_at(
+    root: &SecretKeyBytes,
+    index: u32,
+) -> Result<SolanaKeypair, String> {
+    let seed = derive_solana_seed_at(root, index)?;
+    let public_key = ed25519_public_key(&seed);
+    let address = encode_base58(&public_key);
+    Ok(SolanaKeypair {
+        seed,
+        public_key,
+        address,
+    })
+}
+
+/// Read-only recovery/sweep helper: derive the legacy pre-migration BRC-42 Solana seed
+/// so existing pre-migration SOL/SPL balances remain discoverable and sweepable.
+pub fn derive_legacy_brc42_solana_seed(root: &SecretKeyBytes) -> Result<[u8; 32], String> {
     let deriver = KeyDeriver::new(root.clone());
     let derived = deriver
         .derive_private_key(
@@ -667,15 +702,16 @@ pub fn derive_solana_seed(root: &SecretKeyBytes) -> Result<[u8; 32], String> {
             SOLANA_KEY_ID,
             Counterparty::parse(Some("self"), true),
         )
-        .map_err(|e| format!("Solana key derivation failed: {e}"))?;
+        .map_err(|e| format!("Legacy BRC-42 Solana key derivation failed: {e}"))?;
     let digest = hmac_sha512(ED25519_DOMAIN, derived.as_bytes());
     let mut seed = [0u8; 32];
     seed.copy_from_slice(&digest[..32]);
     Ok(seed)
 }
 
-pub fn solana_keypair_from_root(root: &SecretKeyBytes) -> Result<SolanaKeypair, String> {
-    let seed = derive_solana_seed(root)?;
+/// Read-only recovery/sweep helper for legacy pre-migration BRC-42 Solana accounts.
+pub fn legacy_brc42_solana_keypair_from_root(root: &SecretKeyBytes) -> Result<SolanaKeypair, String> {
+    let seed = derive_legacy_brc42_solana_seed(root)?;
     let public_key = ed25519_public_key(&seed);
     let address = encode_base58(&public_key);
     Ok(SolanaKeypair {
@@ -2195,6 +2231,11 @@ mod tests {
         assert_ne!(kp_a1.address, kp_b.address);
         assert!(is_solana_address(&kp_a1.address));
         assert!(is_on_ed25519_curve(&kp_a1.public_key));
+        // SLIP-0010 is distinct from legacy BRC-42 sweep key, which remains recoverable
+        let legacy = legacy_brc42_solana_keypair_from_root(&root_a).unwrap();
+        assert_ne!(kp_a1.address, legacy.address);
+        assert!(is_solana_address(&legacy.address));
+        assert_ne!(solana_keypair_from_root_at(&root_a, 1).unwrap().address, kp_a1.address);
     }
 
     #[test]

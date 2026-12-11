@@ -8,9 +8,12 @@ import {
 import { actionTimeLabelsForWindow } from './brc114'
 import { listConnectedApps } from './permissions'
 
+import { getTxByTxid } from './txStore'
+import { getPendingMinerSubmit } from './pendingMinerOutbox'
+
 export type PaymentKindFilter = 'all' | ActivityKind
 export type PaymentTimeFilter = 'all' | '24h' | '7d' | '30d'
-export type PaymentStatusFilter = 'all' | 'failed' | 'success'
+export type PaymentStatusFilter = 'all' | 'unconfirmed' | 'failed' | 'success'
 
 /** `all` = entire wallet activity; otherwise a connected/history app origin. */
 export type PaymentOriginFilter = 'all' | string
@@ -65,9 +68,30 @@ export function matchesPaymentFilters(
   if (cutoff != null && entry.at < cutoff) return false
 
   if (filters.status === 'failed') {
-    if (entry.status !== 'failed') return false
+    const rec = entry.txid ? getTxByTxid(entry.txid) : null
+    const invalidated =
+      rec?.status === 'FAILED_REJECTED' ||
+      rec?.invalidationCause != null ||
+      rec?.conflictTxid != null
+    if (entry.status !== 'failed' && !invalidated) return false
+  } else if (filters.status === 'unconfirmed') {
+    const rec = entry.txid ? getTxByTxid(entry.txid) : null
+    const inOutbox = entry.txid ? getPendingMinerSubmit(entry.txid) != null : false
+    const isUnconfirmed =
+      entry.status === 'pending' ||
+      inOutbox ||
+      rec?.status === 'BROADCASTING' ||
+      rec?.status === 'SEEN_IN_MEMPOOL' ||
+      rec?.status === 'REORG_ORPHANED' ||
+      (rec != null && rec.chainProof !== 'headerProven' && rec.status !== 'MINED' && rec.status !== 'FAILED_REJECTED')
+    if (!isUnconfirmed || entry.status === 'failed') return false
   } else if (filters.status === 'success') {
-    if (entry.status === 'failed') return false
+    const rec = entry.txid ? getTxByTxid(entry.txid) : null
+    const invalidated =
+      rec?.status === 'FAILED_REJECTED' ||
+      rec?.invalidationCause != null ||
+      rec?.conflictTxid != null
+    if (entry.status === 'failed' || invalidated) return false
   }
 
   return true

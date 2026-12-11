@@ -11,6 +11,7 @@ const MAX_HEADER_COUNT: usize = 128;
 pub struct HttpRequest {
     pub method: String,
     pub path: String,
+    pub query: Option<String>,
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
     pub keep_alive: bool,
@@ -72,11 +73,10 @@ pub fn read_http_request_from_reader<R: BufRead>(
         .ok_or_else(|| ParseError::BadRequest("missing target".into()))?
         .to_string();
     let version = parts.next().unwrap_or("HTTP/1.1");
-    let path = raw_target
-        .split('?')
-        .next()
-        .unwrap_or(&raw_target)
-        .to_string();
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), Some(q.to_string())),
+        None => (raw_target.clone(), None),
+    };
 
     let mut headers = HashMap::new();
     let mut header_bytes = req_line.len();
@@ -142,6 +142,7 @@ pub fn read_http_request_from_reader<R: BufRead>(
     Ok(HttpRequest {
         method,
         path,
+        query,
         headers,
         body,
         keep_alive,
@@ -212,11 +213,18 @@ pub fn write_http_response_with_connection<W: Write>(
     let conn = if keep_alive { "keep-alive" } else { "close" };
     let mut buf = Vec::with_capacity(256 + body.len());
     use std::io::Write as _;
-    let _ = write!(
-        buf,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n",
-        body.len()
-    );
+    let _ = if status == 204 {
+        write!(
+            buf,
+            "HTTP/1.1 {status} {reason}\r\nConnection: {conn}\r\n"
+        )
+    } else {
+        write!(
+            buf,
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n",
+            body.len()
+        )
+    };
     for (k, v) in extra_headers {
         buf.extend_from_slice(k.as_bytes());
         buf.extend_from_slice(b": ");
@@ -224,7 +232,9 @@ pub fn write_http_response_with_connection<W: Write>(
         buf.extend_from_slice(b"\r\n");
     }
     buf.extend_from_slice(b"\r\n");
-    buf.extend_from_slice(body);
+    if status != 204 {
+        buf.extend_from_slice(body);
+    }
     stream.write_all(&buf)?;
     stream.flush()
 }
@@ -238,6 +248,7 @@ fn reason_phrase(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        412 => "Precondition Failed",
         413 => "Payload Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",

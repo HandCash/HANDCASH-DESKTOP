@@ -21,7 +21,10 @@ pub mod scheduler;
 pub mod send;
 pub mod spend_pipeline;
 
-pub use background::{BackgroundHandle, BackgroundStats, Lane2SyncSummary};
+pub use background::{
+    detect_reorg_orphans_for_header, AddressIngestSummary, BackgroundHandle, BackgroundStats,
+    Lane2SyncSummary,
+};
 pub use bills::{
     brc100_output_hygiene_tags, classify_utxo_hygiene, decompose_into_bills, extract_p2pkh_hash,
     is_bare_p2pk_script, issue_denominated_receive_template, shuffle_with_csprng,
@@ -29,7 +32,8 @@ pub use bills::{
     KeyProvenance, ReceiveBillOutput, UtxoHygiene, DEFAULT_BILL_LADDER,
 };
 pub use engine::{
-    ActivateAccountResult, BeefVerifyResult, EngineError, HydratedSourcesResult, WalletEngine,
+    ActivateAccountResult, BeefVerifyResult, EngineError, HydratedSourcesResult,
+    RebroadcastResult, WalletEngine,
 };
 pub use handle_market::{
     buy_handle, complete_handle_purchase, display_handle, normalize_handle_name,
@@ -47,10 +51,13 @@ pub use inbox_sweep::{
 pub use projector::{DirtySlices, EngineViewPatch, ViewProjector};
 pub use scheduler::{Lane, WorkScheduler};
 pub use send::{
-    BurnCollectablesRequest, CancelMarketListingRequest, CoinSelection,
-    PurchaseMarketListingRequest, PurchaseTokenMarketListingRequest, SendBsvRequest,
-    SendBsvResult, SendOutputSpec, TransferCollectablesRequest,
+    BurnCollectablesRequest, CancelMarketListingRequest, CoinSelection, CustomInputAuth,
+    CustomTxInput, ExecuteCustomInputsTxRequest, PurchaseMarketListingRequest,
+    PurchaseTokenMarketListingRequest, SendBsvRequest, SendBsvResult, SendOutputSpec,
+    TransferCollectablesRequest,
 };
 pub use spend_pipeline::{
-    DraftPlan, HydratedPlan, SignedTx, SpendInput, SpendPipelineError, VerifiedPlan,
+    is_confirmed_double_spend_rejection, validate_beef_unproven_txs, validate_raw_tx_against_store,
+    BeefValidationError, DraftPlan, HydratedPlan, SignedTx, SpendInput, SpendPipelineError,
+    VerifiedPlan,
 };

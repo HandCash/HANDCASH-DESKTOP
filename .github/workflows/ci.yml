@@ -6,46 +6,6 @@ on:
   pull_request:
 
 jobs:
-  hermetic:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-
-      - name: Install
-        run: npm ci
-
-      - name: Typecheck
-        run: |
-          npx tsc -p tsconfig.json --noEmit
-
-      - name: Critical payment regressions
-        run: >-
-          npm test --
-          src/wallet/handleResolve.test.ts
-          src/wallet/sendBrc29Payment.test.ts
-          src/wallet/spendAttempt.test.ts
-          src/wallet/spendGuard.test.ts
-          src/wallet/actionReview.test.ts
-          src/wallet/sendPayment.test.ts
-          src/wallet/utxoHealFromHistory.test.ts
-
-      - name: Script tests
-        run: >-
-          node --test
-          scripts/desktop-renderer.test.mjs
-          scripts/audit-license-evidence.test.mjs
-          scripts/generate-sbom-notices.test.mjs
-
-      - name: Full hermetic test suite
-        env:
-          NODE_OPTIONS: --max-old-space-size=4096
-        run: npm run test:ci
-
   native-shell:
     runs-on: ubuntu-latest
     steps:
@@ -54,19 +14,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: npm
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install
-        run: npm ci
-
       - name: Install native build deps
         run: bash scripts/ci-linux-native-deps.sh
-
-      - name: Renderer build
-        run: npm run build:renderer
 
       - name: Rust workspace test + build
         working-directory: native-desktop
@@ -75,15 +28,17 @@ jobs:
         run: |
           cargo test --workspace
           cargo build -p handcash-app --no-default-features --features aeon --bin handcash-aeon
-          cargo build -p handcash-shell --bin handcash-sidecar
+          cargo build -p handcash-webview --bin handcash-webview
 
-      - name: Desktop renderer & Rust build script tests
-        run: node --test scripts/desktop-renderer.test.mjs
+      - name: Packaging & SBOM script tests
+        run: >-
+          node --test
+          scripts/desktop-renderer.test.mjs
+          scripts/generate-sbom-notices.test.mjs
 
       - name: Package Linux zip (smoke)
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/native-desktop/target
-          HANDCASH_SKIP_RENDERER: '1'
         run: npm run package:linux
 
       - name: Upload Linux zip artifact
@@ -92,32 +47,3 @@ jobs:
           name: handcash-linux-zip
           path: release/HandCash-*-linux.zip
           if-no-files-found: error
-
-  mobile:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            mobile/package-lock.json
-
-      - name: Install root deps
-        run: npm ci
-
-      - name: Install Mobile deps
-        working-directory: mobile
-        run: npm ci
-
-      - name: Run Mobile tests
-        working-directory: mobile
-        run: npm test
-
-      - name: Build Mobile bundle
-        working-directory: mobile
-        run: npm run build

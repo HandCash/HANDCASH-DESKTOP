@@ -952,6 +952,13 @@ export function isAtomicBeefInBackoff(txid: string, now = Date.now()): boolean {
  * stub also blocks mergeInputsIntoBeef hydration (`findTxid != null` → skip),
  * which surfaces as "merged Beef failed validation."
  */
+function hasMatchingBump(beef: Beef, btx: Beef['txs'][number]): boolean {
+  const idx = btx.bumpIndex
+  if (idx == null || idx < 0 || idx >= beef.bumps.length) return false
+  const leaves = beef.bumps[idx]?.path[0] ?? []
+  return leaves.some((leaf) => leaf.hash === btx.txid)
+}
+
 export function incompleteProofTxids(beef: Beef): string[] {
   const need = new Set<string>()
   for (const btx of beef.txs) {
@@ -960,6 +967,8 @@ export function incompleteProofTxids(beef: Beef): string[] {
       need.add(id)
       continue
     }
+    // Proven transactions terminate SPV traversal; never chase mined grandparents.
+    if (hasMatchingBump(beef, btx)) continue
     for (const parent of btx.inputTxids ?? []) {
       const pid = keyOf(parent)
       if (!pid) continue
@@ -1093,10 +1102,42 @@ export async function mergeLocalUnconfirmedAncestry(
     if (!work.txs?.length) return atomic
     const subject = work.atomicTxid
     work.atomicTxid = undefined
+    const upgradedChecked = new Set<string>()
     for (let pass = 0; pass < 16; pass += 1) {
-      const need = incompleteProofTxids(work)
-      if (need.length === 0) break
       let added = false
+      // First upgrade any unproven ancestor already in `work` that is now proven
+      // locally so `toBinaryAtomic(subject)` prunes its mined subtree.
+      if (subject) {
+        const subjNode = work.findTxid(subject)
+        if (subjNode) {
+          const visited = new Set<string>([keyOf(subject)])
+          const stack = [...(subjNode.inputTxids ?? []).map(keyOf)]
+          while (stack.length > 0) {
+            const ancId = stack.pop()!
+            if (!ancId || visited.has(ancId)) continue
+            visited.add(ancId)
+            const node = work.findTxid(ancId)
+            if (!node || node.isTxidOnly || !node.tx || hasMatchingBump(work, node)) continue
+            if (!upgradedChecked.has(ancId)) {
+              upgradedChecked.add(ancId)
+              const local = await getLocalBeefForTxid(wallet, ancId)
+              const localNode = local?.findTxid(ancId)
+              if (local && localNode && hasMatchingBump(local, localNode)) {
+                work.mergeBeef(local.toBinaryAtomic(ancId))
+                work.atomicTxid = undefined
+                added = true
+                continue
+              }
+            }
+            for (const p of node.inputTxids ?? []) {
+              const pid = keyOf(p)
+              if (pid && !visited.has(pid)) stack.push(pid)
+            }
+          }
+        }
+      }
+      const need = incompleteProofTxids(work)
+      if (need.length === 0 && !added) break
       for (const txid of need) {
         const local = await getLocalBeefForTxid(wallet, txid)
         const node = local?.findTxid(txid)

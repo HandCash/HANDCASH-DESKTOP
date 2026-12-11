@@ -1,4 +1,5 @@
 import { signedIdentityFetch } from './identityRequestAuth'
+import { isNetworkDisabled } from './networkPrefs'
 import { getActiveWallet } from './session'
 
 /**
@@ -320,6 +321,9 @@ export async function uploadBrc39Backup(
   spendableSats: number
   actionCount: number
 }> {
+  if (isNetworkDisabled()) {
+    throw new Error('Network access is disabled in wallet settings.')
+  }
   if (!opts.passwordAlreadyVerified) await revealRootKeyHex(password)
   const active = getActiveWallet()
   if (!active) throw new Error('Unlock the wallet first')
@@ -445,6 +449,7 @@ export async function fetchRemoteBrc39Meta(): Promise<{
   actionCount: number | null
   etag?: string | null
 } | null> {
+  if (isNetworkDisabled()) return null
   const active = getActiveWallet()
   if (!active) return null
   const prefs = getHistoryBackupPrefs()
@@ -482,6 +487,7 @@ export async function fetchRemoteBrc39Bytes(): Promise<{
   bytes: Uint8Array
   exportedAt: number | null
 } | null> {
+  if (isNetworkDisabled()) return null
   const active = getActiveWallet()
   if (!active) return null
   let url: string
@@ -526,6 +532,9 @@ async function downloadAndRestoreBrc39BackupExclusive(
   password?: string | null,
   progress?: HistoryRestoreProgress,
 ): Promise<HistoryImportResult> {
+  if (isNetworkDisabled()) {
+    throw new Error('Network access is disabled in wallet settings.')
+  }
   const active = getActiveWallet()
   if (!active) throw new Error('Unlock the wallet first')
 

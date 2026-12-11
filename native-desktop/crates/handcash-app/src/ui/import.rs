@@ -286,6 +286,7 @@ pub struct ImportBrowserItem {
 pub fn ImportItemBrowser(
     source_label: String,
     items: Vec<ImportBrowserItem>,
+    #[props(default)] on_import_items: Option<EventHandler<Vec<String>>>,
     on_back: EventHandler<()>,
 ) -> Element {
     let browser_chart = use_aeon_machine_with::<ImportItemBrowserMachine>(ImportItemBrowserInput {
@@ -303,6 +304,8 @@ pub fn ImportItemBrowser(
                 || it.outpoint.to_ascii_lowercase().contains(&q)
         })
         .collect();
+    let import_outpoints: Vec<String> = filtered.iter().map(|it| it.outpoint.clone()).collect();
+    let import_disabled = import_outpoints.is_empty() || on_import_items.is_none();
     rsx! {
         div {
             class: "nav-child-panel import-item-browser",
@@ -342,6 +345,12 @@ pub fn ImportItemBrowser(
                 button::Root {
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary",
+                    disabled: import_disabled,
+                    onclick: move |_| {
+                        if let Some(cb) = on_import_items {
+                            cb.call(import_outpoints.clone());
+                        }
+                    },
                     button::Label { "Import selected" }
                 }
                 button::Root {
@@ -715,10 +724,55 @@ pub fn ImportPanel() -> Element {
         let items = stored.as_ref().map(|s| s.browser_items()).unwrap_or_default();
         let sweep_txid = stored.as_ref().and_then(|s| s.last_sweep_txid.clone());
         if sub == LegacyImportSourceState::Browsing {
+            let sid_items = source_id.clone();
+            let svc_items = services.clone();
+            let dest_items = active_dest_addr.clone();
             return rsx! {
                 ImportItemBrowser {
                     source_label: src.label,
                     items,
+                    on_import_items: Some(EventHandler::new(move |outpoints: Vec<String>| {
+                        let (Some(svc), Some(dest)) = (svc_items.clone(), dest_items.clone()) else {
+                            import_chart.send(LegacyImportEvent::Fail {
+                                error: "Unlock your wallet before sweeping 1-sat items.".into(),
+                                address_walk_available: false,
+                            });
+                            return;
+                        };
+                        let Some(summary) = svc.current_session_summary() else {
+                            import_chart.send(LegacyImportEvent::Fail {
+                                error: "Unlock your wallet before sweeping 1-sat items.".into(),
+                                address_walk_available: false,
+                            });
+                            return;
+                        };
+                        let scope = crate::legacy_import::AccountScope::from_summary(&summary);
+                        let sid = sid_items.clone();
+                        import_chart.send(LegacyImportEvent::Review);
+                        import_chart.send(LegacyImportEvent::Confirm);
+                        spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                let sel = if outpoints.is_empty() { None } else { Some(outpoints.as_slice()) };
+                                crate::legacy_import::sweep_source_items(&svc, &scope, &sid, sel, &dest)
+                            })
+                            .await;
+                            match res {
+                                Ok(Ok(_txid)) => {
+                                    let next = *sources_rev.read() + 1;
+                                    sources_rev.set(next);
+                                    import_chart.send(LegacyImportEvent::Swept);
+                                }
+                                Ok(Err(error)) => import_chart.send(LegacyImportEvent::Fail {
+                                    error,
+                                    address_walk_available: false,
+                                }),
+                                Err(e) => import_chart.send(LegacyImportEvent::Fail {
+                                    error: format!("Item sweep task failed: {e}"),
+                                    address_walk_available: false,
+                                }),
+                            }
+                        });
+                    })),
                     on_back: move |_| import_chart.send(LegacyImportEvent::Back),
                 }
             };

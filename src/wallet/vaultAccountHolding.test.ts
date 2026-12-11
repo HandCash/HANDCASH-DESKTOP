@@ -20,6 +20,7 @@ import {
   installApproverAccounts,
   markVaultTakeover,
   prepareAddedDevice,
+  probeNewVaultAccounts,
   releaseVaultAccount,
   takeVaultAccount,
   type HolderIo,
@@ -32,6 +33,7 @@ import {
   readVaultAccounts,
   resolveActiveRootKeyHex,
   setActiveVaultAccountIndex,
+  subscribeVaultAccounts,
   writeVaultAccounts,
 } from './vaultAccounts'
 import { brc157VaultMaster } from './vaultMaster'
@@ -319,6 +321,40 @@ describe('one install per account across devices', () => {
 
     on('A')
     expect((await checkVaultAccountHoldings(MASTER, { io: h.io('A') })).displaced).toEqual([])
+    // Device A also discovers the account Device B spun up (index 2) without having to click '+'.
+    expect(readVaultAccounts(MASTER_IK).accounts.map((a) => [a.index, a.holding?.kind])).toEqual([
+      [0, 'here'],
+      [1, 'here'],
+      [2, 'elsewhere'],
+    ])
+  })
+
+  it('discovers accounts spun up on another device immediately without hitting +', async () => {
+    const h = host()
+    initCreatedVaultAccounts(MASTER)
+    await checkVaultAccountHoldings(MASTER, { io: h.io('A') })
+
+    on('B')
+    initCreatedVaultAccounts(MASTER)
+    await claimVaultAccount({ master: MASTER, io: h.io('B'), probe: probeOf(h) })
+    expect(h.holderOf(1)).toMatchObject({ deviceId: 'B', state: 'held' })
+
+    on('A')
+    let notified = 0
+    const unsub = subscribeVaultAccounts(() => {
+      notified++
+    })
+    try {
+      const found = await probeNewVaultAccounts(MASTER, { io: h.io('A') })
+      expect(found).toEqual([1])
+      expect(notified).toBeGreaterThan(0)
+      expect(readVaultAccounts(MASTER_IK).accounts.map((a) => [a.index, a.holding])).toEqual([
+        [0, { kind: 'here', seq: 1 }],
+        [1, { kind: 'elsewhere', seq: 1, deviceId: 'B' }],
+      ])
+    } finally {
+      unsub()
+    }
   })
 
   it('a restore that keeps the other device stops when discovery cannot finish', async () => {

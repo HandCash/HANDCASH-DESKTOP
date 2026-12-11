@@ -62,17 +62,10 @@ if (process.platform === 'darwin' && !process.env.HANDCASH_ALLOW_CROSS) {
   )
 }
 
-const useWebview =
-  process.argv.includes('--webview') || process.env.HANDCASH_USE_WEBVIEW === '1'
 const useDesktopWebview =
   process.argv.includes('--desktop') || process.env.HANDCASH_USE_DESKTOP === '1'
 const useAeonNative = !useDesktopWebview
-const useDioxusNative = !useWebview
-
-if (!useDioxusNative && process.env.HANDCASH_SKIP_RENDERER !== '1') {
-  console.log('==> build:renderer')
-  run('npm', ['run', 'build:renderer'])
-}
+const useDioxusNative = true
 
 // Keep artifacts in-tree (Cursor sandboxes otherwise redirect CARGO_TARGET_DIR).
 const cargoTargetDir = path.join(crate, 'target')
@@ -140,8 +133,8 @@ if (useDioxusNative) {
 }
 
 if (target === 'linux') {
-  const iconPng = path.join(root, 'public/brand/handcash-logo-black-green.png')
-  const iconSvg = path.join(root, 'public/brand/handcash-logo-black-green.svg')
+  const iconPng = path.join(root, 'native-desktop/crates/handcash-app/assets/brand/handcash-logo-black-green.png')
+  const iconSvg = path.join(root, 'native-desktop/crates/handcash-app/assets/brand/handcash-logo-black-green.svg')
   if (fs.existsSync(iconPng)) copyFile(iconPng, path.join(outDir, 'handcash.png'))
   if (fs.existsSync(iconSvg)) copyFile(iconSvg, path.join(outDir, 'handcash.svg'))
 }

@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 const VAULT_KEY: &str = "handcash.brc100.vault.v1";
+pub const OPEN_UNLOCK_SECRET_KEY: &str = "handcash.brc100.vault.openSecret.v1";
 const VAULT_BACKUP_KEY: &str = "handcash.brc100.vault.backup.v1";
 const VAULT_HISTORY_PREFIX: &str = "handcash.brc100.vault.history.";
 const MAX_VAULT_HISTORY: usize = 10;
@@ -124,8 +125,10 @@ impl DurableStore {
             }
             return self.remove(key);
         }
+        let mut existing_vault_was_sealed = false;
         if key == VAULT_KEY {
             if let Some(existing_raw) = self.read_file(key) {
+                existing_vault_was_sealed = seal::is_sealed(&existing_raw);
                 match self.get(key) {
                     Some(previous) => {
                         if previous != value {
@@ -136,7 +139,7 @@ impl DurableStore {
                             ) {
                                 return false;
                             }
-                            if !self.archive_vault(&previous) {
+                            if !self.archive_vault(&previous, existing_vault_was_sealed) {
                                 return false;
                             }
                         }
@@ -148,7 +151,7 @@ impl DurableStore {
                             eprintln!("[DurableStore] refused to overwrite unreadable existing vault");
                             return false;
                         }
-                        if !self.archive_vault(&existing_raw) {
+                        if !self.archive_vault(&existing_raw, existing_vault_was_sealed) {
                             return false;
                         }
                     }
@@ -163,7 +166,16 @@ impl DurableStore {
                 }
             }
         }
-        let to_store = self.seal_if_vault(key, value);
+        // Fail closed for openSecret.v1 (never persist passwordless unlock secret unsealed)
+        // and never downgrade an already-sealed vault to plaintext on keyring errors.
+        let require_sealed = key == OPEN_UNLOCK_SECRET_KEY || existing_vault_was_sealed;
+        let to_store = match self.seal_if_vault(key, value, require_sealed) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("[DurableStore] refused unsealed write for {key}: {err}");
+                return false;
+            }
+        };
         let ok = self.put(key, &to_store, Some(value));
         if ok && key == VAULT_KEY {
             if let Ok(mut e) = self.vault_open_error.lock() {
@@ -226,24 +238,33 @@ impl DurableStore {
         n
     }
 
-    fn seal_if_vault(&self, key: &str, value: &str) -> String {
+    fn seal_if_vault(
+        &self,
+        key: &str,
+        value: &str,
+        require_sealed: bool,
+    ) -> Result<String, String> {
         if !key.starts_with(VAULT_PREFIX) || seal::is_sealed(value) {
-            return value.to_string();
+            return Ok(value.to_string());
         }
         if !seal::is_available() {
-            return value.to_string();
+            if require_sealed {
+                return Err("OS credential store unavailable; refusing plaintext write.".into());
+            }
+            return Ok(value.to_string());
         }
-        match seal::seal(value) {
-            Ok(sealed) => match seal::unseal(&sealed) {
-                Ok(plain) if plain == value => sealed,
-                _ => value.to_string(),
-            },
-            Err(_) => value.to_string(),
+        let sealed = seal::seal(value)?;
+        match seal::unseal(&sealed) {
+            Ok(plain) if plain == value => Ok(sealed),
+            Ok(_) => Err("OS credential store seal verification mismatch.".into()),
+            Err(e) => Err(format!("OS credential store seal verification failed: {e}")),
         }
     }
 
-    fn archive_vault(&self, previous: &str) -> bool {
-        let sealed = self.seal_if_vault(VAULT_BACKUP_KEY, previous);
+    fn archive_vault(&self, previous: &str, require_sealed: bool) -> bool {
+        let Ok(sealed) = self.seal_if_vault(VAULT_BACKUP_KEY, previous, require_sealed) else {
+            return false;
+        };
         if !self.put(VAULT_BACKUP_KEY, &sealed, Some(previous)) {
             return false;
         }
@@ -252,7 +273,9 @@ impl DurableStore {
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let history_key = format!("{VAULT_HISTORY_PREFIX}{stamp}");
-        let history_sealed = self.seal_if_vault(&history_key, previous);
+        let Ok(history_sealed) = self.seal_if_vault(&history_key, previous, require_sealed) else {
+            return false;
+        };
         if !self.put(&history_key, &history_sealed, Some(previous)) {
             return false;
         }
@@ -269,6 +292,24 @@ impl DurableStore {
         true
     }
 
+    fn has_legacy_unsealed_vault(&self) -> bool {
+        if self
+            .read_file(VAULT_SEAL_STATUS_KEY)
+            .as_deref()
+            .map(str::trim)
+            == Some("sealed")
+        {
+            return false;
+        }
+        let Some(vault_raw) = self.read_file(VAULT_KEY) else {
+            return false;
+        };
+        if seal::is_sealed(&vault_raw) || vault_raw.starts_with("sealed:") {
+            return false;
+        }
+        serde_json::from_str::<Value>(&vault_raw).is_ok()
+    }
+
     fn open_if_vault(&self, key: &str, raw: &str) -> Result<String, String> {
         if seal::is_sealed(raw) {
             let plain = seal::unseal(raw)?;
@@ -278,6 +319,18 @@ impl DurableStore {
             Ok(plain)
         } else if key.starts_with(VAULT_PREFIX) && raw.starts_with("sealed:") {
             Err("Wallet vault is sealed with an incompatible format (legacy Electron safeStorage) and cannot be opened here. Your existing vault file has been preserved.".into())
+        } else if key == OPEN_UNLOCK_SECRET_KEY {
+            // Existing pre-P0-1 unsealed passwordless wallets (e.g. Linux installs created
+            // without an OS keyring backend) store both vault.v1 and openSecret.v1 unsealed.
+            // Allow reading that existing open secret so auto-unlock keeps working without
+            // modifying wallet-data files, while still failing closed on new unsealed writes
+            // and refusing any unsealed openSecret when no legacy unsealed vault exists or
+            // the vault itself is sealed.
+            if self.has_legacy_unsealed_vault() {
+                Ok(raw.to_string())
+            } else {
+                Err("Refusing unsealed device unlock secret on disk.".into())
+            }
         } else if key == VAULT_KEY && serde_json::from_str::<Value>(raw).is_err() {
             Err("Existing wallet vault data is unreadable. Refusing to overwrite keys.".into())
         } else {
@@ -699,5 +752,119 @@ mod tests {
         assert!(!store.set(VAULT_KEY, next, false));
         assert_eq!(store.get(VAULT_KEY).as_deref(), Some(legacy_no_ik));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_unlock_secret_fails_closed_when_keyring_unavailable() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-durable-p0-1-open-{stamp}"));
+        let store = DurableStore::open(dir.clone()).expect("open");
+
+        seal::with_test_override(seal::TestSealOverride::Unavailable, || {
+            assert!(!store.safe_storage_available());
+            assert!(
+                !store.set(OPEN_UNLOCK_SECRET_KEY, "super-secret-wrap", false),
+                "openSecret.v1 must fail closed when OS keyring is unavailable"
+            );
+            assert!(
+                !dir.join(OPEN_UNLOCK_SECRET_KEY).exists(),
+                "no plaintext openSecret.v1 file may be written on disk"
+            );
+            assert_eq!(store.get(OPEN_UNLOCK_SECRET_KEY), None);
+        });
+
+        // Even if a tampered/legacy plaintext openSecret.v1 exists on disk, get() must refuse it.
+        fs::write(dir.join(OPEN_UNLOCK_SECRET_KEY), "plaintext-secret").unwrap();
+        seal::with_test_override(seal::TestSealOverride::Key([0x42; 32]), || {
+            assert_eq!(store.get(OPEN_UNLOCK_SECRET_KEY), None);
+            assert!(store.set(OPEN_UNLOCK_SECRET_KEY, "sealed-wrap", false));
+            let raw = fs::read_to_string(dir.join(OPEN_UNLOCK_SECRET_KEY)).unwrap();
+            assert!(seal::is_sealed(&raw), "openSecret.v1 must be sealed on disk: {raw}");
+            assert_eq!(store.get(OPEN_UNLOCK_SECRET_KEY).as_deref(), Some("sealed-wrap"));
+        });
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sealed_vault_cannot_be_silently_downgraded_to_plaintext() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-durable-p0-1-vault-{stamp}"));
+        let store = DurableStore::open(dir.clone()).expect("open");
+        let v1 = r#"{"identityKey":"03aaa","ciphertext":"one"}"#;
+        let v2 = r#"{"identityKey":"03aaa","ciphertext":"two"}"#;
+
+        seal::with_test_override(seal::TestSealOverride::Key([0x55; 32]), || {
+            assert!(store.set(VAULT_KEY, v1, false));
+            let raw = fs::read_to_string(dir.join(VAULT_KEY)).unwrap();
+            assert!(seal::is_sealed(&raw), "initial vault write must be sealed");
+            assert_eq!(store.get(VAULT_SEAL_STATUS_KEY).as_deref(), Some("sealed"));
+        });
+        let sealed_before = fs::read_to_string(dir.join(VAULT_KEY)).unwrap();
+
+        // Simulate transient keyring outage: update must fail closed and leave sealed vault untouched.
+        seal::with_test_override(seal::TestSealOverride::Unavailable, || {
+            assert!(
+                !store.set(VAULT_KEY, v2, false),
+                "updating an existing sealed vault must fail closed when keyring is unavailable"
+            );
+            assert!(
+                !store.set(VAULT_KEY, v2, true),
+                "even recovery replace must not downgrade a sealed vault to plaintext"
+            );
+            let raw_after = fs::read_to_string(dir.join(VAULT_KEY)).unwrap();
+            assert_eq!(raw_after, sealed_before, "sealed vault bytes must remain untouched");
+        });
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_unsealed_open_unlock_secret_reads_alongside_unsealed_vault_only() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-durable-legacy-open-{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        let vault_json = r#"{"version":3,"identityKey":"03aaa","ciphertext":"one"}"#;
+        fs::write(dir.join(VAULT_KEY), vault_json).unwrap();
+        fs::write(dir.join(VAULT_SEAL_STATUS_KEY), "unsealed").unwrap();
+        fs::write(dir.join(OPEN_UNLOCK_SECRET_KEY), "Hc1LegacyWrapSecret1234567890").unwrap();
+
+        let store = DurableStore::open(dir.clone()).expect("open");
+        seal::with_test_override(seal::TestSealOverride::Unavailable, || {
+            // Existing legacy unsealed passwordless wallet must remain readable without mutating disk.
+            assert_eq!(
+                store.get(OPEN_UNLOCK_SECRET_KEY).as_deref(),
+                Some("Hc1LegacyWrapSecret1234567890")
+            );
+            assert_eq!(
+                fs::read_to_string(dir.join(OPEN_UNLOCK_SECRET_KEY)).unwrap(),
+                "Hc1LegacyWrapSecret1234567890"
+            );
+            // New unsealed writes must still fail closed when OS keyring is unavailable.
+            assert!(!store.set(OPEN_UNLOCK_SECRET_KEY, "new-plaintext-wrap", false));
+        });
+        let _ = fs::remove_dir_all(&dir);
+
+        // If the vault itself is sealed (or vaultSealStatus == "sealed"), an unsealed
+        // openSecret.v1 on disk must still be refused.
+        let dir_sealed = std::env::temp_dir().join(format!("hc-durable-sealed-open-{stamp}"));
+        let store_sealed = DurableStore::open(dir_sealed.clone()).expect("open");
+        seal::with_test_override(seal::TestSealOverride::Key([0x77; 32]), || {
+            assert!(store_sealed.set(VAULT_KEY, vault_json, false));
+            fs::write(dir_sealed.join(OPEN_UNLOCK_SECRET_KEY), "tampered-plaintext").unwrap();
+            assert_eq!(
+                store_sealed.get(OPEN_UNLOCK_SECRET_KEY),
+                None,
+                "unsealed openSecret.v1 alongside a sealed vault must be refused"
+            );
+        });
+        let _ = fs::remove_dir_all(&dir_sealed);
     }
 }

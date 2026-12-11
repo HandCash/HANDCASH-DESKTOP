@@ -384,7 +384,13 @@ pub fn ConnectedAppsPanel(
                                                 div { "data-aeon-part": "panel",
                                                     {icon_el_panel}
                                                     div { "data-aeon-part": "body",
-                                                        span { "data-aeon-part": "label", "{tlabel}" }
+                                                        span { "data-aeon-part": "label",
+                                                            crate::ui::primitives::TextOverflowCarousel {
+                                                                label: tlabel.clone(),
+                                                                class: "app-launcher-label-text".to_string(),
+                                                                max_fit_chars: 14,
+                                                            }
+                                                        }
                                                         div { "data-aeon-part": "actions",
                                                             if let Some(orig) = peer_origin {
                                                                 button::Root {
@@ -410,7 +416,12 @@ pub fn ConnectedAppsPanel(
                                                                             nav_child.set(Some(NavChild::ChartApp(cid.clone())));
                                                                         }
                                                                         LauncherTileKind::PeerApp(app) => {
-                                                                            let _ = open_external_url(&app.origin);
+                                                                            let name = app_title(app);
+                                                                            nav_child.set(Some(NavChild::AppLaunch {
+                                                                                origin: app.origin.clone(),
+                                                                                name,
+                                                                                url: app.origin.clone(),
+                                                                            }));
                                                                         }
                                                                     }
                                                                 },
@@ -447,6 +458,9 @@ pub fn ConnectedAppsPanel(
                                 let orig_manage = app.origin.clone();
                                 let orig_open = app.origin.clone();
                                 let title = app_title(app);
+                                let title_open = title.clone();
+                                let spent_24h = services.get_origin_spent_sats_since(&app.origin, now_ms().saturating_sub(86_400_000));
+                                let spent_24h_label = format!("{spent_24h} sats");
                                 rsx! {
                                     li { key: "{app.origin}", class: "connected-app-row", "data-ready": "",
                                         div { class: "connected-app-row-live",
@@ -464,7 +478,7 @@ pub fn ConnectedAppsPanel(
                                             }
                                             div { class: "connected-app-stats",
                                                 span { class: "connected-app-usd",
-                                                    span { class: "connected-app-usd-primary", "0 sats" }
+                                                    span { class: "connected-app-usd-primary", "{spent_24h_label}" }
                                                     span { class: "connected-app-usd-label", "spent 24h" }
                                                 }
                                                 div {
@@ -483,7 +497,11 @@ pub fn ConnectedAppsPanel(
                                                     variant: button::ButtonVariant::Ghost,
                                                     class: "btn btn-ghost btn-icon connected-app-icon-action",
                                                     onclick: move |_| {
-                                                        let _ = open_external_url(&orig_open);
+                                                        nav_child.set(Some(NavChild::AppLaunch {
+                                                            origin: orig_open.clone(),
+                                                            name: title_open.clone(),
+                                                            url: orig_open.clone(),
+                                                        }));
                                                     },
                                                     LaunchIcon { size: 17 }
                                                 }
@@ -615,8 +633,8 @@ pub fn AppDetailsPanel(
 
     let title = app_title(&app);
     let incoming_allowed = app.accept_incoming_funds.unwrap_or(false);
-    let incoming_origin = app.origin.clone();
-    let svc_incoming = Arc::clone(&services);
+    let _incoming_origin = app.origin.clone();
+    let _svc_incoming = Arc::clone(&services);
     let launch_label = format!("Launch {title}");
     let launch_origin = app.origin.clone();
     let revoke_origin = app.origin.clone();
@@ -637,49 +655,70 @@ pub fn AppDetailsPanel(
                         GrantExpiryLine { expires_at: app.expires_at }
                     }
                 }
-                dl { class: "app-activity-stats", aria_label: "Activity",
-                    div {
-                        dt { "Spent 24h" }
-                        dd { "—" }
-                    }
-                    div {
-                        dt { "Earned 24h" }
-                        dd { "—" }
+                {
+                    let spent_24h = services.get_origin_spent_sats_since(&app.origin, now_ms().saturating_sub(86_400_000));
+                    let spent_label = if spent_24h > 0 { format!("{spent_24h} sats") } else { "—".to_string() };
+                    rsx! {
+                        dl { class: "app-activity-stats", aria_label: "Activity",
+                            div {
+                                dt { "Spent 24h" }
+                                dd { "{spent_label}" }
+                            }
+                            div {
+                                dt { "Earned 24h" }
+                                dd { "—" }
+                            }
+                        }
                     }
                 }
             }
 
             div { class: "app-details-section",
                 p { class: "scope-list-label", "Permissions" }
-                div { class: "permission-chips", aria_label: "Permissions",
-                    button {
-                        r#type: "button",
-                        class: "permission-chip",
-                        title: "Use connected, non-spending wallet APIs. Spending, signatures, encryption, identity proofs, and protected inventory require separate approval.",
-                        ScopeIcon { scope_id: "view".to_string(), size: 13 }
-                        "View only, no spending"
-                    }
-                    if incoming_allowed {
-                        button {
-                            r#type: "button",
-                            class: "permission-chip",
-                            title: "Receive funds sent to this wallet without prompting each time.",
-                            onclick: move |_| {
-                                match svc_incoming.set_connected_app_accept_incoming(&incoming_origin, false) {
-                                    Ok(()) => toast.set(Some(ToastNotice {
-                                        title: "Receive approval required".into(),
-                                        body: None,
-                                        tone: "success",
+                {
+                    let perm_orig_id = app.origin.clone();
+                    let perm_orig_rec = app.origin.clone();
+                    let perm_orig_ap = app.origin.clone();
+                    let auto_pay_on = services.get_auto_pay_settings(&app.origin).is_some_and(|a| a.enabled);
+                    rsx! {
+                        div { class: "permission-chips", aria_label: "Permissions",
+                            button {
+                                r#type: "button",
+                                class: "permission-chip",
+                                title: "Use connected, non-spending wallet APIs. Spending, signatures, encryption, identity proofs, and protected inventory require separate approval.",
+                                onclick: move |_| nav_child.set(Some(NavChild::Permission {
+                                    origin: perm_orig_id.clone(),
+                                    scope_id: "identity".into(),
+                                })),
+                                ScopeIcon { scope_id: "view".to_string(), size: 13 }
+                                "View only, no spending"
+                            }
+                            if incoming_allowed {
+                                button {
+                                    r#type: "button",
+                                    class: "permission-chip",
+                                    title: "Receive funds sent to this wallet without prompting each time.",
+                                    onclick: move |_| nav_child.set(Some(NavChild::Permission {
+                                        origin: perm_orig_rec.clone(),
+                                        scope_id: "receive".into(),
                                     })),
-                                    Err(e) => toast.set(Some(ToastNotice {
-                                        title: "Update failed".into(),
-                                        body: Some(e),
-                                        tone: "error",
-                                    })),
+                                    ScopeIcon { scope_id: "receive".to_string(), size: 13 }
+                                    "Receive automatically"
                                 }
-                            },
-                            ScopeIcon { scope_id: "receive".to_string(), size: 13 }
-                            "Receive automatically"
+                            }
+                            if auto_pay_on {
+                                button {
+                                    r#type: "button",
+                                    class: "permission-chip",
+                                    title: "Manage auto-pay budget for this app.",
+                                    onclick: move |_| nav_child.set(Some(NavChild::Permission {
+                                        origin: perm_orig_ap.clone(),
+                                        scope_id: "auto-pay".into(),
+                                    })),
+                                    ScopeIcon { scope_id: "auto-pay".to_string(), size: 13 }
+                                    "Auto-pay enabled"
+                                }
+                            }
                         }
                     }
                 }
@@ -699,13 +738,11 @@ pub fn AppDetailsPanel(
                         aria_label: launch_label.clone(),
                         title: launch_label,
                         onclick: move |_| {
-                            if let Err(e) = open_external_url(&launch_origin) {
-                                toast.set(Some(ToastNotice {
-                                    title: "Couldn’t open app".into(),
-                                    body: Some(e),
-                                    tone: "error",
-                                }));
-                            }
+                            nav_child.set(Some(NavChild::AppLaunch {
+                                origin: launch_origin.clone(),
+                                name: title.clone(),
+                                url: launch_origin.clone(),
+                            }));
                         },
                         LaunchIcon { size: 17 }
                     }

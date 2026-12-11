@@ -35,7 +35,7 @@ handcash-shell = { path = "." }
 # Aeon UI & Dioxus
 aeon-core = "0.4.3"
 aeon-dioxus = "0.5.4"
-aeon-native = { version = "0.2.4", features = ["dioxus"] }
+aeon-native = { version = "0.2.5", features = ["dioxus"] }
 aeon-primitives = "0.4.3"
 aeon-ui = "0.5.4"
 dioxus = { version = "0.7.10", default-features = false, features = ["macro", "html", "signals", "hooks", "launch"] }
@@ -156,6 +156,3 @@ opt-level = "z"
 lto = "thin"
 codegen-units = 1
 strip = true
-
-[patch.crates-io]
-aeon-native = { git = "https://github.com/genericcpu/aeon-ui", rev = "f83f3e2af00ebb31e390c8e3357f0b005affc2df" }

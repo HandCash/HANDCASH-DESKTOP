@@ -3,11 +3,18 @@
 
 #[cfg(test)]
 mod aeon_adherence;
+#[cfg(test)]
+mod beta_p0_tests;
+pub mod arc_usd;
 pub mod bnt_native;
 pub mod brc100_native;
+pub mod coin_market;
+pub mod coin_tx;
+pub mod coin_wallet;
 pub mod css_scope;
 pub mod dev_keys;
 pub mod device_peer;
+pub mod direct_offer_native;
 pub mod embedded_webview;
 pub mod handle_market_native;
 pub mod health;
@@ -21,6 +28,7 @@ pub mod native_media_auth;
 #[cfg(feature = "aeon")]
 pub mod native_ui;
 pub mod swap_service;
+pub mod swap_settle;
 pub mod native_services;
 pub mod p2p_chat_calls;
 #[cfg(test)]
@@ -35,6 +43,8 @@ pub mod state;
 pub mod support;
 pub mod theme;
 pub mod ui;
+#[cfg(feature = "aeon")]
+pub mod ux_simulator;
 
 pub use startup::{HandCashBootstrapApp, StartupHandle, StartupPhase};
 pub use state::{AppServices, SessionSummary, WalletSnapshot, APP_VERSION};
@@ -404,7 +414,9 @@ mod tests {
         let btc = svc.derive_account_coin_address(MarketCoin::Btc).unwrap();
         let doge = svc.derive_account_coin_address(MarketCoin::Doge).unwrap();
         let usdc = svc.derive_account_coin_address(MarketCoin::ArcUsd).unwrap();
-        assert_eq!(bsv, summary.address);
+        // BSV uses privacy-preserving rotating receive addresses ([2, "bsv receive address"]), never root address.
+        assert!(bsv.starts_with('1') && bsv != summary.address);
+        assert_eq!(bsv, crate::coin_wallet::current_bsv_receive_address(&svc).unwrap().0);
         assert!(ltc.starts_with("ltc1q"));
         assert!(bch.starts_with("bitcoincash:q"));
         assert!(btc.starts_with("bc1q"));

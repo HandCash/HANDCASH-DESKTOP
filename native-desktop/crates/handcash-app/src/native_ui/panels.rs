@@ -1,0 +1,1831 @@
+// Copyright HandCash. Licensed under the Apache License, Version 2.0.
+//! Pure `aeon-native` (`AeonTree`) deep panels:
+//! - Swaps (`Swap`, `SwapOffers`, `SwapDetail`)
+//! - Collectables multi-select / send / burn + BNT holdings shelf & composer
+//! - P2P Messages (`Messages`)
+//! - Legacy Import (`SettingSubpage::Import`)
+//! - Devices (`SettingSubpage::DeviceHandoff`)
+//! - Settings subpages (all `SettingSubpage` variants)
+
+use crate::bnt_native::{list_bnt_assets, list_countersigned_assets};
+use crate::brc100_native::pending_permission_diagnostics;
+use crate::legacy_import::list_sources_for_active;
+use crate::machines::{MarketCoin, NavChild, SettingSubpage};
+use crate::native_ui::dashboard::DashboardViewModel;
+use crate::native_ui::{project_text_overflow, ActionRegistry, InputField, TreeAction};
+use crate::p2p_chat_calls::parse_chat_command;
+use crate::state::{format_bsv, AppServices, LabFeature, APP_VERSION};
+use crate::swap_service::{
+    decimal_to_units, fill_offer, parse_swap_asset, swap_fee, units_to_decimal, RankedSwapRoute,
+    SignedSwapOffer, MAKER_FUND_WITHIN_S, MAKER_LOCK_S, TAKER_LOCK_S,
+};
+use crate::swap_settle::{find_swap_view, list_recent_swap_views};
+use std::collections::HashMap;
+use crate::ui::import::ImportSourceKind;
+use aeon_native::{NodeId, TreeBuilder};
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone)]
+pub struct SwapDraft {
+    pub from: MarketCoin,
+    pub to: MarketCoin,
+    pub amount: String,
+    pub status: Option<String>,
+    pub quoting: bool,
+    pub ranked_routes: Vec<RankedSwapRoute>,
+    pub picked: usize,
+    pub reviewing: bool,
+    pub executing: bool,
+    pub no_route_draft: Option<handcash_machines::swap::SwapOfferDraft>,
+    pub publishing_offer: bool,
+    pub offers_loading: bool,
+    pub offers_error: Option<String>,
+    pub live_offers: Vec<SignedSwapOffer>,
+    pub offers_filled: HashMap<String, u128>,
+    pub reviewing_offer_nonce: Option<String>,
+    pub taking_offer: bool,
+    pub cancelling_offer: bool,
+}
+
+impl Default for SwapDraft {
+    fn default() -> Self {
+        Self {
+            from: MarketCoin::Bsv,
+            to: MarketCoin::Ltc,
+            amount: String::new(),
+            status: None,
+            quoting: false,
+            ranked_routes: Vec::new(),
+            picked: 0,
+            reviewing: false,
+            executing: false,
+            no_route_draft: None,
+            publishing_offer: false,
+            offers_loading: false,
+            offers_error: None,
+            live_offers: Vec::new(),
+            offers_filled: HashMap::new(),
+            reviewing_offer_nonce: None,
+            taking_offer: false,
+            cancelling_offer: false,
+        }
+    }
+}
+
+impl SwapDraft {
+    pub fn clear_quote(&mut self) {
+        self.quoting = false;
+        self.ranked_routes.clear();
+        self.picked = 0;
+        self.reviewing = false;
+        self.executing = false;
+        self.no_route_draft = None;
+        self.status = None;
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CollectablesState {
+    pub search: String,
+    pub select_mode: bool,
+    pub selected: BTreeSet<String>,
+    pub send_recipient: String,
+    pub send_status: Option<String>,
+    pub burn_confirm: String,
+    pub burn_status: Option<String>,
+    pub bnt_composing_id: Option<String>,
+    pub bnt_recipient: String,
+    pub bnt_amount: String,
+    pub bnt_status: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MessagesTab {
+    #[default]
+    Messages,
+    Files,
+    Payments,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MessagesState {
+    pub active_peer_id: Option<String>,
+    pub tab: MessagesTab,
+    pub draft: String,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LegacyImportState {
+    pub kind: ImportSourceKind,
+    pub primary: String,
+    pub secondary: String,
+    pub label: String,
+    pub status: Option<String>,
+}
+
+impl Default for LegacyImportState {
+    fn default() -> Self {
+        Self {
+            kind: ImportSourceKind::HandCash,
+            primary: String::new(),
+            secondary: String::new(),
+            label: String::new(),
+            status: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DevicesState {
+    pub pair_input: String,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SettingsSubState {
+    pub reveal_secret: bool,
+    pub reveal_password_draft: String,
+    pub reveal_error: Option<String>,
+    pub history_url_draft: String,
+    pub history_status: Option<String>,
+    pub recover_tx_input: String,
+    pub recover_status: Option<String>,
+    pub wipe_confirm_input: String,
+    pub wipe_status: Option<String>,
+}
+
+impl SettingsSubState {
+    pub fn clear_reveal(&mut self) {
+        self.reveal_secret = false;
+        self.reveal_password_draft.clear();
+        self.reveal_error = None;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BntHoldingSummary {
+    pub asset_id: String,
+    pub label: String,
+    pub kind: String,
+    pub mode: String,
+    pub balance: String,
+    pub policy: String,
+}
+
+pub fn read_bnt_holdings(vm: &DashboardViewModel<'_>) -> Vec<BntHoldingSummary> {
+    let _ = (list_bnt_assets, list_countersigned_assets);
+    vm.snap
+        .bnt_assets
+        .iter()
+        .map(|a| {
+            let label = a
+                .sym
+                .as_deref()
+                .or(a.name.as_deref())
+                .unwrap_or(a.asset_id.as_str())
+                .to_string();
+            let balance = if a.kind == "item" {
+                "1".to_string()
+            } else {
+                crate::ui::collectables_extra::format_token_amount_str(&a.balance, a.dec)
+            };
+            BntHoldingSummary {
+                asset_id: a.asset_id.clone(),
+                label,
+                kind: a.kind.clone(),
+                mode: a.mode.clone(),
+                balance,
+                policy: a.supply_policy.clone(),
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Collectables (multi-select, send, burn) + BNT Shelf
+// ---------------------------------------------------------------------------
+
+pub fn project_collectables_section(
+    builder: &mut TreeBuilder<'_>,
+    panel: NodeId,
+    vm: &DashboardViewModel<'_>,
+    actions: &mut ActionRegistry,
+) {
+    let st = vm.collectables;
+    let q = st.search.trim().to_ascii_lowercase();
+    let filtered: Vec<_> = vm
+        .snap
+        .items
+        .iter()
+        .filter(|it| q.is_empty() || it.name.to_ascii_lowercase().contains(&q))
+        .collect();
+
+    builder
+        .div(panel)
+        .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;")
+        .children(|b, head| {
+            b.h2(head)
+                .inline_style("margin:0;font-size:16px;")
+                .text(format!("Collectables ({})", vm.snap.items_total));
+            let sel_btn = b
+                .button(head)
+                .class("btn btn-ghost")
+                .clickable()
+                .text(if st.select_mode { "Done selecting" } else { "Select" })
+                .finish();
+            actions.on_click(sel_btn, TreeAction::ToggleCollectSelectMode);
+        });
+
+    let search_id = builder
+        .input(panel)
+        .class("field-input")
+        .inline_style("width:100%;min-width:0;max-width:100%;box-sizing:border-box;")
+        .attr("type", "text")
+        .attr("placeholder", "Search collectables…")
+        .attr("aria-label", "Search collectables")
+        .input_value(st.search.clone())
+        .listener("input")
+        .finish();
+    actions.on_input(search_id, InputField::CollectSearch);
+
+    if st.select_mode {
+        let count = st.selected.len();
+        builder
+            .div(panel)
+            .class("collect-bulk-bar")
+            .inline_style("display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:10px;")
+            .children(|b, bar| {
+                b.span(bar)
+                    .inline_style("font-size:13px;")
+                    .text(format!("{count} selected"));
+                if count > 0 {
+                    let send_id = b
+                        .button(bar)
+                        .class("btn btn-primary")
+                        .clickable()
+                        .text("Send selected")
+                        .finish();
+                    actions.on_click(send_id, TreeAction::OpenSendSelectedCollectables);
+                    let burn_id = b
+                        .button(bar)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text("Burn selected")
+                        .finish();
+                    actions.on_click(burn_id, TreeAction::OpenBurnSelectedCollectables);
+                    let clear_id = b
+                        .button(bar)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text("Clear")
+                        .finish();
+                    actions.on_click(clear_id, TreeAction::ClearCollectSelection);
+                }
+            });
+    }
+
+    if filtered.is_empty() {
+        builder
+            .p(panel)
+            .class("empty-state")
+            .inline_style("opacity:0.75;font-size:13px;")
+            .text(if vm.snap.items.is_empty() {
+                "No collectables yet."
+            } else {
+                "No collectables match that search."
+            });
+    } else {
+        builder
+            .div(panel)
+            .class("collection-grid collectables-grid")
+            .inline_style("display:grid;grid-template-columns:repeat(auto-fill, minmax(136px, 1fr));gap:10px;width:100%;min-width:0;box-sizing:border-box;")
+            .children(|b, list| {
+                for item in filtered.iter().take(40) {
+                    let op = item.outpoint.clone();
+                    let is_sel = st.selected.contains(&op);
+                    let badge = if item.authenticity_status == "brc150" {
+                        "proven"
+                    } else {
+                        "unproven"
+                    };
+                    let label = if st.select_mode {
+                        format!("{} {} ({badge})", if is_sel { "[x]" } else { "[ ]" }, item.name)
+                    } else {
+                        format!("{} ({badge})", item.name)
+                    };
+                    let row_id = b
+                        .button(list)
+                        .class(if is_sel { "btn btn-primary collectable-card" } else { "btn btn-ghost collectable-card" })
+                        .inline_style("width:100%;min-width:0;box-sizing:border-box;overflow:hidden;")
+                        .clickable()
+                        .children(|b, btn| {
+                            project_text_overflow(b, btn, "collection-grid-name", &label, 18);
+                        })
+                        .finish();
+                    if st.select_mode {
+                        actions.on_click(row_id, TreeAction::ToggleCollectItem(op));
+                    } else {
+                        actions.on_click(
+                            row_id,
+                            TreeAction::OpenChild(NavChild::CollectableDetails(op)),
+                        );
+                    }
+                }
+            });
+    }
+
+    project_bnt_shelf(builder, panel, vm, actions);
+}
+
+fn project_bnt_shelf(
+    builder: &mut TreeBuilder<'_>,
+    panel: NodeId,
+    vm: &DashboardViewModel<'_>,
+    actions: &mut ActionRegistry,
+) {
+    let holdings = read_bnt_holdings(vm);
+    let st = vm.collectables;
+    builder
+        .section(panel)
+        .scope("bnt-holdings")
+        .inline_style("margin-top:8px;padding-top:8px;display:flex;flex-direction:column;gap:6px;")
+        .children(|b, sec| {
+            b.h3(sec)
+                .inline_style("margin:0;font-size:14px;")
+                .text(format!("BNT Assets ({})", holdings.len()));
+            if holdings.is_empty() {
+                b.p(sec)
+                    .inline_style("margin:0;font-size:12px;opacity:0.7;")
+                    .text("No BNT tokens or items held yet.");
+            } else {
+                for asset in &holdings {
+                    let id_btn = b
+                        .button(sec)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text(format!(
+                            "{} · {} ({} · {} · {})",
+                            asset.label, asset.balance, asset.kind, asset.mode, asset.policy
+                        ))
+                        .finish();
+                    actions.on_click(id_btn, TreeAction::OpenBntComposer(asset.asset_id.clone()));
+                }
+            }
+            if let Some(ref open_id) = st.bnt_composing_id {
+                let open_label = holdings
+                    .iter()
+                    .find(|a| &a.asset_id == open_id)
+                    .map(|a| a.label.as_str())
+                    .unwrap_or(open_id.as_str());
+                b.div(sec)
+                    .class("settings-form")
+                    .inline_style("padding:10px;border-radius:10px;display:flex;flex-direction:column;gap:6px;")
+                    .children(|b, form| {
+                        b.h2(form)
+                            .inline_style("margin:0;font-size:13px;")
+                            .text(format!("Transfer BNT: {open_label}"));
+                        let rec_id = b
+                            .input(form)
+                            .class("field-input")
+                            .attr("type", "text")
+                            .attr("placeholder", "$handle or identity key")
+                            .attr("aria-label", "BNT recipient")
+                            .input_value(st.bnt_recipient.clone())
+                            .listener("input")
+                            .finish();
+                        actions.on_input(rec_id, InputField::BntRecipient);
+                        let amt_id = b
+                            .input(form)
+                            .class("field-input")
+                            .attr("type", "text")
+                            .attr("placeholder", "Amount")
+                            .attr("aria-label", "BNT amount")
+                            .input_value(st.bnt_amount.clone())
+                            .listener("input")
+                            .finish();
+                        actions.on_input(amt_id, InputField::BntAmount);
+                        if let Some(ref msg) = st.bnt_status {
+                            b.p(form)
+                                .inline_style("margin:0;font-size:12px;opacity:0.85;")
+                                .text(msg.clone());
+                        }
+                        b.div(form)
+                            .inline_style("display:flex;gap:6px;")
+                            .children(|b, row| {
+                                let cancel_id = b
+                                    .button(row)
+                                    .class("btn btn-ghost")
+                                    .clickable()
+                                    .text("Cancel BNT")
+                                    .finish();
+                                actions.on_click(cancel_id, TreeAction::CloseBntComposer);
+                                let send_id = b
+                                    .button(row)
+                                    .class("btn btn-primary")
+                                    .clickable()
+                                    .text("Review BNT send")
+                                    .finish();
+                                actions.on_click(send_id, TreeAction::ReviewBntSend);
+                            });
+                    });
+            }
+        });
+}
+
+pub fn project_collectable_detail(
+    builder: &mut TreeBuilder<'_>,
+    panel: NodeId,
+    outpoint: &str,
+    vm: &DashboardViewModel<'_>,
+    actions: &mut ActionRegistry,
+) {
+    let item = vm.snap.items.iter().find(|i| i.outpoint == outpoint);
+    builder
+        .h2(panel)
+        .inline_style("margin:0;font-size:16px;")
+        .text(item.map(|i| i.name.as_str()).unwrap_or("Collectable"));
+    if let Some(it) = item {
+        let status = if it.authenticity_status == "brc150" {
+            "BRC-150 proven"
+        } else {
+            "Unproven (indexer metadata only)"
+        };
+        builder
+            .p(panel)
+            .inline_style("margin:0;font-size:13px;opacity:0.85;")
+            .text(format!("Authenticity: {status}"));
+        builder
+            .p(panel)
+            .inline_style("margin:0;font-size:12px;opacity:0.75;")
+            .text(format!("Outpoint: {}", it.outpoint));
+        builder
+            .p(panel)
+            .inline_style("margin:0;font-size:12px;opacity:0.75;")
+            .text(format!("Origin: {}", it.origin_outpoint));
+        builder
+            .div(panel)
+            .inline_style("display:flex;gap:8px;margin-top:6px;")
+            .children(|b, row| {
+                let s_id = b
+                    .button(row)
+                    .class("btn btn-primary")
+                    .clickable()
+                    .text("Send item")
+                    .finish();
+                actions.on_click(
+                    s_id,
+                    TreeAction::OpenChild(NavChild::SendCollectable(it.outpoint.clone())),
+                );
+                let b_id = b
+                    .button(row)
+                    .class("btn btn-ghost")
+                    .clickable()
+                    .text("Burn item")
+                    .finish();
+                actions.on_click(
+                    b_id,
+                    TreeAction::OpenChild(NavChild::BurnAsset(it.outpoint.clone())),
+                );
+            });
+    } else {
+        builder
+            .p(panel)
+            .inline_style("opacity:0.75;font-size:13px;")
+            .text("Collectable not found in local state.");
+    }
+}
+
+pub fn project_send_collectables(
+    builder: &mut TreeBuilder<'_>,
+    panel: NodeId,
+    outpoints: &[String],
+    vm: &DashboardViewModel<'_>,
+    actions: &mut ActionRegistry,
+) {
+    let st = vm.collectables;
+    builder
+        .h2(panel)
+        .inline_style("margin:0;font-size:16px;")
+        .text(if outpoints.len() == 1 {
+            "Send collectable".to_string()
+        } else {
+            format!("Send {} collectables", outpoints.len())
+        });
+    builder
+        .ul(panel)
+        .inline_style("margin:0;padding-left:16px;font-size:12px;")
+        .children(|b, ul| {
+            for op in outpoints.iter().take(12) {
+                let name = vm
+                    .snap
+                    .items
+                    .iter()
+                    .find(|i| &i.outpoint == op)
+                    .map(|i| i.name.as_str())
+                    .unwrap_or(op.as_str());
+                b.li(ul).text(name);
+            }
+        });
+    let rec_id = builder
+        .input(panel)
+        .class("field-input")
+        .attr("type", "text")
+        .attr("placeholder", "Recipient handle, paymail, or identity key")
+        .attr("aria-label", "Collectable recipient")
+        .input_value(st.send_recipient.clone())
+        .listener("input")
+        .finish();
+    actions.on_input(rec_id, InputField::CollectSendRecipient);
+    if let Some(ref msg) = st.send_status {
+        builder
+            .p(panel)
+            .inline_style("margin:0;font-size:13px;opacity:0.85;")
+            .text(msg.clone());
+    }
+    let btn = builder
+        .button(panel)
+        .class("btn btn-primary")
+        .clickable()
+        .text("Review item send")
+        .finish();
+    actions.on_click(btn, TreeAction::ReviewSendCollectables(outpoints.to_vec()));
+}
+
+pub fn project_burn_collectables(
+    builder: &mut TreeBuilder<'_>,
+    panel: NodeId,
+    outpoints: &[String],
+    vm: &DashboardViewModel<'_>,
+    actions: &mut ActionRegistry,
+) {
+    let st = vm.collectables;
+    builder
+        .h2(panel)
+        .inline_style("margin:0;font-size:16px;")
+        .text(if outpoints.len() == 1 {
+            "Burn collectable".to_string()
+        } else {
+            format!("Burn {} collectables", outpoints.len())
+        });
+    builder
+        .p(panel)
+        .inline_style("margin:0;font-size:13px;opacity:0.85;")
+        .text("Burning permanently destroys these items. Type BURN to confirm.");
+    let conf_id = builder
+        .input(panel)
+        .class("field-input")
+        .attr("type", "text")
+        .attr("placeholder", "Type BURN")
+        .attr("aria-label", "Confirm burn")
+        .input_value(st.burn_confirm.clone())
+        .listener("input")
+        .finish();
+    actions.on_input(conf_id, InputField::CollectBurnConfirm);
+    if let Some(ref msg) = st.burn_status {
+        builder
+            .p(panel)
+            .inline_style("margin:0;font-size:13px;opacity:0.85;")
+            .text(msg.clone());
+    }
+    let btn = builder
+        .button(panel)
+        .class("btn btn-primary")
+        .clickable()
+        .text("Confirm burn")
+        .finish();
+    actions.on_click(btn, TreeAction::ConfirmBurnCollectables(outpoints.to_vec()));
+}
+
+// ---------------------------------------------------------------------------
+// Swaps (`Swap`, `SwapOffers`, `SwapDetail`)
+// ---------------------------------------------------------------------------
+
+pub fn project_swap_panel(
+    builder: &mut TreeBuilder<'_>,
+    panel: NodeId,
+    vm: &DashboardViewModel<'_>,
+    actions: &mut ActionRegistry,
+) {
+    let draft = vm.swap;
+    let recent_views = list_recent_swap_views(vm.services);
+    builder
+        .div(panel)
+        .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;")
+        .children(|b, head| {
+            b.h2(head)
+                .inline_style("margin:0;font-size:16px;")
+                .text("Swap coins");
+            b.div(head)
+                .inline_style("display:flex;gap:6px;")
+                .children(|b, btns| {
+                    let refresh_btn = b
+                        .button(btns)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text("Refresh")
+                        .finish();
+                    actions.on_click(refresh_btn, TreeAction::RefreshSwapStatus);
+                    let offers_btn = b
+                        .button(btns)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text("Offers book")
+                        .finish();
+                    actions.on_click(offers_btn, TreeAction::OpenChild(NavChild::SwapOffers));
+                });
+        });
+
+    if draft.reviewing {
+        if let Some(route) = draft.ranked_routes.get(draft.picked) {
+            let is_direct = route.kind() == "direct";
+            builder
+                .p(panel)
+                .inline_style("margin:0;font-size:14px;font-weight:600;")
+                .text(format!(
+                    "Pay {} {} -> Receive {} {}",
+                    units_to_decimal(draft.from, route.pay()),
+                    draft.from.code(),
+                    units_to_decimal(draft.to, route.receive()),
+                    draft.to.code()
+                ));
+            builder
+                .p(panel)
+                .inline_style("margin:0;font-size:12px;opacity:0.85;")
+                .text(if is_direct {
+                    format!(
+                        "Route: {} (Wallet to wallet HTLC · 0.5% success-only fee · locks {}h/{}h, maker funds within {}h)",
+                        route.label(),
+                        TAKER_LOCK_S / 3600,
+                        MAKER_LOCK_S / 3600,
+                        MAKER_FUND_WITHIN_S / 3600
+                    )
+                } else {
+                    "Route: Exolix fixed-rate (custodial while swapping; refunds this wallet on failure).".into()
+                });
+            if let Some(ref msg) = draft.status {
+                builder
+                    .p(panel)
+                    .inline_style("margin:0;font-size:13px;opacity:0.85;")
+                    .text(msg.clone());
+            }
+            builder
+                .div(panel)
+                .inline_style("display:flex;gap:8px;")
+                .children(|b, row| {
+                    let back_btn = b
+                        .button(row)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text("Back")
+                        .finish();
+                    actions.on_click(back_btn, TreeAction::BackFromSwapReview);
+                    let confirm_btn = b
+                        .button(row)
+                        .class("btn btn-primary")
+                        .clickable()
+                        .text(if draft.executing { "Swapping…" } else { "Confirm swap" })
+                        .finish();
+                    if !draft.executing {
+                        actions.on_click(confirm_btn, TreeAction::ConfirmSwap);
+                    }
+                });
+            return;
+        }
+    }
+
+    builder
+        .div(panel)
+        .inline_style("display:flex;align-items:center;gap:6px;flex-wrap:wrap;")
+        .children(|b, row| {
+            b.span(row)
+                .inline_style("font-size:12px;opacity:0.75;")
+                .text("From:");
+            for coin in MarketCoin::ALL {
+                let sel = draft.from == coin;
+                let id = b
+                    .button(row)
+                    .class(if sel { "btn btn-primary" } else { "btn btn-ghost" })
+                    .clickable()
+                    .text(coin.sym())
+                    .finish();
+                actions.on_click(id, TreeAction::SetSwapFrom(coin));
+            }
+            let flip_id = b
+                .button(row)
+                .class("btn btn-ghost")
+                .clickable()
+                .text("Flip pair")
+                .finish();
+            actions.on_click(flip_id, TreeAction::FlipSwapPair);
+        });
+
+    builder
+        .div(panel)
+        .inline_style("display:flex;align-items:center;gap:6px;flex-wrap:wrap;")
+        .children(|b, row| {
+            b.span(row)
+                .inline_style("font-size:12px;opacity:0.75;")
+                .text("To:");
+            for coin in MarketCoin::ALL {
+                if coin == draft.from {
+                    continue;
+                }
+                let sel = draft.to == coin;
+                let id = b
+                    .button(row)
+                    .class(if sel { "btn btn-primary" } else { "btn btn-ghost" })
+                    .clickable()
+                    .text(coin.sym())
+                    .finish();
+                actions.on_click(id, TreeAction::SetSwapTo(coin));
+            }
+        });
+
+    let amt_id = builder
+        .input(panel)
+        .class("field-input")
+        .attr("type", "text")
+        .attr("placeholder", "Amount to swap")
+        .attr("aria-label", "Swap amount")
+        .input_value(draft.amount.clone())
+        .listener("input")
+        .finish();
+    actions.on_input(amt_id, InputField::SwapAmount);
+
+    if let Some(units) = decimal_to_units(draft.from, &draft.amount) {
+        let fee = swap_fee(draft.from, draft.to, units, units);
+        let fee_str = fee
+            .map(|f| format!("{} {}", units_to_decimal(draft.from, f.amount), draft.from.sym()))
+            .unwrap_or_else(|| "0".to_string());
+        builder
+            .p(panel)
+            .inline_style("margin:0;font-size:12px;opacity:0.8;")
+            .text(format!(
+                "Pair: {} -> {} · Est. direct fee: {fee_str}",
+                draft.from.sym(),
+                draft.to.sym()
+            ));
+    }
+
+    if !draft.ranked_routes.is_empty() {
+        builder
+            .div(panel)
+            .inline_style("display:flex;flex-direction:column;gap:4px;")
+            .children(|b, list| {
+                for (idx, r) in draft.ranked_routes.iter().enumerate() {
+                    let sel = idx == draft.picked;
+                    let label = format!(
+                        "{} · {} {} ({})",
+                        r.label(),
+                        units_to_decimal(draft.to, r.receive()),
+                        draft.to.code(),
+                        if r.kind() == "direct" { "P2P HTLC" } else { "Exolix fixed" }
+                    );
+                    let btn = b
+                        .button(list)
+                        .class(if sel { "btn btn-primary" } else { "btn btn-ghost" })
+                        .clickable()
+                        .text(label)
+                        .finish();
+                    actions.on_click(btn, TreeAction::PickSwapRoute(idx));
+                }
+            });
+    }
+
+    if let Some(ref msg) = draft.status {
+        builder
+            .p(panel)
+            .inline_style("margin:0;font-size:13px;opacity:0.85;")
+            .text(msg.clone());
+    }
+
+    builder
+        .div(panel)
+        .inline_style("display:flex;gap:8px;flex-wrap:wrap;")
+        .children(|b, row| {
+            let quote_btn = b
+                .button(row)
+                .class(if draft.ranked_routes.is_empty() { "btn btn-primary" } else { "btn btn-ghost" })
+                .clickable()
+                .text(if draft.quoting { "Finding best price…" } else { "Get price" })
+                .finish();
+            if !draft.quoting {
+                actions.on_click(quote_btn, TreeAction::GetSwapQuote);
+            }
+            if !draft.ranked_routes.is_empty() {
+                let review_btn = b
+                    .button(row)
+                    .class("btn btn-primary")
+                    .clickable()
+                    .text("Review swap")
+                    .finish();
+                actions.on_click(review_btn, TreeAction::ReviewSwap);
+            }
+        });
+
+    if let Some(ref od) = draft.no_route_draft {
+        let allow_parts = od.min_want < od.want;
+        let can_split = od.part_want < od.want;
+        builder
+            .p(panel)
+            .inline_style("margin:4px 0 0;font-size:12px;opacity:0.85;")
+            .text(format!(
+                "No instant route: publish standing offer {} {} -> {} {} (24h, {}).",
+                units_to_decimal(draft.from, od.pay),
+                draft.from.code(),
+                units_to_decimal(draft.to, od.want),
+                draft.to.code(),
+                if allow_parts { "partial fills on" } else { "whole only" }
+            ));
+        builder
+            .div(panel)
+            .inline_style("display:flex;gap:8px;")
+            .children(|b, row| {
+                if can_split {
+                    let parts_btn = b
+                        .button(row)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text(if allow_parts { "Whole only" } else { "Allow partial fills" })
+                        .finish();
+                    actions.on_click(parts_btn, TreeAction::ToggleOfferParts);
+                }
+                let pub_btn = b
+                    .button(row)
+                    .class("btn btn-primary")
+                    .clickable()
+                    .text(if draft.publishing_offer { "Publishing…" } else { "Publish offer" })
+                    .finish();
+                if !draft.publishing_offer {
+                    actions.on_click(pub_btn, TreeAction::PublishSwapOffer);
+                }
+            });
+    }
+
+    builder
+        .h3(panel)
+        .inline_style("margin:8px 0 0;font-size:14px;")
+        .text(format!("Recent swaps ({})", recent_views.len()));
+    if recent_views.is_empty() {
+        builder
+            .p(panel)
+            .inline_style("margin:0;font-size:12px;opacity:0.7;")
+            .text("No swaps yet.");
+    } else {
+        for rec in recent_views.iter().take(12) {
+            let label = format!(
+                "{} · {} ({})",
+                rec.title,
+                rec.status,
+                if rec.route == "direct" { "P2P" } else { "Exolix" }
+            );
+            let row_id = builder
+                .button(panel)
+                .class("btn btn-ghost")
+                .clickable()
+                .text(label)
+                .finish();
+            actions.on_click(
+                row_id,
+                TreeAction::OpenChild(NavChild::SwapDetail(rec.id.clone())),
+            );
+        }
+    }
+}
+
+pub fn project_swap_offers(
+    builder: &mut TreeBuilder<'_>,
+    panel: NodeId,
+    vm: &DashboardViewModel<'_>,
+    actions: &mut ActionRegistry,
+) {
+    let draft = vm.swap;
+    let self_ik = vm.profile.identity_key.to_ascii_lowercase();
+    builder
+        .div(panel)
+        .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;")
+        .children(|b, head| {
+            b.h2(head)
+                .inline_style("margin:0;font-size:16px;")
+                .text("Swap offers book");
+            b.div(head)
+                .inline_style("display:flex;gap:6px;")
+                .children(|b, btns| {
+                    let refresh_btn = b
+                        .button(btns)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text(if draft.offers_loading { "Loading…" } else { "Refresh" })
+                        .finish();
+                    if !draft.offers_loading {
+                        actions.on_click(refresh_btn, TreeAction::LoadSwapOffers);
+                    }
+                    let back_swap = b
+                        .button(btns)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text("Back to Swap")
+                        .finish();
+                    actions.on_click(back_swap, TreeAction::OpenChild(NavChild::Swap));
+                });
+        });
+
+    if let Some(ref err) = draft.offers_error {
+        builder
+            .p(panel)
+            .inline_style("margin:0;font-size:12px;opacity:0.85;")
+            .text(err.clone());
+    }
+    if let Some(ref msg) = draft.status {
+        builder
+            .p(panel)
+            .inline_style("margin:0;font-size:12px;opacity:0.85;")
+            .text(msg.clone());
+    }
+
+    if let Some(ref nonce) = draft.reviewing_offer_nonce {
+        if let Some(offer) = draft.live_offers.iter().find(|o| &o.offer.nonce == nonce) {
+            let from_c = parse_swap_asset(&offer.offer.get).unwrap_or(MarketCoin::Bsv);
+            let to_c = parse_swap_asset(&offer.offer.give).unwrap_or(MarketCoin::Ltc);
+            let filled = draft.offers_filled.get(nonce).copied().unwrap_or(0);
+            let max_g = offer.offer.max_get.parse::<u128>().unwrap_or(0);
+            let pay = max_g.saturating_sub(filled);
+            let recv = fill_offer(&offer.offer, pay, filled).unwrap_or(0);
+            builder
+                .p(panel)
+                .inline_style("margin:4px 0;font-size:14px;font-weight:600;")
+                .text(format!(
+                    "Take offer: {} {} -> {} {}",
+                    units_to_decimal(from_c, pay),
+                    from_c.code(),
+                    units_to_decimal(to_c, recv),
+                    to_c.code()
+                ));
+            builder
+                .p(panel)
+                .inline_style("margin:0;font-size:12px;opacity:0.8;")
+                .text("Both sides lock on their own chains (HTLC) — nobody holds your coins.");
+            builder
+                .div(panel)
+                .inline_style("display:flex;gap:8px;")
+                .children(|b, row| {
+                    let back = b
+                        .button(row)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text("Back")
+                        .finish();
+                    actions.on_click(back, TreeAction::CancelPeerOfferReview);
+                    let confirm = b
+                        .button(row)
+                        .class("btn btn-primary")
+                        .clickable()
+                        .text(if draft.taking_offer { "Taking…" } else { "Confirm take" })
+                        .finish();
+                    if !draft.taking_offer {
+                        actions.on_click(confirm, TreeAction::ConfirmTakePeerOffer(nonce.clone()));
+                    }
+                });
+            return;
+        }
+    }
+
+    if draft.live_offers.is_empty() {
+        builder
+            .p(panel)
+            .inline_style("margin:0;font-size:13px;opacity:0.8;")
+            .text(if draft.offers_loading {
+                "Loading verified offers from BRC-CLOUD…"
+            } else {
+                "No open peer offers right now. Click Refresh to check again."
+            });
+    } else {
+        for offer in &draft.live_offers {
+            let from_c = parse_swap_asset(&offer.offer.get).unwrap_or(MarketCoin::Bsv);
+            let to_c = parse_swap_asset(&offer.offer.give).unwrap_or(MarketCoin::Ltc);
+            let filled = draft.offers_filled.get(&offer.offer.nonce).copied().unwrap_or(0);
+            let max_g = offer.offer.max_get.parse::<u128>().unwrap_or(0);
+            let pay = max_g.saturating_sub(filled);
+            let recv = fill_offer(&offer.offer, pay, filled).unwrap_or(0);
+            let is_own = offer.offer.maker.eq_ignore_ascii_case(&self_ik);
+            let label = format!(
+                "{} {} -> {} {} · {}",
+                units_to_decimal(from_c, pay),
+                from_c.code(),
+                units_to_decimal(to_c, recv),
+                to_c.code(),
+                if is_own { "Your offer (Cancel)" } else { "Take offer" }
+            );
+            let row = builder
+                .button(panel)
+                .class(if is_own { "btn btn-ghost" } else { "btn btn-primary" })
+                .clickable()
+                .text(label)
+                .finish();
+            if is_own {
+                if !draft.cancelling_offer {
+                    actions.on_click(row, TreeAction::CancelOwnSwapOffer(offer.offer.nonce.clone()));
+                }
+            } else {
+                actions.on_click(row, TreeAction::ReviewPeerOffer(offer.offer.nonce.clone()));
+            }
+        }
+    }
+}
+
+pub fn project_swap_detail(
+    builder: &mut TreeBuilder<'_>,
+    panel: NodeId,
+    swap_id: &str,
+    vm: &DashboardViewModel<'_>,
+    actions: &mut ActionRegistry,
+) {
+    let view = find_swap_view(vm.services, swap_id);
+    builder
+        .div(panel)
+        .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;")
+        .children(|b, head| {
+            b.h2(head)
+                .inline_style("margin:0;font-size:16px;")
+                .text("Swap details");
+            b.div(head)
+                .inline_style("display:flex;gap:6px;")
+                .children(|b, btns| {
+                    let refresh_btn = b
+                        .button(btns)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text("Refresh status")
+                        .finish();
+                    actions.on_click(refresh_btn, TreeAction::RefreshSwapStatus);
+                    let again_btn = b
+                        .button(btns)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text("Back to Swap")
+                        .finish();
+                    actions.on_click(again_btn, TreeAction::OpenChild(NavChild::Swap));
+                });
+        });
+    if let Some(v) = view {
+        builder.p(panel).text(format!("ID: {}", v.id));
+        builder.p(panel).text(format!("{}", v.title));
+        builder.p(panel).text(format!(
+            "Route: {}",
+            if v.route == "direct" { "Wallet to wallet (HTLC)" } else { "Exolix" }
+        ));
+        builder.p(panel).text(format!("Status: {} ({})", v.status, v.tone));
+        if let Some((coin, have, need)) = v.confirming {
+            builder.p(panel).text(format!("Confirmations: {have}/{need} on {}", coin.code()));
+        }
+        if let Some(ref dep) = v.deposit_address {
+            builder.p(panel).text(format!("Deposit address: {dep}"));
+        }
+        if let Some(ref pay_addr) = v.payout_address {
+            builder.p(panel).text(format!("Payout address: {pay_addr}"));
+        }
+        for leg in &v.legs {
+            builder.p(panel).text(format!("{} ({}): {}", leg.label, leg.asset.code(), leg.txid));
+        }
+    } else {
+        builder.p(panel).text("Swap record not found.");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P2P Messages
+// ---------------------------------------------------------------------------
+
+pub fn project_messages_panel(
+    builder: &mut TreeBuilder<'_>,
+    panel: NodeId,
+    initial_peer: Option<&str>,
+    vm: &DashboardViewModel<'_>,
+    actions: &mut ActionRegistry,
+) {
+    let friends = vm.services.list_friends();
+    let active_id = vm
+        .messages
+        .active_peer_id
+        .as_deref()
+        .or(initial_peer)
+        .or_else(|| friends.first().map(|f| f.id.as_str()));
+
+    builder
+        .h2(panel)
+        .inline_style("margin:0;font-size:16px;")
+        .text("P2P Messages");
+
+    if friends.is_empty() {
+        builder
+            .p(panel)
+            .inline_style("opacity:0.75;font-size:13px;")
+            .text("Add a friend to start encrypted BRC-33 peer messaging.");
+        return;
+    }
+
+    builder
+        .div(panel)
+        .inline_style("display:flex;gap:12px;flex:1;min-height:0;")
+        .children(|b, split| {
+            b.div(split)
+                .inline_style("width:180px;display:flex;flex-direction:column;gap:4px;")
+                .children(|b, sidebar| {
+                    for f in &friends {
+                        let is_sel = active_id == Some(f.id.as_str());
+                        let id = b
+                            .button(sidebar)
+                            .class(if is_sel { "btn btn-primary" } else { "btn btn-ghost" })
+                            .clickable()
+                            .text(f.label.clone())
+                            .finish();
+                        actions.on_click(id, TreeAction::SelectChatPeer(f.id.clone()));
+                    }
+                });
+
+            b.div(split)
+                .inline_style("flex:1;display:flex;flex-direction:column;gap:8px;min-width:0;")
+                .children(|b, thread| {
+                    b.div(thread)
+                        .inline_style("display:flex;gap:6px;")
+                        .children(|b, tabs| {
+                            for (tab, lbl) in [
+                                (MessagesTab::Messages, "Messages"),
+                                (MessagesTab::Files, "Files"),
+                                (MessagesTab::Payments, "Payments"),
+                            ] {
+                                let sel = vm.messages.tab == tab;
+                                let id = b
+                                    .button(tabs)
+                                    .class(if sel { "btn btn-primary" } else { "btn btn-ghost" })
+                                    .clickable()
+                                    .text(lbl)
+                                    .finish();
+                                actions.on_click(id, TreeAction::SetMessagesTab(tab));
+                            }
+                        });
+
+                    if let Some(peer_id) = active_id {
+                        let msgs = vm.services.list_chat_messages(peer_id);
+                        let visible: Vec<_> = msgs
+                            .iter()
+                            .filter(|m| match vm.messages.tab {
+                                MessagesTab::Messages => true,
+                                MessagesTab::Files => m.attachment.is_some(),
+                                MessagesTab::Payments => parse_chat_command(&m.text).is_some(),
+                            })
+                            .collect();
+                        if visible.is_empty() {
+                            b.p(thread)
+                                .inline_style("opacity:0.75;font-size:13px;")
+                                .text("No messages in this view yet.");
+                        } else {
+                            b.ul(thread)
+                                .inline_style("margin:0;padding-left:16px;display:flex;flex-direction:column;gap:4px;")
+                                .children(|b, ul| {
+                                    for m in visible.iter().rev().take(25).rev() {
+                                        let dir = if m.direction == "out" { "You" } else { "Peer" };
+                                        b.li(ul).text(format!("{dir}: {}", m.text));
+                                    }
+                                });
+                        }
+
+                        b.div(thread)
+                            .inline_style("display:flex;flex-direction:row;align-items:center;gap:8px;width:100%;min-width:0;box-sizing:border-box;")
+                            .children(|b, composer| {
+                                let input_id = b
+                                    .input(composer)
+                                    .class("field-input")
+                                    .inline_style("flex:1 1 0;min-width:0;max-width:100%;box-sizing:border-box;")
+                                    .attr("type", "text")
+                                    .attr("placeholder", "Write a message or /pay <sats>…")
+                                    .attr("aria-label", "Message text")
+                                    .input_value(vm.messages.draft.clone())
+                                    .listener("input")
+                                    .finish();
+                                actions.on_input(input_id, InputField::ChatDraft);
+
+                                let send_id = b
+                                    .button(composer)
+                                    .class("btn btn-primary")
+                                    .inline_style("flex-shrink:0;")
+                                    .clickable()
+                                    .text("Send message")
+                                    .finish();
+                                actions.on_click(send_id, TreeAction::SendChatMessage(peer_id.to_string()));
+                            });
+
+                        if let Some(ref msg) = vm.messages.status {
+                            b.p(thread)
+                                .inline_style("margin:0;font-size:12px;opacity:0.8;")
+                                .text(msg.clone());
+                        }
+                    }
+                });
+        });
+}
+
+// ---------------------------------------------------------------------------
+// Legacy Import (`SettingSubpage::Import`)
+// ---------------------------------------------------------------------------
+
+pub fn project_legacy_import_panel(
+    builder: &mut TreeBuilder<'_>,
+    panel: NodeId,
+    vm: &DashboardViewModel<'_>,
+    actions: &mut ActionRegistry,
+) {
+    let st = vm.legacy_import;
+    let sources = list_sources_for_active(vm.services);
+
+    builder
+        .h2(panel)
+        .inline_style("margin:0;font-size:16px;")
+        .text("Import legacy wallet");
+    builder
+        .div(panel)
+        .inline_style("display:flex;gap:6px;flex-wrap:wrap;")
+        .children(|b, row| {
+            for &kind in ImportSourceKind::ALL {
+                let sel = st.kind == kind;
+                let id = b
+                    .button(row)
+                    .class(if sel { "btn btn-primary" } else { "btn btn-ghost" })
+                    .clickable()
+                    .text(kind.label())
+                    .finish();
+                actions.on_click(id, TreeAction::SetImportKind(kind));
+            }
+        });
+    builder
+        .p(panel)
+        .inline_style("margin:0;font-size:12px;opacity:0.75;")
+        .text(st.kind.hint());
+
+    let p_id = builder
+        .input(panel)
+        .class("field-input")
+        .attr("type", "password")
+        .attr("placeholder", "Primary key, phrase, or WIF")
+        .attr("aria-label", "Import secret")
+        .input_value(st.primary.clone())
+        .listener("input")
+        .finish();
+    actions.on_input(p_id, InputField::ImportPrimary);
+
+    if st.kind == ImportSourceKind::HandCash {
+        let s_id = builder
+            .input(panel)
+            .class("field-input")
+            .attr("type", "password")
+            .attr("placeholder", "Second HandCash xprv key")
+            .attr("aria-label", "Import second key")
+            .input_value(st.secondary.clone())
+            .listener("input")
+            .finish();
+        actions.on_input(s_id, InputField::ImportSecondary);
+    }
+
+    let lbl_id = builder
+        .input(panel)
+        .class("field-input")
+        .attr("type", "text")
+        .attr("placeholder", "Optional label")
+        .attr("aria-label", "Import label")
+        .input_value(st.label.clone())
+        .listener("input")
+        .finish();
+    actions.on_input(lbl_id, InputField::ImportLabel);
+
+    if let Some(ref msg) = st.status {
+        builder
+            .p(panel)
+            .inline_style("margin:0;font-size:13px;opacity:0.85;")
+            .text(msg.clone());
+    }
+
+    let submit_id = builder
+        .button(panel)
+        .class("btn btn-primary")
+        .clickable()
+        .text("Import source")
+        .finish();
+    actions.on_click(submit_id, TreeAction::SubmitLegacyImport);
+
+    builder
+        .h3(panel)
+        .inline_style("margin:8px 0 0;font-size:14px;")
+        .text(format!("Imported sources ({})", sources.len()));
+    for src in sources {
+        builder
+            .div(panel)
+            .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;")
+            .children(|b, row| {
+                b.span(row).text(format!(
+                    "{} ({}) · {} sats · {} items",
+                    src.label,
+                    src.kind.label(),
+                    src.cash_sats(),
+                    src.item_count()
+                ));
+                let rm_id = b
+                    .button(row)
+                    .class("btn btn-ghost")
+                    .clickable()
+                    .text("Remove")
+                    .finish();
+                actions.on_click(rm_id, TreeAction::RemoveLegacySource(src.id.clone()));
+            });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Devices (`SettingSubpage::DeviceHandoff`)
+// ---------------------------------------------------------------------------
+
+pub fn project_devices_panel(
+    builder: &mut TreeBuilder<'_>,
+    panel: NodeId,
+    vm: &DashboardViewModel<'_>,
+    actions: &mut ActionRegistry,
+) {
+    let local_id = vm.services.get_or_create_device_id();
+    let local_label = AppServices::local_device_label();
+    let peers = vm.services.list_peer_devices();
+    let pair_json = vm.services.build_local_pair_qr_json().unwrap_or_default();
+
+    builder
+        .h2(panel)
+        .inline_style("margin:0;font-size:16px;")
+        .text("Devices & pairing");
+    builder
+        .p(panel)
+        .inline_style("margin:0;font-size:13px;")
+        .text(format!("This device: {local_label} ({local_id})"));
+    if !pair_json.is_empty() {
+        builder
+            .p(panel)
+            .inline_style("margin:0;font-size:11px;opacity:0.7;")
+            .text(format!("Pair payload ready ({} bytes)", pair_json.len()));
+    }
+
+    let pair_in = builder
+        .input(panel)
+        .class("field-input")
+        .attr("type", "text")
+        .attr("placeholder", "Paste peer device QR JSON…")
+        .attr("aria-label", "Peer pair JSON")
+        .input_value(vm.devices.pair_input.clone())
+        .listener("input")
+        .finish();
+    actions.on_input(pair_in, InputField::DevicePairJson);
+
+    if let Some(ref msg) = vm.devices.status {
+        builder
+            .p(panel)
+            .inline_style("margin:0;font-size:13px;opacity:0.85;")
+            .text(msg.clone());
+    }
+
+    let link_id = builder
+        .button(panel)
+        .class("btn btn-primary")
+        .clickable()
+        .text("Link device")
+        .finish();
+    actions.on_click(link_id, TreeAction::LinkPeerDevice);
+
+    builder
+        .h3(panel)
+        .inline_style("margin:8px 0 0;font-size:14px;")
+        .text(format!("Paired devices ({})", peers.len()));
+    if peers.is_empty() {
+        builder
+            .p(panel)
+            .inline_style("margin:0;font-size:12px;opacity:0.7;")
+            .text("No paired devices yet.");
+    } else {
+        for peer in peers {
+            builder
+                .div(panel)
+                .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;")
+                .children(|b, row| {
+                    b.span(row).text(format!(
+                        "{} ({}) · {}",
+                        peer.label,
+                        peer.platform,
+                        if peer.online { "online" } else { "offline" }
+                    ));
+                    let rm_id = b
+                        .button(row)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text("Unlink")
+                        .finish();
+                    actions.on_click(rm_id, TreeAction::RemovePeerDevice(peer.device_id));
+                });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings Main Menu & Subpages
+// ---------------------------------------------------------------------------
+
+pub fn project_settings_section(
+    builder: &mut TreeBuilder<'_>,
+    panel: NodeId,
+    vm: &DashboardViewModel<'_>,
+    actions: &mut ActionRegistry,
+) {
+    builder
+        .h2(panel)
+        .inline_style("margin:0;font-size:16px;")
+        .text("Settings");
+
+    builder
+        .div(panel)
+        .inline_style("display:flex;gap:8px;flex-wrap:wrap;")
+        .children(|b, row| {
+            let fiat_btn = b
+                .button(row)
+                .class("btn btn-ghost")
+                .clickable()
+                .text(format!("Currency: {}", vm.fiat_code.iso()))
+                .finish();
+            actions.on_click(fiat_btn, TreeAction::CycleFiatCode);
+
+            let theme_btn = b
+                .button(row)
+                .class("btn btn-ghost")
+                .clickable()
+                .text(format!("Theme: {:?}", vm.appearance))
+                .finish();
+            actions.on_click(theme_btn, TreeAction::CycleAppearance);
+
+            let sfx_on = vm.services.sfx_enabled();
+            let sfx_btn = b
+                .button(row)
+                .class("btn btn-ghost")
+                .clickable()
+                .text(if sfx_on { "Sound: On" } else { "Sound: Off" })
+                .finish();
+            actions.on_click(sfx_btn, TreeAction::ToggleSfx);
+        });
+
+    let subpages: &[SettingSubpage] = &[
+        SettingSubpage::Backup,
+        SettingSubpage::HistoryBackup,
+        SettingSubpage::DeviceHandoff,
+        SettingSubpage::Import,
+        SettingSubpage::HandCashRecovery,
+        SettingSubpage::Unlock,
+        SettingSubpage::WalletHealth,
+        SettingSubpage::Support,
+        SettingSubpage::RecoverTx,
+        SettingSubpage::Logs,
+        SettingSubpage::ChartApps,
+        SettingSubpage::Labs,
+        SettingSubpage::Statecharts,
+        SettingSubpage::About,
+        SettingSubpage::WipeWallet,
+    ];
+
+    builder
+        .div(panel)
+        .inline_style("display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;")
+        .children(|b, grid| {
+            for &sub in subpages {
+                let id = b
+                    .button(grid)
+                    .class("btn btn-ghost")
+                    .clickable()
+                    .text(sub.label())
+                    .finish();
+                actions.on_click(id, TreeAction::OpenChild(NavChild::Setting(sub)));
+            }
+        });
+
+    let lock_btn = builder
+        .button(panel)
+        .class("btn btn-ghost")
+        .clickable()
+        .text("Lock wallet")
+        .finish();
+    actions.on_click(lock_btn, TreeAction::LockWallet);
+}
+
+pub fn project_setting_subpage(
+    builder: &mut TreeBuilder<'_>,
+    panel: NodeId,
+    sub: SettingSubpage,
+    vm: &DashboardViewModel<'_>,
+    actions: &mut ActionRegistry,
+) {
+    match sub {
+        SettingSubpage::Import => project_legacy_import_panel(builder, panel, vm, actions),
+        SettingSubpage::DeviceHandoff => project_devices_panel(builder, panel, vm, actions),
+        SettingSubpage::Backup => {
+            builder
+                .h2(panel)
+                .inline_style("margin:0;font-size:16px;")
+                .text("Recovery backup");
+            let confirmed = vm.services.is_keys_backup_confirmed();
+            builder.p(panel).text(if confirmed {
+                "Status: Backup confirmed."
+            } else {
+                "Status: Backup not yet confirmed."
+            });
+            if !vm.settings_sub.reveal_secret && !vm.services.is_no_device_lock() {
+                let pw_in = builder
+                    .input(panel)
+                    .class("field-input")
+                    .attr("type", "password")
+                    .attr("placeholder", "Confirm wallet password")
+                    .attr("aria-label", "Wallet password")
+                    .input_value(vm.settings_sub.reveal_password_draft.clone())
+                    .listener("input")
+                    .finish();
+                actions.on_input(pw_in, InputField::BackupRevealPassword);
+            }
+            if let Some(ref err) = vm.settings_sub.reveal_error {
+                builder
+                    .div(panel)
+                    .class("auth-error")
+                    .role("alert")
+                    .text(err.clone());
+            }
+            let rev_btn = builder
+                .button(panel)
+                .class("btn btn-ghost")
+                .clickable()
+                .text(if vm.settings_sub.reveal_secret {
+                    "Hide recovery phrase"
+                } else {
+                    "Reveal recovery phrase"
+                })
+                .finish();
+            actions.on_click(rev_btn, TreeAction::ToggleRevealSecret);
+            if vm.settings_sub.reveal_secret {
+                let phrase = vm
+                    .services
+                    .current_mnemonic()
+                    .unwrap_or_else(|| "Root-key vault (no mnemonic phrase).".to_string());
+                builder
+                    .p(panel)
+                    .inline_style("font-size:12px;opacity:0.9;")
+                    .text(phrase);
+            }
+        }
+        SettingSubpage::HistoryBackup => {
+            let prefs = vm.services.load_history_backup_prefs();
+            let archives = vm.services.list_local_brc39_archive();
+            builder
+                .h2(panel)
+                .inline_style("margin:0;font-size:16px;")
+                .text("History backup (BRC-39)");
+            builder.p(panel).text(if prefs.base_url.is_empty() {
+                "Mode: File-only (no cloud backup)".to_string()
+            } else {
+                format!("Configured URL: {}", prefs.base_url)
+            });
+            builder
+                .p(panel)
+                .text(format!("Local BRC-39 snapshots: {}", archives.len()));
+            let file_only_btn = builder
+                .button(panel)
+                .class(if prefs.base_url.is_empty() {
+                    "btn btn-primary"
+                } else {
+                    "btn btn-ghost"
+                })
+                .clickable()
+                .text("File-only (no cloud)")
+                .finish();
+            actions.on_click(file_only_btn, TreeAction::SetHistoryBackupFileOnly);
+            let cloud_btn = builder
+                .button(panel)
+                .class(if prefs.base_url == crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL {
+                    "btn btn-primary"
+                } else {
+                    "btn btn-ghost"
+                })
+                .clickable()
+                .text("Use HandCash cloud")
+                .finish();
+            actions.on_click(cloud_btn, TreeAction::SetHistoryBackupCloudDefault);
+            let url_in = builder
+                .input(panel)
+                .class("field-input")
+                .attr("type", "text")
+                .attr("placeholder", "Custom history backup URL")
+                .attr("aria-label", "History backup URL")
+                .input_value(vm.settings_sub.history_url_draft.clone())
+                .listener("input")
+                .finish();
+            actions.on_input(url_in, InputField::HistoryBackupUrl);
+            if let Some(ref msg) = vm.settings_sub.history_status {
+                builder.p(panel).text(msg.clone());
+            }
+            let save_id = builder
+                .button(panel)
+                .class("btn btn-primary")
+                .clickable()
+                .text("Save backup URL")
+                .finish();
+            actions.on_click(save_id, TreeAction::SaveHistoryBackupUrl);
+        }
+        SettingSubpage::HandCashRecovery => {
+            builder
+                .h2(panel)
+                .inline_style("margin:0;font-size:16px;")
+                .text("HandCash Recovery");
+            builder.p(panel).text("Recover a legacy HandCash 2-key wallet via Import.");
+            let go_import = builder
+                .button(panel)
+                .class("btn btn-primary")
+                .clickable()
+                .text("Open legacy import")
+                .finish();
+            actions.on_click(
+                go_import,
+                TreeAction::OpenChild(NavChild::Setting(SettingSubpage::Import)),
+            );
+        }
+        SettingSubpage::Unlock => {
+            let mode = vm
+                .services
+                .device_lock_mode()
+                .unwrap_or_else(|| "password".to_string());
+            builder
+                .h2(panel)
+                .inline_style("margin:0;font-size:16px;")
+                .text("Unlock & device lock");
+            builder.p(panel).text(format!("Lock mode: {mode}"));
+            let lock_btn = builder
+                .button(panel)
+                .class("btn btn-ghost")
+                .clickable()
+                .text("Lock wallet now")
+                .finish();
+            actions.on_click(lock_btn, TreeAction::LockWallet);
+        }
+        SettingSubpage::WalletHealth => {
+            let health = vm.services.dependency_health();
+            builder
+                .h2(panel)
+                .inline_style("margin:0;font-size:16px;")
+                .text("Wallet health");
+            builder.p(panel).text(health.summary.clone());
+            builder.p(panel).text(format!(
+                "Balance: {} · Bridge: {}",
+                format_bsv(vm.snap.balance.displayed_sats),
+                if vm.snap.bridge_online { "online" } else { "offline" }
+            ));
+            for probe in &health.probes {
+                builder.p(panel).text(format!(
+                    "{} — {} ({})",
+                    probe.label,
+                    probe.status.label(),
+                    probe.detail
+                ));
+            }
+        }
+        SettingSubpage::Support => {
+            let diag = pending_permission_diagnostics();
+            builder
+                .h2(panel)
+                .inline_style("margin:0;font-size:16px;")
+                .text("Support & diagnostics");
+            builder.p(panel).text(format!("App version: {APP_VERSION}"));
+            builder.p(panel).text(format!(
+                "Pending BRC-100 prompts: active={}, queued={}",
+                if diag.active.is_some() { 1 } else { 0 },
+                diag.queued.len()
+            ));
+        }
+        SettingSubpage::RecoverTx => {
+            builder
+                .h2(panel)
+                .inline_style("margin:0;font-size:16px;")
+                .text("Recover from transaction");
+            let in_id = builder
+                .input(panel)
+                .class("field-input")
+                .attr("type", "text")
+                .attr("placeholder", "Transaction ID (64 hex chars)")
+                .attr("aria-label", "Recovery txid")
+                .input_value(vm.settings_sub.recover_tx_input.clone())
+                .listener("input")
+                .finish();
+            actions.on_input(in_id, InputField::RecoverTxId);
+            if let Some(ref msg) = vm.settings_sub.recover_status {
+                builder.p(panel).text(msg.clone());
+            }
+            let btn = builder
+                .button(panel)
+                .class("btn btn-primary")
+                .clickable()
+                .text("Validate txid")
+                .finish();
+            actions.on_click(btn, TreeAction::CheckRecoverTx);
+        }
+        SettingSubpage::Logs => {
+            builder
+                .h2(panel)
+                .inline_style("margin:0;font-size:16px;")
+                .text("Session logs");
+            builder
+                .p(panel)
+                .text("Logs are privacy-scrubbed (pseudonymised hex ids, redacted amounts, no identity keys).");
+        }
+        SettingSubpage::ChartApps => {
+            let apps = crate::state::load_builtin_chart_apps();
+            builder
+                .h2(panel)
+                .inline_style("margin:0;font-size:16px;")
+                .text(format!("Signed chart apps ({})", apps.len()));
+            for app in apps {
+                builder
+                    .p(panel)
+                    .text(format!("{} ({})", app.name, app.id));
+            }
+        }
+        SettingSubpage::Labs => {
+            builder
+                .h2(panel)
+                .inline_style("margin:0;font-size:16px;")
+                .text("Labs");
+            for feat in LabFeature::ALL {
+                let on = vm.services.lab_enabled(feat);
+                let btn = builder
+                    .button(panel)
+                    .class(if on { "btn btn-primary" } else { "btn btn-ghost" })
+                    .clickable()
+                    .text(format!("{} {}", if on { "[x]" } else { "[ ]" }, feat.title()))
+                    .finish();
+                actions.on_click(btn, TreeAction::ToggleLab(feat));
+            }
+        }
+        SettingSubpage::About => {
+            builder
+                .h2(panel)
+                .inline_style("margin:0;font-size:16px;")
+                .text("About HandCash");
+            builder.p(panel).text(format!("Version: {APP_VERSION}"));
+            builder
+                .p(panel)
+                .text("Renderer: aeon-native (pure Rust AeonTree · Taffy + Parley + Vello)");
+            builder
+                .p(panel)
+                .text(format!("BRC-100 bridge: {}", vm.snap.bridge_http_url));
+        }
+        SettingSubpage::Statecharts => {
+            builder
+                .h2(panel)
+                .inline_style("margin:0;font-size:16px;")
+                .text("Live statecharts");
+            builder
+                .p(panel)
+                .text(format!("App: {:?}", vm.app_state));
+            builder
+                .p(panel)
+                .text(format!("Section: {:?}", vm.nav_section));
+            builder
+                .p(panel)
+                .text(format!("Child: {:?}", vm.nav_child));
+        }
+        SettingSubpage::WipeWallet => {
+            builder
+                .h2(panel)
+                .inline_style("margin:0;font-size:16px;")
+                .text("Wipe wallet");
+            let gate_msg = match vm.services.check_wipe_history_gate() {
+                Ok(msg) => format!("History gate: {msg}"),
+                Err(err) => format!("History gate warning: {err}"),
+            };
+            builder.p(panel).text(gate_msg);
+            let in_id = builder
+                .input(panel)
+                .class("field-input")
+                .attr("type", "text")
+                .attr("placeholder", "Type WIPE to confirm")
+                .attr("aria-label", "Confirm wipe")
+                .input_value(vm.settings_sub.wipe_confirm_input.clone())
+                .listener("input")
+                .finish();
+            actions.on_input(in_id, InputField::WipeConfirm);
+            if let Some(ref msg) = vm.settings_sub.wipe_status {
+                builder.p(panel).text(msg.clone());
+            }
+            let btn = builder
+                .button(panel)
+                .class("btn btn-ghost")
+                .clickable()
+                .text("Check wipe readiness")
+                .finish();
+            actions.on_click(btn, TreeAction::CheckWipeReadiness);
+        }
+    }
+}

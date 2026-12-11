@@ -4,10 +4,17 @@
 //! Direct in-process replacement for `electron/bridgeSidecar.ts`, `electron/httpServer.ts`,
 //! and `electron/devicePeerServer.ts` — no Node runtime or sidecar process required.
 
+use crate::brc185::{
+    brc185_response_headers, decode_b64url_exact, extract_query_param, is_canonical_brc100_method,
+    parse_strict_json, resolve_caller_context, sign_connect_proof, sign_descriptor_proof,
+    validate_loopback_host_header, validate_web_origin, Brc185State, ConnectionError,
+    ContinuityIdentity, EndpointRecord, WalletDescriptor, BRC185_DEFAULT_PORT_OFFSETS, BRC185_NAME,
+    BRC185_VENDOR,
+};
 use crate::bridge_protocol::{
-    bridge_cors_headers, bridge_deadline_message, bridge_deadline_ms, bridge_error_reply,
+    bridge_cors_headers, bridge_cors_headers_for_origin, bridge_deadline_message, bridge_deadline_ms, bridge_error_reply,
     device_peer_cors_headers, device_peer_origin_allowed, health_json, is_spend_method_path,
-    manifest_json, summarize_error_body, with_wallet_failure, BridgeReply,
+    manifest_json, summarize_error_body, validate_bridge_origin, with_wallet_failure, BridgeReply,
 };
 use crate::host_log::HostLog;
 use crate::http_wire::{
@@ -107,6 +114,14 @@ impl Drop for DevicePeerLease {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct BoundEndpoints {
+    http_port: u16,
+    http_has_ipv6: bool,
+    https_port: u16,
+    https_has_ipv6: bool,
+}
+
 pub struct Brc100Bridge {
     user_data_dir: PathBuf,
     log: Arc<HostLog>,
@@ -114,6 +129,8 @@ pub struct Brc100Bridge {
     direct_handler: Mutex<Option<DirectHandlerFn>>,
     direct_device_peer_handler: Mutex<Option<DirectHandlerFn>>,
     status: Mutex<BridgeStatusState>,
+    bound_endpoints: Mutex<BoundEndpoints>,
+    brc185: Brc185State,
     servers: Mutex<Option<RunningServers>>,
     device_peer_port: Mutex<u16>,
     device_peer: Mutex<DevicePeerState>,
@@ -129,6 +146,7 @@ pub struct Brc100Bridge {
 
 impl Brc100Bridge {
     pub fn new(user_data_dir: PathBuf, log: Arc<HostLog>) -> Arc<Self> {
+        let brc185 = Brc185State::open(user_data_dir.clone());
         Arc::new(Self {
             user_data_dir,
             log,
@@ -139,6 +157,8 @@ impl Brc100Bridge {
                 device_peer_port: DEVICE_PEER_PORT,
                 ..Default::default()
             }),
+            bound_endpoints: Mutex::new(BoundEndpoints::default()),
+            brc185,
             servers: Mutex::new(None),
             device_peer_port: Mutex::new(DEVICE_PEER_PORT),
             device_peer: Mutex::new(DevicePeerState::default()),
@@ -176,6 +196,17 @@ impl Brc100Bridge {
         F: Fn(&str, &str, &HashMap<String, String>, &str) -> BridgeReply + Send + Sync + 'static,
     {
         *self.direct_device_peer_handler.lock().unwrap() = Some(Arc::new(f));
+    }
+
+    /// Update the active internal account context for BRC-185 Section 6 epoch invalidation.
+    /// Any change immediately retires all live HTTP epoch bindings with `cause: account-changed`.
+    pub fn set_account_context(&self, context: Option<String>) {
+        self.brc185.set_account_context(context);
+    }
+
+    /// Rotate persisted BRC-185 continuity keys (e.g. on wallet reset) and retire active bindings.
+    pub fn reset_brc185_continuity(&self) {
+        self.brc185.reset_continuity();
     }
 
     fn emit(&self, channel: &str, payload: Value) {
@@ -434,43 +465,53 @@ impl Brc100Bridge {
             }
         };
 
-        let https_v4 = match TcpListener::bind(("127.0.0.1", https_port)) {
-            Ok(l) => l,
-            Err(e) => {
-                let msg = if e.kind() == std::io::ErrorKind::AddrInUse {
-                    format!("BRC-100 port {https_port} is already in use")
-                } else {
-                    format!("BRC-100 HTTPS bind failed: {e}")
-                };
-                self.log.append("error", "brc100", &msg);
-                let mut s = self.status.lock().unwrap();
-                s.online = false;
-                s.error = Some(msg);
-                drop(s);
-                self.emit("bridge-status", self.status_snapshot());
-                return;
-            }
-        };
-        let actual_https_port = https_v4.local_addr().map(|a| a.port()).unwrap_or(https_port);
+        let (https_v4, https_v6, actual_https_port) =
+            match Self::bind_loopback_ascending(https_port, bind_ipv6) {
+                Ok(bound) => bound,
+                Err(e) => {
+                    let msg = if e.kind() == std::io::ErrorKind::AddrInUse {
+                        format!("BRC-100 HTTPS ports {https_port}..={} are all in use", https_port.saturating_add(BRC185_DEFAULT_PORT_OFFSETS))
+                    } else {
+                        format!("BRC-100 HTTPS bind failed: {e}")
+                    };
+                    self.log.append("error", "brc100", &msg);
+                    let mut s = self.status.lock().unwrap();
+                    s.online = false;
+                    s.error = Some(msg);
+                    drop(s);
+                    self.emit("bridge-status", self.status_snapshot());
+                    return;
+                }
+            };
 
-        let http_v4 = match TcpListener::bind(("127.0.0.1", http_port)) {
-            Ok(l) => l,
-            Err(e) => {
-                let msg = if e.kind() == std::io::ErrorKind::AddrInUse {
-                    format!("BRC-100 port {http_port} is already in use")
-                } else {
-                    format!("BRC-100 HTTP bind failed: {e}")
-                };
-                self.log.append("error", "brc100", &msg);
-                let mut s = self.status.lock().unwrap();
-                s.online = false;
-                s.error = Some(msg);
-                drop(s);
-                self.emit("bridge-status", self.status_snapshot());
-                return;
-            }
-        };
-        let actual_http_port = http_v4.local_addr().map(|a| a.port()).unwrap_or(http_port);
+        let (http_v4, http_v6, actual_http_port) =
+            match Self::bind_loopback_ascending(http_port, bind_ipv6) {
+                Ok(bound) => bound,
+                Err(e) => {
+                    let msg = if e.kind() == std::io::ErrorKind::AddrInUse {
+                        format!("BRC-100 HTTP ports {http_port}..={} are all in use", http_port.saturating_add(BRC185_DEFAULT_PORT_OFFSETS))
+                    } else {
+                        format!("BRC-100 HTTP bind failed: {e}")
+                    };
+                    self.log.append("error", "brc100", &msg);
+                    let mut s = self.status.lock().unwrap();
+                    s.online = false;
+                    s.error = Some(msg);
+                    drop(s);
+                    self.emit("bridge-status", self.status_snapshot());
+                    return;
+                }
+            };
+
+        let https_has_ipv6 = https_v6.is_some();
+        let http_has_ipv6 = http_v6.is_some();
+        {
+            let mut ep = self.bound_endpoints.lock().unwrap();
+            ep.http_port = actual_http_port;
+            ep.http_has_ipv6 = http_has_ipv6;
+            ep.https_port = actual_https_port;
+            ep.https_has_ipv6 = https_has_ipv6;
+        }
 
         let running = Arc::new(AtomicBool::new(true));
         let mut addrs = Vec::new();
@@ -491,27 +532,16 @@ impl Brc100Bridge {
             &format!("BRC-100 HTTP on http://127.0.0.1:{actual_http_port}"),
         );
 
-        // Best-effort IPv6 loopback listeners (::1) for SDKs resolving `localhost` → ::1.
-        if bind_ipv6 {
-            for (port, tls) in [
-                (actual_https_port, Some(Arc::clone(&tls_config))),
-                (actual_http_port, None),
-            ] {
-                match TcpListener::bind(("::1", port)) {
-                    Ok(l) => {
-                        self.spawn_brc100_listener(l, tls, &running, &mut addrs, &mut threads);
-                        self.log
-                            .append("info", "brc100", &format!("BRC-100 also on [::1]:{port}"));
-                    }
-                    Err(e) => {
-                        self.log.append(
-                            "warn",
-                            "brc100",
-                            &format!("BRC-100 [::1]:{port} unavailable ({e})"),
-                        );
-                    }
-                }
-            }
+        // Spawn matching IPv6 loopback listeners when reserved on the same ports.
+        if let Some(l) = https_v6 {
+            self.spawn_brc100_listener(l, Some(Arc::clone(&tls_config)), &running, &mut addrs, &mut threads);
+            self.log
+                .append("info", "brc100", &format!("BRC-100 also on [::1]:{actual_https_port}"));
+        }
+        if let Some(l) = http_v6 {
+            self.spawn_brc100_listener(l, None, &running, &mut addrs, &mut threads);
+            self.log
+                .append("info", "brc100", &format!("BRC-100 also on [::1]:{actual_http_port}"));
         }
 
         // Record the configured LAN device-peer port; 0.0.0.0:<port> is bound only on demand
@@ -540,6 +570,7 @@ impl Brc100Bridge {
 
     pub fn stop(&self) {
         self.prompt_open.store(false, Ordering::Relaxed);
+        self.brc185.clear_all_bindings();
         self.fail_all_pending("WALLET_BRIDGE_UNAVAILABLE: HTTP server shutting down");
         if let Some(srv) = self.servers.lock().unwrap().take() {
             srv.running.store(false, Ordering::Relaxed);
@@ -621,6 +652,60 @@ impl Brc100Bridge {
         Ok(())
     }
 
+    /// BRC-185 Section 4.1 ascending localhost allocation.
+    /// Attempts exclusive bind at `start_port` and increments on `AddrInUse` up to the default
+    /// discovery offset ceiling (63). When `bind_ipv6` is true, reserves both `127.0.0.1` and
+    /// `[::1]` on the same port; if `[::1]` returns `AddrInUse`, advances to the next port so
+    /// `localhost` never splits traffic across two wallets.
+    fn bind_loopback_ascending(
+        start_port: u16,
+        bind_ipv6: bool,
+    ) -> std::io::Result<(TcpListener, Option<TcpListener>, u16)> {
+        if start_port == 0 {
+            let v4 = TcpListener::bind(("127.0.0.1", 0))?;
+            let port = v4.local_addr()?.port();
+            let v6 = if bind_ipv6 {
+                TcpListener::bind(("::1", port)).ok()
+            } else {
+                None
+            };
+            return Ok((v4, v6, port));
+        }
+        let mut last_err = None;
+        for offset in 0..=BRC185_DEFAULT_PORT_OFFSETS {
+            let Some(port) = start_port.checked_add(offset) else {
+                break;
+            };
+            let v4 = match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(l) => l,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if !bind_ipv6 {
+                return Ok((v4, None, port));
+            }
+            match TcpListener::bind(("::1", port)) {
+                Ok(v6) => return Ok((v4, Some(v6), port)),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    // Another listener holds [::1]:port — release IPv4 and try the next port.
+                    drop(v4);
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(_) => {
+                    // IPv6 loopback not available on this host; advertise 127.0.0.1 explicitly.
+                    return Ok((v4, None, port));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::AddrInUse, "no free loopback port")
+        }))
+    }
+
     fn spawn_brc100_listener(
         self: &Arc<Self>,
         listener: TcpListener,
@@ -629,6 +714,7 @@ impl Brc100Bridge {
         addrs: &mut Vec<SocketAddr>,
         threads: &mut Vec<thread::JoinHandle<()>>,
     ) {
+        let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
         if let Ok(addr) = listener.local_addr() {
             addrs.push(addr);
         }
@@ -653,10 +739,10 @@ impl Brc100Bridge {
                                     return;
                                 };
                                 let mut tls_stream = StreamOwned::new(conn, stream);
-                                bridge.handle_brc100_stream(&mut tls_stream, &conn_run);
+                                bridge.handle_brc100_stream(&mut tls_stream, &conn_run, true, local_port);
                             } else {
                                 let mut plain = stream;
-                                bridge.handle_brc100_stream(&mut plain, &conn_run);
+                                bridge.handle_brc100_stream(&mut plain, &conn_run, false, local_port);
                             }
                         });
                     }
@@ -707,7 +793,7 @@ impl Brc100Bridge {
         })
     }
 
-    fn handle_brc100_stream<S: Read + Write>(&self, stream: &mut S, running: &AtomicBool) {
+    fn handle_brc100_stream<S: Read + Write>(&self, stream: &mut S, running: &AtomicBool, is_https: bool, local_port: u16) {
         let cors = bridge_cors_headers();
         let mut reader = BufReader::new(stream);
         for served in 0..MAX_KEEP_ALIVE_REQUESTS {
@@ -755,73 +841,541 @@ impl Brc100Bridge {
             self.log
                 .append("info", "brc100", &format!("[HTTP] {} {}", req.method, req.path));
 
-            let write_res = if req.method == "OPTIONS" {
-                write_http_response_with_connection(
-                    reader.get_mut(),
-                    200,
-                    "text/plain; charset=utf-8",
-                    &cors,
-                    b"OK",
-                    keep_alive,
-                )
-            } else if req.method == "GET" && req.path == "/manifest.json" {
-                let body = manifest_json();
-                write_http_response_with_connection(
-                    reader.get_mut(),
-                    200,
-                    "application/json",
-                    &cors,
-                    body.as_bytes(),
-                    keep_alive,
-                )
-            } else if req.method == "GET" && req.path == "/health" {
-                let body = health_json();
-                write_http_response_with_connection(
-                    reader.get_mut(),
-                    200,
-                    "application/json",
-                    &cors,
-                    body.as_bytes(),
-                    keep_alive,
-                )
-            } else if req.method != "POST" {
-                let body = with_wallet_failure(
-                    405,
-                    &json!({
-                        "status": "error",
-                        "code": "METHOD_NOT_ALLOWED",
-                        "description": format!("HTTP {} is not allowed for {}; use POST.", req.method, req.path),
-                    })
-                    .to_string(),
-                    &req.path,
-                );
-                let mut headers = cors.clone();
-                headers.push(("Allow", "POST, OPTIONS"));
-                write_http_response_with_connection(
-                    reader.get_mut(),
-                    405,
-                    "application/json",
-                    &headers,
-                    body.as_bytes(),
-                    keep_alive,
-                )
+            let write_res = if Self::is_brc185_path(&req.path) {
+                self.handle_brc185_request(reader.get_mut(), &req, is_https, local_port, keep_alive)
             } else {
-                let reply = self.dispatch_brc100_request(&req);
-                let final_body = with_wallet_failure(reply.status, &reply.body, &req.path);
-                write_http_response_with_connection(
-                    reader.get_mut(),
-                    reply.status,
-                    "application/json",
-                    &cors,
-                    final_body.as_bytes(),
-                    keep_alive,
-                )
+                // Legacy routes enforce loopback Host validation and strict exact-origin CORS reflection
+                // (never wildcard `*`, never opaque `Origin: null`).
+                if let Err(msg) = validate_loopback_host_header(
+                    req.headers.get("host").map(String::as_str),
+                    0,
+                    is_https,
+                ) {
+                    let body = with_wallet_failure(
+                        403,
+                        &json!({
+                            "status": "error",
+                            "code": "INVALID_HOST",
+                            "description": msg,
+                        })
+                        .to_string(),
+                        &req.path,
+                    );
+                    write_http_response_with_connection(
+                        reader.get_mut(),
+                        403,
+                        "application/json",
+                        &cors,
+                        body.as_bytes(),
+                        keep_alive,
+                    )
+                } else {
+                    let validated_origin = match req.headers.get("origin") {
+                        Some(raw_origin) => match validate_bridge_origin(raw_origin) {
+                            Some(valid) => Ok(Some(valid)),
+                            None => Err(()),
+                        },
+                        None => Ok(None),
+                    };
+                    match validated_origin {
+                        Err(()) => {
+                            let body = with_wallet_failure(
+                                403,
+                                &json!({
+                                    "status": "error",
+                                    "code": "INVALID_ORIGIN",
+                                    "description": "Invalid or opaque Origin header",
+                                })
+                                .to_string(),
+                                &req.path,
+                            );
+                            write_http_response_with_connection(
+                                reader.get_mut(),
+                                403,
+                                "application/json",
+                                &cors,
+                                body.as_bytes(),
+                                keep_alive,
+                            )
+                        }
+                        Ok(ref origin_opt) => {
+                            let cors_owned = bridge_cors_headers_for_origin(origin_opt.as_deref());
+                            let cors_refs: Vec<(&str, &str)> = cors_owned
+                                .iter()
+                                .map(|(k, v)| (*k, v.as_str()))
+                                .collect();
+                            if req.method == "OPTIONS" {
+                                write_http_response_with_connection(
+                                    reader.get_mut(),
+                                    200,
+                                    "text/plain; charset=utf-8",
+                                    &cors_refs,
+                                    b"OK",
+                                    keep_alive,
+                                )
+                            } else if req.method == "GET" && req.path == "/manifest.json" {
+                                let body = manifest_json();
+                                write_http_response_with_connection(
+                                    reader.get_mut(),
+                                    200,
+                                    "application/json",
+                                    &cors_refs,
+                                    body.as_bytes(),
+                                    keep_alive,
+                                )
+                            } else if req.method == "GET" && req.path == "/health" {
+                                let body = health_json();
+                                write_http_response_with_connection(
+                                    reader.get_mut(),
+                                    200,
+                                    "application/json",
+                                    &cors_refs,
+                                    body.as_bytes(),
+                                    keep_alive,
+                                )
+                            } else if req.method != "POST" {
+                                let body = with_wallet_failure(
+                                    405,
+                                    &json!({
+                                        "status": "error",
+                                        "code": "METHOD_NOT_ALLOWED",
+                                        "description": format!("HTTP {} is not allowed for {}; use POST.", req.method, req.path),
+                                    })
+                                    .to_string(),
+                                    &req.path,
+                                );
+                                let mut headers = cors_refs.clone();
+                                headers.push(("Allow", "POST, OPTIONS"));
+                                write_http_response_with_connection(
+                                    reader.get_mut(),
+                                    405,
+                                    "application/json",
+                                    &headers,
+                                    body.as_bytes(),
+                                    keep_alive,
+                                )
+                            } else {
+                                let reply = self.dispatch_brc100_request(&req);
+                                let final_body = with_wallet_failure(reply.status, &reply.body, &req.path);
+                                write_http_response_with_connection(
+                                    reader.get_mut(),
+                                    reply.status,
+                                    "application/json",
+                                    &cors_refs,
+                                    final_body.as_bytes(),
+                                    keep_alive,
+                                )
+                            }
+                        }
+                    }
+                }
             };
 
             if !keep_alive || write_res.is_err() {
                 return;
             }
         }
+    }
+
+    fn is_brc185_path(path: &str) -> bool {
+        path == "/.well-known/brc-wallet"
+            || path == "/.well-known/brc-wallet/connect"
+            || path.starts_with("/.well-known/brc-wallet/connect/")
+            || path.starts_with("/brc185/v1/rpc/")
+    }
+
+    fn build_brc185_descriptor(
+        &self,
+        identity: &ContinuityIdentity,
+        responding_host: &str,
+        responding_port: u16,
+        responding_https: bool,
+    ) -> WalletDescriptor {
+        let ep = self.bound_endpoints.lock().unwrap().clone();
+        let mut endpoints = Vec::new();
+        if ep.http_port != 0 {
+            let host = if !responding_https {
+                responding_host
+            } else if ep.http_has_ipv6 {
+                "localhost"
+            } else {
+                "127.0.0.1"
+            };
+            endpoints.push(EndpointRecord {
+                id: "http-json".to_string(),
+                endpoint_type: "http-json".to_string(),
+                address: format!("http://{host}:{}", ep.http_port),
+            });
+        }
+        if ep.https_port != 0 {
+            let host = if responding_https {
+                responding_host
+            } else if ep.https_has_ipv6 {
+                "localhost"
+            } else {
+                "127.0.0.1"
+            };
+            endpoints.push(EndpointRecord {
+                id: "https-json".to_string(),
+                endpoint_type: "https-json".to_string(),
+                address: format!("https://{host}:{}", ep.https_port),
+            });
+        }
+        if endpoints.is_empty() && responding_port != 0 {
+            let (scheme, id, ty) = if responding_https {
+                ("https", "https-json", "https-json")
+            } else {
+                ("http", "http-json", "http-json")
+            };
+            endpoints.push(EndpointRecord {
+                id: id.to_string(),
+                endpoint_type: ty.to_string(),
+                address: format!("{scheme}://{responding_host}:{responding_port}"),
+            });
+        }
+        WalletDescriptor {
+            version: 1,
+            instance_id: identity.instance_id.clone(),
+            name: BRC185_NAME.to_string(),
+            instance_label: String::new(),
+            icon: None,
+            vendor: BRC185_VENDOR.to_string(),
+            continuity_key: identity.continuity_key.clone(),
+            endpoints,
+        }
+    }
+
+    fn write_brc185_response<S: Read + Write>(
+        stream: &mut S,
+        status: u16,
+        cors_origin: Option<&str>,
+        is_preflight: bool,
+        body: &[u8],
+        keep_alive: bool,
+    ) -> std::io::Result<()> {
+        let owned = brc185_response_headers(cors_origin, is_preflight);
+        let refs: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        write_http_response_with_connection(
+            stream,
+            status,
+            "application/json",
+            &refs,
+            body,
+            keep_alive,
+        )
+    }
+
+    fn handle_brc185_request<S: Read + Write>(
+        &self,
+        stream: &mut S,
+        req: &HttpRequest,
+        is_https: bool,
+        local_port: u16,
+        keep_alive: bool,
+    ) -> std::io::Result<()> {
+        let responding_host = match validate_loopback_host_header(
+            req.headers.get("host").map(String::as_str),
+            local_port,
+            is_https,
+        ) {
+            Ok(h) => h,
+            Err(msg) => {
+                let body = serde_json::to_string(&ConnectionError::protocol_error(msg, None)).unwrap();
+                return Self::write_brc185_response(stream, 403, None, false, body.as_bytes(), keep_alive);
+            }
+        };
+
+        if req.method == "OPTIONS" {
+            if let Some(raw_origin) = req.headers.get("origin") {
+                let Some(valid_origin) = validate_web_origin(raw_origin) else {
+                    let body = serde_json::to_string(&ConnectionError::protocol_error(
+                        "Invalid or opaque Origin header",
+                        None,
+                    ))
+                    .unwrap();
+                    return Self::write_brc185_response(stream, 403, None, false, body.as_bytes(), keep_alive);
+                };
+                return Self::write_brc185_response(stream, 204, Some(&valid_origin), true, b"", keep_alive);
+            }
+            return Self::write_brc185_response(stream, 204, None, true, b"", keep_alive);
+        }
+
+        let ctx = match resolve_caller_context(&req.headers) {
+            Ok(c) => c,
+            Err(err) => {
+                return Self::write_brc185_response(stream, err.status, None, false, err.body.as_bytes(), keep_alive);
+            }
+        };
+        let cors = ctx.cors_origin.as_deref();
+
+        if req.path == "/.well-known/brc-wallet" {
+            if req.method != "GET" {
+                let body = serde_json::to_string(&ConnectionError::protocol_error(
+                    "Use GET for /.well-known/brc-wallet",
+                    None,
+                ))
+                .unwrap();
+                return Self::write_brc185_response(stream, 405, cors, false, body.as_bytes(), keep_alive);
+            }
+            let Some(challenge) = extract_query_param(req.query.as_deref(), "challenge") else {
+                let body = serde_json::to_string(&ConnectionError::protocol_error(
+                    "Missing challenge query parameter",
+                    None,
+                ))
+                .unwrap();
+                return Self::write_brc185_response(stream, 400, cors, false, body.as_bytes(), keep_alive);
+            };
+            if decode_b64url_exact(&challenge, 32).is_err() {
+                let body = serde_json::to_string(&ConnectionError::protocol_error(
+                    "challenge must be 32-byte canonical unpadded base64url",
+                    None,
+                ))
+                .unwrap();
+                return Self::write_brc185_response(stream, 400, cors, false, body.as_bytes(), keep_alive);
+            }
+            let identity = self.brc185.identity_for_context(&ctx.application_context);
+            let descriptor =
+                self.build_brc185_descriptor(&identity, &responding_host, local_port, is_https);
+            return match sign_descriptor_proof(
+                &ctx.application_context,
+                &challenge,
+                &descriptor,
+                &identity.seed,
+            ) {
+                Ok(proof) => {
+                    let body = serde_json::to_string(&proof).unwrap();
+                    Self::write_brc185_response(stream, 200, cors, false, body.as_bytes(), keep_alive)
+                }
+                Err(msg) => {
+                    let body = serde_json::to_string(&ConnectionError::protocol_error(msg, None)).unwrap();
+                    Self::write_brc185_response(stream, 500, cors, false, body.as_bytes(), keep_alive)
+                }
+            };
+        }
+
+        if req.path == "/.well-known/brc-wallet/connect" {
+            if req.method != "POST" {
+                let body = serde_json::to_string(&ConnectionError::protocol_error(
+                    "Use POST for /.well-known/brc-wallet/connect",
+                    None,
+                ))
+                .unwrap();
+                return Self::write_brc185_response(stream, 405, cors, false, body.as_bytes(), keep_alive);
+            }
+            let parsed = match parse_strict_json(&req.body) {
+                Ok(Value::Object(map)) => map,
+                Ok(_) => {
+                    let body = serde_json::to_string(&ConnectionError::protocol_error(
+                        "Connect body must be a JSON object",
+                        None,
+                    ))
+                    .unwrap();
+                    return Self::write_brc185_response(stream, 400, cors, false, body.as_bytes(), keep_alive);
+                }
+                Err(msg) => {
+                    let body = serde_json::to_string(&ConnectionError::protocol_error(msg, None)).unwrap();
+                    return Self::write_brc185_response(stream, 400, cors, false, body.as_bytes(), keep_alive);
+                }
+            };
+            // BRC-185 Section 3 & 4.1: reject unknown fields.
+            let exact_keys = parsed.len() == 4
+                && parsed.contains_key("epoch")
+                && parsed.contains_key("challenge")
+                && parsed.contains_key("instanceId")
+                && parsed.contains_key("continuityKey");
+            if !exact_keys {
+                let body = serde_json::to_string(&ConnectionError::protocol_error(
+                    "Connect body must contain exactly epoch, challenge, instanceId, and continuityKey",
+                    None,
+                ))
+                .unwrap();
+                return Self::write_brc185_response(stream, 400, cors, false, body.as_bytes(), keep_alive);
+            }
+            let (Some(epoch), Some(challenge), Some(instance_id), Some(continuity_key)) = (
+                parsed.get("epoch").and_then(Value::as_str),
+                parsed.get("challenge").and_then(Value::as_str),
+                parsed.get("instanceId").and_then(Value::as_str),
+                parsed.get("continuityKey").and_then(Value::as_str),
+            ) else {
+                let body = serde_json::to_string(&ConnectionError::protocol_error(
+                    "Connect fields must all be strings",
+                    None,
+                ))
+                .unwrap();
+                return Self::write_brc185_response(stream, 400, cors, false, body.as_bytes(), keep_alive);
+            };
+            if decode_b64url_exact(challenge, 32).is_err() {
+                let body = serde_json::to_string(&ConnectionError::protocol_error(
+                    "challenge must be 32-byte canonical unpadded base64url",
+                    Some(epoch.to_string()),
+                ))
+                .unwrap();
+                return Self::write_brc185_response(stream, 400, cors, false, body.as_bytes(), keep_alive);
+            }
+            let identity = match self.brc185.bind_epoch(
+                &ctx.application_context,
+                epoch,
+                instance_id,
+                continuity_key,
+            ) {
+                Ok(id) => id,
+                Err(conn_err) => {
+                    let status = if conn_err.code == "PROTOCOL_ERROR" { 400 } else { 412 };
+                    let body = serde_json::to_string(&conn_err).unwrap();
+                    return Self::write_brc185_response(stream, status, cors, false, body.as_bytes(), keep_alive);
+                }
+            };
+            let descriptor =
+                self.build_brc185_descriptor(&identity, &responding_host, local_port, is_https);
+            return match sign_connect_proof(
+                &ctx.application_context,
+                epoch,
+                challenge,
+                &descriptor,
+                &identity.seed,
+            ) {
+                Ok(proof) => {
+                    let body = serde_json::to_string(&proof).unwrap();
+                    Self::write_brc185_response(stream, 200, cors, false, body.as_bytes(), keep_alive)
+                }
+                Err(msg) => {
+                    let body = serde_json::to_string(&ConnectionError::protocol_error(
+                        msg,
+                        Some(epoch.to_string()),
+                    ))
+                    .unwrap();
+                    Self::write_brc185_response(stream, 500, cors, false, body.as_bytes(), keep_alive)
+                }
+            };
+        }
+
+        if let Some(path_epoch) = req.path.strip_prefix("/.well-known/brc-wallet/connect/") {
+            if req.method != "DELETE" {
+                let body = serde_json::to_string(&ConnectionError::protocol_error(
+                    "Use DELETE for /.well-known/brc-wallet/connect/<epoch>",
+                    None,
+                ))
+                .unwrap();
+                return Self::write_brc185_response(stream, 405, cors, false, body.as_bytes(), keep_alive);
+            }
+            let (Some(epoch), Some(instance_id), Some(continuity_key)) = (
+                req.headers.get("brc-185-epoch").map(String::as_str),
+                req.headers.get("brc-185-instance").map(String::as_str),
+                req.headers.get("brc-185-key").map(String::as_str),
+            ) else {
+                let body = serde_json::to_string(&ConnectionError::provider_changed(
+                    "Missing BRC-185 binding headers",
+                    Some(path_epoch.to_string()),
+                    None,
+                ))
+                .unwrap();
+                return Self::write_brc185_response(stream, 412, cors, false, body.as_bytes(), keep_alive);
+            };
+            if epoch != path_epoch {
+                let body = serde_json::to_string(&ConnectionError::provider_changed(
+                    "BRC-185-Epoch header does not match path epoch",
+                    Some(path_epoch.to_string()),
+                    None,
+                ))
+                .unwrap();
+                return Self::write_brc185_response(stream, 412, cors, false, body.as_bytes(), keep_alive);
+            }
+            return match self.brc185.close_binding(
+                &ctx.application_context,
+                epoch,
+                instance_id,
+                continuity_key,
+            ) {
+                Ok(()) => Self::write_brc185_response(stream, 204, cors, false, b"", keep_alive),
+                Err(conn_err) => {
+                    let body = serde_json::to_string(&conn_err).unwrap();
+                    Self::write_brc185_response(stream, 412, cors, false, body.as_bytes(), keep_alive)
+                }
+            };
+        }
+
+        if let Some(method_name) = req.path.strip_prefix("/brc185/v1/rpc/") {
+            if req.method != "POST" {
+                let body = serde_json::to_string(&ConnectionError::protocol_error(
+                    "Use POST for /brc185/v1/rpc/<methodName>",
+                    None,
+                ))
+                .unwrap();
+                return Self::write_brc185_response(stream, 405, cors, false, body.as_bytes(), keep_alive);
+            }
+            if !is_canonical_brc100_method(method_name) {
+                let body = serde_json::to_string(&ConnectionError::protocol_error(
+                    "Unknown BRC-100 method",
+                    None,
+                ))
+                .unwrap();
+                return Self::write_brc185_response(stream, 404, cors, false, body.as_bytes(), keep_alive);
+            }
+            let (Some(epoch), Some(instance_id), Some(continuity_key)) = (
+                req.headers.get("brc-185-epoch").map(String::as_str),
+                req.headers.get("brc-185-instance").map(String::as_str),
+                req.headers.get("brc-185-key").map(String::as_str),
+            ) else {
+                let body = serde_json::to_string(&ConnectionError::provider_changed(
+                    "Missing BRC-185 binding headers",
+                    None,
+                    None,
+                ))
+                .unwrap();
+                return Self::write_brc185_response(stream, 412, cors, false, body.as_bytes(), keep_alive);
+            };
+            if let Err(conn_err) = self.brc185.validate_rpc_binding(
+                &ctx.application_context,
+                epoch,
+                instance_id,
+                continuity_key,
+            ) {
+                let body = serde_json::to_string(&conn_err).unwrap();
+                return Self::write_brc185_response(stream, 412, cors, false, body.as_bytes(), keep_alive);
+            }
+            if !req.body.is_empty() {
+                match parse_strict_json(&req.body) {
+                    Ok(Value::Object(_)) => {}
+                    Ok(_) => {
+                        let body = serde_json::to_string(&ConnectionError::protocol_error(
+                            "BRC-185 RPC body must be a JSON object",
+                            Some(epoch.to_string()),
+                        ))
+                        .unwrap();
+                        return Self::write_brc185_response(stream, 400, cors, false, body.as_bytes(), keep_alive);
+                    }
+                    Err(msg) => {
+                        let body = serde_json::to_string(&ConnectionError::protocol_error(
+                            msg,
+                            Some(epoch.to_string()),
+                        ))
+                        .unwrap();
+                        return Self::write_brc185_response(stream, 400, cors, false, body.as_bytes(), keep_alive);
+                    }
+                }
+            }
+            let rpc_req = HttpRequest {
+                method: "POST".to_string(),
+                path: format!("/{method_name}"),
+                query: req.query.clone(),
+                headers: req.headers.clone(),
+                body: req.body.clone(),
+                keep_alive: req.keep_alive,
+            };
+            let reply = self.dispatch_brc100_request(&rpc_req);
+            let final_body = with_wallet_failure(reply.status, &reply.body, &rpc_req.path);
+            return Self::write_brc185_response(
+                stream,
+                reply.status,
+                cors,
+                false,
+                final_body.as_bytes(),
+                keep_alive,
+            );
+        }
+
+        let body = serde_json::to_string(&ConnectionError::protocol_error("Unknown BRC-185 route", None)).unwrap();
+        Self::write_brc185_response(stream, 404, cors, false, body.as_bytes(), keep_alive)
     }
 
     fn dispatch_brc100_request(&self, req: &HttpRequest) -> BridgeReply {
@@ -1283,13 +1837,36 @@ mod tests {
         assert!(ver.contains("200 OK"), "{ver}");
         assert!(ver.contains(r#""echoPath":"/getVersion""#), "{ver}");
 
-        // 3b. OPTIONS CORS preflight succeeds; non-POST BRC-100 verbs return 405 Method Not Allowed.
+        // 3b. OPTIONS CORS preflight reflects validated exact Origin (never wildcard `*`),
+        // rejects opaque Origin: null and non-loopback Host, and non-POST BRC-100 verbs return 405.
         let preflight = raw_http_request(
+            http_addr,
+            "OPTIONS /getVersion HTTP/1.1\r\nHost: localhost\r\nOrigin: https://app.example\r\nConnection: close\r\n\r\n",
+        );
+        assert!(preflight.contains("200 OK"), "{preflight}");
+        assert!(preflight.contains("Access-Control-Allow-Origin: https://app.example"), "{preflight}");
+        assert!(!preflight.contains("Access-Control-Allow-Origin: *"), "{preflight}");
+
+        let no_origin_preflight = raw_http_request(
             http_addr,
             "OPTIONS /getVersion HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         );
-        assert!(preflight.contains("200 OK"), "{preflight}");
-        assert!(preflight.contains("Access-Control-Allow-Origin: *"), "{preflight}");
+        assert!(no_origin_preflight.contains("200 OK"), "{no_origin_preflight}");
+        assert!(!no_origin_preflight.contains("Access-Control-Allow-Origin:"), "{no_origin_preflight}");
+
+        let null_origin = raw_http_request(
+            http_addr,
+            "OPTIONS /getVersion HTTP/1.1\r\nHost: localhost\r\nOrigin: null\r\nConnection: close\r\n\r\n",
+        );
+        assert!(null_origin.contains("403 Forbidden"), "{null_origin}");
+        assert!(!null_origin.contains("Access-Control-Allow-Origin:"), "{null_origin}");
+
+        let evil_host = raw_http_request(
+            http_addr,
+            "POST /getVersion HTTP/1.1\r\nHost: evil.example\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        assert!(evil_host.contains("403 Forbidden"), "{evil_host}");
+        assert!(evil_host.contains("INVALID_HOST"), "{evil_host}");
 
         let bad_get = raw_http_request(
             http_addr,
@@ -1438,6 +2015,391 @@ mod tests {
             "20 keep-alive BRC-100 requests took too long: {:?}",
             started.elapsed()
         );
+        bridge.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn brc185_discovery_connect_rpc_account_change_and_disconnect() {
+        use crate::brc185::{
+            generate_uuid_v4, verify_connect_proof, verify_descriptor_proof, ConnectProof,
+            DescriptorProof,
+        };
+
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc185-srv-{stamp}"));
+        let log = HostLog::open(dir.join("logs"));
+        let bridge = Brc100Bridge::new(dir.clone(), log);
+        bridge.set_direct_handler(|_method, path, _headers, _body| {
+            if path == "/getVersion" {
+                BridgeReply {
+                    status: 200,
+                    body: json!({ "version": "handcash-1.3.724" }).to_string(),
+                }
+            } else {
+                BridgeReply {
+                    status: 200,
+                    body: json!({ "echo": path }).to_string(),
+                }
+            }
+        });
+        bridge.start_with_ports(0, 0, 0, false);
+        let status = bridge.status_snapshot();
+        let http_addr = status["httpUrl"].as_str().unwrap().trim_start_matches("http://");
+        let origin = "https://app.example";
+        let challenge = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+
+        // 1. Preflight reflects exact Origin (never * or null), includes PNA and BRC-185 headers.
+        let preflight = raw_http_request(
+            http_addr,
+            &format!(
+                "OPTIONS /.well-known/brc-wallet HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: {origin}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(preflight.contains("204 No Content"), "{preflight}");
+        assert!(preflight.contains(&format!("Access-Control-Allow-Origin: {origin}")), "{preflight}");
+        assert!(!preflight.contains("Access-Control-Allow-Origin: *"), "{preflight}");
+        assert!(preflight.contains("Access-Control-Allow-Private-Network: true"), "{preflight}");
+        assert!(preflight.contains("Cache-Control: no-store"), "{preflight}");
+        assert!(preflight.contains("Vary: Origin"), "{preflight}");
+        assert!(preflight.contains("DELETE"), "{preflight}");
+        assert!(preflight.contains("BRC-185-Epoch"), "{preflight}");
+
+        // 1b. Opaque null origin and non-loopback Host are rejected.
+        let bad_origin = raw_http_request(
+            http_addr,
+            &format!(
+                "GET /.well-known/brc-wallet?challenge={challenge} HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: null\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(bad_origin.contains("403 Forbidden"), "{bad_origin}");
+        assert!(!bad_origin.contains("Access-Control-Allow-Origin"), "{bad_origin}");
+
+        let bad_host = raw_http_request(
+            http_addr,
+            &format!(
+                "GET /.well-known/brc-wallet?challenge={challenge} HTTP/1.1\r\nHost: evil.example:3321\r\nOrigin: {origin}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(bad_host.contains("403 Forbidden"), "{bad_host}");
+
+        // 2. GET /.well-known/brc-wallet returns verified Ed25519 descriptor proof.
+        let disc = raw_http_request(
+            http_addr,
+            &format!(
+                "GET /.well-known/brc-wallet?challenge={challenge} HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: {origin}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(disc.contains("200 OK"), "{disc}");
+        assert!(disc.contains("Cache-Control: no-store"), "{disc}");
+        assert!(disc.contains("Vary: Origin"), "{disc}");
+        let (_, disc_body) = disc.split_once("\r\n\r\n").unwrap();
+        let proof: DescriptorProof = serde_json::from_str(disc_body).unwrap();
+        verify_descriptor_proof(origin, challenge, &proof).unwrap();
+        assert_eq!(proof.descriptor.version, 1);
+        assert_eq!(proof.descriptor.vendor, "io.handcash.desktop");
+        assert!(proof
+            .descriptor
+            .endpoints
+            .iter()
+            .any(|e| e.endpoint_type == "http-json" && e.address == format!("http://{http_addr}")));
+
+        // 3. POST /.well-known/brc-wallet/connect rejects duplicate keys and unknown fields.
+        let epoch = generate_uuid_v4();
+        let dup_body = format!(
+            r#"{{"epoch":"{epoch}","epoch":"{epoch}","challenge":"{challenge}","instanceId":"{}","continuityKey":"{}"}}"# ,
+            proof.descriptor.instance_id, proof.descriptor.continuity_key
+        );
+        let dup_res = raw_http_request(
+            http_addr,
+            &format!(
+                "POST /.well-known/brc-wallet/connect HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: {origin}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{dup_body}",
+                dup_body.len()
+            ),
+        );
+        assert!(dup_res.contains("400 Bad Request"), "{dup_res}");
+
+        // 3b. Valid connect returns verified connect proof.
+        let connect_challenge = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA";
+        let connect_body = json!({
+            "epoch": epoch,
+            "challenge": connect_challenge,
+            "instanceId": proof.descriptor.instance_id,
+            "continuityKey": proof.descriptor.continuity_key,
+        })
+        .to_string();
+        let conn_res = raw_http_request(
+            http_addr,
+            &format!(
+                "POST /.well-known/brc-wallet/connect HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: {origin}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{connect_body}",
+                connect_body.len()
+            ),
+        );
+        assert!(conn_res.contains("200 OK"), "{conn_res}");
+        let (_, conn_body) = conn_res.split_once("\r\n\r\n").unwrap();
+        let conn_proof: ConnectProof = serde_json::from_str(conn_body).unwrap();
+        verify_connect_proof(origin, &epoch, connect_challenge, &conn_proof).unwrap();
+
+        // 4. Bound RPC POST /brc185/v1/rpc/getVersion succeeds with matching headers.
+        let rpc_ok = raw_http_request(
+            http_addr,
+            &format!(
+                "POST /brc185/v1/rpc/getVersion HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: {origin}\r\nBRC-185-Epoch: {epoch}\r\nBRC-185-Instance: {}\r\nBRC-185-Key: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                proof.descriptor.instance_id, proof.descriptor.continuity_key
+            ),
+        );
+        assert!(rpc_ok.contains("200 OK"), "{rpc_ok}");
+        assert!(rpc_ok.contains("handcash-1.3.724"), "{rpc_ok}");
+
+        // 4b. Wrong Origin returns 412 PROVIDER_CHANGED not-sent.
+        let rpc_wrong_origin = raw_http_request(
+            http_addr,
+            &format!(
+                "POST /brc185/v1/rpc/getVersion HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: https://other.example\r\nBRC-185-Epoch: {epoch}\r\nBRC-185-Instance: {}\r\nBRC-185-Key: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                proof.descriptor.instance_id, proof.descriptor.continuity_key
+            ),
+        );
+        assert!(rpc_wrong_origin.contains("412 Precondition Failed"), "{rpc_wrong_origin}");
+        assert!(rpc_wrong_origin.contains("PROVIDER_CHANGED"), "{rpc_wrong_origin}");
+        assert!(rpc_wrong_origin.contains("not-sent"), "{rpc_wrong_origin}");
+
+        // 5. Account context change invalidates the epoch with cause: account-changed.
+        bridge.set_account_context(Some("acct-2:1:2".into()));
+        let rpc_after_switch = raw_http_request(
+            http_addr,
+            &format!(
+                "POST /brc185/v1/rpc/getVersion HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: {origin}\r\nBRC-185-Epoch: {epoch}\r\nBRC-185-Instance: {}\r\nBRC-185-Key: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                proof.descriptor.instance_id, proof.descriptor.continuity_key
+            ),
+        );
+        assert!(rpc_after_switch.contains("412 Precondition Failed"), "{rpc_after_switch}");
+        assert!(rpc_after_switch.contains("account-changed"), "{rpc_after_switch}");
+
+        // 6. Fresh epoch binds and DELETE closes it with 204 No Content.
+        let epoch2 = generate_uuid_v4();
+        let connect2 = json!({
+            "epoch": epoch2,
+            "challenge": connect_challenge,
+            "instanceId": proof.descriptor.instance_id,
+            "continuityKey": proof.descriptor.continuity_key,
+        })
+        .to_string();
+        let conn2_res = raw_http_request(
+            http_addr,
+            &format!(
+                "POST /.well-known/brc-wallet/connect HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: {origin}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{connect2}",
+                connect2.len()
+            ),
+        );
+        assert!(conn2_res.contains("200 OK"), "{conn2_res}");
+
+        let del_res = raw_http_request(
+            http_addr,
+            &format!(
+                "DELETE /.well-known/brc-wallet/connect/{epoch2} HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: {origin}\r\nBRC-185-Epoch: {epoch2}\r\nBRC-185-Instance: {}\r\nBRC-185-Key: {}\r\nConnection: close\r\n\r\n",
+                proof.descriptor.instance_id, proof.descriptor.continuity_key
+            ),
+        );
+        assert!(del_res.contains("204 No Content"), "{del_res}");
+
+        let after_del = raw_http_request(
+            http_addr,
+            &format!(
+                "POST /brc185/v1/rpc/getVersion HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: {origin}\r\nBRC-185-Epoch: {epoch2}\r\nBRC-185-Instance: {}\r\nBRC-185-Key: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                proof.descriptor.instance_id, proof.descriptor.continuity_key
+            ),
+        );
+        assert!(after_del.contains("412 Precondition Failed"), "{after_del}");
+
+        bridge.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn brc185_ascending_localhost_port_allocation() {
+        // Occupy a free base port and verify bind_loopback_ascending advances to base + 1.
+        let blocker = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base_port = blocker.local_addr().unwrap().port();
+        let (bound_v4, _v6, allocated_port) =
+            Brc100Bridge::bind_loopback_ascending(base_port, false).unwrap();
+        assert!(allocated_port > base_port, "expected port > {base_port}, got {allocated_port}");
+        assert!(allocated_port <= base_port.saturating_add(BRC185_DEFAULT_PORT_OFFSETS));
+        drop(bound_v4);
+        drop(blocker);
+    }
+
+    #[test]
+    fn brc185_and_brc325_preflight_nonweb_strict_json_and_canonical_method_guards() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc185-guard-{stamp}"));
+        let log = HostLog::open(dir.join("logs"));
+        let bridge = Brc100Bridge::new(dir.clone(), log);
+        // Intentionally start with no direct handler first to verify BRC-325 eliciting discovery
+        // succeeds non-interactively even before wallet unlock / handler registration.
+        bridge.start_with_ports(0, 0, 0, false);
+        let status = bridge.status_snapshot();
+        let http_addr = status["httpUrl"].as_str().unwrap().trim_start_matches("http://");
+        let origin = "https://dapp.example";
+
+        // 1. BRC-185 §4.1 + BRC-325 CORS/PNA preflight: 204, exact origin, PNA allowed, no credentials.
+        let preflight = raw_http_request(
+            http_addr,
+            &format!(
+                "OPTIONS /.well-known/brc-wallet HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: DELETE\r\nAccess-Control-Request-Private-Network: true\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(preflight.contains("204 No Content"), "{preflight}");
+        assert!(preflight.contains(&format!("Access-Control-Allow-Origin: {origin}")), "{preflight}");
+        assert!(preflight.contains("Access-Control-Allow-Private-Network: true"), "{preflight}");
+        assert!(preflight.contains("DELETE"), "{preflight}");
+        assert!(preflight.contains("BRC-185-Epoch"), "{preflight}");
+        assert!(preflight.contains("Cache-Control: no-store"), "{preflight}");
+        assert!(preflight.contains("Vary: Origin"), "{preflight}");
+        assert!(!preflight.contains("Access-Control-Allow-Credentials"), "{preflight}");
+
+        // Opaque Origin: null must be rejected with 403 and never reflected.
+        let null_preflight = raw_http_request(
+            http_addr,
+            &format!(
+                "OPTIONS /.well-known/brc-wallet HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: null\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(null_preflight.contains("403 Forbidden"), "{null_preflight}");
+        assert!(!null_preflight.contains("Access-Control-Allow-Origin: null"), "{null_preflight}");
+
+        // 2. Non-web caller using BRC-185-Context + Originator (no Origin) discovers, connects, and invokes RPC.
+        let challenge = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+        let disc = raw_http_request(
+            http_addr,
+            &format!(
+                "GET /.well-known/brc-wallet?challenge={challenge} HTTP/1.1\r\nHost: {http_addr}\r\nBRC-185-Context: cli://handcash-test\r\nOriginator: handcash-test.local\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(disc.contains("200 OK"), "{disc}");
+        assert!(!disc.contains("Access-Control-Allow-Origin:"), "{disc}");
+        let (_, disc_body) = disc.split_once("\r\n\r\n").unwrap();
+        let proof: crate::brc185::DescriptorProof = serde_json::from_str(disc_body).unwrap();
+        crate::brc185::verify_descriptor_proof("cli://handcash-test", challenge, &proof).unwrap();
+
+        let epoch = crate::brc185::generate_uuid_v4();
+        // Unknown field in connect body must fail with 400 PROTOCOL_ERROR.
+        let bad_connect = json!({
+            "epoch": epoch,
+            "challenge": challenge,
+            "instanceId": proof.descriptor.instance_id,
+            "continuityKey": proof.descriptor.continuity_key,
+            "extra": true,
+        })
+        .to_string();
+        let bad_conn_res = raw_http_request(
+            http_addr,
+            &format!(
+                "POST /.well-known/brc-wallet/connect HTTP/1.1\r\nHost: {http_addr}\r\nBRC-185-Context: cli://handcash-test\r\nOriginator: handcash-test.local\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_connect}",
+                bad_connect.len()
+            ),
+        );
+        assert!(bad_conn_res.contains("400 Bad Request"), "{bad_conn_res}");
+        assert!(bad_conn_res.contains("PROTOCOL_ERROR"), "{bad_conn_res}");
+
+        // Valid connect for non-web context.
+        let connect_body = json!({
+            "epoch": epoch,
+            "challenge": challenge,
+            "instanceId": proof.descriptor.instance_id,
+            "continuityKey": proof.descriptor.continuity_key,
+        })
+        .to_string();
+        let conn_res = raw_http_request(
+            http_addr,
+            &format!(
+                "POST /.well-known/brc-wallet/connect HTTP/1.1\r\nHost: {http_addr}\r\nBRC-185-Context: cli://handcash-test\r\nOriginator: handcash-test.local\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{connect_body}",
+                connect_body.len()
+            ),
+        );
+        assert!(conn_res.contains("200 OK"), "{conn_res}");
+
+        // 3. Unknown/non-canonical method on /brc185/v1/rpc/<method> is rejected with 404 PROTOCOL_ERROR before dispatch.
+        let unknown_rpc = raw_http_request(
+            http_addr,
+            &format!(
+                "POST /brc185/v1/rpc/health HTTP/1.1\r\nHost: {http_addr}\r\nBRC-185-Context: cli://handcash-test\r\nOriginator: handcash-test.local\r\nBRC-185-Epoch: {epoch}\r\nBRC-185-Instance: {}\r\nBRC-185-Key: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                proof.descriptor.instance_id, proof.descriptor.continuity_key
+            ),
+        );
+        assert!(unknown_rpc.contains("404 Not Found"), "{unknown_rpc}");
+        assert!(unknown_rpc.contains("PROTOCOL_ERROR"), "{unknown_rpc}");
+
+        // 4. Duplicate JSON keys on /brc185/v1/rpc/getVersion are rejected with 400 PROTOCOL_ERROR before dispatch.
+        let dup_body = "{\"a\":1,\"a\":2}";
+        let dup_rpc = raw_http_request(
+            http_addr,
+            &format!(
+                "POST /brc185/v1/rpc/getVersion HTTP/1.1\r\nHost: {http_addr}\r\nBRC-185-Context: cli://handcash-test\r\nOriginator: handcash-test.local\r\nBRC-185-Epoch: {epoch}\r\nBRC-185-Instance: {}\r\nBRC-185-Key: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{dup_body}",
+                proof.descriptor.instance_id, proof.descriptor.continuity_key, dup_body.len()
+            ),
+        );
+        assert!(dup_rpc.contains("400 Bad Request"), "{dup_rpc}");
+        assert!(dup_rpc.contains("PROTOCOL_ERROR"), "{dup_rpc}");
+
+        bridge.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_bridge_routes_reject_wildcard_cors_null_origin_and_non_loopback_host() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-p0-8-{stamp}"));
+        let log = HostLog::open(dir.join("logs"));
+        let bridge = Brc100Bridge::new(dir.clone(), log);
+        bridge.set_direct_handler(|_m, _p, _h, _b| BridgeReply {
+            status: 200,
+            body: json!({ "version": "test" }).to_string(),
+        });
+        bridge.start_with_ports(0, 0, 0, false);
+        bridge.mark_renderer_ready();
+        let status = bridge.status_snapshot();
+        let http_addr = status["httpUrl"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("http://");
+        let crlf = format!("{}{}", char::from(13u8), char::from(10u8));
+
+        // 1. Legacy OPTIONS preflight reflects validated exact origin, never wildcard *.
+        let opt_ok = raw_http_request(
+            http_addr,
+            &format!("OPTIONS /getVersion HTTP/1.1{crlf}Host: {http_addr}{crlf}Origin: https://app.example{crlf}Connection: close{crlf}{crlf}"),
+        );
+        assert!(opt_ok.contains("204 No Content") || opt_ok.contains("200 OK"), "{opt_ok}");
+        assert!(opt_ok.contains("Access-Control-Allow-Origin: https://app.example"), "{opt_ok}");
+        assert!(!opt_ok.contains("Access-Control-Allow-Origin: *"), "{opt_ok}");
+
+        // 2. Legacy POST with Origin: null is rejected (403) and never emits wildcard CORS.
+        let null_post = raw_http_request(
+            http_addr,
+            &format!("POST /getVersion HTTP/1.1{crlf}Host: {http_addr}{crlf}Origin: null{crlf}Content-Length: 2{crlf}Connection: close{crlf}{crlf}{{}}"),
+        );
+        assert!(null_post.contains("403 Forbidden"), "{null_post}");
+        assert!(!null_post.contains("Access-Control-Allow-Origin:"), "{null_post}");
+
+        // 3. Legacy POST with non-loopback Host header (DNS rebinding) is rejected (403).
+        let rebind = raw_http_request(
+            http_addr,
+            &format!("POST /getVersion HTTP/1.1{crlf}Host: evil.example:3321{crlf}Origin: https://app.example{crlf}Content-Length: 2{crlf}Connection: close{crlf}{crlf}{{}}"),
+        );
+        assert!(rebind.contains("403 Forbidden"), "{rebind}");
+        assert!(!rebind.contains("Access-Control-Allow-Origin:"), "{rebind}");
+
+        // 4. Legacy GET /health never emits wildcard CORS *.
+        let health = raw_http_request(
+            http_addr,
+            &format!("GET /health HTTP/1.1{crlf}Host: {http_addr}{crlf}Connection: close{crlf}{crlf}"),
+        );
+        assert!(health.contains("200 OK"), "{health}");
+        assert!(!health.contains("Access-Control-Allow-Origin: *"), "{health}");
+
         bridge.stop();
         let _ = std::fs::remove_dir_all(dir);
     }

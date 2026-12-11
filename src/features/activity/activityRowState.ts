@@ -22,7 +22,12 @@ import type { LiveAction } from '../../wallet/actionLifecycle'
 import { appDisplayName } from '../../wallet/appIdentity'
 import { WALLET_ACTIVITY_ORIGIN, type ActivityEntry } from '../../wallet/appActivity'
 import { confirmationsFromHeights, formatSettlementLabel } from '../../wallet/settlementCopy'
-import type { ArcStatus } from '../../wallet/txLifecycle'
+import type {
+  ArcStatus,
+  TxDiagnosticCode,
+  TxInvalidationCause,
+  TxStatus,
+} from '../../wallet/txLifecycle'
 
 export type ActivityRowState =
   | ActionStage
@@ -30,6 +35,9 @@ export type ActivityRowState =
   | 'signed'
   | 'sent'
   | 'seen'
+  | 'retrying'
+  | 'orphaned'
+  | 'invalidated'
   | 'settled'
   | 'failed'
 
@@ -69,13 +77,39 @@ export function activityRowState(args: {
   live: LiveAction | null
   chainProof?: 'unconfirmed' | 'headerProven' | null
   arcStatus?: ArcStatus | null
+  txStatus?: TxStatus | null
+  diagnostic?: TxDiagnosticCode | null
+  invalidationCause?: TxInvalidationCause | null
+  conflictTxid?: string | null
+  retrying?: boolean
 }): ActivityRowState {
-  const { entry, live, chainProof, arcStatus } = args
+  const {
+    entry,
+    live,
+    chainProof,
+    arcStatus,
+    txStatus,
+    diagnostic,
+    invalidationCause,
+    conflictTxid,
+    retrying,
+  } = args
   // A live phase is only the work before a signature. A txid means the send is
   // assumed: Broadcasting is not a pending state, and miner acceptance does not
   // hold the row. Chain proof is what moves Signed to Unconfirmed or Confirmed.
   // Arcade rejecting it later repaints through the record.
   if (live && isStage(live.face) && !live.txid) return live.face
+  if (txStatus === 'REORG_ORPHANED') return 'orphaned'
+  if (
+    invalidationCause != null ||
+    conflictTxid != null ||
+    diagnostic === 'ARC_DOUBLE_SPEND' ||
+    arcStatus === 'DOUBLE_SPEND_ATTEMPTED' ||
+    (txStatus === 'FAILED_REJECTED' &&
+      (diagnostic === 'ARC_REJECTED' || arcStatus === 'REJECTED'))
+  ) {
+    return 'invalidated'
+  }
   if (entry.status === 'failed') return 'failed'
   if (live?.face === 'failed' && entry.status !== 'complete') return 'failed'
   // The tx record belongs to the transaction, not to one direction of an
@@ -84,6 +118,7 @@ export function activityRowState(args: {
   // the opposite of the work that remains.
   if (entry.kind === 'earned' && entry.status === 'pending') return 'receiving'
   if (chainProof === 'headerProven') return 'settled'
+  if (retrying && arcStatus !== 'SEEN_ON_NETWORK') return 'retrying'
   if (arcStatus === 'SEEN_ON_NETWORK') return 'seen'
   if (
     arcStatus === 'STORED' ||
@@ -99,12 +134,16 @@ export function activityRowState(args: {
 /** Words for the state slot; null means the row keeps its timestamp. */
 export function activityRowStateLabel(
   state: ActivityRowState,
-  heights?: { minedHeight?: number | null; tipHeight?: number | null }
+  heights?: { minedHeight?: number | null; tipHeight?: number | null; retryAttempts?: number | null }
 ): string | null {
   if (isStage(state)) return ACTION_STAGE_LABELS[state]
   if (state === 'receiving') return 'Receiving'
   if (state === 'settled') return null
   if (state === 'failed') return 'Failed'
+  if (state === 'retrying') {
+    const attempts = heights?.retryAttempts ?? 0
+    return attempts > 0 ? `Retrying (${attempts})` : 'Retrying broadcast'
+  }
   return formatSettlementLabel({
     phrase: state,
     confirmations: confirmationsFromHeights(heights?.minedHeight, heights?.tipHeight),

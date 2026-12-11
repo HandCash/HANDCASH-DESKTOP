@@ -50,7 +50,11 @@ pub const MARKET_PROVENANCE_VERSION: u8 = 2;
 pub const MARKET_MAX_PROVENANCE_JSON_BYTES: usize = 1_000_000;
 pub const MARKET_FEE_IDENTITY_KEY: &str =
     "0365ee5b1907426b54e10ef9e4474c26f12329e67bdc63657ec61e9ed9c230b43d";
+/// Legacy v1 static mainnet P2PKH address for `MARKET_FEE_IDENTITY_KEY`.
+/// New v2 listings derive a fresh per-settlement BRC-29 fee address via `derive_market_fee_address`.
 pub const MARKET_FEE_PAY_TO_ADDRESS: &str = "17M4gYpygf4GvbFuS65z4fV6712t9Kth4Y";
+/// BRC-29 derivation prefix for per-listing marketplace fee outputs (matches BRC-CLOUD `brc29.js`).
+pub const MARKET_FEE_DERIVATION_PREFIX: &str = "market-fee";
 pub const MARKET_FEE_BASIS_POINTS: u64 = 500;
 pub const MARKET_OFFER_DEPOSIT_SATS: u64 = 1;
 pub const MARKET_PURCHASE_INTENT_PROTOCOL: &str = "HandCash-Market-Purchase-Intent-v1";
@@ -337,6 +341,32 @@ pub fn calculate_market_settlement(price_sats: u64) -> Result<MarketSettlementAm
     })
 }
 
+/// Derive a fresh per-listing BRC-29 P2PKH fee address from `fee_identity_key` and listing `nonce`.
+/// Matches `deriveMarketFeeOutput` in `BRC-CLOUD/src/brc29.js` and `deriveMarketFeeAddress` in TS.
+pub fn derive_market_fee_address(fee_identity_key: &str, nonce: &str) -> Result<String, BridgeReply> {
+    let key_hex = fee_identity_key.trim().to_ascii_lowercase();
+    let _ = normalize_hex_exact(&key_hex, 33, "feeIdentityKey")?;
+    let suffix = nonce.trim().to_ascii_lowercase();
+    let _ = normalize_hex_exact(&suffix, 16, "offer nonce")?;
+    let key_id = format!("{MARKET_FEE_DERIVATION_PREFIX} {suffix}");
+    let anyone = KeyDeriver::new(anyone_private_key());
+    let derived_pub = anyone
+        .derive_public_key(
+            BRC29_PROTOCOL,
+            &key_id,
+            Counterparty::PublicKeyHex(key_hex),
+            false,
+        )
+        .map_err(|_| {
+            err_reply(
+                400,
+                "MARKET_FEE_ADDRESS_MISMATCH",
+                "Listing fee identity does not derive a valid BRC-29 market fee address.",
+            )
+        })?;
+    Ok(p2pkh_address_from_pubkey(&derived_pub, false))
+}
+
 /// 1:1 with `marketFeePayToAddress` in `src/wallet/marketListing.ts`.
 pub fn validate_market_fee_terms(listing: &Value) -> Result<String, BridgeReply> {
     let fee_key = listing
@@ -369,15 +399,52 @@ pub fn validate_market_fee_terms(listing: &Value) -> Result<String, BridgeReply>
             "Listing fee identity does not derive the configured market address.",
         )
     })?;
-    let derived = p2pkh_address_from_pubkey(&compressed, false);
-    if derived != MARKET_FEE_PAY_TO_ADDRESS {
+    let static_address = p2pkh_address_from_pubkey(&compressed, false);
+
+    let mut nonce = listing
+        .get("nonce")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if nonce.is_none() {
+        if let Some(script_hex) = listing.get("offerLockingScript").and_then(Value::as_str) {
+            if let Ok(parsed) = parse_market_offer(script_hex) {
+                if !parsed.nonce.is_empty() {
+                    nonce = Some(parsed.nonce);
+                }
+            }
+        }
+    }
+
+    if let Some(nonce_val) = nonce {
+        let derived = derive_market_fee_address(fee_key, &nonce_val)?;
+        let advertised = listing
+            .get("feePayTo")
+            .or_else(|| listing.get("feePayoutAddress"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if advertised.is_none() || advertised == Some(derived.as_str()) {
+            return Ok(derived);
+        }
+        if advertised == Some(static_address.as_str()) && static_address == MARKET_FEE_PAY_TO_ADDRESS {
+            return Ok(static_address);
+        }
+        return Err(err_reply(
+            400,
+            "MARKET_FEE_ADDRESS_MISMATCH",
+            "Listing fee address does not match the per-settlement BRC-29 fee derivation.",
+        ));
+    }
+
+    if static_address != MARKET_FEE_PAY_TO_ADDRESS {
         return Err(err_reply(
             400,
             "MARKET_FEE_ADDRESS_MISMATCH",
             "Listing fee identity does not derive the configured market address.",
         ));
     }
-    Ok(derived)
+    Ok(static_address)
 }
 
 /// Sighash byte of the first push of an unlocking script hex, or `None`.
@@ -1586,14 +1653,28 @@ fn market_offer_field_bytes(fields: &MarketOfferFields) -> Result<Vec<Vec<u8>>, 
         .map_err(|e| err_reply(400, "INVALID_PARAM", &format!("Invalid offer payTo: {e}")))?;
     let fee_pub = normalize_hex_exact(&fields.fee_identity_key, 33, "feeIdentityKey")?;
     let fee_addr = p2pkh_address_from_pubkey(&fee_pub, false);
-    if fee_addr != fields.fee_pay_to.trim() {
-        return Err(err_reply(
-            400,
-            "MARKET_FEE_ADDRESS_MISMATCH",
-            "Offer fee address does not match fee identity",
-        ));
+    let nonce = normalize_hex_exact(&fields.nonce, 16, "offer nonce")?;
+    let nonce_hex = encode_hex(&nonce);
+    let actual_fee_addr = fields.fee_pay_to.trim();
+    if fields.version == 1 {
+        if fee_addr != actual_fee_addr {
+            return Err(err_reply(
+                400,
+                "MARKET_FEE_ADDRESS_MISMATCH",
+                "Offer fee address does not match fee identity",
+            ));
+        }
+    } else {
+        let derived_fee_addr = derive_market_fee_address(&fields.fee_identity_key, &nonce_hex)?;
+        if actual_fee_addr != derived_fee_addr && actual_fee_addr != fee_addr {
+            return Err(err_reply(
+                400,
+                "MARKET_FEE_ADDRESS_MISMATCH",
+                "Offer fee address does not match derived BRC-29 fee identity",
+            ));
+        }
     }
-    let fee_script = address_to_locking_script(fields.fee_pay_to.trim())
+    let fee_script = address_to_locking_script(actual_fee_addr)
         .map_err(|e| err_reply(400, "INVALID_PARAM", &format!("Invalid offer feePayTo: {e}")))?;
     if fields.gross_price_sats < 20 {
         return Err(err_reply(400, "INVALID_MARKET_PRICE", "Offer gross price must be at least 20 satoshis"));
@@ -1606,7 +1687,6 @@ fn market_offer_field_bytes(fields: &MarketOfferFields) -> Result<Vec<Vec<u8>>, 
         return Err(err_reply(400, "INVALID_PARAM", "Invalid offer provenance size"));
     }
     let prov_hash = normalize_hex_exact(&fields.provenance_hash, 32, "provenance hash")?;
-    let nonce = normalize_hex_exact(&fields.nonce, 16, "offer nonce")?;
     let mut out = vec![
         fields.magic.as_bytes().to_vec(),
         vec![fields.version],
@@ -2302,6 +2382,10 @@ pub fn create_market_listing_advert(
     };
     let pay_to = p2pkh_address_from_pubkey(&payout_pub, false);
     let nonce = encode_hex(&rnd2.as_bytes()[..16]);
+    let fee_pay_to = match derive_market_fee_address(MARKET_FEE_IDENTITY_KEY, &nonce) {
+        Ok(addr) => addr,
+        Err(reply) => return reply,
+    };
 
     let fields = MarketOfferFields {
         magic: MARKET_OFFER_MAGIC.to_string(),
@@ -2312,7 +2396,7 @@ pub fn create_market_listing_advert(
         pay_to: pay_to.clone(),
         gross_price_sats: price_sats,
         fee_identity_key: MARKET_FEE_IDENTITY_KEY.to_string(),
-        fee_pay_to: MARKET_FEE_PAY_TO_ADDRESS.to_string(),
+        fee_pay_to: fee_pay_to.clone(),
         fee_basis_points: MARKET_FEE_BASIS_POINTS,
         exact_fee_sats: amounts.fee_sats,
         provenance_hash: provenance_hash.clone(),
@@ -2444,7 +2528,7 @@ pub fn create_market_listing_advert(
         &offer_locking_script,
         &pay_to,
         price_sats,
-        MARKET_FEE_PAY_TO_ADDRESS,
+        &fee_pay_to,
         &listing_privkey,
     ) {
         Ok(u) => u,
@@ -2714,6 +2798,10 @@ fn create_token_market_listing_advert(
         Ok(v) => v,
         Err(e) => return err_reply(400, "ITEM_ORIGIN_UNPROVEN", &format!("Invalid token proof JSON: {e}")),
     };
+    let fee_pay_to = match derive_market_fee_address(MARKET_FEE_IDENTITY_KEY, &nonce) {
+        Ok(addr) => addr,
+        Err(reply) => return reply,
+    };
 
     let fields = MarketOfferFields {
         magic: MARKET_OFFER_MAGIC.to_string(),
@@ -2724,7 +2812,7 @@ fn create_token_market_listing_advert(
         pay_to: pay_to.clone(),
         gross_price_sats: price_sats,
         fee_identity_key: MARKET_FEE_IDENTITY_KEY.to_string(),
-        fee_pay_to: MARKET_FEE_PAY_TO_ADDRESS.to_string(),
+        fee_pay_to: fee_pay_to.clone(),
         fee_basis_points: MARKET_FEE_BASIS_POINTS,
         exact_fee_sats: amounts.fee_sats,
         provenance_hash: provenance_hash.clone(),
@@ -2908,7 +2996,7 @@ fn create_token_market_listing_advert(
         &offer_locking_script,
         &pay_to,
         price_sats,
-        MARKET_FEE_PAY_TO_ADDRESS,
+        &fee_pay_to,
         &lot_holder_privkey,
         &listing_privkey,
     ) {
@@ -3738,10 +3826,36 @@ mod tests {
 
     #[test]
     fn fee_terms_and_sighash_checks() {
+        // Golden vector verified against BRC-CLOUD src/brc29.js deriveMarketFeeOutput.
+        let golden_nonce = "0123456789abcdeffedcba9876543210";
+        let golden_addr = derive_market_fee_address(MARKET_FEE_IDENTITY_KEY, golden_nonce).unwrap();
+        assert_eq!(golden_addr, "1EpwBuYiywJYGXNRWfdbRtLLkjL38CJfxE");
+        assert_ne!(golden_addr, MARKET_FEE_PAY_TO_ADDRESS);
+
         let prov = json!({"version": 2, "origin": "x"});
         let (h, _) = hash_market_provenance(&prov).unwrap();
+        // Legacy v1 listing explicitly committing static address remains accepted.
         let listing = sample_listing(1_000, &h);
         assert_eq!(validate_market_fee_terms(&listing).unwrap(), MARKET_FEE_PAY_TO_ADDRESS);
+
+        // v2 listing with derived BRC-29 fee address (feePayTo or feePayoutAddress).
+        let mut v2_listing = listing.clone();
+        v2_listing["nonce"] = json!(golden_nonce);
+        v2_listing["feePayTo"] = json!(golden_addr.clone());
+        assert_eq!(validate_market_fee_terms(&v2_listing).unwrap(), golden_addr);
+
+        // Overlay index response shape (feePayoutAddress without feePayTo).
+        let mut indexed_listing = v2_listing.clone();
+        indexed_listing.as_object_mut().unwrap().remove("feePayTo");
+        indexed_listing["feePayoutAddress"] = json!(golden_addr.clone());
+        assert_eq!(validate_market_fee_terms(&indexed_listing).unwrap(), golden_addr);
+
+        // Mismatched fee address must fail closed.
+        let mut bad_fee = v2_listing.clone();
+        let other_addr = derive_market_fee_address(MARKET_FEE_IDENTITY_KEY, &"aa".repeat(16)).unwrap();
+        bad_fee["feePayTo"] = json!(other_addr);
+        assert!(validate_market_fee_terms(&bad_fee).is_err());
+
         let amt = calculate_market_settlement(1_000).unwrap();
         assert!(listing_has_buyer_completable_settlement(&listing, Some(amt)).is_some());
 

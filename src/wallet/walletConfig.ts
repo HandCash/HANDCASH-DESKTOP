@@ -63,9 +63,10 @@ export const MARKET_FEE_IDENTITY_KEY =
   '0365ee5b1907426b54e10ef9e4474c26f12329e67bdc63657ec61e9ed9c230b43d'
 
 /**
- * Static mainnet P2PKH destination of MARKET_FEE_IDENTITY_KEY. Settlement
- * creation derives the address from the signed listing and requires this exact
- * value, so the root identity key can spend the fee and the Worker can verify it.
+ * @deprecated Legacy v1 static mainnet P2PKH destination of MARKET_FEE_IDENTITY_KEY.
+ * New v2 listings derive a fresh per-settlement BRC-29 fee address from
+ * `MARKET_FEE_IDENTITY_KEY` + listing `nonce` (`deriveMarketFeeAddress`).
+ * Retained solely for settling/verifying legacy v1 listings.
  */
 export const MARKET_FEE_PAY_TO_ADDRESS = '17M4gYpygf4GvbFuS65z4fV6712t9Kth4Y'
 

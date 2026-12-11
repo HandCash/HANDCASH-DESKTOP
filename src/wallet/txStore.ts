@@ -11,6 +11,7 @@ import {
   normalizeOutpointKey,
   type ArcStatus,
   type TxDiagnosticCode,
+  type TxInvalidationCause,
   type TxRecord,
   type TxStatus,
   txStatusFromArc,
@@ -76,6 +77,20 @@ function coerceRecord(row: unknown): TxRecord | null {
     arcStatus: (r.arcStatus as ArcStatus | null) ?? null,
     diagnostic: (r.diagnostic as TxDiagnosticCode | null) ?? null,
     diagnosticDetail: typeof r.diagnosticDetail === 'string' ? r.diagnosticDetail : null,
+    invalidationCause:
+      r.invalidationCause === 'double-spend' ||
+      r.invalidationCause === 'input-spent-elsewhere' ||
+      r.invalidationCause === 'parent-rejected' ||
+      r.invalidationCause === 'network-rejected'
+        ? r.invalidationCause
+        : null,
+    conflictTxid:
+      typeof r.conflictTxid === 'string' && /^[0-9a-f]{64}$/i.test(r.conflictTxid.trim())
+        ? r.conflictTxid.trim().toLowerCase()
+        : null,
+    doubleSpentOutpoints: Array.isArray(r.doubleSpentOutpoints)
+      ? [...new Set(r.doubleSpentOutpoints.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map(normalizeOutpointKey))]
+      : [],
     minedHeight:
       typeof r.minedHeight === 'number' && Number.isFinite(r.minedHeight)
         ? Math.trunc(r.minedHeight)
@@ -213,6 +228,9 @@ export function createDraftTx(args: {
     arcStatus: null,
     diagnostic: null,
     diagnosticDetail: null,
+    invalidationCause: null,
+    conflictTxid: null,
+    doubleSpentOutpoints: [],
     minedHeight: null,
     chainProof: null,
     createdAt: now,
@@ -233,6 +251,9 @@ export function transitionTx(
       | 'arcStatus'
       | 'diagnostic'
       | 'diagnosticDetail'
+      | 'invalidationCause'
+      | 'conflictTxid'
+      | 'doubleSpentOutpoints'
       | 'minedHeight'
       | 'chainProof'
       | 'inputOutpoints'
@@ -253,6 +274,12 @@ export function transitionTx(
     ...patch,
     status: to,
     txid: patch?.txid !== undefined ? patch.txid?.toLowerCase() ?? null : cur.txid,
+    conflictTxid:
+      patch?.conflictTxid !== undefined
+        ? patch.conflictTxid && /^[0-9a-f]{64}$/i.test(patch.conflictTxid.trim())
+          ? patch.conflictTxid.trim().toLowerCase()
+          : null
+        : (cur.conflictTxid ?? null),
     inputOutpoints: patch?.inputOutpoints
       ? patch.inputOutpoints.map(normalizeOutpointKey)
       : cur.inputOutpoints,
@@ -274,6 +301,7 @@ export function applyArcStatus(id: string, arc: ArcStatus): TxRecord | null {
       arcStatus: arc,
       diagnostic: diag,
       diagnosticDetail: diag,
+      invalidationCause: arc === 'DOUBLE_SPEND_ATTEMPTED' ? 'double-spend' : 'network-rejected',
     })
   }
   // ARC MINED → stay SEEN_IN_MEMPOOL until BUMP verifies.
@@ -307,6 +335,8 @@ export function markTxMined(id: string, height: number): TxRecord | null {
     arcStatus: 'MINED',
     diagnostic: null,
     diagnosticDetail: null,
+    invalidationCause: null,
+    conflictTxid: null,
   })
 }
 
@@ -321,12 +351,97 @@ export function markTxFailed(
   })
 }
 
+/** Record structured invalidation (double-spend, competing input, parent reject, or node reject) by txid. */
+export function markTxInvalidatedByTxid(args: {
+  txid: string
+  cause: TxInvalidationCause
+  detail?: string | null
+  conflictTxid?: string | null
+  doubleSpentOutpoints?: readonly string[]
+  arcStatus?: ArcStatus | null
+  diagnostic?: TxDiagnosticCode | null
+}): TxRecord | null {
+  const needle = args.txid.trim().toLowerCase()
+  if (!/^[0-9a-f]{64}$/.test(needle)) return null
+  const conflict =
+    args.conflictTxid && /^[0-9a-f]{64}$/i.test(args.conflictTxid.trim())
+      ? args.conflictTxid.trim().toLowerCase()
+      : null
+  const doubleSpentOutpoints = args.doubleSpentOutpoints
+    ? [...new Set(args.doubleSpentOutpoints.filter((x) => x.trim().length > 0).map(normalizeOutpointKey))]
+    : []
+  const diagnostic: TxDiagnosticCode =
+    args.diagnostic ??
+    (args.cause === 'double-spend' || args.cause === 'input-spent-elsewhere'
+      ? 'ARC_DOUBLE_SPEND'
+      : 'ARC_REJECTED')
+  const arcStatus: ArcStatus =
+    args.arcStatus ??
+    (args.cause === 'double-spend' || args.cause === 'input-spent-elsewhere'
+      ? 'DOUBLE_SPEND_ATTEMPTED'
+      : 'REJECTED')
+  let rec = getTxByTxid(needle)
+  if (!rec) {
+    rec = createDraftTx({ satoshis: 0 })
+    transitionTx(rec.id, 'VALIDATING')
+    transitionTx(rec.id, 'BROADCASTING', { txid: needle })
+  }
+  if (rec.status === 'FAILED_REJECTED') {
+    // Enrich existing terminal failure in place with cause/conflict details.
+    const updated: TxRecord = {
+      ...rec,
+      arcStatus: rec.arcStatus ?? arcStatus,
+      diagnostic: rec.diagnostic ?? diagnostic,
+      diagnosticDetail: args.detail?.trim() || rec.diagnosticDetail || diagnostic,
+      invalidationCause: args.cause,
+      conflictTxid: conflict ?? rec.conflictTxid ?? null,
+      doubleSpentOutpoints:
+        doubleSpentOutpoints.length > 0
+          ? [...new Set([...(rec.doubleSpentOutpoints ?? []), ...doubleSpentOutpoints])]
+          : rec.doubleSpentOutpoints ?? [],
+      updatedAt: Date.now(),
+    }
+    load().set(rec.id, updated)
+    persist()
+    return updated
+  }
+  return transitionTx(rec.id, 'FAILED_REJECTED', {
+    arcStatus,
+    diagnostic,
+    diagnosticDetail: args.detail?.trim() || diagnostic,
+    invalidationCause: args.cause,
+    conflictTxid: conflict,
+    doubleSpentOutpoints,
+  })
+}
+
 export function markTxReorgOrphaned(id: string): TxRecord | null {
   return transitionTx(id, 'REORG_ORPHANED', {
     minedHeight: null,
+    chainProof: 'unconfirmed',
     diagnostic: 'REORG',
     diagnosticDetail: 'Block reorg orphaned this transaction',
   })
+}
+
+export function markTxReorgOrphanedByTxid(txid: string): TxRecord | null {
+  const needle = txid.trim().toLowerCase()
+  if (!/^[0-9a-f]{64}$/.test(needle)) return null
+  const rec = getTxByTxid(needle)
+  if (!rec) return null
+  return markTxReorgOrphaned(rec.id)
+}
+
+/** Mark all header-proven mined txs above a reorg fork height as REORG_ORPHANED. */
+export function orphanMinedTxsAboveHeight(forkHeight: number): number {
+  const fork = Math.trunc(forkHeight)
+  let orphaned = 0
+  for (const rec of listTxRecords()) {
+    if (rec.status === 'MINED' && rec.minedHeight != null && rec.minedHeight > fork) {
+      if (markTxReorgOrphaned(rec.id)) orphaned += 1
+    }
+  }
+  return orphaned
 }
 
 /** Pending confirmation set for reconcile workers. */

@@ -483,9 +483,7 @@ pub fn WalletAccountMenu(
     let menu_ctx = menu_chart.context();
     let is_busy = matches!(
         menu_state,
-        WalletAccountMenuState::Moving
-            | WalletAccountMenuState::Switching
-            | WalletAccountMenuState::Creating
+        WalletAccountMenuState::Switching | WalletAccountMenuState::Creating
     );
     let open = *open_menu.read() == Some("account") || is_busy;
     use_effect(move || {
@@ -502,6 +500,9 @@ pub fn WalletAccountMenu(
         "closed".to_string()
     };
 
+    // Subscribe to `snapshot` so background account discovery, BRC-249 holding changes,
+    // and peer sync immediately re-render this menu even while it is open.
+    let _snap_accounts = snapshot.read().vault_accounts.clone();
     let accounts = services.list_vault_accounts();
     let signing_index = profile.account_index;
     let active_index = menu_ctx.viewed_account_index.unwrap_or(signing_index);
@@ -536,6 +537,7 @@ pub fn WalletAccountMenu(
         })
         .unwrap_or_else(|| current_ik.trim().to_string());
     let copy_title = format!("Copy {identity_copy}");
+    let svc_open = Arc::clone(&services);
     let svc_create = Arc::clone(&services);
 
     rsx! {
@@ -573,6 +575,7 @@ pub fn WalletAccountMenu(
                                     menu_chart.send(WalletAccountMenuEvent::Toggle);
                                 }
                                 open_menu.set(Some("account"));
+                                svc_open.spawn_discover_new_vault_accounts();
                             }
                         },
                         if let Some(ref prof) = current_prof {
@@ -779,31 +782,102 @@ pub fn WalletAccountMenu(
                                     menu_chart.send(WalletAccountMenuEvent::Toggle);
                                 }
                                 menu_chart.send(WalletAccountMenuEvent::Create);
-                                match svc_create.create_vault_account() {
-                                    Ok((row, next_profile)) => {
-                                        let next_snap = svc_create.read_snapshot();
-                                        let sats = next_snap.balance.displayed_sats;
-                                        snapshot.set(next_snap);
-                                        app_machine.send(AppEvent::AccountSwitched {
-                                            profile: session_to_wallet_profile(&next_profile),
-                                            balance_sats: sats,
-                                        });
-                                        nav_child.set(None);
-                                        menu_chart.send(WalletAccountMenuEvent::Created);
-                                        open_menu.set(None);
-                                        toast.set(Some(ToastNotice {
-                                            title: "Wallet created".into(),
-                                            body: Some(row.name),
-                                            tone: "success",
-                                        }));
-                                    }
-                                    Err(e) => {
-                                        menu_chart.send(WalletAccountMenuEvent::Fail { error: e.clone() });
-                                        toast.set(Some(ToastNotice {
-                                            title: "Create wallet".into(),
-                                            body: Some(e),
-                                            tone: "error",
-                                        }));
+                                if let Some(history_base) =
+                                    crate::native_services::resolved_history_base_url(&svc_create)
+                                {
+                                    let svc_bg = Arc::clone(&svc_create);
+                                    spawn(async move {
+                                        let svc_claim = Arc::clone(&svc_bg);
+                                        let res = svc_bg
+                                            .engine
+                                            .runtime_handle()
+                                            .spawn(async move {
+                                                crate::native_services::claim_vault_account_with_url(
+                                                    &svc_claim,
+                                                    &history_base,
+                                                )
+                                                .await
+                                            })
+                                            .await
+                                            .unwrap_or_else(|e| {
+                                                Err(format!("Create wallet task failed: {e}"))
+                                            });
+                                        match res {
+                                            Ok((row, next_profile)) => {
+                                                let svc_snap = Arc::clone(&svc_bg);
+                                                let next_snap = svc_bg
+                                                    .engine
+                                                    .runtime_handle()
+                                                    .spawn_blocking(move || svc_snap.read_snapshot())
+                                                    .await
+                                                    .unwrap_or_else(|_| svc_bg.read_snapshot());
+                                                let sats = next_snap.balance.displayed_sats;
+                                                snapshot.set(next_snap);
+                                                app_machine.send(AppEvent::AccountSwitched {
+                                                    profile: session_to_wallet_profile(&next_profile),
+                                                    balance_sats: sats,
+                                                });
+                                                nav_child.set(None);
+                                                menu_chart.send(WalletAccountMenuEvent::Created);
+                                                open_menu.set(None);
+                                                toast.set(Some(ToastNotice {
+                                                    title: "Wallet created".into(),
+                                                    body: Some(row.name),
+                                                    tone: "success",
+                                                }));
+                                            }
+                                            Err(e) => {
+                                                let next_snap = svc_bg.read_snapshot();
+                                                snapshot.set(next_snap);
+                                                menu_chart.send(WalletAccountMenuEvent::Fail {
+                                                    error: e.clone(),
+                                                });
+                                                toast.set(Some(ToastNotice {
+                                                    title: "Create wallet".into(),
+                                                    body: Some(e),
+                                                    tone: "error",
+                                                }));
+                                            }
+                                        }
+                                    });
+                                } else {
+                                    let res = if svc_create
+                                        .list_vault_accounts()
+                                        .iter()
+                                        .any(|a| !a.held_here)
+                                    {
+                                        Err("Another device holds this vault's wallets, and no backup host is configured to reserve a new one.".into())
+                                    } else {
+                                        svc_create.create_vault_account()
+                                    };
+                                    match res {
+                                        Ok((row, next_profile)) => {
+                                            let next_snap = svc_create.read_snapshot();
+                                            let sats = next_snap.balance.displayed_sats;
+                                            snapshot.set(next_snap);
+                                            app_machine.send(AppEvent::AccountSwitched {
+                                                profile: session_to_wallet_profile(&next_profile),
+                                                balance_sats: sats,
+                                            });
+                                            nav_child.set(None);
+                                            menu_chart.send(WalletAccountMenuEvent::Created);
+                                            open_menu.set(None);
+                                            toast.set(Some(ToastNotice {
+                                                title: "Wallet created".into(),
+                                                body: Some(row.name),
+                                                tone: "success",
+                                            }));
+                                        }
+                                        Err(e) => {
+                                            menu_chart.send(WalletAccountMenuEvent::Fail {
+                                                error: e.clone(),
+                                            });
+                                            toast.set(Some(ToastNotice {
+                                                title: "Create wallet".into(),
+                                                body: Some(e),
+                                                tone: "error",
+                                            }));
+                                        }
                                     }
                                 }
                             },

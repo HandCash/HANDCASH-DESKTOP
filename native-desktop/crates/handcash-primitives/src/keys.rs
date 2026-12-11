@@ -251,6 +251,18 @@ pub fn compress_point(point: &ProjectivePoint) -> Result<[u8; 33], KeyError> {
     Ok(out)
 }
 
+/// Decompress a 33-byte SEC1 compressed secp256k1 public key to its 65-byte uncompressed form.
+pub fn decompress_pubkey(compressed: &[u8; 33]) -> Result<[u8; 65], KeyError> {
+    let point = parse_public_key_point(compressed)?;
+    if bool::from(point.is_identity()) {
+        return Err(KeyError::InvalidPublicKey("identity point".into()));
+    }
+    let ep = point.to_affine().to_encoded_point(false);
+    let mut out = [0u8; 65];
+    out.copy_from_slice(ep.as_bytes());
+    Ok(out)
+}
+
 /// Anyone public key (`1 * G`), matching `@bsv/sdk` `new PrivateKey(1).toPublicKey()`.
 pub fn anyone_public_key_point() -> ProjectivePoint {
     ProjectivePoint::GENERATOR
@@ -862,6 +874,18 @@ pub fn reserved_key_refusal(
     None
 }
 
+/// Standard single-DH secp256k1 ECDH returning the 33-byte compressed shared point
+/// (`priv_key * peer_pubkey`, zero key-tweaking and zero BRC-2 `V2C * P2S`).
+pub fn ecdh_shared_secret_compressed(
+    priv_key: &SecretKeyBytes,
+    peer_pubkey_hex: &str,
+) -> Result<Zeroizing<[u8; 33]>, KeyError> {
+    let peer_pt = parse_public_key_hex(peer_pubkey_hex)?;
+    let scalar = priv_key.scalar()?;
+    let shared = peer_pt * scalar;
+    Ok(Zeroizing::new(compress_point(&shared)?))
+}
+
 /// BRC-42 / BRC-43 key deriver wrapping an account's 32-byte root private key.
 #[derive(Clone)]
 pub struct KeyDeriver {
@@ -883,6 +907,12 @@ impl KeyDeriver {
 
     pub fn root_key(&self) -> &SecretKeyBytes {
         &self.root
+    }
+
+    /// Standard single-DH secp256k1 ECDH compressed shared point (`priv * peer_pub`),
+    /// with zero key-tweaking and zero BRC-2 (`V2C * P2S`).
+    pub fn ecdh_compressed(&self, peer_pubkey_hex: &str) -> Result<Zeroizing<[u8; 33]>, KeyError> {
+        ecdh_shared_secret_compressed(&self.root, peer_pubkey_hex)
     }
 
     fn normalize_counterparty(&self, counterparty: &Counterparty) -> Result<ProjectivePoint, KeyError> {
@@ -1142,6 +1172,26 @@ pub fn sign_ecdsa_der(privkey: &SecretKeyBytes, digest32: &[u8; 32]) -> Result<V
         .map_err(|e| KeyError::CryptoFailed(e.to_string()))?;
     let normalized = sig.normalize_s().unwrap_or(sig);
     Ok(normalized.to_der().as_bytes().to_vec())
+}
+
+/// Sign a 32-byte prehash digest with RFC 6979 low-S secp256k1 ECDSA and return
+/// `(compact_64_rs, recovery_id_0_or_1)` for Ethereum / Arc EIP-155 signing.
+pub fn sign_ecdsa_prehash_recoverable(
+    privkey: &SecretKeyBytes,
+    digest32: &[u8; 32],
+) -> Result<([u8; 64], u8), KeyError> {
+    let signing_key = SigningKey::from_slice(privkey.as_bytes())
+        .map_err(|e| KeyError::InvalidPrivateKey(e.to_string()))?;
+    let (sig, recid) = signing_key
+        .sign_prehash_recoverable(digest32)
+        .map_err(|e| KeyError::CryptoFailed(e.to_string()))?;
+    let (norm_sig, recovery_byte) = match sig.normalize_s() {
+        Some(low_s) => (low_s, recid.to_byte() ^ 1),
+        None => (sig, recid.to_byte()),
+    };
+    let mut out = [0u8; 64];
+    out.copy_from_slice(&norm_sig.to_bytes());
+    Ok((out, recovery_byte & 1))
 }
 
 /// Verify a DER-encoded secp256k1 ECDSA signature over a 32-byte digest.

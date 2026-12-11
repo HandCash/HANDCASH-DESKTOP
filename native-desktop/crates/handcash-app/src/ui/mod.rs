@@ -134,7 +134,7 @@ pub fn HandCashApp() -> Element {
         });
     }
 
-    // Live FX rate updates + initial background fetch (12 fiat currencies).
+    // Live FX rate & coin market board updates + initial background fetch + 5-min refresh.
     {
         let svc_fx = Arc::clone(&services);
         use_future(move || {
@@ -143,7 +143,15 @@ pub fn HandCashApp() -> Element {
                 let mut rx = svc.subscribe_fx();
                 let svc_fetch = Arc::clone(&svc);
                 svc.engine.runtime_handle().spawn(async move {
-                    svc_fetch.refresh_fx_rates_async().await;
+                    svc_fetch.clone().refresh_fx_rates_async().await;
+                    svc_fetch.clone().refresh_market_board_async(false).await;
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        svc_fetch.clone().refresh_fx_rates_async().await;
+                        svc_fetch.clone().refresh_market_board_async(false).await;
+                    }
                 });
                 while rx.changed().await.is_ok() {
                     fx_rates.set(rx.borrow().clone());
@@ -231,6 +239,14 @@ pub fn HandCashApp() -> Element {
     let status_ctx = wallet_status.context();
     let status_view = resolve_wallet_status(status_state);
     let is_refreshing = status_ctx.refreshing;
+
+    let svc_migration = Arc::clone(&services);
+    use_effect(move || {
+        if app_machine.state() == AppState::Ready && svc_migration.consume_cloud_migration_intent() {
+            nav_section.set(NavSection::Settings);
+            nav_child.set(Some(NavChild::Setting(crate::machines::SettingSubpage::Import)));
+        }
+    });
 
     let svc_sync = Arc::clone(&services);
     let svc_lock = Arc::clone(&services);

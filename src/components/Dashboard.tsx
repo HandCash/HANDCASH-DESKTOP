@@ -1,4 +1,5 @@
 import { sleep } from '../wallet/timing'
+import { currentBsvReceiveAddress } from '../wallet/bsvReceiveAddress'
 import { errorText } from '../wallet/errorText'
 import { Button } from '@aeon-ui/react'
 import { getActiveWallet, refreshSelectedWalletBalance } from '../wallet/session'
@@ -275,7 +276,7 @@ export function Dashboard({
           const nextProfile: WalletProfile = {
             handle: next.handle,
             identityKey: next.identityKey,
-            address: next.address,
+            address: currentBsvReceiveAddress(next).address,
             chain: next.chain,
           }
           onAccountSwitchStarted(nextProfile)

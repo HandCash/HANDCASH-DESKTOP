@@ -10,4 +10,6 @@ pub mod brc39;
 pub mod delta_seal;
 pub mod encoding;
 pub mod keys;
+pub mod standard_hd;
 pub mod vault;
+pub mod x25519_seal;

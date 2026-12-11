@@ -1079,6 +1079,19 @@ export const storageRegistry = Object.freeze({
     scope: 'device',
     version: 1,
   }),
+  bsvHeaders: defineStorage({
+    key: 'handcash.bsv.headers.v1',
+    owner: 'chain',
+    scope: 'chain',
+    version: 1,
+    retention: 'rebuildable',
+  }),
+  bsvReceiveAddresses: defineStorage({
+    key: 'handcash.bsv.receiveAddresses.v1',
+    owner: 'custody',
+    scope: 'wallet',
+    version: 1,
+  }),
 })
 
 export type VersionedEnvelope<T> = Readonly<{

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Package HandCash Desktop as a thin Mac .app (no Electron).
- * Layout: HandCash.app/Contents/{MacOS/HandCash, Resources/{app,handcash-sidecar,…}}
+ * Package HandCash Desktop as a pure-Rust macOS .app (zero Electron, zero Node, zero JS renderer).
+ * Layout: HandCash.app/Contents/{MacOS/{HandCash, handcash-webview}, Resources/{AppIcon.icns, sbom.cdx.json, THIRD_PARTY_NOTICES.txt}}
  */
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -10,6 +10,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const crate = path.join(root, 'native-desktop')
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
 const version = pkg.version
 const arch = process.arch === 'arm64' ? 'arm64' : 'x64'
@@ -29,26 +30,6 @@ function run(cmd, args, opts = {}) {
   if (r.status !== 0) throw new Error(`${cmd} ${args.join(' ')} exited ${r.status}`)
 }
 
-function pickSdk() {
-  const sdkRoot = '/Library/Developer/CommandLineTools/SDKs'
-  if (!fs.existsSync(sdkRoot)) {
-    const fallback = spawnSync('xcrun', ['--show-sdk-path'], { encoding: 'utf8' })
-    if (fallback.status === 0) return fallback.stdout.trim()
-    throw new Error('no MacOSX SDK')
-  }
-  const names = fs
-    .readdirSync(sdkRoot)
-    .filter((n) => /^MacOSX\d.*\.sdk$/.test(n))
-    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
-  const preferred = [...names].reverse().filter((n) => !/^MacOSX26/.test(n))
-  const candidates = preferred.length ? preferred : [...names].reverse()
-  for (const name of candidates) {
-    const sdk = path.join(sdkRoot, name)
-    if (fs.existsSync(path.join(sdk, 'System/Library/Frameworks/WebKit.framework'))) return sdk
-  }
-  throw new Error(`no usable SDK under ${sdkRoot}`)
-}
-
 function rimraf(p) {
   fs.rmSync(p, { recursive: true, force: true })
 }
@@ -56,16 +37,6 @@ function rimraf(p) {
 function copyFile(src, dest) {
   fs.mkdirSync(path.dirname(dest), { recursive: true })
   fs.copyFileSync(src, dest)
-}
-
-function copyDir(src, dest) {
-  fs.mkdirSync(dest, { recursive: true })
-  for (const name of fs.readdirSync(src)) {
-    const s = path.join(src, name)
-    const d = path.join(dest, name)
-    if (fs.statSync(s).isDirectory()) copyDir(s, d)
-    else copyFile(s, d)
-  }
 }
 
 function writeInfoPlist() {
@@ -96,72 +67,56 @@ function writeInfoPlist() {
   fs.writeFileSync(path.join(contents, 'Info.plist'), plist)
 }
 
-console.log(`==> native Mac package v${version} (${arch})`)
-
-if (process.env.HANDCASH_SKIP_RENDERER !== '1') {
-  console.log('==> build:renderer')
-  run('npm', ['run', 'build:renderer'])
+const useDesktopWebview =
+  process.argv.includes('--desktop') || process.env.HANDCASH_USE_DESKTOP === '1'
+const feature = useDesktopWebview ? 'desktop' : 'aeon'
+const binName = useDesktopWebview ? 'handcash-desktop' : 'handcash-aeon'
+const cargoTargetDir = path.join(crate, 'target')
+const cargoProfile = (process.env.HANDCASH_CARGO_PROFILE || '').trim() || 'release'
+if (!/^[a-zA-Z0-9_-]+$/.test(cargoProfile)) {
+  throw new Error(`invalid HANDCASH_CARGO_PROFILE: ${cargoProfile}`)
 }
+const cargoProfileArgs = cargoProfile === 'release' ? ['--release'] : ['--profile', cargoProfile]
 
-console.log('==> Rust host services')
-run('cargo', ['build', '--release', '--bin', 'handcash-sidecar'], {
-  cwd: path.join(root, 'native-desktop'),
+console.log(`==> pure-Rust Mac package v${version} (${arch}, ${binName})`)
+run('cargo', ['build', ...cargoProfileArgs, '-p', 'handcash-app', '--no-default-features', '--features', feature, '--bin', binName], {
+  cwd: crate,
+  env: { ...process.env, CARGO_TARGET_DIR: cargoTargetDir, HANDCASH_APP_VERSION: version },
+})
+run('cargo', ['build', ...cargoProfileArgs, '-p', 'handcash-webview', '--bin', 'handcash-webview'], {
+  cwd: crate,
+  env: { ...process.env, CARGO_TARGET_DIR: cargoTargetDir, HANDCASH_APP_VERSION: version },
 })
 
-const sourcesDir = path.join(root, 'native-macos/Sources/HandCashShell')
-const sources = fs
-  .readdirSync(sourcesDir)
-  .filter((n) => n.endsWith('.swift'))
-  .map((n) => path.join(sourcesDir, n))
-  .sort()
-const sdk = pickSdk()
-const binOut = path.join(root, 'native-macos/.build/release/HandCashShell')
-fs.mkdirSync(path.dirname(binOut), { recursive: true })
-console.log('==> swiftc HandCashShell', sdk)
-run('swiftc', [
-  '-O',
-  '-o',
-  binOut,
-  '-sdk',
-  sdk,
-  '-target',
-  `${arch === 'arm64' ? 'arm64' : 'x86_64'}-apple-macosx13.0`,
-  '-F',
-  path.join(sdk, 'System/Library/Frameworks'),
-  '-framework',
-  'AppKit',
-  '-framework',
-  'WebKit',
-  '-framework',
-  'LocalAuthentication',
-  '-framework',
-  'Security',
-  ...sources,
-])
+const binSrc = path.join(cargoTargetDir, cargoProfile, binName)
+if (!fs.existsSync(binSrc)) {
+  throw new Error(`missing ${binSrc} after cargo build`)
+}
 
 rimraf(appPath)
 fs.mkdirSync(macos, { recursive: true })
 fs.mkdirSync(resources, { recursive: true })
 
-copyFile(binOut, path.join(macos, 'HandCash'))
+copyFile(binSrc, path.join(macos, 'HandCash'))
 fs.chmodSync(path.join(macos, 'HandCash'), 0o755)
 
-copyFile(path.join(root, 'native-desktop/target/release/handcash-sidecar'), path.join(resources, 'handcash-sidecar'))
-fs.chmodSync(path.join(resources, 'handcash-sidecar'), 0o755)
-copyFile(path.join(sourcesDir, 'handcash-page.js'), path.join(resources, 'handcash-page.js'))
-copyDir(path.join(root, 'dist'), path.join(resources, 'app'))
-
-// Node is a build tool only; no Node executable or JS sidecar ships in the app.
+const webviewSrc = path.join(cargoTargetDir, cargoProfile, 'handcash-webview')
+if (fs.existsSync(webviewSrc)) {
+  copyFile(webviewSrc, path.join(macos, 'handcash-webview'))
+  fs.chmodSync(path.join(macos, 'handcash-webview'), 0o755)
+}
 
 const icns = path.join(root, 'build/icon.icns')
 if (fs.existsSync(icns)) copyFile(icns, path.join(resources, 'AppIcon.icns'))
 
 writeInfoPlist()
 
+console.log('==> generate built-artifact SBOM & third-party notices')
+run(process.execPath, [path.join(root, 'scripts/generate-sbom-notices.mjs'), '--out', resources])
+
 const entitlements = path.join(root, 'build/entitlements.mac.plist')
 if (process.env.HANDCASH_ALLOW_UNSIGNED === '1' || !process.env.CSC_LINK) {
   console.log('==> ad-hoc codesign')
-  run('codesign', ['--force', '--sign', '-', path.join(resources, 'handcash-sidecar')])
   run('codesign', [
     '--force',
     '--deep',
@@ -175,7 +130,6 @@ if (process.env.HANDCASH_ALLOW_UNSIGNED === '1' || !process.env.CSC_LINK) {
   console.log('==> codesign (identity from env)')
   const identity = process.env.CSC_NAME || process.env.APPLE_IDENTITY
   if (!identity) throw new Error('set CSC_NAME / APPLE_IDENTITY for signed builds')
-  run('codesign', ['--force', '--options', 'runtime', '--sign', identity, path.join(resources, 'handcash-sidecar')])
   run('codesign', [
     '--force',
     '--deep',
@@ -189,7 +143,6 @@ if (process.env.HANDCASH_ALLOW_UNSIGNED === '1' || !process.env.CSC_LINK) {
   ])
 }
 
-// Zip + DMG for release channel naming (matches electron-updater asset names).
 const zipName = `HandCash-${version}-${arch}-mac.zip`
 const dmgName = `HandCash-${version}-${arch}-mac.dmg`
 const releaseRoot = path.join(root, 'release')
@@ -218,20 +171,7 @@ try {
   rimraf(staging)
 }
 
-// Channel metadata (electron-updater shape so older Mac clients still find DMGs).
-const latest = {
-  version,
-  files: [
-    {
-      url: dmgName,
-      sha512: '',
-      size: fs.statSync(dmgPath).size,
-    },
-  ],
-  path: dmgName,
-  sha512: '',
-  releaseDate: new Date().toISOString(),
-}
+const releaseDate = new Date().toISOString()
 fs.writeFileSync(
   path.join(releaseRoot, 'latest-mac.yml'),
   [
@@ -240,7 +180,7 @@ fs.writeFileSync(
     `  - url: ${dmgName}`,
     `    size: ${fs.statSync(dmgPath).size}`,
     `path: ${dmgName}`,
-    `releaseDate: '${latest.releaseDate}'`,
+    `releaseDate: '${releaseDate}'`,
   ].join('\n') + '\n',
 )
 

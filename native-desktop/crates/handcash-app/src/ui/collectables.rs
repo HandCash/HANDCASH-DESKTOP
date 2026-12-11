@@ -22,6 +22,10 @@ use crate::ui::primitives::{
 };
 use crate::ui::EmptyState;
 use crate::ui::artwork::{ArtworkImage, SharedArtworkImage, SharedArtworkSrc};
+use crate::ui::collectables_extra::{
+    bnt_asset_view_from_snapshot, AssetHistoryList, BntAssetView, BntShelf, DeferredModelViewer,
+    ItemHistoryEventView, TokenShelf,
+};
 use aeon_dioxus::use_aeon_machine;
 use base64::Engine as _;
 use dioxus::prelude::*;
@@ -492,6 +496,8 @@ struct IdentityShelf {
     key: String,
     collections: Vec<(String, String, Vec<usize>)>,
     loose: Vec<usize>,
+    bnt_tokens: Vec<BntAssetView>,
+    bnt_items: Vec<BntAssetView>,
     faces: FacepileList,
     fingerprint_id: Option<String>,
     avatar_url: Option<SharedArtworkSrc>,
@@ -510,12 +516,14 @@ struct GroupedInventory {
     visible_indices: Vec<usize>,
     shelves: Vec<IdentityShelf>,
     ungrouped: Vec<usize>,
+    ungrouped_bnt: Vec<BntAssetView>,
 }
 
 struct GlobalGroupCacheEntry {
     items_arc: Arc<Vec<ItemCardRow>>,
     meta_arc: Arc<std::collections::HashMap<String, crate::state::ItemDisplayMeta>>,
     art_arc: Arc<std::collections::HashMap<String, String>>,
+    bnt_arc: Arc<Vec<crate::bnt_native::SnapshotBntAsset>>,
     chain: String,
     query: String,
     grouped: Arc<GroupedInventory>,
@@ -526,6 +534,7 @@ impl GlobalGroupCacheEntry {
         Arc::ptr_eq(&self.items_arc, &snap.items)
             && Arc::ptr_eq(&self.meta_arc, &snap.item_meta)
             && Arc::ptr_eq(&self.art_arc, &snap.item_art)
+            && Arc::ptr_eq(&self.bnt_arc, &snap.bnt_assets)
             && self.chain == chain
             && self.query == query
     }
@@ -559,6 +568,7 @@ fn store_global_group_cache(
             items_arc: Arc::clone(&snap.items),
             meta_arc: Arc::clone(&snap.item_meta),
             art_arc: Arc::clone(&snap.item_art),
+            bnt_arc: Arc::clone(&snap.bnt_assets),
             chain,
             query,
             grouped,
@@ -678,13 +688,37 @@ fn read_item(item: &ItemCardRow, snap: &WalletSnapshot) -> handcash_engine::coll
 
 /// Identity resolution supplies display outcomes; the read model owns shelf
 /// identity and prevents claims from sharing an attested publisher's shelf.
+fn bnt_asset_matches(asset: &crate::bnt_native::SnapshotBntAsset, query: &str) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    q.split_whitespace().all(|term| {
+        asset
+            .sym
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains(term))
+            || asset
+                .name
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains(term))
+            || asset.asset_id.to_ascii_lowercase().contains(term)
+            || asset.deploy.to_ascii_lowercase().contains(term)
+            || asset
+                .issuers
+                .iter()
+                .any(|k| k.to_ascii_lowercase().contains(term))
+    })
+}
+
 fn group_by_identity(
     indices: &[usize],
+    bnt_indices: &[usize],
     snap: &WalletSnapshot,
     services: &AppServices,
     chain: &str,
-) -> (Vec<IdentityShelf>, Vec<usize>) {
-    use handcash_engine::collectables::{self, Attribution};
+) -> (Vec<IdentityShelf>, Vec<usize>, Vec<BntAssetView>) {
+    use handcash_engine::collectables::{self, Attribution, CompactAsset, Item};
     let mut resolved = BTreeMap::new();
     let mut issuer_ctx = services.issuer_display_context(chain);
     let projected: Vec<_> = indices
@@ -722,7 +756,62 @@ fn group_by_identity(
             view
         })
         .collect();
-    let model = collectables::group(&projected, &[]);
+    let mut bnt_views: BTreeMap<&str, BntAssetView> = BTreeMap::new();
+    let compact_bnt: Vec<CompactAsset> = bnt_indices
+        .iter()
+        .map(|&idx| {
+            let asset = &snap.bnt_assets[idx];
+            bnt_views.insert(asset.asset_id.as_str(), bnt_asset_view_from_snapshot(asset));
+            let first_issuer = asset
+                .issuers
+                .first()
+                .and_then(|k| collectables::normalize_issuer(k));
+            let attribution = first_issuer.as_deref().and_then(|key| {
+                let r = issuer_ctx.resolve(key, None, true);
+                let attr = match r.state {
+                    "listed" | "verified" | "imitation" | "shared-name" => {
+                        Some(Attribution::Verified {
+                            identity_key: r.identity_key.clone(),
+                            profile_id: r
+                                .profile_id
+                                .clone()
+                                .unwrap_or_else(|| r.identity_key.clone()),
+                            bap_id: None,
+                            label: r.label.clone(),
+                            image_url: r.image_url.clone(),
+                            listed: r.state == "listed",
+                        })
+                    }
+                    "unconfirmed" => r
+                        .profile_id
+                        .clone()
+                        .map(|bap_id| Attribution::Unconfirmed { bap_id }),
+                    _ => None,
+                };
+                let probe = Item {
+                    issuer: key.to_string(),
+                    issuer_attested: true,
+                    attribution: attr.clone(),
+                    ..Item::default()
+                };
+                if let Some(issuer) = collectables::issuer_view(&probe) {
+                    resolved.entry(issuer.key).or_insert(r);
+                }
+                attr
+            });
+            CompactAsset {
+                asset_id: asset.asset_id.clone(),
+                deploy: asset.deploy.clone(),
+                kind: asset.kind.clone(),
+                sym: asset.sym.clone().unwrap_or_default(),
+                name: asset.name.clone().unwrap_or_default(),
+                image_url: asset.image_url.clone().unwrap_or_default(),
+                issuers: asset.issuers.clone(),
+                attribution,
+            }
+        })
+        .collect();
+    let model = collectables::group(&projected, &compact_bnt);
     let by_outpoint: BTreeMap<_, _> = indices
         .iter()
         .map(|&idx| (snap.items[idx].outpoint.as_str(), idx))
@@ -738,6 +827,17 @@ fn group_by_identity(
                 .iter()
                 .filter_map(|op| by_outpoint.get(op.as_str()).copied())
                 .collect();
+            let mut bnt_tokens = Vec::new();
+            let mut bnt_items = Vec::new();
+            for aid in &s.bnt {
+                if let Some(view) = bnt_views.get(aid.as_str()) {
+                    if view.kind == "item" {
+                        bnt_items.push(view.clone());
+                    } else {
+                        bnt_tokens.push(view.clone());
+                    }
+                }
+            }
             let proven_count = shelf_items
                 .iter()
                 .filter(|&&idx| authenticity_display(&snap.items[idx].authenticity_status).1 == "brc150")
@@ -745,8 +845,8 @@ fn group_by_identity(
             let quantity_label = handcash_engine::collectables::quantity_label(
                 shelf_items.len(),
                 proven_count,
-                0,
-                0,
+                bnt_tokens.len(),
+                bnt_items.len(),
             );
             IdentityShelf {
                 collections: s
@@ -768,17 +868,26 @@ fn group_by_identity(
                     .iter()
                     .filter_map(|op| by_outpoint.get(op.as_str()).copied())
                     .collect(),
+                bnt_tokens,
+                bnt_items,
                 faces: FacepileList(Arc::new(
                     s.faces
                         .iter()
                         .take(FACE_LIMIT)
                         .map(|f| {
-                            (
-                                f.outpoint.clone(),
-                                snap.item_art
-                                    .get(&f.outpoint)
-                                    .map(|u| SharedArtworkSrc::new(u.as_str())),
-                            )
+                            let art = snap
+                                .item_art
+                                .get(&f.outpoint)
+                                .map(|u| SharedArtworkSrc::new(u.as_str()))
+                                .or_else(|| {
+                                    let raw = f.image_url.trim();
+                                    if !raw.is_empty() && !raw.starts_with("art:") {
+                                        Some(SharedArtworkSrc::new(raw))
+                                    } else {
+                                        None
+                                    }
+                                });
+                            (f.outpoint.clone(), art)
                         })
                         .collect(),
                 )),
@@ -807,7 +916,12 @@ fn group_by_identity(
         .iter()
         .filter_map(|op| by_outpoint.get(op.as_str()).copied())
         .collect();
-    (shelves, loose)
+    let ungrouped_bnt: Vec<BntAssetView> = model
+        .ungrouped_bnt
+        .iter()
+        .filter_map(|aid| bnt_views.get(aid.as_str()).cloned())
+        .collect();
+    (shelves, loose, ungrouped_bnt)
 }
 
 fn compute_grouped_inventory(
@@ -827,13 +941,25 @@ fn compute_grouped_inventory(
     } else {
         (0..snap.items.len()).collect()
     };
-    let filtered_empty = filtered.is_empty();
-    let (shelves, ungrouped) = group_by_identity(&filtered, snap, services, chain);
+    let filtered_bnt: Vec<usize> = if searching {
+        snap.bnt_assets
+            .iter()
+            .enumerate()
+            .filter(|(_, asset)| bnt_asset_matches(asset, q))
+            .map(|(idx, _)| idx)
+            .collect()
+    } else {
+        (0..snap.bnt_assets.len()).collect()
+    };
+    let filtered_empty = filtered.is_empty() && filtered_bnt.is_empty();
+    let (shelves, ungrouped, ungrouped_bnt) =
+        group_by_identity(&filtered, &filtered_bnt, snap, services, chain);
     Arc::new(GroupedInventory {
         filtered_empty,
         visible_indices: filtered,
         shelves,
         ungrouped,
+        ungrouped_bnt,
     })
 }
 
@@ -1099,7 +1225,8 @@ pub fn InventoryPanel(
     let mut shelf_view = use_signal(|| (Option::<String>::None, BTreeMap::<String, usize>::new()));
     let last_prefetch_key =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new((String::new(), 0usize))));
-    type GroupCacheKey = (usize, usize, usize, String, String);
+    let mut bnt_composing = use_signal(|| Option::<String>::None);
+    type GroupCacheKey = (usize, usize, usize, usize, String, String);
     let last_grouped =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Option::<Arc<GroupedInventory>>::None)));
     let mut last_seq = use_signal(|| dock_trigger.map(|t| t.read().seq).unwrap_or_default());
@@ -1123,14 +1250,16 @@ pub fn InventoryPanel(
     let grid = cur_view == CollectionView::Grid;
     let open_key = shelf_view.read().0.clone();
 
+    let has_any_assets = !snap.items.is_empty() || !snap.bnt_assets.is_empty();
     let cache_key: GroupCacheKey = (
         Arc::as_ptr(&snap.items) as usize,
         Arc::as_ptr(&snap.item_meta) as usize,
         Arc::as_ptr(&snap.item_art) as usize,
+        Arc::as_ptr(&snap.bnt_assets) as usize,
         chain.clone(),
         q.clone(),
     );
-    let sync_grouped: Option<Arc<GroupedInventory>> = if snap.items.is_empty() {
+    let sync_grouped: Option<Arc<GroupedInventory>> = if !has_any_assets {
         None
     } else if let Some(hit) = lookup_global_group_cache(&snap, &chain, &q) {
         Some(hit)
@@ -1142,7 +1271,7 @@ pub fn InventoryPanel(
         None
     };
 
-    let needs_bg_group = !snap.items.is_empty() && sync_grouped.is_none();
+    let needs_bg_group = has_any_assets && sync_grouped.is_none();
     let bg_snap = snap.clone();
     let bg_services = Arc::clone(&services);
     let bg_chain = chain.clone();
@@ -1329,7 +1458,7 @@ pub fn InventoryPanel(
                 crate::ui::primitives::TitlebarActions {
                     section: crate::machines::NavSection::Collectables,
                     class: "connected-panel-head-actions",
-                    if !snap.items.is_empty() {
+                    if has_any_assets {
                         crate::ui::primitives::PanelFilter {
                             id: "collectables-search-input".to_string(),
                             label: "Search collectables by name, trait or id".to_string(),
@@ -1346,7 +1475,7 @@ pub fn InventoryPanel(
                 }
             }
 
-            if snap.items.is_empty() {
+            if !has_any_assets {
                 EmptyState {
                     icon: Some(rsx! { CollectablesIcon { size: 28 } }),
                     title: "No collectables here",
@@ -1488,6 +1617,38 @@ pub fn InventoryPanel(
                                                 }
                                                 if open {
                                                     div { class: "collect-collection-body-content",
+                                                        if !shelf.bnt_tokens.is_empty() {
+                                                            section { class: "collect-nested-collection", "data-aeon-part": "issuer-tokens",
+                                                                if !shelf.items.is_empty() || !shelf.bnt_items.is_empty() {
+                                                                    h4 { class: "collect-section-title collect-nested-title", "Tokens" }
+                                                                }
+                                                                TokenShelf {
+                                                                    assets: shelf.bnt_tokens.clone(),
+                                                                    view: cur_view.as_str().to_string(),
+                                                                    composing_id: bnt_composing.read().clone(),
+                                                                    label: Some(format!("{} tokens", shelf.label)),
+                                                                    on_open: move |id| bnt_composing.set(Some(id)),
+                                                                }
+                                                            }
+                                                        }
+                                                        if !shelf.bnt_items.is_empty() {
+                                                            section { class: "collect-nested-collection", "data-aeon-part": "issuer-bnt-items",
+                                                                h4 { class: "collect-section-title collect-nested-title",
+                                                                    if !shelf.items.is_empty() || !shelf.bnt_tokens.is_empty() {
+                                                                        "BNT items"
+                                                                    } else {
+                                                                        "Items"
+                                                                    }
+                                                                }
+                                                                TokenShelf {
+                                                                    assets: shelf.bnt_items.clone(),
+                                                                    view: cur_view.as_str().to_string(),
+                                                                    composing_id: bnt_composing.read().clone(),
+                                                                    label: Some(format!("{} BNT items", shelf.label)),
+                                                                    on_open: move |id| bnt_composing.set(Some(id)),
+                                                                }
+                                                            }
+                                                        }
                                                         for (cid, label, members) in collections.iter() {
                                                             section { class: "collect-nested-collection", key: "{cid}",
                                                                 h4 { class: "collect-section-title collect-nested-title", "{label}" }
@@ -1529,6 +1690,12 @@ pub fn InventoryPanel(
                                 }
                                 {collect_items_list("ungrouped", &grouped.ungrouped, &snap, grid, &selected_set, nav_child, selected_outpoints, dock_spec, shelf_view)}
                             }
+                        }
+                        BntShelf {
+                            assets: grouped.ungrouped_bnt.clone(),
+                            all_assets: (*snap.bnt_assets).clone(),
+                            composing_ext: Some(bnt_composing),
+                            view: cur_view.as_str().to_string(),
                         }
                     }
                     } else {
@@ -1666,7 +1833,7 @@ pub fn CollectableDetailsPanel(
     toast: Signal<Option<ToastNotice>>,
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
-    let mut last_seq = use_signal(|| dock_trigger.read().seq);
+    let last_seq = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(dock_trigger.read().seq)));
 
     let item = snap.items.iter().find(|i| i.outpoint == outpoint).cloned();
     let art_url = item
@@ -1707,12 +1874,13 @@ pub fn CollectableDetailsPanel(
         let out = outpoint.clone();
         let art = art_url.clone();
         let name = item.as_ref().map(|i| i.name.clone()).unwrap_or_default();
+        let last_seq_eff = last_seq.clone();
         use_effect(move || {
             let trig = *dock_trigger.read();
-            if trig.seq == *last_seq.peek() {
+            if trig.seq == last_seq_eff.get() {
                 return;
             }
-            last_seq.set(trig.seq);
+            last_seq_eff.set(trig.seq);
             match trig.action_id {
                 "burn" => nav_child.set(Some(NavChild::BurnAsset(out.clone()))),
                 "send" => nav_child.set(Some(NavChild::SendCollectable(out.clone()))),
@@ -1793,6 +1961,43 @@ pub fn CollectableDetailsPanel(
             .is_some_and(|v| matches!(v.state, "key" | "claim" | "unconfirmed"));
     let svc_sync = Arc::clone(&services);
     let mut toast_sync = toast;
+    let listing_action = use_aeon_machine::<handcash_machines::async_action::AsyncActionMachine>();
+    let price_buf = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(String::new())));
+    let price_buf_input = price_buf.clone();
+    let price_buf_submit = price_buf.clone();
+    let listing_busy = matches!(listing_action.state(), handcash_machines::async_action::AsyncActionState::Busy);
+    let is_glb_model = item.mime.to_ascii_lowercase().contains("gltf")
+        || item.mime.to_ascii_lowercase().contains("glb")
+        || art_url.as_deref().is_some_and(|u| u.starts_with("data:model/gltf"));
+    let now_ts = crate::state::now_ms();
+    let item_txid_prefix = item.outpoint.split('.').next().unwrap_or("");
+    let history_events: Vec<ItemHistoryEventView> = snap
+        .activity
+        .iter()
+        .filter(|row| {
+            row.txid.as_deref() == Some(item_txid_prefix)
+                || row.title.contains(&item.name)
+        })
+        .take(25)
+        .map(|row| ItemHistoryEventView {
+            id: row.activity_id.clone(),
+            kind: row.kind.clone(),
+            title: row.title.clone(),
+            detail: row
+                .txid
+                .as_deref()
+                .map(|t| truncate_mid(t, 10))
+                .unwrap_or_default(),
+            when_label: Some(crate::state::format_relative_time(row.sort_ts_ms, now_ts)),
+            contact_label: row.counterparty.clone(),
+            asset_name: Some(item.name.clone()),
+        })
+        .collect();
+    let svc_list = Arc::clone(&services);
+    let mut toast_list = toast;
+    let item_op_list = item.outpoint.clone();
+    let item_origin_list = item.origin_outpoint.clone();
+    let item_name_list = item.name.clone();
 
     rsx! {
         div {
@@ -1802,7 +2007,21 @@ pub fn CollectableDetailsPanel(
 
             div { class: "collectable-details-hero",
                 div { class: "collectable-media collectable-media-md",
-                    if let Some(ref art) = art_url {
+                    if is_glb_model {
+                        if let Some(ref art) = art_url {
+                            DeferredModelViewer {
+                                src: art.clone(),
+                                alt: item.name.clone(),
+                                on_open_external: Some(EventHandler::new(move |u: String| {
+                                    let _ = crate::state::open_external_url(&u);
+                                })),
+                            }
+                        } else {
+                            span { class: "collectable-media-fallback", "aria-hidden": "true",
+                                CollectablesIcon { size: 40 }
+                            }
+                        }
+                    } else if let Some(ref art) = art_url {
                         ArtworkImage { class: "collectable-img", src: art.clone(), alt: item.name.clone() }
                     } else {
                         span { class: "collectable-media-fallback", "aria-hidden": "true",
@@ -1861,6 +2080,111 @@ pub fn CollectableDetailsPanel(
             TraitStrip { title: "Traits", rows: meta.traits.clone() }
             TraitStrip { title: "Details", rows: details }
 
+            section { class: "collectable-market-box", "data-aeon-part": "market-offer",
+                h4 { class: "field-static-label", "Market listing / Direct offer" }
+                div { style: "display: flex; gap: 8px; align-items: center; flex-wrap: wrap;",
+                    input {
+                        r#type: "text",
+                        class: "field-input mono",
+                        placeholder: "Price in satoshis (e.g. 50000)",
+                        oninput: move |e| *price_buf_input.borrow_mut() = e.value(),
+                    }
+                    button {
+                        r#type: "button",
+                        class: "btn btn-primary",
+                        disabled: listing_busy,
+                        onclick: move |_| {
+                            let raw_price = price_buf_submit.borrow().trim().to_string();
+                            let Ok(price_sats) = raw_price.parse::<u64>() else {
+                                toast_list.set(Some(ToastNotice {
+                                    title: "Enter a valid satoshi price".into(),
+                                    body: None,
+                                    tone: "error",
+                                }));
+                                return;
+                            };
+                            if price_sats == 0 {
+                                toast_list.set(Some(ToastNotice {
+                                    title: "Price must be greater than 0 sats".into(),
+                                    body: None,
+                                    tone: "error",
+                                }));
+                                return;
+                            }
+                            listing_action.send(handcash_machines::async_action::AsyncActionEvent::Start {
+                                action: "create-direct-offer".into(),
+                            });
+                            let svc = Arc::clone(&svc_list);
+                            let op = item_op_list.clone();
+                            let orig = item_origin_list.clone();
+                            let nm = item_name_list.clone();
+                            let price_clear = price_buf_submit.clone();
+                            spawn(async move {
+                                let body = serde_json::json!({
+                                    "outpoint": op,
+                                    "origin": orig,
+                                    "priceSats": price_sats,
+                                    "name": nm,
+                                })
+                                .to_string();
+                                let headers = std::collections::HashMap::new();
+                                let rt = svc.engine.runtime_handle().clone();
+                                let reply = rt
+                                    .spawn_blocking(move || {
+                                        crate::brc100_native::dispatch_brc100_request(
+                                            &svc,
+                                            "POST",
+                                            "/createDirectOffer",
+                                            &headers,
+                                            &body,
+                                        )
+                                    })
+                                    .await;
+                                match reply {
+                                    Ok(r) if r.status == 200 => {
+                                        price_clear.borrow_mut().clear();
+                                        listing_action.send(handcash_machines::async_action::AsyncActionEvent::Succeed);
+                                        toast_list.set(Some(ToastNotice {
+                                            title: format!("Listed for {price_sats} sats"),
+                                            body: None,
+                                            tone: "success",
+                                        }));
+                                    }
+                                    Ok(r) => {
+                                        let msg = serde_json::from_str::<serde_json::Value>(&r.body)
+                                            .ok()
+                                            .and_then(|v| v.get("description").and_then(|d| d.as_str()).map(ToString::to_string))
+                                            .unwrap_or(r.body);
+                                        listing_action.send(handcash_machines::async_action::AsyncActionEvent::Fail {
+                                            error: msg.clone(),
+                                        });
+                                        toast_list.set(Some(ToastNotice {
+                                            title: "Listing failed".into(),
+                                            body: Some(msg),
+                                            tone: "error",
+                                        }));
+                                    }
+                                    Err(e) => {
+                                        let err = e.to_string();
+                                        listing_action.send(handcash_machines::async_action::AsyncActionEvent::Fail {
+                                            error: err.clone(),
+                                        });
+                                        toast_list.set(Some(ToastNotice {
+                                            title: "Listing failed".into(),
+                                            body: Some(err),
+                                            tone: "error",
+                                        }));
+                                    }
+                                }
+                            });
+                        },
+                        if listing_busy { "Listing…" } else { "Create direct offer" }
+                    }
+                }
+            }
+
+            AssetHistoryList { events: history_events }
+
             dl { class: "collectable-details-meta",
                 if let Some(key) = issuer_key {
                     MetaRow { label: issuer_label, value: key, toast }
@@ -1891,9 +2215,51 @@ fn pick_items(snap: &WalletSnapshot, outpoints: &[String]) -> Vec<ItemCardRow> {
         .collect()
 }
 
+/// Exact width (px) for `n` overlapped 40px batch burn/send preview faces (12px overlap = 28px step).
+pub(crate) fn burn_batch_width_px(face_count: usize) -> usize {
+    let n = face_count.min(3);
+    if n == 0 {
+        48
+    } else {
+        40 + (n - 1) * 28
+    }
+}
+
 fn preview_media(items: &[ItemCardRow], snap: &WalletSnapshot) -> Element {
+    let shown: Vec<&ItemCardRow> = items.iter().take(3).collect();
+    if shown.len() > 1 {
+        let w = burn_batch_width_px(shown.len());
+        let wrap_style = format!("width: {w}px; min-width: {w}px; max-width: {w}px; height: 44px;");
+        return rsx! {
+            span {
+                class: "burn-hero-media burn-hero-media--batch",
+                style: "{wrap_style}",
+                "aria-hidden": "true",
+                span { class: "burn-batch-preview", "aria-hidden": "true",
+                    for (idx, item) in shown.into_iter().enumerate() {
+                        {
+                            let face_style = if idx == 0 {
+                                format!("margin-left: 0px; z-index: {};", 3 - idx)
+                            } else {
+                                format!("margin-left: -12px; z-index: {};", 3 - idx)
+                            };
+                            rsx! {
+                                span { key: "{item.outpoint}", class: "deferred-image", style: "{face_style}",
+                                    if let Some(art) = snap.item_art.get(&item.outpoint) {
+                                        ArtworkImage { src: art.clone(), alt: item.name.clone(), width: 40, height: 40 }
+                                    } else {
+                                        CollectablesIcon { size: 20 }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+    }
     rsx! {
-        for item in items.iter().take(3) {
+        for item in shown {
             div { class: "collectable-media collectable-media-sm", key: "{item.outpoint}",
                 if let Some(art) = snap.item_art.get(&item.outpoint) {
                     ArtworkImage { class: "collectable-img", src: art.clone(), alt: item.name.clone(), width: 48, height: 48 }
@@ -2175,26 +2541,49 @@ pub fn BurnAssetPanel(
     let items = pick_items(&snap, &outpoints);
     let batch = wanted.len() > 1;
     let complete = !items.is_empty() && items.len() == wanted.len();
-    let is_confirming = matches!(burn_chart.state(), AssetBurnUiState::Confirming);
+    let burn_state = burn_chart.state();
+    let burn_error = burn_chart.context().error.clone();
+    let is_burning = matches!(burn_state, AssetBurnUiState::Burning | AssetBurnUiState::Done);
+    let is_failure = matches!(burn_state, AssetBurnUiState::Failure);
+    let is_confirming = matches!(burn_state, AssetBurnUiState::Confirming) || is_burning;
     let state_attr = burn_chart.state_attr();
 
     let desired_dock = complete.then(|| {
-        if is_confirming {
+        if is_failure {
             DockSpec {
-                aria_label: "Confirm permanent burn",
+                aria_label: "Burn failure actions",
                 secondary: Some(DockActionSpec::new(
-                    "back",
-                    "Back",
+                    "cancel",
+                    "Close",
                     ActionTone::Danger,
                     ActionIcon::Close,
                 )),
                 primary: DockActionSpec::new(
+                    "back",
+                    "Edit",
+                    ActionTone::Primary,
+                    ActionIcon::Check,
+                ),
+            }
+        } else if is_confirming {
+            DockSpec {
+                aria_label: "Confirm permanent burn",
+                secondary: Some(
+                    DockActionSpec::new(
+                        "back",
+                        "Back",
+                        ActionTone::Danger,
+                        ActionIcon::Close,
+                    )
+                    .disabled(is_burning),
+                ),
+                primary: DockActionSpec::new(
                     "confirm-burn",
-                    "Confirm burn",
+                    if is_burning { "Burning…" } else { "Confirm burn" },
                     ActionTone::Danger,
                     ActionIcon::Fire,
                 )
-                .disabled(true),
+                .disabled(is_burning),
             }
         } else {
             DockSpec {
@@ -2218,8 +2607,15 @@ pub fn BurnAssetPanel(
         dock_spec.set(desired_dock);
     }
 
+    let burn_outpoints: Vec<String> = items.iter().map(|i| i.outpoint.clone()).collect();
+    let recovered_for_burn = if batch {
+        estimate_burn_economics(items.len() as u64, 0, true, Some(items.len() as u64)).recoverable_sats
+    } else {
+        estimate_burn_economics(1, 0, true, None).recoverable_sats
+    };
     {
         let first = items.first().map(|i| i.outpoint.clone());
+        let svc_burn = Arc::clone(&services);
         use_effect(move || {
             let trig = *dock_trigger.read();
             if trig.seq == *last_seq.peek() {
@@ -2227,14 +2623,68 @@ pub fn BurnAssetPanel(
             }
             last_seq.set(trig.seq);
             match trig.action_id {
-                "cancel" => match (batch, first.clone()) {
-                    (false, Some(op)) => nav_child.set(Some(NavChild::CollectableDetails(op))),
-                    _ => nav_child.set(None),
-                },
+                "cancel" => {
+                    dock_spec.set(None);
+                    match (batch, first.clone()) {
+                        (false, Some(op)) => nav_child.set(Some(NavChild::CollectableDetails(op))),
+                        _ => nav_child.set(None),
+                    }
+                }
                 "review" => burn_chart.send(AssetBurnUiEvent::Review),
                 "back" => burn_chart.send(AssetBurnUiEvent::Back),
                 "confirm-burn" => {
-                    // Gated until native burn broadcast + crypto review (Phase 9).
+                    if matches!(
+                        burn_chart.peek_snapshot().value,
+                        AssetBurnUiState::Burning | AssetBurnUiState::Done
+                    ) || burn_outpoints.is_empty()
+                    {
+                        return;
+                    }
+                    burn_chart.send(AssetBurnUiEvent::Confirm);
+                    let svc = Arc::clone(&svc_burn);
+                    let ops = burn_outpoints.clone();
+                    let count = ops.len();
+                    let rec_sats = recovered_for_burn;
+                    spawn(async move {
+                        let svc_bg = Arc::clone(&svc);
+                        let ops_bg = ops.clone();
+                        let res = svc
+                            .engine
+                            .runtime_handle()
+                            .spawn(async move { svc_bg.burn_collectables_async(&ops_bg, "").await })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("Burn task failed: {e}")));
+                        match res {
+                            Ok(txid) => {
+                                let short_txid = if txid.len() > 16 {
+                                    format!("{}…{}", &txid[..8], &txid[txid.len() - 6..])
+                                } else {
+                                    txid.clone()
+                                };
+                                burn_chart.send(AssetBurnUiEvent::Success {
+                                    txid,
+                                    recovered_satoshis: rec_sats,
+                                });
+                                toast.set(Some(ToastNotice {
+                                    title: if count == 1 {
+                                        "Collectable burned".into()
+                                    } else {
+                                        format!("{count} collectables burned")
+                                    },
+                                    body: Some(format!(
+                                        "{} physical sats recovered · {short_txid}",
+                                        group_thousands(rec_sats)
+                                    )),
+                                    tone: "success",
+                                }));
+                                dock_spec.set(None);
+                                nav_child.set(None);
+                            }
+                            Err(error) => {
+                                burn_chart.send(AssetBurnUiEvent::Fail { error });
+                            }
+                        }
+                    });
                 }
                 _ => {}
             }
@@ -2315,26 +2765,60 @@ pub fn BurnAssetPanel(
             "data-aeon-scope": "asset-burn",
             "data-aeon-state": "{state_attr}",
 
+            if is_failure {
+                div { class: "send-stage send-stage-failure",
+                    div { class: "send-stage-body send-stage-body-center",
+                        p { class: "send-status-title", "Couldn’t burn" }
+                        p { class: "error send-failure-error", role: "alert",
+                            "{burn_error.as_deref().unwrap_or(\"The burn was refused.\")}"
+                        }
+                    }
+                }
+            } else {
             div { class: if is_confirming { "send-stage send-stage-confirm" } else { "send-stage send-stage-edit" },
                 div { class: if is_confirming { "send-layout send-layout-confirm" } else { "send-layout" },
                     div { class: "send-amount-hero send-collectable-hero",
                         div { class: "send-collectable-preview",
-                            span { class: "burn-hero-media", "aria-hidden": "true",
-                                if batch {
-                                    span { class: "burn-batch-preview", "aria-hidden": "true",
-                                        for item in items.iter().take(3) {
-                                            if let Some(art) = snap.item_art.get(&item.outpoint) {
-                                                ArtworkImage { key: "{item.outpoint}", src: art.clone(), width: 40, height: 40 }
-                                            } else {
-                                                CollectablesIcon { key: "{item.outpoint}", size: 20 }
+                            {
+                                let batch_media_style = if batch {
+                                    let w = burn_batch_width_px(items.len());
+                                    format!("width: {w}px; min-width: {w}px; max-width: {w}px; height: 44px;")
+                                } else {
+                                    String::new()
+                                };
+                                rsx! {
+                                    span {
+                                        class: if batch { "burn-hero-media burn-hero-media--batch" } else { "burn-hero-media" },
+                                        style: "{batch_media_style}",
+                                        "aria-hidden": "true",
+                                        if batch {
+                                            span { class: "burn-batch-preview", "aria-hidden": "true",
+                                                for (idx, item) in items.iter().take(3).enumerate() {
+                                                    {
+                                                        let face_style = if idx == 0 {
+                                                            format!("margin-left: 0px; z-index: {};", 3 - idx)
+                                                        } else {
+                                                            format!("margin-left: -12px; z-index: {};", 3 - idx)
+                                                        };
+                                                        rsx! {
+                                                            span { key: "{item.outpoint}", class: "deferred-image", style: "{face_style}",
+                                                                if let Some(art) = snap.item_art.get(&item.outpoint) {
+                                                                    ArtworkImage { src: art.clone(), width: 40, height: 40 }
+                                                                } else {
+                                                                    CollectablesIcon { size: 20 }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else if let Some(ref art) = first_art {
+                                            ArtworkImage { class: "burn-hero-image", src: art.clone(), alt: first.name.clone(), width: 48, height: 48 }
+                                        } else {
+                                            span { class: "burn-hero-model", "aria-hidden": "true",
+                                                CollectablesIcon { size: 26 }
                                             }
                                         }
-                                    }
-                                } else if let Some(ref art) = first_art {
-                                    ArtworkImage { class: "burn-hero-image", src: art.clone(), alt: first.name.clone(), width: 48, height: 48 }
-                                } else {
-                                    span { class: "burn-hero-model", "aria-hidden": "true",
-                                        CollectablesIcon { size: 26 }
                                     }
                                 }
                             }
@@ -2383,10 +2867,8 @@ pub fn BurnAssetPanel(
                             }
                         }
                         if is_confirming {
-                            p {
-                                class: "burn-note",
-                                "data-aeon-state": "ready",
-                                "Ready to sign and broadcast burn transaction."
+                            p { class: "burn-note",
+                                "Destroyed on chain for good — no undo, and History backup cannot bring it back."
                             }
                         } else {
                             p { class: "burn-note",
@@ -2395,6 +2877,7 @@ pub fn BurnAssetPanel(
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -2816,6 +3299,443 @@ mod burn_economics_ts_port_tests {
             ctx.resolve(&key, None, true),
             services.resolve_issuer_display("main", &key, None, true)
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "aeon")]
+    #[test]
+    fn burn_asset_panel_confirm_cta_enabled_and_no_text_overlap() {
+        use crate::ui::chrome::WalletActionBarFooter;
+        use aeon_native::{layout::LayoutEngine, mutations::TreeMutationWriter, tree::AeonTree};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hc-burn-panel-layout-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let services = AppServices::open_in(tmp.clone(), false).expect("open test services");
+
+        #[component]
+        fn BurnConfirmScene() -> Element {
+            let nav_child = use_hook(|| Signal::new(None::<NavChild>));
+            let dock_spec = use_hook(|| Signal::new(None::<DockSpec>));
+            let mut dock_trigger = use_hook(|| Signal::new(DockTrigger::default()));
+            let toast = use_hook(|| Signal::new(None::<ToastNotice>));
+            let mut pass = use_hook(|| Signal::new(0u8));
+
+            let mut items = Vec::with_capacity(54);
+            let mut outpoints = Vec::with_capacity(54);
+            let issuer_key = format!("02{}", "11".repeat(32));
+            for i in 0..54usize {
+                let op = format!("{:064x}.0", i + 1);
+                outpoints.push(op.clone());
+                items.push(ItemCardRow {
+                    outpoint: op.clone(),
+                    origin_outpoint: op,
+                    basket: "1sat".into(),
+                    name: format!("Collectable #{i}"),
+                    mime: "image/png".into(),
+                    authenticity_status: "brc150".into(),
+                    authenticity_reason: None,
+                    verified_at_ms: Some(0),
+                    issuer_key: Some(issuer_key.clone()),
+                    art_blob_hash: None,
+                    sort_key: i as i64,
+                });
+            }
+            let mut snap = WalletSnapshot::default();
+            snap.items = Arc::new(items);
+
+            let p = *pass.read();
+            if p == 0 {
+                pass.set(1);
+            } else if p == 1 {
+                pass.set(2);
+                dock_trigger.set(DockTrigger { seq: 1, action_id: "review" });
+            }
+
+            let css = &*crate::css_scope::SCOPED_SHEETS;
+            let theme = crate::theme::build_theme_override_css(&crate::theme::ResolvedTheme::dark_handcash());
+            let spec_now = dock_spec.read().clone();
+            rsx! {
+                style { "{css}" }
+                style { "{theme}" }
+                div { class: "hc-root", "data-hc": "", "data-aeon-mode": "dark", style: "width: 760px; height: 640px; display: flex; flex-direction: column;",
+                    if let Some(spec) = spec_now {
+                        WalletActionBarFooter { spec, trigger: dock_trigger }
+                    }
+                    BurnAssetPanel {
+                        outpoints,
+                        chain: "main".to_string(),
+                        snap,
+                        nav_child,
+                        dock_spec,
+                        dock_trigger,
+                        toast,
+                    }
+                }
+            }
+        }
+
+        let mut dom = VirtualDom::new(BurnConfirmScene);
+        dom.provide_root_context(Arc::clone(&services));
+        let mut tree = AeonTree::new();
+        dom.rebuild(&mut TreeMutationWriter::new(&mut tree));
+        for _ in 0..4 {
+            dom.render_immediate(&mut TreeMutationWriter::new(&mut tree));
+        }
+
+        // Confirm CTA dock must be enabled and carry danger CTA highlight.
+        let confirm_btn = tree.nodes.iter().flatten().find(|n| {
+            n.attr("aria-label") == Some("Confirm burn")
+        }).expect("Confirm burn CTA button must render");
+        assert!(
+            confirm_btn.attr("disabled").is_none(),
+            "Confirm burn CTA must be enabled and selectable"
+        );
+        let footer = tree.nodes.iter().flatten().find(|n| {
+            n.attr("class").is_some_and(|c| c.contains("wallet-action-bar--nav"))
+        }).expect("action bar footer must render");
+        assert_eq!(footer.attr("data-cta"), Some("danger"), "Confirm burn dock must highlight danger CTA");
+
+        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+        let mut engine = LayoutEngine::new();
+        let layout = engine.compute(&tree.nodes, tree.root, 760.0, 640.0, &tokens);
+        let rect_of = |cls: &str| {
+            tree.nodes.iter().flatten()
+                .find(|n| n.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|t| t == cls)))
+                .and_then(|n| layout.get(n.id).map(|l| l.abs_rect))
+                .unwrap_or_else(|| panic!("missing node with class `{cls}`"))
+        };
+        let eyebrow = rect_of("burn-eyebrow");
+        let name = rect_of("collectable-details-name");
+        let issuers = rect_of("asset-issuers");
+        let confirm_to = rect_of("send-confirm-to");
+        let breakdown = rect_of("burn-breakdown");
+        let note = rect_of("burn-note");
+        let media = rect_of("burn-hero-media");
+        let media_id = tree.nodes.iter().flatten()
+            .find(|n| n.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|t| t == "burn-hero-media")))
+            .unwrap().id;
+        let mut media_max_right = media.x + media.width;
+        for n in tree.nodes.iter().flatten() {
+            if n.id == media_id || tree.ancestors(n.id).contains(&media_id) {
+                if let Some(l) = layout.get(n.id) {
+                    if l.abs_rect.width > 1.0 && l.abs_rect.height > 1.0 {
+                        media_max_right = media_max_right.max(l.abs_rect.x + l.abs_rect.width);
+                    }
+                }
+            }
+        }
+        assert!(media_max_right <= eyebrow.x + 0.5, "burn facepile overlaps eyebrow: media_right={media_max_right} vs {eyebrow:?}");
+        assert!(media_max_right <= name.x + 0.5, "burn facepile overlaps name: media_right={media_max_right} vs {name:?}");
+        assert!(media_max_right <= issuers.x + 0.5, "burn facepile overlaps issuers: media_right={media_max_right} vs {issuers:?}");
+        assert!(eyebrow.y + eyebrow.height <= name.y + 0.5, "eyebrow overlaps name: {eyebrow:?} vs {name:?}");
+        assert!(name.y + name.height <= issuers.y + 0.5, "name overlaps issuers: {name:?} vs {issuers:?}");
+        assert!(issuers.y + issuers.height <= confirm_to.y + 0.5, "issuers overlaps confirm-to: {issuers:?} vs {confirm_to:?}");
+        assert!(confirm_to.y + confirm_to.height <= breakdown.y + 0.5, "confirm-to overlaps breakdown: {confirm_to:?} vs {breakdown:?}");
+        assert!(breakdown.y + breakdown.height <= note.y + 0.5, "breakdown overlaps note: {breakdown:?} vs {note:?}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "aeon")]
+    #[test]
+    fn burn_and_toast_bounds_matrix_lower_and_upper_no_overlap_or_clip() {
+        use aeon_native::{layout::LayoutEngine, mutations::TreeMutationWriter, tree::AeonTree};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hc-burn-bounds-matrix-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let services = AppServices::open_in(tmp.clone(), false).expect("open test services");
+
+        let svg_bytes = b"<svg xmlns='http://www.w3.org/2000/svg' width='128' height='128'><rect width='128' height='128' fill='#38cb7b'/></svg>";
+        let art_svg = format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(svg_bytes)
+        );
+
+        let cases: &[(usize, &str, bool, usize, f32)] = &[
+            (1, "X", false, 0, 760.0),
+            (1, "Ultra-Rare Limited Edition Genesis Collectible Series Alpha Edition #00001", true, 1, 760.0),
+            (1, "Ultra-Rare Limited Edition Genesis Collectible Series Alpha Edition #00001", true, 1, 380.0),
+            (2, "Pair Item", true, 2, 760.0),
+            (3, "Trio Item", true, 3, 380.0),
+            (54, "SigmaSkins Genesis Collector Item", true, 5, 760.0),
+            (54, "SigmaSkins Genesis Collector Item", true, 5, 380.0),
+        ];
+
+        for &(count, base_name, with_art, issuer_count, viewport_w) in cases {
+            for confirm_step in [false, true] {
+                #[derive(Clone, PartialEq)]
+                struct CaseProps {
+                    count: usize,
+                    base_name: String,
+                    art: Option<String>,
+                    issuer_count: usize,
+                    confirm_step: bool,
+                    viewport_w: f32,
+                }
+
+                #[component]
+                fn MatrixBurnScene(props: CaseProps) -> Element {
+                    let nav_child = use_hook(|| Signal::new(None::<NavChild>));
+                    let dock_spec = use_hook(|| Signal::new(None::<DockSpec>));
+                    let mut dock_trigger = use_hook(|| Signal::new(DockTrigger::default()));
+                    let toast = use_hook(|| Signal::new(None::<ToastNotice>));
+                    let mut pass = use_hook(|| Signal::new(0u8));
+
+                    let mut items = Vec::with_capacity(props.count);
+                    let mut outpoints = Vec::with_capacity(props.count);
+                    let mut art_map = std::collections::HashMap::new();
+                    for i in 0..props.count {
+                        let op = format!("{:064x}.0", i + 1);
+                        outpoints.push(op.clone());
+                        let issuer_key = if props.issuer_count > 0 {
+                            Some(format!("02{:02x}{}", (i % props.issuer_count) + 1, "aa".repeat(31)))
+                        } else {
+                            None
+                        };
+                        if let Some(ref a) = props.art {
+                            art_map.insert(op.clone(), a.clone());
+                        }
+                        items.push(ItemCardRow {
+                            outpoint: op.clone(),
+                            origin_outpoint: op,
+                            basket: "1sat".into(),
+                            name: if props.count == 1 { props.base_name.clone() } else { format!("{} #{i}", props.base_name) },
+                            mime: "image/png".into(),
+                            authenticity_status: "brc150".into(),
+                            authenticity_reason: None,
+                            verified_at_ms: Some(0),
+                            issuer_key,
+                            art_blob_hash: None,
+                            sort_key: i as i64,
+                        });
+                    }
+                    let mut snap = WalletSnapshot::default();
+                    snap.items = Arc::new(items);
+                    snap.item_art = Arc::new(art_map);
+
+                    if props.confirm_step {
+                        let p = *pass.read();
+                        if p == 0 {
+                            pass.set(1);
+                        } else if p == 1 {
+                            pass.set(2);
+                            dock_trigger.set(DockTrigger { seq: 1, action_id: "review" });
+                        }
+                    }
+
+                    let css = &*crate::css_scope::SCOPED_SHEETS;
+                    let theme = crate::theme::build_theme_override_css(&crate::theme::ResolvedTheme::dark_handcash());
+                    let root_style = format!("width: {}px; height: 640px; display: flex; flex-direction: column;", props.viewport_w);
+                    rsx! {
+                        style { "{css}" }
+                        style { "{theme}" }
+                        div { class: "hc-root", "data-hc": "", "data-aeon-mode": "dark", style: "{root_style}",
+                            BurnAssetPanel {
+                                outpoints,
+                                chain: "main".to_string(),
+                                snap,
+                                nav_child,
+                                dock_spec,
+                                dock_trigger,
+                                toast,
+                            }
+                        }
+                    }
+                }
+
+                let props = CaseProps {
+                    count,
+                    base_name: base_name.to_string(),
+                    art: with_art.then(|| art_svg.clone()),
+                    issuer_count,
+                    confirm_step,
+                    viewport_w,
+                };
+                let mut dom = VirtualDom::new_with_props(MatrixBurnScene, props);
+                dom.provide_root_context(Arc::clone(&services));
+                let mut tree = AeonTree::new();
+                dom.rebuild(&mut TreeMutationWriter::new(&mut tree));
+                for _ in 0..4 {
+                    dom.render_immediate(&mut TreeMutationWriter::new(&mut tree));
+                }
+                let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+                let mut engine = LayoutEngine::new();
+                let layout = engine.compute(&tree.nodes, tree.root, viewport_w, 640.0, &tokens);
+
+                let media_id = tree.nodes.iter().flatten()
+                    .find(|n| n.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|t| t == "burn-hero-media")))
+                    .expect("burn-hero-media must render").id;
+                let mut media_right = layout.get(media_id).unwrap().abs_rect.x + layout.get(media_id).unwrap().abs_rect.width;
+                for n in tree.nodes.iter().flatten() {
+                    if n.id == media_id || tree.ancestors(n.id).contains(&media_id) {
+                        if let Some(l) = layout.get(n.id) {
+                            if l.abs_rect.width > 1.0 && l.abs_rect.height > 1.0 {
+                                media_right = media_right.max(l.abs_rect.x + l.abs_rect.width);
+                            }
+                        }
+                    }
+                }
+                let eyebrow = tree.nodes.iter().flatten()
+                    .find(|n| n.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|t| t == "burn-eyebrow")))
+                    .and_then(|n| layout.get(n.id).map(|l| l.abs_rect))
+                    .expect("burn-eyebrow");
+                let name_r = tree.nodes.iter().flatten()
+                    .find(|n| n.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|t| t == "collectable-details-name")))
+                    .and_then(|n| layout.get(n.id).map(|l| l.abs_rect))
+                    .expect("collectable-details-name");
+                assert!(
+                    media_right <= eyebrow.x + 0.5 && media_right <= name_r.x + 0.5,
+                    "case (count={count}, confirm={confirm_step}, w={viewport_w}): facepile right={media_right} overlaps text eyebrow={eyebrow:?} name={name_r:?}"
+                );
+                assert!(
+                    eyebrow.y + eyebrow.height <= name_r.y + 0.5,
+                    "case (count={count}, confirm={confirm_step}, w={viewport_w}): eyebrow overlaps name: {eyebrow:?} vs {name_r:?}"
+                );
+                assert!(
+                    name_r.x + name_r.width <= viewport_w + 1.0,
+                    "case (count={count}, confirm={confirm_step}, w={viewport_w}): name overflows viewport: {name_r:?}"
+                );
+            }
+        }
+
+        let toast_cases: &[(&str, &str, f32)] = &[
+            ("Copied", "1 sat", 406.0),
+            ("54 collectables burned", "54 physical sats recovered · f7b58190…48d2d8", 406.0),
+            ("54 collectables burned", "54 physical sats recovered · f7b58190…48d2d8", 340.0),
+            ("Batch permanent burn completed successfully across 100 items", "Recovered 100 physical satoshis into your Pay wallet after network fees · transaction 0123456789abcdef0123456789abcdef", 340.0),
+        ];
+        for &(title, body, card_w) in toast_cases {
+            #[derive(Clone, PartialEq)]
+            struct ToastProps { title: String, body: String, card_w: f32 }
+            #[component]
+            fn ToastScene(props: ToastProps) -> Element {
+                let css = &*crate::css_scope::SCOPED_SHEETS;
+                let theme = crate::theme::build_theme_override_css(&crate::theme::ResolvedTheme::dark_handcash());
+                let wrap_style = format!("position: relative; width: {}px; height: 260px;", props.card_w);
+                rsx! {
+                    style { "{css}" }
+                    style { "{theme}" }
+                    div { class: "hc-root", "data-hc": "", "data-aeon-mode": "dark",
+                        div { class: "what-is-bsv", "data-aeon-state": "toast-success", style: "{wrap_style}",
+                            button { r#type: "button", class: "bsv-toast-cover", "data-tone": "success",
+                                strong { class: "bsv-toast-title", "{props.title}" }
+                                span { class: "bsv-toast-body", "{props.body}" }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut dom = VirtualDom::new_with_props(ToastScene, ToastProps { title: title.into(), body: body.into(), card_w });
+            let mut tree = AeonTree::new();
+            dom.rebuild(&mut TreeMutationWriter::new(&mut tree));
+            let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+            let mut engine = LayoutEngine::new();
+            let layout = engine.compute(&tree.nodes, tree.root, card_w, 300.0, &tokens);
+            let find_r = |cls: &str| {
+                tree.nodes.iter().flatten()
+                    .find(|n| n.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|t| t == cls)))
+                    .and_then(|n| layout.get(n.id).map(|l| l.abs_rect))
+                    .unwrap_or_else(|| panic!("missing {cls}"))
+            };
+            let cover = find_r("bsv-toast-cover");
+            let t_rect = find_r("bsv-toast-title");
+            let b_rect = find_r("bsv-toast-body");
+            assert!(t_rect.x >= cover.x - 0.5 && t_rect.x + t_rect.width <= cover.x + cover.width + 0.5,
+                "toast title clips outside cover (w={card_w}): title={t_rect:?} cover={cover:?}");
+            assert!(b_rect.x >= cover.x - 0.5 && b_rect.x + b_rect.width <= cover.x + cover.width + 0.5,
+                "toast body clips outside cover (w={card_w}): body={b_rect:?} cover={cover:?}");
+            assert!(t_rect.y + t_rect.height <= b_rect.y + 0.5,
+                "toast title overlaps body (w={card_w}): title={t_rect:?} body={b_rect:?}");
+        }
+
+        for &(count, viewport_w) in &[(2usize, 760.0f32), (3, 380.0), (54, 760.0), (54, 380.0)] {
+            #[derive(Clone, PartialEq)]
+            struct SendBatchProps { count: usize, art: String, viewport_w: f32 }
+            #[component]
+            fn SendBatchScene(props: SendBatchProps) -> Element {
+                let nav_child = use_hook(|| Signal::new(None::<NavChild>));
+                let dock_spec = use_hook(|| Signal::new(None::<DockSpec>));
+                let dock_trigger = use_hook(|| Signal::new(DockTrigger::default()));
+                let toast = use_hook(|| Signal::new(None::<ToastNotice>));
+                let mut items = Vec::with_capacity(props.count);
+                let mut outpoints = Vec::with_capacity(props.count);
+                let mut art_map = std::collections::HashMap::new();
+                for i in 0..props.count {
+                    let op = format!("{:064x}.0", i + 100);
+                    outpoints.push(op.clone());
+                    art_map.insert(op.clone(), props.art.clone());
+                    items.push(ItemCardRow {
+                        outpoint: op.clone(),
+                        origin_outpoint: op,
+                        basket: "1sat".into(),
+                        name: format!("SigmaSkins Genesis Collector Item #{i}"),
+                        mime: "image/png".into(),
+                        authenticity_status: "brc150".into(),
+                        authenticity_reason: None,
+                        verified_at_ms: Some(0),
+                        issuer_key: Some(format!("02{:02x}{}", (i % 4) + 1, "bb".repeat(31))),
+                        art_blob_hash: None,
+                        sort_key: i as i64,
+                    });
+                }
+                let mut snap = WalletSnapshot::default();
+                snap.items = Arc::new(items);
+                snap.item_art = Arc::new(art_map);
+                let css = &*crate::css_scope::SCOPED_SHEETS;
+                let theme = crate::theme::build_theme_override_css(&crate::theme::ResolvedTheme::dark_handcash());
+                let root_style = format!("width: {}px; height: 640px; display: flex; flex-direction: column;", props.viewport_w);
+                rsx! {
+                    style { "{css}" }
+                    style { "{theme}" }
+                    div { class: "hc-root", "data-hc": "", "data-aeon-mode": "dark", style: "{root_style}",
+                        SendCollectablePanel {
+                            outpoints,
+                            chain: "main".to_string(),
+                            snap,
+                            nav_child,
+                            dock_spec,
+                            dock_trigger,
+                            toast,
+                        }
+                    }
+                }
+            }
+            let mut dom = VirtualDom::new_with_props(SendBatchScene, SendBatchProps { count, art: art_svg.clone(), viewport_w });
+            dom.provide_root_context(Arc::clone(&services));
+            let mut tree = AeonTree::new();
+            dom.rebuild(&mut TreeMutationWriter::new(&mut tree));
+            let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+            let mut engine = LayoutEngine::new();
+            let layout = engine.compute(&tree.nodes, tree.root, viewport_w, 640.0, &tokens);
+            let media_id = tree.nodes.iter().flatten()
+                .find(|n| n.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|t| t == "burn-hero-media")))
+                .expect("send batch burn-hero-media must render").id;
+            let mut media_right = layout.get(media_id).unwrap().abs_rect.x + layout.get(media_id).unwrap().abs_rect.width;
+            for n in tree.nodes.iter().flatten() {
+                if n.id == media_id || tree.ancestors(n.id).contains(&media_id) {
+                    if let Some(l) = layout.get(n.id) {
+                        if l.abs_rect.width > 1.0 && l.abs_rect.height > 1.0 {
+                            media_right = media_right.max(l.abs_rect.x + l.abs_rect.width);
+                        }
+                    }
+                }
+            }
+            let name_r = tree.nodes.iter().flatten()
+                .find(|n| n.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|t| t == "collectable-details-name")))
+                .and_then(|n| layout.get(n.id).map(|l| l.abs_rect))
+                .expect("send batch collectable-details-name");
+            assert!(
+                media_right <= name_r.x + 0.5,
+                "send batch (count={count}, w={viewport_w}): facepile right={media_right} overlaps text name={name_r:?}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,3 +1,4 @@
+import { currentBsvReceiveAddress } from '../wallet/bsvReceiveAddress'
 import { errorText } from '../wallet/errorText'
 import { stateToAttr } from '@aeon-ui/core'
 import { useMachine } from '@xstate/react'
@@ -20,7 +21,7 @@ import { playWalletSound } from '../wallet/soundService'
 import { toastError, toastSuccess } from '../wallet/toast'
 import { getWalletRuntime, runtimeIsCurrent } from '../wallet/walletRuntime'
 import { vaultIdentityKey } from '../wallet/vaultMaster'
-import { claimVaultAccount } from '../wallet/vaultAccountHolding'
+import { claimVaultAccount, probeNewVaultAccounts } from '../wallet/vaultAccountHolding'
 import {
   ensureVaultAccounts,
   holdingOf,
@@ -91,6 +92,7 @@ export function WalletAccountMenu({
   const rootRef = useRef<HTMLDivElement>(null)
   /** Identity whose displacement was already acted on. */
   const displacedRef = useRef<string | null>(null)
+  const lastProbeAtRef = useRef(0)
   const open = !snapshot.matches('closed')
   const busy = !snapshot.matches('closed') && !snapshot.matches('open')
   const stateAttr = stateToAttr(snapshot.value)
@@ -137,6 +139,12 @@ export function WalletAccountMenu({
   useEffect(() => {
     if (!open || busy) return
     refreshList()
+    const active = activeAccount()
+    const now = Date.now()
+    if (active && now - lastProbeAtRef.current >= 5_000) {
+      lastProbeAtRef.current = now
+      void probeNewVaultAccounts(active.vaultMaster).catch(() => {})
+    }
     const closeOutside = (event: PointerEvent) => {
       if (event.target instanceof Node && !rootRef.current?.contains(event.target)) {
         send({ type: 'CLOSE' })
@@ -196,7 +204,7 @@ export function WalletAccountMenu({
       const nextProfile: WalletProfile = {
         handle: next.handle,
         identityKey: next.identityKey,
-        address: next.address,
+        address: currentBsvReceiveAddress(next).address,
         chain: next.chain,
       }
       // Runtime, identity projection, and inventory must change in one beat.

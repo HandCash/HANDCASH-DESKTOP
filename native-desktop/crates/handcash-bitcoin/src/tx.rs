@@ -44,6 +44,61 @@ impl Transaction {
         Ok(tx)
     }
 
+    /// Parse a transaction from BRC-30 Extended Format (`version + 0000000000EF + inputs-with-prevouts + outputs + locktime`)
+    /// or fall back to standard raw transaction wire bytes when the EF marker is absent.
+    pub fn from_ef_bytes(bytes: &[u8]) -> Result<Self, BitcoinError> {
+        if bytes.len() >= 10 && &bytes[4..10] == &[0, 0, 0, 0, 0, 0xef] {
+            let mut r = Reader::new(bytes);
+            let version = r.read_u32_le()?;
+            let _marker = r.read_exact::<6>()?;
+            let in_count = r.read_varint()?;
+            if in_count > MAX_TX_ITEMS {
+                return Err(BitcoinError::InvalidVarint);
+            }
+            let mut inputs = Vec::with_capacity((in_count as usize).min(1024));
+            for _ in 0..in_count {
+                let prev_raw = r.read_exact::<32>()?;
+                let prev_txid = encode_hex(&reverse_32(prev_raw));
+                let prev_vout = r.read_u32_le()?;
+                let unlocking_script = r.read_varbytes()?.to_vec();
+                let sequence = r.read_u32_le()?;
+                // Skip EF source output (satoshis + locking script).
+                let _src_sats = r.read_u64_le()?;
+                let _src_script = r.read_varbytes()?;
+                inputs.push(TxInput {
+                    prev_txid,
+                    prev_vout,
+                    unlocking_script,
+                    sequence,
+                });
+            }
+            let out_count = r.read_varint()?;
+            if out_count > MAX_TX_ITEMS {
+                return Err(BitcoinError::InvalidVarint);
+            }
+            let mut outputs = Vec::with_capacity((out_count as usize).min(1024));
+            for _ in 0..out_count {
+                let satoshis = r.read_u64_le()?;
+                let locking_script = r.read_varbytes()?.to_vec();
+                outputs.push(TxOutput {
+                    satoshis,
+                    locking_script,
+                });
+            }
+            let lock_time = r.read_u32_le()?;
+            if r.remaining() > 0 {
+                return Err(BitcoinError::TrailingBytes(r.remaining()));
+            }
+            return Ok(Self {
+                version,
+                inputs,
+                outputs,
+                lock_time,
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
     /// Parse a transaction sequentially from a `Reader` (used inside BEEF streams).
     pub fn read_from(r: &mut Reader<'_>) -> Result<Self, BitcoinError> {
         let version = r.read_u32_le()?;

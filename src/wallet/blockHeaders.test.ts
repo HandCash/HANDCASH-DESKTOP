@@ -33,7 +33,7 @@ function respondWith(body: unknown, ok = true): Response {
   return { ok, json: async () => body } as Response
 }
 
-let height = 961050
+let height = 961051
 
 beforeEach(() => {
   // Each test uses a fresh height so the module's header cache never answers for it.
@@ -66,6 +66,28 @@ describe('fetchBlockHeaderForHeight', () => {
       // Compact bits arrive as hex and must reach the serializer as a number.
       bits: 0x182a891d,
     })
+  })
+
+  it('rejects an unlinked header at anchored tip + 1 even with valid standalone PoW', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => respondWith({ ...BLOCK_961050, height: 961051 })),
+    )
+
+    expect(await fetchBlockHeaderForHeight('main', 961051)).toBeUndefined()
+  })
+
+  it('returns the anchored mainnet checkpoint at height 961050 without network calls', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+
+    const header = await fetchBlockHeaderForHeight('main', 961050)
+    expect(header).toMatchObject({
+      height: 961050,
+      hash: BLOCK_961050.hash,
+      merkleRoot: BLOCK_961050.merkleroot,
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   it('rejects a header whose fields do not hash to the hash it claims', async () => {

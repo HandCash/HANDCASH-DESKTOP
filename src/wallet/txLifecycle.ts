@@ -49,6 +49,13 @@ export type TxDiagnosticCode =
   | 'REORG'
   | 'UNKNOWN'
 
+/** Plain-language cause category when a transaction is invalidated by the network or a competing spend. */
+export type TxInvalidationCause =
+  | 'double-spend'
+  | 'input-spent-elsewhere'
+  | 'parent-rejected'
+  | 'network-rejected'
+
 export type TxRecord = {
   /** Local draft / pending id (stable across broadcast). */
   id: string
@@ -62,6 +69,12 @@ export type TxRecord = {
   arcStatus: ArcStatus | null
   diagnostic: TxDiagnosticCode | null
   diagnosticDetail: string | null
+  /** Structured invalidation cause when rejected/conflicted. */
+  invalidationCause?: TxInvalidationCause | null
+  /** Competing transaction that already spent an input, when reported. */
+  conflictTxid?: string | null
+  /** Conflicting input outpoints flagged double-spent when voided. */
+  doubleSpentOutpoints?: string[]
   /** Block height when SPV-verified mined (null until MINED). */
   minedHeight: number | null
   /**
@@ -157,6 +170,29 @@ export function humanTxStatus(status: TxStatus): string {
     case 'REORG_ORPHANED':
       return 'Orphaned'
   }
+}
+
+export function humanInvalidationCause(
+  cause: TxInvalidationCause | null | undefined,
+  detail?: string | null,
+  diagnostic?: TxDiagnosticCode | null,
+): string {
+  switch (cause) {
+    case 'double-spend':
+      return 'Another transaction already spent one of these coins.'
+    case 'input-spent-elsewhere':
+      return 'A coin this transaction tried to spend was already spent elsewhere.'
+    case 'parent-rejected':
+      return 'This transaction spent change from an earlier transaction that was rejected.'
+    case 'network-rejected':
+      return detail?.trim() || 'The network rejected this transaction.'
+  }
+  if (diagnostic === 'ARC_DOUBLE_SPEND') {
+    return 'Another transaction already spent one of these coins.'
+  }
+  if (detail?.trim()) return detail.trim()
+  if (diagnostic) return humanDiagnostic(diagnostic)
+  return 'The network rejected this transaction.'
 }
 
 export function humanDiagnostic(code: TxDiagnosticCode): string {

@@ -140,7 +140,9 @@ console.log(`version ${prev} → ${next}`)
 if (doSyncMarket) syncMarket(next)
 
 if (!noCommit) {
-  execSync(`git add package.json CHANGELOG.md src/version.ts packages/wallet-ui/package.json`, {
+  const toAdd = ['package.json', 'CHANGELOG.md', 'src/version.ts', 'packages/wallet-ui/package.json']
+    .filter((rel) => fs.existsSync(path.join(root, rel)))
+  execSync(`git add ${toAdd.join(' ')}`, {
     cwd: root,
     stdio: 'inherit',
   })

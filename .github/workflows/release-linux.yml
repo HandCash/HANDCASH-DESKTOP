@@ -1,5 +1,5 @@
-# Build the thin Linux shell zip and publish to the matching GitHub Release.
-# (pure-Rust handcash-shell + packaged UI — zero Electron, zero Node sidecar.)
+# Build the pure-Rust Linux zip and publish to the matching GitHub Release.
+# (pure-Rust handcash-aeon + handcash-webview — zero Electron, zero Node runtime.)
 #
 # Triggers:
 #   - push of tag v* (after `npm run version:*` + `git push origin vX.Y.Z`)
@@ -47,21 +47,18 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: npm
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Install native shell deps (WebKitGTK)
+      - name: Install native build deps
         run: bash scripts/ci-linux-native-deps.sh
 
-      - name: Hermetic regression suite
+      - name: Rust workspace tests
+        working-directory: native-desktop
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
-        run: npm run test:ci
+          CARGO_TARGET_DIR: ${{ github.workspace }}/native-desktop/target
+        run: cargo test --workspace
 
       - name: Read version
         id: meta
@@ -77,7 +74,7 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Building HandCash ${VERSION} → release ${TAG}"
 
-      - name: Build Linux native shell zip
+      - name: Build Linux native zip
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/native-desktop/target
         run: npm run package:linux
@@ -93,7 +90,7 @@ jobs:
             gh release create "$TAG" \
               --repo "${{ github.repository }}" \
               --title "HandCash Desktop ${{ steps.meta.outputs.version }} BETA" \
-              --notes "HandCash Desktop ${{ steps.meta.outputs.version }} (BETA) — Linux thin native shell zip from CI." \
+              --notes "HandCash Desktop ${{ steps.meta.outputs.version }} (BETA) — Linux pure-Rust zip from CI." \
               --prerelease \
               --target "${{ github.sha }}" || \
               gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null
@@ -111,7 +108,6 @@ jobs:
             ls -la release/ || true
             exit 1
           fi
-          # Replace prior Linux zip assets on re-run
           for f in "${files[@]}"; do
             name="$(basename "$f")"
             gh release delete-asset "$TAG" "$name" --repo "${{ github.repository }}" --yes 2>/dev/null || true

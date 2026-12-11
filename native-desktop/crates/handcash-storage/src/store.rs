@@ -55,6 +55,7 @@ pub enum UtxoState {
     UnconfirmedChange,
     Spent,
     Quarantined,
+    DoubleSpent,
 }
 
 impl UtxoState {
@@ -65,6 +66,7 @@ impl UtxoState {
             Self::UnconfirmedChange => "unconfirmed_change",
             Self::Spent => "spent",
             Self::Quarantined => "quarantined",
+            Self::DoubleSpent => "double_spent",
         }
     }
 
@@ -75,6 +77,7 @@ impl UtxoState {
             "unconfirmed_change" => Some(Self::UnconfirmedChange),
             "spent" => Some(Self::Spent),
             "quarantined" => Some(Self::Quarantined),
+            "double_spent" => Some(Self::DoubleSpent),
             _ => None,
         }
     }
@@ -206,6 +209,36 @@ pub struct OutboxEntry {
     pub payload_blob_hash: String,
     pub attempts: u32,
     pub status: String,
+}
+
+/// Lightweight transaction confirmation & cached-BEEF size metadata for coin selection
+/// and hydration pruning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TxFundingMeta {
+    pub txid: String,
+    pub is_mined: bool,
+    pub beef_byte_len: usize,
+    pub created_at_ms: i64,
+}
+
+/// Joined transaction lifecycle + outbox retry metadata for Activity & Payment Details.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TxLifecycleMeta {
+    pub txid: String,
+    pub status: String,
+    pub arc_status: Option<String>,
+    pub failure_reason: Option<String>,
+    pub conflict_txid: Option<String>,
+    pub double_spent_outpoints: Vec<String>,
+    pub block_height: Option<u64>,
+    pub has_beef: bool,
+    pub outbox_status: Option<String>,
+    pub outbox_attempts: u32,
+    pub outbox_next_retry_at_ms: Option<i64>,
+    pub outbox_last_error: Option<String>,
+    pub outbox_last_tried_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -527,7 +560,10 @@ impl AccountStore {
                         u.derivation_json, u.script_blob_hash, u.spent_by_txid
                  FROM utxos u
                  LEFT JOIN transactions t ON t.txid = u.txid
-                 WHERE u.is_change = 1 AND u.state IN ('spendable', 'unconfirmed_change') AND u.satoshis > 0
+                 WHERE u.is_change = 1
+                   AND u.state IN ('spendable', 'unconfirmed_change')
+                   AND u.satoshis > 0
+                   AND COALESCE(t.status, 'mined') NOT IN ('proven_rejected', 'rejected', 'invalidated', 'abandoned')
                  ORDER BY
                     CASE WHEN (t.raw_blob_hash IS NOT NULL OR t.beef_blob_hash IS NOT NULL) THEN 0 ELSE 1 END,
                     CASE
@@ -576,7 +612,10 @@ impl AccountStore {
                  FROM utxos u
                  LEFT JOIN transactions t ON t.txid = u.txid
                  LEFT JOIN blobs b ON b.sha256 = u.script_blob_hash
-                 WHERE u.is_change = 1 AND u.state IN ('spendable', 'unconfirmed_change') AND u.satoshis > 0
+                 WHERE u.is_change = 1
+                   AND u.state IN ('spendable', 'unconfirmed_change')
+                   AND u.satoshis > 0
+                   AND COALESCE(t.status, 'mined') NOT IN ('proven_rejected', 'rejected', 'invalidated', 'abandoned')
                  ORDER BY
                     CASE WHEN (t.raw_blob_hash IS NOT NULL OR t.beef_blob_hash IS NOT NULL) THEN 0 ELSE 1 END,
                     CASE
@@ -1082,6 +1121,13 @@ impl AccountStore {
                 [],
                 |r| r.get(0),
             )?;
+            let reserved: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(satoshis), 0)
+                 FROM utxos
+                 WHERE is_change = 1 AND state = 'reserved'",
+                [],
+                |r| r.get(0),
+            )?;
             let item_count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM items i
                  JOIN utxos u ON u.outpoint = i.outpoint
@@ -1091,10 +1137,13 @@ impl AccountStore {
             )?;
             let spendable_u64 = spendable.max(0) as u64;
             let pending_u64 = pending_change.max(0) as u64;
+            let reserved_u64 = reserved.max(0) as u64;
             Ok(BalanceBreakdown {
                 spendable_sats: spendable_u64,
                 pending_change_sats: pending_u64,
-                displayed_sats: spendable_u64.saturating_add(pending_u64),
+                displayed_sats: spendable_u64
+                    .saturating_add(pending_u64)
+                    .saturating_add(reserved_u64),
                 spendable_utxo_count: spendable_count.max(0) as u64,
                 item_count: item_count.max(0) as u64,
             })
@@ -1133,6 +1182,13 @@ impl AccountStore {
                 |r| r.get(0),
             )
             .ok()?;
+        let reserved: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(satoshis), 0) FROM utxos WHERE is_change = 1 AND state = 'reserved'",
+                [],
+                |r| r.get(0),
+            )
+            .ok()?;
         let item_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM items i JOIN utxos u ON u.outpoint = i.outpoint WHERE u.state IN ('spendable', 'reserved', 'unconfirmed_change')",
@@ -1142,10 +1198,13 @@ impl AccountStore {
             .ok()?;
         let spendable_u64 = spendable.max(0) as u64;
         let pending_u64 = pending_change.max(0) as u64;
+        let reserved_u64 = reserved.max(0) as u64;
         Some(BalanceBreakdown {
             spendable_sats: spendable_u64,
             pending_change_sats: pending_u64,
-            displayed_sats: spendable_u64.saturating_add(pending_u64),
+            displayed_sats: spendable_u64
+                .saturating_add(pending_u64)
+                .saturating_add(reserved_u64),
             spendable_utxo_count: spendable_count.max(0) as u64,
             item_count: item_count.max(0) as u64,
         })
@@ -1525,13 +1584,9 @@ impl AccountStore {
         let expires_at = now_ms.saturating_add(ttl_ms.max(1_000));
         self.with_writer(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            // Release expired unsigned reservations only (never thaws quarantined/spent).
-            tx.execute(
-                "UPDATE utxos
-                 SET state = 'spendable', lock_owner = NULL, lock_expires_at_ms = NULL, updated_at_ms = ?1
-                 WHERE state = 'reserved' AND lock_expires_at_ms IS NOT NULL AND lock_expires_at_ms <= ?1",
-                [now_ms],
-            )?;
+            // Release expired unsigned reservations only (never thaws quarantined/spent),
+            // restoring each UTXO's true state from its creating transaction.
+            Self::release_expired_reservations_in_tx(&tx, now_ms)?;
 
             struct ReservableRow {
                 txid: String,
@@ -1599,12 +1654,69 @@ impl AccountStore {
         })
     }
 
-    /// Release an unsigned reservation (only touches rows still locked by `intent_id`).
+    /// Reap all expired unsigned UTXO reservations (`state = 'reserved'` with
+    /// `lock_expires_at_ms <= now_ms`), restoring each UTXO to `'spendable'`,
+    /// `'unconfirmed_change'`, or `'quarantined'` according to its creating tx status.
+    pub fn release_expired_reservations(&self, now_ms: i64) -> Result<usize, StorageError> {
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = Self::release_expired_reservations_in_tx(&tx, now_ms)?;
+            tx.commit()?;
+            Ok(changed)
+        })
+    }
+
+    fn release_expired_reservations_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        now_ms: i64,
+    ) -> Result<usize, rusqlite::Error> {
+        tx.execute(
+            "UPDATE utxos
+             SET state = CASE
+                     WHEN EXISTS (
+                         SELECT 1 FROM transactions t
+                         WHERE t.txid = utxos.txid
+                           AND t.status IN ('proven_rejected', 'rejected', 'invalidated', 'abandoned')
+                     ) THEN 'quarantined'
+                     WHEN is_change = 1 AND EXISTS (
+                         SELECT 1 FROM transactions t
+                         WHERE t.txid = utxos.txid
+                           AND t.status IN ('draft', 'signed', 'queued', 'accepted', 'broadcast', 'seen', 'reorg_orphaned')
+                     ) THEN 'unconfirmed_change'
+                     ELSE 'spendable'
+                 END,
+                 lock_owner = NULL,
+                 lock_expires_at_ms = NULL,
+                 updated_at_ms = ?1
+             WHERE state = 'reserved'
+               AND lock_expires_at_ms IS NOT NULL
+               AND lock_expires_at_ms <= ?1",
+            [now_ms],
+        )
+    }
+
+    /// Release an unsigned reservation (only touches rows still locked by `intent_id`),
+    /// restoring each UTXO's true state from its creating transaction.
     pub fn release_reservation(&self, intent_id: &str, now_ms: i64) -> Result<usize, StorageError> {
         self.with_writer(|conn| {
             let changed = conn.execute(
                 "UPDATE utxos
-                 SET state = 'spendable', lock_owner = NULL, lock_expires_at_ms = NULL, updated_at_ms = ?1
+                 SET state = CASE
+                         WHEN EXISTS (
+                             SELECT 1 FROM transactions t
+                             WHERE t.txid = utxos.txid
+                               AND t.status IN ('proven_rejected', 'rejected', 'invalidated', 'abandoned')
+                         ) THEN 'quarantined'
+                         WHEN is_change = 1 AND EXISTS (
+                             SELECT 1 FROM transactions t
+                             WHERE t.txid = utxos.txid
+                               AND t.status IN ('draft', 'signed', 'queued', 'accepted', 'broadcast', 'seen', 'reorg_orphaned')
+                         ) THEN 'unconfirmed_change'
+                         ELSE 'spendable'
+                     END,
+                     lock_owner = NULL,
+                     lock_expires_at_ms = NULL,
+                     updated_at_ms = ?1
                  WHERE state = 'reserved' AND lock_owner = ?2",
                 params![now_ms, intent_id],
             )?;
@@ -1905,6 +2017,36 @@ impl AccountStore {
         })
     }
 
+    /// Enqueue a lightweight background proof request for an unconfirmed transaction
+    /// (e.g. an internalized BRC-29 payment/refund) so Lane 2 fetches its BUMP once mined
+    /// and future spends prune its unconfirmed ancestry.
+    pub fn enqueue_proof_request(&self, txid: &str, now_ms: i64) -> Result<bool, StorageError> {
+        let key = txid.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Ok(false);
+        }
+        self.with_writer(|conn| {
+            let already_mined: bool = conn
+                .query_row(
+                    "SELECT (status = 'mined' OR (bump_blob_hash IS NOT NULL AND bump_blob_hash != ''))
+                     FROM transactions WHERE lower(txid) = ?1",
+                    [&key],
+                    |r| Ok(r.get::<_, i64>(0)? != 0),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if already_mined {
+                return Ok(false);
+            }
+            let inserted = conn.execute(
+                "INSERT OR IGNORE INTO proof_requests (txid, state, attempts, next_retry_at_ms, notified, updated_at_ms)
+                 VALUES (?1, 'pending', 0, ?2, 0, ?2)",
+                params![key, now_ms],
+            )?;
+            Ok(inserted > 0)
+        })
+    }
+
     /// Append an immutable fact (idempotent by SHA-256 content address).
     pub fn append_fact(
         &self,
@@ -2151,6 +2293,79 @@ impl AccountStore {
         })
     }
 
+    /// Record an incoming on-chain receive transaction in `transactions` and `activity_view`
+    /// if no incoming (`direction = 'in'`) activity row already exists for `txid`.
+    /// Self-sends keep both their outgoing `tx:<txid>` row and an incoming `tx:<txid>:in` row
+    /// (matching JS `activityRecords.ts` direction folding).
+    pub fn record_received_activity_if_missing(
+        &self,
+        txid: &str,
+        satoshis: u64,
+        title: &str,
+        counterparty: Option<&str>,
+        confirmed: bool,
+        now_ms: i64,
+    ) -> Result<bool, StorageError> {
+        let key = txid.trim().to_ascii_lowercase();
+        let status = if confirmed { "mined" } else { "unconfirmed" };
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO transactions (
+                    txid, status, is_outgoing, satoshis, fee_sats, description, created_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, 0, ?3, 0, ?4, ?5, ?5)
+                 ON CONFLICT(txid) DO UPDATE SET
+                    status = CASE
+                        WHEN transactions.status = 'cached' THEN excluded.status
+                        ELSE transactions.status
+                    END,
+                    satoshis = CASE
+                        WHEN transactions.is_outgoing = 0 AND transactions.satoshis = 0 THEN excluded.satoshis
+                        ELSE transactions.satoshis
+                    END,
+                    description = CASE
+                        WHEN transactions.description IS NULL OR TRIM(transactions.description) = '' THEN excluded.description
+                        ELSE transactions.description
+                    END,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![key, status, satoshis as i64, title, now_ms],
+            )?;
+            let has_in: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM activity_view WHERE txid = ?1 AND direction = 'in')",
+                    [&key],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)?;
+            if has_in {
+                tx.commit()?;
+                return Ok(false);
+            }
+            let base_id = format!("tx:{key}");
+            let base_taken: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM activity_view WHERE activity_id = ?1)",
+                    [&base_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)?;
+            let act_id = if base_taken {
+                format!("tx:{key}:in")
+            } else {
+                base_id
+            };
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO activity_view (
+                    activity_id, txid, kind, direction, satoshis, status,
+                    title, counterparty, app_origin, sort_ts_ms
+                 ) VALUES (?1, ?2, 'receive', 'in', ?3, ?4, ?5, ?6, NULL, ?7)",
+                params![act_id, key, satoshis as i64, status, title, counterparty, now_ms],
+            )?;
+            tx.commit()?;
+            Ok(inserted > 0)
+        })
+    }
+
     /// List proof requests due for polling (Lane 2 proof monitor).
     pub fn list_due_proof_requests(
         &self,
@@ -2216,9 +2431,28 @@ impl AccountStore {
         self.with_writer(|conn| {
             conn.execute(
                 "UPDATE outbox
-                 SET attempts = attempts + 1, next_retry_at_ms = ?1, updated_at_ms = ?2
+                 SET attempts = attempts + 1, next_retry_at_ms = ?1, last_tried_at_ms = ?2, updated_at_ms = ?2
                  WHERE id = ?3",
                 params![next_retry_at_ms, now_ms, id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn bump_outbox_retry_with_error(
+        &self,
+        id: &str,
+        next_retry_at_ms: i64,
+        last_error: &str,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let truncated: String = last_error.trim().chars().take(240).collect();
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE outbox
+                 SET attempts = attempts + 1, next_retry_at_ms = ?1, last_error = ?2, last_tried_at_ms = ?3, updated_at_ms = ?3
+                 WHERE id = ?4",
+                params![next_retry_at_ms, truncated, now_ms, id],
             )?;
             Ok(())
         })
@@ -2231,21 +2465,831 @@ impl AccountStore {
         status: &str,
         now_ms: i64,
     ) -> Result<(), StorageError> {
+        self.update_tx_status_with_arc(txid, status, None, now_ms)
+    }
+
+    /// Update transaction status and optional ARC status without ever downgrading `mined`.
+    pub fn update_tx_status_with_arc(
+        &self,
+        txid: &str,
+        status: &str,
+        arc_status: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let normalized = if status.eq_ignore_ascii_case("rejected") {
+            "proven_rejected"
+        } else {
+            status
+        };
         self.with_writer(|conn| {
             conn.execute(
                 "UPDATE transactions
                  SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE ?1 END,
-                     updated_at_ms = ?2
-                 WHERE txid = ?3",
-                params![status, now_ms, txid],
+                     arc_status = COALESCE(?2, arc_status),
+                     updated_at_ms = ?3
+                 WHERE txid = ?4",
+                params![normalized, arc_status, now_ms, txid],
             )?;
             conn.execute(
                 "UPDATE activity_view
                  SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE ?1 END
                  WHERE txid = ?2",
-                params![status, txid],
+                params![normalized, txid],
             )?;
             Ok(())
+        })
+    }
+
+    /// Read the stored `failure_reason` for a transaction (if any).
+    pub fn get_tx_failure_reason(&self, txid: &str) -> Result<Option<String>, StorageError> {
+        let needle = txid.trim().to_ascii_lowercase();
+        self.with_reader(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT failure_reason FROM transactions WHERE lower(txid) = ?1",
+                    [&needle],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten())
+        })
+    }
+
+    /// Batch-read `(status, failure_reason)` for a set of txids (used to detect
+    /// permanently rejected ancestors inside a transaction's BEEF).
+    pub fn list_tx_statuses_and_reasons(
+        &self,
+        txids: &[String],
+    ) -> Result<std::collections::HashMap<String, (String, Option<String>)>, StorageError> {
+        let mut out = std::collections::HashMap::new();
+        let unique: Vec<String> = txids
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if unique.is_empty() {
+            return Ok(out);
+        }
+        self.with_reader(|conn| {
+            for chunk in unique.chunks(200) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT lower(txid), status, failure_reason FROM transactions WHERE lower(txid) IN ({placeholders})"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let params_vec: Vec<&dyn rusqlite::ToSql> =
+                    chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+                for row in stmt.query_map(params_vec.as_slice(), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+                })? {
+                    let (id, st, reason) = row?;
+                    out.insert(id, (st, reason));
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Mark an unconfirmed transaction `proven_rejected` because one of its unconfirmed
+    /// ancestors is permanently rejected (e.g. `TX_INVALID` or `invalidated`).
+    ///
+    /// Never downgrades a `mined` transaction and NEVER releases or flags signed inputs
+    /// (a signed transaction is final intent); only quarantines this transaction's own
+    /// unconfirmed change outputs, fails queued broadcast outbox rows, and drops proof polling.
+    pub fn mark_tx_blocked_by_rejected_ancestor(
+        &self,
+        txid: &str,
+        ancestor_txid: &str,
+        ancestor_reason: &str,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let tx_needle = txid.trim().to_ascii_lowercase();
+        let anc_short = &ancestor_txid.trim()[..ancestor_txid.trim().len().min(12)];
+        let full_reason: String = format!("Blocked by rejected ancestor {anc_short}: {}", ancestor_reason.trim())
+            .chars()
+            .take(240)
+            .collect();
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let is_mined: bool = tx
+                .query_row(
+                    "SELECT status = 'mined' FROM transactions WHERE lower(txid) = ?1",
+                    [&tx_needle],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .unwrap_or(0)
+                != 0;
+            if is_mined {
+                return Ok(());
+            }
+            tx.execute(
+                "UPDATE transactions
+                 SET status = 'proven_rejected',
+                     arc_status = 'REJECTED',
+                     failure_reason = ?1,
+                     updated_at_ms = ?2
+                 WHERE lower(txid) = ?3",
+                params![full_reason, now_ms, tx_needle],
+            )?;
+            tx.execute(
+                "UPDATE activity_view
+                 SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE 'proven_rejected' END
+                 WHERE lower(txid) = ?1",
+                [&tx_needle],
+            )?;
+            tx.execute(
+                "UPDATE outbox
+                 SET status = 'failed', last_error = ?1, last_tried_at_ms = ?2, updated_at_ms = ?2
+                 WHERE lower(txid) = ?3 AND status IN ('queued', 'delivered')",
+                params![full_reason, now_ms, tx_needle],
+            )?;
+            tx.execute("DELETE FROM proof_requests WHERE lower(txid) = ?1", [&tx_needle])?;
+            tx.execute(
+                "UPDATE utxos
+                 SET state = 'quarantined',
+                     lock_owner = NULL,
+                     lock_expires_at_ms = NULL,
+                     updated_at_ms = ?1
+                 WHERE lower(txid) = ?2 AND state IN ('unconfirmed_change', 'spendable', 'reserved')",
+                params![now_ms, tx_needle],
+            )?;
+            let fact_body = serde_json::json!({
+                "txid": tx_needle,
+                "status": "proven_rejected",
+                "reason": full_reason,
+                "rejectedAncestor": ancestor_txid.trim().to_ascii_lowercase(),
+            })
+            .to_string();
+            insert_fact_in_tx(&tx, "tx_rejected", &tx_needle, &fact_body, now_ms)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Record that a broadcast (or rebroadcast) was accepted: update status without downgrading
+    /// `mined`, clear stale `failure_reason`, un-quarantine change outputs belonging to this tx,
+    /// and ensure a `proof_requests` row exists so settlement tracks it.
+    pub fn mark_tx_broadcast_accepted(
+        &self,
+        txid: &str,
+        arc_status: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let needle = txid.trim().to_ascii_lowercase();
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE transactions
+                 SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE 'accepted' END,
+                     arc_status = COALESCE(?1, arc_status),
+                     failure_reason = CASE WHEN status = 'mined' THEN failure_reason ELSE NULL END,
+                     updated_at_ms = ?2
+                 WHERE lower(txid) = ?3",
+                params![arc_status, now_ms, needle],
+            )?;
+            tx.execute(
+                "UPDATE activity_view
+                 SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE 'accepted' END
+                 WHERE lower(txid) = ?1",
+                [&needle],
+            )?;
+            tx.execute(
+                "UPDATE utxos
+                 SET state = 'unconfirmed_change', updated_at_ms = ?1
+                 WHERE lower(txid) = ?2 AND state = 'quarantined'",
+                params![now_ms, needle],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO proof_requests (txid, state, attempts, next_retry_at_ms, notified, updated_at_ms)
+                 VALUES (?1, 'pending', 0, ?2, 0, ?2)",
+                params![needle, now_ms],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Record a proven rejection or confirmed double-spend invalidation.
+    ///
+    /// Automatic voiding & input flagging ONLY trigger when the transaction is confirmed
+    /// double-spent (`conflict_txid`, `invalidated`, `DOUBLE_SPEND_ATTEMPTED`, `already spent`,
+    /// or explicit conflicting outpoints). Conflicting inputs are flagged `double_spent` in
+    /// `utxos`, the voided tx's unconfirmed change is quarantined, and non-conflicting inputs
+    /// that only this voided tx tried to spend are released back to `spendable` when the
+    /// node named the exact conflicting outpoint(s). A non-double-spend rejection never
+    /// releases signed inputs (a signed tx is a signed tx).
+    pub fn mark_tx_rejected(
+        &self,
+        txid: &str,
+        status: &str,
+        reason: &str,
+        conflict_txid: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        self.mark_tx_rejected_with_conflicts(txid, status, reason, conflict_txid, &[], now_ms)
+    }
+
+    /// Same as [`Self::mark_tx_rejected`] with optional conflicting input outpoints reported
+    /// by the network (e.g. Arcade 466 `UTXO_SPENT: <txid>:<vout> utxo already spent by tx ...`).
+    pub fn mark_tx_rejected_with_conflicts(
+        &self,
+        txid: &str,
+        status: &str,
+        reason: &str,
+        conflict_txid: Option<&str>,
+        conflict_outpoints: &[String],
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let tx_needle = txid.trim().to_ascii_lowercase();
+        let clean_conflict = conflict_txid
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| c.len() == 64 && c.bytes().all(|b| b.is_ascii_hexdigit()));
+        let low_reason = reason.to_ascii_lowercase();
+        let mut norm_outpoints: Vec<String> = conflict_outpoints
+            .iter()
+            .map(|op| op.trim().to_ascii_lowercase().replace(':', "_").replace('.', "_"))
+            .filter(|op| {
+                let bytes = op.as_bytes();
+                bytes.len() >= 66
+                    && bytes[..64].iter().all(|b| b.is_ascii_hexdigit())
+                    && bytes[64] == b'_'
+                    && bytes[65..].iter().all(|b| b.is_ascii_digit())
+            })
+            .collect();
+        norm_outpoints.sort();
+        norm_outpoints.dedup();
+        let is_confirmed_double_spend = clean_conflict.is_some()
+            || !norm_outpoints.is_empty()
+            || status.eq_ignore_ascii_case("invalidated")
+            || low_reason.contains("double")
+            || low_reason.contains("already spent")
+            || low_reason.contains("utxo_spent")
+            || low_reason.contains("conflict");
+        let is_consensus_script_invalid = low_reason.contains("tx_invalid")
+            || low_reason.contains("script failed")
+            || low_reason.contains("op_equalverify")
+            || low_reason.contains("mandatory-script-verify")
+            || low_reason.contains("bad-txns")
+            || low_reason.contains("blocked by rejected ancestor");
+        let should_quarantine_change = is_confirmed_double_spend || is_consensus_script_invalid;
+        let norm_status = if is_confirmed_double_spend {
+            "invalidated"
+        } else {
+            "proven_rejected"
+        };
+        let truncated_reason: String = reason.trim().chars().take(240).collect();
+        let arc_status = if is_confirmed_double_spend {
+            "DOUBLE_SPEND_ATTEMPTED"
+        } else {
+            "REJECTED"
+        };
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let is_mined: bool = tx
+                .query_row(
+                    "SELECT status = 'mined' FROM transactions WHERE lower(txid) = ?1",
+                    [&tx_needle],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .unwrap_or(0)
+                != 0;
+            if is_mined {
+                return Ok(());
+            }
+            tx.execute(
+                "UPDATE transactions
+                 SET status = ?1,
+                     arc_status = ?2,
+                     failure_reason = ?3,
+                     conflict_txid = COALESCE(?4, conflict_txid),
+                     updated_at_ms = ?5
+                 WHERE lower(txid) = ?6",
+                params![norm_status, arc_status, truncated_reason, clean_conflict, now_ms, tx_needle],
+            )?;
+            tx.execute(
+                "UPDATE activity_view
+                 SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE ?1 END
+                 WHERE lower(txid) = ?2",
+                params![norm_status, tx_needle],
+            )?;
+            tx.execute(
+                "UPDATE outbox
+                 SET status = 'failed', last_error = ?1, last_tried_at_ms = ?2, updated_at_ms = ?2
+                 WHERE lower(txid) = ?3 AND status = 'queued'",
+                params![truncated_reason, now_ms, tx_needle],
+            )?;
+            tx.execute("DELETE FROM proof_requests WHERE lower(txid) = ?1", [&tx_needle])?;
+            if should_quarantine_change {
+                tx.execute(
+                    "UPDATE utxos
+                     SET state = 'quarantined',
+                         lock_owner = NULL,
+                         lock_expires_at_ms = NULL,
+                         updated_at_ms = ?1
+                     WHERE lower(txid) = ?2 AND state IN ('unconfirmed_change', 'spendable', 'reserved')",
+                    params![now_ms, tx_needle],
+                )?;
+            }
+
+            let mut flagged_double_spent: Vec<String> = Vec::new();
+            let mut restored_non_conflicting: usize = 0;
+            if is_confirmed_double_spend {
+                // Automatic voiding & input flagging ONLY on confirmed double-spend.
+                let spent_by_this: Vec<String> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT outpoint FROM utxos WHERE lower(spent_by_txid) = ?1 AND state = 'spent'",
+                    )?;
+                    let mut rows = Vec::new();
+                    for r in stmt.query_map([&tx_needle], |r| r.get::<_, String>(0))? {
+                        rows.push(r?);
+                    }
+                    rows
+                };
+                let competing_tag = clean_conflict.as_deref().unwrap_or(&tx_needle);
+                if !norm_outpoints.is_empty() {
+                    let conflict_set: std::collections::HashSet<&str> =
+                        norm_outpoints.iter().map(String::as_str).collect();
+                    for op in &norm_outpoints {
+                        let updated = tx.execute(
+                            "UPDATE utxos
+                             SET state = 'double_spent',
+                                 spent_by_txid = ?1,
+                                 lock_owner = NULL,
+                                 lock_expires_at_ms = NULL,
+                                 updated_at_ms = ?2
+                             WHERE replace(replace(lower(outpoint), '.', '_'), ':', '_') = ?3",
+                            params![competing_tag, now_ms, op],
+                        )?;
+                        if updated > 0 {
+                            flagged_double_spent.push(op.clone());
+                        }
+                    }
+                    // Release non-conflicting inputs that only this voided tx tried to spend.
+                    for op in &spent_by_this {
+                        let op_low = op.to_ascii_lowercase();
+                        let op_canon = op_low.replace('.', "_").replace(':', "_");
+                        if !conflict_set.contains(op_canon.as_str()) {
+                            restored_non_conflicting += tx.execute(
+                                "UPDATE utxos
+                                 SET state = 'spendable',
+                                     spent_by_txid = NULL,
+                                     lock_owner = NULL,
+                                     lock_expires_at_ms = NULL,
+                                     updated_at_ms = ?1
+                                 WHERE lower(outpoint) = ?2 AND state = 'spent'",
+                                params![now_ms, op_low],
+                            )?;
+                        }
+                    }
+                } else {
+                    // Confirmed double-spend without specific outpoint: flag every input of
+                    // the voided tx as double_spent so none can be accidentally re-spent.
+                    for op in &spent_by_this {
+                        let op_low = op.to_ascii_lowercase();
+                        let updated = tx.execute(
+                            "UPDATE utxos
+                             SET state = 'double_spent',
+                                 spent_by_txid = ?1,
+                                 lock_owner = NULL,
+                                 lock_expires_at_ms = NULL,
+                                 updated_at_ms = ?2
+                             WHERE lower(outpoint) = ?3",
+                            params![competing_tag, now_ms, op_low],
+                        )?;
+                        if updated > 0 {
+                            flagged_double_spent.push(op_low);
+                        }
+                    }
+                }
+            }
+
+            let fact_body = serde_json::json!({
+                "txid": tx_needle,
+                "status": norm_status,
+                "reason": truncated_reason,
+                "conflictTxid": clean_conflict,
+                "doubleSpentOutpoints": flagged_double_spent,
+                "restoredNonConflictingInputs": restored_non_conflicting,
+            })
+            .to_string();
+            insert_fact_in_tx(&tx, "tx_rejected", &tx_needle, &fact_body, now_ms)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// List distinct txids of `cached` (unconfirmed incoming) transactions that currently
+    /// hold `spendable` or `unconfirmed_change` UTXOs, so background/startup validation
+    /// can quarantine any incoming tx whose ancestor is rejected or invalid.
+    pub fn list_spendable_cached_txids(&self) -> Result<Vec<String>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT lower(u.txid)
+                 FROM utxos u
+                 JOIN transactions t ON lower(t.txid) = lower(u.txid)
+                 WHERE t.status = 'cached'
+                   AND u.state IN ('spendable', 'unconfirmed_change')",
+            )?;
+            let mut out = Vec::new();
+            for r in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Quarantine outputs of an unconfirmed incoming (`cached`) transaction whose ancestor
+    /// is rejected/invalidated or whose unproven script/signature failed local validation.
+    pub fn quarantine_invalid_cached_tx(
+        &self,
+        txid: &str,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<usize, StorageError> {
+        let needle = txid.trim().to_ascii_lowercase();
+        let truncated: String = reason.trim().chars().take(240).collect();
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let is_mined: bool = tx
+                .query_row(
+                    "SELECT status = 'mined' FROM transactions WHERE lower(txid) = ?1",
+                    [&needle],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .unwrap_or(0)
+                != 0;
+            if is_mined {
+                return Ok(0);
+            }
+            tx.execute(
+                "UPDATE transactions
+                 SET status = 'proven_rejected',
+                     arc_status = COALESCE(arc_status, 'REJECTED'),
+                     failure_reason = ?1,
+                     updated_at_ms = ?2
+                 WHERE lower(txid) = ?3 AND status = 'cached'",
+                params![truncated, now_ms, needle],
+            )?;
+            let updated = tx.execute(
+                "UPDATE utxos
+                 SET state = 'quarantined',
+                     lock_owner = NULL,
+                     lock_expires_at_ms = NULL,
+                     updated_at_ms = ?1
+                 WHERE lower(txid) = ?2 AND state IN ('spendable', 'unconfirmed_change', 'reserved')",
+                params![now_ms, needle],
+            )?;
+            tx.commit()?;
+            Ok(updated)
+        })
+    }
+
+    /// Transition a previously mined (or mempool) transaction to `reorg_orphaned` when header
+    /// verification detects its block was replaced by a heavier chain, and re-queue proof/broadcast.
+    pub fn mark_tx_orphaned(
+        &self,
+        txid: &str,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<bool, StorageError> {
+        let truncated_reason: String = reason.trim().chars().take(240).collect();
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let beef_hash: Option<String> = tx
+                .query_row(
+                    "SELECT beef_blob_hash FROM transactions WHERE txid = ?1",
+                    [txid],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let changed = tx.execute(
+                "UPDATE transactions
+                 SET status = 'reorg_orphaned', block_height = NULL, merkle_root = NULL,
+                     failure_reason = ?1, updated_at_ms = ?2
+                 WHERE txid = ?3 AND status IN ('mined', 'seen', 'accepted', 'broadcast')",
+                params![truncated_reason, now_ms, txid],
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE activity_view SET status = 'reorg_orphaned' WHERE txid = ?1",
+                [txid],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO proof_requests (txid, state, attempts, next_retry_at_ms, notified, updated_at_ms)
+                 VALUES (?1, 'pending', 0, ?2, 0, ?2)",
+                params![txid, now_ms],
+            )?;
+            if let Some(hash) = beef_hash.filter(|h| !h.trim().is_empty()) {
+                let outbox_id = format!("broadcast:{txid}");
+                tx.execute(
+                    "INSERT INTO outbox (id, kind, txid, payload_blob_hash, attempts, next_retry_at_ms, status, last_error, last_tried_at_ms, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'broadcast', ?2, ?3, 0, ?4, 'queued', ?5, NULL, ?4, ?4)
+                     ON CONFLICT(id) DO UPDATE SET status = 'queued', next_retry_at_ms = ?4, last_error = ?5, updated_at_ms = ?4",
+                    params![outbox_id, txid, hash, now_ms, truncated_reason],
+                )?;
+            }
+            let fact_body = serde_json::json!({
+                "txid": txid,
+                "reason": truncated_reason,
+            })
+            .to_string();
+            insert_fact_in_tx(&tx, "tx_orphaned", txid, &fact_body, now_ms)?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
+    /// Batch-read confirmation status, cached BEEF byte length, and creation timestamp
+    /// for a set of txids (used to prefer mined/small-BEEF UTXOs during coin selection
+    /// and to decide when to probe for mined BUMPs during hydration).
+    pub fn list_tx_funding_meta(
+        &self,
+        txids: &[String],
+    ) -> Result<std::collections::HashMap<String, TxFundingMeta>, StorageError> {
+        let mut out = std::collections::HashMap::new();
+        let unique: Vec<String> = txids
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if unique.is_empty() {
+            return Ok(out);
+        }
+        self.with_reader(|conn| {
+            for chunk in unique.chunks(200) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT t.txid,
+                            (t.status = 'mined' OR (t.bump_blob_hash IS NOT NULL AND t.bump_blob_hash != '')) AS is_mined,
+                            COALESCE(b.byte_len, 0) AS beef_byte_len,
+                            t.created_at_ms
+                     FROM transactions t
+                     LEFT JOIN blobs b ON b.sha256 = t.beef_blob_hash
+                     WHERE lower(t.txid) IN ({placeholders})"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let params_vec: Vec<&dyn rusqlite::ToSql> =
+                    chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+                for row in stmt.query_map(params_vec.as_slice(), |r| {
+                    let txid: String = r.get(0)?;
+                    let is_mined: i64 = r.get(1)?;
+                    let beef_len: i64 = r.get(2)?;
+                    let created_at_ms: i64 = r.get(3)?;
+                    Ok(TxFundingMeta {
+                        txid: txid.to_ascii_lowercase(),
+                        is_mined: is_mined != 0,
+                        beef_byte_len: beef_len.max(0) as usize,
+                        created_at_ms,
+                    })
+                })? {
+                    let meta = row?;
+                    out.insert(meta.txid.clone(), meta);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Batch-read transaction lifecycle + broadcast outbox retry diagnostics for a set of txids.
+    pub fn list_tx_lifecycle_map(
+        &self,
+        txids: &[String],
+    ) -> Result<std::collections::HashMap<String, TxLifecycleMeta>, StorageError> {
+        let mut out = std::collections::HashMap::new();
+        let unique: Vec<String> = txids
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if unique.is_empty() {
+            return Ok(out);
+        }
+        self.with_reader(|conn| {
+            for chunk in unique.chunks(200) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT t.txid, t.status, t.arc_status, t.failure_reason, t.conflict_txid,
+                            t.block_height, (t.beef_blob_hash IS NOT NULL AND t.beef_blob_hash != '') AS has_beef,
+                            o.status, COALESCE(o.attempts, 0), o.next_retry_at_ms, o.last_error, o.last_tried_at_ms
+                     FROM transactions t
+                     LEFT JOIN outbox o ON o.txid = t.txid AND o.kind = 'broadcast'
+                     WHERE lower(t.txid) IN ({placeholders})"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let params_vec: Vec<&dyn rusqlite::ToSql> =
+                    chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+                for row in stmt.query_map(params_vec.as_slice(), |r| {
+                    let txid: String = r.get(0)?;
+                    let block_height: Option<i64> = r.get(5)?;
+                    let has_beef: i64 = r.get(6)?;
+                    Ok(TxLifecycleMeta {
+                        txid: txid.to_ascii_lowercase(),
+                        status: r.get(1)?,
+                        arc_status: r.get(2)?,
+                        failure_reason: r.get(3)?,
+                        conflict_txid: r.get(4)?,
+                        double_spent_outpoints: Vec::new(),
+                        block_height: block_height.and_then(|h| u64::try_from(h).ok()),
+                        has_beef: has_beef != 0,
+                        outbox_status: r.get(7)?,
+                        outbox_attempts: r.get::<_, i64>(8)?.max(0) as u32,
+                        outbox_next_retry_at_ms: r.get(9)?,
+                        outbox_last_error: r.get(10)?,
+                        outbox_last_tried_at_ms: r.get(11)?,
+                    })
+                })? {
+                    let mut meta = row?;
+                    let mut ds_ops: Vec<String> = Vec::new();
+                    if let Some(ref c_txid) = meta.conflict_txid {
+                        let mut ds_stmt = conn.prepare(
+                            "SELECT outpoint FROM utxos WHERE state = 'double_spent' AND (lower(spent_by_txid) = ?1 OR lower(spent_by_txid) = ?2) ORDER BY outpoint ASC",
+                        )?;
+                        for r in ds_stmt.query_map(params![&meta.txid, c_txid.to_ascii_lowercase()], |r| r.get::<_, String>(0))? {
+                            ds_ops.push(r?);
+                        }
+                    } else {
+                        let mut ds_stmt = conn.prepare(
+                            "SELECT outpoint FROM utxos WHERE state = 'double_spent' AND lower(spent_by_txid) = ?1 ORDER BY outpoint ASC",
+                        )?;
+                        for r in ds_stmt.query_map([&meta.txid], |r| r.get::<_, String>(0))? {
+                            ds_ops.push(r?);
+                        }
+                    }
+                    meta.double_spent_outpoints = ds_ops;
+                    out.insert(meta.txid.clone(), meta);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// List unconfirmed outgoing/signed transactions whose landing status should be checked on Arcade.
+    pub fn list_unconfirmed_landing_txids(&self, limit: usize) -> Result<Vec<String>, StorageError> {
+        let cap = limit.clamp(1, 50) as i64;
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT txid FROM transactions
+                 WHERE status IN ('signed', 'queued', 'accepted', 'broadcast', 'reorg_orphaned')
+                 ORDER BY updated_at_ms ASC, created_at_ms ASC LIMIT ?1",
+            )?;
+            let mut out = Vec::new();
+            for r in stmt.query_map([cap], |r| r.get::<_, String>(0))? {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Bump `updated_at_ms` for an unconfirmed transaction after a neutral landing poll
+    /// (`Unknown`) so round-robin polling rotates fairly across all older unconfirmed txs.
+    pub fn touch_tx_updated_at(&self, txid: &str, now_ms: i64) -> Result<(), StorageError> {
+        let needle = txid.trim().to_ascii_lowercase();
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE transactions SET updated_at_ms = ?1 WHERE lower(txid) = ?2",
+                params![now_ms, needle],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// List mined transactions with `block_height >= min_height` to detect header-chain reorgs.
+    pub fn list_mined_txs_from_height(&self, min_height: u64) -> Result<Vec<(String, u64, String)>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT txid, block_height, COALESCE(merkle_root, '') FROM transactions
+                 WHERE status = 'mined' AND block_height IS NOT NULL AND block_height >= ?1",
+            )?;
+            let mut out = Vec::new();
+            for r in stmt.query_map([min_height as i64], |r| {
+                let txid: String = r.get(0)?;
+                let h: i64 = r.get(1)?;
+                let mr: String = r.get(2)?;
+                Ok((txid, h.max(0) as u64, mr))
+            })? {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Queue or make immediately due a broadcast outbox row for `txid` when its signed BEEF exists.
+    /// Never creates a new transaction and refuses mined or invalidated transactions.
+    pub fn requeue_outbox_broadcast_now(
+        &self,
+        txid: &str,
+        now_ms: i64,
+    ) -> Result<Option<OutboxEntry>, StorageError> {
+        let needle = txid.trim().to_ascii_lowercase();
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT status, beef_blob_hash FROM transactions WHERE lower(txid) = ?1",
+                    [&needle],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((status, beef_hash)) = row else {
+                return Ok(None);
+            };
+            let st_low = status.to_ascii_lowercase();
+            if st_low == "mined" || st_low == "invalidated" || st_low == "abandoned" {
+                return Ok(None);
+            }
+            let Some(hash) = beef_hash.filter(|h| !h.trim().is_empty()) else {
+                return Ok(None);
+            };
+            let outbox_id = format!("broadcast:{needle}");
+            tx.execute(
+                "INSERT INTO outbox (id, kind, txid, payload_blob_hash, attempts, next_retry_at_ms, status, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'broadcast', ?2, ?3, 0, ?4, 'queued', ?4, ?4)
+                 ON CONFLICT(id) DO UPDATE SET status = 'queued', next_retry_at_ms = ?4, updated_at_ms = ?4",
+                params![outbox_id, needle, hash, now_ms],
+            )?;
+            let entry = tx.query_row(
+                "SELECT id, kind, txid, payload_blob_hash, attempts, status FROM outbox WHERE id = ?1",
+                [&outbox_id],
+                |r| {
+                    Ok(OutboxEntry {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        txid: r.get(2)?,
+                        payload_blob_hash: r.get(3)?,
+                        attempts: r.get::<_, i64>(4)?.max(0) as u32,
+                        status: r.get(5)?,
+                    })
+                },
+            )?;
+            tx.commit()?;
+            Ok(Some(entry))
+        })
+    }
+
+    /// List txids that have a signed BEEF and are eligible for safe broadcast retry.
+    pub fn list_recoverable_broadcast_txids(&self, limit: usize) -> Result<Vec<String>, StorageError> {
+        let cap = limit.clamp(1, 50) as i64;
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT t.txid
+                 FROM transactions t
+                 LEFT JOIN outbox o ON o.txid = t.txid AND o.kind = 'broadcast'
+                 WHERE t.beef_blob_hash IS NOT NULL AND t.beef_blob_hash != ''
+                   AND t.status NOT IN ('mined', 'invalidated', 'abandoned', 'seen')
+                   AND (o.status = 'queued' OR t.status IN ('signed', 'queued', 'reorg_orphaned', 'proven_rejected', 'failed'))
+                 ORDER BY t.updated_at_ms DESC LIMIT ?1",
+            )?;
+            let mut out = Vec::new();
+            for r in stmt.query_map([cap], |r| r.get::<_, String>(0))? {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Remove a single clearable (failed / rejected / invalidated / abandoned / unsigned-failed) row from `activity_view`.
+    pub fn delete_clearable_activity_row(&self, activity_id: &str) -> Result<bool, StorageError> {
+        self.with_writer(|conn| {
+            let deleted = conn.execute(
+                "DELETE FROM activity_view
+                 WHERE activity_id = ?1
+                   AND lower(status) IN ('failed', 'rejected', 'proven_rejected', 'invalidated', 'abandoned', 'error')",
+                [activity_id],
+            )?;
+            Ok(deleted > 0)
+        })
+    }
+
+    /// Remove all clearable failed/invalidated/abandoned rows from `activity_view`.
+    pub fn clear_all_clearable_failed_activity(&self) -> Result<(usize, usize), StorageError> {
+        self.with_writer(|conn| {
+            let removed = conn.execute(
+                "DELETE FROM activity_view
+                 WHERE lower(status) IN ('failed', 'rejected', 'proven_rejected', 'invalidated', 'abandoned', 'error')",
+                [],
+            )?;
+            Ok((removed, 0))
         })
     }
 
@@ -2479,11 +3523,15 @@ mod tests {
         assert_eq!(p2.items.len(), 50);
         assert_eq!(p2.next_cursor, None);
 
-        // Atomic reservation blocks double-reserve.
+        // Atomic reservation blocks double-reserve without dipping displayed balance.
         let op0 = format!("{txid0}.0");
         store
             .reserve_utxos("intent-1", std::slice::from_ref(&op0), 2_000, 30_000)
             .unwrap();
+        let bal_reserved = store.balance_summary().unwrap();
+        assert_eq!(bal_reserved.spendable_sats, 0);
+        assert_eq!(bal_reserved.pending_change_sats, 0);
+        assert_eq!(bal_reserved.displayed_sats, 50_000);
         assert!(matches!(
             store.reserve_utxos("intent-2", std::slice::from_ref(&op0), 2_100, 30_000),
             Err(StorageError::Conflict(_))
@@ -2736,6 +3784,450 @@ mod tests {
         assert_eq!(voided, vec![unbroadcast_txid.clone()]);
         assert!(store.list_unbroadcast_txids().unwrap().is_empty());
         assert!(store.list_due_outbox(4_000, 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn self_send_records_two_distinct_activity_rows_send_and_receive() {
+        let path = temp_db("self-send-two-rows");
+        let store = AccountStore::open(&path, 2).unwrap();
+        let txid = "aa".repeat(32);
+
+        let commit = CommitSignedTx {
+            intent_id: "intent-self-send".into(),
+            txid: txid.clone(),
+            raw_tx: vec![1, 2, 3, 4],
+            atomic_beef: vec![5, 6, 7, 8],
+            spent_outpoints: Vec::new(),
+            new_outputs: Vec::new(),
+            kind: "send".into(),
+            net_satoshis: -1010,
+            fee_sats: 10,
+            description: "Sent 1000 sats to self".into(),
+            counterparty: Some("$alice".into()),
+            app_origin: None,
+            now_ms: 5_000,
+        };
+        store.commit_signed_tx(&commit).unwrap();
+
+        let inserted = store
+            .record_received_activity_if_missing(
+                &txid,
+                1000,
+                "Received 1000 sats",
+                Some("$alice"),
+                false,
+                5_001,
+            )
+            .unwrap();
+        assert!(inserted, "self-send must insert a separate receive activity row");
+
+        // Idempotent on repeat call.
+        let inserted_again = store
+            .record_received_activity_if_missing(
+                &txid,
+                1000,
+                "Received 1000 sats",
+                Some("$alice"),
+                false,
+                5_002,
+            )
+            .unwrap();
+        assert!(!inserted_again);
+
+        let rows = store.read_activity_page(None, 10).unwrap().rows;
+        assert_eq!(rows.len(), 2, "self-send must show 2 activity records (send + receive)");
+        assert!(rows.iter().any(|r| {
+            r.txid.as_deref() == Some(txid.as_str())
+                && r.direction == "out"
+                && r.kind == "send"
+                && r.activity_id == format!("tx:{txid}")
+        }));
+        assert!(rows.iter().any(|r| {
+            r.txid.as_deref() == Some(txid.as_str())
+                && r.direction == "in"
+                && r.kind == "receive"
+                && r.activity_id == format!("tx:{txid}:in")
+                && r.satoshis == 1000
+        }));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn confirmed_double_spend_flags_conflicting_inputs_and_never_releases_non_double_spend_rejection() {
+        let path = temp_db("double-spend-input-flagging");
+        let store = AccountStore::open(&path, 2).unwrap();
+
+        let in_conflict = format!("{}_0", "11".repeat(32));
+        let in_clean = format!("{}_1", "22".repeat(32));
+        let in_other = format!("{}_0", "33".repeat(32));
+        for (op, txid, vout, sats) in [
+            (&in_conflict, "11".repeat(32), 0u32, 40_000u64),
+            (&in_clean, "22".repeat(32), 1u32, 60_000u64),
+            (&in_other, "33".repeat(32), 0u32, 50_000u64),
+        ] {
+            store
+                .upsert_utxo(
+                    &UtxoRecord {
+                        outpoint: op.clone(),
+                        txid,
+                        vout,
+                        satoshis: sats,
+                        basket: "default".into(),
+                        state: UtxoState::Spendable,
+                        is_change: true,
+                        derivation_json: None,
+                        script_blob_hash: None,
+                        spent_by_txid: None,
+                    },
+                    1_000,
+                )
+                .unwrap();
+        }
+
+        // Tx 1 spends both in_conflict and in_clean, producing unconfirmed change.
+        let tx1 = "44".repeat(32);
+        let conflict_tx = "99".repeat(32);
+        store
+            .commit_signed_tx(&CommitSignedTx {
+                intent_id: "intent-ds-1".into(),
+                txid: tx1.clone(),
+                raw_tx: vec![1, 2, 3],
+                atomic_beef: vec![4, 5, 6],
+                spent_outpoints: vec![in_conflict.clone(), in_clean.clone()],
+                new_outputs: vec![NewOutputSpec {
+                    vout: 0,
+                    satoshis: 20_000,
+                    basket: "default".into(),
+                    is_change: true,
+                    derivation_json: None,
+                    script_bytes: None,
+                }],
+                kind: "send".into(),
+                net_satoshis: -80_000,
+                fee_sats: 100,
+                description: "Send 80000 sats".into(),
+                counterparty: None,
+                app_origin: None,
+                now_ms: 2_000,
+            })
+            .unwrap();
+
+        // Confirmed double-spend naming in_conflict flags in_conflict as double_spent,
+        // quarantines tx1's change, and releases non-conflicting in_clean back to spendable.
+        store
+            .mark_tx_rejected_with_conflicts(
+                &tx1,
+                "proven_rejected",
+                &format!("UTXO_SPENT (70): {}:0 utxo already spent by tx {conflict_tx}[0]", "11".repeat(32)),
+                Some(&conflict_tx),
+                std::slice::from_ref(&in_conflict),
+                3_000,
+            )
+            .unwrap();
+
+        let lc = store
+            .list_tx_lifecycle_map(std::slice::from_ref(&tx1))
+            .unwrap();
+        let meta = lc.get(&tx1).expect("tx1 lifecycle");
+        assert_eq!(meta.status, "invalidated");
+        assert_eq!(meta.arc_status.as_deref(), Some("DOUBLE_SPEND_ATTEMPTED"));
+        assert_eq!(meta.conflict_txid.as_deref(), Some(conflict_tx.as_str()));
+        assert_eq!(meta.double_spent_outpoints, vec![in_conflict.clone()]);
+
+        let bal = store.balance_summary().unwrap();
+        // Spendable: in_clean (60_000) + in_other (50_000) = 110_000; in_conflict is double_spent and tx1 change is quarantined.
+        assert_eq!(bal.spendable_sats, 110_000);
+        assert_eq!(bal.pending_change_sats, 0);
+
+        // Tx 2 spends in_other and gets a non-double-spend rejection: its signed input must stay spent.
+        let tx2 = "55".repeat(32);
+        store
+            .commit_signed_tx(&CommitSignedTx {
+                intent_id: "intent-rej-2".into(),
+                txid: tx2.clone(),
+                raw_tx: vec![7, 8, 9],
+                atomic_beef: vec![10, 11, 12],
+                spent_outpoints: vec![in_other.clone()],
+                new_outputs: Vec::new(),
+                kind: "send".into(),
+                net_satoshis: -50_000,
+                fee_sats: 100,
+                description: "Send 50000 sats".into(),
+                counterparty: None,
+                app_origin: None,
+                now_ms: 4_000,
+            })
+            .unwrap();
+        store
+            .mark_tx_rejected(&tx2, "proven_rejected", "mempool policy rejected", None, 5_000)
+            .unwrap();
+        let bal_after = store.balance_summary().unwrap();
+        assert_eq!(bal_after.spendable_sats, 60_000, "non-double-spend rejection must not release signed inputs");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn release_expired_reservations_restores_exact_states_and_keeps_active_locks() {
+        let path = temp_db("expired-res-reap");
+        let store = AccountStore::open(&path, 2).unwrap();
+        let tx_mined = "aa".repeat(32);
+        let tx_unconf = "bb".repeat(32);
+        let tx_rej = "cc".repeat(32);
+        let tx_live = "dd".repeat(32);
+
+        store.with_writer(|conn| {
+            for (txid, st) in [
+                (&tx_mined, "mined"),
+                (&tx_unconf, "accepted"),
+                (&tx_rej, "proven_rejected"),
+                (&tx_live, "mined"),
+            ] {
+                conn.execute(
+                    "INSERT INTO transactions (txid, status, is_outgoing, satoshis, fee_sats, description, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, 1, -100, 10, '', 1000, 1000)",
+                    params![txid, st],
+                )?;
+            }
+            for (txid, sats, owner, exp) in [
+                (&tx_mined, 20_000i64, "sweep-old", 2_000i64),
+                (&tx_unconf, 100_000i64, "sweep-old", 2_000i64),
+                (&tx_rej, 5_000i64, "sweep-old", 2_000i64),
+                (&tx_live, 30_000i64, "sweep-live", 9_000i64),
+            ] {
+                let op = format!("{txid}.0");
+                conn.execute(
+                    "INSERT INTO utxos (outpoint, txid, vout, satoshis, basket, state, is_change, lock_owner, lock_expires_at_ms, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, 0, ?3, 'default', 'reserved', 1, ?4, ?5, 1000, 1000)",
+                    params![op, txid, sats, owner, exp],
+                )?;
+            }
+            Ok(())
+        }).unwrap();
+
+        let before = store.balance_summary().unwrap();
+        assert_eq!(before.spendable_sats, 0);
+        assert_eq!(before.pending_change_sats, 0);
+        assert_eq!(before.displayed_sats, 155_000, "reserved UTXOs stay in displayed balance until committed or quarantined");
+        let released = store.release_expired_reservations(5_000).unwrap();
+        assert_eq!(released, 3);
+
+        let bal = store.balance_summary().unwrap();
+        assert_eq!(bal.spendable_sats, 20_000, "mined UTXO restored to spendable");
+        assert_eq!(bal.pending_change_sats, 100_000, "unmined UTXO restored to unconfirmed_change");
+        assert_eq!(bal.displayed_sats, 150_000, "rejected output quarantined and live reservation kept in displayed_sats");
+
+        let rows = store.get_utxos_by_outpoints(&[
+            format!("{tx_mined}.0"),
+            format!("{tx_unconf}.0"),
+            format!("{tx_rej}.0"),
+            format!("{tx_live}.0"),
+        ]).unwrap();
+        let state_of = |t: &str| rows.iter().find(|r| r.txid == t).unwrap().state;
+        assert_eq!(state_of(&tx_mined), UtxoState::Spendable);
+        assert_eq!(state_of(&tx_unconf), UtxoState::UnconfirmedChange);
+        assert_eq!(state_of(&tx_rej), UtxoState::Quarantined);
+        assert_eq!(state_of(&tx_live), UtxoState::Reserved);
+
+        let funding = store.list_spendable_funding_utxos().unwrap();
+        assert_eq!(funding.len(), 2);
+        assert!(!funding.iter().any(|u| u.txid == tx_rej));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn list_unconfirmed_landing_txids_rotates_oldest_first_without_starving_ancestors() {
+        let path = temp_db("landing-round-robin");
+        let store = AccountStore::open(&path, 2).unwrap();
+        let tx_old = "11".repeat(32);
+        let tx_mid = "22".repeat(32);
+        let tx_new = "33".repeat(32);
+
+        store.with_writer(|conn| {
+            for (txid, ts) in [(&tx_old, 1_000i64), (&tx_mid, 2_000i64), (&tx_new, 3_000i64)] {
+                conn.execute(
+                    "INSERT INTO transactions (txid, status, is_outgoing, satoshis, fee_sats, description, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'accepted', 1, -100, 10, '', ?2, ?2)",
+                    params![txid, ts],
+                )?;
+            }
+            Ok(())
+        }).unwrap();
+
+        assert_eq!(store.list_unconfirmed_landing_txids(2).unwrap(), vec![tx_old.clone(), tx_mid.clone()]);
+        store.touch_tx_updated_at(&tx_old, 4_000).unwrap();
+        assert_eq!(store.list_unconfirmed_landing_txids(2).unwrap(), vec![tx_mid.clone(), tx_new.clone()]);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn mark_tx_blocked_by_rejected_ancestor_quarantines_change_without_releasing_signed_inputs() {
+        let path = temp_db("blocked-ancestor");
+        let store = AccountStore::open(&path, 2).unwrap();
+        let anc = "aa".repeat(32);
+        let child = "bb".repeat(32);
+        let inp_op = format!("{anc}.0");
+        let chg_op = format!("{child}.0");
+
+        store.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO transactions (txid, status, is_outgoing, satoshis, fee_sats, description, failure_reason, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'proven_rejected', 1, -1000, 50, 'root', 'TX_INVALID (31): Script failed an OP_EQUALVERIFY operation', 1000, 1000)",
+                [&anc],
+            )?;
+            conn.execute(
+                "INSERT INTO transactions (txid, status, is_outgoing, satoshis, fee_sats, description, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'accepted', 1, -500, 50, 'child', 2000, 2000)",
+                [&child],
+            )?;
+            conn.execute(
+                "INSERT INTO activity_view (activity_id, txid, kind, direction, satoshis, status, title, sort_ts_ms)
+                 VALUES (?1, ?2, 'send', 'out', -500, 'accepted', 'Send 500 sats', 2000)",
+                params![format!("tx:{child}"), child],
+            )?;
+            conn.execute(
+                "INSERT INTO utxos (outpoint, txid, vout, satoshis, basket, state, is_change, spent_by_txid, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 0, 1000, 'default', 'spent', 1, ?3, 1000, 2000)",
+                params![inp_op, anc, child],
+            )?;
+            conn.execute(
+                "INSERT INTO utxos (outpoint, txid, vout, satoshis, basket, state, is_change, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 0, 450, 'default', 'unconfirmed_change', 1, 2000, 2000)",
+                params![chg_op, child],
+            )?;
+            Ok(())
+        }).unwrap();
+
+        let statuses = store.list_tx_statuses_and_reasons(&[anc.clone(), child.clone()]).unwrap();
+        assert_eq!(statuses.get(&anc).unwrap().0, "proven_rejected");
+
+        store.mark_tx_blocked_by_rejected_ancestor(
+            &child,
+            &anc,
+            "TX_INVALID (31): Script failed an OP_EQUALVERIFY operation",
+            3000,
+        ).unwrap();
+
+        let after = store.list_tx_statuses_and_reasons(&[child.clone()]).unwrap();
+        let (st, reason) = after.get(&child).unwrap();
+        assert_eq!(st, "proven_rejected");
+        assert!(reason.as_deref().unwrap_or("").contains("Blocked by rejected ancestor aaaaaaaaaaaa"));
+        let utxos = store.get_utxos_by_outpoints(&[inp_op.clone(), chg_op.clone()]).unwrap();
+        assert_eq!(utxos.iter().find(|u| u.outpoint == inp_op).unwrap().state, UtxoState::Spent, "signed input must not be released");
+        assert_eq!(utxos.iter().find(|u| u.outpoint == chg_op).unwrap().state, UtxoState::Quarantined, "child unconfirmed change must be quarantined");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn double_spend_matches_dot_outpoints_and_policy_rejection_preserves_change() {
+        let path = temp_db("dot-conflict-and-change");
+        let store = AccountStore::open(&path, 2).unwrap();
+        let parent_a = "12".repeat(32);
+        let parent_b = "34".repeat(32);
+        let op_conflict = format!("{parent_a}.0");
+        let op_clean = format!("{parent_b}.1");
+        let tx_ds = "56".repeat(32);
+        let tx_policy = "78".repeat(32);
+        let conflict_tx = "9a".repeat(32);
+
+        for (op, txid, vout, sats) in [(&op_conflict, &parent_a, 0, 50_000u64), (&op_clean, &parent_b, 1, 70_000u64)] {
+            store.upsert_utxo(&UtxoRecord {
+                outpoint: op.clone(),
+                txid: txid.clone(),
+                vout,
+                satoshis: sats,
+                basket: "default".into(),
+                state: UtxoState::Spendable,
+                is_change: true,
+                derivation_json: None,
+                script_blob_hash: None,
+                spent_by_txid: None,
+            }, 1_000).unwrap();
+        }
+
+        store.commit_signed_tx(&CommitSignedTx {
+            intent_id: "dot-ds-1".into(),
+            txid: tx_ds.clone(),
+            raw_tx: vec![1, 2, 3],
+            atomic_beef: vec![4, 5, 6],
+            spent_outpoints: vec![op_conflict.clone(), op_clean.clone()],
+            new_outputs: vec![NewOutputSpec {
+                vout: 0,
+                satoshis: 30_000,
+                basket: "default".into(),
+                is_change: true,
+                derivation_json: None,
+                script_bytes: None,
+            }],
+            kind: "send".into(),
+            net_satoshis: -90_000,
+            fee_sats: 100,
+            description: "Send 90000 sats".into(),
+            counterparty: None,
+            app_origin: None,
+            now_ms: 2_000,
+        }).unwrap();
+
+        // Arcade reports conflict outpoint using underscore/colon normalization while SQLite stores dot.
+        let arc_conflict = format!("{parent_a}_0");
+        store.mark_tx_rejected_with_conflicts(
+            &tx_ds,
+            "proven_rejected",
+            &format!("UTXO_SPENT: {parent_a}:0 already spent by tx {conflict_tx}"),
+            Some(&conflict_tx),
+            std::slice::from_ref(&arc_conflict),
+            3_000,
+        ).unwrap();
+
+        let utxos = store.get_utxos_by_outpoints(&[op_conflict.clone(), op_clean.clone(), format!("{tx_ds}.0")]).unwrap();
+        assert_eq!(utxos.iter().find(|u| u.outpoint == op_conflict).unwrap().state, UtxoState::DoubleSpent);
+        assert_eq!(utxos.iter().find(|u| u.outpoint == op_clean).unwrap().state, UtxoState::Spendable);
+        assert_eq!(utxos.iter().find(|u| u.outpoint == format!("{tx_ds}.0")).unwrap().state, UtxoState::Quarantined);
+
+        // Non-double-spend policy rejection must NOT hide the user's unconfirmed change.
+        store.commit_signed_tx(&CommitSignedTx {
+            intent_id: "policy-1".into(),
+            txid: tx_policy.clone(),
+            raw_tx: vec![7, 8, 9],
+            atomic_beef: vec![10, 11, 12],
+            spent_outpoints: vec![op_clean.clone()],
+            new_outputs: vec![NewOutputSpec {
+                vout: 0,
+                satoshis: 40_000,
+                basket: "default".into(),
+                is_change: true,
+                derivation_json: None,
+                script_bytes: None,
+            }],
+            kind: "send".into(),
+            net_satoshis: -30_000,
+            fee_sats: 100,
+            description: "Send 30000 sats".into(),
+            counterparty: None,
+            app_origin: None,
+            now_ms: 4_000,
+        }).unwrap();
+        store.mark_tx_rejected(&tx_policy, "proven_rejected", "mempool policy rejected", None, 5_000).unwrap();
+        let bal = store.balance_summary().unwrap();
+        assert_eq!(bal.pending_change_sats, 40_000, "non-double-spend policy rejection must not hide change");
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

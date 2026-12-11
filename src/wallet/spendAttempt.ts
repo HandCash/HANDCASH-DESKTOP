@@ -31,10 +31,10 @@ import {
 } from "./collectables";
 import {
   counterpartyMaySettle,
-  forgetItemsSent,
   getSentItemRecord,
 } from "./sentItemGuard";
 import { getBeefForTxidCached } from "./beefCache";
+import { signedChequeAtomic } from "./signedChequeArchive";
 import {
   parseOutpoint,
   spentStatusOfOutpoint,
@@ -48,10 +48,6 @@ import {
 } from "./arcadeSubmitGuard";
 import { itemSendMachine, maySenderBroadcast } from "./itemSendMachine";
 import type { SignedInputsFate as KernelSignedInputsFate } from "./kernel/signedInputsFate";
-import {
-  chooseLocalTxReclaimPath,
-  localTxReclaimRefusal,
-} from "./localTxReclaimPath";
 import { getTxByTxid } from "./txStore";
 import type { Chain } from "./vault";
 import { createActor } from "xstate";
@@ -87,12 +83,6 @@ export type SpendAttemptFate =
        * touching a signed transfer the payee still holds.
        */
       mayReleaseFunds?: boolean;
-      /**
-       * The row is stuck on a signed transaction, so the holder may take its
-       * sealed coins back. Offered without a chain call — {@link reclaimSpendAttempt}
-       * re-checks and fails closed, so this only decides whether to show it.
-       */
-      mayReclaimInputs?: boolean;
       /** {@link SPEND_ATTEMPT_PEER_PUBLISHES} — a normal state, not a problem. */
       peerPublishes?: boolean;
     }
@@ -108,8 +98,6 @@ export type SpendAttemptFate =
       retry: ActivityRetry;
       message: string;
       mayClear: boolean;
-      /** See the refuse variant — a retryable row may also be cancelled outright. */
-      mayReclaimInputs?: boolean;
       /** {@link SPEND_ATTEMPT_PEER_PUBLISHES} — a normal state, not a problem. */
       peerPublishes?: boolean;
     };
@@ -407,7 +395,6 @@ export async function resolveSpendAttemptFate(
         message:
           "The item has left your wallet and the recipient has the signed transfer — their wallet publishes it once they are online. It is not on chain yet, so you can publish that same transfer yourself; it is the same transaction, not a second one.",
         mayClear: false,
-        mayReclaimInputs: inputsFate === "unspent",
         peerPublishes: true,
       };
     }
@@ -425,7 +412,6 @@ export async function resolveSpendAttemptFate(
       // changed nothing, and implied the transfer's real sealed inputs were
       // released when they were not.
       mayReleaseFunds: !hasTxid(entry),
-      mayReclaimInputs: hasTxid(entry) && inputsFate === "unspent",
       peerPublishes: true,
     };
   }
@@ -442,13 +428,59 @@ export async function resolveSpendAttemptFate(
   }
 
   if (retry.kind === "send-bsv") {
+    if (hasTxid(entry)) {
+      const txid = entry.txid!.trim().toLowerCase();
+      const txRec = getTxByTxid(txid);
+      const provenInvalid =
+        txIsArcadeRejected(txid) ||
+        txRec?.invalidationCause != null ||
+        txRec?.conflictTxid != null ||
+        txRec?.diagnostic === "ARC_DOUBLE_SPEND";
+      const active = getActiveWallet();
+      const hasSignedBody =
+        Boolean(signedChequeAtomic(txid)) ||
+        (active != null &&
+          (await Promise.resolve(
+            getBeefForTxidCached(active, txid, {
+              allowUnprovenRawTx: true,
+            })
+          )
+            .then((beef) => Boolean(beef))
+            .catch(() => false)));
+      if (!provenInvalid && inputsFate === "unspent" && hasSignedBody) {
+        return {
+          kind: "retry",
+          action: "rebroadcast",
+          retry,
+          message:
+            "This signed payment hasn't reached the network yet. Its coins are still unspent, so the original transaction can be rebroadcast without sending twice.",
+          mayClear: mayClearSignedInputs(inputsFate, txOnChain, pinBinds),
+        };
+      }
+      if (!provenInvalid) {
+        return {
+          kind: "refuse",
+          reason: "statusUnknown",
+          message:
+            "This payment was already signed, and a conflict has not been proven. Sending again is disabled until the original transaction settles or is proven invalidated.",
+          mayClear: mayClearSignedInputs(inputsFate, txOnChain, pinBinds),
+        };
+      }
+      return {
+        kind: "retry",
+        action: "reopenPayment",
+        retry,
+        message:
+          "This payment was invalidated and never landed on chain. You can send it again from the Send screen, or clear it.",
+        mayClear: mayClearSignedInputs(inputsFate, txOnChain, pinBinds),
+      };
+    }
     return {
       kind: "retry",
       action: "reopenPayment",
       retry,
-      message: hasTxid(entry)
-        ? "This payment never landed on chain. You can send it again from the Send screen."
-        : "This payment failed before it reached the network. You can send it again from the Send screen, or clear it.",
+      message:
+        "This payment failed before it reached the network. You can send it again from the Send screen, or clear it.",
       mayClear: mayClearSignedInputs(inputsFate, txOnChain, pinBinds),
     };
   }
@@ -522,6 +554,10 @@ export async function retrySpendAttempt(
     };
   }
 
+  if (fate.action === "rebroadcast" && fate.retry.kind === "send-bsv") {
+    return rebroadcastSignedBsvPayment(entry);
+  }
+
   if (fate.retry.kind !== "send-collectable") {
     throw new Error("This send cannot be retried.");
   }
@@ -540,6 +576,37 @@ export async function retrySpendAttempt(
   }
 
   return rebroadcastSignedTransfer(entry, fate.retry.outpoint);
+}
+
+async function rebroadcastSignedBsvPayment(
+  entry: ActivityEntry
+): Promise<SpendAttemptRetryResult> {
+  const txid = entry.txid?.trim().toLowerCase() ?? "";
+  const active = getActiveWallet();
+  if (!active || !/^[0-9a-f]{64}$/.test(txid)) {
+    throw new Error("The signed payment is no longer available to rebroadcast.");
+  }
+  let atomic = signedChequeAtomic(txid);
+  if (!atomic) {
+    try {
+      const beef = await getBeefForTxidCached(active, txid, {
+        allowUnprovenRawTx: true,
+      });
+      atomic = Array.from(beef.toBinaryAtomic(txid));
+    } catch {
+      throw new Error(
+        "The signed transaction body is no longer available to rebroadcast."
+      );
+    }
+  }
+  if (!(await broadcastAtomicBeef(txid, atomic))) {
+    throw new Error(
+      "The network did not accept the rebroadcast. The original transaction remains unchanged."
+    );
+  }
+  const { reviveFailedOutboundByTxid } = await import("./appActivity");
+  reviveFailedOutboundByTxid(txid);
+  return { kind: "rebroadcasted", txid };
 }
 
 async function rebroadcastSignedTransfer(
@@ -671,70 +738,6 @@ async function retireArcadeRejectedTx(txid: string): Promise<void> {
  */
 export async function releaseSpendAttemptFunds(): Promise<void> {
   await releaseLocalSpendReservations();
-}
-
-export type SpendAttemptReclaim = {
-  /** Sealed inputs handed back to the spendable set. */
-  inputs: number;
-  /** The item returned to inventory, when this was an item transfer. */
-  outpoint: string | null;
-};
-
-/**
- * Take back the coins sealed for a signed transaction that never reached the
- * chain, so the next send may spend over it.
- *
- * This is the holder's decision, not a repair the wallet may make on its own: if
- * the counterparty ever publishes their copy, it becomes a double-spend of
- * whatever is spent from here first. {@link chooseLocalTxReclaimPath} is
- * re-evaluated against live chain state and refuses on anything uncertain, so a
- * transaction that did land — or that no explorer can speak for — is never
- * reclaimed.
- */
-export async function reclaimSpendAttempt(
-  entry: ActivityEntry,
-  chain: Chain
-): Promise<SpendAttemptReclaim> {
-  if (!hasTxid(entry)) {
-    throw new Error(localTxReclaimRefusal("nothingSigned"));
-  }
-  const txid = entry.txid!.trim().toLowerCase();
-  const onChain = await Promise.resolve(txExistsOnChain(txid, chain)).catch(
-    () => null
-  );
-  const path = chooseLocalTxReclaimPath({
-    onChain,
-    inputsFate: await signedTxInputsFate(entry, chain),
-    // A rejected cheque is not one a broadcaster can still present.
-    arcadeContacted: await arcadePinStillBinds(txid, chain),
-  });
-  if (path.path === "refuse") {
-    console.info(
-      `[spend-attempt] reclaim refused reason=${path.reason} txid=${txid}`
-    );
-    throw new Error(localTxReclaimRefusal(path.reason));
-  }
-
-  const { releaseSealedInputsOfUnsentTx } = await import(
-    "./staleOutputRelease"
-  );
-  const inputs = await releaseSealedInputsOfUnsentTx(txid, undefined);
-
-  // The tip was hidden as sent. Nothing published it, so it is ours again —
-  // otherwise the coins come back while the item stays invisible for a day.
-  const outpoint =
-    entry.retry?.kind === "send-collectable"
-      ? entry.retry.outpoint
-      : entry.item?.outpoint ?? null;
-  if (outpoint) forgetItemsSent([outpoint]);
-
-  console.info(
-    `[spend-attempt] reclaimed ${inputs} input(s) of ${txid.slice(
-      0,
-      12
-    )} — nothing was published`
-  );
-  return { inputs, outpoint: outpoint ?? null };
 }
 
 /**

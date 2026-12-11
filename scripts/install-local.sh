@@ -50,9 +50,9 @@ rsync -a --delete "$SRC"/ "$DEST"/
 # Install HandCash app icons into the Freedesktop hicolor icon theme
 ICON_THEME_DIR="$HOME/.local/share/icons/hicolor"
 SVG_SRC="$DEST/handcash.svg"
-[[ -f "$SVG_SRC" ]] || SVG_SRC="$ROOT/public/brand/handcash-logo-black-green.svg"
+[[ -f "$SVG_SRC" ]] || SVG_SRC="$ROOT/native-desktop/crates/handcash-app/assets/brand/handcash-logo-black-green.svg"
 PNG_SRC="$DEST/handcash.png"
-[[ -f "$PNG_SRC" ]] || PNG_SRC="$ROOT/public/brand/handcash-logo-black-green.png"
+[[ -f "$PNG_SRC" ]] || PNG_SRC="$ROOT/native-desktop/crates/handcash-app/assets/brand/handcash-logo-black-green.png"
 if [[ -f "$SVG_SRC" ]]; then
   mkdir -p "$ICON_THEME_DIR/scalable/apps"
   cp -f "$SVG_SRC" "$ICON_THEME_DIR/scalable/apps/handcash.svg"

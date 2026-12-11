@@ -680,3 +680,108 @@ fn policy_driven_batching_and_utxo_bloat_caps_and_deterministic_rfc6979_signing(
     let err = store.register_spending_key(&key_rec, 3000).unwrap_err();
     assert!(err.to_string().contains("BRC-264 violation"));
 }
+
+#[test]
+fn coin_selection_prefers_mined_bill_and_smaller_unconfirmed_beef() {
+    use handcash_engine::send::select_coins_brc265_with_tx_meta;
+    use handcash_storage::TxFundingMeta;
+
+    let unconf_pkh = [0x61u8; 20];
+    let mined_pkh = [0x62u8; 20];
+    let unconf_small_pkh = [0x63u8; 20];
+    let dest_script = p2pkh_locking_script(&[0x99u8; 20]);
+
+    let unconf_big_txid = "11".repeat(32);
+    let mined_txid = "22".repeat(32);
+    let unconf_small_txid = "33".repeat(32);
+
+    let make_bill = |txid: &str, sats: u64, state: UtxoState, idx: u32| UtxoRecord {
+        outpoint: format!("{txid}.0"),
+        txid: txid.into(),
+        vout: 0,
+        satoshis: sats,
+        basket: "default".into(),
+        state,
+        is_change: true,
+        derivation_json: Some(format!(
+            r#"{{"type":"brc265_bill","role":"change_bills","index":{idx}}}"#
+        )),
+        script_blob_hash: None,
+        spent_by_txid: None,
+    };
+
+    // Unconfirmed bill has smaller change for a 1,000-sat bounce, but sits on a 120 KB chain.
+    let unconf_big = make_bill(&unconf_big_txid, 1_500, UtxoState::UnconfirmedChange, 0);
+    let mined_bill = make_bill(&mined_txid, 50_000, UtxoState::Spendable, 1);
+    let unconf_small = make_bill(&unconf_small_txid, 5_000, UtxoState::UnconfirmedChange, 2);
+
+    let mut tx_meta = HashMap::new();
+    tx_meta.insert(
+        unconf_big_txid.clone(),
+        TxFundingMeta {
+            txid: unconf_big_txid.clone(),
+            is_mined: false,
+            beef_byte_len: 120_000,
+            created_at_ms: 1_000,
+        },
+    );
+    tx_meta.insert(
+        mined_txid.clone(),
+        TxFundingMeta {
+            txid: mined_txid.clone(),
+            is_mined: true,
+            beef_byte_len: 900,
+            created_at_ms: 1_000,
+        },
+    );
+    tx_meta.insert(
+        unconf_small_txid.clone(),
+        TxFundingMeta {
+            txid: unconf_small_txid.clone(),
+            is_mined: false,
+            beef_byte_len: 1_200,
+            created_at_ms: 1_000,
+        },
+    );
+
+    let outputs = vec![SendOutputSpec {
+        locking_script: dest_script,
+        satoshis: 1_000,
+    }];
+
+    // 1. Mined bill wins over smaller-change unconfirmed bill.
+    let candidates = vec![
+        (unconf_big.clone(), Some(p2pkh_locking_script(&unconf_pkh))),
+        (mined_bill.clone(), Some(p2pkh_locking_script(&mined_pkh))),
+    ];
+    let sel = select_coins_brc265_with_tx_meta(
+        &[],
+        &candidates,
+        &HashMap::new(),
+        &tx_meta,
+        None,
+        &outputs,
+        DEFAULT_SAT_PER_KB,
+    )
+    .unwrap();
+    assert_eq!(sel.selected.len(), 1);
+    assert_eq!(sel.selected[0].txid, mined_txid);
+
+    // 2. When only unconfirmed bills exist, smaller cached BEEF wins over bloated chain.
+    let unconf_only = vec![
+        (unconf_big, Some(p2pkh_locking_script(&unconf_pkh))),
+        (unconf_small, Some(p2pkh_locking_script(&unconf_small_pkh))),
+    ];
+    let sel2 = select_coins_brc265_with_tx_meta(
+        &[],
+        &unconf_only,
+        &HashMap::new(),
+        &tx_meta,
+        None,
+        &outputs,
+        DEFAULT_SAT_PER_KB,
+    )
+    .unwrap();
+    assert_eq!(sel2.selected.len(), 1);
+    assert_eq!(sel2.selected[0].txid, unconf_small_txid);
+}

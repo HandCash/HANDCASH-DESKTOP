@@ -88,6 +88,29 @@
         "minCards": 1,
         "expectBapId": false
       }
+    },
+    {
+      "name": "identity/upper-bound",
+      "about": "Upper-bound wallet identity with long handle, long profile name/bio, multiple long-named friends, and imported issuer signer",
+      "chain": "main",
+      "claimedHandle": "$kindred-social-enterprise",
+      "friends": [
+        { "recipient": "$alexandria-foundry", "label": "Alexandria Collectible Foundry International" },
+        { "recipient": "$soren-lindqvist", "label": "Soren Lindqvist - Senior Protocol Architect" },
+        { "recipient": "$mariposa-studio", "label": "Mariposa Digital Arts & Provenance Studio" }
+      ],
+      "profile": {
+        "name": "Kindred Social Enterprise Collectible Foundry & BRC-100 Identity",
+        "description": "Upper-bound 160-char public profile bio verifying clean wrapping, card height stability, and zero horizontal overflow across compact and desktop viewports now."
+      },
+      "importedSigner": true,
+      "action": "none",
+      "expected": {
+        "handleState": "certificate",
+        "publicIdentitiesState": "browsing",
+        "minCards": 2,
+        "expectBapId": false
+      }
     }
   ]
 }

@@ -154,8 +154,12 @@ async function buildUploadBody(reason: string): Promise<string> {
   return `${sessionHeader(reason, lineCount)}${previousBlock(previous)}${tail}`
 }
 
+import { isNetworkDisabled } from './networkPrefs'
 /** Manual send from Settings. Includes the previous session when there is one. */
 export async function shipAppLogs(url = getLogUploadUrl()): Promise<LogShipResult> {
+  if (isNetworkDisabled()) {
+    return { ok: false, error: 'Network access is disabled in wallet settings.' }
+  }
   if (!url) return { ok: false, error: 'Set an upload URL first' }
   return post(url, await buildUploadBody('manual'), 'manual')
 }

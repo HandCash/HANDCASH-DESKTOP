@@ -7,6 +7,9 @@ use crate::state::{now_ms, AppServices};
 use base64::Engine as _;
 use handcash_primitives::encoding::decode_hex;
 use handcash_primitives::keys::{brc78_decrypt, brc78_encrypt};
+use handcash_primitives::x25519_seal::{
+    open_from_self_x25519, seal_to_self_x25519, X25519_SEAL_MAGIC,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::{Mutex, OnceLock};
@@ -170,6 +173,266 @@ pub fn decrypt_peer_chat_envelope(
         .map_err(|e| format!("Invalid base64 chat payload: {e}"))?;
     let pt = brc78_decrypt(&ct, root).map_err(|e| format!("Chat decrypt failed: {e}"))?;
     serde_json::from_slice(&pt).map_err(|e| format!("Invalid chat JSON: {e}"))
+}
+
+/// Poll `handcash-chat` messagebox for encrypted peer messages, persist to durable chat
+/// threads via `AppServices::receive_chat_message`, and acknowledge processed message IDs.
+pub async fn poll_chat_inbox_once(services: &AppServices) -> Result<usize, String> {
+    if services.is_network_disabled() {
+        return Ok(0);
+    }
+    let root = {
+        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .ok_or("Wallet is locked.")?
+            .deriver
+            .root_key()
+            .clone()
+    };
+    let base = default_messagebox_base(services);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let Some(msgs) = crate::messagebox::list_messages(&client, &base, &root, CHAT_MESSAGE_BOX).await else {
+        return Ok(0);
+    };
+    if msgs.is_empty() {
+        return Ok(0);
+    }
+    let friends = services.list_friends();
+    let mut ack_ids = Vec::new();
+    let mut received = 0usize;
+    for m in msgs {
+        let msg_id = m
+            .get("messageId")
+            .and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
+            .unwrap_or_default();
+        let Some(body_str) = m.get("body").and_then(Value::as_str) else {
+            continue;
+        };
+        let sender_ik = crate::messagebox::listed_sender(&m).unwrap_or_default();
+        let Ok(payload) = decrypt_peer_chat_envelope(&root, body_str) else {
+            continue;
+        };
+        let text = payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let sent_at = payload
+            .get("sentAt")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(now_ms);
+        let peer_id = friends
+            .iter()
+            .find(|f| f.identity_key.eq_ignore_ascii_case(&sender_ik))
+            .map(|f| f.id.clone())
+            .unwrap_or_else(|| sender_ik.clone());
+        if !peer_id.is_empty() && !text.is_empty() {
+            if services
+                .receive_chat_message(&peer_id, text, sent_at, (!msg_id.is_empty()).then_some(msg_id.as_str()))
+                .unwrap_or(false)
+            {
+                received += 1;
+            }
+        }
+        if !msg_id.is_empty() {
+            ack_ids.push(msg_id);
+        }
+    }
+    if !ack_ids.is_empty() {
+        crate::messagebox::acknowledge_messages(&client, &base, &root, CHAT_MESSAGE_BOX, &ack_ids).await;
+    }
+    Ok(received)
+}
+
+/// Poll `handcash-call` messagebox for incoming BRC-33 call signals (`offer`/`answer`/`decline`/`hangup`)
+/// and update the live call snapshot.
+pub async fn poll_call_signals_once(services: &AppServices) -> Result<usize, String> {
+    if services.is_network_disabled() {
+        return Ok(0);
+    }
+    let root = {
+        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .ok_or("Wallet is locked.")?
+            .deriver
+            .root_key()
+            .clone()
+    };
+    let base = default_messagebox_base(services);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let Some(msgs) = crate::messagebox::list_messages(&client, &base, &root, CALL_SIGNAL_BOX).await else {
+        return Ok(0);
+    };
+    let mut ack_ids = Vec::new();
+    let mut handled = 0usize;
+    for m in msgs {
+        let msg_id = m
+            .get("messageId")
+            .and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
+            .unwrap_or_default();
+        let sender_ik = crate::messagebox::listed_sender(&m).unwrap_or_default();
+        let Some(body_str) = m.get("body").and_then(Value::as_str) else {
+            continue;
+        };
+        let plain = decrypt_peer_chat_envelope(&root, body_str)
+            .ok()
+            .or_else(|| serde_json::from_str::<Value>(body_str).ok());
+        if let Some(v) = plain {
+            let kind = v.get("kind").and_then(Value::as_str).unwrap_or_default();
+            let mut g = call_lock().lock().unwrap_or_else(|e| e.into_inner());
+            match kind {
+                "offer" if g.state == "idle" => {
+                    *g = CallSnapshot {
+                        state: "incoming".into(),
+                        peer_id: sender_ik.clone(),
+                        peer_label: if sender_ik.len() > 12 { format!("{}…", &sender_ik[..10]) } else { sender_ik.clone() },
+                        status_label: "Incoming call…".into(),
+                        started_at_ms: now_ms(),
+                        muted: false,
+                        camera_on: false,
+                        encrypted: true,
+                    };
+                    handled += 1;
+                }
+                "answer" if g.state == "outgoing" => {
+                    g.state = "active".into();
+                    g.status_label = "Connected".into();
+                    g.started_at_ms = now_ms();
+                    handled += 1;
+                }
+                "decline" | "hangup" if g.state != "idle" => {
+                    g.state = "ended".into();
+                    g.status_label = "Call ended".into();
+                    handled += 1;
+                }
+                _ => {}
+            }
+        }
+        if !msg_id.is_empty() {
+            ack_ids.push(msg_id);
+        }
+    }
+    if !ack_ids.is_empty() {
+        crate::messagebox::acknowledge_messages(&client, &base, &root, CALL_SIGNAL_BOX, &ack_ids).await;
+        services.notify_snapshot_changed();
+    }
+    Ok(handled)
+}
+
+// ---------------------------------------------------------------------------
+// E2EE Call Media Frame Crypto (`src/wallet/calls/{mediaKeys,frameCrypto}.ts`)
+// & BRC-246 v2 Vault-Link Signal Envelopes (`src/wallet/vaultLink.ts`)
+// ---------------------------------------------------------------------------
+
+pub const VAULT_LINK_BOX: &str = "vault-link";
+
+const CALL_MEDIA_HKDF_INFO: &[u8] = b"handcash-call-media-v2";
+
+/// Derive a 32-byte per-call media encryption key using standard single-DH secp256k1 ECDH
+/// + RFC 5869 HKDF-SHA-256 (zero BRC-2 `V2C * P2S`).
+pub fn derive_call_media_key(
+    deriver: &handcash_primitives::keys::KeyDeriver,
+    peer_identity_key: &str,
+    call_id: &str,
+    epoch: u32,
+) -> Result<[u8; 32], String> {
+    let shared = deriver
+        .ecdh_compressed(peer_identity_key)
+        .map_err(|e| format!("Media key ECDH failed: {e}"))?;
+    let salt = format!("{call_id}:{epoch}");
+    Ok(handcash_primitives::encoding::hkdf_sha256_32(
+        Some(salt.as_bytes()),
+        &*shared,
+        CALL_MEDIA_HKDF_INFO,
+    ))
+}
+
+/// Encrypt a single E2EE call media frame (AES-256-GCM with 12-byte epoch+counter IV).
+pub fn encrypt_call_frame(key: &[u8; 32], epoch: u32, frame_counter: u64, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
+    let mut iv = [0u8; 12];
+    iv[..4].copy_from_slice(&epoch.to_be_bytes());
+    iv[4..12].copy_from_slice(&frame_counter.to_be_bytes());
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&iv), plaintext)
+        .map_err(|_| "Call frame encryption failed".to_string())?;
+    let mut out = Vec::with_capacity(12 + ct.len());
+    out.extend_from_slice(&iv);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Decrypt a single E2EE call media frame.
+pub fn decrypt_call_frame(key: &[u8; 32], frame: &[u8]) -> Result<(u32, u64, Vec<u8>), String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    if frame.len() < 12 + 16 {
+        return Err("Truncated encrypted call frame".into());
+    }
+    let epoch = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]);
+    let counter = u64::from_be_bytes([
+        frame[4], frame[5], frame[6], frame[7], frame[8], frame[9], frame[10], frame[11],
+    ]);
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
+    let pt = cipher
+        .decrypt(Nonce::from_slice(&frame[..12]), &frame[12..])
+        .map_err(|_| "Call frame authentication failed".to_string())?;
+    Ok((epoch, counter, pt))
+}
+
+const VAULT_LINK_X25519_CONTEXT: &[u8] = b"handcash-vault-link-v2";
+
+/// Seal a BRC-246 v2 `vault-link` SDP/ICE signaling message to the vault identity key
+/// using RFC 7748 X25519 + RFC 5869 HKDF-SHA-256 + AES-256-GCM (`HCX1`, zero BRC-2 `V2C * P2S`).
+pub fn seal_vault_link_signal(
+    vault_root: &handcash_primitives::keys::SecretKeyBytes,
+    from_device_id: &str,
+    to_device_id: &str,
+    kind: &str,
+    sdp_or_candidate: &Value,
+) -> Result<String, String> {
+    let payload = json!({
+        "v": 2,
+        "kind": kind,
+        "fromDeviceId": from_device_id,
+        "toDeviceId": to_device_id,
+        "payload": sdp_or_candidate,
+        "at": now_ms(),
+    });
+    let ct = seal_to_self_x25519(
+        vault_root,
+        VAULT_LINK_X25519_CONTEXT,
+        payload.to_string().as_bytes(),
+    )
+    .map_err(|e| format!("vault-link X25519 seal failed: {e}"))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(ct))
+}
+
+/// Open a BRC-246 v2 `vault-link` signal sealed to the vault identity key
+/// (`HCX1` X25519 + HKDF-SHA-256 first, with legacy BRC-78 fallback).
+pub fn open_vault_link_signal(
+    vault_root: &handcash_primitives::keys::SecretKeyBytes,
+    sealed_b64: &str,
+) -> Result<Value, String> {
+    if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(sealed_b64.trim()) {
+        if raw.starts_with(&X25519_SEAL_MAGIC) {
+            let pt = open_from_self_x25519(vault_root, VAULT_LINK_X25519_CONTEXT, &raw)
+                .map_err(|e| format!("vault-link X25519 open failed: {e}"))?;
+            let s = String::from_utf8(pt).map_err(|e| e.to_string())?;
+            return serde_json::from_str(&s).map_err(|e| e.to_string());
+        }
+    }
+    decrypt_peer_chat_envelope(vault_root, sealed_b64)
 }
 
 // ---------------------------------------------------------------------------
@@ -430,5 +693,39 @@ mod tests {
         assert_eq!(s.state, "ended");
         let s = dismiss_live_call();
         assert_eq!(s.state, "idle");
+    }
+
+    #[test]
+    fn e2ee_call_frame_crypto_and_vault_link_signals_roundtrip() {
+        let alice_root = SecretKeyBytes::random();
+        let bob_root = SecretKeyBytes::random();
+        let alice_d = handcash_primitives::keys::KeyDeriver::new(alice_root.clone());
+        let bob_d = handcash_primitives::keys::KeyDeriver::new(bob_root.clone());
+        let alice_ik = alice_root.public_key_hex().unwrap();
+        let bob_ik = bob_root.public_key_hex().unwrap();
+
+        let k_a = derive_call_media_key(&alice_d, &bob_ik, "call-42", 1).unwrap();
+        let k_b = derive_call_media_key(&bob_d, &alice_ik, "call-42", 1).unwrap();
+        assert_eq!(k_a, k_b);
+
+        let mut enc = encrypt_call_frame(&k_a, 1, 77, b"opus-frame-payload").unwrap();
+        let (epoch, ctr, pt) = decrypt_call_frame(&k_b, &enc).unwrap();
+        assert_eq!((epoch, ctr, pt.as_slice()), (1, 77, b"opus-frame-payload".as_slice()));
+        enc[15] ^= 0x55;
+        assert!(decrypt_call_frame(&k_b, &enc).is_err());
+
+        let sealed = seal_vault_link_signal(&alice_root, "dev-a", "dev-b", "offer", &json!({ "sdp": "v=0" })).unwrap();
+        let sealed_raw = base64::engine::general_purpose::STANDARD.decode(&sealed).unwrap();
+        assert_eq!(&sealed_raw[0..4], &X25519_SEAL_MAGIC);
+        assert!(open_vault_link_signal(&bob_root, &sealed).is_err());
+        let opened = open_vault_link_signal(&alice_root, &sealed).unwrap();
+        assert_eq!(opened["v"], 2);
+        assert_eq!(opened["fromDeviceId"], "dev-a");
+        assert_eq!(opened["toDeviceId"], "dev-b");
+        assert_eq!(opened["payload"]["sdp"], "v=0");
+        // Legacy BRC-78 vault-link signal remains readable.
+        let legacy_ct = brc78_encrypt(json!({ "v": 2, "kind": "answer" }).to_string().as_bytes(), &alice_root, &alice_ik).unwrap();
+        let legacy_b64 = base64::engine::general_purpose::STANDARD.encode(&legacy_ct);
+        assert_eq!(open_vault_link_signal(&alice_root, &legacy_b64).unwrap()["kind"], "answer");
     }
 }

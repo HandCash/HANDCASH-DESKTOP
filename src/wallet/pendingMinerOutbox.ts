@@ -4,6 +4,7 @@
  * Signing is the optimistic UI boundary; this queue survives process exit until
  * a provider acknowledges the transaction or returns a proven hard rejection.
  */
+import { errorText } from './errorText'
 import { Beef } from '@bsv/sdk'
 import { classifyBeefAncestryGap } from './beefCache'
 import { durableGetItem, durableSetItem } from './durableStorage'
@@ -40,9 +41,25 @@ export type PendingMinerSubmit = {
   createdAt: number
   attempts: number
   nextAttemptAt: number
+  lastTriedAt?: number
+  lastError?: string
   traceId?: string
   requestId?: string
   flow?: TransactionFlow
+}
+
+type OutboxListener = () => void
+const outboxListeners = new Set<OutboxListener>()
+
+function notifyOutboxListeners(): void {
+  for (const listener of outboxListeners) listener()
+}
+
+export function subscribePendingMinerOutbox(listener: OutboxListener): () => void {
+  outboxListeners.add(listener)
+  return () => {
+    outboxListeners.delete(listener)
+  }
 }
 
 export type PendingMinerBodyVerdict =
@@ -145,7 +162,9 @@ function save(
 ): boolean {
   // Every row is a still-live signed cheque. Never cap by evicting the oldest:
   // that strands its seal and permanently stops propagation with no verdict.
-  return durableSetItem(storageKey(owner), JSON.stringify(rows))
+  const ok = durableSetItem(storageKey(owner), JSON.stringify(rows))
+  if (ok) notifyOutboxListeners()
+  return ok
 }
 
 export function enqueuePendingMinerSubmit(
@@ -285,6 +304,7 @@ export async function flushPendingMinerOutbox(args?: {
       queueWaitMs: Math.max(0, now - row.createdAt),
       txid: row.txid,
     })
+    const triedAt = Date.now()
     try {
       const result = await submitAtomicBeefToMiners(row.txid, atomic, {
         fromOutbox: true,
@@ -298,6 +318,20 @@ export async function flushPendingMinerOutbox(args?: {
         accepted += 1
         continue
       }
+      const detail =
+        'summary' in result && result.summary?.detail
+          ? result.summary.detail.slice(0, 180)
+          : result.kind === 'queued'
+            ? result.reason
+            : undefined
+      keep.push({
+        ...row,
+        attempts: attempt,
+        lastTriedAt: triedAt,
+        ...(detail ? { lastError: detail } : {}),
+        nextAttemptAt: Date.now() + backoffMs(attempt),
+      })
+      continue
     } catch (error) {
       const code =
         error && typeof error === 'object' && 'code' in error
@@ -309,6 +343,8 @@ export async function flushPendingMinerOutbox(args?: {
         keep.push({
           ...row,
           attempts: attempt,
+          lastTriedAt: triedAt,
+          lastError: errorText(error).slice(0, 180),
           nextAttemptAt: Date.now() + backoffMs(attempt),
         })
         continue
@@ -319,11 +355,6 @@ export async function flushPendingMinerOutbox(args?: {
       })
       continue
     }
-    keep.push({
-      ...row,
-      attempts: attempt,
-      nextAttemptAt: Date.now() + backoffMs(attempt),
-    })
   }
   if (!save(keep, owner)) {
     console.error('[minerOutbox] flush checkpoint refused; previous queue remains durable')
@@ -333,6 +364,130 @@ export async function flushPendingMinerOutbox(args?: {
 
 export function pendingMinerOutboxDepth(): number {
   return load().length
+}
+
+/** Read all queued miner outbox entries for the active account. */
+export function listPendingMinerSubmits(
+  owner?: BoundAccountKeyScope,
+): PendingMinerSubmit[] {
+  return load(owner)
+}
+
+/** Read one queued miner outbox entry by txid. */
+export function getPendingMinerSubmit(
+  txid: string,
+  owner?: BoundAccountKeyScope,
+): PendingMinerSubmit | null {
+  const id = txid.trim().toLowerCase()
+  if (!/^[0-9a-f]{64}$/.test(id)) return null
+  return load(owner).find((row) => row.txid.toLowerCase() === id) ?? null
+}
+
+export type RetryMinerSubmitNowResult =
+  | { kind: 'accepted'; txid: string }
+  | { kind: 'queued'; txid: string; attempts: number; nextAttemptAt: number; lastError?: string }
+  | { kind: 'rejected'; txid: string; reason: string }
+  | { kind: 'missing'; txid: string }
+
+/**
+ * Trigger an immediate broadcast retry for one signed transaction in the outbox
+ * (or from the signed cheque archive if still unconfirmed). Never creates a new spend.
+ */
+export async function retryPendingMinerSubmitNow(
+  txid: string,
+  args?: { runtime?: WalletRuntime },
+): Promise<RetryMinerSubmitNowResult> {
+  const id = txid.trim().toLowerCase()
+  if (!/^[0-9a-f]{64}$/.test(id)) return { kind: 'missing', txid: id }
+  const runtime = args?.runtime ?? getWalletRuntime()
+  if (!runtime && import.meta.env?.MODE !== 'test') throw new Error('WALLET_LOCKED')
+  if (runtime) assertRuntimeCurrent(runtime)
+  const owner = runtime ? accountKeyScopeFor(runtime.instance) : undefined
+  const rows = load(owner)
+  let row = rows.find((r) => r.txid.toLowerCase() === id)
+  let atomic = row ? pendingAtomic(row, owner) : signedChequeAtomic(id, owner)
+  if (!atomic) {
+    return { kind: 'missing', txid: id }
+  }
+  if (!row) {
+    if (!enqueuePendingMinerSubmit(id, atomic, { owner })) {
+      return { kind: 'missing', txid: id }
+    }
+    row = load(owner).find((r) => r.txid.toLowerCase() === id)
+    if (!row) return { kind: 'missing', txid: id }
+  }
+  const {
+    submitAtomicBeefToMiners,
+    minerSubmitKeepOutbox,
+    reportLateMinerSubmitFailure,
+  } = await import('./minerSubmit')
+  const attempt = row.attempts + 1
+  const triedAt = Date.now()
+  try {
+    const result = await submitAtomicBeefToMiners(id, atomic, {
+      fromOutbox: true,
+      ...(runtime ? { runtime } : {}),
+      traceId: row.traceId,
+      requestId: row.requestId,
+      flow: row.flow,
+      retryCount: attempt,
+    })
+    if (!minerSubmitKeepOutbox(result)) {
+      removePendingMinerSubmit(id, owner)
+      return { kind: 'accepted', txid: id }
+    }
+    const detail =
+      'summary' in result && result.summary?.detail
+        ? result.summary.detail.slice(0, 180)
+        : result.kind === 'queued'
+          ? result.reason
+          : undefined
+    const nextAttemptAt = Date.now() + backoffMs(attempt)
+    const updated = load(owner).map((r) =>
+      r.txid.toLowerCase() === id
+        ? {
+            ...r,
+            attempts: attempt,
+            lastTriedAt: triedAt,
+            ...(detail ? { lastError: detail } : {}),
+            nextAttemptAt,
+          }
+        : r,
+    )
+    save(updated, owner)
+    return {
+      kind: 'queued',
+      txid: id,
+      attempts: attempt,
+      nextAttemptAt,
+      ...(detail ? { lastError: detail } : {}),
+    }
+  } catch (error) {
+    const code =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code ?? '')
+        : ''
+    const reason = errorText(error).slice(0, 180)
+    if (code === 'BEEF_ANCESTRY_INCOMPLETE') {
+      const nextAttemptAt = Date.now() + backoffMs(attempt)
+      const updated = load(owner).map((r) =>
+        r.txid.toLowerCase() === id
+          ? {
+              ...r,
+              attempts: attempt,
+              lastTriedAt: triedAt,
+              lastError: reason,
+              nextAttemptAt,
+            }
+          : r,
+      )
+      save(updated, owner)
+      return { kind: 'queued', txid: id, attempts: attempt, nextAttemptAt, lastError: reason }
+    }
+    removePendingMinerSubmit(id, owner)
+    await reportLateMinerSubmitFailure({ txid: id, reason: error })
+    return { kind: 'rejected', txid: id, reason }
+  }
 }
 
 /** Signed transactions still waiting for a miner: `noSend` in storage, but never abortable. */

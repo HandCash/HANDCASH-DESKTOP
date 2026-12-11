@@ -1017,4 +1017,161 @@ describe('beefCache', () => {
       clock.mockRestore()
     }
   })
+
+  it('incompleteProofTxids stops at proven transactions and does not chase mined grandparents', async () => {
+    const { incompleteProofTxids } = await import('./beefCache')
+    const { MerklePath } = await import('@bsv/sdk')
+
+    const grandparent = new Transaction()
+    grandparent.addOutput({
+      satoshis: 10_000,
+      lockingScript: new P2PKH().lock(PrivateKey.fromRandom().toPublicKey().toHash()),
+    })
+    const parent = new Transaction()
+    parent.addInput({
+      sourceTransaction: grandparent,
+      sourceOutputIndex: 0,
+      unlockingScript: new P2PKH().lock(PrivateKey.fromRandom().toPublicKey().toHash()),
+    })
+    parent.addOutput({
+      satoshis: 9_000,
+      lockingScript: new P2PKH().lock(PrivateKey.fromRandom().toPublicKey().toHash()),
+    })
+    const child = new Transaction()
+    child.addInput({
+      sourceTransaction: parent,
+      sourceOutputIndex: 0,
+      unlockingScript: new P2PKH().lock(PrivateKey.fromRandom().toPublicKey().toHash()),
+    })
+    child.addOutput({
+      satoshis: 8_000,
+      lockingScript: new P2PKH().lock(PrivateKey.fromRandom().toPublicKey().toHash()),
+    })
+
+    const beef = new Beef()
+    beef.mergeRawTx(parent.toBinary())
+    beef.mergeBump(new MerklePath(850_001, [[{ offset: 0, hash: parent.id('hex'), txid: true }]]))
+    beef.mergeRawTx(child.toBinary())
+
+    // Parent has a valid BUMP, so its missing grandparent MUST NOT be requested.
+    expect(incompleteProofTxids(beef)).toEqual([])
+  })
+
+  it('mergeLocalUnconfirmedAncestry upgrades newly-proven ancestors and prunes bulky grandparents', async () => {
+    const {
+      mergeLocalUnconfirmedAncestry,
+      rememberBeefBinary,
+      resetBeefCacheForTests,
+      resetDurableBeefForTests,
+    } = await import('./beefCache')
+    const { MerklePath, Script } = await import('@bsv/sdk')
+    resetDurableBeefForTests()
+    resetBeefCacheForTests()
+
+    // Build bulky grandparent (30 KB OP_RETURN) -> parent -> child.
+    const grandparent = new Transaction()
+    grandparent.addOutput({
+      satoshis: 10_000,
+      lockingScript: new P2PKH().lock(PrivateKey.fromRandom().toPublicKey().toHash()),
+    })
+    grandparent.addOutput({
+      satoshis: 0,
+      lockingScript: Script.fromASM(`OP_FALSE OP_RETURN ${'ab'.repeat(30_000)}`),
+    })
+    const parent = new Transaction()
+    parent.addInput({
+      sourceTransaction: grandparent,
+      sourceOutputIndex: 0,
+      unlockingScript: new P2PKH().lock(PrivateKey.fromRandom().toPublicKey().toHash()),
+    })
+    parent.addOutput({
+      satoshis: 9_000,
+      lockingScript: new P2PKH().lock(PrivateKey.fromRandom().toPublicKey().toHash()),
+    })
+    const child = new Transaction()
+    child.addInput({
+      sourceTransaction: parent,
+      sourceOutputIndex: 0,
+      unlockingScript: new P2PKH().lock(PrivateKey.fromRandom().toPublicKey().toHash()),
+    })
+    child.addOutput({
+      satoshis: 8_000,
+      lockingScript: new P2PKH().lock(PrivateKey.fromRandom().toPublicKey().toHash()),
+    })
+
+    const bloated = new Beef()
+    bloated.mergeRawTx(grandparent.toBinary())
+    bloated.mergeRawTx(parent.toBinary())
+    bloated.mergeRawTx(child.toBinary())
+    const bloatedAtomic = bloated.toBinaryAtomic(child.id('hex'))
+    expect(bloatedAtomic.length).toBeGreaterThan(30_000)
+
+    // Local cache now holds a proven BEEF (with BUMP) for parent.
+    const provenParent = new Beef()
+    provenParent.mergeRawTx(parent.toBinary())
+    provenParent.mergeBump(
+      new MerklePath(850_002, [[{ offset: 0, hash: parent.id('hex'), txid: true }]]),
+    )
+    rememberBeefBinary(parent.id('hex'), provenParent.toBinaryAtomic(parent.id('hex')))
+
+    const wallet = {
+      wallet: { storage: { isActiveStorageProvider: () => false } },
+      services: {},
+    } as unknown as ActiveWallet
+
+    const slimAtomic = await mergeLocalUnconfirmedAncestry(wallet, bloatedAtomic)
+    expect(slimAtomic.length).toBeLessThan(2_000)
+    const parsed = Beef.fromBinary(slimAtomic)
+    expect(parsed.findTxid(child.id('hex'))?.tx).toBeTruthy()
+    expect(parsed.findTxid(parent.id('hex'))?.bumpIndex).toBe(0)
+    expect(parsed.findTxid(grandparent.id('hex'))).toBeUndefined()
+  })
+
+  it('pruneBeefForTxids stops at proven transactions and drops mined ancestors', async () => {
+    const { pruneBeefForTxids } = await import('../../packages/wallet-engine/src/utility/beefForTxids')
+    const { MerklePath, Script } = await import('@bsv/sdk')
+
+    const grandparent = new Transaction()
+    grandparent.addOutput({
+      satoshis: 10_000,
+      lockingScript: new P2PKH().lock(PrivateKey.fromRandom().toPublicKey().toHash()),
+    })
+    grandparent.addOutput({
+      satoshis: 0,
+      lockingScript: Script.fromASM(`OP_FALSE OP_RETURN ${'cd'.repeat(20_000)}`),
+    })
+    const parent = new Transaction()
+    parent.addInput({
+      sourceTransaction: grandparent,
+      sourceOutputIndex: 0,
+      unlockingScript: new P2PKH().lock(PrivateKey.fromRandom().toPublicKey().toHash()),
+    })
+    parent.addOutput({
+      satoshis: 9_000,
+      lockingScript: new P2PKH().lock(PrivateKey.fromRandom().toPublicKey().toHash()),
+    })
+    const child = new Transaction()
+    child.addInput({
+      sourceTransaction: parent,
+      sourceOutputIndex: 0,
+      unlockingScript: new P2PKH().lock(PrivateKey.fromRandom().toPublicKey().toHash()),
+    })
+    child.addOutput({
+      satoshis: 8_000,
+      lockingScript: new P2PKH().lock(PrivateKey.fromRandom().toPublicKey().toHash()),
+    })
+
+    const beef = new Beef()
+    beef.mergeRawTx(grandparent.toBinary())
+    beef.mergeRawTx(parent.toBinary())
+    beef.mergeBump(new MerklePath(850_003, [[{ offset: 0, hash: parent.id('hex'), txid: true }]]))
+    beef.mergeRawTx(child.toBinary())
+
+    const pruned = pruneBeefForTxids(beef, [child.id('hex')])
+    expect(pruned).toBeTruthy()
+    expect(pruned!.findTxid(child.id('hex'))?.tx).toBeTruthy()
+    expect(pruned!.findTxid(parent.id('hex'))?.bumpIndex).toBe(0)
+    expect(pruned!.findTxid(grandparent.id('hex'))).toBeUndefined()
+    expect(pruned!.toBinary().length).toBeLessThan(2_000)
+  })
 })

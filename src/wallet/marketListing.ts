@@ -62,6 +62,7 @@ import { getCachedCollectables } from './collectables'
 import { rememberGhostTx } from './ghostTxSuppress'
 import { scheduleHistoryBackupPush } from './deviceSync'
 import {
+  deriveMarketFeeAddress,
   encodeMarketOffer,
   MARKET_ITEM_VOUT,
   MARKET_MAX_PROVENANCE_JSON_BYTES,
@@ -1643,7 +1644,7 @@ async function createMarketListingAdvertExclusive(
     payTo: seller.payTo,
     grossPriceSats: priceSats,
     feeIdentityKey: MARKET_FEE_IDENTITY_KEY,
-    feePayTo: MARKET_FEE_PAY_TO_ADDRESS,
+    feePayTo: deriveMarketFeeAddress(MARKET_FEE_IDENTITY_KEY, nonce),
     feeBasisPoints: MARKET_FEE_BASIS_POINTS,
     exactFeeSats,
     provenanceHash: digest.hash,
@@ -2144,7 +2145,11 @@ export function calculateMarketSettlement(priceSats: number): {
 }
 
 export function marketFeePayToAddress(
-  listing: Pick<MarketListingAdvert, 'feeIdentityKey' | 'feeBasisPoints'>
+  listing: Pick<MarketListingAdvert, 'feeIdentityKey' | 'feeBasisPoints'> & {
+    feePayTo?: string
+    nonce?: string
+    offerLockingScript?: string
+  },
 ): string {
   if (
     listing.feeIdentityKey.toLowerCase() !==
@@ -2156,16 +2161,39 @@ export function marketFeePayToAddress(
       'Listing market fee terms do not match this wallet.'
     )
   }
-  const derived = PublicKey.fromString(listing.feeIdentityKey).toAddress(
+  let nonce = listing.nonce?.trim().toLowerCase()
+  if (!nonce && listing.offerLockingScript) {
+    try {
+      nonce = parseMarketOffer(listing.offerLockingScript).nonce
+    } catch {
+      nonce = undefined
+    }
+  }
+  const staticAddress = PublicKey.fromString(listing.feeIdentityKey).toAddress(
     'mainnet'
   )
-  if (derived !== MARKET_FEE_PAY_TO_ADDRESS) {
+  if (nonce) {
+    const derived = deriveMarketFeeAddress(listing.feeIdentityKey, nonce)
+    const advertised = listing.feePayTo?.trim()
+    if (!advertised || advertised === derived) {
+      return derived
+    }
+    // Legacy v1/pre-migration listing explicitly committed the static fee address.
+    if (advertised === staticAddress && staticAddress === MARKET_FEE_PAY_TO_ADDRESS) {
+      return staticAddress
+    }
+    throw new MarketListingError(
+      'MARKET_FEE_ADDRESS_MISMATCH',
+      'Listing fee address does not match the per-settlement BRC-29 fee derivation.'
+    )
+  }
+  if (staticAddress !== MARKET_FEE_PAY_TO_ADDRESS) {
     throw new MarketListingError(
       'MARKET_FEE_ADDRESS_MISMATCH',
       'Listing fee identity does not derive the configured market address.'
     )
   }
-  return derived
+  return staticAddress
 }
 
 export async function createMarketPurchaseIntent(args: {

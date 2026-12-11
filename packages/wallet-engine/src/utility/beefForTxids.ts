@@ -51,9 +51,17 @@ function selectTransactions(source: Beef, txids: string[]): BeefSelection {
     transactions.add(tx)
 
     const bumpIndex = tx.bumpIndex
-    if (bumpIndex != null && Number.isSafeInteger(bumpIndex) && bumpIndex >= 0 && bumpIndex < source.bumps.length) {
+    const hasValidBump =
+      bumpIndex != null &&
+      Number.isSafeInteger(bumpIndex) &&
+      bumpIndex >= 0 &&
+      bumpIndex < source.bumps.length &&
+      (source.bumps[bumpIndex]?.path[0]?.some(leaf => leaf.hash === tx.txid) ?? false)
+    if (hasValidBump) {
       bumpIndexes.add(bumpIndex)
+      continue
     }
+    if (tx.isTxidOnly) continue
 
     for (const inputTxid of tx.inputTxids) {
       if (!visited.has(inputTxid)) stack.push(inputTxid)

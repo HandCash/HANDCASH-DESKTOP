@@ -140,6 +140,7 @@ export function useAsyncAction<Kind extends string = string>(): AsyncActionHandl
 /** Named mutations on an Activity row or the Activity list. */
 export type ActivityActionKind =
   | 'retry'
+  | 'retryBroadcast'
   | 'clear'
   | 'release'
   | 'reclaim'

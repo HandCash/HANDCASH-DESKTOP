@@ -29,6 +29,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const IDENTITY_CARD_PREFIX: &str = "handcash-identity-card:";
 pub const IDENTITY_CARD_REQUEST: &str = "handcash-identity-card-request:v1";
 pub const VAULT_IDENTITIES_BOX: &str = "vault-identities";
+pub const BNT_BOX: &str = "bnt";
+pub const WIRE_MESSAGE_PREFIX: &str = "handcash-message:";
+const BRC29_NOTICES_KEY_PREFIX: &str = "handcash.brc29.notices.v1";
+const MAX_INLINE_BEEF_BYTES: usize = 160_000;
 const WALLET_CONFIG_KEY: &str = "handcash.brc100.walletConfig.v1";
 const PEER_ENVELOPE_VERSION: &str = "1.0";
 const MAX_CARD_WIRE_CHARS: usize = 240_000;
@@ -897,28 +901,25 @@ pub(crate) async fn list_messages(
     val.get("messages").and_then(Value::as_array).cloned()
 }
 
-pub(crate) async fn send_message(
+pub(crate) async fn send_message_status(
     client: &reqwest::Client,
     base_url: &str,
     root: &SecretKeyBytes,
     recipient: &str,
     message_box: &str,
     body: &str,
-) -> bool {
+) -> Option<u16> {
     let ts = now_ms();
     let url = format!("{}/sendMessage", base_url.trim_end_matches('/'));
-    let Ok(body_bytes) = serde_json::to_vec(&json!({
+    let body_bytes = serde_json::to_vec(&json!({
         "message": {
             "recipient": recipient.trim().to_ascii_lowercase(),
             "messageBox": message_box,
             "body": body,
         }
-    })) else {
-        return false;
-    };
-    let Ok(headers) = build_messagebox_auth_headers(root, "sendMessage", message_box, ts) else {
-        return false;
-    };
+    }))
+    .ok()?;
+    let headers = build_messagebox_auth_headers(root, "sendMessage", message_box, ts).ok()?;
     let mut req = client
         .post(&url)
         .header("content-type", "application/json")
@@ -927,7 +928,7 @@ pub(crate) async fn send_message(
         req = req.header(k, v);
     }
     if messagebox_host_allows_authrite(base_url) {
-        let Ok(id_headers) = crate::native_services::signed_identity_request_headers(
+        let id_headers = crate::native_services::signed_identity_request_headers(
             root,
             "messagebox",
             "POST",
@@ -938,17 +939,27 @@ pub(crate) async fn send_message(
             "",
             "",
             "",
-        ) else {
-            return false;
-        };
+        )
+        .ok()?;
         for (k, v) in id_headers {
             req = req.header(k, v);
         }
     }
-    let Ok(resp) = req.body(body_bytes).send().await else {
-        return false;
-    };
-    resp.status().is_success()
+    let resp = req.body(body_bytes).send().await.ok()?;
+    Some(resp.status().as_u16())
+}
+
+pub(crate) async fn send_message(
+    client: &reqwest::Client,
+    base_url: &str,
+    root: &SecretKeyBytes,
+    recipient: &str,
+    message_box: &str,
+    body: &str,
+) -> bool {
+    send_message_status(client, base_url, root, recipient, message_box, body)
+        .await
+        .is_some_and(|code| (200..300).contains(&code))
 }
 
 pub(crate) async fn acknowledge_messages(
@@ -1001,7 +1012,7 @@ pub(crate) async fn acknowledge_messages(
     let _ = req.body(body_bytes).send().await;
 }
 
-fn listed_sender(msg: &Value) -> Option<String> {
+pub(crate) fn listed_sender(msg: &Value) -> Option<String> {
     msg.get("sender")
         .or_else(|| msg.get("senderIdentityKey"))
         .and_then(Value::as_str)
@@ -1099,6 +1110,9 @@ pub async fn sync_messagebox_identities(
     services: &Arc<AppServices>,
     manual: bool,
 ) -> Result<IdentityMergeStats, String> {
+    if services.is_network_disabled() {
+        return Err("Network access is disabled.".into());
+    }
     let accounts = services.list_vault_accounts();
     let (held_accounts, vault_root, summary) = {
         let guard = services.session.lock().map_err(|e| e.to_string())?;
@@ -1386,7 +1400,783 @@ pub async fn sync_messagebox_identities(
         }
     }
 
+    // 3. Also poll incoming BRC-29 payment notices, BNT/IPT transfers (`bnt` box), and flush pending outbound notices.
+    let _ = flush_pending_brc29_payment_notices(services).await;
+    let _ = poll_active_account_brc29_inbox(services).await;
+    let _ = poll_active_account_bnt_inbox(services).await;
+
     Ok(totals)
+}
+
+// ---------------------------------------------------------------------------
+// BRC-29 P2P payment notices (`handcash-message:` kind=`pay-sent` on `inbox`)
+// Wire-compatible with `src/wallet/messageTransport.ts:notifyPeerBrc29Payment`.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredPeerBrc29Notice {
+    pub txid: String,
+    pub output_index: u32,
+    pub satoshis: u64,
+    pub recipient_identity_key: String,
+    pub derivation_prefix: String,
+    pub derivation_suffix: String,
+    #[serde(default)]
+    pub messagebox: Option<String>,
+    #[serde(default)]
+    pub memo: String,
+    pub status: String, // "pending" | "delivered" | "void"
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub delivered_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboundBrc29Payment {
+    pub txid: String,
+    pub satoshis: Option<u64>,
+    pub derivation_prefix: String,
+    pub derivation_suffix: String,
+    pub output_index: u32,
+    pub beef_bytes: Option<Vec<u8>>,
+    pub memo: Option<String>,
+}
+
+fn notices_storage_key(chain: &str, own_ik: &str) -> String {
+    format!(
+        "{BRC29_NOTICES_KEY_PREFIX}:{}:{}",
+        chain.trim().to_ascii_lowercase(),
+        own_ik.trim().to_ascii_lowercase()
+    )
+}
+
+fn load_notice_map(
+    services: &AppServices,
+    chain: &str,
+    own_ik: &str,
+) -> HashMap<String, StoredPeerBrc29Notice> {
+    let key = notices_storage_key(chain, own_ik);
+    services
+        .durable
+        .get(&key)
+        .and_then(|raw| serde_json::from_str::<HashMap<String, StoredPeerBrc29Notice>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn persist_notice_map(
+    services: &AppServices,
+    chain: &str,
+    own_ik: &str,
+    map: &HashMap<String, StoredPeerBrc29Notice>,
+) {
+    let key = notices_storage_key(chain, own_ik);
+    if let Ok(raw) = serde_json::to_string(map) {
+        let _ = services.durable.set(&key, &raw, false);
+    }
+}
+
+pub fn save_brc29_payment_notice(
+    services: &AppServices,
+    chain: &str,
+    own_ik: &str,
+    mut notice: StoredPeerBrc29Notice,
+) {
+    notice.txid = notice.txid.trim().to_ascii_lowercase();
+    let mut map = load_notice_map(services, chain, own_ik);
+    map.insert(notice.txid.clone(), notice);
+    persist_notice_map(services, chain, own_ik, &map);
+}
+
+pub fn load_brc29_payment_notice(
+    services: &AppServices,
+    chain: &str,
+    own_ik: &str,
+    txid: &str,
+) -> Option<StoredPeerBrc29Notice> {
+    let needle = txid.trim().to_ascii_lowercase();
+    load_notice_map(services, chain, own_ik).remove(&needle)
+}
+
+pub fn mark_brc29_payment_notice_status(
+    services: &AppServices,
+    chain: &str,
+    own_ik: &str,
+    txid: &str,
+    status: &str,
+) {
+    let needle = txid.trim().to_ascii_lowercase();
+    let mut map = load_notice_map(services, chain, own_ik);
+    if let Some(entry) = map.get_mut(&needle) {
+        entry.status = status.to_string();
+        if status == "delivered" {
+            entry.delivered_at_ms = Some(now_ms());
+        }
+        persist_notice_map(services, chain, own_ik, &map);
+    }
+}
+
+pub(crate) fn normalize_peer_messagebox_base(peer_url: Option<&str>, fallback: &str) -> String {
+    let Some(raw) = peer_url.map(str::trim).filter(|s| s.starts_with("https://") || s.starts_with("http://")) else {
+        return fallback.to_string();
+    };
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.ends_with("/messagebox") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/v1/messagebox")
+    }
+}
+
+/// Encode a BRC-29 payment notice matching TS `encodeMessageBody` + `withOptionalBeefB64`.
+pub fn build_brc29_payment_wire_body(
+    notice: &StoredPeerBrc29Notice,
+    atomic_beef: Option<&[u8]>,
+) -> String {
+    let text = if !notice.memo.trim().is_empty() {
+        notice.memo.trim().to_string()
+    } else if notice.satoshis > 0 {
+        format!("Pay {} sats", notice.satoshis)
+    } else {
+        "Payment".to_string()
+    };
+    let mut meta = serde_json::Map::new();
+    meta.insert("txid".into(), Value::String(notice.txid.trim().to_ascii_lowercase()));
+    if notice.satoshis > 0 {
+        meta.insert("sats".into(), json!(notice.satoshis));
+    }
+    meta.insert("status".into(), Value::String("Incoming".into()));
+    if !notice.memo.trim().is_empty() {
+        meta.insert("memo".into(), Value::String(notice.memo.trim().to_string()));
+    }
+    meta.insert(
+        "brc29".into(),
+        json!({
+            "derivationPrefix": notice.derivation_prefix,
+            "derivationSuffix": notice.derivation_suffix,
+            "outputIndex": notice.output_index,
+        }),
+    );
+    if let Some(beef) = atomic_beef.filter(|b| !b.is_empty() && b.len() <= MAX_INLINE_BEEF_BYTES) {
+        meta.insert(
+            "beefB64".into(),
+            Value::String(base64::engine::general_purpose::STANDARD.encode(beef)),
+        );
+    }
+    let wire = json!({
+        "version": 1,
+        "kind": "pay-sent",
+        "text": text,
+        "meta": Value::Object(meta),
+    });
+    format!("{WIRE_MESSAGE_PREFIX}{wire}")
+}
+
+/// Parse a BRC-29 payment notice (`pay-sent` or `tip`) from an opened `inbox` message.
+pub fn parse_inbound_brc29_payment(inner: &str) -> Option<InboundBrc29Payment> {
+    let json_str = if let Some(rest) = inner.strip_prefix(WIRE_MESSAGE_PREFIX) {
+        rest
+    } else if inner.starts_with("handcash-market:") {
+        return None;
+    } else if let Some((tag, rest)) = inner.split_once(':') {
+        if !tag.is_empty()
+            && tag.len() <= 64
+            && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && rest.starts_with('{')
+        {
+            rest
+        } else {
+            return None;
+        }
+    } else if inner.starts_with('{') {
+        inner
+    } else {
+        return None;
+    };
+    let parsed = serde_json::from_str::<Value>(json_str).ok()?;
+    if parsed.get("version").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    let kind = parsed.get("kind").and_then(Value::as_str)?;
+    if kind != "pay-sent" && kind != "tip" {
+        return None;
+    }
+    let meta = parsed.get("meta")?.as_object()?;
+    if meta.get("item").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let txid = meta.get("txid")?.as_str()?.trim().to_ascii_lowercase();
+    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let brc29 = meta.get("brc29")?.as_object()?;
+    let derivation_prefix = brc29
+        .get("derivationPrefix")?
+        .as_str()?
+        .trim()
+        .to_string();
+    let derivation_suffix = brc29
+        .get("derivationSuffix")?
+        .as_str()?
+        .trim()
+        .to_string();
+    if derivation_prefix.is_empty() || derivation_suffix.is_empty() {
+        return None;
+    }
+    let output_index = brc29
+        .get("outputIndex")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let satoshis = meta.get("sats").and_then(Value::as_u64).filter(|&s| s > 0);
+    let beef_bytes = meta
+        .get("beefB64")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+        .filter(|b| !b.is_empty());
+    let memo = meta
+        .get("memo")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    Some(InboundBrc29Payment {
+        txid,
+        satoshis,
+        derivation_prefix,
+        derivation_suffix,
+        output_index,
+        beef_bytes,
+        memo,
+    })
+}
+
+/// Seal and deliver a BRC-29 payment notice to the recipient's BRC-33 `inbox`.
+/// Retries without inline BEEF if the peer's box returns HTTP 413.
+pub async fn deliver_brc29_payment_notice(
+    services: &AppServices,
+    sender_root: &SecretKeyBytes,
+    chain: &str,
+    own_ik: &str,
+    notice: &StoredPeerBrc29Notice,
+    atomic_beef: Option<&[u8]>,
+) -> bool {
+    if services.is_network_disabled() {
+        return false;
+    }
+    let fallback = default_messagebox_base(services);
+    let base_url = normalize_peer_messagebox_base(notice.messagebox.as_deref(), &fallback);
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    else {
+        return false;
+    };
+    let wire = build_brc29_payment_wire_body(notice, atomic_beef);
+    let Ok(sealed) = seal_peer_message(
+        sender_root,
+        &notice.recipient_identity_key,
+        &wire,
+        &iso_utc_from_ms(now_ms()),
+    ) else {
+        return false;
+    };
+    let mut code = send_message_status(
+        &client,
+        &base_url,
+        sender_root,
+        &notice.recipient_identity_key,
+        "inbox",
+        &sealed,
+    )
+    .await;
+    if code == Some(413) && atomic_beef.is_some() {
+        let lean_wire = build_brc29_payment_wire_body(notice, None);
+        if let Ok(lean_sealed) = seal_peer_message(
+            sender_root,
+            &notice.recipient_identity_key,
+            &lean_wire,
+            &iso_utc_from_ms(now_ms()),
+        ) {
+            code = send_message_status(
+                &client,
+                &base_url,
+                sender_root,
+                &notice.recipient_identity_key,
+                "inbox",
+                &lean_sealed,
+            )
+            .await;
+        }
+    }
+    if code.is_some_and(|c| (200..300).contains(&c)) {
+        mark_brc29_payment_notice_status(services, chain, own_ik, &notice.txid, "delivered");
+        return true;
+    }
+    false
+}
+
+/// Retry any pending outbound BRC-29 payment notices for the active locally held account,
+/// voiding notices whose transaction is now permanently rejected or invalidated.
+pub async fn flush_pending_brc29_payment_notices(services: &Arc<AppServices>) -> usize {
+    if services.is_network_disabled() {
+        return 0;
+    }
+    let (summary, root) = {
+        let Ok(guard) = services.session.lock() else {
+            return 0;
+        };
+        let Some(ref active) = *guard else {
+            return 0;
+        };
+        (active.summary.clone(), active.deriver.root_key().clone())
+    };
+    let accounts = services.list_vault_accounts();
+    let held_here = accounts
+        .iter()
+        .find(|a| a.index == summary.account_index)
+        .map(|a| a.held_here)
+        .unwrap_or(true);
+    if !held_here {
+        return 0;
+    }
+    let pending: Vec<StoredPeerBrc29Notice> = load_notice_map(services, &summary.chain, &summary.identity_key)
+        .into_values()
+        .filter(|n| n.status == "pending")
+        .collect();
+    if pending.is_empty() {
+        return 0;
+    }
+    let txids: Vec<String> = pending.iter().map(|n| n.txid.clone()).collect();
+    let lifecycle = services
+        .engine
+        .read_tx_lifecycle_map(&summary.account_id, summary.generation, txids)
+        .await
+        .unwrap_or_default();
+    let mut delivered = 0usize;
+    for notice in pending {
+        if let Some(lc) = lifecycle.get(&notice.txid) {
+            if handcash_net::is_permanent_rejection_reason(&lc.status, lc.failure_reason.as_deref()) {
+                mark_brc29_payment_notice_status(
+                    services,
+                    &summary.chain,
+                    &summary.identity_key,
+                    &notice.txid,
+                    "void",
+                );
+                continue;
+            }
+        }
+        let beef = services
+            .engine
+            .get_tx_source_bytes(&summary.account_id, summary.generation, &notice.txid)
+            .ok()
+            .flatten()
+            .filter(|(k, _)| k == "beef")
+            .map(|(_, b)| b);
+        if deliver_brc29_payment_notice(
+            services,
+            &root,
+            &summary.chain,
+            &summary.identity_key,
+            &notice,
+            beef.as_deref(),
+        )
+        .await
+        {
+            delivered += 1;
+        }
+    }
+    delivered
+}
+
+/// Verify and internalize a single inbound BRC-29 payment into the active account's engine.
+/// Fails closed if the locking script does not match the BRC-29 derived pubkey or if the
+/// unconfirmed transaction is permanently rejected by the network.
+pub async fn ingest_inbound_brc29_payment(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    sender_ik: &str,
+    payment: &InboundBrc29Payment,
+    broadcast_unconfirmed: bool,
+) -> Result<bool, String> {
+    let sender_norm = normalize_issuer_identity_key(sender_ik)
+        .ok_or_else(|| "Invalid sender identity key".to_string())?;
+    let key_id = format!("{} {}", payment.derivation_prefix, payment.derivation_suffix);
+    let derived_pub = deriver
+        .derive_public_key(
+            handcash_engine::send::BRC29_PROTOCOL,
+            &key_id,
+            Counterparty::PublicKeyHex(sender_norm.clone()),
+            true,
+        )
+        .map_err(|e| format!("BRC-29 key derivation failed: {e}"))?;
+    let expected_script =
+        handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey(&derived_pub);
+
+    let source_bytes = if let Some(ref b) = payment.beef_bytes {
+        b.clone()
+    } else {
+        match services
+            .engine
+            .fetch_tx_bytes_for_ingest(&summary.account_id, summary.generation, &payment.txid)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            Some((_, bytes)) => bytes,
+            None => return Err("Transaction body unavailable for inbound payment".into()),
+        }
+    };
+
+    let (parsed_tx, is_beef, is_confirmed) =
+        if let Ok(beef) = handcash_bitcoin::beef::Beef::from_bytes(&source_bytes) {
+            let Some(tx) = beef.find_tx(&payment.txid).cloned() else {
+                return Err("BEEF does not contain announced payment txid".into());
+            };
+            let confirmed = beef.has_matching_bump(&payment.txid);
+            (tx, true, confirmed)
+        } else if let Ok(tx) = handcash_bitcoin::tx::Transaction::from_bytes(&source_bytes) {
+            let actual_txid = tx.txid_hex().map_err(|e| format!("txid hash failed: {e}"))?;
+            if !actual_txid.eq_ignore_ascii_case(&payment.txid) {
+                return Err("Raw tx hash does not match announced txid".into());
+            }
+            (tx, false, false)
+        } else {
+            return Err("Invalid transaction payload in payment notice".into());
+        };
+
+    let matched = parsed_tx
+        .outputs
+        .get(payment.output_index as usize)
+        .filter(|o| o.locking_script == expected_script && o.satoshis > 0)
+        .map(|o| (payment.output_index, o.satoshis))
+        .or_else(|| {
+            parsed_tx
+                .outputs
+                .iter()
+                .enumerate()
+                .find(|(_, o)| o.locking_script == expected_script && o.satoshis > 0)
+                .map(|(idx, o)| (idx as u32, o.satoshis))
+        });
+    let Some((vout, satoshis)) = matched else {
+        return Err("No output in transaction matches derived BRC-29 script".into());
+    };
+
+    let outpoint = format!("{}.{vout}", payment.txid);
+    if !services
+        .engine
+        .get_utxos_by_outpoints(&summary.account_id, summary.generation, &[outpoint.clone()])
+        .map_err(|e| e.to_string())?
+        .is_empty()
+    {
+        return Ok(false);
+    }
+
+    if is_beef {
+        services
+            .engine
+            .validate_incoming_beef(&summary.account_id, summary.generation, &source_bytes)
+            .map_err(|e| format!("PERMANENT_REJECTED: {e}"))?;
+    } else {
+        services
+            .engine
+            .validate_incoming_raw_tx(&summary.account_id, summary.generation, &source_bytes)
+            .map_err(|e| format!("PERMANENT_REJECTED: {e}"))?;
+    }
+
+    if !is_confirmed && is_beef && broadcast_unconfirmed {
+        if let Ok(handcash_net::BroadcastVerdict::ProvenRejected { reason, .. }) = services
+            .engine
+            .broadcast_beef_bytes(&summary.account_id, summary.generation, &source_bytes)
+            .await
+        {
+            if !handcash_net::is_transient_arcade_reason(&reason) {
+                return Err(format!("PERMANENT_REJECTED: {reason}"));
+            }
+        }
+    }
+
+    if is_beef {
+        services
+            .engine
+            .compact_and_store_internalized_beef(
+                &summary.account_id,
+                summary.generation,
+                payment.txid.clone(),
+                source_bytes,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+    } else {
+        services
+            .engine
+            .upsert_tx_blob(
+                &summary.account_id,
+                summary.generation,
+                payment.txid.clone(),
+                "raw_tx".into(),
+                source_bytes,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    let is_self_sender = sender_norm == summary.identity_key.trim().to_ascii_lowercase();
+    let provenance = if is_self_sender {
+        "identity_rooted"
+    } else {
+        "unexposed_counterparty"
+    };
+    let privacy_context = if is_self_sender {
+        "identity_self".to_string()
+    } else {
+        format!("counterparty:{sender_norm}")
+    };
+    let deriv_json = json!({
+        "protocol": "wallet payment",
+        "derivationPrefix": payment.derivation_prefix,
+        "derivationSuffix": payment.derivation_suffix,
+        "senderIdentityKey": sender_norm,
+        "hygieneTier": "tier1_counterparty_hash_locked",
+        "provenance": provenance,
+        "privacyContext": privacy_context,
+    })
+    .to_string();
+    let utxo = handcash_storage::UtxoRecord {
+        outpoint: outpoint.clone(),
+        txid: payment.txid.clone(),
+        vout,
+        satoshis,
+        basket: "default".into(),
+        state: handcash_storage::UtxoState::Spendable,
+        is_change: true,
+        derivation_json: Some(deriv_json),
+        script_blob_hash: None,
+        spent_by_txid: None,
+    };
+    services
+        .engine
+        .upsert_utxo_with_script(
+            &summary.account_id,
+            summary.generation,
+            utxo,
+            Some(expected_script.clone()),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(pkh) = handcash_storage::pub_key_hash_hex_from_p2pkh(&expected_script) {
+        if let Ok(key_state) = services.engine.record_incoming_key_funding(
+            &summary.account_id,
+            summary.generation,
+            &pkh,
+            "tier1_counterparty_hash_locked",
+            provenance,
+            Some("brc29_inbox"),
+            Some(&privacy_context),
+        ) {
+            let policy = handcash_engine::BillPolicy::default();
+            if key_state == "exposed" && satoshis < policy.dust_threshold_sats {
+                let _ = services.engine.quarantine_utxo(
+                    &summary.account_id,
+                    summary.generation,
+                    &outpoint,
+                );
+            }
+        }
+    }
+    let title = payment
+        .memo
+        .clone()
+        .unwrap_or_else(|| format!("Received {satoshis} sats"));
+    let _ = services
+        .engine
+        .record_received_activity_if_missing(
+            &summary.account_id,
+            summary.generation,
+            payment.txid.clone(),
+            satoshis,
+            title,
+            Some(sender_norm),
+            is_confirmed,
+        )
+        .await;
+    Ok(true)
+}
+
+/// Poll `inbox` for the active locally held account and ingest any verified BRC-29
+/// payments (`pay-sent` / `tip`). Never ACKs a payment until ingest succeeds (or is
+/// permanently consensus-rejected).
+pub async fn poll_active_account_brc29_inbox(services: &Arc<AppServices>) -> usize {
+    if services.is_network_disabled() {
+        return 0;
+    }
+    let (summary, deriver) = {
+        let Ok(guard) = services.session.lock() else {
+            return 0;
+        };
+        let Some(ref active) = *guard else {
+            return 0;
+        };
+        (active.summary.clone(), active.deriver.clone())
+    };
+    let accounts = services.list_vault_accounts();
+    let held_here = accounts
+        .iter()
+        .find(|a| a.index == summary.account_index)
+        .map(|a| a.held_here)
+        .unwrap_or(true);
+    if !held_here {
+        return 0;
+    }
+    let base_url = default_messagebox_base(services);
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    else {
+        return 0;
+    };
+    let root = deriver.root_key();
+    let Some(messages) = list_messages(&client, &base_url, root, "inbox").await else {
+        return 0;
+    };
+    let mut ack_ids: Vec<String> = Vec::new();
+    let mut ingested = 0usize;
+    for m in messages {
+        let msg_id = m.get("messageId").and_then(|v| {
+            v.as_str()
+                .map(ToString::to_string)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        });
+        let Some(body) = m.get("body").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(sender) = listed_sender(&m) else {
+            continue;
+        };
+        let Some((inner, _sealed)) = open_peer_message(root, body, Some(&sender)) else {
+            continue;
+        };
+        let Some(payment) = parse_inbound_brc29_payment(&inner) else {
+            continue;
+        };
+        match ingest_inbound_brc29_payment(services, &summary, &deriver, &sender, &payment, true)
+            .await
+        {
+            Ok(newly_added) => {
+                if newly_added {
+                    ingested += 1;
+                }
+                if let Some(id) = msg_id {
+                    ack_ids.push(id);
+                }
+            }
+            Err(e) if e.starts_with("PERMANENT_REJECTED:") => {
+                if let Some(id) = msg_id {
+                    ack_ids.push(id);
+                }
+            }
+            Err(_) => {
+                // Keep un-ACKed so transient network/fetch issues retry on the next tick.
+            }
+        }
+    }
+    if !ack_ids.is_empty() {
+        acknowledge_messages(&client, &base_url, root, "inbox", &ack_ids).await;
+    }
+    if ingested > 0 {
+        services.bump_patch();
+    }
+    ingested
+}
+
+/// Poll `bnt` (BRC-255 §8 / BRC-253 §11) for the active locally held account and ingest
+/// any verified inbound BNT/IPT transfers. Never ACKs a transfer until it is filed,
+/// already present, or proven invalid.
+pub async fn poll_active_account_bnt_inbox(services: &Arc<AppServices>) -> usize {
+    if services.is_network_disabled() {
+        return 0;
+    }
+    let (summary, deriver) = {
+        let Ok(guard) = services.session.lock() else {
+            return 0;
+        };
+        let Some(ref active) = *guard else {
+            return 0;
+        };
+        (active.summary.clone(), active.deriver.clone())
+    };
+    let accounts = services.list_vault_accounts();
+    let held_here = accounts
+        .iter()
+        .find(|a| a.index == summary.account_index)
+        .map(|a| a.held_here)
+        .unwrap_or(true);
+    if !held_here {
+        return 0;
+    }
+    let base_url = default_messagebox_base(services);
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    else {
+        return 0;
+    };
+    let root = deriver.root_key();
+    let Some(messages) = list_messages(&client, &base_url, root, BNT_BOX).await else {
+        return 0;
+    };
+    let mut ack_ids: Vec<String> = Vec::new();
+    let mut ingested = 0usize;
+    for m in messages {
+        let msg_id = m.get("messageId").and_then(|v| {
+            v.as_str()
+                .map(ToString::to_string)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        });
+        let Some(body) = m.get("body").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(sender) = listed_sender(&m) else {
+            continue;
+        };
+        let Some((inner, _sealed)) = open_peer_message(root, body, Some(&sender)) else {
+            continue;
+        };
+        match crate::bnt_native::ingest_inbound_bnt_transfer_wire(
+            services,
+            &summary,
+            &deriver,
+            &sender,
+            &inner,
+        ) {
+            Ok(newly_added) => {
+                if newly_added {
+                    ingested += 1;
+                }
+                if let Some(id) = msg_id {
+                    ack_ids.push(id);
+                }
+            }
+            Err(e) if e.starts_with("INVALID:") => {
+                if let Some(id) = msg_id {
+                    ack_ids.push(id);
+                }
+            }
+            Err(_) => {
+                // Keep un-ACKed so transient/missing-deploy deliveries retry on the next tick.
+            }
+        }
+    }
+    if !ack_ids.is_empty() {
+        acknowledge_messages(&client, &base_url, root, BNT_BOX, &ack_ids).await;
+    }
+    if ingested > 0 {
+        services.bump_patch();
+    }
+    ingested
 }
 
 #[cfg(test)]
@@ -1557,5 +2347,148 @@ mod tests {
             .expect("non-selected account profile resolved on Device B");
         assert_eq!(resolved.name, "Vault Two");
         assert_eq!(resolved.description, "Idle held wallet");
+    }
+
+    #[test]
+    fn brc29_payment_notice_wire_roundtrip_and_recipient_ingest_verify_script() {
+        use handcash_bitcoin::beef::Beef;
+        use handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey;
+        use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
+        let dir_a = temp_dir("brc29-send");
+        let dir_b = temp_dir("brc29-recv");
+        let svc_a = AppServices::open_in(dir_a, true).unwrap();
+        let svc_b = AppServices::open_in(dir_b, true).unwrap();
+        let phrase = "absurd avoid scissors anxiety gather lottery category door army half long cage bachelor another expect people blade school educate curtain scrub monitor lady beyond";
+        let sum_a = svc_a
+            .restore_vault(
+                "alice",
+                phrase,
+                "",
+                "Pass1234!",
+                "test",
+                handcash_primitives::keys::MnemonicScheme::Brc157,
+            )
+            .unwrap();
+        let _sum_b0 = svc_b
+            .restore_vault(
+                "bob",
+                phrase,
+                "",
+                "Pass1234!",
+                "test",
+                handcash_primitives::keys::MnemonicScheme::Brc157,
+            )
+            .unwrap();
+        let (_acc_b1, sum_b) = svc_b.create_vault_account().unwrap();
+
+        let deriver_a = svc_a.session.lock().unwrap().as_ref().unwrap().deriver.clone();
+        let deriver_b = svc_b.session.lock().unwrap().as_ref().unwrap().deriver.clone();
+        let (script, cp, self_spec, remit_opt) = svc_a
+            .resolve_send_recipient_detailed(&sum_b.identity_key, 250_000, &sum_a, &deriver_a)
+            .unwrap();
+        assert!(self_spec.is_none());
+        assert_eq!(cp.as_deref(), Some(sum_b.identity_key.as_str()));
+        let remit = remit_opt.expect("peer send must return BRC-29 remittance");
+
+        // Build a synthetic tx where the recipient's output was shuffled to vout 1.
+        let dummy_pk = decode_hex(&deriver_a.root_key().public_key_hex().unwrap()).unwrap();
+        let dummy_change_script = p2pkh_locking_script_from_pubkey(&dummy_pk);
+        let tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "22".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![
+                TxOutput { satoshis: 10_000, locking_script: dummy_change_script },
+                TxOutput { satoshis: 250_000, locking_script: script.clone() },
+            ],
+            lock_time: 0,
+        };
+        let raw = tx.to_bytes().unwrap();
+        let mut beef = Beef::default();
+        let txid = beef.merge_raw_tx(&raw).unwrap();
+        let atomic = beef.to_atomic_bytes(&txid).unwrap();
+
+        let notice = StoredPeerBrc29Notice {
+            txid: txid.clone(),
+            output_index: 1,
+            satoshis: 250_000,
+            recipient_identity_key: sum_b.identity_key.clone(),
+            derivation_prefix: remit.derivation_prefix.clone(),
+            derivation_suffix: remit.derivation_suffix.clone(),
+            messagebox: None,
+            memo: "Dinner split".into(),
+            status: "pending".into(),
+            created_at_ms: now_ms(),
+            delivered_at_ms: None,
+        };
+        let wire = build_brc29_payment_wire_body(&notice, Some(&atomic));
+        assert!(wire.starts_with(WIRE_MESSAGE_PREFIX));
+        let sealed = seal_peer_message(
+            deriver_a.root_key(),
+            &sum_b.identity_key,
+            &wire,
+            &iso_utc_from_ms(now_ms()),
+        )
+        .unwrap();
+        let (opened, is_sealed) =
+            open_peer_message(deriver_b.root_key(), &sealed, Some(&sum_a.identity_key))
+                .expect("recipient opens sealed payment notice");
+        assert!(is_sealed);
+        let parsed = parse_inbound_brc29_payment(&opened).expect("valid BRC-29 notice");
+        assert_eq!(parsed.txid, txid);
+        assert_eq!(parsed.output_index, 1);
+        assert_eq!(parsed.satoshis, Some(250_000));
+
+        // Recipient verifies script & ingests into WalletEngine (offline unit test: broadcast_unconfirmed=false).
+        let added = svc_b
+            .engine
+            .block_on(ingest_inbound_brc29_payment(
+                &svc_b,
+                &sum_b,
+                &deriver_b,
+                &sum_a.identity_key,
+                &parsed,
+                false,
+            ))
+            .unwrap();
+        assert!(added);
+        let bal = svc_b
+            .engine
+            .block_on(svc_b.engine.read_balance(&sum_b.account_id, sum_b.generation))
+            .unwrap();
+        assert_eq!(bal.displayed_sats, 250_000);
+
+        // Second ingest is idempotent (returns Ok(false)).
+        let added_again = svc_b
+            .engine
+            .block_on(ingest_inbound_brc29_payment(
+                &svc_b,
+                &sum_b,
+                &deriver_b,
+                &sum_a.identity_key,
+                &parsed,
+                false,
+            ))
+            .unwrap();
+        assert!(!added_again);
+
+        // Wrong derivation prefix must fail closed.
+        let mut bad = parsed.clone();
+        bad.derivation_prefix = "AAAAAAAAAAAAAAAA".into();
+        assert!(svc_b
+            .engine
+            .block_on(ingest_inbound_brc29_payment(
+                &svc_b,
+                &sum_b,
+                &deriver_b,
+                &sum_a.identity_key,
+                &bad,
+                false,
+            ))
+            .is_err());
     }
 }

@@ -31,6 +31,15 @@ pub struct FetchedTxSource {
     pub provider: &'static str,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddressUnspentRow {
+    pub txid: String,
+    pub vout: u32,
+    pub satoshis: u64,
+    pub height: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchError {
     InvalidTxid(String),
@@ -467,5 +476,211 @@ impl ChainFetcher {
             }
         }
         (found, missing)
+    }
+
+    /// Fetch unspent UTXOs for a P2PKH `address` (Bitails primary, WhatsOnChain fallback).
+    pub async fn fetch_address_unspent(
+        &self,
+        address: &str,
+    ) -> Result<Vec<AddressUnspentRow>, FetchError> {
+        let addr = address.trim();
+        if addr.is_empty() {
+            return Err(FetchError::InvalidTxid("empty address".into()));
+        }
+        if let Ok(rows) = self.fetch_bitails_address_unspent(addr).await {
+            return Ok(rows);
+        }
+        self.fetch_woc_address_unspent(addr).await
+    }
+
+    async fn fetch_bitails_address_unspent(
+        &self,
+        address: &str,
+    ) -> Result<Vec<AddressUnspentRow>, FetchError> {
+        let host = if self.chain == "test" {
+            "test-api.bitails.io"
+        } else {
+            "api.bitails.io"
+        };
+        let _permit = self
+            .limiter
+            .acquire(host, Duration::from_secs(6))
+            .await
+            .map_err(|_| FetchError::Transport("bitails rate-limited".into()))?;
+        let url = format!("https://{host}/address/{address}/unspent");
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| FetchError::Transport(e.to_string()))?;
+        if resp.status().as_u16() == 429 || resp.status().is_server_error() {
+            self.limiter.note_rate_limited(host, None).await;
+            return Err(FetchError::Transport(format!("bitails unspent {}", resp.status())));
+        }
+        if !resp.status().is_success() {
+            return Err(FetchError::Transport(format!("bitails unspent {}", resp.status())));
+        }
+        self.limiter.note_success(host).await;
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| FetchError::Transport(e.to_string()))?;
+        Ok(parse_bitails_unspent_json(&val))
+    }
+
+    async fn fetch_woc_address_unspent(
+        &self,
+        address: &str,
+    ) -> Result<Vec<AddressUnspentRow>, FetchError> {
+        let host = "api.whatsonchain.com";
+        let _permit = self
+            .limiter
+            .acquire(host, Duration::from_secs(8))
+            .await
+            .map_err(|_| FetchError::Transport("whatsonchain rate-limited".into()))?;
+        let url = format!("https://{host}/v1/bsv/{}/address/{address}/unspent", self.chain);
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| FetchError::Transport(e.to_string()))?;
+        if resp.status().as_u16() == 429 || resp.status().is_server_error() {
+            self.limiter.note_rate_limited(host, None).await;
+            return Err(FetchError::Transport(format!("woc unspent {}", resp.status())));
+        }
+        if !resp.status().is_success() {
+            return Err(FetchError::Transport(format!("woc unspent {}", resp.status())));
+        }
+        self.limiter.note_success(host).await;
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| FetchError::Transport(e.to_string()))?;
+        Ok(parse_woc_unspent_json(&val))
+    }
+}
+
+fn dedup_unspent_rows(rows: Vec<AddressUnspentRow>) -> Vec<AddressUnspentRow> {
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.satoshis == 0 || row.txid.len() != 64 || !row.txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        if seen.insert((row.txid.clone(), row.vout)) {
+            out.push(row);
+        }
+    }
+    out
+}
+
+pub fn parse_bitails_unspent_json(val: &serde_json::Value) -> Vec<AddressUnspentRow> {
+    let items = val
+        .get("unspent")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array());
+    let Some(arr) = items else {
+        return Vec::new();
+    };
+    let rows = arr
+        .iter()
+        .filter_map(|item| {
+            let txid = item
+                .get("txid")
+                .or_else(|| item.get("tx_hash"))
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_ascii_lowercase();
+            let vout = item
+                .get("vout")
+                .or_else(|| item.get("tx_pos"))
+                .and_then(|v| v.as_u64())? as u32;
+            let satoshis = item
+                .get("satoshis")
+                .or_else(|| item.get("value"))
+                .and_then(|v| v.as_u64())?;
+            let height = item
+                .get("blockheight")
+                .or_else(|| item.get("height"))
+                .and_then(|v| v.as_u64())
+                .filter(|&h| h > 0);
+            Some(AddressUnspentRow {
+                txid,
+                vout,
+                satoshis,
+                height,
+            })
+        })
+        .collect();
+    dedup_unspent_rows(rows)
+}
+
+pub fn parse_woc_unspent_json(val: &serde_json::Value) -> Vec<AddressUnspentRow> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let rows = arr
+        .iter()
+        .filter_map(|item| {
+            let txid = item
+                .get("tx_hash")
+                .or_else(|| item.get("txid"))
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_ascii_lowercase();
+            let vout = item
+                .get("tx_pos")
+                .or_else(|| item.get("vout"))
+                .and_then(|v| v.as_u64())? as u32;
+            let satoshis = item
+                .get("value")
+                .or_else(|| item.get("satoshis"))
+                .and_then(|v| v.as_u64())?;
+            let height = item
+                .get("height")
+                .and_then(|v| v.as_u64())
+                .filter(|&h| h > 0);
+            Some(AddressUnspentRow {
+                txid,
+                vout,
+                satoshis,
+                height,
+            })
+        })
+        .collect();
+    dedup_unspent_rows(rows)
+}
+
+#[cfg(test)]
+mod unspent_tests {
+    use super::*;
+
+    #[test]
+    fn parses_bitails_and_woc_unspent_payloads_and_dedups() {
+        let txid = "a".repeat(64);
+        let bitails = serde_json::json!({
+            "unspent": [
+                {"txid": txid.to_uppercase(), "vout": 1, "satoshis": 5000, "blockheight": 900123},
+                {"txid": txid, "vout": 1, "satoshis": 5000, "blockheight": 900123},
+                {"txid": txid, "vout": 2, "satoshis": 0, "blockheight": 0}
+            ]
+        });
+        let b = parse_bitails_unspent_json(&bitails);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].txid, txid);
+        assert_eq!(b[0].vout, 1);
+        assert_eq!(b[0].satoshis, 5000);
+        assert_eq!(b[0].height, Some(900123));
+
+        let woc = serde_json::json!([
+            {"tx_hash": txid, "tx_pos": 0, "value": 1200, "height": 0}
+        ]);
+        let w = parse_woc_unspent_json(&woc);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].vout, 0);
+        assert_eq!(w[0].satoshis, 1200);
+        assert_eq!(w[0].height, None);
     }
 }

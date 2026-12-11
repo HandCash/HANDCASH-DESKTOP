@@ -166,8 +166,9 @@ function collectBuiltArtifacts(root) {
 export function generateSbomAndNotices({ root, outDir, verifyOnly = false }) {
   const rootPkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
   const lockPath = path.join(root, 'package-lock.json')
-  const lockBytes = fs.readFileSync(lockPath)
-  const lock = JSON.parse(lockBytes.toString('utf8'))
+  const hasJsLock = fs.existsSync(lockPath)
+  const lockBytes = hasJsLock ? fs.readFileSync(lockPath) : null
+  const lock = lockBytes ? JSON.parse(lockBytes.toString('utf8')) : { packages: {} }
 
   const engineDir = path.join(root, 'packages/wallet-engine')
   const noticeCheck = verifyNoticeReferences(engineDir)
@@ -265,7 +266,7 @@ export function generateSbomAndNotices({ root, outDir, verifyOnly = false }) {
       },
       properties: [
         { name: 'handcash:gitCommit', value: commit },
-        { name: 'handcash:packageLockSha256', value: sha256(lockBytes) },
+        ...(lockBytes ? [{ name: 'handcash:packageLockSha256', value: sha256(lockBytes) }] : []),
         ...(cargoLockSha256 ? [{ name: 'handcash:cargoLockSha256', value: cargoLockSha256 }] : []),
         { name: 'handcash:scope', value: 'Built-artifact & runtime dependency SBOM (not legal clearance)' },
         ...builtArtifacts.map((a) => ({

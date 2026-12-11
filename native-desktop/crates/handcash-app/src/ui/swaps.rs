@@ -16,10 +16,14 @@ use crate::state::{
     format_coin_short, now_ms, AcceptedCoins, AppServices, FxRates, WalletSnapshot,
 };
 use crate::swap_service::{
-    browse_swap_offer_book, cancel_swap_offer, create_exolix_exchange, draft_offer_at_market,
-    fetch_exolix_quote, parse_swap_asset, publish_swap_offer, route_swap, swap_record_status_label,
-    swap_record_tone, units_to_decimal, ExolixRefusal, RankedSwapRoute, SwapRecord,
-    MAKER_FUND_WITHIN_S, MAKER_LOCK_S, TAKER_LOCK_S,
+    browse_swap_offer_book, draft_offer_at_market, execute_exolix_swap, fetch_exolix_quote,
+    parse_swap_asset, route_swap, swap_record_status_label, swap_record_tone, units_to_decimal,
+    ExolixRefusal, RankedSwapRoute, SignedSwapOffer, SwapRecord, MAKER_FUND_WITHIN_S,
+    MAKER_LOCK_S, TAKER_LOCK_S,
+};
+use crate::swap_settle::{
+    cancel_own_swap_offer, list_recent_swap_views, own_taken_of, publish_own_swap_offer,
+    take_swap_offer, SwapView,
 };
 use crate::ui::EmptyState;
 use aeon_dioxus::{use_aeon_machine, use_aeon_machine_with};
@@ -538,7 +542,7 @@ pub fn SwapPanel(
         None
     };
 
-    let recent_records = services.list_swap_records();
+    let recent_views = list_recent_swap_views(&services);
 
     let coin_options = |is_from: bool| -> Vec<NetworkAssetOption> {
         MarketCoin::ALL
@@ -584,6 +588,7 @@ pub fn SwapPanel(
                 let self_ik = svc
                     .current_session_summary()
                     .map(|s| s.identity_key.to_ascii_lowercase());
+                let own_takes = own_taken_of(&svc);
                 let res = svc
                     .engine
                     .runtime_handle()
@@ -592,7 +597,13 @@ pub fn SwapPanel(
                             browse_swap_offer_book(Some(q_to), Some(q_from), now),
                             fetch_exolix_quote(q_from, q_to, q_pay, now)
                         );
-                        let book = book_res.unwrap_or_default();
+                        let mut book = book_res.unwrap_or_default();
+                        for (nonce, taken) in own_takes {
+                            let entry = book.filled.entry(nonce).or_insert(0);
+                            if taken > *entry {
+                                *entry = taken;
+                            }
+                        }
                         let (exo_quote, exo_refusal) = match exo_res {
                             Ok(q) => (Some(q), None),
                             Err(r) => (None, Some(r)),
@@ -968,35 +979,19 @@ pub fn SwapPanel(
                                         spawn(async move {
                                             match chosen_opt {
                                                 Some(RankedSwapRoute::Exolix { .. }) => {
-                                                    let own_w = match svc.derive_account_coin_address(to) {
-                                                        Ok(a) => a,
-                                                        Err(e) => {
-                                                            swap_chart.send(SwapEvent::ExecuteError { reason: None, message: e });
-                                                            return;
-                                                        }
-                                                    };
-                                                    let own_r = match svc.derive_account_coin_address(from) {
-                                                        Ok(a) => a,
-                                                        Err(e) => {
-                                                            swap_chart.send(SwapEvent::ExecuteError { reason: None, message: e });
-                                                            return;
-                                                        }
-                                                    };
-                                                    let now = now_ms();
+                                                    let svc_run = Arc::clone(&svc);
                                                     let ex_res = svc
                                                         .engine
                                                         .runtime_handle()
                                                         .spawn(async move {
-                                                            create_exolix_exchange(from, to, pay_units, recv_exec, &own_w, &own_r, now).await
+                                                            execute_exolix_swap(&svc_run, from, to, pay_units, recv_exec).await
                                                         })
                                                         .await
                                                         .unwrap_or_else(|e| Err(e.to_string()));
                                                     match ex_res {
                                                         Ok(rec) => {
-                                                            let id = rec.id.clone();
-                                                            svc.save_swap_record(rec);
                                                             swap_chart.send(SwapEvent::ExecuteDone {
-                                                                started: SwapStart { via: "exolix".into(), id },
+                                                                started: SwapStart { via: "exolix".into(), id: format!("exolix:{}", rec.id) },
                                                             });
                                                         }
                                                         Err(message) => {
@@ -1004,30 +999,26 @@ pub fn SwapPanel(
                                                         }
                                                     }
                                                 }
-                                                Some(RankedSwapRoute::Direct { offer, .. }) => {
-                                                    let id = offer.offer.nonce.clone();
-                                                    let now = now_ms();
-                                                    let rec = SwapRecord {
-                                                        id: id.clone(),
-                                                        via: "direct".into(),
-                                                        from: from.as_str().into(),
-                                                        to: to.as_str().into(),
-                                                        pay: pay_units.to_string(),
-                                                        receive: recv_exec.to_string(),
-                                                        deposit_address: offer.offer.maker.clone(),
-                                                        payout: svc.derive_account_coin_address(to).unwrap_or_default(),
-                                                        stage: "created".into(),
-                                                        status: "wait".into(),
-                                                        txid: None,
-                                                        payout_txid: None,
-                                                        error: None,
-                                                        created_at: now,
-                                                        updated_at: now,
-                                                    };
-                                                    svc.save_swap_record(rec);
-                                                    swap_chart.send(SwapEvent::ExecuteDone {
-                                                        started: SwapStart { via: "direct".into(), id },
-                                                    });
+                                                Some(RankedSwapRoute::Direct { offer, lock, .. }) => {
+                                                    let svc_run = Arc::clone(&svc);
+                                                    let take_res = svc
+                                                        .engine
+                                                        .runtime_handle()
+                                                        .spawn(async move {
+                                                            take_swap_offer(&svc_run, offer, lock, None).await
+                                                        })
+                                                        .await
+                                                        .unwrap_or_else(|e| Err(e.to_string()));
+                                                    match take_res {
+                                                        Ok(rec) => {
+                                                            swap_chart.send(SwapEvent::ExecuteDone {
+                                                                started: SwapStart { via: "direct".into(), id: format!("direct:{}", rec.terms.swap_id) },
+                                                            });
+                                                        }
+                                                        Err(message) => {
+                                                            swap_chart.send(SwapEvent::ExecuteError { reason: None, message });
+                                                        }
+                                                    }
                                                 }
                                                 None => {
                                                     swap_chart.send(SwapEvent::ExecuteError {
@@ -1113,18 +1104,12 @@ pub fn SwapPanel(
                                         let svc = Arc::clone(&svc_pub);
                                         let draft_clone = od_pub.clone();
                                         spawn(async move {
-                                            let Some(root) = svc.active_root_secret() else {
-                                                swap_chart.send(SwapEvent::PublishError {
-                                                    message: "Unlock the wallet to sign an offer.".into(),
-                                                });
-                                                return;
-                                            };
-                                            let now = now_ms();
+                                            let svc_run = Arc::clone(&svc);
                                             let res = svc
                                                 .engine
                                                 .runtime_handle()
                                                 .spawn(async move {
-                                                    publish_swap_offer(&draft_clone, &root, None, now).await
+                                                    publish_own_swap_offer(&svc_run, &draft_clone).await
                                                 })
                                                 .await
                                                 .unwrap_or_else(|e| Err(e.to_string()));
@@ -1200,22 +1185,22 @@ pub fn SwapPanel(
                 }
             }
 
-            if view != "review" && view != "offer" && !recent_records.is_empty() {
+            if view != "review" && view != "offer" && !recent_views.is_empty() {
                 section { "data-aeon-part": "history", aria_label: "Recent swaps",
                     span { "data-aeon-part": "leg-label", "Recent swaps" }
                     ul { class: "settings-list",
-                        for rec in recent_records.iter().take(5) {
+                        for rec in recent_views.iter().take(5) {
                             {let rec_id = rec.id.clone();
-                            let tone = swap_record_tone(&rec.status, &rec.stage).to_string();
-                            let status_lbl = swap_record_status_label(&rec.status, &rec.stage);
-                            let title = format!("{} → {}", swap_asset_ticker(&rec.from), swap_asset_ticker(&rec.to));
+                            let tone = rec.tone.to_string();
+                            let status_lbl = rec.status.clone();
+                            let title = rec.title.clone();
                             rsx! {
                                 li { key: "{rec.id}",
                                     button {
                                         r#type: "button",
                                         class: "settings-row",
                                         onclick: move |_| nav_child.set(Some(NavChild::SwapDetail(rec_id.clone()))),
-                                        SwapPairMark { from: rec.from.clone(), to: rec.to.clone(), size: 22 }
+                                        SwapPairMark { from: rec.from.as_str().to_string(), to: rec.to.as_str().to_string(), size: 22 }
                                         div { class: "settings-row-copy",
                                             strong { "{title}" }
                                             span { class: "settings-row-desc", "{status_lbl}" }
@@ -1262,14 +1247,19 @@ pub fn SwapOffersPanel(
         self_key: self_key.clone(),
         key: "swap-offers".into(),
     });
+    let signed_offers_ref = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Vec::<SignedSwapOffer>::new())));
+    let signed_offers_write = signed_offers_ref.clone();
 
     // Load live offer book from BRC-CLOUD when mounted with AppServices and no static preview offers.
     if offers.is_empty() {
         if let Some(svc_opt) = services.clone() {
+            let signed_offers_write = signed_offers_write.clone();
             use_future(move || {
                 let svc = Arc::clone(&svc_opt);
+                let signed_offers_write = signed_offers_write.clone();
                 async move {
                     let now = now_ms();
+                    let own_takes = own_taken_of(&svc);
                     let res = svc
                         .engine
                         .runtime_handle()
@@ -1277,7 +1267,14 @@ pub fn SwapOffersPanel(
                         .await
                         .unwrap_or_else(|e| Err(e.to_string()));
                     match res {
-                        Ok(page) => {
+                        Ok(mut page) => {
+                            for (nonce, taken) in own_takes {
+                                let entry = page.filled.entry(nonce).or_insert(0);
+                                if taken > *entry {
+                                    *entry = taken;
+                                }
+                            }
+                            *signed_offers_write.borrow_mut() = page.offers.clone();
                             let mut mapped_offers = Vec::new();
                             for s in page.offers {
                                 let (Some(g), Some(t)) = (
@@ -1379,9 +1376,47 @@ pub fn SwapOffersPanel(
                             variant: button::ButtonVariant::Solid,
                             class: "btn btn-primary",
                             disabled: st == SwapOffersState::Taking,
-                            onclick: move |_| {
-                                chart.send(SwapOffersEvent::Confirm { now_ms: now_ms().max(0) as u64 });
-                                if let Some(cb) = on_done { cb.call(()); }
+                            onclick: {
+                                let svc_take = services.clone();
+                                let nonce_cur = offer.nonce.clone();
+                                let signed_offers_read = signed_offers_ref.clone();
+                                move |_| {
+                                    chart.send(SwapOffersEvent::Confirm { now_ms: now_ms().max(0) as u64 });
+                                    let Some(ref svc) = svc_take else {
+                                        if let Some(cb) = on_done { cb.call(()); }
+                                        return;
+                                    };
+                                    let Some(signed) = signed_offers_read
+                                        .borrow()
+                                        .iter()
+                                        .find(|o| o.offer.nonce == nonce_cur)
+                                        .cloned()
+                                    else {
+                                        chart.send(SwapOffersEvent::TakeError { error: "Offer no longer available.".into() });
+                                        return;
+                                    };
+                                    let svc_run = Arc::clone(svc);
+                                    spawn(async move {
+                                        let res = svc_run
+                                            .engine
+                                            .runtime_handle()
+                                            .spawn({
+                                                let s = Arc::clone(&svc_run);
+                                                async move { take_swap_offer(&s, signed, pay_u, None).await }
+                                            })
+                                            .await
+                                            .unwrap_or_else(|e| Err(e.to_string()));
+                                        match res {
+                                            Ok(_) => {
+                                                chart.send(SwapOffersEvent::TakeDone);
+                                                if let Some(cb) = on_done { cb.call(()); }
+                                            }
+                                            Err(error) => {
+                                                chart.send(SwapOffersEvent::TakeError { error });
+                                            }
+                                        }
+                                    });
+                                }
                             },
                             button::Label { if st == SwapOffersState::Taking { "Taking…" } else { "Confirm swap" } }
                         }
@@ -1457,14 +1492,11 @@ pub fn SwapOffersPanel(
                                                 if let Some(ref svc) = svc_cancel {
                                                     let svc = Arc::clone(svc);
                                                     spawn(async move {
-                                                        let Some(root) = svc.active_root_secret() else {
-                                                            chart.send(SwapOffersEvent::CancelError { error: "Unlock wallet to cancel.".into() });
-                                                            return;
-                                                        };
+                                                        let svc_run = Arc::clone(&svc);
                                                         let res = svc
                                                             .engine
                                                             .runtime_handle()
-                                                            .spawn(async move { cancel_swap_offer(&nonce, &root).await })
+                                                            .spawn(async move { cancel_own_swap_offer(&svc_run, &nonce).await })
                                                             .await
                                                             .unwrap_or_else(|e| Err(e.to_string()));
                                                         match res {
@@ -1514,6 +1546,43 @@ pub struct SwapDetailView {
 }
 
 impl SwapDetailView {
+    pub fn from_swap_view(v: &SwapView) -> Self {
+        let mut steps: Vec<(String, String, String, Option<String>)> = v
+            .legs
+            .iter()
+            .map(|l| (l.role.into(), l.label.into(), "done".into(), Some(l.txid.clone())))
+            .collect();
+        if let Some((coin, have, need)) = v.confirming {
+            steps.push((
+                "confirming".into(),
+                format!("Confirming {} lock ({have}/{need})", coin.code()),
+                "active".into(),
+                None,
+            ));
+        }
+        if steps.is_empty() {
+            steps.push((
+                "status".into(),
+                v.status.clone(),
+                if v.tone == "done" { "done" } else if v.tone == "stopped" { "failed" } else { "active" }.into(),
+                None,
+            ));
+        }
+        Self {
+            id: v.id.clone(),
+            title: v.title.clone(),
+            route: v.route.into(),
+            tone: v.tone.into(),
+            status: v.status.clone(),
+            created_label: format!("Swap #{}", &v.id[..v.id.len().min(16)]),
+            from_asset: v.from.as_str().into(),
+            to_asset: v.to.as_str().into(),
+            pay_amount: units_to_decimal(v.from, v.pay),
+            receive_amount: units_to_decimal(v.to, v.receive),
+            steps,
+        }
+    }
+
     pub fn from_record(rec: &SwapRecord) -> Self {
         let from_c = parse_swap_asset(&rec.from).unwrap_or(MarketCoin::Bsv);
         let to_c = parse_swap_asset(&rec.to).unwrap_or(MarketCoin::Ltc);

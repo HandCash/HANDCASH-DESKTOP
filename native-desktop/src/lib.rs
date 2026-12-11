@@ -4,6 +4,8 @@
 //! Shared by `handcash-shell` (Win/Linux), `handcash-sidecar` (macOS), and future Mobile adapters.
 
 pub mod brc100_server;
+pub mod brc185;
+pub mod brc263;
 pub mod brc39_archive;
 pub mod bridge_protocol;
 

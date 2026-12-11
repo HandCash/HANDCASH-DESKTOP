@@ -14,6 +14,7 @@ import {
   listPendingConfirmation,
   listTxRecords,
   markTxFailed,
+  markTxInvalidatedByTxid,
   transitionTx,
 } from "./txStore";
 import {
@@ -92,11 +93,12 @@ export async function reconcileDualLayerState(): Promise<TxReconcileResult> {
               })
             : false;
         if (missingTxMayReject(rec.updatedAt, conflictProven)) {
-          markTxFailed(
-            rec.id,
-            "ARC_REJECTED",
-            "A transaction input was spent by a conflicting transaction"
-          );
+          markTxInvalidatedByTxid({
+            txid: rec.txid,
+            cause: "input-spent-elsewhere",
+            detail: "A transaction input was spent by a conflicting transaction",
+            diagnostic: "ARC_DOUBLE_SPEND",
+          });
           result.rolledBack += rollbackLocks(rec.id);
           result.failed += 1;
         }

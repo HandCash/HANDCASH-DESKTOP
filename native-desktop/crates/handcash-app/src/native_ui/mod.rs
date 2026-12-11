@@ -12,22 +12,47 @@
 pub mod auth;
 pub mod bootstrap;
 pub mod dashboard;
+pub mod panels;
+pub mod permissions;
 
+use crate::brc100_native::{
+    current_pending_permission, resolve_pending_permission, set_pending_grant_duration,
+    subscribe_permissions, PendingPermissionModal,
+};
 use crate::css_scope::{PLATFORM, ROOT_CLASSES, SCOPED_SHEETS};
+use crate::legacy_import::{
+    parse_import_secret, remove_source_for_account, save_source_for_account, AccountScope,
+};
 use crate::machines::{
-    session_to_wallet_profile, AuthFormMode, DisplayCurrency, FiatCode, NavChild, NavSection,
-    ToastNotice,
+    session_to_wallet_profile, AuthFormMode, DisplayCurrency, FiatCode, MarketCoin, NavChild,
+    NavSection, ToastNotice,
 };
 use crate::native_ui::auth::{project_auth, AuthFormState};
 use crate::native_ui::bootstrap::{
     project_bootstrap, BootstrapEvent, BootstrapMachine, BootstrapState,
 };
 use crate::native_ui::dashboard::{project_dashboard, DashboardViewModel, SendDraft};
+use crate::native_ui::panels::{
+    CollectablesState, DevicesState, LegacyImportState, MessagesState, MessagesTab,
+    SettingsSubState, SwapDraft,
+};
+use crate::native_ui::permissions::{project_permission_modal, PermissionDraft};
+use crate::scan_login::{spawn_scan_login_relay, ScanLoginPhase};
 use crate::startup::StartupPhase;
-use crate::state::{AppServices, FxRates, SessionSummary, WalletSnapshot};
+use crate::state::{AppServices, FxRates, LabFeature, SessionSummary, WalletSnapshot};
+use crate::swap_service::{
+    browse_swap_offer_book, decimal_to_units, draft_offer_at_market, execute_exolix_swap,
+    fetch_exolix_quote, fill_offer, parse_swap_asset, route_swap, units_to_decimal, ExolixRefusal,
+    RankedSwapRoute, SignedSwapOffer,
+};
+use crate::swap_settle::{
+    cancel_own_swap_offer, own_taken_of, publish_own_swap_offer, serve_swap_settle,
+    take_swap_offer,
+};
 use crate::theme::{
     cached_theme_override_css, read_resolved_theme, AppearancePreference, HANDCASH_AEON_CSS,
 };
+use crate::ui::import::{ImportSourceKind, SecretFields};
 use aeon_native::{
     AeonTreeApp, EventResponse, ImageAttr, ImagePixels, Key, NativeEvent, NodeId, TreeAppContext,
     TreeBuilder,
@@ -79,12 +104,31 @@ pub enum InputField {
     AuthMnemonic,
     SendRecipient,
     SendAmount,
+    PermAutoPayMaxUsd,
+    PermAutoPayHours,
+    CollectSearch,
+    CollectSendRecipient,
+    CollectBurnConfirm,
+    BntRecipient,
+    BntAmount,
+    SwapAmount,
+    ChatDraft,
+    ImportPrimary,
+    ImportSecondary,
+    ImportLabel,
+    DevicePairJson,
+    BackupRevealPassword,
+    HistoryBackupUrl,
+    RecoverTxId,
+    WipeConfirm,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TreeAction {
     RetryBootstrap,
     SetAuthMode(AuthFormMode),
+    StartScanLogin,
+    CancelScanLogin,
     SubmitUnlock,
     SubmitCreate,
     SubmitRestore,
@@ -93,8 +137,61 @@ pub enum TreeAction {
     CloseChild,
     ToggleCurrency,
     CycleAppearance,
+    CycleFiatCode,
+    ToggleSfx,
     ReviewSend,
     LockWallet,
+    // BRC-100 permission modals
+    SetPermissionDuration(u64, String),
+    TogglePermissionAutoPay,
+    ResolvePermission(u64, bool),
+    // Collectables multi-select / send / burn + BNT
+    ToggleCollectSelectMode,
+    ToggleCollectItem(String),
+    ClearCollectSelection,
+    OpenSendSelectedCollectables,
+    OpenBurnSelectedCollectables,
+    ReviewSendCollectables(Vec<String>),
+    ConfirmBurnCollectables(Vec<String>),
+    OpenBntComposer(String),
+    CloseBntComposer,
+    ReviewBntSend,
+    // Swaps
+    SetSwapFrom(MarketCoin),
+    SetSwapTo(MarketCoin),
+    FlipSwapPair,
+    GetSwapQuote,
+    PickSwapRoute(usize),
+    ReviewSwap,
+    BackFromSwapReview,
+    ConfirmSwap,
+    ToggleOfferParts,
+    PublishSwapOffer,
+    LoadSwapOffers,
+    ReviewPeerOffer(String),
+    CancelPeerOfferReview,
+    ConfirmTakePeerOffer(String),
+    CancelOwnSwapOffer(String),
+    RefreshSwapStatus,
+    // P2P Messages
+    SelectChatPeer(String),
+    SetMessagesTab(MessagesTab),
+    SendChatMessage(String),
+    // Legacy Import
+    SetImportKind(ImportSourceKind),
+    SubmitLegacyImport,
+    RemoveLegacySource(String),
+    // Devices
+    LinkPeerDevice,
+    RemovePeerDevice(String),
+    // Settings subpages
+    ToggleRevealSecret,
+    SaveHistoryBackupUrl,
+    SetHistoryBackupFileOnly,
+    SetHistoryBackupCloudDefault,
+    CheckRecoverTx,
+    ToggleLab(LabFeature),
+    CheckWipeReadiness,
 }
 
 #[derive(Default)]
@@ -122,6 +219,47 @@ impl ActionRegistry {
     pub fn on_submit(&mut self, node: NodeId, action: TreeAction) {
         self.submits.insert(node, action);
     }
+}
+
+/// Pure `AeonTree` projection of Aeon `TextOverflow` (`mode="carousel"`),
+/// matching `[data-aeon-scope='text-overflow']` and `aeon-text-overflow-carousel` in `handcash.css`.
+/// Static (`fit`) when `text` fits within `max_fit_chars`; emits `carousel` with a duplicated
+/// `aria-hidden` track item when overflowing (never truncates with ellipsis).
+pub fn project_text_overflow(
+    builder: &mut TreeBuilder<'_>,
+    parent: NodeId,
+    class: &str,
+    text: &str,
+    max_fit_chars: usize,
+) -> NodeId {
+    let overflows = text.chars().count() > max_fit_chars;
+    let state = if overflows { "carousel" } else { "fit" };
+    let mut root = builder
+        .span(parent)
+        .scope("text-overflow")
+        .attr("data-aeon-mode", "carousel")
+        .state(state)
+        .inline_style("display:inline-flex;align-items:center;min-width:0;max-width:100%;overflow:hidden;");
+    if !class.is_empty() {
+        root = root.class(class);
+    }
+    root.children(|b, scope_id| {
+        b.span(scope_id)
+            .attr("data-aeon-part", "viewport")
+            .inline_style("display:block;min-width:0;width:100%;max-width:100%;overflow:hidden;")
+            .children(|b, vp| {
+                b.span(vp)
+                    .attr("data-aeon-part", "track")
+                    .inline_style("display:inline-flex;align-items:center;gap:24px;width:max-content;white-space:nowrap;")
+                    .children(|b, track| {
+                        b.span(track)
+                            .attr("data-aeon-part", "item")
+                            .inline_style("display:inline-block;flex-shrink:0;white-space:nowrap;")
+                            .text(text);
+                    });
+            });
+    })
+    .finish()
 }
 
 fn brand_logo_image() -> Option<ImageAttr> {
@@ -157,8 +295,46 @@ pub struct HandCashTreeApp {
     fiat_code: FiatCode,
     appearance: AppearancePreference,
     send_draft: SendDraft,
+    swap: SwapDraft,
+    collectables: CollectablesState,
+    messages: MessagesState,
+    legacy_import: LegacyImportState,
+    devices: DevicesState,
+    settings_sub: SettingsSubState,
+    permission_draft: PermissionDraft,
+    pending_permission: Option<PendingPermissionModal>,
     toast: Option<ToastNotice>,
     actions: ActionRegistry,
+    wake_handle: Option<aeon_native::AeonWakeHandle>,
+    patch_wake_spawned: bool,
+    scan_phase: ScanLoginPhase,
+    swap_async_tx: std::sync::mpsc::Sender<SwapAsyncEvent>,
+    swap_async_rx: std::sync::mpsc::Receiver<SwapAsyncEvent>,
+}
+
+enum SwapAsyncEvent {
+    QuoteLoaded {
+        ranked: Vec<RankedSwapRoute>,
+        refusal_detail: Option<String>,
+        offer_draft: Option<handcash_machines::swap::SwapOfferDraft>,
+    },
+    ExecuteDone {
+        swap_id: String,
+        via: String,
+    },
+    ExecuteFailed(String),
+    OfferPublished(String),
+    OfferPublishFailed(String),
+    OffersLoaded {
+        offers: Vec<SignedSwapOffer>,
+        filled: HashMap<String, u128>,
+    },
+    OffersLoadFailed(String),
+    OfferTaken(String),
+    OfferTakeFailed(String),
+    OfferCancelled(String),
+    OfferCancelFailed(String),
+    SwapsRefreshed,
 }
 
 impl HandCashTreeApp {
@@ -179,9 +355,31 @@ impl HandCashTreeApp {
             fiat_code: FiatCode::Usd,
             appearance: AppearancePreference::System,
             send_draft: SendDraft::default(),
+            swap: SwapDraft::default(),
+            collectables: CollectablesState::default(),
+            messages: MessagesState::default(),
+            legacy_import: LegacyImportState::default(),
+            devices: DevicesState::default(),
+            settings_sub: SettingsSubState::default(),
+            permission_draft: PermissionDraft::default(),
+            pending_permission: current_pending_permission(),
             toast: None,
             actions: ActionRegistry::default(),
+            wake_handle: None,
+            patch_wake_spawned: false,
+            scan_phase: ScanLoginPhase::Idle,
+            swap_async_tx: {
+                let (tx, _rx) = std::sync::mpsc::channel();
+                tx
+            },
+            swap_async_rx: {
+                let (_tx, rx) = std::sync::mpsc::channel();
+                rx
+            },
         };
+        let (swap_tx, swap_rx) = std::sync::mpsc::channel();
+        app.swap_async_tx = swap_tx;
+        app.swap_async_rx = swap_rx;
         app.sync_from_startup_rx();
         app
     }
@@ -244,6 +442,23 @@ impl HandCashTreeApp {
         self.fiat_code = fiat_code;
         self.appearance = appearance;
         self.services = Some(services);
+        self.ensure_patch_watcher();
+    }
+
+    fn ensure_patch_watcher(&mut self) {
+        if self.patch_wake_spawned {
+            return;
+        }
+        let (Some(svc), Some(wake)) = (self.services.as_ref(), self.wake_handle.clone()) else {
+            return;
+        };
+        self.patch_wake_spawned = true;
+        let mut rx = svc.subscribe_patches();
+        svc.engine.runtime_handle().spawn(async move {
+            while rx.changed().await.is_ok() {
+                wake.wake();
+            }
+        });
     }
 
     fn sync_from_startup_rx(&mut self) -> bool {
@@ -270,10 +485,471 @@ impl HandCashTreeApp {
         }
     }
 
+    fn start_scan_login(&mut self) -> bool {
+        let Some(ref svc) = self.services else {
+            return false;
+        };
+        let lease = svc.brc100.acquire_device_peer_lease();
+        let urls = lease.lan_urls();
+        let (session_id, _payload, _qr) = svc.scan_login.start_session_with_lease(
+            urls,
+            "HandCash Desktop".to_string(),
+            Some(lease),
+        );
+        spawn_scan_login_relay(Arc::clone(svc), session_id);
+        if let Some(wake) = self.wake_handle.clone() {
+            let mut rx = svc.scan_login.subscribe();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    while rx.changed().await.is_ok() {
+                        wake.wake();
+                        if matches!(*rx.borrow(), ScanLoginPhase::Idle | ScanLoginPhase::Installed { .. } | ScanLoginPhase::Ended { .. }) {
+                            break;
+                        }
+                    }
+                });
+            } else {
+                let _ = std::thread::Builder::new()
+                    .name("scan-login-wake".into())
+                    .spawn(move || {
+                        if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                            rt.block_on(async move {
+                                while rx.changed().await.is_ok() {
+                                    wake.wake();
+                                    if matches!(*rx.borrow(), ScanLoginPhase::Idle | ScanLoginPhase::Installed { .. } | ScanLoginPhase::Ended { .. }) {
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                    });
+            }
+        }
+        self.auth_form.mode = AuthFormMode::Signin;
+        self.auth_form.error = None;
+        self.scan_phase = svc.scan_login.current_phase();
+        true
+    }
+
+    fn cancel_scan_login(&mut self) -> bool {
+        let has_vault = self
+            .services
+            .as_ref()
+            .is_some_and(|s| s.load_vault_record().is_some());
+        if let Some(ref svc) = self.services {
+            svc.scan_login.end_session();
+        }
+        self.scan_phase = ScanLoginPhase::Idle;
+        self.auth_form.mode = if has_vault {
+            AuthFormMode::Unlock
+        } else {
+            AuthFormMode::Entry
+        };
+        self.auth_form.error = None;
+        true
+    }
+
+    fn sync_scan_login_phase(&mut self) -> bool {
+        let Some(svc) = self.services.clone() else {
+            return false;
+        };
+        let next = svc.scan_login.current_phase();
+        if let ScanLoginPhase::Installed { summary, .. } = next {
+            self.snap = svc.read_snapshot();
+            self.app_machine
+                .send(handcash_machines::app::AppEvent::Unlocked {
+                    profile: session_to_wallet_profile(&summary),
+                    balance_sats: self.snap.balance.displayed_sats,
+                });
+            self.session = Some(summary);
+            self.auth_form.error = None;
+            svc.scan_login.end_session();
+            self.scan_phase = ScanLoginPhase::Idle;
+            return true;
+        }
+        if next != self.scan_phase {
+            self.scan_phase = next;
+            return true;
+        }
+        false
+    }
+
+    fn drain_swap_async_events(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(ev) = self.swap_async_rx.try_recv() {
+            changed = true;
+            match ev {
+                SwapAsyncEvent::QuoteLoaded {
+                    ranked,
+                    refusal_detail,
+                    offer_draft,
+                } => {
+                    self.swap.quoting = false;
+                    self.swap.picked = 0;
+                    self.swap.ranked_routes = ranked;
+                    self.swap.no_route_draft = offer_draft;
+                    if self.swap.ranked_routes.is_empty() {
+                        self.swap.status = refusal_detail
+                            .or_else(|| Some("No route available for this pair and amount.".into()));
+                    } else {
+                        self.swap.status = None;
+                    }
+                }
+                SwapAsyncEvent::ExecuteDone { swap_id, via } => {
+                    self.swap.executing = false;
+                    self.swap.reviewing = false;
+                    self.swap.ranked_routes.clear();
+                    self.swap.status = Some(format!("Swap started via {via} ({swap_id})."));
+                    self.toast = Some(ToastNotice {
+                        title: "Swap started".into(),
+                        body: Some(format!("Tracking via {via}.")),
+                        tone: "success".into(),
+                    });
+                    self.nav_child = Some(NavChild::SwapDetail(swap_id));
+                }
+                SwapAsyncEvent::ExecuteFailed(msg) => {
+                    self.swap.executing = false;
+                    self.swap.status = Some(msg);
+                }
+                SwapAsyncEvent::OfferPublished(nonce) => {
+                    self.swap.publishing_offer = false;
+                    self.swap.no_route_draft = None;
+                    self.swap.status = Some(format!("Offer published ({}…). Listed for 24h.", &nonce[..nonce.len().min(10)]));
+                    self.toast = Some(ToastNotice {
+                        title: "Offer published".into(),
+                        body: Some("Listed for 24 hours.".into()),
+                        tone: "success".into(),
+                    });
+                }
+                SwapAsyncEvent::OfferPublishFailed(msg) => {
+                    self.swap.publishing_offer = false;
+                    self.swap.status = Some(msg);
+                }
+                SwapAsyncEvent::OffersLoaded { offers, filled } => {
+                    self.swap.offers_loading = false;
+                    self.swap.offers_error = None;
+                    self.swap.live_offers = offers;
+                    self.swap.offers_filled = filled;
+                }
+                SwapAsyncEvent::OffersLoadFailed(err) => {
+                    self.swap.offers_loading = false;
+                    self.swap.offers_error = Some(err);
+                }
+                SwapAsyncEvent::OfferTaken(swap_id) => {
+                    self.swap.taking_offer = false;
+                    self.swap.reviewing_offer_nonce = None;
+                    self.swap.status = Some(format!("Direct HTLC swap started ({swap_id})."));
+                    self.nav_child = Some(NavChild::SwapDetail(swap_id));
+                }
+                SwapAsyncEvent::OfferTakeFailed(err) => {
+                    self.swap.taking_offer = false;
+                    self.swap.status = Some(err);
+                }
+                SwapAsyncEvent::OfferCancelled(nonce) => {
+                    self.swap.cancelling_offer = false;
+                    self.swap.live_offers.retain(|o| o.offer.nonce != nonce);
+                    self.swap.status = Some("Offer cancelled.".into());
+                }
+                SwapAsyncEvent::OfferCancelFailed(err) => {
+                    self.swap.cancelling_offer = false;
+                    self.swap.status = Some(err);
+                }
+                SwapAsyncEvent::SwapsRefreshed => {
+                    self.swap.status = Some("Swap statuses refreshed.".into());
+                }
+            }
+        }
+        changed
+    }
+
+    fn spawn_swap_quote(&mut self) {
+        let Some(svc) = self.services.clone() else {
+            return;
+        };
+        let from = self.swap.from;
+        let to = self.swap.to;
+        let Some(pay_units) = decimal_to_units(from, self.swap.amount.trim()).filter(|&u| u > 0) else {
+            self.swap.status = Some("Enter a valid positive swap amount.".into());
+            return;
+        };
+        self.swap.quoting = true;
+        self.swap.reviewing = false;
+        self.swap.ranked_routes.clear();
+        self.swap.no_route_draft = None;
+        self.swap.status = Some("Finding best price…".into());
+        let tx = self.swap_async_tx.clone();
+        let wake = self.wake_handle.clone();
+        let fx = self.fx.clone();
+        let held = if from == MarketCoin::Bsv {
+            Some(self.snap.balance.spendable_sats as u128)
+        } else {
+            self.snap.held_coins.units(from).map(u128::from)
+        };
+        let self_ik = svc
+            .current_session_summary()
+            .map(|s| s.identity_key.to_ascii_lowercase());
+        let own_takes = own_taken_of(&svc);
+        svc.engine.runtime_handle().spawn(async move {
+            let now = crate::state::now_ms();
+            let (book_res, exo_res) = tokio::join!(
+                browse_swap_offer_book(Some(to), Some(from), now),
+                fetch_exolix_quote(from, to, pay_units, now)
+            );
+            let mut book = book_res.unwrap_or_default();
+            for (nonce, taken) in own_takes {
+                let entry = book.filled.entry(nonce).or_insert(0);
+                if taken > *entry {
+                    *entry = taken;
+                }
+            }
+            let (exo_quote, exo_refusal) = match exo_res {
+                Ok(q) => (Some(q), None),
+                Err(r) => (None, Some(r)),
+            };
+            let ranked = route_swap(
+                from,
+                to,
+                pay_units,
+                &book.offers,
+                exo_quote.as_ref(),
+                now,
+                self_ik.as_deref(),
+                &book.filled,
+            );
+            let refusal_detail = if ranked.is_empty() {
+                match exo_refusal {
+                    Some(ExolixRefusal::BelowMin { min }) => Some(format!(
+                        "Minimum for instant swap is {} {}.",
+                        units_to_decimal(from, min),
+                        from.code()
+                    )),
+                    Some(ExolixRefusal::AboveMax { max }) => Some(format!(
+                        "Maximum for instant swap is {} {}.",
+                        units_to_decimal(from, max),
+                        from.code()
+                    )),
+                    Some(ExolixRefusal::Unavailable { detail }) => Some(detail),
+                    None => Some("No route available for this pair and amount.".into()),
+                }
+            } else {
+                None
+            };
+            let offer_draft = if ranked.is_empty() {
+                draft_offer_at_market(
+                    from,
+                    to,
+                    pay_units,
+                    held,
+                    false,
+                    fx.coin_price_usd(from),
+                    fx.coin_price_usd(to),
+                )
+                .ok()
+            } else {
+                None
+            };
+            let _ = tx.send(SwapAsyncEvent::QuoteLoaded {
+                ranked,
+                refusal_detail,
+                offer_draft,
+            });
+            if let Some(w) = wake {
+                w.wake();
+            }
+        });
+    }
+
+    fn spawn_confirm_swap(&mut self) {
+        let Some(svc) = self.services.clone() else {
+            return;
+        };
+        let Some(route) = self.swap.ranked_routes.get(self.swap.picked).cloned() else {
+            self.swap.status = Some("No swap route selected.".into());
+            return;
+        };
+        let from = self.swap.from;
+        let to = self.swap.to;
+        self.swap.executing = true;
+        self.swap.status = Some("Executing swap…".into());
+        let tx = self.swap_async_tx.clone();
+        let wake = self.wake_handle.clone();
+        let svc_run = Arc::clone(&svc);
+        svc.engine.runtime_handle().spawn(async move {
+            let ev = match route {
+                RankedSwapRoute::Exolix { pay, receive, .. } => {
+                    match execute_exolix_swap(&svc_run, from, to, pay, receive).await {
+                        Ok(rec) => SwapAsyncEvent::ExecuteDone {
+                            swap_id: format!("exolix:{}", rec.id),
+                            via: "Exolix".into(),
+                        },
+                        Err(e) => SwapAsyncEvent::ExecuteFailed(e),
+                    }
+                }
+                RankedSwapRoute::Direct { offer, lock, .. } => {
+                    match take_swap_offer(&svc_run, offer, lock, None).await {
+                        Ok(rec) => SwapAsyncEvent::ExecuteDone {
+                            swap_id: format!("direct:{}", rec.terms.swap_id),
+                            via: "Wallet to wallet HTLC".into(),
+                        },
+                        Err(e) => SwapAsyncEvent::ExecuteFailed(e),
+                    }
+                }
+            };
+            let _ = tx.send(ev);
+            if let Some(w) = wake {
+                w.wake();
+            }
+        });
+    }
+
+    fn spawn_publish_swap_offer(&mut self) {
+        let Some(svc) = self.services.clone() else {
+            return;
+        };
+        let Some(draft) = self.swap.no_route_draft.clone() else {
+            return;
+        };
+        self.swap.publishing_offer = true;
+        self.swap.status = Some("Publishing standing offer…".into());
+        let tx = self.swap_async_tx.clone();
+        let wake = self.wake_handle.clone();
+        let svc_run = Arc::clone(&svc);
+        svc.engine.runtime_handle().spawn(async move {
+            let ev = match publish_own_swap_offer(&svc_run, &draft).await {
+                Ok(signed) => SwapAsyncEvent::OfferPublished(signed.offer.nonce),
+                Err(e) => SwapAsyncEvent::OfferPublishFailed(e),
+            };
+            let _ = tx.send(ev);
+            if let Some(w) = wake {
+                w.wake();
+            }
+        });
+    }
+
+    fn spawn_load_swap_offers(&mut self) {
+        let Some(svc) = self.services.clone() else {
+            return;
+        };
+        self.swap.offers_loading = true;
+        self.swap.offers_error = None;
+        let tx = self.swap_async_tx.clone();
+        let wake = self.wake_handle.clone();
+        let own_takes = own_taken_of(&svc);
+        svc.engine.runtime_handle().spawn(async move {
+            let now = crate::state::now_ms();
+            let ev = match browse_swap_offer_book(None, None, now).await {
+                Ok(mut page) => {
+                    for (nonce, taken) in own_takes {
+                        let entry = page.filled.entry(nonce).or_insert(0);
+                        if taken > *entry {
+                            *entry = taken;
+                        }
+                    }
+                    SwapAsyncEvent::OffersLoaded {
+                        offers: page.offers,
+                        filled: page.filled,
+                    }
+                }
+                Err(e) => SwapAsyncEvent::OffersLoadFailed(e),
+            };
+            let _ = tx.send(ev);
+            if let Some(w) = wake {
+                w.wake();
+            }
+        });
+    }
+
+    fn spawn_take_peer_offer(&mut self, nonce: String) {
+        let Some(svc) = self.services.clone() else {
+            return;
+        };
+        let Some(offer) = self
+            .swap
+            .live_offers
+            .iter()
+            .find(|o| o.offer.nonce == nonce)
+            .cloned()
+        else {
+            self.swap.status = Some("Offer no longer available.".into());
+            return;
+        };
+        let filled = self.swap.offers_filled.get(&nonce).copied().unwrap_or(0);
+        let max_g = offer.offer.max_get.parse::<u128>().unwrap_or(0);
+        let pay = max_g.saturating_sub(filled);
+        if fill_offer(&offer.offer, pay, filled).is_none() {
+            self.swap.status = Some("Offer is already filled.".into());
+            return;
+        }
+        let _ = parse_swap_asset(&offer.offer.get);
+        self.swap.taking_offer = true;
+        self.swap.status = Some("Taking direct offer…".into());
+        let tx = self.swap_async_tx.clone();
+        let wake = self.wake_handle.clone();
+        let svc_run = Arc::clone(&svc);
+        svc.engine.runtime_handle().spawn(async move {
+            let ev = match take_swap_offer(&svc_run, offer, pay, None).await {
+                Ok(rec) => SwapAsyncEvent::OfferTaken(format!("direct:{}", rec.terms.swap_id)),
+                Err(e) => SwapAsyncEvent::OfferTakeFailed(e),
+            };
+            let _ = tx.send(ev);
+            if let Some(w) = wake {
+                w.wake();
+            }
+        });
+    }
+
+    fn spawn_cancel_own_offer(&mut self, nonce: String) {
+        let Some(svc) = self.services.clone() else {
+            return;
+        };
+        self.swap.cancelling_offer = true;
+        self.swap.status = Some("Cancelling offer…".into());
+        let tx = self.swap_async_tx.clone();
+        let wake = self.wake_handle.clone();
+        let svc_run = Arc::clone(&svc);
+        svc.engine.runtime_handle().spawn(async move {
+            let ev = match cancel_own_swap_offer(&svc_run, &nonce).await {
+                Ok(()) => SwapAsyncEvent::OfferCancelled(nonce),
+                Err(e) => SwapAsyncEvent::OfferCancelFailed(e),
+            };
+            let _ = tx.send(ev);
+            if let Some(w) = wake {
+                w.wake();
+            }
+        });
+    }
+
+    fn spawn_refresh_swap_status(&mut self) {
+        let Some(svc) = self.services.clone() else {
+            return;
+        };
+        let tx = self.swap_async_tx.clone();
+        let wake = self.wake_handle.clone();
+        let svc_run = Arc::clone(&svc);
+        svc.engine.runtime_handle().spawn(async move {
+            serve_swap_settle(&svc_run, true).await;
+            let _ = tx.send(SwapAsyncEvent::SwapsRefreshed);
+            if let Some(w) = wake {
+                w.wake();
+            }
+        });
+    }
+
     fn apply_action(&mut self, action: TreeAction) -> bool {
         match action {
             TreeAction::RetryBootstrap => self.bootstrap.send(BootstrapEvent::Retry),
+            TreeAction::StartScanLogin => self.start_scan_login(),
+            TreeAction::CancelScanLogin => self.cancel_scan_login(),
             TreeAction::SetAuthMode(mode) => {
+                if mode == AuthFormMode::Signin {
+                    return self.start_scan_login();
+                }
+                if self.auth_form.mode == AuthFormMode::Signin {
+                    if let Some(ref svc) = self.services {
+                        svc.scan_login.end_session();
+                    }
+                    self.scan_phase = ScanLoginPhase::Idle;
+                }
                 if self.auth_form.mode != mode || self.auth_form.error.is_some() {
                     self.auth_form.mode = mode;
                     self.auth_form.error = None;
@@ -286,7 +962,16 @@ impl HandCashTreeApp {
                 let Some(ref svc) = self.services else {
                     return false;
                 };
-                match svc.unlock_with_password(&self.auth_form.password) {
+                let unlock_res = if self.auth_form.password.is_empty() && svc.is_no_device_lock() {
+                    svc.try_auto_unlock().unwrap_or_else(|| {
+                        Err("This wallet has no unlock factor on this device. Restore from a backup.".into())
+                    })
+                } else if self.auth_form.password.is_empty() && !svc.has_memorable_password() {
+                    Err("This wallet has no unlock factor on this device. Restore from a backup.".into())
+                } else {
+                    svc.unlock_with_password(&self.auth_form.password)
+                };
+                match unlock_res {
                     Ok(summary) => {
                         self.auth_form.password.clear();
                         self.auth_form.error = None;
@@ -371,6 +1056,7 @@ impl HandCashTreeApp {
             }
             TreeAction::SelectSection(sec) => {
                 if self.nav_section != sec || self.nav_child.is_some() {
+                    self.settings_sub.clear_reveal();
                     self.nav_section = sec;
                     self.nav_child = None;
                     true
@@ -379,11 +1065,17 @@ impl HandCashTreeApp {
                 }
             }
             TreeAction::OpenChild(child) => {
+                self.settings_sub.clear_reveal();
+                let load_offers = matches!(child, NavChild::SwapOffers);
                 self.nav_child = Some(child);
+                if load_offers {
+                    self.spawn_load_swap_offers();
+                }
                 true
             }
             TreeAction::CloseChild => {
                 if self.nav_child.is_some() {
+                    self.settings_sub.clear_reveal();
                     self.nav_child = None;
                     true
                 } else {
@@ -424,11 +1116,441 @@ impl HandCashTreeApp {
                 if let Some(ref svc) = self.services {
                     svc.lock();
                 }
+                self.settings_sub.clear_reveal();
                 self.session = None;
                 self.nav_child = None;
                 self.auth_form = AuthFormState::new(true);
                 self.app_machine
                     .send(handcash_machines::app::AppEvent::Lock);
+                true
+            }
+            TreeAction::CycleFiatCode => {
+                let idx = FiatCode::ALL
+                    .iter()
+                    .position(|c| *c == self.fiat_code)
+                    .unwrap_or(0);
+                self.fiat_code = FiatCode::ALL[(idx + 1) % FiatCode::ALL.len()];
+                if let Some(ref svc) = self.services {
+                    svc.save_fiat_currency(self.fiat_code);
+                }
+                true
+            }
+            TreeAction::ToggleSfx => {
+                if let Some(ref svc) = self.services {
+                    let cur = svc.sfx_enabled();
+                    svc.set_sfx_enabled(!cur);
+                    return true;
+                }
+                false
+            }
+            TreeAction::SetPermissionDuration(id, dur) => {
+                set_pending_grant_duration(id, dur);
+                self.pending_permission = current_pending_permission();
+                true
+            }
+            TreeAction::TogglePermissionAutoPay => {
+                self.permission_draft.auto_pay_enabled = !self.permission_draft.auto_pay_enabled;
+                true
+            }
+            TreeAction::ResolvePermission(id, approved) => {
+                let modal = self.pending_permission.clone().or_else(current_pending_permission);
+                let ok = resolve_pending_permission(id, approved);
+                if ok && approved {
+                    if let (Some(ref svc), Some(PendingPermissionModal::Action(view))) =
+                        (&self.services, modal.as_ref())
+                    {
+                        if let Some((max_usd, hrs)) = self.permission_draft.parsed_auto_pay() {
+                            let _ = svc.set_auto_pay_settings(&view.origin, true, max_usd, hrs);
+                        }
+                    }
+                    self.toast = Some(ToastNotice {
+                        title: "Approved".into(),
+                        body: None,
+                        tone: "success",
+                    });
+                }
+                self.pending_permission = current_pending_permission();
+                true
+            }
+            TreeAction::ToggleCollectSelectMode => {
+                self.collectables.select_mode = !self.collectables.select_mode;
+                if !self.collectables.select_mode {
+                    self.collectables.selected.clear();
+                }
+                true
+            }
+            TreeAction::ToggleCollectItem(op) => {
+                if !self.collectables.selected.remove(&op) {
+                    self.collectables.selected.insert(op);
+                }
+                true
+            }
+            TreeAction::ClearCollectSelection => {
+                self.collectables.selected.clear();
+                true
+            }
+            TreeAction::OpenSendSelectedCollectables => {
+                let ops: Vec<String> = self.collectables.selected.iter().cloned().collect();
+                if ops.is_empty() {
+                    return false;
+                }
+                self.collectables.send_status = None;
+                self.nav_child = Some(NavChild::SendCollectables(ops));
+                true
+            }
+            TreeAction::OpenBurnSelectedCollectables => {
+                let ops: Vec<String> = self.collectables.selected.iter().cloned().collect();
+                if ops.is_empty() {
+                    return false;
+                }
+                self.collectables.burn_confirm.clear();
+                self.collectables.burn_status = None;
+                self.nav_child = Some(NavChild::BurnCollectables(ops));
+                true
+            }
+            TreeAction::ReviewSendCollectables(ops) => {
+                let rec = self.collectables.send_recipient.trim();
+                self.collectables.send_status = if rec.is_empty() {
+                    Some("Enter a recipient first.".to_string())
+                } else if ops.is_empty() {
+                    Some("No items selected.".to_string())
+                } else {
+                    Some(format!(
+                        "Ready to send {} item(s) to {rec} (signing remains gated).",
+                        ops.len()
+                    ))
+                };
+                true
+            }
+            TreeAction::ConfirmBurnCollectables(ops) => {
+                if self.collectables.burn_confirm.trim() != "BURN" {
+                    self.collectables.burn_status =
+                        Some("Type BURN in uppercase to confirm.".to_string());
+                } else {
+                    self.collectables.burn_status = Some(format!(
+                        "Burn of {} item(s) verified (signing remains gated).",
+                        ops.len()
+                    ));
+                }
+                true
+            }
+            TreeAction::OpenBntComposer(asset_id) => {
+                self.collectables.bnt_composing_id = Some(asset_id);
+                self.collectables.bnt_status = None;
+                true
+            }
+            TreeAction::CloseBntComposer => {
+                self.collectables.bnt_composing_id = None;
+                self.collectables.bnt_status = None;
+                true
+            }
+            TreeAction::ReviewBntSend => {
+                let rec = self.collectables.bnt_recipient.trim();
+                self.collectables.bnt_status = if rec.is_empty() {
+                    Some("Enter a BNT recipient first.".to_string())
+                } else {
+                    Some(format!(
+                        "BNT transfer to {rec} validated (signing remains gated)."
+                    ))
+                };
+                true
+            }
+            TreeAction::SetSwapFrom(coin) => {
+                self.swap.from = coin;
+                if self.swap.to == coin {
+                    self.swap.to = MarketCoin::ALL
+                        .iter()
+                        .copied()
+                        .find(|c| *c != coin)
+                        .unwrap_or(MarketCoin::Ltc);
+                }
+                self.swap.clear_quote();
+                true
+            }
+            TreeAction::SetSwapTo(coin) => {
+                if coin != self.swap.from {
+                    self.swap.to = coin;
+                    self.swap.clear_quote();
+                    return true;
+                }
+                false
+            }
+            TreeAction::FlipSwapPair => {
+                std::mem::swap(&mut self.swap.from, &mut self.swap.to);
+                self.swap.clear_quote();
+                true
+            }
+            TreeAction::GetSwapQuote => {
+                self.spawn_swap_quote();
+                true
+            }
+            TreeAction::PickSwapRoute(idx) => {
+                if idx < self.swap.ranked_routes.len() {
+                    self.swap.picked = idx;
+                    return true;
+                }
+                false
+            }
+            TreeAction::ReviewSwap => {
+                if self.swap.ranked_routes.get(self.swap.picked).is_some() {
+                    self.swap.reviewing = true;
+                    self.swap.status = None;
+                } else {
+                    self.spawn_swap_quote();
+                }
+                true
+            }
+            TreeAction::BackFromSwapReview => {
+                self.swap.reviewing = false;
+                self.swap.status = None;
+                true
+            }
+            TreeAction::ConfirmSwap => {
+                self.spawn_confirm_swap();
+                true
+            }
+            TreeAction::ToggleOfferParts => {
+                if let Some(ref mut od) = self.swap.no_route_draft {
+                    od.min_want = if od.min_want < od.want { od.want } else { od.part_want };
+                    return true;
+                }
+                false
+            }
+            TreeAction::PublishSwapOffer => {
+                self.spawn_publish_swap_offer();
+                true
+            }
+            TreeAction::LoadSwapOffers => {
+                self.spawn_load_swap_offers();
+                true
+            }
+            TreeAction::ReviewPeerOffer(nonce) => {
+                self.swap.reviewing_offer_nonce = Some(nonce);
+                self.swap.status = None;
+                true
+            }
+            TreeAction::CancelPeerOfferReview => {
+                self.swap.reviewing_offer_nonce = None;
+                true
+            }
+            TreeAction::ConfirmTakePeerOffer(nonce) => {
+                self.spawn_take_peer_offer(nonce);
+                true
+            }
+            TreeAction::CancelOwnSwapOffer(nonce) => {
+                self.spawn_cancel_own_offer(nonce);
+                true
+            }
+            TreeAction::RefreshSwapStatus => {
+                self.spawn_refresh_swap_status();
+                true
+            }
+            TreeAction::SelectChatPeer(peer_id) => {
+                self.messages.active_peer_id = Some(peer_id);
+                self.messages.status = None;
+                true
+            }
+            TreeAction::SetMessagesTab(tab) => {
+                self.messages.tab = tab;
+                true
+            }
+            TreeAction::SendChatMessage(peer_id) => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                let text = self.messages.draft.trim().to_string();
+                if text.is_empty() {
+                    self.messages.status = Some("Message cannot be empty.".to_string());
+                    return true;
+                }
+                match svc.send_chat_message(&peer_id, &text) {
+                    Ok(_) => {
+                        self.messages.draft.clear();
+                        self.messages.status = Some("Message saved.".to_string());
+                    }
+                    Err(err) => {
+                        self.messages.status = Some(err);
+                    }
+                }
+                true
+            }
+            TreeAction::SetImportKind(kind) => {
+                self.legacy_import.kind = kind;
+                self.legacy_import.status = None;
+                true
+            }
+            TreeAction::SubmitLegacyImport => {
+                let (Some(ref svc), Some(ref prof)) = (&self.services, &self.session) else {
+                    return false;
+                };
+                let fields = SecretFields {
+                    primary: self.legacy_import.primary.clone(),
+                    secondary: self.legacy_import.secondary.clone(),
+                    passphrase: String::new(),
+                    label: self.legacy_import.label.clone(),
+                };
+                let testnet = prof.chain.eq_ignore_ascii_case("test");
+                match parse_import_secret(self.legacy_import.kind, &fields, testnet) {
+                    Ok(src) => {
+                        let scope = AccountScope::from_summary(prof);
+                        let label = src.label.clone();
+                        match save_source_for_account(svc, &scope, src) {
+                            Ok(_) => {
+                                self.legacy_import.primary.clear();
+                                self.legacy_import.secondary.clear();
+                                self.legacy_import.label.clear();
+                                self.legacy_import.status =
+                                    Some(format!("Imported source '{label}'."));
+                            }
+                            Err(err) => {
+                                self.legacy_import.status = Some(err);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.legacy_import.status = Some(err);
+                    }
+                }
+                true
+            }
+            TreeAction::RemoveLegacySource(id) => {
+                let (Some(ref svc), Some(ref prof)) = (&self.services, &self.session) else {
+                    return false;
+                };
+                let scope = AccountScope::from_summary(prof);
+                match remove_source_for_account(svc, &scope, &id) {
+                    Ok(_) => {
+                        self.legacy_import.status = Some("Removed imported source.".to_string());
+                    }
+                    Err(err) => {
+                        self.legacy_import.status = Some(err);
+                    }
+                }
+                true
+            }
+            TreeAction::LinkPeerDevice => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                match svc.link_peer_from_json(&self.devices.pair_input) {
+                    Ok(row) => {
+                        self.devices.pair_input.clear();
+                        self.devices.status = Some(format!("Linked device '{}'.", row.label));
+                    }
+                    Err(err) => {
+                        self.devices.status = Some(err);
+                    }
+                }
+                true
+            }
+            TreeAction::RemovePeerDevice(id) => {
+                if let Some(ref svc) = self.services {
+                    svc.remove_peer_device(&id);
+                    self.devices.status = Some("Unlinked device.".to_string());
+                    return true;
+                }
+                false
+            }
+            TreeAction::ToggleRevealSecret => {
+                if self.settings_sub.reveal_secret {
+                    self.settings_sub.clear_reveal();
+                    return true;
+                }
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                if svc.is_no_device_lock() {
+                    self.settings_sub.reveal_secret = true;
+                    self.settings_sub.reveal_error = None;
+                } else {
+                    match crate::ui::panels::verify_backup_reveal_gate(
+                        svc,
+                        &self.settings_sub.reveal_password_draft,
+                    ) {
+                        Ok(()) => {
+                            self.settings_sub.reveal_secret = true;
+                            self.settings_sub.reveal_password_draft.clear();
+                            self.settings_sub.reveal_error = None;
+                        }
+                        Err(err) => {
+                            self.settings_sub.reveal_secret = false;
+                            self.settings_sub.reveal_error = Some(err);
+                        }
+                    }
+                }
+                true
+            }
+            TreeAction::SaveHistoryBackupUrl => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                let mut prefs = svc.load_history_backup_prefs();
+                prefs.base_url = self
+                    .settings_sub
+                    .history_url_draft
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_string();
+                svc.save_history_backup_prefs(&prefs);
+                self.settings_sub.history_status = Some(if prefs.base_url.is_empty() {
+                    "History backup set to file-only (no cloud upload).".to_string()
+                } else {
+                    "Saved history backup URL.".to_string()
+                });
+                true
+            }
+            TreeAction::SetHistoryBackupFileOnly => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                let mut prefs = svc.load_history_backup_prefs();
+                prefs.base_url.clear();
+                self.settings_sub.history_url_draft.clear();
+                svc.save_history_backup_prefs(&prefs);
+                self.settings_sub.history_status =
+                    Some("History backup set to file-only (no cloud upload).".to_string());
+                true
+            }
+            TreeAction::SetHistoryBackupCloudDefault => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                let mut prefs = svc.load_history_backup_prefs();
+                prefs.base_url = crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string();
+                self.settings_sub.history_url_draft = prefs.base_url.clone();
+                svc.save_history_backup_prefs(&prefs);
+                self.settings_sub.history_status =
+                    Some("Configured HandCash cloud history backup.".to_string());
+                true
+            }
+            TreeAction::CheckRecoverTx => {
+                let raw = self.settings_sub.recover_tx_input.trim();
+                let valid = raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit());
+                self.settings_sub.recover_status = if valid {
+                    Some("Transaction ID format valid. Ready for recovery scan.".to_string())
+                } else {
+                    Some("Enter a 64-character hexadecimal transaction ID.".to_string())
+                };
+                true
+            }
+            TreeAction::ToggleLab(feat) => {
+                if let Some(ref svc) = self.services {
+                    let cur = svc.lab_enabled(feat);
+                    svc.set_lab_enabled(feat, !cur);
+                    return true;
+                }
+                false
+            }
+            TreeAction::CheckWipeReadiness => {
+                if self.settings_sub.wipe_confirm_input.trim() != "WIPE" {
+                    self.settings_sub.wipe_status =
+                        Some("Type WIPE in uppercase to confirm.".to_string());
+                } else if let Some(ref svc) = self.services {
+                    self.settings_sub.wipe_status = match svc.check_wipe_history_gate() {
+                        Ok(msg) => Some(format!("Wipe gate passed: {msg}")),
+                        Err(err) => Some(format!("Wipe blocked: {err}")),
+                    };
+                }
                 true
             }
         }
@@ -437,9 +1559,11 @@ impl HandCashTreeApp {
 
 impl AeonTreeApp for HandCashTreeApp {
     fn init(&mut self, ctx: &mut TreeAppContext<'_>) {
-        if let Some(mut rx) = self.startup_rx.clone() {
-            let wake = ctx.wake_handle();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        self.wake_handle = Some(ctx.wake_handle());
+        self.ensure_patch_watcher();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if let Some(mut rx) = self.startup_rx.clone() {
+                let wake = ctx.wake_handle();
                 handle.spawn(async move {
                     while rx.changed().await.is_ok() {
                         wake.wake();
@@ -452,11 +1576,23 @@ impl AeonTreeApp for HandCashTreeApp {
                     }
                 });
             }
+            let perm_wake = ctx.wake_handle();
+            let mut perm_rx = subscribe_permissions();
+            handle.spawn(async move {
+                while perm_rx.changed().await.is_ok() {
+                    perm_wake.wake();
+                }
+            });
         }
     }
 
     fn view(&mut self, builder: &mut TreeBuilder<'_>, root: NodeId) {
         self.actions.clear();
+        self.pending_permission = current_pending_permission();
+        if let Some(ref modal) = self.pending_permission {
+            self.permission_draft
+                .sync_for_modal(modal, self.services.as_deref());
+        }
         let resolved = read_resolved_theme();
         let theme_override = cached_theme_override_css(&resolved);
         builder.style_sheet(root, HANDCASH_AEON_CSS.as_str());
@@ -465,6 +1601,7 @@ impl AeonTreeApp for HandCashTreeApp {
 
         let logo = brand_logo_image();
         let bootstrap_snap = self.bootstrap.snapshot().clone();
+        let app_state = *self.app_machine.state();
 
         builder
             .div(root)
@@ -473,45 +1610,64 @@ impl AeonTreeApp for HandCashTreeApp {
             .attr("data-aeon-theme", "handcash")
             .attr("data-aeon-mode", resolved.mode.as_str())
             .attr("data-aeon-platform", PLATFORM)
-            .children(|b, hc_root| match bootstrap_snap.value {
-                BootstrapState::Loading | BootstrapState::Failed => {
-                    project_bootstrap(b, hc_root, &bootstrap_snap, logo, &mut self.actions);
-                }
-                BootstrapState::Ready => {
-                    if let (Some(ref svc), Some(ref profile)) = (&self.services, &self.session) {
-                        project_dashboard(
-                            b,
-                            hc_root,
-                            DashboardViewModel {
-                                services: svc,
-                                profile,
-                                snap: &self.snap,
-                                fx: &self.fx,
-                                nav_section: self.nav_section,
-                                nav_child: &self.nav_child,
-                                currency: self.currency,
-                                fiat_code: self.fiat_code,
-                                appearance: self.appearance,
-                                send_draft: &self.send_draft,
-                                toast: &self.toast,
-                                logo,
-                            },
-                            &mut self.actions,
-                        );
-                    } else {
-                        let has_vault = self
-                            .services
-                            .as_ref()
-                            .is_some_and(|s| s.load_vault_record().is_some());
-                        project_auth(
-                            b,
-                            hc_root,
-                            &self.auth_form,
-                            has_vault,
-                            logo,
-                            &mut self.actions,
-                        );
+            .children(|b, hc_root| {
+                match bootstrap_snap.value {
+                    BootstrapState::Loading | BootstrapState::Failed => {
+                        project_bootstrap(b, hc_root, &bootstrap_snap, logo, &mut self.actions);
                     }
+                    BootstrapState::Ready => {
+                        if let (Some(ref svc), Some(ref profile)) = (&self.services, &self.session) {
+                            project_dashboard(
+                                b,
+                                hc_root,
+                                DashboardViewModel {
+                                    services: svc,
+                                    profile,
+                                    snap: &self.snap,
+                                    fx: &self.fx,
+                                    app_state,
+                                    nav_section: self.nav_section,
+                                    nav_child: &self.nav_child,
+                                    currency: self.currency,
+                                    fiat_code: self.fiat_code,
+                                    appearance: self.appearance,
+                                    send_draft: &self.send_draft,
+                                    swap: &self.swap,
+                                    collectables: &self.collectables,
+                                    messages: &self.messages,
+                                    legacy_import: &self.legacy_import,
+                                    devices: &self.devices,
+                                    settings_sub: &self.settings_sub,
+                                    toast: &self.toast,
+                                    logo,
+                                },
+                                &mut self.actions,
+                            );
+                        } else {
+                            let has_vault = self
+                                .services
+                                .as_ref()
+                                .is_some_and(|s| s.load_vault_record().is_some());
+                            project_auth(
+                                b,
+                                hc_root,
+                                &self.auth_form,
+                                has_vault,
+                                &self.scan_phase,
+                                logo,
+                                &mut self.actions,
+                            );
+                        }
+                    }
+                }
+                if let Some(ref modal) = self.pending_permission {
+                    project_permission_modal(
+                        b,
+                        hc_root,
+                        modal,
+                        &self.permission_draft,
+                        &mut self.actions,
+                    );
                 }
             });
     }
@@ -519,7 +1675,26 @@ impl AeonTreeApp for HandCashTreeApp {
     fn on_event(&mut self, event: NativeEvent, _ctx: &mut TreeAppContext<'_>) -> EventResponse {
         match event {
             NativeEvent::Wake => {
-                if self.sync_from_startup_rx() {
+                let mut changed = self.sync_from_startup_rx();
+                if self.sync_scan_login_phase() {
+                    changed = true;
+                }
+                if self.drain_swap_async_events() {
+                    changed = true;
+                }
+                let next_perm = current_pending_permission();
+                if next_perm != self.pending_permission {
+                    self.pending_permission = next_perm;
+                    changed = true;
+                }
+                if let Some(ref svc) = self.services {
+                    let next_snap = svc.read_snapshot();
+                    if next_snap != self.snap {
+                        self.snap = next_snap;
+                        changed = true;
+                    }
+                }
+                if changed {
                     EventResponse::rebuild()
                 } else {
                     EventResponse::ignored()
@@ -546,6 +1721,41 @@ impl AeonTreeApp for HandCashTreeApp {
                         InputField::AuthMnemonic => self.auth_form.mnemonic = value,
                         InputField::SendRecipient => self.send_draft.recipient = value,
                         InputField::SendAmount => self.send_draft.amount_sats = value,
+                        InputField::PermAutoPayMaxUsd => {
+                            self.permission_draft.auto_pay_max_usd = value;
+                        }
+                        InputField::PermAutoPayHours => {
+                            self.permission_draft.auto_pay_window_hours = value;
+                        }
+                        InputField::CollectSearch => self.collectables.search = value,
+                        InputField::CollectSendRecipient => {
+                            self.collectables.send_recipient = value;
+                        }
+                        InputField::CollectBurnConfirm => {
+                            self.collectables.burn_confirm = value;
+                        }
+                        InputField::BntRecipient => self.collectables.bnt_recipient = value,
+                        InputField::BntAmount => self.collectables.bnt_amount = value,
+                        InputField::SwapAmount => {
+                            self.swap.amount = value;
+                            self.swap.ranked_routes.clear();
+                            self.swap.reviewing = false;
+                            self.swap.no_route_draft = None;
+                        }
+                        InputField::ChatDraft => self.messages.draft = value,
+                        InputField::ImportPrimary => self.legacy_import.primary = value,
+                        InputField::ImportSecondary => self.legacy_import.secondary = value,
+                        InputField::ImportLabel => self.legacy_import.label = value,
+                        InputField::DevicePairJson => self.devices.pair_input = value,
+                        InputField::BackupRevealPassword => {
+                            self.settings_sub.reveal_password_draft = value;
+                            self.settings_sub.reveal_error = None;
+                        }
+                        InputField::HistoryBackupUrl => {
+                            self.settings_sub.history_url_draft = value;
+                        }
+                        InputField::RecoverTxId => self.settings_sub.recover_tx_input = value,
+                        InputField::WipeConfirm => self.settings_sub.wipe_confirm_input = value,
                     }
                 }
                 EventResponse::ignored()
@@ -559,7 +1769,17 @@ impl AeonTreeApp for HandCashTreeApp {
                 EventResponse::ignored()
             }
             NativeEvent::KeyDown { key, .. } if key == Key::Escape => {
+                if let Some(ref modal) = self.pending_permission {
+                    let id = match modal {
+                        PendingPermissionModal::Connect(v) => v.id,
+                        PendingPermissionModal::Action(v) => v.id,
+                    };
+                    let _ = resolve_pending_permission(id, false);
+                    self.pending_permission = current_pending_permission();
+                    return EventResponse::rebuild().with_prevent_default();
+                }
                 if self.nav_child.is_some() {
+                    self.settings_sub.clear_reveal();
                     self.nav_child = None;
                     return EventResponse::rebuild().with_prevent_default();
                 }
@@ -573,6 +1793,7 @@ impl AeonTreeApp for HandCashTreeApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::machines::SettingSubpage;
     use aeon_native::AeonTreeHost;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -584,6 +1805,19 @@ mod tests {
         std::env::temp_dir().join(format!("hc-tree-ui-{tag}-{nanos}"))
     }
 
+    fn node_has_exact_text(host: &AeonTreeHost<HandCashTreeApp>, id: NodeId, label: &str) -> bool {
+        let Some(node) = host.session.tree.get(id) else {
+            return false;
+        };
+        match &node.kind {
+            aeon_native::NodeKind::Text { content } => content == label,
+            _ => node
+                .children
+                .iter()
+                .any(|&cid| node_has_exact_text(host, cid, label)),
+        }
+    }
+
     fn find_button_by_text(host: &AeonTreeHost<HandCashTreeApp>, label: &str) -> NodeId {
         host.session
             .tree
@@ -592,15 +1826,28 @@ mod tests {
             .flatten()
             .find(|n| {
                 matches!(&n.kind, aeon_native::NodeKind::Element { tag } if tag == "button")
-                    && n.children.iter().any(|&cid| {
-                        host.session.tree.get(cid).is_some_and(|c| {
-                            matches!(&c.kind, aeon_native::NodeKind::Text { content } if content == label)
-                        })
-                    })
+                    && node_has_exact_text(host, n.id, label)
             })
             .map(|n| n.id)
             .unwrap_or_else(|| panic!("button `{label}` not found in AeonTree"))
     }
+
+    fn find_last_button_by_text(host: &AeonTreeHost<HandCashTreeApp>, label: &str) -> NodeId {
+        host.session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .rev()
+            .find(|n| {
+                matches!(&n.kind, aeon_native::NodeKind::Element { tag } if tag == "button")
+                    && node_has_exact_text(host, n.id, label)
+            })
+            .map(|n| n.id)
+            .unwrap_or_else(|| panic!("button `{label}` not found in AeonTree"))
+    }
+
+    static UI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn find_input_by_label(host: &AeonTreeHost<HandCashTreeApp>, aria_label: &str) -> NodeId {
         host.session
@@ -669,6 +1916,8 @@ mod tests {
 
     #[test]
     fn pure_aeon_tree_create_dashboard_tabs_lock_and_masked_unlock() {
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::brc100_native::cancel_all_pending_permissions();
         let dir = temp_dir("e2e");
         let svc = AppServices::open_in(dir.clone(), false).unwrap();
         let mut host = AeonTreeHost::new(HandCashTreeApp::with_services(svc), 1120.0, 760.0);
@@ -718,6 +1967,557 @@ mod tests {
         click_node(&mut host, unlock_btn);
         assert!(tree_contains_text(&host, "Your activity"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn setup_unlocked_host(tag: &str) -> (std::path::PathBuf, Arc<AppServices>, AeonTreeHost<HandCashTreeApp>) {
+        let dir = temp_dir(tag);
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let _ = svc.create_vault("alice", "supersecret123", "main").unwrap();
+        let host = AeonTreeHost::new(HandCashTreeApp::with_services(svc.clone()), 1120.0, 760.0);
+        (dir, svc, host)
+    }
+
+    #[test]
+    fn pure_aeon_tree_brc100_permission_modals_connect_and_action() {
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        crate::brc100_native::cancel_all_pending_permissions();
+        let (dir, svc, mut host) = setup_unlocked_host("perms");
+
+        // 1. Connect permission modal + duration change + Approve
+        crate::brc100_native::enqueue_demo_permission(PendingPermissionModal::Connect(
+            crate::ui::permissions::PendingPromptView {
+                id: 9101,
+                kind: "connect".into(),
+                origin: "https://demo.app".into(),
+                app_name: "Demo App".into(),
+                method: "connect".into(),
+                title: "Connect".into(),
+                summary: "Demo wants to connect".into(),
+                details: vec!["Read public key".into()],
+                grant_duration: "session".into(),
+                amount_primary: None,
+                amount_secondary: None,
+                amount_label: None,
+                amount_note: None,
+                item_outpoint: None,
+                token_id: None,
+                item_name: None,
+                item_image_url: None,
+                preview_kind: None,
+                monthly_cap: None,
+                signing_required: false,
+            },
+        ));
+        host.wake();
+        assert!(tree_contains_text(&host, "Connect to Demo App"));
+        assert!(tree_contains_text(&host, "Origin: https://demo.app"));
+        let connect_btn = find_last_button_by_text(&host, "Connect");
+        click_node(&mut host, connect_btn);
+        assert!(!tree_contains_text(&host, "Connect to Demo App"));
+
+        // 2. Action permission modal + Auto-pay toggle + Approve persists auto-pay
+        crate::brc100_native::enqueue_demo_permission(PendingPermissionModal::Action(
+            crate::ui::permissions::PendingPromptView {
+                id: 9102,
+                kind: "action".into(),
+                origin: "https://pay.app".into(),
+                app_name: "Pay App".into(),
+                method: "createAction".into(),
+                title: "Payment".into(),
+                summary: "Pay 500 sats".into(),
+                details: vec!["Recipient: $bob".into()],
+                grant_duration: String::new(),
+                amount_primary: Some("$0.05".into()),
+                amount_secondary: Some("500 sats".into()),
+                amount_label: Some("Total".into()),
+                amount_note: None,
+                item_outpoint: None,
+                token_id: None,
+                item_name: None,
+                item_image_url: None,
+                preview_kind: None,
+                monthly_cap: None,
+                signing_required: true,
+            },
+        ));
+        host.wake();
+        assert!(tree_contains_text(&host, "Payment request"));
+        assert!(tree_contains_text(&host, "$0.05"));
+        let ap_btn = find_button_by_text(&host, "[ ] Auto-pay from Pay App");
+        click_node(&mut host, ap_btn);
+        let approve_btn = find_button_by_text(&host, "Approve");
+        click_node(&mut host, approve_btn);
+        assert!(!tree_contains_text(&host, "Payment request"));
+        assert!(svc.get_auto_pay_settings("https://pay.app").is_some_and(|a| a.enabled));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pure_aeon_tree_swaps_collectables_bnt_messages_import_devices_and_settings() {
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        crate::brc100_native::cancel_all_pending_permissions();
+        let (dir, svc, mut host) = setup_unlocked_host("deep");
+
+        // --- Swaps ---
+        let swap_btn = find_button_by_text(&host, "SWAP");
+        click_node(&mut host, swap_btn);
+        assert!(tree_contains_text(&host, "Swap coins"));
+        let flip = find_button_by_text(&host, "Flip pair");
+        click_node(&mut host, flip);
+        let swap_in = find_input_by_label(&host, "Swap amount");
+        type_into(&mut host, swap_in, "0.25");
+        // Seed a ranked quote (offline test) then click Review swap.
+        assert!(tree_contains_text(&host, "Get price"));
+        host.app.swap.ranked_routes = vec![crate::swap_service::RankedSwapRoute::Exolix {
+            quote: crate::swap_service::ExolixQuote {
+                from: crate::machines::MarketCoin::Ltc,
+                to: crate::machines::MarketCoin::Bsv,
+                pay: 25_000_000,
+                receive: 50_000_000,
+                min: 1_000_000,
+                max: 1_000_000_000,
+                fetched_at_ms: crate::state::now_ms(),
+            },
+            pay: 25_000_000,
+            receive: 50_000_000,
+            net: 50_000_000,
+        }];
+        host.rebuild_view();
+        let rev_swap = find_button_by_text(&host, "Review swap");
+        click_node(&mut host, rev_swap);
+        assert!(host.app.swap.reviewing);
+        assert!(tree_contains_text(&host, "Confirm swap"));
+        let offers_btn = find_button_by_text(&host, "Offers book");
+        click_node(&mut host, offers_btn);
+        assert!(tree_contains_text(&host, "Swap offers book"));
+        let back = find_button_by_text(&host, "Back");
+        click_node(&mut host, back);
+
+        // --- Collectables multi-select / send / burn + BNT ---
+        let mut snap = host.app.snap.clone();
+        snap.items = Arc::new(vec![
+            handcash_storage::ItemCardRow {
+                outpoint: "aa.0".into(),
+                origin_outpoint: "aa.0".into(),
+                basket: "1sat".into(),
+                name: "Alpha Sword".into(),
+                mime: "image/png".into(),
+                authenticity_status: "brc150".into(),
+                authenticity_reason: None,
+                verified_at_ms: Some(1),
+                issuer_key: None,
+                art_blob_hash: None,
+                sort_key: 1,
+            },
+            handcash_storage::ItemCardRow {
+                outpoint: "bb.0".into(),
+                origin_outpoint: "bb.0".into(),
+                basket: "1sat".into(),
+                name: "Beta Shield".into(),
+                mime: "image/png".into(),
+                authenticity_status: "unproven".into(),
+                authenticity_reason: None,
+                verified_at_ms: None,
+                issuer_key: None,
+                art_blob_hash: None,
+                sort_key: 2,
+            },
+        ]);
+        snap.items_total = 2;
+        host.app.snap = snap;
+        let collect_tab = find_button_by_text(&host, "Collect");
+        click_node(&mut host, collect_tab);
+        assert!(tree_contains_text(&host, "Collectables (2)"));
+        assert!(tree_contains_text(&host, "BNT Assets (0)"));
+        let sel_btn = find_button_by_text(&host, "Select");
+        click_node(&mut host, sel_btn);
+        let item_a = find_button_by_text(&host, "[ ] Alpha Sword (proven)");
+        click_node(&mut host, item_a);
+        assert!(tree_contains_text(&host, "1 selected"));
+        let send_sel = find_button_by_text(&host, "Send selected");
+        click_node(&mut host, send_sel);
+        let rec_in = find_input_by_label(&host, "Collectable recipient");
+        type_into(&mut host, rec_in, "$bob");
+        let rev_item = find_button_by_text(&host, "Review item send");
+        click_node(&mut host, rev_item);
+        assert!(tree_contains_text(&host, "Ready to send 1 item(s) to $bob"));
+        let back2 = find_button_by_text(&host, "Back");
+        click_node(&mut host, back2);
+        let burn_sel = find_button_by_text(&host, "Burn selected");
+        click_node(&mut host, burn_sel);
+        let burn_in = find_input_by_label(&host, "Confirm burn");
+        type_into(&mut host, burn_in, "BURN");
+        let conf_burn = find_button_by_text(&host, "Confirm burn");
+        click_node(&mut host, conf_burn);
+        assert!(tree_contains_text(&host, "Burn of 1 item(s) verified"));
+
+        // --- P2P Messages ---
+        let friend = svc
+            .add_friend(&format!("02{}", "11".repeat(32)), Some("Bob"))
+            .unwrap();
+        let friends_tab = find_button_by_text(&host, "Friends");
+        click_node(&mut host, friends_tab);
+        let msg_btn = find_button_by_text(&host, "Message");
+        click_node(&mut host, msg_btn);
+        assert!(tree_contains_text(&host, "P2P Messages"));
+        let chat_in = find_input_by_label(&host, "Message text");
+        type_into(&mut host, chat_in, "Hello from aeon-native!");
+        let send_msg = find_button_by_text(&host, "Send message");
+        click_node(&mut host, send_msg);
+        assert!(tree_contains_text(&host, "You: Hello from aeon-native!"));
+        assert_eq!(svc.list_chat_messages(&friend.id).len(), 1);
+
+        // --- Settings subpages: Legacy Import, Devices, Labs, HistoryBackup, WalletHealth, About, Statecharts ---
+        let settings_tab = find_button_by_text(&host, "Settings");
+        click_node(&mut host, settings_tab);
+        let import_btn = find_button_by_text(&host, "Import");
+        click_node(&mut host, import_btn);
+        assert!(tree_contains_text(&host, "Import legacy wallet"));
+        let wif_btn = find_button_by_text(&host, "Private key");
+        click_node(&mut host, wif_btn);
+        let back3 = find_button_by_text(&host, "Back");
+        click_node(&mut host, back3);
+
+        let dev_btn = find_button_by_text(&host, "Device backup");
+        click_node(&mut host, dev_btn);
+        assert!(tree_contains_text(&host, "Devices & pairing"));
+        let back4 = find_button_by_text(&host, "Back");
+        click_node(&mut host, back4);
+
+        let labs_btn = find_button_by_text(&host, "Labs");
+        click_node(&mut host, labs_btn);
+        let lab_sol = find_button_by_text(&host, "[ ] Solana & SPL tokens");
+        click_node(&mut host, lab_sol);
+        assert!(svc.lab_enabled(LabFeature::Solana));
+        let back5 = find_button_by_text(&host, "Back");
+        click_node(&mut host, back5);
+
+        let about_btn = find_button_by_text(&host, "HandCash");
+        click_node(&mut host, about_btn);
+        assert!(tree_contains_text(&host, "pure Rust AeonTree"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rust_ui_layout_overflow_carousel_activity_and_square_app_tiles_parity() {
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::brc100_native::cancel_all_pending_permissions();
+        let (dir, svc, mut host) = setup_unlocked_host("parity5");
+
+        // 1. Text boxes never overflow their container (Send screen with long text)
+        let send_btn = find_button_by_text(&host, "SEND");
+        click_node(&mut host, send_btn);
+        let rec_in = find_input_by_label(&host, "Recipient");
+        type_into(&mut host, rec_in, "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let input_rect = host.session.layout.nodes.get(&rec_in).unwrap().abs_rect;
+        let parent_id = host.session.tree.get(rec_in).unwrap().parent.unwrap();
+        let parent_rect = host.session.layout.nodes.get(&parent_id).unwrap().abs_rect;
+        assert!(
+            input_rect.x >= parent_rect.x - 1.0
+                && input_rect.x + input_rect.width <= parent_rect.x + parent_rect.width + 1.0,
+            "input {input_rect:?} overflowed parent {parent_rect:?}"
+        );
+        let back = find_button_by_text(&host, "Back");
+        click_node(&mut host, back);
+
+        // 2. Side-by-side layout: wallet-hero-main places balance and wallet-actions horizontally
+        let bal_id = host
+            .session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| n.attr("class").is_some_and(|c| c.contains("balance-hero-btn")))
+            .unwrap()
+            .id;
+        let acts_id = host
+            .session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| n.attr("class").is_some_and(|c| c.contains("wallet-actions")))
+            .unwrap()
+            .id;
+        let bal_r = host.session.layout.nodes.get(&bal_id).unwrap().abs_rect;
+        let acts_r = host.session.layout.nodes.get(&acts_id).unwrap().abs_rect;
+        assert!(
+            acts_r.x > bal_r.x && (acts_r.y - bal_r.y).abs() < 40.0,
+            "expected wallet-actions {acts_r:?} side-by-side with balance {bal_r:?}"
+        );
+
+        // 3 & 4. Text-overflow carousel behavior on overflowing status pill / activity title
+        let carousel_node = host
+            .session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| {
+                n.attr("data-aeon-scope") == Some("text-overflow")
+                    && n.attr("data-aeon-state") == Some("carousel")
+            });
+        assert!(
+            carousel_node.is_some(),
+            "expected overflowing text container to use [data-aeon-scope='text-overflow'][data-aeon-state='carousel']"
+        );
+
+        // 5. Square 72x72 app tiles in [data-aeon-scope='app-launcher']
+        let _ = svc.save_connected_app(crate::state::ConnectedAppRecord {
+            origin: "https://demo.app".into(),
+            name: "Demo App".into(),
+            connected_at: 1,
+            accept_incoming_funds: None,
+            expires_at: None,
+        });
+        let apps_tab = find_button_by_text(&host, NavSection::Apps.label());
+        click_node(&mut host, apps_tab);
+        let tile_id = host
+            .session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| n.attr("data-aeon-part") == Some("tile"))
+            .expect("app-launcher tile missing")
+            .id;
+        let tile_r = host.session.layout.nodes.get(&tile_id).unwrap().abs_rect;
+        assert!(
+            tile_r.width >= 70.0 && tile_r.height >= 70.0 && (tile_r.width - tile_r.height).abs() <= 2.0,
+            "expected square app tile (~72x72), got {tile_r:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pure_aeon_tree_scan_login_qr_handshake_and_durable_unlock() {
+        use base64::Engine as _;
+        use handcash_primitives::encoding::encode_hex;
+        use handcash_primitives::keys::{brc78_encrypt, SecretKeyBytes};
+
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        crate::brc100_native::cancel_all_pending_permissions();
+        let dir = temp_dir("scan-login-tree");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        svc.brc100.set_device_peer_port(0);
+        let mut host = AeonTreeHost::new(HandCashTreeApp::with_services(svc.clone()), 1120.0, 760.0);
+
+        // 1. Click 'Sign in with QR' -> renders real QR image node & binds on-demand LAN listener.
+        let qr_btn = find_button_by_text(&host, "Sign in with QR");
+        click_node(&mut host, qr_btn);
+        assert!(tree_contains_text(&host, "Scan to sign in"));
+        let qr_img_node = host
+            .session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| n.attr("alt") == Some("Sign-in QR code"));
+        assert!(qr_img_node.is_some(), "expected real Sign-in QR code image node in AeonTree");
+        assert!(svc.brc100.is_device_peer_online());
+
+        let qr_text = match svc.scan_login.current_phase() {
+            ScanLoginPhase::Scan { qr_text, .. } => qr_text,
+            other => panic!("expected Scan phase, got {other:?}"),
+        };
+        let payload: crate::scan_login::ScanLoginPayload =
+            serde_json::from_str(&qr_text).expect("valid ScanLoginPayload JSON");
+
+        // 2. Approver hello -> UI shows 6-digit comparison code.
+        let approver = SecretKeyBytes::random();
+        let approver_ik = approver.public_key_hex().unwrap().to_ascii_lowercase();
+        let hello_proof =
+            crate::scan_login::scan_login_proof(&payload.secret, "hello", &approver_ik).unwrap();
+        let r_hello = crate::scan_login::handle_scan_login_request(
+            &svc,
+            "POST",
+            "/handcash-device/v1/scan-login/hello",
+            &serde_json::json!({
+                "approverKey": approver_ik,
+                "label": "Test Phone",
+                "proof": hello_proof,
+            })
+            .to_string(),
+        );
+        assert_eq!(r_hello.status, 200);
+        host.wake();
+        let shown_code = match svc.scan_login.current_phase() {
+            ScanLoginPhase::ScanComparing { code, .. } => code,
+            other => panic!("expected ScanComparing, got {other:?}"),
+        };
+        let formatted = crate::scan_login::format_comparison_code(&shown_code);
+        assert!(tree_contains_text(&host, "Confirm pairing code"));
+        assert!(tree_contains_text(&host, &formatted));
+
+        // 3. Approver confirm with nonce-bound HMAC.
+        let nonce = encode_hex(&SecretKeyBytes::random().as_bytes()[..16]);
+        let confirm_proof = crate::scan_login::pairing_confirm_proof(
+            &payload.secret,
+            &approver_ik,
+            &nonce,
+            &shown_code,
+        )
+        .unwrap();
+        let r_confirm = crate::scan_login::handle_scan_login_request(
+            &svc,
+            "POST",
+            "/handcash-device/v1/scan-login/confirm",
+            &serde_json::json!({
+                "approverKey": approver_ik,
+                "nonce": nonce,
+                "proof": confirm_proof,
+            })
+            .to_string(),
+        );
+        assert_eq!(r_confirm.status, 200);
+        host.wake();
+        assert!(tree_contains_text(&host, "Code confirmed"));
+
+        // 4. Approver sends BRC-78 encrypted vault -> durable install -> signed receipt -> dashboard unlock.
+        let vault_root = SecretKeyBytes::random();
+        let transfer_json = serde_json::json!({
+            "v": 1,
+            "kind": "handcash-brc250-vault",
+            "master": { "derivation": "brc-42", "keyHex": vault_root.to_hex().to_string() },
+            "enrollment": null,
+            "accounts": null,
+            "sentAt": crate::state::now_ms(),
+        });
+        let sealed_ct =
+            brc78_encrypt(transfer_json.to_string().as_bytes(), &approver, &payload.login_key)
+                .unwrap();
+        let sealed_b64 = base64::engine::general_purpose::STANDARD.encode(&sealed_ct);
+        let vault_proof = crate::scan_login::scan_login_proof(
+            &payload.secret,
+            "vault",
+            &crate::scan_login::sha256_hex(&sealed_b64),
+        )
+        .unwrap();
+        let r_vault = crate::scan_login::handle_scan_login_request(
+            &svc,
+            "POST",
+            "/handcash-device/v1/scan-login/vault",
+            &serde_json::json!({
+                "approverKey": approver_ik,
+                "sealedVault": sealed_b64,
+                "proof": vault_proof,
+            })
+            .to_string(),
+        );
+        assert_eq!(r_vault.status, 200, "vault reply: {}", r_vault.body);
+        let reply_json: serde_json::Value = serde_json::from_str(&r_vault.body).unwrap();
+        assert_eq!(reply_json.get("ok").and_then(serde_json::Value::as_bool), Some(true));
+        assert_eq!(
+            reply_json.get("signature").and_then(serde_json::Value::as_str).map(str::len),
+            Some(128)
+        );
+
+        // Wake host -> transitions cleanly to unlocked dashboard and releases LAN listener.
+        host.wake();
+        assert!(tree_contains_text(&host, "Your activity"));
+        assert!(svc.load_vault_record().is_some(), "vault must be durably saved");
+        assert!(!svc.brc100.is_device_peer_online(), "LAN listener must shut down after install");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pure_aeon_tree_p0_3_backup_reveal_requires_password_and_clears_on_close() {
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        crate::brc100_native::cancel_all_pending_permissions();
+        let dir = temp_dir("p0-3-backup-tree");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (_summary, phrase) = svc
+            .create_vault("alice", "StrongPass1234!", "main")
+            .unwrap();
+        let mnemonic = phrase.expect("mnemonic");
+        let mut host = AeonTreeHost::new(HandCashTreeApp::with_services(svc.clone()), 1120.0, 760.0);
+
+        // Navigate to Settings -> Recovery backup
+        let settings_btn = find_button_by_text(&host, "Settings");
+        click_node(&mut host, settings_btn);
+        let backup_btn = find_button_by_text(&host, "Recovery backup");
+        click_node(&mut host, backup_btn);
+        assert!(tree_contains_text(&host, "Recovery backup"));
+        assert!(!tree_contains_text(&host, &mnemonic), "mnemonic must not leak before auth");
+
+        // Empty password must be rejected
+        let rev_btn = find_button_by_text(&host, "Reveal recovery phrase");
+        click_node(&mut host, rev_btn);
+        assert!(!tree_contains_text(&host, &mnemonic), "empty password must not reveal mnemonic");
+
+        // Wrong password must be rejected
+        let pw_in = find_input_by_label(&host, "Wallet password");
+        type_into(&mut host, pw_in, "wrong-pass");
+        let rev_btn = find_button_by_text(&host, "Reveal recovery phrase");
+        click_node(&mut host, rev_btn);
+        assert!(!tree_contains_text(&host, &mnemonic), "wrong password must not reveal mnemonic");
+
+        // Re-open with a fresh input widget and enter the real password -> reveals mnemonic
+        let back_btn = find_button_by_text(&host, "Back");
+        click_node(&mut host, back_btn);
+        let backup_btn = find_button_by_text(&host, SettingSubpage::Backup.label());
+        click_node(&mut host, backup_btn);
+        let pw_in = find_input_by_label(&host, "Wallet password");
+        type_into(&mut host, pw_in, "StrongPass1234!");
+        let rev_btn = find_button_by_text(&host, "Reveal recovery phrase");
+        click_node(&mut host, rev_btn);
+        assert!(tree_contains_text(&host, &mnemonic), "correct password must reveal mnemonic");
+
+        // Closing the subpage clears revealed state so reopening requires password again
+        let back_btn = find_button_by_text(&host, "Back");
+        click_node(&mut host, back_btn);
+        let backup_btn = find_button_by_text(&host, SettingSubpage::Backup.label());
+        click_node(&mut host, backup_btn);
+        assert!(!tree_contains_text(&host, &mnemonic), "reopening must not stay revealed");
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pure_aeon_tree_p0_5_history_backup_explicit_file_only_opt_out() {
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        crate::brc100_native::cancel_all_pending_permissions();
+        let dir = temp_dir("p0-5-history-tree");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let _ = svc
+            .create_vault("alice", "StrongPass1234!", "main")
+            .unwrap();
+        let mut host = AeonTreeHost::new(HandCashTreeApp::with_services(svc.clone()), 1120.0, 760.0);
+
+        // Navigate to Settings -> History backup
+        let settings_btn = find_button_by_text(&host, "Settings");
+        click_node(&mut host, settings_btn);
+        let hist_btn = find_button_by_text(&host, SettingSubpage::HistoryBackup.label());
+        click_node(&mut host, hist_btn);
+        assert!(tree_contains_text(&host, "File-only (no cloud backup)"));
+        assert_eq!(crate::native_services::resolved_history_base_url(&svc), None);
+
+        // Opt in to HandCash cloud
+        let cloud_btn = find_button_by_text(&host, "Use HandCash cloud");
+        click_node(&mut host, cloud_btn);
+        assert_eq!(
+            crate::native_services::resolved_history_base_url(&svc).as_deref(),
+            Some(crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL)
+        );
+
+        // Switch back to File-only (no cloud)
+        let file_btn = find_button_by_text(&host, "File-only (no cloud)");
+        click_node(&mut host, file_btn);
+        assert_eq!(crate::native_services::resolved_history_base_url(&svc), None);
+        assert!(tree_contains_text(&host, "File-only (no cloud backup)"));
+
+        svc.lock();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

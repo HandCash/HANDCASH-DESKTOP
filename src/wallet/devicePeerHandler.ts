@@ -1,4 +1,5 @@
 import { errorText } from './errorText'
+import { isNetworkDisabled } from './networkPrefs'
 import { getActiveWallet, type ActiveWallet } from './session'
 
 /**
@@ -66,6 +67,9 @@ export async function handleDevicePeerRequest(
 ): Promise<PeerResponse> {
   if (event.method === 'OPTIONS') {
     return { status: 200, body: '' }
+  }
+  if (isNetworkDisabled()) {
+    return errorResponse(503, 'NETWORK_DISABLED', 'Network access is disabled in wallet settings.')
   }
 
   const path = event.path.replace(/\/+$/, '') || '/'

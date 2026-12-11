@@ -78,6 +78,7 @@ function stageOf(snapshot: AssetBurnUiSnapshot): Stage {
 
 function BurnShell({
   stage,
+  batch = false,
   media,
   issuers,
   eyebrow,
@@ -99,6 +100,7 @@ function BurnShell({
   onAlternativeAction,
 }: {
   stage: Stage
+  batch?: boolean
   media: ReactNode
   /** The assets being burned, so their issuers show on both steps. */
   issuers: readonly IssuerAsset[]
@@ -149,7 +151,10 @@ function BurnShell({
   const hero = (
     <div className="send-amount-hero send-collectable-hero">
       <div className="send-collectable-preview">
-        <span className="burn-hero-media" aria-hidden>
+        <span
+          className={batch ? 'burn-hero-media burn-hero-media--batch' : 'burn-hero-media'}
+          aria-hidden
+        >
           {media}
         </span>
         <div>
@@ -432,6 +437,7 @@ function BurnCollectablesPanel({ outpoints }: { outpoints: string[] }) {
   return (
     <BurnShell
       stage={stageOf(snapshot)}
+      batch
       media={
         <span className="burn-batch-preview" aria-hidden>
           {items.slice(0, 3).map((item) => (

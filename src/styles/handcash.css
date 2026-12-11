@@ -2441,29 +2441,30 @@ html[data-aeon-mode='light'] .bsv-toast-cover::after {
 
 .bsv-toast-title {
   margin: 0;
-  width: auto;
+  width: 100%;
   max-width: 100%;
   display: block;
   font-family: var(--hc-display);
-  font-size: clamp(1.05rem, 2.4vw, 1.35rem);
+  font-size: clamp(0.92rem, 1.55vw, 1.12rem);
   font-weight: 800;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  line-height: 1.15;
+  line-height: 1.2;
   color: inherit;
   text-align: center;
+  overflow-wrap: break-word;
 }
 
 .bsv-toast-body {
   margin: 0;
-  width: auto;
+  width: 100%;
+  max-width: 100%;
   font-family: var(--hc-font);
   font-size: var(--hc-text-md);
   font-weight: 700;
   line-height: 1.35;
   color: inherit;
   opacity: 0.88;
-  max-width: min(36rem, 100%);
   text-align: center;
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -4937,18 +4938,22 @@ html:is(.platform-mobile, .layout-compact) .wallet-nav-actions-pill.wallet-hero-
 }
 
 [data-aeon-scope='wallet-hero'][data-aeon-shell='compact'] .wallet-account-menu,
-[data-aeon-scope='wallet-hero'][data-aeon-shell='compact'] .wallet-hero-identity-row {
+[data-aeon-scope='wallet-hero'][data-aeon-shell='compact'] .wallet-hero-identity-row,
+html:is(.platform-mobile, .layout-compact) .wallet-account-menu,
+html:is(.platform-mobile, .layout-compact) .wallet-hero-identity-row {
   min-width: 0;
   max-width: 100%;
   width: auto;
   flex: 1 1 auto;
 }
 
-[data-aeon-scope='wallet-hero'][data-aeon-shell='compact'] .wallet-hero-identity-row {
+[data-aeon-scope='wallet-hero'][data-aeon-shell='compact'] .wallet-hero-identity-row,
+html:is(.platform-mobile, .layout-compact) .wallet-hero-identity-row {
   gap: 4px;
 }
 
-[data-aeon-scope='wallet-hero'][data-aeon-shell='compact'] .wallet-hero-identity {
+[data-aeon-scope='wallet-hero'][data-aeon-shell='compact'] .wallet-hero-identity,
+html:is(.platform-mobile, .layout-compact) .wallet-hero-identity {
   flex: 1 1 auto;
   min-width: 0;
   max-width: 100%;
@@ -4957,7 +4962,8 @@ html:is(.platform-mobile, .layout-compact) .wallet-nav-actions-pill.wallet-hero-
   gap: 4px;
 }
 
-[data-aeon-scope='wallet-hero'][data-aeon-shell='compact'] .wallet-hero-identity > span:not([data-aeon-part='avatar']) {
+[data-aeon-scope='wallet-hero'][data-aeon-shell='compact'] .wallet-hero-identity > span:not([data-aeon-part='avatar']),
+html:is(.platform-mobile, .layout-compact) .wallet-hero-identity > span:not([data-aeon-part='avatar']) {
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
@@ -7729,8 +7735,20 @@ html[data-aeon-mode='light'] .history-batch-count {
 }
 
 [data-aeon-scope='activity-row'][data-aeon-state='signed'] [data-aeon-part='row-state'],
+[data-aeon-scope='activity-row'][data-aeon-state='sent'] [data-aeon-part='row-state'],
+[data-aeon-scope='activity-row'][data-aeon-state='seen'] [data-aeon-part='row-state'],
 [data-aeon-scope='activity-row'][data-aeon-state='unconfirmed'] [data-aeon-part='row-state'] {
   color: hsl(var(--muted-foreground));
+}
+
+[data-aeon-scope='activity-row'][data-aeon-state='retrying'] [data-aeon-part='row-state'],
+[data-aeon-scope='activity-row'][data-aeon-state='orphaned'] [data-aeon-part='row-state'] {
+  color: var(--hc-warn);
+}
+
+[data-aeon-scope='activity-row'][data-aeon-state='invalidated'] [data-aeon-part='row-state'],
+[data-aeon-scope='activity-row'][data-aeon-state='failed'] [data-aeon-part='row-state'] {
+  color: var(--hc-danger);
 }
 
 [data-aeon-scope='activity-row'][data-aeon-state='confirmed'] [data-aeon-part='row-state'] {
@@ -7957,6 +7975,9 @@ html[data-aeon-mode='light'] .history-batch-count {
 .collection-grid-card {
   position: relative;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  max-width: 100%;
   border-radius: var(--hc-radius);
   border: var(--hc-border-w) solid hsl(var(--border));
   background: var(--hc-surface);
@@ -7984,6 +8005,9 @@ html[data-aeon-mode='light'] .history-batch-count {
 }
 
 .collection-grid-name {
+  display: block;
+  min-width: 0;
+  width: 100%;
   font-size: var(--hc-text-md);
   line-height: 1.2;
   max-width: 100%;
@@ -9027,7 +9051,12 @@ html[data-aeon-mode='light']
 }
 
 .nav-child-panel.payment-details {
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   padding: var(--hc-space-2) var(--hc-space-3) var(--hc-space-4);
 }
 
@@ -9114,6 +9143,9 @@ html[data-aeon-mode='light']
 .payment-details-amount {
   display: grid;
   gap: var(--hc-space-1);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   margin-bottom: var(--hc-space-4);
   padding: var(--hc-space-3) var(--hc-space-4);
   border: 1px solid color-mix(in oklab, var(--hc-border) 80%, transparent);
@@ -9137,6 +9169,9 @@ html[data-aeon-mode='light']
   display: grid;
   grid-template-columns: 72px minmax(0, 1fr);
   gap: var(--hc-space-2) var(--hc-space-3);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   margin: 0 0 var(--hc-space-4);
   padding: var(--hc-space-3) var(--hc-space-4);
   border: 1px solid color-mix(in oklab, var(--hc-border) 70%, transparent);
@@ -9175,6 +9210,25 @@ html[data-aeon-mode='light']
 [data-aeon-scope='payment-details'] [data-aeon-part='payee-notice'][data-aeon-state='retrying'] {
   border-color: var(--hc-border);
   background: var(--hc-sunken);
+}
+
+.payment-attempt-actions[data-aeon-state='invalidated'] {
+  border-color: color-mix(in oklab, var(--hc-danger) 38%, transparent);
+  background: color-mix(in oklab, var(--hc-danger) 9%, transparent);
+}
+
+.payment-attempt-actions[data-aeon-state='orphaned'],
+.payment-attempt-actions[data-aeon-state='retrying'] {
+  border-color: color-mix(in oklab, var(--hc-warn) 38%, transparent);
+  background: color-mix(in oklab, var(--hc-warn) 9%, transparent);
+}
+
+.payment-attempt-meta-line {
+  margin: 0;
+  font-size: var(--hc-text-xs);
+  color: var(--hc-muted);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
 [data-aeon-part='payee-notice-last'] {
@@ -10463,8 +10517,11 @@ html[data-aeon-mode='light'] .shortcut-key {
 
 .friend-grid-card .collection-grid-main {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   justify-items: center;
   align-content: center;
+  min-width: 0;
+  max-width: 100%;
   gap: 10px;
   min-height: 178px;
   padding: 18px 14px;
@@ -13331,6 +13388,11 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
   position: absolute;
   width: 1px;
   height: 1px;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
   opacity: 0;
   pointer-events: none;
 }
@@ -14355,12 +14417,15 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
 
 .send-collectable-hero {
   align-content: center;
+  align-items: stretch;
+  width: 100%;
 }
 
 .send-collectable-preview {
   display: flex;
   align-items: center;
   gap: 12px;
+  width: 100%;
   min-width: 0;
   text-align: left;
 }
@@ -14372,6 +14437,10 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
 }
 
 .send-collectable-preview > div {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
   min-width: 0;
   flex: 1 1 auto;
 }
@@ -17270,8 +17339,17 @@ html[data-aeon-mode='light'] .receive-mode-opt[data-active] {
   border-radius: var(--hc-radius);
 }
 
+.burn-hero-media.burn-hero-media--batch,
+.burn-hero-media:has(.burn-batch-preview) {
+  display: flex;
+  align-items: center;
+  width: auto;
+  min-width: 48px;
+  overflow: visible;
+}
+
 .burn-hero-image,
-.burn-hero-media .deferred-image img {
+.burn-hero-media:not(.burn-hero-media--batch):not(:has(.burn-batch-preview)) .deferred-image img {
   width: 48px;
   height: 48px;
   object-fit: cover;
@@ -17292,10 +17370,14 @@ html[data-aeon-mode='light'] .receive-mode-opt[data-active] {
 .burn-batch-preview {
   display: flex;
   align-items: center;
-  padding-left: 12px;
+  padding-left: 0;
 }
 
 .burn-batch-preview .deferred-image {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
   width: 40px !important;
   height: 40px !important;
   margin-left: -12px;
@@ -17305,6 +17387,11 @@ html[data-aeon-mode='light'] .receive-mode-opt[data-active] {
   background: var(--hc-sunken);
 }
 
+.burn-batch-preview .deferred-image:first-child {
+  margin-left: 0;
+}
+
+.burn-hero-media .burn-batch-preview .deferred-image img,
 .burn-batch-preview img {
   width: 100%;
   height: 100%;

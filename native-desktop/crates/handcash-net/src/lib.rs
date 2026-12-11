@@ -8,7 +8,11 @@ pub mod fetcher;
 pub mod headers;
 pub mod rate_limit;
 
-pub use broadcast::{BroadcastVerdict, Broadcaster};
-pub use fetcher::{ChainFetcher, FetchError, FetchedTxSource, TxSourceKind};
+pub use broadcast::{
+    classify_arcade_tx_query, extract_conflict_outpoints, extract_conflict_txid,
+    is_permanent_rejection_reason, is_transient_arcade_reason, unproven_ancestor_txids,
+    ArcadeTxQueryStatus, BroadcastVerdict, Broadcaster,
+};
+pub use fetcher::{AddressUnspentRow, ChainFetcher, FetchError, FetchedTxSource, TxSourceKind};
 pub use headers::{parse_and_verify_header, HeaderFetcher};
 pub use rate_limit::{HostPolicy, HostRateLimiter};

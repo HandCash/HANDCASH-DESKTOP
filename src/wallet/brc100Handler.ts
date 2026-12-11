@@ -1,4 +1,6 @@
 import { errorText } from './errorText'
+import { APP_VERSION } from '../version'
+import { formatHandCashBrc263Version } from './brc263Version'
 import { trustsLocalHandCashHosts } from './labs'
 import {
   enrichIdentityIssuance,
@@ -15,6 +17,7 @@ import {
   type WalletRuntime,
 } from './walletRuntime'
 import { Utils, type WalletInterface } from '@bsv/sdk'
+import { isNetworkDisabled } from './networkPrefs'
 import { fetchBlockHeaderForHeight } from './blockHeaders'
 import { createFallbackChainTracker } from './chainTrackerFallback'
 import { brc100HandlerOwner } from '../contracts/brc100Handlers'
@@ -385,13 +388,21 @@ async function verifyHeldRowSpendLabels(
 
 const BNT_TOKEN_FILING = 'bntft'
 const BNT_ITEM_FILING = 'bntnft'
+const IPT_TOKEN_FILING = 'iptft'
+const IPT_ITEM_FILING = 'iptnft'
 const BNT_INPUT_PAGE = 1000
+const TOKEN_FILING_BASKETS: readonly string[] = [
+  BNT_TOKEN_FILING,
+  BNT_ITEM_FILING,
+  IPT_TOKEN_FILING,
+  IPT_ITEM_FILING,
+]
 
 /**
- * The first app input that is a wallet BNT row, or null. An app cannot sign
- * for one, but naming it would still reserve the holder's output.
+ * The first app input that is a wallet BNT or IPT row, or null. An app cannot
+ * sign for one, but naming it would still reserve the holder's output.
  */
-async function bntInputOf(wallet: WalletInterface, args: unknown): Promise<string | null> {
+export async function bntInputOf(wallet: WalletInterface, args: unknown): Promise<string | null> {
   const inputs = args && typeof args === 'object' && !Array.isArray(args)
     ? ((args as { inputs?: unknown[] }).inputs ?? [])
     : []
@@ -403,9 +414,9 @@ async function bntInputOf(wallet: WalletInterface, args: unknown): Promise<strin
     }),
   )
   if (wanted.size === 0) return null
-  for (const basket of [BNT_TOKEN_FILING, BNT_ITEM_FILING]) {
+  for (const basket of TOKEN_FILING_BASKETS) {
     for (let offset = 0; ; offset += BNT_INPUT_PAGE) {
-      const page = await wallet.listOutputs({ basket, tags: ['bnt'], limit: BNT_INPUT_PAGE, offset, seekPermission: false })
+      const page = await wallet.listOutputs({ basket, limit: BNT_INPUT_PAGE, offset, seekPermission: false })
       for (const row of page.outputs ?? []) {
         const outpoint = normalizeOutpoint(row.outpoint)
         if (outpoint && wanted.has(outpoint)) return outpoint
@@ -807,7 +818,7 @@ export async function dispatchWalletMethod(
     case 'clearClaimedCloudHandle':
       return clearClaimedCloudHandlePayload()
     case 'getVersion':
-      return wallet.getVersion({})
+      return { version: formatHandCashBrc263Version(APP_VERSION) }
     case 'getNetwork':
       return wallet.getNetwork({})
     case 'isAuthenticated':
@@ -888,6 +899,16 @@ export async function handleBrc100Request(
   event: HttpRequestEvent,
   runtime: WalletRuntime | null,
 ): Promise<{ status: number; body: string }> {
+  if (isNetworkDisabled()) {
+    return {
+      status: 503,
+      body: JSON.stringify({
+        status: 'error',
+        code: 'NETWORK_DISABLED',
+        description: 'Network access is disabled in wallet settings.',
+      }),
+    }
+  }
   const releaseInbound = noteInboundWalletRequest()
   const method = methodFromPath(event.path)
   const originator = bridgeCallerHost(resolveBridgeCaller(event.headers))
@@ -1166,7 +1187,7 @@ async function handleBrc100RequestInner(
     // unlock or failing substrate detection (WalletClient probes /getVersion
     // and validates version length 7..=30 UTF-8 bytes).
     if (method === 'getVersion') {
-      return { status: 200, body: JSON.stringify({ version: 'wallet-brc100-1.0.0' }) }
+      return { status: 200, body: JSON.stringify({ version: formatHandCashBrc263Version(APP_VERSION) }) }
     }
     if (method === 'getNetwork') {
       return { status: 200, body: JSON.stringify({ network: 'mainnet' }) }
@@ -1464,7 +1485,7 @@ async function handleBrc100RequestInner(
           body: JSON.stringify({
             status: 'error',
             code: 'BNT_WALLET_ONLY',
-            description: `Input ${bntInput} is a BNT output; BNT moves only through transferBntAsset.`,
+            description: `Input ${bntInput} is a BNT/IPT output; BNT and IPT move only through transferBntAsset.`,
           }),
         }
       }

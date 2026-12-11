@@ -9,12 +9,495 @@
 //!     -> `SignedTx` (committed atomically in SQLite; NO `.abort()` method exists)
 
 use crate::layers::HoldingFreshness;
+use handcash_bitcoin::beef::Beef;
+use handcash_bitcoin::bump::Bump;
 use handcash_net::{ChainFetcher, TxSourceKind};
 use handcash_storage::{AccountStore, CommitSignedTx, NewOutputSpec, StorageError, UtxoRecord};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
+
+const MAX_LOCAL_BEEF_UPGRADE_STEPS: usize = 128;
+const NETWORK_UPGRADE_BUDGET: Duration = Duration::from_millis(3_000);
+const FRESH_TX_SKIP_MS: i64 = 15_000;
+const BLOAT_UPGRADE_THRESHOLD_BYTES: usize = 32 * 1024;
+const MAX_NETWORK_UPGRADE_PROBES: usize = 8;
+const NETWORK_UPGRADE_WAVE: usize = 4;
+
+/// Attach any locally stored BUMPs or proven BEEFs from SQLite onto `beef` for `roots`
+/// and their unproven ancestors, so subsequent `to_atomic_bytes` prunes mined subtrees
+/// with zero network calls.
+pub fn upgrade_beef_from_local_store(
+    store: &AccountStore,
+    beef: &mut Beef,
+    roots: &[String],
+) -> bool {
+    beef.link_matching_bumps();
+    let mut checked: HashSet<String> = HashSet::new();
+    let mut any_upgraded = false;
+
+    for _ in 0..MAX_LOCAL_BEEF_UPGRADE_STEPS {
+        let (unproven, missing) = beef.closure_unproven_and_missing(roots);
+        let mut changed = false;
+
+        for id in unproven {
+            if !checked.insert(id.clone()) {
+                continue;
+            }
+            if let Ok(Some(bump_bytes)) = store.get_tx_bump_bytes(&id) {
+                if let Ok(bump) = Bump::from_bytes(&bump_bytes) {
+                    beef.bumps.push(bump);
+                    beef.link_matching_bumps();
+                    if beef.has_matching_bump(&id) {
+                        any_upgraded = true;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if let Ok(Some((kind, bytes))) = store.get_tx_source_bytes(&id) {
+                if kind == "beef" {
+                    if let Ok(mut parsed) = Beef::from_bytes(&bytes) {
+                        parsed.link_matching_bumps();
+                        if parsed.has_matching_bump(&id) {
+                            if let Ok(compact) = parsed.to_atomic_bytes(&id) {
+                                if let Ok(slim) = Beef::from_bytes(&compact) {
+                                    beef.merge_beef(slim);
+                                } else {
+                                    beef.merge_beef(parsed);
+                                }
+                            } else {
+                                beef.merge_beef(parsed);
+                            }
+                            if beef.has_matching_bump(&id) {
+                                any_upgraded = true;
+                                changed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            continue;
+        }
+
+        for id in missing {
+            if !checked.insert(id.clone()) {
+                continue;
+            }
+            let mut added = false;
+            if let Ok(Some((kind, bytes))) = store.get_tx_source_bytes(&id) {
+                if kind == "beef" {
+                    if let Ok(mut parsed) = Beef::from_bytes(&bytes) {
+                        parsed.link_matching_bumps();
+                        if parsed.find_tx(&id).is_some() {
+                            beef.merge_beef(parsed);
+                            added = true;
+                        }
+                    }
+                } else if beef.merge_raw_tx(&bytes).is_ok() {
+                    added = true;
+                }
+            }
+            if !added {
+                if let Ok(Some(raw)) = store.get_tx_raw_bytes(&id) {
+                    if beef.merge_raw_tx(&raw).is_ok() {
+                        added = true;
+                    }
+                }
+            }
+            if let Ok(Some(bump_bytes)) = store.get_tx_bump_bytes(&id) {
+                if let Ok(bump) = Bump::from_bytes(&bump_bytes) {
+                    beef.bumps.push(bump);
+                    beef.link_matching_bumps();
+                    added = true;
+                }
+            }
+            if added {
+                any_upgraded = true;
+                changed = true;
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+
+    any_upgraded
+}
+
+fn bfs_unproven_txids(beef: &Beef, roots: &[String]) -> Vec<String> {
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<String> = roots
+        .iter()
+        .map(|r| r.trim().to_ascii_lowercase())
+        .filter(|r| !r.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    while let Some(cur) = queue.pop_front() {
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        if beef.has_matching_bump(&cur) {
+            continue;
+        }
+        let Some(entry) = beef.txs.get(&cur) else {
+            continue;
+        };
+        if entry.is_txid_only {
+            continue;
+        }
+        out.push(cur.clone());
+        if let Some(tx) = entry.tx.as_ref() {
+            for inp in &tx.inputs {
+                let prev = inp.prev_txid.trim().to_ascii_lowercase();
+                if !visited.contains(&prev) {
+                    queue.push_back(prev);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Bounded, top-down BEEF-only network upgrade pass: probes unproven ancestors
+/// (shallowest first so proving a mined parent prunes its entire subtree in one fetch)
+/// and persists compact proven BEEFs back to SQLite.
+pub async fn upgrade_unproven_beef_from_network(
+    store: &AccountStore,
+    fetcher: &ChainFetcher,
+    beef: &mut Beef,
+    roots: &[String],
+    now_ms: i64,
+) -> bool {
+    let initial_unproven = bfs_unproven_txids(beef, roots);
+    if initial_unproven.is_empty() {
+        return false;
+    }
+    let current_len = if roots.len() == 1 {
+        beef.to_atomic_bytes(&roots[0]).map(|b| b.len()).unwrap_or(0)
+    } else {
+        beef.to_bytes().map(|b| b.len()).unwrap_or(0)
+    };
+    let is_bloated = current_len > BLOAT_UPGRADE_THRESHOLD_BYTES || initial_unproven.len() > 2;
+    let meta_map = store
+        .list_tx_funding_meta(&initial_unproven)
+        .unwrap_or_default();
+
+    let mut probed: HashSet<String> = HashSet::new();
+    let mut total_probes = 0usize;
+    let mut any_upgraded = false;
+
+    let _ = tokio::time::timeout(NETWORK_UPGRADE_BUDGET, async {
+        while total_probes < MAX_NETWORK_UPGRADE_PROBES {
+            let unproven = bfs_unproven_txids(beef, roots);
+            if unproven.is_empty() {
+                break;
+            }
+            let mut wave: Vec<String> = Vec::with_capacity(NETWORK_UPGRADE_WAVE);
+            for id in unproven {
+                if wave.len() >= NETWORK_UPGRADE_WAVE
+                    || total_probes + wave.len() >= MAX_NETWORK_UPGRADE_PROBES
+                {
+                    break;
+                }
+                if probed.contains(&id) {
+                    continue;
+                }
+                let eligible = is_bloated
+                    || meta_map
+                        .get(&id)
+                        .map_or(true, |m| now_ms.saturating_sub(m.created_at_ms) >= FRESH_TX_SKIP_MS);
+                if !eligible {
+                    continue;
+                }
+                probed.insert(id.clone());
+                wave.push(id);
+            }
+            if wave.is_empty() {
+                break;
+            }
+            total_probes += wave.len();
+            let (fetched, _missing) = fetcher.fetch_batch(&wave, false).await;
+            for (id, src) in fetched {
+                if src.kind != TxSourceKind::Beef {
+                    continue;
+                }
+                if let Ok(mut parsed) = Beef::from_bytes(&src.bytes) {
+                    parsed.link_matching_bumps();
+                    if parsed.has_matching_bump(&id) {
+                        if let Ok(compact) = parsed.to_atomic_bytes(&id) {
+                            let _ = store.upsert_tx_blob(&id, "beef", &compact, now_ms);
+                            if let Ok(slim) = Beef::from_bytes(&compact) {
+                                beef.merge_beef(slim);
+                            } else {
+                                beef.merge_beef(parsed);
+                            }
+                        } else {
+                            beef.merge_beef(parsed);
+                        }
+                        any_upgraded = true;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    any_upgraded
+}
+
+/// Result of locally validating a transaction's unproven ancestry against SQLite status,
+/// structural rules, and P2PKH signature verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BeefValidationError {
+    RejectedAncestor {
+        txid: String,
+        status: String,
+        reason: String,
+    },
+    InvalidTransaction {
+        txid: String,
+        reason: String,
+    },
+}
+
+impl fmt::Display for BeefValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RejectedAncestor { txid, status, reason } => {
+                let short = &txid[..txid.len().min(12)];
+                write!(f, "Rejected/invalidated ancestor {short} ({status}): {reason}")
+            }
+            Self::InvalidTransaction { txid, reason } => {
+                let short = &txid[..txid.len().min(12)];
+                write!(f, "Invalid unproven transaction {short}: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BeefValidationError {}
+
+fn is_standard_p2pkh_script(script: &[u8]) -> bool {
+    script.len() == 25
+        && script[0] == 0x76
+        && script[1] == 0xa9
+        && script[2] == 0x14
+        && script[23] == 0x88
+        && script[24] == 0xac
+}
+
+/// True when a network rejection verdict represents a confirmed double-spend rather than
+/// a policy/node rejection or transient error.
+pub fn is_confirmed_double_spend_rejection(
+    reason: &str,
+    conflict_txid: Option<&str>,
+    conflict_outpoints: &[String],
+) -> bool {
+    let has_conflict_tx = conflict_txid
+        .map(str::trim)
+        .is_some_and(|c| c.len() == 64 && c.bytes().all(|b| b.is_ascii_hexdigit()));
+    if has_conflict_tx || !conflict_outpoints.is_empty() {
+        return true;
+    }
+    let low = reason.to_ascii_lowercase();
+    low.contains("double")
+        || low.contains("already spent")
+        || low.contains("utxo_spent")
+        || low.contains("conflict")
+}
+
+fn status_is_rejected_ancestor(status: &str, reason: Option<&str>) -> bool {
+    let st = status.trim().to_ascii_lowercase();
+    if matches!(st.as_str(), "invalidated" | "abandoned") {
+        return true;
+    }
+    if matches!(st.as_str(), "proven_rejected" | "rejected") {
+        return !reason.is_some_and(handcash_net::is_transient_arcade_reason);
+    }
+    false
+}
+
+/// Validate every unproven transaction reachable from `root_txids` inside `beef`:
+/// 1. No tx or direct parent in the unproven closure may be `invalidated`/`proven_rejected`/`rejected`/`abandoned` in `store`.
+/// 2. Every unproven tx must have non-empty inputs/outputs and no duplicate inputs.
+/// 3. Every input whose parent output is present in `beef` must be in-bounds, and standard
+///    25-byte P2PKH inputs must pass local `verify_p2pkh_input` signature/pubkey verification.
+/// 4. When all parent outputs of an unproven tx are present in `beef`, `sum(inputs) >= sum(outputs)`.
+pub fn validate_beef_unproven_txs(
+    store: &AccountStore,
+    beef: &Beef,
+    root_txids: &[String],
+) -> Result<(), BeefValidationError> {
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<String> = root_txids
+        .iter()
+        .map(|r| r.trim().to_ascii_lowercase())
+        .filter(|r| !r.is_empty())
+        .collect();
+    let mut status_check_ids: BTreeSet<String> = BTreeSet::new();
+    let mut unproven_txids: Vec<String> = Vec::new();
+
+    while let Some(cur) = queue.pop_front() {
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        status_check_ids.insert(cur.clone());
+        if beef.has_matching_bump(&cur) {
+            continue;
+        }
+        let Some(entry) = beef.txs.get(&cur) else {
+            continue;
+        };
+        if entry.is_txid_only {
+            continue;
+        }
+        let Some(tx) = entry.tx.as_ref() else {
+            continue;
+        };
+        unproven_txids.push(cur.clone());
+        for inp in &tx.inputs {
+            let prev = inp.prev_txid.trim().to_ascii_lowercase();
+            if !prev.is_empty() {
+                status_check_ids.insert(prev.clone());
+                if !visited.contains(&prev) {
+                    queue.push_back(prev);
+                }
+            }
+        }
+    }
+
+    if !status_check_ids.is_empty() {
+        let id_vec: Vec<String> = status_check_ids.into_iter().collect();
+        if let Ok(statuses) = store.list_tx_statuses_and_reasons(&id_vec) {
+            for tid in &id_vec {
+                if let Some((st, reason)) = statuses.get(tid) {
+                    if status_is_rejected_ancestor(st, reason.as_deref()) {
+                        return Err(BeefValidationError::RejectedAncestor {
+                            txid: tid.clone(),
+                            status: st.clone(),
+                            reason: reason
+                                .clone()
+                                .filter(|r| !r.trim().is_empty())
+                                .unwrap_or_else(|| "rejected or invalidated transaction".into()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    for tid in unproven_txids {
+        let Some(tx) = beef.find_tx(&tid) else {
+            continue;
+        };
+        if tx.inputs.is_empty() {
+            return Err(BeefValidationError::InvalidTransaction {
+                txid: tid,
+                reason: "transaction has no inputs".into(),
+            });
+        }
+        if tx.outputs.is_empty() {
+            return Err(BeefValidationError::InvalidTransaction {
+                txid: tid,
+                reason: "transaction has no outputs".into(),
+            });
+        }
+        let mut seen_inputs: HashSet<(String, u32)> = HashSet::with_capacity(tx.inputs.len());
+        let mut all_parents_present = true;
+        let mut total_in: u64 = 0;
+        for (vin, inp) in tx.inputs.iter().enumerate() {
+            let prev_id = inp.prev_txid.trim().to_ascii_lowercase();
+            if !seen_inputs.insert((prev_id.clone(), inp.prev_vout)) {
+                return Err(BeefValidationError::InvalidTransaction {
+                    txid: tid,
+                    reason: format!("duplicate input {}:{} at vin {vin}", prev_id, inp.prev_vout),
+                });
+            }
+            if let Some(parent) = beef.find_tx(&prev_id) {
+                let Some(prev_out) = parent.outputs.get(inp.prev_vout as usize) else {
+                    return Err(BeefValidationError::InvalidTransaction {
+                        txid: tid,
+                        reason: format!("input {vin} references out-of-range vout {} on {}", inp.prev_vout, prev_id),
+                    });
+                };
+                total_in = total_in.saturating_add(prev_out.satoshis);
+                if is_standard_p2pkh_script(&prev_out.locking_script) {
+                    match handcash_bitcoin::signer::verify_p2pkh_input(
+                        tx,
+                        vin,
+                        &prev_out.locking_script,
+                        prev_out.satoshis,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err(BeefValidationError::InvalidTransaction {
+                                txid: tid,
+                                reason: format!("input {vin} failed local P2PKH signature verification"),
+                            });
+                        }
+                        Err(e) => {
+                            return Err(BeefValidationError::InvalidTransaction {
+                                txid: tid,
+                                reason: format!("input {vin} P2PKH verification error: {e}"),
+                            });
+                        }
+                    }
+                }
+            } else {
+                all_parents_present = false;
+            }
+        }
+        if all_parents_present {
+            let mut total_out: u64 = 0;
+            for out in &tx.outputs {
+                total_out = total_out.checked_add(out.satoshis).ok_or_else(|| {
+                    BeefValidationError::InvalidTransaction {
+                        txid: tid.clone(),
+                        reason: "output satoshis overflow".into(),
+                    }
+                })?;
+            }
+            if total_out > total_in {
+                return Err(BeefValidationError::InvalidTransaction {
+                    txid: tid,
+                    reason: format!("outputs ({total_out} sats) exceed inputs ({total_in} sats)"),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Validate an incoming raw transaction against structural rules and local SQLite parent statuses.
+pub fn validate_raw_tx_against_store(
+    store: &AccountStore,
+    raw_bytes: &[u8],
+) -> Result<String, BeefValidationError> {
+    let tx = handcash_bitcoin::tx::Transaction::from_bytes(raw_bytes).map_err(|e| {
+        BeefValidationError::InvalidTransaction {
+            txid: String::new(),
+            reason: format!("invalid raw transaction bytes: {e}"),
+        }
+    })?;
+    let tid = tx.txid_hex().map_err(|e| BeefValidationError::InvalidTransaction {
+        txid: String::new(),
+        reason: format!("txid calculation failed: {e}"),
+    })?;
+    let mut beef = Beef::default();
+    let _ = beef.merge_raw_tx(raw_bytes);
+    // Attach any locally cached parent raw_tx/BEEF blobs so direct P2PKH inputs can be verified too.
+    upgrade_beef_from_local_store(store, &mut beef, std::slice::from_ref(&tid));
+    validate_beef_unproven_txs(store, &beef, std::slice::from_ref(&tid))?;
+    Ok(tid)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -211,18 +694,91 @@ impl DraftPlan {
         for txid in &required {
             if let Some((kind_str, bytes)) = self.lease.store.get_tx_source_bytes(txid)? {
                 if kind_str == "beef" {
-                    let beef_has_tx = handcash_bitcoin::beef::Beef::from_bytes(&bytes)
+                    let parsed_opt = Beef::from_bytes(&bytes)
                         .ok()
-                        .is_some_and(|b| b.find_tx(txid).is_some());
-                    if beef_has_tx {
-                        sources.insert(txid.clone(), (TxSourceKind::Beef, bytes));
+                        .filter(|b| b.find_tx(txid).is_some());
+                    if let Some(mut beef) = parsed_opt {
+                        upgrade_beef_from_local_store(&self.lease.store, &mut beef, std::slice::from_ref(txid));
+                        if !beef.has_matching_bump(txid) {
+                            if let Some(net) = fetcher {
+                                upgrade_unproven_beef_from_network(
+                                    &self.lease.store,
+                                    net,
+                                    &mut beef,
+                                    std::slice::from_ref(txid),
+                                    now_ms,
+                                )
+                                .await;
+                            }
+                        }
+                        let compact = beef.to_atomic_bytes(txid).unwrap_or_else(|_| bytes.clone());
+                        if compact.len() < bytes.len() {
+                            let _ = self.lease.store.upsert_tx_blob(txid, "beef", &compact, now_ms);
+                        }
+                        sources.insert(txid.clone(), (TxSourceKind::Beef, compact));
                     } else if let Some(raw_bytes) = self.lease.store.get_tx_raw_bytes(txid)? {
-                        sources.insert(txid.clone(), upgrade_raw_with_local_bump(txid, raw_bytes));
+                        let upgraded = upgrade_raw_with_local_bump(txid, raw_bytes);
+                        if upgraded.0 == TxSourceKind::RawTx {
+                            let mut beef = Beef::default();
+                            if beef.merge_raw_tx(&upgraded.1).is_ok() {
+                                upgrade_beef_from_local_store(&self.lease.store, &mut beef, std::slice::from_ref(txid));
+                                if !beef.has_matching_bump(txid) {
+                                    if let Some(net) = fetcher {
+                                        upgrade_unproven_beef_from_network(
+                                            &self.lease.store,
+                                            net,
+                                            &mut beef,
+                                            std::slice::from_ref(txid),
+                                            now_ms,
+                                        )
+                                        .await;
+                                    }
+                                }
+                                if beef.has_matching_bump(txid) || beef.txs.len() > 1 {
+                                    if let Ok(compact) = beef.to_atomic_bytes(txid) {
+                                        if beef.has_matching_bump(txid) {
+                                            let _ = self.lease.store.upsert_tx_blob(txid, "beef", &compact, now_ms);
+                                        }
+                                        sources.insert(txid.clone(), (TxSourceKind::Beef, compact));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        sources.insert(txid.clone(), upgraded);
                     } else {
                         missing.push(txid.clone());
                     }
                 } else {
-                    sources.insert(txid.clone(), upgrade_raw_with_local_bump(txid, bytes));
+                    let upgraded = upgrade_raw_with_local_bump(txid, bytes);
+                    if upgraded.0 == TxSourceKind::RawTx {
+                        let mut beef = Beef::default();
+                        if beef.merge_raw_tx(&upgraded.1).is_ok() {
+                            upgrade_beef_from_local_store(&self.lease.store, &mut beef, std::slice::from_ref(txid));
+                            if !beef.has_matching_bump(txid) {
+                                if let Some(net) = fetcher {
+                                    upgrade_unproven_beef_from_network(
+                                        &self.lease.store,
+                                        net,
+                                        &mut beef,
+                                        std::slice::from_ref(txid),
+                                        now_ms,
+                                    )
+                                    .await;
+                                }
+                            }
+                            if beef.has_matching_bump(txid) || beef.txs.len() > 1 {
+                                if let Ok(compact) = beef.to_atomic_bytes(txid) {
+                                    if beef.has_matching_bump(txid) {
+                                        let _ = self.lease.store.upsert_tx_blob(txid, "beef", &compact, now_ms);
+                                    }
+                                    sources.insert(txid.clone(), (TxSourceKind::Beef, compact));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    sources.insert(txid.clone(), upgraded);
                 }
             } else {
                 missing.push(txid.clone());
@@ -233,16 +789,25 @@ impl DraftPlan {
             if let Some(net) = fetcher {
                 let (fetched, still_missing) = net.fetch_batch(&missing, allow_raw).await;
                 for (txid, src) in fetched {
-                    // Cache fetched blob locally and link it on `transactions` so future spends hit SQLite instantly.
-                    let kind_label = match src.kind {
-                        TxSourceKind::Beef => "beef",
-                        TxSourceKind::RawTx => "raw_tx",
+                    // Cache fetched blob locally (pruned to AtomicBEEF when BEEF) so future spends hit SQLite instantly.
+                    let (kind_label, store_bytes) = match src.kind {
+                        TxSourceKind::Beef => {
+                            let compact = Beef::from_bytes(&src.bytes)
+                                .ok()
+                                .and_then(|mut b| {
+                                    b.link_matching_bumps();
+                                    b.to_atomic_bytes(&txid).ok()
+                                })
+                                .unwrap_or(src.bytes);
+                            ("beef", compact)
+                        }
+                        TxSourceKind::RawTx => ("raw_tx", src.bytes),
                     };
                     let _ = self
                         .lease
                         .store
-                        .upsert_tx_blob(&txid, kind_label, &src.bytes, now_ms);
-                    sources.insert(txid, (src.kind, src.bytes));
+                        .upsert_tx_blob(&txid, kind_label, &store_bytes, now_ms);
+                    sources.insert(txid, (src.kind, store_bytes));
                 }
                 missing = still_missing;
             }
@@ -599,6 +1164,287 @@ mod tests {
         let draft = DraftPlan::reserve(Arc::clone(&store), "pay-beef-fb", std::slice::from_ref(&op), 2_000, 30_000).unwrap();
         let hydrated = draft.hydrate(None, false, 2_000).await.unwrap();
         assert_eq!(hydrated.source_for(&parent_txid), &(TxSourceKind::RawTx, vec![4, 5, 6, 7]));
+        let _ = std::fs::remove_file(store.path());
+    }
+
+    fn make_test_tx(prev_txid: &str, payload_len: usize, sats: u64) -> (String, Vec<u8>) {
+        let mut script = vec![0x00, 0x6a]; // OP_FALSE OP_RETURN
+        if payload_len > 0 {
+            script.push(0x4d); // OP_PUSHDATA2
+            script.extend_from_slice(&(payload_len as u16).to_le_bytes());
+            script.extend(std::iter::repeat(0xab).take(payload_len));
+        }
+        let tx = handcash_bitcoin::tx::Transaction {
+            version: 1,
+            inputs: vec![handcash_bitcoin::tx::TxInput {
+                prev_txid: prev_txid.to_string(),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![
+                handcash_bitcoin::tx::TxOutput {
+                    satoshis: sats,
+                    locking_script: vec![0x51],
+                },
+                handcash_bitcoin::tx::TxOutput {
+                    satoshis: 0,
+                    locking_script: script,
+                },
+            ],
+            lock_time: 0,
+        };
+        let raw = tx.to_bytes().unwrap();
+        let txid = tx.txid_hex().unwrap();
+        (txid, raw)
+    }
+
+    fn make_single_tx_bump(txid_hex: &str, block_height: u64) -> Bump {
+        let raw = handcash_primitives::encoding::decode_hex(txid_hex).unwrap();
+        let mut le = [0u8; 32];
+        for i in 0..32 {
+            le[i] = raw[31 - i];
+        }
+        Bump {
+            block_height,
+            path: vec![vec![handcash_bitcoin::bump::BumpLeaf {
+                offset: 0,
+                hash: Some(le),
+                txid: true,
+                duplicate: false,
+            }]],
+        }
+    }
+
+    #[tokio::test]
+    async fn hydrate_prunes_mined_ancestor_from_cached_beef_and_compacts_blob() {
+        let store = temp_store("prune-mined-ancestor");
+        // Build grandparent (60 KB bloat) -> parent -> child.
+        let (gp_txid, gp_raw) = make_test_tx(&"11".repeat(32), 60_000, 50_000);
+        let (p_txid, p_raw) = make_test_tx(&gp_txid, 0, 40_000);
+        let (c_txid, c_raw) = make_test_tx(&p_txid, 0, 30_000);
+
+        // Seed child's cached BEEF with all three unproven txs (>60 KB).
+        let mut bloated = Beef::default();
+        bloated.merge_raw_tx(&gp_raw).unwrap();
+        bloated.merge_raw_tx(&p_raw).unwrap();
+        bloated.merge_raw_tx(&c_raw).unwrap();
+        let bloated_bytes = bloated.to_atomic_bytes(&c_txid).unwrap();
+        assert!(bloated_bytes.len() > 60_000);
+
+        store.upsert_tx_blob(&p_txid, "raw_tx", &p_raw, 1_000).unwrap();
+        store.upsert_tx_blob(&c_txid, "beef", &bloated_bytes, 1_000).unwrap();
+        store.upsert_tx_blob(&c_txid, "raw_tx", &c_raw, 1_000).unwrap();
+        let op = format!("{c_txid}.0");
+        store
+            .upsert_utxo(
+                &UtxoRecord {
+                    outpoint: op.clone(),
+                    txid: c_txid.clone(),
+                    vout: 0,
+                    satoshis: 30_000,
+                    basket: "default".into(),
+                    state: UtxoState::UnconfirmedChange,
+                    is_change: true,
+                    derivation_json: None,
+                    script_blob_hash: None,
+                    spent_by_txid: None,
+                },
+                1_000,
+            )
+            .unwrap();
+
+        // Later, parent is mined and its BUMP is stored via mark_tx_mined.
+        let p_bump = make_single_tx_bump(&p_txid, 850_001);
+        let p_root = p_bump.compute_merkle_root(&p_txid).unwrap();
+        store
+            .mark_tx_mined(&p_txid, 850_001, &p_root, &p_bump.to_bytes(), 2_000)
+            .unwrap();
+
+        let draft = DraftPlan::reserve(Arc::clone(&store), "spend-child", std::slice::from_ref(&op), 3_000, 30_000).unwrap();
+        let hydrated = draft.hydrate(None, false, 3_000).await.unwrap();
+        let (kind, slim_bytes) = hydrated.source_for(&c_txid);
+        assert_eq!(*kind, TxSourceKind::Beef);
+        assert!(slim_bytes.len() < 2_000, "expected pruned BEEF < 2KB, got {}", slim_bytes.len());
+
+        let parsed = Beef::from_bytes(slim_bytes).unwrap();
+        assert!(parsed.find_tx(&c_txid).is_some());
+        assert!(parsed.find_tx(&p_txid).is_some());
+        assert!(parsed.has_matching_bump(&p_txid));
+        assert!(parsed.find_tx(&gp_txid).is_none(), "mined parent's 60KB grandparent must be pruned");
+
+        // Stored SQLite BEEF blob for child must also have been compacted.
+        let (_, persisted) = store.get_tx_source_bytes(&c_txid).unwrap().unwrap();
+        assert!(persisted.len() < 2_000);
+        let _ = std::fs::remove_file(store.path());
+    }
+
+    #[tokio::test]
+    async fn hydrate_attaches_local_bump_to_cached_beef_of_mined_subject_tx() {
+        let store = temp_store("prune-mined-subject");
+        let (p_txid, p_raw) = make_test_tx(&"22".repeat(32), 60_000, 50_000);
+        let (c_txid, c_raw) = make_test_tx(&p_txid, 0, 40_000);
+
+        let mut bloated = Beef::default();
+        bloated.merge_raw_tx(&p_raw).unwrap();
+        bloated.merge_raw_tx(&c_raw).unwrap();
+        let bloated_bytes = bloated.to_atomic_bytes(&c_txid).unwrap();
+        assert!(bloated_bytes.len() > 60_000);
+
+        store.upsert_tx_blob(&c_txid, "beef", &bloated_bytes, 1_000).unwrap();
+        store.upsert_tx_blob(&c_txid, "raw_tx", &c_raw, 1_000).unwrap();
+        let op = format!("{c_txid}.0");
+        store
+            .upsert_utxo(
+                &UtxoRecord {
+                    outpoint: op.clone(),
+                    txid: c_txid.clone(),
+                    vout: 0,
+                    satoshis: 40_000,
+                    basket: "default".into(),
+                    state: UtxoState::Spendable,
+                    is_change: true,
+                    derivation_json: None,
+                    script_blob_hash: None,
+                    spent_by_txid: None,
+                },
+                1_000,
+            )
+            .unwrap();
+
+        // Child itself gets mined (bump_blob_hash populated without rewriting beef_blob_hash).
+        let c_bump = make_single_tx_bump(&c_txid, 850_002);
+        let c_root = c_bump.compute_merkle_root(&c_txid).unwrap();
+        store
+            .mark_tx_mined(&c_txid, 850_002, &c_root, &c_bump.to_bytes(), 2_000)
+            .unwrap();
+
+        let draft = DraftPlan::reserve(Arc::clone(&store), "spend-mined-child", std::slice::from_ref(&op), 3_000, 30_000).unwrap();
+        let hydrated = draft.hydrate(None, false, 3_000).await.unwrap();
+        let (kind, slim_bytes) = hydrated.source_for(&c_txid);
+        assert_eq!(*kind, TxSourceKind::Beef);
+        assert!(slim_bytes.len() < 1_000, "expected single proven tx BEEF < 1KB, got {}", slim_bytes.len());
+
+        let parsed = Beef::from_bytes(slim_bytes).unwrap();
+        assert!(parsed.has_matching_bump(&c_txid));
+        assert!(parsed.find_tx(&p_txid).is_none(), "60KB parent must be pruned once subject has a BUMP");
+        let _ = std::fs::remove_file(store.path());
+    }
+
+    #[test]
+    fn validate_beef_unproven_txs_accepts_valid_and_rejects_bad_sig_or_rejected_ancestor() {
+        use handcash_bitcoin::signer::{
+            p2pkh_locking_script_from_pubkey, sign_p2pkh_input, SIGHASH_ALL_FORKID,
+        };
+        use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
+        use handcash_primitives::keys::SecretKeyBytes;
+
+        let store = temp_store("validate-beef-unproven");
+        let right_key = SecretKeyBytes::from_bytes([0x11; 32]).unwrap();
+        let wrong_key = SecretKeyBytes::from_bytes([0x22; 32]).unwrap();
+        let right_lock = p2pkh_locking_script_from_pubkey(&right_key.public_key_compressed().unwrap());
+
+        // Mined parent tx paying right_lock (10_000 sats).
+        let parent = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "00".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 10_000,
+                locking_script: right_lock.clone(),
+            }],
+            lock_time: 0,
+        };
+        let parent_raw = parent.to_bytes().unwrap();
+        let parent_txid = parent.txid_hex().unwrap();
+        let parent_bump = make_single_tx_bump(&parent_txid, 900_000);
+
+        // 1. Validly signed child passes.
+        let mut valid_child = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: parent_txid.clone(),
+                prev_vout: 0,
+                unlocking_script: Vec::new(),
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 9_800,
+                locking_script: right_lock.clone(),
+            }],
+            lock_time: 0,
+        };
+        sign_p2pkh_input(&mut valid_child, 0, &right_key, &right_lock, 10_000, SIGHASH_ALL_FORKID).unwrap();
+        let valid_child_txid = valid_child.txid_hex().unwrap();
+        let mut valid_beef = Beef::default();
+        valid_beef.merge_raw_tx(&parent_raw).unwrap();
+        valid_beef.bumps.push(parent_bump.clone());
+        valid_beef.merge_raw_tx(&valid_child.to_bytes().unwrap()).unwrap();
+        valid_beef.link_matching_bumps();
+        assert!(validate_beef_unproven_txs(&store, &valid_beef, std::slice::from_ref(&valid_child_txid)).is_ok());
+
+        // 2. Wrong-key signed child (OP_EQUALVERIFY failure) is caught immediately.
+        let mut bad_child = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: parent_txid.clone(),
+                prev_vout: 0,
+                unlocking_script: Vec::new(),
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 9_800,
+                locking_script: right_lock.clone(),
+            }],
+            lock_time: 0,
+        };
+        sign_p2pkh_input(&mut bad_child, 0, &wrong_key, &right_lock, 10_000, SIGHASH_ALL_FORKID).unwrap();
+        let bad_child_txid = bad_child.txid_hex().unwrap();
+        let mut bad_beef = Beef::default();
+        bad_beef.merge_raw_tx(&parent_raw).unwrap();
+        bad_beef.bumps.push(parent_bump);
+        bad_beef.merge_raw_tx(&bad_child.to_bytes().unwrap()).unwrap();
+        bad_beef.link_matching_bumps();
+        assert!(matches!(
+            validate_beef_unproven_txs(&store, &bad_beef, std::slice::from_ref(&bad_child_txid)),
+            Err(BeefValidationError::InvalidTransaction { ref txid, .. }) if txid == &bad_child_txid
+        ));
+
+        // 3. Grandchild spending a proven_rejected parent in store is caught immediately.
+        store.upsert_tx_blob(&valid_child_txid, "raw_tx", &valid_child.to_bytes().unwrap(), 1_000).unwrap();
+        store.mark_tx_rejected(
+            &valid_child_txid,
+            "proven_rejected",
+            "TX_INVALID (31): Script failed an OP_EQUALVERIFY operation",
+            None,
+            2_000,
+        ).unwrap();
+        let mut grandchild = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: valid_child_txid.clone(),
+                prev_vout: 0,
+                unlocking_script: Vec::new(),
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 9_000,
+                locking_script: right_lock.clone(),
+            }],
+            lock_time: 0,
+        };
+        sign_p2pkh_input(&mut grandchild, 0, &right_key, &right_lock, 9_800, SIGHASH_ALL_FORKID).unwrap();
+        let gc_txid = grandchild.txid_hex().unwrap();
+        valid_beef.merge_raw_tx(&grandchild.to_bytes().unwrap()).unwrap();
+        assert!(matches!(
+            validate_beef_unproven_txs(&store, &valid_beef, std::slice::from_ref(&gc_txid)),
+            Err(BeefValidationError::RejectedAncestor { ref txid, .. }) if txid == &valid_child_txid
+        ));
+
         let _ = std::fs::remove_file(store.path());
     }
 }

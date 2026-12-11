@@ -1568,6 +1568,140 @@ pub fn sweep_source_coins(
     Ok(txid)
 }
 
+/// Sweep 1-sat legacy item UTXOs from `src.item_utxos` into the active wallet's `1sat`
+/// destination address, funded by `src.cash_utxos` (when present) or wallet change,
+/// checkpointed before broadcast (`phraseSweep.ts` / `itemMigrate` parity).
+pub fn sweep_source_items(
+    services: &AppServices,
+    scope: &AccountScope,
+    source_id: &str,
+    selected_outpoints: Option<&[String]>,
+    destination_address: &str,
+) -> Result<String, String> {
+    let held_here = services
+        .list_vault_accounts()
+        .into_iter()
+        .find(|a| a.index == scope.account_index)
+        .map(|a| a.held_here)
+        .unwrap_or(true);
+    if !held_here {
+        return Err("Active account is held on another device. Switch to a held account before sweeping items.".into());
+    }
+    let mut src = get_source_for_account(services, scope, source_id)
+        .ok_or_else(|| "Legacy source not found for this account.".to_string())?;
+    let items: Vec<LegacyUtxo> = src
+        .item_utxos
+        .iter()
+        .filter(|u| {
+            selected_outpoints.map_or(true, |sel| {
+                let op = format!("{}_{}", u.txid, u.vout);
+                sel.iter().any(|s| s.eq_ignore_ascii_case(&op))
+            })
+        })
+        .cloned()
+        .collect();
+    if items.is_empty() {
+        return Err("No 1-sat items selected or found to sweep.".into());
+    }
+    let dest_script = address_to_locking_script(destination_address)
+        .map_err(|e| format!("Invalid destination address: {e}"))?;
+    let mut inputs = Vec::new();
+    let mut input_outpoints = Vec::new();
+    let mut outputs = Vec::new();
+    let mut total_in = 0u64;
+    for item in &items {
+        let dk = src
+            .keys
+            .iter()
+            .find(|k| k.address == item.address)
+            .ok_or_else(|| format!("Missing signing key for item {}", item.address))?;
+        let pk = dk.privkey.public_key_compressed().map_err(|e| e.to_string())?;
+        let locking_script = p2pkh_locking_script_from_pubkey(&pk);
+        total_in = total_in.saturating_add(item.satoshis);
+        input_outpoints.push(format!("{}_{}", item.txid, item.vout));
+        inputs.push(SigningInputSpec {
+            prev_txid: item.txid.clone(),
+            prev_vout: item.vout,
+            satoshis: item.satoshis,
+            locking_script,
+            privkey: dk.privkey.clone(),
+        });
+        // Preserve 1-sat output continuity in index order for BRC-150 lineage.
+        outputs.push(TxOutput {
+            satoshis: 1,
+            locking_script: dest_script.clone(),
+        });
+    }
+    // Append cash UTXOs from the legacy source to cover the network fee.
+    for utxo in &src.cash_utxos {
+        let Some(dk) = src.keys.iter().find(|k| k.address == utxo.address) else {
+            continue;
+        };
+        let pk = dk.privkey.public_key_compressed().map_err(|e| e.to_string())?;
+        let locking_script = p2pkh_locking_script_from_pubkey(&pk);
+        total_in = total_in.saturating_add(utxo.satoshis);
+        input_outpoints.push(format!("{}_{}", utxo.txid, utxo.vout));
+        inputs.push(SigningInputSpec {
+            prev_txid: utxo.txid.clone(),
+            prev_vout: utxo.vout,
+            satoshis: utxo.satoshis,
+            locking_script,
+            privkey: dk.privkey.clone(),
+        });
+    }
+    let fee = estimate_p2pkh_fee(inputs.len(), &outputs, 100);
+    let item_sats = items.len() as u64;
+    if total_in < item_sats.saturating_add(fee) {
+        return Err(format!(
+            "Legacy source needs at least {} sats to cover fee ({fee} sats) for {} item(s).",
+            item_sats.saturating_add(fee),
+            items.len()
+        ));
+    }
+    let change = total_in - item_sats - fee;
+    if change >= 1 {
+        outputs.push(TxOutput {
+            satoshis: change,
+            locking_script: dest_script.clone(),
+        });
+    }
+    let (tx, _, _) = build_and_sign_p2pkh_tx(&inputs, outputs, None, 100)
+        .map_err(|e| format!("Could not sign 1-sat item sweep tx: {e}"))?;
+    let raw_bytes = tx.to_bytes().map_err(|e| format!("Could not serialize item sweep tx: {e}"))?;
+    let raw_hex = encode_hex(&raw_bytes);
+    let txid = tx.txid_hex().map_err(|e| format!("Could not compute item sweep txid: {e}"))?;
+
+    for op in &input_outpoints {
+        src.checkpoint.swept_outpoints.insert(op.clone());
+    }
+    src.checkpoint.signed_sweeps.push(SignedSweepRecord {
+        txid: txid.clone(),
+        raw_tx_hex: raw_hex.clone(),
+        destination: destination_address.to_string(),
+        input_outpoints: input_outpoints.clone(),
+        satoshis: item_sats.saturating_add(change),
+        broadcast_confirmed: false,
+        created_at_ms: now_ms(),
+    });
+    src.checkpoint.updated_at_ms = now_ms();
+    save_source_for_account(services, scope, src.clone())?;
+
+    let net = if src.testnet { "test" } else { "main" };
+    broadcast_raw_tx_woc(net, &raw_hex)?;
+
+    if let Some(last) = src.checkpoint.signed_sweeps.iter_mut().rev().find(|r| r.txid == txid) {
+        last.broadcast_confirmed = true;
+    }
+    let swept_set: BTreeSet<String> = input_outpoints.into_iter().collect();
+    src.item_utxos.retain(|u| !swept_set.contains(&format!("{}_{}", u.txid, u.vout)));
+    src.cash_utxos.retain(|u| !swept_set.contains(&format!("{}_{}", u.txid, u.vout)));
+    src.last_sweep_txid = Some(txid.clone());
+    src.last_sweep_summary = Some(format!("Swept {} 1-sat item(s) in {txid}", items.len()));
+    src.checkpoint.updated_at_ms = now_ms();
+    save_source_for_account(services, scope, src)?;
+    Ok(txid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

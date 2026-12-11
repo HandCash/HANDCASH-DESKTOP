@@ -12,7 +12,11 @@ use crate::ui::primitives::{DeferredImage, LoadingSpinner};
 use aeon_dioxus::{use_aeon_machine, use_aeon_machine_with};
 use aeon_ui::{button, field};
 use dioxus::prelude::*;
-use handcash_machines::bnt_holdings::{BntHoldingsEvent, BntHoldingsInput, BntHoldingsMachine};
+use handcash_machines::bnt_holdings::{
+    parse_token_amount, BntAssetKind, BntAssetSummary, BntHoldingsEvent, BntHoldingsInput,
+    BntHoldingsMachine, CacheState, CacheView,
+};
+use std::sync::Arc;
 use handcash_machines::model_viewer::{ModelViewerEvent, ModelViewerMachine, ModelViewerState};
 
 /// 1:1 port of `src/components/FungibleTokenFace.tsx`.
@@ -282,6 +286,111 @@ pub fn CollectableListedMark(
     }
 }
 
+/// Format base-unit token balances with decimal places and grouping (matching TS `formatTokenAmount`).
+pub fn format_token_amount_str(raw: &str, dec: u8) -> String {
+    let digits: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return "0".to_string();
+    }
+    let d = dec as usize;
+    if d == 0 {
+        return group_decimal_digits(trimmed);
+    }
+    let (whole_raw, frac_raw) = if trimmed.len() <= d {
+        ("0".to_string(), format!("{}{trimmed}", "0".repeat(d - trimmed.len())))
+    } else {
+        let split = trimmed.len() - d;
+        (trimmed[..split].to_string(), trimmed[split..].to_string())
+    };
+    let frac = frac_raw.trim_end_matches('0');
+    let whole = group_decimal_digits(&whole_raw);
+    if frac.is_empty() {
+        whole
+    } else {
+        format!("{whole}.{frac}")
+    }
+}
+
+fn group_decimal_digits(digits: &str) -> String {
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn bnt_supply_label_from_snapshot(a: &crate::bnt_native::SnapshotBntAsset) -> Option<String> {
+    if a.kind == "item" {
+        return None;
+    }
+    let lbl = a
+        .sym
+        .as_deref()
+        .or(a.name.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(a.asset_id.as_str());
+    match a.supply_policy.as_str() {
+        "fixed" => Some("Fixed supply".to_string()),
+        "open" => Some("Open supply, no cap".to_string()),
+        "capped" => {
+            let mut caps = Vec::new();
+            if let Some(ref max) = a.supply_max {
+                let max_fmt = format!("{} {lbl}", format_token_amount_str(max, a.dec));
+                if let Some(ref issued_u) = a.supply_issued_units {
+                    let iss_fmt = format!("{} {lbl}", format_token_amount_str(issued_u, a.dec));
+                    caps.push(format!("{iss_fmt} of {max_fmt} minted"));
+                } else {
+                    caps.push(format!("capped at {max_fmt}"));
+                }
+            }
+            if let Some(ref size) = a.supply_size {
+                if let Some(ref issued_m) = a.supply_issued_members {
+                    caps.push(format!("{issued_m} of {size} items"));
+                } else {
+                    caps.push(format!("up to {size} items"));
+                }
+            }
+            if caps.is_empty() {
+                Some("Capped supply".to_string())
+            } else {
+                Some(format!("Capped supply: {}", caps.join(", ")))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Convert a `SnapshotBntAsset` into a `BntAssetView` for `BntChip` / `TokenShelf` / `BntShelf`.
+pub fn bnt_asset_view_from_snapshot(a: &crate::bnt_native::SnapshotBntAsset) -> BntAssetView {
+    let amount_display = if a.kind == "item" {
+        if a.collection.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+            "Collection item".to_string()
+        } else {
+            "Item".to_string()
+        }
+    } else {
+        format_token_amount_str(&a.balance, a.dec)
+    };
+    BntAssetView {
+        asset_id: a.asset_id.clone(),
+        sym: a.sym.clone().unwrap_or_default(),
+        name: a.name.clone().unwrap_or_default(),
+        kind: a.kind.clone(),
+        amount_display,
+        supply_label: bnt_supply_label_from_snapshot(a),
+        image_url: a.image_url.clone(),
+    }
+}
+
 /// BNT asset summary for `BntShelf`, `TokenShelf`, and `BntChip`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BntAssetView {
@@ -378,22 +487,151 @@ pub fn TokenShelf(
     }
 }
 
+fn resolve_bnt_recipient_key(
+    services: &crate::state::AppServices,
+    summary: &crate::state::SessionSummary,
+    raw: &str,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a recipient $handle or identity key.".to_string());
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.len() == 66
+        && (low.starts_with("02") || low.starts_with("03"))
+        && low.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Ok(low);
+    }
+    let needle = low.trim_start_matches('$');
+    let own_handle = summary
+        .handle
+        .trim()
+        .trim_start_matches('$')
+        .to_ascii_lowercase();
+    if !own_handle.is_empty() && needle == own_handle {
+        return Ok(summary.identity_key.to_ascii_lowercase());
+    }
+    if let Some(friend) = services.list_friends().into_iter().find(|f| {
+        f.handle
+            .as_deref()
+            .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
+            .is_some_and(|h| h == needle)
+            || f.label.trim().trim_start_matches('$').to_ascii_lowercase() == needle
+    }) {
+        return Ok(friend.identity_key.trim().to_ascii_lowercase());
+    }
+    Err(format!(
+        "Could not resolve recipient '{trimmed}'. Use a contact's $handle or a 66-hex identity key."
+    ))
+}
+
 /// 1:1 port of `src/components/BntShelf.tsx`.
 #[component]
 pub fn BntShelf(
     assets: Vec<BntAssetView>,
+    #[props(default)] all_assets: Vec<crate::bnt_native::SnapshotBntAsset>,
+    #[props(default)] composing_ext: Option<Signal<Option<String>>>,
     #[props(default = "grid".to_string())] view: String,
     #[props(default)] error: Option<String>,
 ) -> Element {
+    let services = try_use_context::<Arc<crate::state::AppServices>>();
     let holdings_chart = use_aeon_machine_with::<BntHoldingsMachine>(BntHoldingsInput {
         key: "bnt-shelf".to_string(),
     });
     let mut recipient = use_signal(String::new);
     let mut amount = use_signal(String::new);
+    let action_chart = use_aeon_machine::<handcash_machines::async_action::AsyncActionMachine>();
+
+    // Keep `BntHoldingsMachine` fed with all held BNT assets so it enters `ready.browsing`
+    // and validates `Open { asset_id }` / `Close` transitions.
+    let chart_summaries: Vec<BntAssetSummary> = if !all_assets.is_empty() {
+        all_assets
+            .iter()
+            .map(|a| BntAssetSummary {
+                asset_id: a.asset_id.clone(),
+                kind: if a.kind == "item" {
+                    BntAssetKind::Item
+                } else {
+                    BntAssetKind::Token
+                },
+                mode: a.mode.clone(),
+                sym: a.sym.clone(),
+                dec: a.dec,
+                issuers: a.issuers.clone(),
+                balance: a.balance.clone(),
+                outputs: a.outputs,
+                authority: a.authority,
+                deploy: a.deploy.clone(),
+            })
+            .collect()
+    } else {
+        assets
+            .iter()
+            .map(|a| BntAssetSummary {
+                asset_id: a.asset_id.clone(),
+                kind: if a.kind == "item" {
+                    BntAssetKind::Item
+                } else {
+                    BntAssetKind::Token
+                },
+                mode: "open".to_string(),
+                sym: if a.sym.is_empty() { None } else { Some(a.sym.clone()) },
+                dec: 0,
+                issuers: Vec::new(),
+                balance: a.amount_display.clone(),
+                outputs: 1,
+                authority: false,
+                deploy: String::new(),
+            })
+            .collect()
+    };
+    if holdings_chart.context().assets != chart_summaries
+        || holdings_chart.context().cache != CacheState::Ready
+    {
+        holdings_chart.send(BntHoldingsEvent::CacheUpdate {
+            cache: "bntHoldings".to_string(),
+            key: "bnt-shelf".to_string(),
+            view: CacheView {
+                state: if error.is_some() {
+                    CacheState::Failed
+                } else {
+                    CacheState::Ready
+                },
+                data: Some(chart_summaries),
+                error: error.clone(),
+                loaded_at: Some(1),
+            },
+        });
+    }
+
+    // Synchronize external chip click (from issuer shelves) into the chart.
+    if let Some(ext) = composing_ext {
+        let desired = ext.read().clone();
+        let current = holdings_chart.context().composing.clone();
+        if desired != current {
+            match desired {
+                Some(id) => {
+                    holdings_chart.send(BntHoldingsEvent::Open { asset_id: id });
+                    action_chart.send(handcash_machines::async_action::AsyncActionEvent::Reset);
+                }
+                None => {
+                    holdings_chart.send(BntHoldingsEvent::Close);
+                }
+            }
+        }
+    }
+
     let composing_id = holdings_chart.context().composing.clone();
-    let open_asset = composing_id
+    let open_snapshot = composing_id
         .as_deref()
-        .and_then(|id| assets.iter().find(|a| a.asset_id == id).cloned());
+        .and_then(|id| all_assets.iter().find(|a| a.asset_id == id).cloned());
+    let open_asset = composing_id.as_deref().and_then(|id| {
+        open_snapshot
+            .as_ref()
+            .map(bnt_asset_view_from_snapshot)
+            .or_else(|| assets.iter().find(|a| a.asset_id == id).cloned())
+    });
     if error.is_none() && open_asset.is_none() && assets.is_empty() {
         return rsx! {};
     }
@@ -415,53 +653,382 @@ pub fn BntShelf(
                         assets,
                         view,
                         composing_id: composing_id.clone(),
-                        on_open: move |id| holdings_chart.send(BntHoldingsEvent::Open { asset_id: id }),
+                        on_open: move |id: String| {
+                            action_chart.send(handcash_machines::async_action::AsyncActionEvent::Reset);
+                            if let Some(mut ext) = composing_ext {
+                                ext.set(Some(id.clone()));
+                            }
+                            holdings_chart.send(BntHoldingsEvent::Open { asset_id: id });
+                        },
                     }
                 }
             }
             if let Some(asset) = open_asset {
-                div { class: "settings-form", "data-aeon-part": "bnt-send", "data-aeon-state": "composing",
-                    h4 { "Send {asset.display_label()}" }
-                    field::Root { class: "field",
-                        field::Label { r#for: "bnt-recipient", "Recipient" }
-                        input {
-                            id: "bnt-recipient",
-                            class: "input",
-                            value: "{recipient}",
-                            placeholder: "$handle or identity key",
-                            oninput: move |e| recipient.set(e.value()),
-                        }
-                    }
-                    if asset.kind != "item" {
-                        field::Root { class: "field",
-                            field::Label { r#for: "bnt-amount", "Amount" }
-                            input {
-                                id: "bnt-amount",
-                                class: "input",
-                                value: "{amount}",
-                                placeholder: "0",
-                                oninput: move |e| amount.set(e.value()),
+                {
+                    let asset_id_send = asset.asset_id.clone();
+                    let asset_id_burn = asset.asset_id.clone();
+                    let asset_kind_send = asset.kind.clone();
+                    let asset_kind_burn = asset.kind.clone();
+                    let asset_dec = open_snapshot.as_ref().map(|s| s.dec).unwrap_or(0);
+                    let asset_mode = open_snapshot
+                        .as_ref()
+                        .map(|s| s.mode.clone())
+                        .unwrap_or_else(|| "open".to_string());
+                    let svc_send = services.clone();
+                    let svc_burn = services.clone();
+                    let is_busy = matches!(
+                        action_chart.state(),
+                        handcash_machines::async_action::AsyncActionState::Busy
+                    );
+                    let msg = if is_busy {
+                        action_chart.context().action.clone()
+                    } else {
+                        action_chart.context().error.clone()
+                    };
+                    rsx! {
+                        div { class: "settings-form settings-form-compact", "data-aeon-part": "bnt-send", "data-aeon-state": "composing",
+                            h4 { "Send {asset.display_label()}" }
+                            if let Some(ref supply) = asset.supply_label {
+                                p { class: "settings-row-desc", "data-aeon-part": "supply", "{supply}" }
+                            }
+                            field::Root { class: "field",
+                                field::Label { r#for: "bnt-recipient", "To" }
+                                input {
+                                    id: "bnt-recipient",
+                                    class: "input",
+                                    value: "{recipient}",
+                                    disabled: is_busy,
+                                    placeholder: "$handle or identity key",
+                                    oninput: move |e| recipient.set(e.value()),
+                                }
+                            }
+                            if asset.kind != "item" {
+                                field::Root { class: "field",
+                                    field::Label { r#for: "bnt-amount", "Amount (you hold {asset.amount_display})" }
+                                    input {
+                                        id: "bnt-amount",
+                                        class: "input",
+                                        value: "{amount}",
+                                        disabled: is_busy,
+                                        placeholder: "0",
+                                        oninput: move |e| amount.set(e.value()),
+                                    }
+                                }
+                            }
+                            if let Some(ref text) = msg {
+                                p { class: "settings-row-desc", "{text}" }
+                            }
+                            div { class: "actions",
+                                button::Root {
+                                    variant: button::ButtonVariant::Ghost,
+                                    class: "btn btn-ghost",
+                                    disabled: is_busy,
+                                    onclick: move |_| {
+                                        action_chart.send(handcash_machines::async_action::AsyncActionEvent::Reset);
+                                        if let Some(mut ext) = composing_ext {
+                                            ext.set(None);
+                                        }
+                                        holdings_chart.send(BntHoldingsEvent::Close);
+                                    },
+                                    button::Label { "Cancel" }
+                                }
+                                button::Root {
+                                    variant: button::ButtonVariant::Ghost,
+                                    class: "btn btn-ghost",
+                                    disabled: is_busy,
+                                    onclick: move |_| {
+                                        let Some(svc) = svc_burn.clone() else {
+                                            action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail {
+                                                error: "Wallet service unavailable.".to_string(),
+                                            });
+                                            return;
+                                        };
+                                        let units = if asset_kind_burn == "item" {
+                                            Some("1".to_string())
+                                        } else {
+                                            parse_token_amount(&amount.read(), asset_dec as u32)
+                                        };
+                                        let Some(units) = units else {
+                                            action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail {
+                                                error: "Enter a valid positive amount to burn.".to_string(),
+                                            });
+                                            return;
+                                        };
+                                        let aid = asset_id_burn.clone();
+                                        action_chart.send(handcash_machines::async_action::AsyncActionEvent::Start {
+                                            action: "Burning…".to_string(),
+                                        });
+                                        spawn(async move {
+                                            let svc_inner = Arc::clone(&svc);
+                                            let res = svc
+                                                .engine
+                                                .runtime_handle()
+                                                .spawn_blocking(move || {
+                                                    let active = {
+                                                        let guard = svc_inner.session.lock().map_err(|_| "Session locked.".to_string())?;
+                                                        let a = guard.as_ref().ok_or_else(|| "Unlock the wallet first.".to_string())?;
+                                                        (a.summary.clone(), a.deriver.clone())
+                                                    };
+                                                    let reply = crate::bnt_native::burn_bnt_asset(
+                                                        &svc_inner,
+                                                        &active.0,
+                                                        &active.1,
+                                                        &serde_json::json!({ "assetId": aid, "amount": units }),
+                                                        Some("handcash".to_string()),
+                                                    );
+                                                    if reply.status == 200 {
+                                                        Ok(())
+                                                    } else {
+                                                        let desc = serde_json::from_str::<serde_json::Value>(&reply.body)
+                                                            .ok()
+                                                            .and_then(|v| v.get("description").and_then(|d| d.as_str()).map(ToString::to_string))
+                                                            .unwrap_or_else(|| reply.body.clone());
+                                                        Err(desc)
+                                                    }
+                                                })
+                                                .await
+                                                .unwrap_or_else(|e| Err(format!("Burn task failed: {e}")));
+                                            match res {
+                                                Ok(()) => {
+                                                    amount.set(String::new());
+                                                    action_chart.send(handcash_machines::async_action::AsyncActionEvent::Succeed);
+                                                    if let Some(mut ext) = composing_ext {
+                                                        ext.set(None);
+                                                    }
+                                                    holdings_chart.send(BntHoldingsEvent::Close);
+                                                }
+                                                Err(err) => action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail { error: err }),
+                                            }
+                                        });
+                                    },
+                                    button::Label { "Burn" }
+                                }
+                                button::Root {
+                                    variant: button::ButtonVariant::Solid,
+                                    class: "btn btn-primary",
+                                    disabled: is_busy,
+                                    onclick: move |_| {
+                                        let Some(svc) = svc_send.clone() else {
+                                            action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail {
+                                                error: "Wallet service unavailable.".to_string(),
+                                            });
+                                            return;
+                                        };
+                                        let units = if asset_kind_send == "item" {
+                                            Some("1".to_string())
+                                        } else {
+                                            parse_token_amount(&amount.read(), asset_dec as u32)
+                                        };
+                                        let Some(units) = units else {
+                                            action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail {
+                                                error: "Enter a valid positive amount.".to_string(),
+                                            });
+                                            return;
+                                        };
+                                        let raw_rec = recipient.read().clone();
+                                        let aid = asset_id_send.clone();
+                                        let mode = asset_mode.clone();
+                                        action_chart.send(handcash_machines::async_action::AsyncActionEvent::Start {
+                                            action: "Sending…".to_string(),
+                                        });
+                                        spawn(async move {
+                                            let svc_inner = Arc::clone(&svc);
+                                            let res = svc
+                                                .engine
+                                                .runtime_handle()
+                                                .spawn_blocking(move || {
+                                                    let active = {
+                                                        let guard = svc_inner.session.lock().map_err(|_| "Session locked.".to_string())?;
+                                                        let a = guard.as_ref().ok_or_else(|| "Unlock the wallet first.".to_string())?;
+                                                        (a.summary.clone(), a.deriver.clone())
+                                                    };
+                                                    let recipient_key = resolve_bnt_recipient_key(&svc_inner, &active.0, &raw_rec)?;
+                                                    let body = serde_json::json!({
+                                                        "assetId": aid,
+                                                        "recipient": recipient_key,
+                                                        "amount": units,
+                                                    });
+                                                    let reply = if mode == "countersign" {
+                                                        crate::bnt_native::transfer_countersigned_asset(
+                                                            &svc_inner,
+                                                            &active.0,
+                                                            &active.1,
+                                                            &body,
+                                                            Some("handcash".to_string()),
+                                                        )
+                                                    } else {
+                                                        crate::bnt_native::transfer_bnt_asset(
+                                                            &svc_inner,
+                                                            &active.0,
+                                                            &active.1,
+                                                            &body,
+                                                            Some("handcash".to_string()),
+                                                        )
+                                                    };
+                                                    if reply.status == 200 {
+                                                        Ok(())
+                                                    } else {
+                                                        let desc = serde_json::from_str::<serde_json::Value>(&reply.body)
+                                                            .ok()
+                                                            .and_then(|v| v.get("description").and_then(|d| d.as_str()).map(ToString::to_string))
+                                                            .unwrap_or_else(|| reply.body.clone());
+                                                        Err(desc)
+                                                    }
+                                                })
+                                                .await
+                                                .unwrap_or_else(|e| Err(format!("Transfer task failed: {e}")));
+                                            match res {
+                                                Ok(()) => {
+                                                    recipient.set(String::new());
+                                                    amount.set(String::new());
+                                                    action_chart.send(handcash_machines::async_action::AsyncActionEvent::Succeed);
+                                                    if let Some(mut ext) = composing_ext {
+                                                        ext.set(None);
+                                                    }
+                                                    holdings_chart.send(BntHoldingsEvent::Close);
+                                                }
+                                                Err(err) => action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail { error: err }),
+                                            }
+                                        });
+                                    },
+                                    button::Label { "Send" }
+                                }
                             }
                         }
                     }
-                    div { class: "actions",
-                        button::Root {
-                            variant: button::ButtonVariant::Ghost,
-                            class: "btn btn-ghost",
-                            onclick: move |_| holdings_chart.send(BntHoldingsEvent::Close),
-                            button::Label { "Cancel" }
-                        }
-                        button::Root {
-                            variant: button::ButtonVariant::Ghost,
-                            class: "btn btn-ghost",
-                            button::Label { "Burn" }
-                        }
-                        button::Root {
-                            variant: button::ButtonVariant::Solid,
-                            class: "btn btn-primary",
-                            button::Label { "Send" }
-                        }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn IptAcceptRequestPanel(
+    #[props(default)] sender: String,
+    #[props(default)] request_id: Option<String>,
+    #[props(default)] asset_label: String,
+    #[props(default)] recipients: Vec<String>,
+    #[props(default)] ef_hex: String,
+    #[props(default)] on_cancel: Option<EventHandler<()>>,
+) -> Element {
+    use handcash_machines::ipt_accept_request::{
+        IptAcceptRequest, IptAcceptRequestEvent, IptAcceptRequestMachine, IptAcceptRequestState,
+        IptReservationResult,
+    };
+    let services = try_use_context::<Arc<crate::state::AppServices>>();
+    let ipt_chart = use_aeon_machine::<IptAcceptRequestMachine>();
+    let state_attr = ipt_chart.state().as_str();
+    let err_msg = ipt_chart.context().error.as_ref().map(|e| e.message.clone());
+    let busy = matches!(ipt_chart.state(), IptAcceptRequestState::Accepting | IptAcceptRequestState::Replaying);
+    let is_held = matches!(ipt_chart.state(), IptAcceptRequestState::Held);
+    let is_done = matches!(ipt_chart.state(), IptAcceptRequestState::Signed);
+    let title_label = if asset_label.trim().is_empty() { "Issuer-accepted transfer".to_string() } else { asset_label.clone() };
+    let sender_submit = sender.clone();
+    let recipients_submit = recipients.clone();
+    let ef_submit = ef_hex.clone();
+    let req_id_fallback = request_id.clone().unwrap_or_else(|| "ipt-req".to_string());
+
+    rsx! {
+        section {
+            class: "nav-child-panel ipt-accept-request",
+            "data-aeon-scope": "ipt-accept-request",
+            "data-aeon-state": "{state_attr}",
+            h3 { "{title_label}" }
+            if !sender.is_empty() {
+                p { class: "settings-row-desc mono", "Sender: {sender}" }
+            }
+            if !recipients.is_empty() {
+                p { class: "settings-row-desc", "Recipients: {recipients.len()}" }
+            }
+            if let Some(err) = err_msg {
+                p { class: "error", role: "alert", "{err}" }
+            }
+            if is_done {
+                p { class: "settings-hint", "Countersigned and ready to broadcast." }
+            }
+            div { class: "actions",
+                if !is_done {
+                    button::Root {
+                        variant: button::ButtonVariant::Solid,
+                        class: "btn btn-primary",
+                        disabled: busy,
+                        onclick: move |_| {
+                            let ef_bytes = hex::decode(ef_submit.trim()).unwrap_or_default();
+                            let req = IptAcceptRequest {
+                                sender: sender_submit.clone(),
+                                ef: ef_bytes.clone(),
+                                recipients: recipients_submit.clone(),
+                            };
+                            if is_held {
+                                ipt_chart.send(IptAcceptRequestEvent::Replay);
+                            } else {
+                                ipt_chart.send(IptAcceptRequestEvent::Submit { request: req });
+                            }
+                            let Some(svc) = services.clone() else {
+                                ipt_chart.send(IptAcceptRequestEvent::AcceptError {
+                                    message: "Wallet service unavailable.".into(),
+                                    held: false,
+                                });
+                                return;
+                            };
+                            let req_id = req_id_fallback.clone();
+                            let recip = recipients_submit.first().cloned().unwrap_or_default();
+                            spawn(async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    let active = {
+                                        let guard = svc.session.lock().map_err(|_| ("Session locked.".to_string(), false))?;
+                                        let a = guard.as_ref().ok_or_else(|| ("Unlock your wallet first.".to_string(), false))?;
+                                        (a.summary.clone(), a.deriver.clone())
+                                    };
+                                    if ef_bytes.is_empty() {
+                                        return Err(("Missing countersign proposal payload.".to_string(), false));
+                                    }
+                                    let body = serde_json::json!({
+                                        "requestId": req_id,
+                                        "recipient": recip,
+                                        "efHex": hex::encode(&ef_bytes),
+                                    });
+                                    let reply = crate::bnt_native::transfer_countersigned_asset(
+                                        &svc,
+                                        &active.0,
+                                        &active.1,
+                                        &body,
+                                        Some("handcash".to_string()),
+                                    );
+                                    if reply.status == 200 {
+                                        Ok(IptReservationResult::Signed {
+                                            request_id: req_id,
+                                            signed_ef: ef_bytes,
+                                        })
+                                    } else {
+                                        let desc = serde_json::from_str::<serde_json::Value>(&reply.body)
+                                            .ok()
+                                            .and_then(|v| v.get("description").and_then(|d| d.as_str()).map(ToString::to_string))
+                                            .unwrap_or(reply.body);
+                                        Err((desc, reply.status == 423 || reply.status == 409))
+                                    }
+                                })
+                                .await
+                                .unwrap_or_else(|e| Err((format!("Countersign task failed: {e}"), false)));
+                                match res {
+                                    Ok(output) => ipt_chart.send(IptAcceptRequestEvent::AcceptDone { output }),
+                                    Err((message, held)) => ipt_chart.send(IptAcceptRequestEvent::AcceptError { message, held }),
+                                }
+                            });
+                        },
+                        button::Label { if is_held { "Retry countersign" } else { "Accept & countersign" } }
                     }
+                }
+                button::Root {
+                    variant: button::ButtonVariant::Ghost,
+                    class: "btn btn-ghost",
+                    onclick: move |_| {
+                        ipt_chart.send(IptAcceptRequestEvent::Cancel);
+                        if let Some(cb) = on_cancel {
+                            cb.call(());
+                        }
+                    },
+                    button::Label { "Cancel" }
                 }
             }
         }
@@ -479,5 +1046,23 @@ mod tests {
         assert_eq!(in_flight_action_for_verb("Listing on market"), "list");
         assert_eq!(in_flight_action_for_verb("Cancelling listing"), "cancel");
         assert_eq!(in_flight_action_for_verb("Buying item"), "buy");
+    }
+
+    #[test]
+    fn ipt_accept_request_panel_ssr_binds_machine() {
+        let mut dom = VirtualDom::new(|| {
+            rsx! {
+                IptAcceptRequestPanel {
+                    sender: "02aabb".to_string(),
+                    asset_label: "USDH".to_string(),
+                    recipients: vec!["03ccdd".to_string()],
+                }
+            }
+        });
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("data-aeon-scope=\"ipt-accept-request\""));
+        assert!(html.contains("data-aeon-state=\"idle\""));
+        assert!(html.contains("USDH"));
     }
 }

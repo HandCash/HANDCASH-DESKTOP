@@ -116,6 +116,15 @@ describe('classifyArcadeTxStatus', () => {
     })
   })
 
+  it('reads Teranode SERVICE_UNAVAILABLE node-syncing response as stalled, not hard rejected', () => {
+    const extraInfo =
+      'SERVICE_UNAVAILABLE (50): [ProcessTransaction][83ba91a5f9ebebddcfac3dc048f089550b3fbdc8172848c7615f2379ae87ec67] node is syncing, or not yet known to be past its highest checkpoint, and accepts no unmined transactions until it is'
+    expect(classifyArcadeTxStatus({ txStatus: 'REJECTED', extraInfo })).toMatchObject({
+      kind: 'stalled',
+      status: 'REJECTED',
+    })
+  })
+
   it('keeps a not-yet-final rejection (476) retryable', () => {
     expect(
       classifyArcadeTxStatus({

@@ -172,3 +172,386 @@ fn account_and_fiat_menus_stay_open_after_account_switch() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn collect_all_text(session: &AeonNativeSession, root: NodeId) -> String {
+    let mut out = String::new();
+    fn walk(tree: &aeon_native::AeonTree, id: NodeId, out: &mut String) {
+        if let Some(node) = tree.get(id) {
+            if let Some(t) = node.text() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(t);
+            }
+            for &child in &node.children {
+                walk(tree, child, out);
+            }
+        }
+    }
+    walk(&session.tree, root, &mut out);
+    out
+}
+
+#[test]
+fn newly_created_account_appears_immediately_in_account_menu() {
+    let dir = std::env::temp_dir().join(format!(
+        "hc-aeon-create-account-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let services = AppServices::open_in(dir.clone(), false).expect("open test services");
+    // File-only / offline mode exercises the synchronous local create path without hitting remote hosts.
+    services.set_network_disabled(true);
+    let (_a0, _) = services
+        .create_vault("alice", "TestPass123!", "main")
+        .expect("create vault");
+    let dom = VirtualDom::new(handcash_app::ui::HandCashApp);
+    dom.provide_root_context(services.clone());
+    let mut session = AeonNativeSession::from_virtual_dom(dom, 1120.0, 760.0);
+
+    // Open account menu
+    let trigger = find_by_class(&session, "wallet-hero-identity");
+    click_node(&mut session, trigger);
+    let dropdown_before = find_by_id(&session, "wallet-account-dropdown").expect("dropdown open");
+    let before_text = collect_all_text(&session, dropdown_before);
+    assert_eq!(services.list_vault_accounts().len(), 1);
+    assert!(before_text.contains("Primary"), "expected Primary, got: {before_text}");
+
+    // Click '+ Add wallet'
+    let create_btn = find_by_class(&session, "wallet-account-create");
+    click_node(&mut session, create_btn);
+    assert_eq!(services.list_vault_accounts().len(), 2);
+    assert_eq!(services.read_snapshot().vault_accounts.len(), 2);
+
+    // Reopen account menu if it closed
+    if find_by_id(&session, "wallet-account-dropdown").is_none() {
+        let trigger2 = find_by_class(&session, "wallet-hero-identity");
+        click_node(&mut session, trigger2);
+    }
+    let dropdown_after = find_by_id(&session, "wallet-account-dropdown").expect("dropdown reopened");
+    let after_text = collect_all_text(&session, dropdown_after);
+    assert!(after_text.contains("Wallet 1"), "expected Wallet 1 in dropdown, got: {after_text}");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn background_added_account_updates_snapshot_and_re_renders_open_menu() {
+    let dir = std::env::temp_dir().join(format!(
+        "hc-aeon-live-account-list-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let services = AppServices::open_in(dir.clone(), false).expect("open test services");
+    services.set_network_disabled(true);
+    let (_a0, _) = services
+        .create_vault("alice", "TestPass123!", "main")
+        .expect("create vault");
+    let snap_before = services.read_snapshot();
+    assert_eq!(snap_before.vault_accounts.len(), 1);
+
+    let dom = VirtualDom::new(handcash_app::ui::HandCashApp);
+    dom.provide_root_context(services.clone());
+    let mut session = AeonNativeSession::from_virtual_dom(dom, 1120.0, 760.0);
+
+    // Open the account switcher dropdown (only Primary is listed).
+    let trigger = find_by_class(&session, "wallet-hero-identity");
+    click_node(&mut session, trigger);
+    let dropdown_before = find_by_id(&session, "wallet-account-dropdown").expect("dropdown open");
+    let before_text = collect_all_text(&session, dropdown_before);
+    assert!(!before_text.contains("Wallet 1"), "unexpected Wallet 1 before discovery: {before_text}");
+
+    // Simulate a peer / background holding discovery adding Wallet 1 without clicking '+'.
+    let (master_ik, ik1) = {
+        let guard = services.session.lock().unwrap();
+        let active = guard.as_ref().unwrap();
+        (
+            active.vault.record.identity_key.clone(),
+            active.vault.master.account_identity_key(1).unwrap(),
+        )
+    };
+    let store_key = format!("{}{master_ik}", handcash_app::state::VAULT_ACCOUNTS_PREFIX);
+    let doc = serde_json::json!({
+        "version": 1,
+        "masterIdentityKey": master_ik,
+        "activeIndex": 0,
+        "accounts": [
+            { "index": 0, "name": "Primary", "identityKey": master_ik, "holding": { "kind": "here", "seq": 1 } },
+            { "index": 1, "name": "Wallet 1", "identityKey": ik1, "holding": { "kind": "elsewhere", "seq": 1, "deviceId": "dev-b" } }
+        ]
+    });
+    assert!(services.durable.set(&store_key, &doc.to_string(), false));
+    services.notify_snapshot_changed();
+
+    // WalletSnapshot equality must detect the vault_accounts delta so HandCashApp does not drop it.
+    let snap_after = services.read_snapshot();
+    assert_ne!(snap_before, snap_after, "WalletSnapshot must differ when vault_accounts changes");
+    assert_eq!(snap_after.vault_accounts.len(), 2);
+    assert!(!snap_after.vault_accounts[1].held_here);
+
+    // Re-open / re-query the dropdown: Wallet 1 must appear with 'On another device' without hitting '+'.
+    let trigger_close = find_by_class(&session, "wallet-hero-identity");
+    click_node(&mut session, trigger_close);
+    let trigger_reopen = find_by_class(&session, "wallet-hero-identity");
+    click_node(&mut session, trigger_reopen);
+    let dropdown_after = find_by_id(&session, "wallet-account-dropdown").expect("dropdown open");
+    let after_text = collect_all_text(&session, dropdown_after);
+    assert!(after_text.contains("Wallet 1"), "expected Wallet 1 in dropdown, got: {after_text}");
+    assert!(
+        after_text.contains("On another device"),
+        "expected 'On another device' subtitle, got: {after_text}"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn apps_focused_tile_panel_and_app_details_are_visible_across_viewports() {
+    use handcash_app::state::ConnectedAppRecord;
+
+    for &(vw, vh) in &[(1120.0_f32, 760.0_f32), (420.0_f32, 760.0_f32)] {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-aeon-apps-panel-{}-{}-{}",
+            vw as u32,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let services = AppServices::open_in(dir.clone(), false).expect("open test services");
+        services.set_network_disabled(true);
+        let (_a0, _) = services
+            .create_vault("alice", "TestPass123!", "main")
+            .expect("create vault");
+        for (i, (origin, name)) in [
+            ("https://brc-cloud.bcryderman.workers.dev", "BRC Cloud Conformance"),
+            ("https://market.handcash.io", "HandCash Market"),
+            ("https://app3.example.com", "App Three"),
+            ("https://app4.example.com", "App Four"),
+            ("https://app5.example.com", "App Five"),
+            ("https://app6.example.com", "App Six"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            services
+                .save_connected_app(ConnectedAppRecord {
+                    origin: origin.into(),
+                    name: name.into(),
+                    connected_at: 1_700_000_000_000 + i as i64,
+                    accept_incoming_funds: Some(i == 0),
+                    expires_at: None,
+                })
+                .expect("save connected app");
+        }
+
+        let dom = VirtualDom::new(handcash_app::ui::HandCashApp);
+        dom.provide_root_context(services.clone());
+        let mut session = AeonNativeSession::from_virtual_dom(dom, vw, vh);
+
+        // Click the Apps tab.
+        let apps_tab = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| {
+                n.tag() == Some("button")
+                    && n.attr("role") == Some("tab")
+                    && (n.attr("title") == Some("Connect")
+                        || n.attr("aria-label") == Some("Connect")
+                        || collect_all_text(&session, n.id).contains("Connect"))
+                    && session
+                        .layout
+                        .get(n.id)
+                        .is_some_and(|l| l.abs_rect.width > 10.0 && l.abs_rect.height > 10.0)
+            })
+            .unwrap_or_else(|| {
+                let tabs: Vec<_> = session
+                    .tree
+                    .nodes
+                    .iter()
+                    .flatten()
+                    .filter(|n| n.attr("role") == Some("tab"))
+                    .map(|n| (n.id, n.attr("title"), collect_all_text(&session, n.id), session.layout.get(n.id).map(|l| l.abs_rect)))
+                    .collect();
+                panic!("[{vw}x{vh}] Apps tab not found; tabs={tabs:?}");
+            })
+            .id;
+        click_node(&mut session, apps_tab);
+
+        // Click the first peer app tile to focus/expand it.
+        let peer_tile = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| {
+                n.attr("data-aeon-part") == Some("tile")
+                    && n.attr("data-kind") == Some("peer")
+                    && session
+                        .layout
+                        .get(n.id)
+                        .is_some_and(|l| l.abs_rect.width > 10.0 && l.abs_rect.height > 10.0)
+            })
+            .expect("peer app tile")
+            .id;
+        click_node(&mut session, peer_tile);
+
+        // Inspect focused cell, panel, body, label, and actions.
+        let focused_cell = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| {
+                n.attr("data-aeon-part") == Some("cell")
+                    && n.attr("data-aeon-state") == Some("focused")
+            })
+            .expect("focused app cell")
+            .id;
+        let panel = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| n.attr("data-aeon-part") == Some("panel"))
+            .expect("expanded app panel")
+            .id;
+        let body = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| n.attr("data-aeon-part") == Some("body"))
+            .expect("expanded app panel body")
+            .id;
+        let label = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| n.attr("data-aeon-part") == Some("label"))
+            .expect("expanded app panel label")
+            .id;
+        let actions = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| n.attr("data-aeon-part") == Some("actions"))
+            .expect("expanded app panel actions")
+            .id;
+
+        let cell_r = session.layout.get(focused_cell).unwrap().abs_rect;
+        let panel_r = session.layout.get(panel).unwrap().abs_rect;
+        let body_r = session.layout.get(body).unwrap().abs_rect;
+        let label_r = session.layout.get(label).unwrap().abs_rect;
+        let actions_r = session.layout.get(actions).unwrap().abs_rect;
+        eprintln!(
+            "[{vw}x{vh}] cell={cell_r:?} panel={panel_r:?} body={body_r:?} label={label_r:?} actions={actions_r:?}"
+        );
+        assert!(
+            cell_r.width >= 200.0,
+            "[{vw}x{vh}] focused cell must span 3 columns (~228px), got {cell_r:?}"
+        );
+        assert!(
+            panel_r.width >= 200.0 && panel_r.height >= 64.0,
+            "[{vw}x{vh}] expanded panel must fill focused cell, got {panel_r:?}"
+        );
+        assert!(
+            body_r.width >= 100.0 && body_r.height >= 36.0,
+            "[{vw}x{vh}] selected app panel body must be visible, got {body_r:?}"
+        );
+        assert!(
+            label_r.width >= 80.0 && label_r.height >= 12.0,
+            "[{vw}x{vh}] selected app label must be visible, got {label_r:?}"
+        );
+        assert!(
+            actions_r.width >= 80.0 && actions_r.height >= 18.0,
+            "[{vw}x{vh}] selected app action buttons must be visible, got {actions_r:?}"
+        );
+        // Body must sit strictly inside the panel bounds (not clipped out).
+        assert!(
+            body_r.x >= panel_r.x - 1.0
+                && body_r.x + body_r.width <= panel_r.x + panel_r.width + 1.0
+                && body_r.y >= panel_r.y - 1.0
+                && body_r.y + body_r.height <= panel_r.y + panel_r.height + 1.0,
+            "[{vw}x{vh}] body {body_r:?} clipped outside panel {panel_r:?}"
+        );
+        // Idle sibling cells must stay 72x72 and never overlap the focused 3-column cell.
+        let idle_cells: Vec<_> = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .filter(|n| {
+                n.attr("data-aeon-part") == Some("cell")
+                    && n.attr("data-aeon-state") == Some("idle")
+            })
+            .filter_map(|n| session.layout.get(n.id).map(|l| l.abs_rect))
+            .collect();
+        assert!(!idle_cells.is_empty(), "[{vw}x{vh}] expected idle sibling cells");
+        for r in &idle_cells {
+            assert!(
+                (r.width - 72.0).abs() <= 1.0 && (r.height - 72.0).abs() <= 1.0,
+                "[{vw}x{vh}] idle cell must remain 72x72, got {r:?}"
+            );
+            let overlaps_focused = r.x < cell_r.x + cell_r.width - 1.0
+                && r.x + r.width > cell_r.x + 1.0
+                && r.y < cell_r.y + cell_r.height - 1.0
+                && r.y + r.height > cell_r.y + 1.0;
+            assert!(
+                !overlaps_focused,
+                "[{vw}x{vh}] idle cell {r:?} overlaps focused cell {cell_r:?}"
+            );
+        }
+
+        // Click Manage button inside actions to open AppDetailsPanel.
+        let manage_btn = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| {
+                n.tag() == Some("button")
+                    && collect_all_text(&session, n.id).contains("Manage")
+                    && session
+                        .layout
+                        .get(n.id)
+                        .is_some_and(|l| l.abs_rect.width > 10.0 && l.abs_rect.height > 10.0)
+            })
+            .expect("Manage button in expanded panel")
+            .id;
+        click_node(&mut session, manage_btn);
+
+        let details_title = find_by_id(&session, "app-details-title").expect("AppDetailsPanel title");
+        let details_title_r = session.layout.get(details_title).unwrap().abs_rect;
+        assert!(
+            details_title_r.width >= 40.0 && details_title_r.height >= 12.0,
+            "[{vw}x{vh}] AppDetailsPanel title must be visible, got {details_title_r:?}"
+        );
+        let details_root = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| n.attr("data-aeon-scope") == Some("app-details"))
+            .expect("app-details root")
+            .id;
+        let details_r = session.layout.get(details_root).unwrap().abs_rect;
+        assert!(
+            details_r.width >= 200.0 && details_r.height >= 100.0,
+            "[{vw}x{vh}] AppDetailsPanel must have visible bounds, got {details_r:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

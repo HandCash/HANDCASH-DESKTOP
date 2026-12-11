@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none" role="img" aria-label="HandCash">
+  <rect width="1024" height="1024" rx="224" ry="224" fill="#000000"/>
+  <g transform="translate(512 512) scale(0.676000) rotate(-13.80)" fill="#56FF97">
+    <path d="M -86.920 -492.387 A 500.000 500.000 0 0 0 -86.920 492.387 L -86.920 336.638 A 347.678 347.678 0 0 1 -86.920 -336.638 Z"/>
+    <path d="M 86.920 -492.387 A 500.000 500.000 0 0 1 86.920 492.387 L 86.920 336.638 A 347.678 347.678 0 0 0 86.920 -336.638 Z"/>
+    <circle cx="1.133" cy="3.398" r="173.839"/>
+    <rect x="1.133" y="-83.522" width="486.538" height="174.405"/>
+  </g>
+</svg>

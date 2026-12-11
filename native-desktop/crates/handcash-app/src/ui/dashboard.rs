@@ -41,6 +41,37 @@ const fn nav_section_bit(section: NavSection) -> u8 {
     }
 }
 
+/// Per-tab search query signals kept isolated so typing in one section does
+/// not re-render hidden keep-alive panels in other sections.
+#[derive(Clone, Copy)]
+struct SectionSearchSignals {
+    collectables: Signal<String>,
+    friends: Signal<String>,
+    apps: Signal<String>,
+}
+
+impl SectionSearchSignals {
+    fn new() -> Self {
+        Self {
+            collectables: Signal::new(String::new()),
+            friends: Signal::new(String::new()),
+            apps: Signal::new(String::new()),
+        }
+    }
+
+    fn clear_all(&mut self) {
+        if !self.collectables.peek().is_empty() {
+            self.collectables.set(String::new());
+        }
+        if !self.friends.peek().is_empty() {
+            self.friends.set(String::new());
+        }
+        if !self.apps.peek().is_empty() {
+            self.apps.set(String::new());
+        }
+    }
+}
+
 /// Isolates `open_menu` subscription to the `.wallet-hero` wrapper so opening or
 /// closing a dropdown never re-renders the full `Dashboard` and active tab panel.
 #[component]
@@ -97,11 +128,12 @@ pub fn Dashboard(
     let collection_view = use_signal(|| services.load_collection_view());
     let mut activity_filters_open = use_signal(|| false);
     let mut activity_filters = use_signal(PaymentFilters::default);
-    let mut collectables_query = use_signal(String::new);
-    let mut friends_query = use_signal(String::new);
-    let mut apps_query = use_signal(String::new);
+    let mut section_queries = use_hook(SectionSearchSignals::new);
+    let mut collectables_query = section_queries.collectables;
+    let mut friends_query = section_queries.friends;
+    let mut apps_query = section_queries.apps;
     let mut selected_collectables = use_signal(BTreeSet::<String>::new);
-    let mut mounted_sections = use_signal(|| nav_section_bit(*nav_section.peek()));
+    let mounted_sections = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(nav_section_bit(*nav_section.peek()))));
     let last_display_account =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(profile.account_id.clone())));
     let taking_viewed = use_hook(|| Arc::new(AtomicBool::new(false)));
@@ -127,15 +159,7 @@ pub fn Dashboard(
         if activity_filters.peek().active_count() > 0 {
             activity_filters.set(PaymentFilters::default());
         }
-        if !collectables_query.peek().is_empty() {
-            collectables_query.set(String::new());
-        }
-        if !friends_query.peek().is_empty() {
-            friends_query.set(String::new());
-        }
-        if !apps_query.peek().is_empty() {
-            apps_query.set(String::new());
-        }
+        section_queries.clear_all();
         if open_menu.peek().is_some() {
             open_menu.set(None);
         }
@@ -169,8 +193,8 @@ pub fn Dashboard(
     let active_child = nav_child.read().clone();
     let active_section = *nav_section.read();
     let active_section_bit = nav_section_bit(active_section);
-    let mounted_mask = *mounted_sections.read() | active_section_bit;
-    if (*mounted_sections.peek() & active_section_bit) == 0 {
+    let mounted_mask = mounted_sections.get() | active_section_bit;
+    if mounted_mask != mounted_sections.get() {
         mounted_sections.set(mounted_mask);
     }
 
@@ -552,11 +576,6 @@ pub fn Dashboard(
                                                     if !selected_collectables.peek().is_empty() {
                                                         selected_collectables.set(BTreeSet::new());
                                                     }
-                                                    let bit = nav_section_bit(sec);
-                                                    let prev = *mounted_sections.peek();
-                                                    if (prev & bit) == 0 {
-                                                        mounted_sections.set(prev | bit);
-                                                    }
                                                     if open_menu.peek().is_some() {
                                                         open_menu.set(None);
                                                     }
@@ -814,11 +833,8 @@ pub fn Dashboard(
                                                 }
                                             },
                                             NavChild::SwapDetail(swap_id) => {
-                                                let view = services
-                                                    .list_swap_records()
-                                                    .into_iter()
-                                                    .find(|r| r.id == swap_id)
-                                                    .map(|r| crate::ui::swaps::SwapDetailView::from_record(&r));
+                                                let view = crate::swap_settle::find_swap_view(&services, &swap_id)
+                                                    .map(|v| crate::ui::swaps::SwapDetailView::from_swap_view(&v));
                                                 rsx! {
                                                     crate::ui::swaps::SwapDetailPanel {
                                                         view,
@@ -933,12 +949,9 @@ pub fn Dashboard(
                                                 }
                                             },
                                             NavChild::FiatCurrency => rsx! {
-                                                panels::SettingsPanel {
-                                                    snap: display_snap.clone(),
-                                                    appearance,
-                                                    nav_child,
+                                                chrome::FiatCurrencyPanel {
                                                     fiat_code,
-                                                    accepted_coins,
+                                                    on_picked: Some(EventHandler::new(move |_| nav_child.set(None))),
                                                 }
                                             },
                                             NavChild::AddFriend => rsx! {
@@ -976,6 +989,91 @@ pub fn Dashboard(
                                                     toast,
                                                 }
                                             },
+                                            NavChild::AppLaunch { origin, name, url } => {
+                                                let orig_in = origin.clone();
+                                                let name_in = name.clone();
+                                                rsx! {
+                                                    crate::ui::app_browser::AppLaunchPanel {
+                                                        origin,
+                                                        name,
+                                                        url,
+                                                        in_app_available: crate::embedded_webview::is_embedded_webview_available(),
+                                                        on_open_external: Some(EventHandler::new(move |u: String| {
+                                                            if let Err(e) = crate::state::open_external_url(&u) {
+                                                                toast.set(Some(ToastNotice {
+                                                                    title: "Couldn’t open app".into(),
+                                                                    body: Some(e),
+                                                                    tone: "error",
+                                                                }));
+                                                            } else {
+                                                                nav_child.set(None);
+                                                            }
+                                                        })),
+                                                        on_open_in_app: Some(EventHandler::new(move |u: String| {
+                                                            nav_child.set(Some(NavChild::AppBrowser {
+                                                                origin: orig_in.clone(),
+                                                                name: name_in.clone(),
+                                                                url: u,
+                                                            }));
+                                                        })),
+                                                        on_cancel: Some(EventHandler::new(move |_| nav_child.set(None))),
+                                                    }
+                                                }
+                                            }
+                                            NavChild::AppBrowser { origin, name, url } => rsx! {
+                                                crate::ui::app_browser::AppBrowserPanel {
+                                                    name,
+                                                    origin,
+                                                    url,
+                                                    on_open_external: Some(EventHandler::new(move |u: String| {
+                                                        let _ = crate::state::open_external_url(&u);
+                                                    })),
+                                                    on_close: Some(EventHandler::new(move |_| nav_child.set(None))),
+                                                }
+                                            },
+                                            NavChild::Permission { origin, scope_id } => {
+                                                let ap = services.get_auto_pay_settings(&origin).map(|r| crate::ui::permissions::AutoPayChoice {
+                                                    enabled: r.enabled,
+                                                    max_usd: r.max_usd,
+                                                    window_hours: r.window_hours,
+                                                });
+                                                let accepts_incoming = services
+                                                    .list_connected_apps()
+                                                    .into_iter()
+                                                    .find(|a| a.origin == origin)
+                                                    .and_then(|a| a.accept_incoming_funds)
+                                                    .unwrap_or(false);
+                                                let svc_ap = Arc::clone(&services);
+                                                let orig_ap = origin.clone();
+                                                let svc_rec = Arc::clone(&services);
+                                                let orig_rec = origin.clone();
+                                                rsx! {
+                                                    crate::ui::permissions::PermissionDetailsPanel {
+                                                        origin,
+                                                        scope_id,
+                                                        auto_pay: ap,
+                                                        accepts_incoming,
+                                                        on_clear_auto_pay: Some(EventHandler::new(move |_| {
+                                                            let _ = svc_ap.set_auto_pay_settings(&orig_ap, false, 10.0, 24);
+                                                            toast.set(Some(ToastNotice {
+                                                                title: "Auto-pay turned off".into(),
+                                                                body: None,
+                                                                tone: "success",
+                                                            }));
+                                                            nav_child.set(Some(NavChild::AppDetails(orig_ap.clone())));
+                                                        })),
+                                                        on_require_receive_approval: Some(EventHandler::new(move |_| {
+                                                            let _ = svc_rec.set_connected_app_accept_incoming(&orig_rec, false);
+                                                            toast.set(Some(ToastNotice {
+                                                                title: "Receive approval required".into(),
+                                                                body: None,
+                                                                tone: "success",
+                                                            }));
+                                                            nav_child.set(Some(NavChild::AppDetails(orig_rec.clone())));
+                                                        })),
+                                                    }
+                                                }
+                                            }
                                             NavChild::Notes => rsx! {
                                                 apps::NotesPanel { toast }
                                             },
@@ -1148,11 +1246,6 @@ pub fn Dashboard(
                                             onclick: move |_| {
                                                 if !selected_collectables.peek().is_empty() {
                                                     selected_collectables.set(BTreeSet::new());
-                                                }
-                                                let bit = nav_section_bit(sec);
-                                                let prev = *mounted_sections.peek();
-                                                if (prev & bit) == 0 {
-                                                    mounted_sections.set(prev | bit);
                                                 }
                                                 dock_spec.set(None);
                                                 nav_section.set(sec);

@@ -16,6 +16,8 @@ pub use store::{
     pub_key_hash_hex_from_p2pkh, AccountStore, ActivityPage, ActivityRow, ActivityTxAsset,
     BalanceBreakdown, BlockHeaderRow, CommitSignedTx, FactRecord, FactSegment, ItemCardPage,
     ItemCardRow, NewOutputSpec, OutboxEntry, ProofRequestRow, SpendingKeyRecord, StorageError,
-    UtxoRecord, UtxoState, MAX_PAGE_SLICE,
+    TxFundingMeta, TxLifecycleMeta, UtxoRecord, UtxoState, MAX_PAGE_SLICE,
 };
-pub use toolbox_db::{parse_iso8601_utc_ms, parse_timestamp_ms, ToolboxDb, ToolboxDbManager};
+pub use toolbox_db::{
+    parse_iso8601_utc_ms, parse_timestamp_ms, ToolboxBntOutput, ToolboxDb, ToolboxDbManager,
+};

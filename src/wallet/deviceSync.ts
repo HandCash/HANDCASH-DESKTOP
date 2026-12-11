@@ -1,5 +1,6 @@
 import { errorText } from './errorText'
 import { signedIdentityFetch } from './identityRequestAuth'
+import { isNetworkDisabled } from './networkPrefs'
 import { getActiveWallet } from './session'
 import { getWalletRuntime } from './walletRuntime'
 import { accountKeyScopeFor } from './accountLocalKeys'
@@ -491,6 +492,10 @@ export async function autoPushHistoryBackupIfConfigured(
     pulled: false,
     pullError: null,
     skipReason: null,
+  }
+  if (isNetworkDisabled()) {
+    result.skipReason = 'network disabled'
+    return result
   }
   if (password == null) {
     result.skipReason = 'wallet locked'

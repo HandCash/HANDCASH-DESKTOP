@@ -11,6 +11,10 @@ use handcash_bitcoin::issuer::{
 };
 use handcash_primitives::encoding::{decode_hex, encode_hex};
 use handcash_primitives::keys::{Counterparty, KeyDeriver, SecretKeyBytes};
+use handcash_primitives::x25519_seal::{
+    device_peer_auth_hmac, open_device_peer_v2, seal_device_peer_v2,
+    verify_device_peer_auth_hmac, DEVICE_PEER_SEAL_MAGIC,
+};
 use handcash_shell::bridge_protocol::BridgeReply;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -51,7 +55,8 @@ fn proof_data(method: &str, path: &str, ts: i64, nonce: &str) -> String {
     format!("{} {} {} {}", method.to_ascii_uppercase(), path, ts, nonce)
 }
 
-/// Build a BRC-2 HMAC `x-handcash-device-auth` header and its single-use nonce.
+/// Build an HKDF-SHA-256 + HMAC-SHA-256 `x-handcash-device-auth` header and its single-use nonce
+/// (zero BRC-2 `V2C * P2S`).
 pub fn create_device_auth(
     root: &SecretKeyBytes,
     method: &str,
@@ -60,20 +65,13 @@ pub fn create_device_auth(
 ) -> Result<(String, String), String> {
     let rand_key = SecretKeyBytes::random();
     let nonce = encode_hex(&rand_key.as_bytes()[..16]);
-    let kd = KeyDeriver::new(root.clone());
     let data = proof_data(method, path, now, &nonce);
-    let hmac = kd
-        .create_hmac(
-            DEVICE_PEER_PROTOCOL,
-            AUTH_KEY_ID,
-            Counterparty::SelfParty,
-            data.as_bytes(),
-        )
-        .map_err(|e| e.to_string())?;
+    let hmac = device_peer_auth_hmac(root, data.as_bytes());
     Ok((format!("{now}.{nonce}.{}", encode_hex(&hmac)), nonce))
 }
 
 /// Verify `x-handcash-device-auth` proof and return its nonce on success.
+/// Verifies HKDF-HMAC v2 first (zero BRC-2) with read-only legacy BRC-2 fallback for older peers.
 pub fn verify_device_auth(
     root: &SecretKeyBytes,
     header: Option<&str>,
@@ -105,17 +103,21 @@ pub fn verify_device_auth(
         return None;
     }
     let hmac_bytes = decode_hex(hmac_hex).ok()?;
-    let kd = KeyDeriver::new(root.clone());
     let data = proof_data(method, path, ts, nonce);
-    let valid = kd
-        .verify_hmac(
+    let valid = if verify_device_peer_auth_hmac(root, data.as_bytes(), &hmac_bytes) {
+        true
+    } else {
+        let kd = KeyDeriver::new(root.clone());
+        kd.verify_hmac(
             DEVICE_PEER_PROTOCOL,
             AUTH_KEY_ID,
             Counterparty::SelfParty,
             data.as_bytes(),
             &hmac_bytes,
         )
-        .ok()?;
+        .ok()
+        .unwrap_or(false)
+    };
     if !valid {
         return None;
     }
@@ -126,22 +128,14 @@ pub fn verify_device_auth(
     Some(nonce.to_string())
 }
 
-/// Seal a JSON value to `nonce` using BRC-2 AES-256-GCM (matches `sealForPeer`).
+/// Seal a JSON value to `nonce` using HKDF-SHA-256 + AES-256-GCM (`HDP2`, zero BRC-2 `V2C * P2S`).
 pub fn seal_for_peer(root: &SecretKeyBytes, nonce: &str, value: &Value) -> Result<String, String> {
     let json = serde_json::to_string(value).map_err(|e| e.to_string())?;
-    let kd = KeyDeriver::new(root.clone());
-    let ct = kd
-        .encrypt(
-            DEVICE_PEER_PROTOCOL,
-            nonce,
-            Counterparty::SelfParty,
-            json.as_bytes(),
-        )
-        .map_err(|e| e.to_string())?;
+    let ct = seal_device_peer_v2(root, nonce, json.as_bytes()).map_err(|e| e.to_string())?;
     Ok(base64::engine::general_purpose::STANDARD.encode(&ct))
 }
 
-/// Decrypt a base64 sealed device-peer response (matches `openFromPeer`).
+/// Decrypt a base64 sealed device-peer response (`HDP2` HKDF+AES-GCM first, with legacy BRC-2 fallback).
 pub fn open_from_peer(
     root: &SecretKeyBytes,
     nonce: &str,
@@ -150,10 +144,13 @@ pub fn open_from_peer(
     let ct = base64::engine::general_purpose::STANDARD
         .decode(sealed_b64.trim())
         .map_err(|e| e.to_string())?;
-    let kd = KeyDeriver::new(root.clone());
-    let pt = kd
-        .decrypt(DEVICE_PEER_PROTOCOL, nonce, Counterparty::SelfParty, &ct)
-        .map_err(|e| e.to_string())?;
+    let pt = if ct.starts_with(&DEVICE_PEER_SEAL_MAGIC) {
+        open_device_peer_v2(root, nonce, &ct).map_err(|e| e.to_string())?
+    } else {
+        let kd = KeyDeriver::new(root.clone());
+        kd.decrypt(DEVICE_PEER_PROTOCOL, nonce, Counterparty::SelfParty, &ct)
+            .map_err(|e| e.to_string())?
+    };
     serde_json::from_slice(&pt).map_err(|e| e.to_string())
 }
 
@@ -789,7 +786,8 @@ pub fn merge_remote_identity_bundle(
         }
     }
 
-    // 5. Merge synced VaultAccount.name updates (newer nameUpdatedAt wins; custom name beats default).
+    // 5. Merge synced VaultAccount entries & name updates (newer nameUpdatedAt wins;
+    //    custom name beats default; derived sub-accounts created on a peer are listed as elsewhere).
     if let Some(incoming_names) = bundle.get("accountNames").and_then(Value::as_object) {
         let master_ik = services
             .session
@@ -798,72 +796,156 @@ pub fn merge_remote_identity_bundle(
             .and_then(|g| g.as_ref().map(|a| a.vault.record.identity_key.clone()));
         if let Some(master_ik) = master_ik {
             let store_key = format!("{}{master_ik}", crate::state::VAULT_ACCOUNTS_PREFIX);
-            if let Some(raw) = services.durable.get(&store_key) {
-                if let Ok(mut store_val) = serde_json::from_str::<Value>(&raw) {
-                    let mut names_changed = false;
-                    if let Some(arr) = store_val.get_mut("accounts").and_then(Value::as_array_mut) {
-                        for item in arr.iter_mut() {
-                            let Some(ik) = item
-                                .get("identityKey")
-                                .and_then(Value::as_str)
-                                .and_then(normalize_issuer_identity_key)
-                            else {
-                                continue;
-                            };
-                            let Some(entry) = incoming_names.get(&ik).and_then(Value::as_object) else {
-                                continue;
-                            };
-                            let Some(next_name) = entry
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            else {
-                                continue;
-                            };
-                            let next_name: String = next_name.chars().take(80).collect();
-                            let next_at = entry
-                                .get("updatedAt")
-                                .and_then(Value::as_i64)
-                                .unwrap_or(0)
-                                .max(0);
-                            let local_at = item
-                                .get("nameUpdatedAt")
-                                .and_then(Value::as_i64)
-                                .unwrap_or(0)
-                                .max(0);
-                            let idx = item.get("index").and_then(Value::as_u64).unwrap_or(0);
-                            let local_name = item.get("name").and_then(Value::as_str).unwrap_or("");
-                            let is_default = |n: &str| {
-                                let t = n.trim();
-                                if idx == 0 {
-                                    t == "Primary" || t == "Wallet 0" || t == "Account 0"
-                                } else {
-                                    t == format!("Wallet {idx}") || t == format!("Account {idx}")
-                                }
-                            };
-                            let should_adopt = next_at > local_at
-                                || (local_at == 0 && next_at == 0 && is_default(local_name) && !is_default(&next_name));
-                            if !should_adopt {
-                                continue;
+            let mut store_val = services
+                .durable
+                .get(&store_key)
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .unwrap_or_else(|| {
+                    json!({
+                        "version": 1,
+                        "masterIdentityKey": master_ik,
+                        "activeIndex": 0,
+                        "accounts": [{
+                            "index": 0,
+                            "name": "Primary",
+                            "identityKey": master_ik,
+                        }]
+                    })
+                });
+            let mut names_changed = false;
+            let mut known_iks: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut max_idx: u32 = 0;
+            if let Some(arr) = store_val.get_mut("accounts").and_then(Value::as_array_mut) {
+                for item in arr.iter_mut() {
+                    let idx = item.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
+                    max_idx = max_idx.max(idx);
+                    let Some(ik) = item
+                        .get("identityKey")
+                        .and_then(Value::as_str)
+                        .and_then(normalize_issuer_identity_key)
+                    else {
+                        continue;
+                    };
+                    known_iks.insert(ik.clone());
+                    let Some(entry) = incoming_names.get(&ik).and_then(Value::as_object) else {
+                        continue;
+                    };
+                    let Some(next_name) = entry
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let next_name: String = next_name.chars().take(80).collect();
+                    let next_at = entry
+                        .get("updatedAt")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0);
+                    let local_at = item
+                        .get("nameUpdatedAt")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0);
+                    let local_name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                    let is_default = |n: &str| {
+                        let t = n.trim();
+                        if idx == 0 {
+                            t == "Primary" || t == "Wallet 0" || t == "Account 0"
+                        } else {
+                            t == format!("Wallet {idx}") || t == format!("Account {idx}")
+                        }
+                    };
+                    let should_adopt = next_at > local_at
+                        || (local_at == 0 && next_at == 0 && is_default(local_name) && !is_default(&next_name));
+                    if !should_adopt {
+                        continue;
+                    }
+                    if local_name != next_name || (next_at > 0 && local_at != next_at) {
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert("name".into(), Value::String(next_name));
+                            if next_at > 0 {
+                                obj.insert("nameUpdatedAt".into(), Value::from(next_at));
                             }
-                            if local_name != next_name || (next_at > 0 && local_at != next_at) {
-                                if let Some(obj) = item.as_object_mut() {
-                                    obj.insert("name".into(), Value::String(next_name));
-                                    if next_at > 0 {
-                                        obj.insert("nameUpdatedAt".into(), Value::from(next_at));
-                                    }
-                                    names_changed = true;
-                                }
-                            }
+                            names_changed = true;
                         }
                     }
-                    if names_changed {
-                        if let Ok(updated) = serde_json::to_string(&store_val) {
-                            let _ = services.durable.set(&store_key, &updated, false);
-                            services.notify_snapshot_changed();
+                }
+                // Check if any unknown incoming identity key matches a derived sub-account under
+                // this vault master (e.g. an account newly spun up on the peer device).
+                let has_unlisted = incoming_names
+                    .keys()
+                    .filter_map(|k| normalize_issuer_identity_key(k))
+                    .any(|k| !known_iks.contains(&k));
+                if has_unlisted {
+                    let derived_candidates: Vec<(u32, String)> = services
+                        .session
+                        .lock()
+                        .ok()
+                        .and_then(|g| {
+                            let active = g.as_ref()?;
+                            let mut out = Vec::new();
+                            for idx in 1..=max_idx.saturating_add(16) {
+                                if let Ok(ik) = active.vault.master.account_identity_key(idx) {
+                                    out.push((idx, ik.to_ascii_lowercase()));
+                                }
+                            }
+                            Some(out)
+                        })
+                        .unwrap_or_default();
+                    let mut added_any = false;
+                    for (idx, derived_ik) in derived_candidates {
+                        if known_iks.contains(&derived_ik) {
+                            continue;
                         }
+                        let Some(entry) = incoming_names
+                            .iter()
+                            .find(|(k, _)| {
+                                normalize_issuer_identity_key(k).as_deref() == Some(derived_ik.as_str())
+                            })
+                            .and_then(|(_, v)| v.as_object())
+                        else {
+                            continue;
+                        };
+                        let next_name = entry
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.chars().take(80).collect::<String>())
+                            .unwrap_or_else(|| format!("Wallet {idx}"));
+                        let next_at = entry
+                            .get("updatedAt")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            .max(0);
+                        let mut row = json!({
+                            "index": idx,
+                            "name": next_name,
+                            "identityKey": derived_ik,
+                            "holding": { "kind": "elsewhere", "seq": 0, "deviceId": Value::Null },
+                        });
+                        if next_at > 0 {
+                            if let Some(obj) = row.as_object_mut() {
+                                obj.insert("nameUpdatedAt".into(), Value::from(next_at));
+                            }
+                        }
+                        arr.push(row);
+                        known_iks.insert(derived_ik);
+                        added_any = true;
+                        names_changed = true;
                     }
+                    if added_any {
+                        arr.sort_by_key(|a| a.get("index").and_then(Value::as_u64).unwrap_or(0));
+                    }
+                }
+            }
+            if names_changed {
+                if let Ok(updated) = serde_json::to_string(&store_val) {
+                    let _ = services.durable.set(&store_key, &updated, false);
+                    services.notify_snapshot_changed();
                 }
             }
         }
@@ -895,6 +977,9 @@ pub fn handle_direct_device_peer_request(
     headers: &HashMap<String, String>,
     _body: &str,
 ) -> BridgeReply {
+    if services.is_network_disabled() {
+        return error_reply(503, "NETWORK_DISABLED", "Network access is disabled.");
+    }
     let method_upper = method.to_ascii_uppercase();
     if method_upper == "OPTIONS" {
         return BridgeReply {
@@ -1059,6 +1144,9 @@ pub fn install_direct_device_peer_handler(services: &Arc<AppServices>) {
     services
         .brc100
         .set_direct_device_peer_handler(move |method, path, headers, body| {
+            if svc.is_network_disabled() {
+                return error_reply(503, "NETWORK_DISABLED", "Network access is disabled.");
+            }
             let clean_path = path.trim_end_matches('/');
             let route = clean_path
                 .find("/handcash-device/v1/")
@@ -1081,6 +1169,9 @@ pub fn handle_direct_holding_request(
     headers: &HashMap<String, String>,
     body: &str,
 ) -> BridgeReply {
+    if services.is_network_disabled() {
+        return error_reply(503, "NETWORK_DISABLED", "Network access is disabled.");
+    }
     let route = "/handcash-device/v1/holding";
     let vault_accounts = services.list_vault_accounts();
     let (master_ik, active_index, candidates) = {
@@ -1365,6 +1456,9 @@ async fn sync_identities_inner(
     services: &Arc<AppServices>,
     manual: bool,
 ) -> Result<IdentityMergeStats, String> {
+    if services.is_network_disabled() {
+        return Err("Network access is disabled.".into());
+    }
     let accounts = services.list_vault_accounts();
     let (summary, vault_account_keys, auth_candidates) = {
         let guard = services.session.lock().map_err(|e| e.to_string())?;
@@ -1740,5 +1834,64 @@ mod tests {
             .account_profile_for(&sum_b1.chain, 1, &sum_a1.identity_key)
             .expect("Account 1 profile synced");
         assert_eq!(p1.name, "Secondary Wallet");
+    }
+
+    #[test]
+    fn peer_identity_bundle_lists_newly_created_peer_subaccount_as_elsewhere() {
+        let dir_a = std::env::temp_dir().join(format!("hc-peer-newacct-a-{}-{}", std::process::id(), now_ms()));
+        let dir_b = std::env::temp_dir().join(format!("hc-peer-newacct-b-{}-{}", std::process::id(), now_ms()));
+        let svc_a = AppServices::open_in(dir_a.clone(), true).unwrap();
+        let svc_b = AppServices::open_in(dir_b.clone(), true).unwrap();
+        let phrase = "absurd avoid scissors anxiety gather lottery category door army half long cage bachelor another expect people blade school educate curtain scrub monitor lady beyond";
+        let _sum_a0 = svc_a
+            .restore_vault(
+                "alice",
+                phrase,
+                "",
+                "Pass1234!",
+                "test",
+                handcash_primitives::keys::MnemonicScheme::Brc157,
+            )
+            .unwrap();
+        let sum_b0 = svc_b
+            .restore_vault(
+                "alice",
+                phrase,
+                "",
+                "Pass1234!",
+                "test",
+                handcash_primitives::keys::MnemonicScheme::Brc157,
+            )
+            .unwrap();
+
+        // Device A spins up Wallet 1 while Device B only knows Primary (account 0).
+        let (acc_a1, _) = svc_a.create_vault_account().unwrap();
+        assert_eq!(acc_a1.index, 1);
+        assert_eq!(svc_b.list_vault_accounts().len(), 1);
+
+        let root_b = svc_b.session.lock().unwrap().as_ref().unwrap().deriver.root_key().clone();
+        let route = "/handcash-device/v1/identities";
+        let (hdr, nonce) = create_device_auth(&root_b, "GET", route, now_ms()).unwrap();
+        let mut headers = HashMap::new();
+        headers.insert(DEVICE_PEER_AUTH_HEADER.to_string(), hdr);
+
+        let replay_a = Mutex::new(DeviceAuthReplayCache::default());
+        let reply = handle_direct_device_peer_request(&svc_a, &replay_a, "GET", route, &headers, "");
+        assert_eq!(reply.status, 200);
+
+        let body_val: Value = serde_json::from_str(&reply.body).unwrap();
+        let sealed = body_val.get("sealed").and_then(Value::as_str).unwrap();
+        let bundle = open_from_peer(&root_b, &nonce, sealed).unwrap();
+        let _ = merge_remote_identity_bundle(&svc_b, &sum_b0.chain, &bundle);
+
+        let accounts_b = svc_b.list_vault_accounts();
+        assert_eq!(accounts_b.len(), 2, "expected Wallet 1 synced from peer, got {accounts_b:?}");
+        assert_eq!(accounts_b[1].index, 1);
+        assert_eq!(accounts_b[1].identity_key.to_ascii_lowercase(), acc_a1.identity_key.to_ascii_lowercase());
+        assert!(!accounts_b[1].held_here, "peer-discovered account must be marked elsewhere");
+        assert_eq!(svc_b.read_snapshot().vault_accounts.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }

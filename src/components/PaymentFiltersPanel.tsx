@@ -33,6 +33,7 @@ const TIME_OPTIONS: { id: PaymentTimeFilter; label: string }[] = [
 const STATUS_OPTIONS: { id: PaymentStatusFilter; label: string }[] = [
   { id: 'all', label: 'All' },
   { id: 'success', label: 'Success' },
+  { id: 'unconfirmed', label: 'Unconfirmed' },
   { id: 'failed', label: 'Failed' },
 ]
 

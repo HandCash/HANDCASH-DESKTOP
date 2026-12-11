@@ -1308,7 +1308,7 @@ export class Wallet implements WalletInterface, ProtoWallet {
 
   async getVersion(args: {}, originator?: OriginatorDomainNameStringUnder250Bytes): Promise<GetVersionResult> {
     validateOriginator(originator)
-    return { version: 'wallet-brc100-1.0.0' }
+    return { version: 'handcash-1.0.0' }
   }
 
   /**

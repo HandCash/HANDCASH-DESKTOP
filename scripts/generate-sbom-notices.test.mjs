@@ -92,3 +92,35 @@ test('generates CycloneDX 1.5 SBOM, consolidated notices, and preserves wallet-e
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('generates pure-Rust SBOM and notices without package-lock.json or packages/wallet-engine', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'handcash-sbom-rust-only-'))
+  try {
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({
+      name: 'handcash-brc100',
+      version: '1.3.725',
+      license: 'Apache-2.0',
+    }))
+    fs.mkdirSync(path.join(root, 'native-desktop'), { recursive: true })
+    const DQ = String.fromCharCode(34)
+    fs.writeFileSync(path.join(root, 'native-desktop/Cargo.lock'), [
+      '[[package]]',
+      'name = ' + DQ + 'aeon-native' + DQ,
+      'version = ' + DQ + '0.2.5' + DQ,
+      'source = ' + DQ + 'registry+https://github.com/rust-lang/crates.io-index' + DQ,
+      'checksum = ' + DQ + 'abc123' + DQ,
+      '',
+    ].join(NL))
+    const outDir = path.join(root, 'out')
+    const summary = generateSbomAndNotices({ root, outDir })
+    assert.equal(summary.ok, true)
+    assert.equal(summary.counts.jsRuntime, 0)
+    assert.equal(summary.counts.rustCrates, 1)
+    const sbom = JSON.parse(fs.readFileSync(path.join(outDir, 'sbom.cdx.json'), 'utf8'))
+    assert.ok(sbom.components.some((c) => c.purl === 'pkg:cargo/aeon-native@0.2.5'))
+    assert.ok(!sbom.metadata.properties.some((p) => p.name === 'handcash:packageLockSha256'))
+    assert.ok(fs.existsSync(path.join(outDir, 'THIRD_PARTY_NOTICES.txt')))
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

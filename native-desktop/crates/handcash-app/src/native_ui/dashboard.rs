@@ -5,8 +5,14 @@
 
 use crate::machines::{DisplayCurrency, FiatCode, NavChild, NavSection, ToastNotice};
 use crate::native_ui::bootstrap::project_brand_header;
-use crate::native_ui::{ActionRegistry, InputField, TreeAction};
-use crate::state::{format_bsv, AppServices, FxRates, SessionSummary, WalletSnapshot};
+use crate::native_ui::panels::{
+    project_burn_collectables, project_collectable_detail, project_collectables_section,
+    project_messages_panel, project_send_collectables, project_setting_subpage,
+    project_settings_section, project_swap_detail, project_swap_offers, project_swap_panel,
+    CollectablesState, DevicesState, LegacyImportState, MessagesState, SettingsSubState, SwapDraft,
+};
+use crate::native_ui::{project_text_overflow, ActionRegistry, InputField, TreeAction};
+use crate::state::{format_bsv, format_relative_time, now_ms, AppServices, FxRates, SessionSummary, WalletSnapshot};
 use crate::theme::AppearancePreference;
 use aeon_native::{ImageAttr, NodeId, TreeBuilder};
 
@@ -22,12 +28,19 @@ pub struct DashboardViewModel<'a> {
     pub profile: &'a SessionSummary,
     pub snap: &'a WalletSnapshot,
     pub fx: &'a FxRates,
+    pub app_state: handcash_machines::app::AppState,
     pub nav_section: NavSection,
     pub nav_child: &'a Option<NavChild>,
     pub currency: DisplayCurrency,
     pub fiat_code: FiatCode,
     pub appearance: AppearancePreference,
     pub send_draft: &'a SendDraft,
+    pub swap: &'a SwapDraft,
+    pub collectables: &'a CollectablesState,
+    pub messages: &'a MessagesState,
+    pub legacy_import: &'a LegacyImportState,
+    pub devices: &'a DevicesState,
+    pub settings_sub: &'a SettingsSubState,
     pub toast: &'a Option<ToastNotice>,
     pub logo: Option<ImageAttr>,
 }
@@ -75,16 +88,19 @@ pub fn project_dashboard(
                         .class("titlebar-actions")
                         .inline_style("display:flex;align-items:center;gap:8px;")
                         .children(|b, bar| {
+                            let status_label = if vm.snap.bridge_online {
+                                "Bridge online"
+                            } else {
+                                "Offline"
+                            };
                             b.span(bar)
                                 .class("status-pill")
                                 .attr(
                                     "data-online",
                                     if vm.snap.bridge_online { "true" } else { "false" },
                                 )
-                                .text(if vm.snap.bridge_online {
-                                    "Bridge online"
-                                } else {
-                                    "Offline"
+                                .children(|b, pill| {
+                                    project_text_overflow(b, pill, "status-pill-label", status_label, 6);
                                 });
                             let lock_id = b
                                 .button(bar)
@@ -113,18 +129,17 @@ pub fn project_dashboard(
                                     .children(|b, hero| {
                                         b.div(hero)
                                             .class("wallet-hero-head connected-panel-head")
-                                            .inline_style("display:flex;align-items:center;justify-content:space-between;gap:12px;")
+                                            .inline_style("display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-width:0;")
                                             .children(|b, head| {
-                                                b.span(head)
-                                                    .class("wallet-hero-identity")
-                                                    .text(short_identity(vm.profile));
+                                                let ident = short_identity(vm.profile);
+                                                project_text_overflow(b, head, "wallet-hero-identity", &ident, 18);
                                                 b.span(head)
                                                     .class("wallet-hero-metric")
                                                     .text(fiat_label.clone());
                                             });
                                         b.div(hero)
                                             .class("wallet-hero-main")
-                                            .inline_style("display:flex;flex-direction:column;gap:10px;")
+                                            .inline_style("display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:12px;width:100%;min-width:0;")
                                             .children(|b, main| {
                                                 let bal_id = b
                                                     .button(main)
@@ -167,6 +182,21 @@ pub fn project_dashboard(
                                                         actions.on_click(
                                                             recv_id,
                                                             TreeAction::OpenChild(NavChild::Receive),
+                                                        );
+                                                        let swap_id = b
+                                                            .button(act)
+                                                            .class("btn btn-ghost btn-icon")
+                                                            .state(if matches!(vm.nav_child, Some(NavChild::Swap | NavChild::SwapOffers | NavChild::SwapDetail(_))) {
+                                                                "selected"
+                                                            } else {
+                                                                "idle"
+                                                            })
+                                                            .clickable()
+                                                            .text("SWAP")
+                                                            .finish();
+                                                        actions.on_click(
+                                                            swap_id,
+                                                            TreeAction::OpenChild(NavChild::Swap),
                                                         );
                                                     });
                                             });
@@ -292,6 +322,7 @@ fn project_child(
                 let rec_id = b
                     .input(panel)
                     .class("field-input")
+                    .inline_style("width:100%;min-width:0;max-width:100%;box-sizing:border-box;")
                     .attr("type", "text")
                     .attr("placeholder", "Recipient handle, paymail, or address")
                     .attr("aria-label", "Recipient")
@@ -303,6 +334,7 @@ fn project_child(
                 let amt_id = b
                     .input(panel)
                     .class("field-input")
+                    .inline_style("width:100%;min-width:0;max-width:100%;box-sizing:border-box;")
                     .attr("type", "text")
                     .attr("placeholder", "Amount (satoshis)")
                     .attr("aria-label", "Amount")
@@ -324,6 +356,26 @@ fn project_child(
                     .finish();
                 actions.on_click(submit_id, TreeAction::ReviewSend);
             }
+            NavChild::Swap => project_swap_panel(b, panel, vm, actions),
+            NavChild::SwapOffers => project_swap_offers(b, panel, vm, actions),
+            NavChild::SwapDetail(id) => project_swap_detail(b, panel, id, vm, actions),
+            NavChild::CollectableDetails(op) => project_collectable_detail(b, panel, op, vm, actions),
+            NavChild::SendCollectable(op) => {
+                project_send_collectables(b, panel, std::slice::from_ref(op), vm, actions);
+            }
+            NavChild::SendCollectables(ops) => {
+                project_send_collectables(b, panel, ops, vm, actions);
+            }
+            NavChild::BurnAsset(op) => {
+                project_burn_collectables(b, panel, std::slice::from_ref(op), vm, actions);
+            }
+            NavChild::BurnCollectables(ops) => {
+                project_burn_collectables(b, panel, ops, vm, actions);
+            }
+            NavChild::Messages(peer) => {
+                project_messages_panel(b, panel, peer.as_deref(), vm, actions);
+            }
+            NavChild::Setting(sub) => project_setting_subpage(b, panel, *sub, vm, actions),
             other => {
                 b.h2(panel)
                     .inline_style("margin:0;font-size:16px;")
@@ -347,11 +399,62 @@ fn project_section(
                     .inline_style("opacity:0.75;font-size:13px;")
                     .text("No activity yet.");
             } else {
+                let now = now_ms();
                 b.ul(panel).class("history-list").children(|b, ul| {
                     for row in vm.snap.activity.iter().take(25) {
+                        let meta = vm.snap.activity_meta.get(&row.activity_id);
+                        let subtitle = crate::ui::activity::activity_row_subtitle(row, meta);
+                        let title = if row.title.trim().is_empty() {
+                            format!("{} ({})", row.kind, row.direction)
+                        } else {
+                            row.title.clone()
+                        };
+                        let abs_sats = row.satoshis.unsigned_abs();
+                        let amount_str = if abs_sats > 0 {
+                            let sign = if row.direction == "out" || row.satoshis < 0 { "−" } else { "+" };
+                            format!("{sign}{abs_sats} sats")
+                        } else {
+                            String::new()
+                        };
+                        let rel = format_relative_time(row.sort_ts_ms, now);
+                        let when_str = if rel != "—" {
+                            rel
+                        } else if !row.status.trim().is_empty() {
+                            row.status.clone()
+                        } else {
+                            "Confirmed".to_string()
+                        };
                         b.li(ul)
-                            .class("history-row")
-                            .text(format!("{} ({}) · {} sats", row.kind, row.direction, row.satoshis));
+                            .scope("activity-row")
+                            .state(&row.status)
+                            .children(|b, li| {
+                                b.div(li)
+                                    .class("history-row")
+                                    .inline_style("display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:12px;width:100%;min-width:0;box-sizing:border-box;")
+                                    .children(|b, row_el| {
+                                        b.div(row_el)
+                                            .class("history-body history-progress-body")
+                                            .inline_style("display:flex;flex-direction:column;flex:1 1 0;min-width:0;gap:2px;")
+                                            .children(|b, body| {
+                                                project_text_overflow(b, body, "history-title", &title, 28);
+                                                if let Some(ref sub) = subtitle {
+                                                    project_text_overflow(b, body, "history-when", sub, 32);
+                                                }
+                                            });
+                                        b.div(row_el)
+                                            .class("history-amount-block")
+                                            .inline_style("display:flex;flex-direction:column;align-items:flex-end;flex-shrink:0;gap:2px;")
+                                            .children(|b, right| {
+                                                if !amount_str.is_empty() {
+                                                    b.span(right).class("history-amount").text(amount_str);
+                                                }
+                                                b.span(right)
+                                                    .class("history-when")
+                                                    .attr("data-aeon-part", "row-state")
+                                                    .text(when_str);
+                                            });
+                                    });
+                            });
                     }
                 });
             }
@@ -365,49 +468,78 @@ fn project_section(
                     .inline_style("opacity:0.75;font-size:13px;")
                     .text("No connected apps yet.");
             } else {
-                b.ul(panel).class("connected-app-list").children(|b, ul| {
-                    for app in apps.iter().take(25) {
-                        let label = if app.name.is_empty() {
-                            app.origin.as_str()
-                        } else {
-                            app.name.as_str()
-                        };
-                        b.li(ul).class("connected-app-row").text(label);
-                    }
-                });
+                b.ul(panel)
+                    .scope("app-launcher")
+                    .state("idle")
+                    .inline_style("display:grid;grid-template-columns:repeat(auto-fill, 72px);gap:6px;padding:12px;margin:0;list-style:none;width:100%;min-width:0;box-sizing:border-box;")
+                    .children(|b, ul| {
+                        for app in apps.iter().take(25) {
+                            let label = if app.name.is_empty() {
+                                app.origin.as_str()
+                            } else {
+                                app.name.as_str()
+                            };
+                            b.li(ul)
+                                .attr("data-aeon-part", "cell")
+                                .state("idle")
+                                .inline_style("width:72px;height:72px;aspect-ratio:1 / 1;min-width:0;box-sizing:border-box;")
+                                .children(|b, cell| {
+                                    b.button(cell)
+                                        .attr("data-aeon-part", "tile")
+                                        .attr("data-kind", "peer")
+                                        .attr("aria-label", label)
+                                        .inline_style("width:100%;height:100%;min-width:72px;min-height:72px;aspect-ratio:1 / 1;display:flex;align-items:center;justify-content:center;padding:6px;box-sizing:border-box;")
+                                        .clickable()
+                                        .children(|b, tile| {
+                                            project_text_overflow(b, tile, "app-launcher-tile-label", label, 8);
+                                        });
+                                });
+                        }
+                    });
             }
         }
-        NavSection::Collectables => {
-            b.h2(panel)
-                .inline_style("margin:0;font-size:16px;")
-                .text(format!("Collectables ({})", vm.snap.items_total));
-            if vm.snap.items.is_empty() {
-                b.p(panel)
-                    .class("empty-state")
-                    .inline_style("opacity:0.75;font-size:13px;")
-                    .text("No collectables yet.");
-            } else {
-                b.ul(panel).class("collectables-list").children(|b, ul| {
-                    for item in vm.snap.items.iter().take(25) {
-                        b.li(ul).text(item.name.clone());
-                    }
-                });
-            }
-        }
+        NavSection::Collectables => project_collectables_section(b, panel, vm, actions),
         NavSection::Friends => {
             let friends = vm.services.list_friends();
-            b.h2(panel).inline_style("margin:0;font-size:16px;").text("Friends");
+            b.div(panel)
+                .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;")
+                .children(|b, head| {
+                    b.h2(head).inline_style("margin:0;font-size:16px;").text("Friends");
+                    let msg_btn = b
+                        .button(head)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text("Messages")
+                        .finish();
+                    actions.on_click(msg_btn, TreeAction::OpenChild(NavChild::Messages(None)));
+                });
             if friends.is_empty() {
                 b.p(panel)
                     .class("empty-state")
                     .inline_style("opacity:0.75;font-size:13px;")
                     .text("No friends yet.");
             } else {
-                b.ul(panel).children(|b, ul| {
-                    for f in friends.iter().take(25) {
-                        b.li(ul).text(f.label.clone());
-                    }
-                });
+                b.div(panel)
+                    .inline_style("display:flex;flex-direction:column;gap:6px;")
+                    .children(|b, list| {
+                        for f in friends.iter().take(25) {
+                            b.div(list)
+                                .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;min-width:0;")
+                                .children(|b, row| {
+                                    project_text_overflow(b, row, "friend-name", &f.label, 24);
+                                    let chat_btn = b
+                                        .button(row)
+                                        .class("btn btn-ghost")
+                                        .clickable()
+                                        .text("Message")
+                                        .finish();
+                                    actions.on_click(
+                                        chat_btn,
+                                        TreeAction::OpenChild(NavChild::Messages(Some(f.id.clone()))),
+                                    );
+                                });
+                        }
+                    });
             }
         }
         NavSection::Identity => {
@@ -416,24 +548,6 @@ fn project_section(
             b.p(panel).text(format!("Identity key: {}", vm.profile.identity_key));
             b.p(panel).text(format!("Pay address: {}", vm.profile.address));
         }
-        NavSection::Settings => {
-            b.h2(panel).inline_style("margin:0;font-size:16px;").text("Settings");
-            b.p(panel).text(format!("Display currency: {}", vm.fiat_code.iso()));
-            b.p(panel).text(format!("Theme: {:?}", vm.appearance));
-            let theme_btn = b
-                .button(panel)
-                .class("btn btn-ghost")
-                .clickable()
-                .text("Cycle theme")
-                .finish();
-            actions.on_click(theme_btn, TreeAction::CycleAppearance);
-            let lock_btn = b
-                .button(panel)
-                .class("btn btn-ghost")
-                .clickable()
-                .text("Lock wallet")
-                .finish();
-            actions.on_click(lock_btn, TreeAction::LockWallet);
-        }
+        NavSection::Settings => project_settings_section(b, panel, vm, actions),
     });
 }

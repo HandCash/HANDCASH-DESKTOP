@@ -101,7 +101,6 @@ import {
   countClearableFailedSpends,
   countRebroadcastableFailedSpends,
   rebroadcastAllFailedSpends,
-  reclaimSpendAttempt,
   resolveSpendAttemptFate,
   retrySpendAttempt,
 } from "./spendAttempt";
@@ -208,62 +207,6 @@ beforeEach(() => {
   mocks.arcadePinStillBinds.mockResolvedValue(false);
   mocks.txIsArcadeRejected.mockReturnValue(false);
   mocks.failUnsentLocalTx.mockResolvedValue(true);
-});
-
-describe("reclaimSpendAttempt", () => {
-  it("takes back the coins of a transfer nobody published", async () => {
-    mocks.txExistsOnChain.mockResolvedValue(false);
-    mocks.getProvenOrRawTx.mockResolvedValue({ rawTx: spendTxRaw() });
-    mocks.spentStatusOfOutpoint.mockResolvedValue("unspent");
-
-    await expect(reclaimSpendAttempt(itemAttempt(), "main")).resolves.toEqual({
-      inputs: 2,
-      outpoint: OUTPOINT,
-    });
-    expect(mocks.releaseSealedInputsOfUnsentTx).toHaveBeenCalledWith(
-      TX,
-      undefined
-    );
-    // The tip is ours again, so it must not stay hidden as sent.
-    expect(mocks.forgetItemsSent).toHaveBeenCalledWith([OUTPOINT]);
-  });
-
-  it("refuses once the transaction is on chain", async () => {
-    mocks.txExistsOnChain.mockResolvedValue(true);
-
-    await expect(reclaimSpendAttempt(itemAttempt(), "main")).rejects.toThrow(
-      /already spent/i
-    );
-    expect(mocks.releaseSealedInputsOfUnsentTx).not.toHaveBeenCalled();
-  });
-
-  it("refuses when no explorer can speak for the transaction", async () => {
-    mocks.txExistsOnChain.mockRejectedValue(new Error("offline"));
-
-    await expect(reclaimSpendAttempt(itemAttempt(), "main")).rejects.toThrow(
-      /could not be checked/i
-    );
-    expect(mocks.releaseSealedInputsOfUnsentTx).not.toHaveBeenCalled();
-  });
-
-  it("refuses while Arcade may still be submitting it", async () => {
-    mocks.txExistsOnChain.mockResolvedValue(false);
-    mocks.getProvenOrRawTx.mockResolvedValue({ rawTx: spendTxRaw() });
-    mocks.spentStatusOfOutpoint.mockResolvedValue("unspent");
-    mocks.arcadePinStillBinds.mockResolvedValue(true);
-
-    await expect(reclaimSpendAttempt(itemAttempt(), "main")).rejects.toThrow(
-      /Arcade/
-    );
-    expect(mocks.releaseSealedInputsOfUnsentTx).not.toHaveBeenCalled();
-  });
-
-  it("has nothing to reclaim for an attempt that never signed", async () => {
-    await expect(
-      reclaimSpendAttempt(itemAttempt({ txid: undefined }), "main")
-    ).rejects.toThrow(/never signed/i);
-    expect(mocks.txExistsOnChain).not.toHaveBeenCalled();
-  });
 });
 
 describe("resolveSpendAttemptFate — tokens", () => {
@@ -469,10 +412,28 @@ describe("resolveSpendAttemptFate — payments", () => {
     });
   });
 
-  it("lets a signed 404 payment be cleared when its inputs never left the wallet", async () => {
+  it("refuses resending a signed 404 payment until proven invalidated, while still allowing clear when inputs never left", async () => {
     mocks.txExistsOnChain.mockResolvedValue(false);
     mocks.getProvenOrRawTx.mockResolvedValue({ rawTx: spendTxRaw() });
     mocks.spentStatusOfOutpoint.mockResolvedValue("unspent");
+
+    const fate = await resolveSpendAttemptFate(
+      paymentAttempt({ txid: TX, at: Date.now() - 3 * 60_000 }),
+      "main"
+    );
+    expect(fate).toMatchObject({
+      kind: "refuse",
+      reason: "statusUnknown",
+      mayClear: true,
+    });
+    expect(fate).not.toHaveProperty("mayReclaimInputs");
+  });
+
+  it("allows reopening a signed payment only once Arcade has proven it invalidated", async () => {
+    mocks.txExistsOnChain.mockResolvedValue(false);
+    mocks.getProvenOrRawTx.mockResolvedValue({ rawTx: spendTxRaw() });
+    mocks.spentStatusOfOutpoint.mockResolvedValue("unspent");
+    mocks.txIsArcadeRejected.mockReturnValue(true);
 
     const fate = await resolveSpendAttemptFate(
       paymentAttempt({ txid: TX, at: Date.now() - 3 * 60_000 }),
@@ -518,7 +479,6 @@ describe("a transfer the recipient can still settle", () => {
       kind: "retry",
       action: "rebroadcast",
       mayClear: false,
-      mayReclaimInputs: true,
       peerPublishes: true,
     });
   });

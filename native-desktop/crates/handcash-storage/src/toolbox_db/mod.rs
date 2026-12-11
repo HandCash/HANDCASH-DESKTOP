@@ -24,6 +24,18 @@ use std::sync::{Arc, Condvar, Mutex};
 
 const READ_POOL_SIZE: usize = 4;
 
+/// Active BNT/IPT output read from a legacy Toolbox SQLite database.
+#[derive(Clone, Debug)]
+pub struct ToolboxBntOutput {
+    pub outpoint: String,
+    pub txid: String,
+    pub vout: u32,
+    pub basket: String,
+    pub custom_instructions: String,
+    pub tags: Vec<String>,
+    pub locking_script: Option<Vec<u8>>,
+}
+
 /// Parse an ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS[.sss][Z|±HH:MM]` or `YYYY-MM-DD HH:MM:SS`)
 /// into Unix epoch milliseconds without external date crates.
 pub fn parse_iso8601_utc_ms(s: &str) -> Option<i64> {
@@ -282,7 +294,8 @@ impl ToolboxDb {
                      JOIN output_baskets b ON b.basket_id = o.basket_id
                      WHERE o.spendable = 1
                        AND o.spent_by IS NULL
-                       AND b.name != 'default'",
+                       AND b.name != 'default'
+                       AND b.name NOT IN ('bntft', 'bntnft', 'iptft', 'iptnft', 'bnt')",
                     [],
                     |row| row.get(0),
                 )
@@ -299,6 +312,7 @@ impl ToolboxDb {
                      WHERE o.spendable = 1
                        AND o.spent_by IS NULL
                        AND b.name != 'default'
+                       AND b.name NOT IN ('bntft', 'bntnft', 'iptft', 'iptnft', 'bnt')
                      ORDER BY o.output_id DESC
                      LIMIT ?1",
                 )
@@ -519,6 +533,85 @@ impl ToolboxDb {
                 activity_total.max(0) as u64,
             ))
         })
+    }
+
+    /// Read all active BNT/IPT outputs (`bntft`, `bntnft`, `iptft`, `iptnft`, `bnt`)
+    /// from the legacy Toolbox SQLite DB along with tags, custom instructions, and locking script bytes.
+    pub fn read_bnt_outputs(&self) -> Vec<ToolboxBntOutput> {
+        let rows = self
+            .readers
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT o.output_id, COALESCE(o.txid, ''), o.vout, b.name,
+                                COALESCE(o.custom_instructions, ''),
+                                o.locking_script_hash
+                         FROM outputs o
+                         JOIN output_baskets b ON b.basket_id = o.basket_id
+                         WHERE o.spendable = 1
+                           AND o.spent_by IS NULL
+                           AND b.name IN ('bntft', 'bntnft', 'iptft', 'iptnft', 'bnt')
+                         ORDER BY o.output_id DESC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let mut tag_stmt = conn
+                    .prepare(
+                        "SELECT t.tag
+                         FROM output_tags_map m
+                         JOIN output_tags t ON t.output_tag_id = m.output_tag_id
+                         WHERE m.output_id = ?1 AND m.is_deleted = 0 AND t.is_deleted = 0",
+                    )
+                    .ok();
+                let raw: Vec<(i64, String, i64, String, String, Option<String>)> = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?
+                    .filter_map(Result::ok)
+                    .collect();
+                let mut out = Vec::with_capacity(raw.len());
+                for (output_id, txid, vout, basket, custom_instructions, script_hash) in raw {
+                    let mut tags = Vec::new();
+                    if let Some(ref mut ts) = tag_stmt {
+                        if let Ok(tr) = ts.query_map([output_id], |r| r.get::<_, String>(0)) {
+                            tags.extend(tr.filter_map(Result::ok));
+                        }
+                    }
+                    let locking_script = script_hash.as_deref().and_then(|h| {
+                        conn.query_row(
+                            "SELECT data FROM cold_blobs WHERE hash = ?1",
+                            [h],
+                            |r| r.get::<_, Vec<u8>>(0),
+                        )
+                        .ok()
+                    });
+                    let txid_clean = txid.trim().to_ascii_lowercase();
+                    let outpoint = if txid_clean.is_empty() {
+                        format!("out-{output_id}.{vout}")
+                    } else {
+                        format!("{txid_clean}.{vout}")
+                    };
+                    out.push(ToolboxBntOutput {
+                        outpoint,
+                        txid: txid_clean,
+                        vout: vout.max(0) as u32,
+                        basket,
+                        custom_instructions,
+                        tags,
+                        locking_script,
+                    });
+                }
+                Ok(out)
+            })
+            .unwrap_or_default();
+        rows
     }
 
     /// Read raw bytes from the content-addressed `cold_blobs` table using the concurrent read pool.

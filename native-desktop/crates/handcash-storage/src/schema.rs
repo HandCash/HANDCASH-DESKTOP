@@ -3,7 +3,7 @@
 
 use rusqlite::Connection;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 
 /// Apply high-concurrency WAL pragmas for a writer connection.
 pub fn configure_writer(conn: &Connection) -> rusqlite::Result<()> {
@@ -58,7 +58,7 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             vout INTEGER NOT NULL,
             satoshis INTEGER NOT NULL,
             basket TEXT NOT NULL,
-            state TEXT NOT NULL, -- spendable | reserved | unconfirmed_change | spent | quarantined
+            state TEXT NOT NULL, -- spendable | reserved | unconfirmed_change | spent | quarantined | double_spent
             is_change INTEGER NOT NULL DEFAULT 0,
             derivation_json TEXT,
             script_blob_hash TEXT,
@@ -79,7 +79,7 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         -- Status only advances after 'signed': never abort a signed transaction.
         CREATE TABLE IF NOT EXISTS transactions (
             txid TEXT PRIMARY KEY NOT NULL,
-            status TEXT NOT NULL, -- draft | signed | queued | accepted | mined | proven_rejected | abandoned
+            status TEXT NOT NULL, -- draft | signed | queued | accepted | seen | mined | reorg_orphaned | invalidated | proven_rejected | abandoned
             is_outgoing INTEGER NOT NULL DEFAULT 0,
             satoshis INTEGER NOT NULL DEFAULT 0,
             fee_sats INTEGER NOT NULL DEFAULT 0,
@@ -89,6 +89,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             raw_blob_hash TEXT,
             beef_blob_hash TEXT,
             bump_blob_hash TEXT,
+            failure_reason TEXT,
+            conflict_txid TEXT,
+            arc_status TEXT,
             created_at_ms INTEGER NOT NULL,
             updated_at_ms INTEGER NOT NULL
         );
@@ -151,6 +154,8 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             attempts INTEGER NOT NULL DEFAULT 0,
             next_retry_at_ms INTEGER NOT NULL DEFAULT 0,
             status TEXT NOT NULL DEFAULT 'queued', -- queued | delivered | failed
+            last_error TEXT,
+            last_tried_at_ms INTEGER,
             created_at_ms INTEGER NOT NULL,
             updated_at_ms INTEGER NOT NULL
         );
@@ -210,9 +215,34 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             ON spending_keys (lifecycle_state, hygiene_tier);
         ",
     )?;
+    ensure_column(conn, "transactions", "failure_reason", "TEXT")?;
+    ensure_column(conn, "transactions", "conflict_txid", "TEXT")?;
+    ensure_column(conn, "transactions", "arc_status", "TEXT")?;
+    ensure_column(conn, "outbox", "last_error", "TEXT")?;
+    ensure_column(conn, "outbox", "last_tried_at_ms", "INTEGER")?;
     conn.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
         [CURRENT_SCHEMA_VERSION.to_string()],
     )?;
+    Ok(())
+}
+
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    sql_type: &str,
+) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|name| name.eq_ignore_ascii_case(column));
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {sql_type}"),
+            [],
+        )?;
+    }
     Ok(())
 }

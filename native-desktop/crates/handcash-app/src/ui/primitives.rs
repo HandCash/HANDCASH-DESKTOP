@@ -474,8 +474,6 @@ pub fn TextOverflowCarousel(
         }
     });
 
-    let overflows = if cfg!(feature = "aeon") { false } else { overflows };
-
     let state_attr = if !overflows {
         "fit"
     } else if *paused.read() {
@@ -483,7 +481,7 @@ pub fn TextOverflowCarousel(
     } else {
         "carousel"
     };
-    let track_style = if overflows {
+    let track_style = if overflows && !cfg!(feature = "aeon") {
         format!("transform: translateX(-{:.1}px);", *offset_px.read())
     } else {
         String::new()
@@ -502,7 +500,7 @@ pub fn TextOverflowCarousel(
                     "data-aeon-part": "track",
                     style: "{track_style}",
                     span { "data-aeon-part": "item", "{label}" }
-                    if overflows {
+                    if overflows && !cfg!(feature = "aeon") {
                         span { "data-aeon-part": "item", aria_hidden: true, "{label}" }
                     }
                 }

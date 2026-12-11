@@ -60,6 +60,18 @@ struct PageIpcMessage {
     action: Option<String>,
     #[serde(default)]
     body: Option<Value>,
+    #[serde(default)]
+    challenge: Option<String>,
+    #[serde(default)]
+    discover_challenge: Option<String>,
+    #[serde(default)]
+    epoch: Option<String>,
+    #[serde(default)]
+    instance_id: Option<String>,
+    #[serde(default)]
+    continuity_key: Option<String>,
+    #[serde(default)]
+    method: Option<String>,
 }
 
 fn emit_event(ev: &HelperEvent) {
@@ -108,7 +120,17 @@ fn build_init_script(solana_enabled: bool) -> String {
     if (!entry) return;
     pending.delete(id);
     if (ok) entry.resolve(payload);
-    else entry.reject(new Error((payload && payload.description) || (payload && payload.message) || String(payload || 'Request failed')));
+    else {{
+      const err = new Error((payload && payload.description) || (payload && payload.message) || String(payload || 'Request failed'));
+      if (payload && typeof payload === 'object') {{
+        if (payload.domain) err.domain = payload.domain;
+        if (payload.code) err.code = payload.code;
+        if (payload.delivery) err.delivery = payload.delivery;
+        if (payload.epoch) err.epoch = payload.epoch;
+        if (payload.cause) err.cause = payload.cause;
+      }}
+      entry.reject(err);
+    }}
   }};
 
   function callHost(kind, extra) {{
@@ -146,6 +168,121 @@ fn build_init_script(solana_enabled: bool) -> String {
     brc100: cwi,
     solanaLabEnabled: {solana_flag}
   }});
+
+  // 1b. BRC-185 Section 4.2 window provider announcement (host-derived origin, epoch-bound)
+  (function installBrc185Provider() {{
+    const seenRequests = new Set();
+    const bindings = new Map();
+
+    function randomChallenge32() {{
+      const bytes = new Uint8Array(32);
+      crypto.getRandomValues(bytes);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }}
+
+    function closeReasonOf(err) {{
+      const cause = err && err.cause;
+      if (cause === 'account-changed' || cause === 'revoked' || cause === 'lost') return cause;
+      return 'lost';
+    }}
+
+    function isValidUuidV4(v) {{
+      return typeof v === 'string' && /^[0-9a-f]{{8}}-[0-9a-f]{{4}}-4[0-9a-f]{{3}}-[89ab][0-9a-f]{{3}}-[0-9a-f]{{12}}$/.test(v);
+    }}
+
+    const handle = Object.freeze({{
+      describe(_origin, challenge) {{
+        // Host derives origin from the verified WebView URL; page-supplied origin is ignored.
+        return callHost('brc185_describe', {{ challenge: String(challenge || '') }});
+      }},
+      async connect(_origin, epoch, onClose) {{
+        const ep = String(epoch || '');
+        const info = await callHost('brc185_connect', {{
+          epoch: ep,
+          discover_challenge: randomChallenge32(),
+          challenge: randomChallenge32(),
+        }});
+        const state = {{
+          epoch: ep,
+          instanceId: info.instanceId,
+          continuityKey: info.continuityKey,
+          onClose: typeof onClose === 'function' ? onClose : null,
+          closed: false,
+          closeCode: 'CONNECTION_CLOSED',
+          closeCause: null,
+        }};
+        bindings.set(ep, state);
+        function notifyClosed(reason, code, cause) {{
+          if (state.closed) return;
+          state.closed = true;
+          state.closeCode = code || 'CONNECTION_CLOSED';
+          state.closeCause = cause || null;
+          bindings.delete(ep);
+          if (state.onClose) {{
+            try {{ state.onClose(reason); }} catch (_) {{}}
+          }}
+        }}
+        const boundWallet = {{}};
+        for (const m of brc100Methods) {{
+          boundWallet[m] = async (args) => {{
+            if (state.closed) {{
+              const err = new Error('BRC-185 connection is closed');
+              err.domain = 'brc185';
+              err.code = state.closeCode;
+              err.delivery = 'not-sent';
+              err.epoch = ep;
+              if (state.closeCause) err.cause = state.closeCause;
+              throw err;
+            }}
+            try {{
+              return await callHost('brc185_rpc', {{
+                method: m,
+                epoch: ep,
+                instance_id: state.instanceId,
+                continuity_key: state.continuityKey,
+                body: args || {{}},
+              }});
+            }} catch (err) {{
+              if (err && err.domain === 'brc185' && err.code === 'PROVIDER_CHANGED') {{
+                notifyClosed(closeReasonOf(err), 'PROVIDER_CHANGED', err.cause || null);
+              }}
+              throw err;
+            }}
+          }};
+        }}
+        return Object.freeze(boundWallet);
+      }},
+      async disconnect(epoch) {{
+        const ep = String(epoch || '');
+        const state = bindings.get(ep);
+        if (!state) return;
+        state.closed = true;
+        state.closeCode = 'CONNECTION_CLOSED';
+        state.closeCause = null;
+        bindings.delete(ep);
+        await callHost('brc185_disconnect', {{
+          epoch: ep,
+          instance_id: state.instanceId,
+          continuity_key: state.continuityKey,
+        }}).catch(() => {{}});
+      }},
+    }});
+
+    window.addEventListener('brc185:request-provider', function(ev) {{
+      const detail = ev && ev.detail;
+      if (!detail || detail.version !== 1 || !isValidUuidV4(detail.requestId)) return;
+      if (seenRequests.has(detail.requestId)) return;
+      if (seenRequests.size >= 2048) seenRequests.clear();
+      seenRequests.add(detail.requestId);
+      try {{
+        window.dispatchEvent(new CustomEvent('brc185:announce-provider', {{
+          detail: Object.freeze({{ version: 1, requestId: detail.requestId, handle }})
+        }}));
+      }} catch (_) {{}}
+    }});
+  }})();
 
   // 2. Solana Wallet Standard provider (ONLY registered when Solana Lab is enabled)
   if ({solana_flag}) {{
@@ -269,35 +406,59 @@ fn build_init_script(solana_enabled: bool) -> String {
     )
 }
 
-fn forward_bridge_post(
+fn is_valid_b64url_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && raw
+            .bytes()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+}
+
+fn is_valid_method_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn is_valid_uuid_token(raw: &str) -> bool {
+    raw.len() == 36
+        && raw
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
+}
+
+fn forward_bridge_request(
     bridge_url: &str,
-    path: &str,
+    http_method: reqwest::Method,
+    path_and_query: &str,
     origin: &str,
-    token: Option<&str>,
-    body: &Value,
+    extra_headers: &[(&str, &str)],
+    body: Option<&Value>,
 ) -> Result<Value, Value> {
-    let clean_path = if path.starts_with('/') {
-        path.to_string()
+    let clean_path = if path_and_query.starts_with('/') {
+        path_and_query.to_string()
     } else {
-        format!("/{path}")
+        format!("/{path_and_query}")
     };
     let target = format!("{}{}", bridge_url.trim_end_matches('/'), clean_path);
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(120))
         .build()
         .map_err(|e| json!({ "description": format!("Bridge HTTP client error: {e}") }))?;
-    let mut req = client
-        .post(&target)
-        .header("Content-Type", "application/json")
-        .header("Origin", origin);
-    if let Some(tok) = token {
-        req = req.header("X-HandCash-Webview-Token", tok);
+    let mut req = client.request(http_method, &target).header("Origin", origin);
+    for (k, v) in extra_headers {
+        req = req.header(*k, *v);
+    }
+    if let Some(payload) = body {
+        req = req.header("Content-Type", "application/json").json(payload);
     }
     let resp = req
-        .json(body)
         .send()
         .map_err(|e| json!({ "description": format!("Bridge request failed: {e}") }))?;
     let status = resp.status();
+    if status.as_u16() == 204 {
+        return Ok(Value::Null);
+    }
     let text = resp.text().unwrap_or_default();
     let parsed: Value = serde_json::from_str(&text)
         .unwrap_or_else(|_| json!({ "description": text }));
@@ -306,6 +467,51 @@ fn forward_bridge_post(
     } else {
         Err(parsed)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveBrc185Binding {
+    origin: String,
+    epoch: String,
+    instance_id: String,
+    continuity_key: String,
+}
+
+fn drain_bindings_not_matching_origin(
+    bindings: &mut Vec<ActiveBrc185Binding>,
+    next_origin: Option<&str>,
+) -> Vec<ActiveBrc185Binding> {
+    let mut stale = Vec::new();
+    bindings.retain(|b| {
+        if next_origin == Some(b.origin.as_str()) {
+            true
+        } else {
+            stale.push(b.clone());
+            false
+        }
+    });
+    stale
+}
+
+fn forward_bridge_post(
+    bridge_url: &str,
+    path: &str,
+    origin: &str,
+    token: Option<&str>,
+    body: &Value,
+) -> Result<Value, Value> {
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if let Some(tok) = token {
+        headers.push(("X-HandCash-Webview-Token", tok));
+    }
+    forward_bridge_request(
+        bridge_url,
+        reqwest::Method::POST,
+        path,
+        origin,
+        &headers,
+        Some(body),
+    )
 }
 
 fn main() {
@@ -358,9 +564,14 @@ fn main() {
         .expect("create webview window");
 
     let current_url = Arc::new(Mutex::new(initial_url.clone()));
+    let active_brc185_bindings: Arc<Mutex<Vec<ActiveBrc185Binding>>> =
+        Arc::new(Mutex::new(Vec::new()));
     let nav_url_ref = Arc::clone(&current_url);
+    let nav_bindings_ref = Arc::clone(&active_brc185_bindings);
+    let nav_bridge_url = bridge_url.clone();
     let nav_proxy = proxy.clone();
     let ipc_url_ref = Arc::clone(&current_url);
+    let ipc_bindings_ref = Arc::clone(&active_brc185_bindings);
     let ipc_proxy = proxy.clone();
     let ipc_bridge_url = bridge_url.clone();
     let ipc_token = bridge_token.clone();
@@ -373,6 +584,32 @@ fn main() {
         .with_navigation_handler(move |url| {
             if !is_allowed_web_url(&url) {
                 return false;
+            }
+            let next_origin = extract_origin(&url);
+            let stale_bindings = nav_bindings_ref
+                .lock()
+                .map(|mut guard| drain_bindings_not_matching_origin(&mut guard, next_origin.as_deref()))
+                .unwrap_or_default();
+            if !stale_bindings.is_empty() {
+                let bridge_url = nav_bridge_url.clone();
+                std::thread::spawn(move || {
+                    for b in stale_bindings {
+                        let path = format!("/.well-known/brc-wallet/connect/{}", b.epoch);
+                        let headers = [
+                            ("BRC-185-Epoch", b.epoch.as_str()),
+                            ("BRC-185-Instance", b.instance_id.as_str()),
+                            ("BRC-185-Key", b.continuity_key.as_str()),
+                        ];
+                        let _ = forward_bridge_request(
+                            &bridge_url,
+                            reqwest::Method::DELETE,
+                            &path,
+                            &b.origin,
+                            &headers,
+                            None,
+                        );
+                    }
+                });
             }
             if let Ok(mut guard) = nav_url_ref.lock() {
                 *guard = url.clone();
@@ -399,6 +636,7 @@ fn main() {
                 return;
             };
             let bridge_url = ipc_bridge_url.clone();
+            let bindings_bg = Arc::clone(&ipc_bindings_ref);
             let token = ipc_token.clone();
             let proxy_bg = ipc_proxy.clone();
             std::thread::spawn(move || {
@@ -407,6 +645,112 @@ fn main() {
                         let path = msg.path.as_deref().unwrap_or("/isAuthenticated");
                         let body = msg.body.unwrap_or_else(|| json!({}));
                         forward_bridge_post(&bridge_url, path, &origin, None, &body)
+                    }
+                    "brc185_describe" => {
+                        let challenge = msg.challenge.as_deref().unwrap_or("");
+                        if !is_valid_b64url_token(challenge) {
+                            Err(json!({ "domain": "brc185", "code": "PROTOCOL_ERROR", "message": "Invalid BRC-185 challenge", "delivery": "not-sent" }))
+                        } else {
+                            let path = format!("/.well-known/brc-wallet?challenge={challenge}");
+                            forward_bridge_request(&bridge_url, reqwest::Method::GET, &path, &origin, &[], None)
+                        }
+                    }
+                    "brc185_connect" => {
+                        let epoch = msg.epoch.as_deref().unwrap_or("");
+                        let discover_challenge = msg.discover_challenge.as_deref().unwrap_or("");
+                        let challenge = msg.challenge.as_deref().unwrap_or("");
+                        if !is_valid_uuid_token(epoch)
+                            || !is_valid_b64url_token(discover_challenge)
+                            || !is_valid_b64url_token(challenge)
+                        {
+                            Err(json!({ "domain": "brc185", "code": "PROTOCOL_ERROR", "message": "Invalid BRC-185 connect parameters", "delivery": "not-sent" }))
+                        } else {
+                            let desc_path = format!("/.well-known/brc-wallet?challenge={discover_challenge}");
+                            match forward_bridge_request(&bridge_url, reqwest::Method::GET, &desc_path, &origin, &[], None) {
+                                Ok(proof_val) => {
+                                    let instance_id = proof_val
+                                        .get("descriptor")
+                                        .and_then(|d| d.get("instanceId"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let continuity_key = proof_val
+                                        .get("descriptor")
+                                        .and_then(|d| d.get("continuityKey"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let connect_body = json!({
+                                        "epoch": epoch,
+                                        "challenge": challenge,
+                                        "instanceId": instance_id,
+                                        "continuityKey": continuity_key,
+                                    });
+                                    forward_bridge_request(
+                                        &bridge_url,
+                                        reqwest::Method::POST,
+                                        "/.well-known/brc-wallet/connect",
+                                        &origin,
+                                        &[],
+                                        Some(&connect_body),
+                                    )
+                                    .map(|connect_proof| {
+                                        if let Ok(mut guard) = bindings_bg.lock() {
+                                            guard.push(ActiveBrc185Binding {
+                                                origin: origin.clone(),
+                                                epoch: epoch.to_string(),
+                                                instance_id: instance_id.clone(),
+                                                continuity_key: continuity_key.clone(),
+                                            });
+                                        }
+                                        json!({
+                                            "epoch": epoch,
+                                            "instanceId": instance_id,
+                                            "continuityKey": continuity_key,
+                                            "proof": connect_proof,
+                                        })
+                                    })
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                    }
+                    "brc185_rpc" => {
+                        let method = msg.method.as_deref().unwrap_or("");
+                        let epoch = msg.epoch.as_deref().unwrap_or("");
+                        let instance_id = msg.instance_id.as_deref().unwrap_or("");
+                        let continuity_key = msg.continuity_key.as_deref().unwrap_or("");
+                        if !is_valid_method_token(method) || !is_valid_uuid_token(epoch) {
+                            Err(json!({ "domain": "brc185", "code": "PROTOCOL_ERROR", "message": "Invalid BRC-185 RPC request", "delivery": "not-sent" }))
+                        } else {
+                            let path = format!("/brc185/v1/rpc/{method}");
+                            let body = msg.body.unwrap_or_else(|| json!({}));
+                            let headers = [
+                                ("BRC-185-Epoch", epoch),
+                                ("BRC-185-Instance", instance_id),
+                                ("BRC-185-Key", continuity_key),
+                            ];
+                            forward_bridge_request(&bridge_url, reqwest::Method::POST, &path, &origin, &headers, Some(&body))
+                        }
+                    }
+                    "brc185_disconnect" => {
+                        let epoch = msg.epoch.as_deref().unwrap_or("");
+                        let instance_id = msg.instance_id.as_deref().unwrap_or("");
+                        let continuity_key = msg.continuity_key.as_deref().unwrap_or("");
+                        if !is_valid_uuid_token(epoch) {
+                            Err(json!({ "domain": "brc185", "code": "PROTOCOL_ERROR", "message": "Invalid BRC-185 epoch", "delivery": "not-sent" }))
+                        } else {
+                            if let Ok(mut guard) = bindings_bg.lock() {
+                                guard.retain(|b| !(b.epoch == epoch && b.origin == origin));
+                            }
+                            let path = format!("/.well-known/brc-wallet/connect/{epoch}");
+                            let headers = [
+                                ("BRC-185-Epoch", epoch),
+                                ("BRC-185-Instance", instance_id),
+                                ("BRC-185-Key", continuity_key),
+                            ];
+                            forward_bridge_request(&bridge_url, reqwest::Method::DELETE, &path, &origin, &headers, None)
+                        }
                     }
                     "solana" => {
                         if !solana_enabled {
@@ -512,6 +856,14 @@ mod tests {
     fn init_script_gates_solana_wallet_standard_on_lab_flag() {
         let brc_only = build_init_script(false);
         assert!(brc_only.contains("window.CWI"));
+        assert!(brc_only.contains("brc185:request-provider"));
+        assert!(brc_only.contains("brc185:announce-provider"));
+        assert!(brc_only.contains("brc185_describe"));
+        assert!(brc_only.contains("brc185_connect"));
+        assert!(brc_only.contains("brc185_rpc"));
+        assert!(brc_only.contains("brc185_disconnect"));
+        assert!(brc_only.contains("CONNECTION_CLOSED"));
+        assert!(brc_only.contains("isValidUuidV4"));
         assert!(brc_only.contains("solanaLabEnabled: false"));
         assert!(brc_only.contains("if (false)"));
 
@@ -520,5 +872,43 @@ mod tests {
         assert!(with_solana.contains("wallet-standard:register-wallet"));
         assert!(with_solana.contains("solana:signTransaction"));
         assert!(with_solana.contains("solana:signAndSendTransaction"));
+    }
+
+    #[test]
+    fn brc185_ipc_token_validators_reject_injection() {
+        assert!(is_valid_b64url_token("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"));
+        assert!(!is_valid_b64url_token("abc&foo=bar"));
+        assert!(!is_valid_b64url_token(""));
+        assert!(is_valid_method_token("getVersion"));
+        assert!(!is_valid_method_token("../getVersion"));
+        assert!(is_valid_uuid_token("11111111-1111-4111-8111-111111111111"));
+        assert!(!is_valid_uuid_token("../connect"));
+    }
+
+    #[test]
+    fn cross_origin_navigation_drains_stale_brc185_bindings() {
+        let mut bindings = vec![
+            ActiveBrc185Binding {
+                origin: "https://a.example".into(),
+                epoch: "11111111-1111-4111-8111-111111111111".into(),
+                instance_id: "inst-a".into(),
+                continuity_key: "key-a".into(),
+            },
+            ActiveBrc185Binding {
+                origin: "https://b.example".into(),
+                epoch: "22222222-2222-4222-8222-222222222222".into(),
+                instance_id: "inst-b".into(),
+                continuity_key: "key-b".into(),
+            },
+        ];
+        let stale = drain_bindings_not_matching_origin(&mut bindings, Some("https://a.example"));
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].origin, "https://b.example");
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].origin, "https://a.example");
+
+        let stale_all = drain_bindings_not_matching_origin(&mut bindings, Some("https://c.example"));
+        assert_eq!(stale_all.len(), 1);
+        assert!(bindings.is_empty());
     }
 }

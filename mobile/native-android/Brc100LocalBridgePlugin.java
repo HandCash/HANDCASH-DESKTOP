@@ -39,8 +39,17 @@ public class Brc100LocalBridgePlugin extends Plugin {
     private static final String TAG = "Brc100LocalBridge";
     private static final int PORT = 3321;
     private static final long REQUEST_TIMEOUT_MS = 120_000L;
+    private static String brc263VersionString(String rawSemver) {
+        String base = rawSemver == null ? "" : rawSemver.trim().split("[-+;~ ]")[0];
+        String semver = (base.length() >= 5 && base.length() <= 8
+                && base.matches("^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$"))
+                ? base
+                : "1.0.0";
+        return "handcash-" + semver;
+    }
+
     private static final String DISCOVERY_VERSION_JSON =
-            "{\"version\":\"HandCash Mobile " + BuildConfig.VERSION_NAME + "\"}";
+            "{\"version\":\"" + brc263VersionString(BuildConfig.VERSION_NAME) + "\"}";
 
     private final List<ServerSocket> serverSockets = new ArrayList<>();
     private ExecutorService acceptPool;

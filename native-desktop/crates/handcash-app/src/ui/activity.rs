@@ -34,7 +34,244 @@ fn is_spent(row: &ActivityRow) -> bool {
 
 fn is_failed(row: &ActivityRow) -> bool {
     let s = row.status.to_ascii_lowercase();
-    s.contains("fail") || s.contains("error") || s.contains("reject")
+    s.contains("fail")
+        || s.contains("error")
+        || s.contains("reject")
+        || s.contains("invalidat")
+        || s == "abandoned"
+}
+
+/// Canonical Aeon lifecycle state for an Activity row (mirrors TS `activityRowState.ts`).
+/// Returns one of: `orphaned`, `invalidated`, `failed`, `retrying`, `seen`, `sent`, `signed`, `settled`.
+pub fn activity_lifecycle_state(
+    row: &ActivityRow,
+    meta: Option<&ActivityDisplayMeta>,
+) -> &'static str {
+    let status_low = meta
+        .and_then(|m| m.tx_status.as_deref())
+        .unwrap_or(row.status.as_str())
+        .to_ascii_lowercase();
+    let row_low = row.status.to_ascii_lowercase();
+    let arc_low = meta
+        .and_then(|m| m.arc_status.as_deref())
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if status_low == "reorg_orphaned" || row_low == "reorg_orphaned" || row_low.contains("orphan") {
+        return "orphaned";
+    }
+    if status_low == "invalidated"
+        || status_low == "proven_rejected"
+        || row_low == "invalidated"
+        || row_low == "proven_rejected"
+        || arc_low == "DOUBLE_SPEND_ATTEMPTED"
+        || arc_low == "REJECTED"
+        || meta.is_some_and(|m| m.conflict_txid.is_some())
+    {
+        return "invalidated";
+    }
+    if is_failed(row) {
+        return "failed";
+    }
+    if status_low == "mined" || row_low == "mined" || row_low == "confirmed" || row_low == "complete" || row_low == "completed" {
+        return "settled";
+    }
+    let outbox_queued = meta
+        .and_then(|m| m.outbox_status.as_deref())
+        .is_some_and(|s| s.eq_ignore_ascii_case("queued"));
+    let retrying = outbox_queued || status_low == "queued" || row_low == "queued" || row_low.contains("retry");
+    if retrying && arc_low != "SEEN_ON_NETWORK" && status_low != "seen" {
+        return "retrying";
+    }
+    if status_low == "seen" || row_low == "seen" || arc_low == "SEEN_ON_NETWORK" {
+        return "seen";
+    }
+    if matches!(status_low.as_str(), "accepted" | "broadcast")
+        || matches!(row_low.as_str(), "accepted" | "broadcast")
+        || matches!(arc_low.as_str(), "STORED" | "ANNOUNCED_TO_NETWORK" | "SENT_TO_NETWORK")
+    {
+        return "sent";
+    }
+    if status_low == "signed" || row_low == "signed" || (is_pending(row) && row.txid.is_some()) {
+        return "signed";
+    }
+    "settled"
+}
+
+/// True when this transaction has a confirmed double-spend conflict (competing txid,
+/// flagged double-spent inputs, or ARC `DOUBLE_SPEND_ATTEMPTED`).
+pub fn activity_is_double_spent(
+    row: &ActivityRow,
+    meta: Option<&ActivityDisplayMeta>,
+) -> bool {
+    let arc = meta
+        .and_then(|m| m.arc_status.as_deref())
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let raw_reason = meta
+        .and_then(|m| m.failure_reason.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let _ = row;
+    meta.is_some_and(|m| m.conflict_txid.is_some() || !m.double_spent_outpoints.is_empty())
+        || arc == "DOUBLE_SPEND_ATTEMPTED"
+        || raw_reason.contains("double")
+        || raw_reason.contains("already spent")
+        || raw_reason.contains("utxo_spent")
+}
+
+/// Human-readable status label matching TS `settlementCopy.ts` / `activityRowState.ts`.
+pub fn activity_status_label(
+    row: &ActivityRow,
+    meta: Option<&ActivityDisplayMeta>,
+) -> String {
+    match activity_lifecycle_state(row, meta) {
+        "orphaned" => "Orphaned".into(),
+        "invalidated" => {
+            if activity_is_double_spent(row, meta) {
+                "Double-spent".into()
+            } else {
+                "Invalidated".into()
+            }
+        }
+        "failed" => "Failed".into(),
+        "retrying" => {
+            let attempts = meta.map(|m| m.outbox_attempts).unwrap_or(0);
+            if attempts > 0 {
+                format!("Retrying ({attempts})")
+            } else {
+                "Retrying broadcast".into()
+            }
+        }
+        "seen" => "Seen on network".into(),
+        "sent" => "Sent".into(),
+        "signed" => "Signed".into(),
+        _ => {
+            if let Some(h) = meta.and_then(|m| m.block_height) {
+                format!("Confirmed · block #{h}")
+            } else {
+                "Confirmed".into()
+            }
+        }
+    }
+}
+
+/// Compact status text for the right-side state slot in the Activity list.
+/// Returns `None` for confirmed/settled rows so the row keeps its timestamp.
+pub fn activity_row_state_label(
+    row: &ActivityRow,
+    meta: Option<&ActivityDisplayMeta>,
+) -> Option<String> {
+    match activity_lifecycle_state(row, meta) {
+        "settled" => None,
+        _ => Some(activity_status_label(row, meta)),
+    }
+}
+
+/// Plain-language invalidation cause matching TS `humanInvalidationCause`.
+pub fn activity_invalidation_reason(
+    row: &ActivityRow,
+    meta: Option<&ActivityDisplayMeta>,
+) -> Option<String> {
+    if activity_lifecycle_state(row, meta) != "invalidated" {
+        return None;
+    }
+    let raw_reason = meta
+        .and_then(|m| m.failure_reason.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let low_reason = raw_reason.unwrap_or("").to_ascii_lowercase();
+    if activity_is_double_spent(row, meta) || low_reason.contains("conflict") {
+        return Some(
+            "Another transaction already spent one or more of these coins. This transaction was automatically voided and its conflicting input(s) are flagged as double-spent.".into(),
+        );
+    }
+    if raw_reason.is_some_and(handcash_net::is_transient_arcade_reason) {
+        return Some(
+            "A broadcast node was temporarily syncing and could not accept unmined transactions. Retry broadcast to submit via another node.".into(),
+        );
+    }
+    if low_reason.contains("missing inputs") || low_reason.contains("parent") {
+        return Some("This transaction spent change from an earlier transaction that was rejected.".into());
+    }
+    Some(
+        raw_reason
+            .unwrap_or("The network rejected this transaction.")
+            .to_string(),
+    )
+}
+
+/// Whether the user can safely click "Retry broadcast now" on this row without creating a new spend.
+pub fn activity_can_rebroadcast(
+    row: &ActivityRow,
+    meta: Option<&ActivityDisplayMeta>,
+) -> bool {
+    let Some(txid) = row.txid.as_deref() else {
+        return false;
+    };
+    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if activity_network_label(row, meta).is_some() {
+        return false;
+    }
+    let state = activity_lifecycle_state(row, meta);
+    let has_beef = meta.is_some_and(|m| m.has_beef);
+    let is_double_spent = activity_is_double_spent(row, meta);
+    let transient_rejection = meta
+        .and_then(|m| m.failure_reason.as_deref())
+        .is_some_and(handcash_net::is_transient_arcade_reason);
+    let is_proven_rejected = row.status.eq_ignore_ascii_case("proven_rejected")
+        || meta
+            .and_then(|m| m.tx_status.as_deref())
+            .is_some_and(|s| s.eq_ignore_ascii_case("proven_rejected"));
+    if matches!(state, "settled") || is_double_spent {
+        return false;
+    }
+    if matches!(state, "invalidated" | "failed") {
+        return has_beef && (transient_rejection || is_proven_rejected);
+    }
+    let outbox_queued = meta
+        .and_then(|m| m.outbox_status.as_deref())
+        .is_some_and(|s| s.eq_ignore_ascii_case("queued"));
+    outbox_queued || (has_beef && matches!(state, "retrying" | "orphaned" | "signed" | "sent"))
+}
+
+/// Formatted retry diagnostics line (`Attempts: N · Next retry ... · <error>`).
+pub fn format_retry_meta_line(meta: Option<&ActivityDisplayMeta>, now_ms_val: i64) -> Option<String> {
+    let m = meta?;
+    let outbox_queued = m
+        .outbox_status
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("queued"));
+    if !outbox_queued && m.outbox_attempts == 0 && m.outbox_last_error.is_none() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if m.outbox_attempts > 0 {
+        parts.push(format!("Attempts: {}", m.outbox_attempts));
+    } else {
+        parts.push("Queued for first retry".to_string());
+    }
+    if let Some(next_at) = m.outbox_next_retry_at_ms {
+        let delta_ms = next_at.saturating_sub(now_ms_val);
+        if delta_ms > 1_000 {
+            let secs = (delta_ms + 999) / 1_000;
+            if secs >= 60 {
+                parts.push(format!("Next retry in {}m {}s", secs / 60, secs % 60));
+            } else {
+                parts.push(format!("Next retry in {secs}s"));
+            }
+        } else {
+            parts.push("Due now".to_string());
+        }
+    }
+    if let Some(ref err) = m.outbox_last_error {
+        let trimmed = err.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_string());
+        }
+    }
+    Some(parts.join(" · "))
 }
 
 /// TS `activityActionMark` (`src/wallet/activityActionMark.ts`).
@@ -96,6 +333,65 @@ fn pending_mark_label(row: &ActivityRow, mark: Option<&str>) -> Option<&'static 
         Some("cancel") => Some("Cancelling"),
         _ if is_spent(row) && !is_event(row) => Some("Sending"),
         _ => None,
+    }
+}
+
+/// Network prefix matching TS `activityNetworkLabel(entry)` (`src/wallet/appActivity.ts`):
+/// non-BSV native coin rows lead with `On <Chain>`, BSV rows return `None`.
+pub fn activity_network_label(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> Option<&'static str> {
+    let method = meta
+        .and_then(|m| m.method.as_deref())
+        .unwrap_or(row.kind.as_str())
+        .to_ascii_lowercase();
+    if method.starts_with("ltc-") || method == "ltc" {
+        Some("On Litecoin")
+    } else if method.starts_with("bch-") || method == "bch" {
+        Some("On Bitcoin Cash")
+    } else if method.starts_with("btc-") || method == "btc" {
+        Some("On Bitcoin")
+    } else if method.starts_with("doge-") || method == "doge" {
+        Some("On Dogecoin")
+    } else {
+        None
+    }
+}
+
+/// 1:1 port of TS `RecentActivity.tsx` `withNetwork(network, detail)` subtitle logic:
+/// - failure reason when failed
+/// - non-wallet app origin only for event rows
+/// - item app/collection for item rows
+/// - `None` for normal BSV sends/receives (never repeats counterparty or note)
+pub fn activity_row_subtitle(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> Option<String> {
+    let network = activity_network_label(row, meta);
+    let is_item = meta.is_some_and(|m| m.is_item);
+    let event = is_event(row) && !is_item;
+    let failed = is_failed(row);
+    let state = activity_lifecycle_state(row, meta);
+    let detail: Option<String> = if state == "invalidated" {
+        activity_invalidation_reason(row, meta)
+    } else if state == "orphaned" {
+        Some("Block replaced by a heavier chain".to_string())
+    } else if state == "retrying" {
+        meta.and_then(|m| m.outbox_last_error.clone())
+            .filter(|s| !s.trim().is_empty())
+    } else if failed {
+        meta.and_then(|m| m.failure_reason.clone())
+            .filter(|s| !s.trim().is_empty())
+    } else if event {
+        row.app_origin
+            .clone()
+            .filter(|o| !o.trim().is_empty() && o != "wallet" && o != "handcash")
+    } else if is_item {
+        meta.and_then(|m| m.item_app.clone())
+            .filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
+    match (network, detail) {
+        (Some(n), Some(d)) => Some(format!("{n} · {d}")),
+        (Some(n), None) => Some(n.to_string()),
+        (None, Some(d)) => Some(d),
+        (None, None) => None,
     }
 }
 
@@ -195,12 +491,17 @@ pub fn HistoryIconCluster(
     };
 
     // Bottom-left wallet profile badge (mirrors TS `HistoryAppBadge`).
+    // Only show a sender badge when the peer has a resolved identity profile
+    // (`meta.sender_name`), never falling back to a raw hex pubkey counterparty
+    // (whose `02`/`03` prefix would render a bogus "0" subscript).
     let profile_badge: Option<(String, String, Option<String>)> = if !event && origin.is_none() {
         if !is_spent(&row) {
             let name = meta
                 .as_ref()
-                .and_then(|m| m.sender_name.clone())
-                .or_else(|| row.counterparty.clone());
+                .and_then(|m| m.sender_name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
             let avatar = meta.as_ref().and_then(|m| m.sender_avatar.clone());
             name.map(|n| (format!("From: {n}"), n, avatar))
         } else {
@@ -421,6 +722,7 @@ pub fn PaymentFiltersPanel(mut filters: Signal<PaymentFilters>, origins: Vec<Str
                     for (opt, label) in [
                         (PaymentStatusFilter::All, "All"),
                         (PaymentStatusFilter::Success, "Success"),
+                        (PaymentStatusFilter::Unconfirmed, "Unconfirmed"),
                         (PaymentStatusFilter::Failed, "Failed"),
                     ] {
                         button {
@@ -584,38 +886,18 @@ pub fn ActivityFeed(
                         let aid = row.activity_id.clone();
                         let failed = is_failed(row);
                         let row_meta = snap.activity_meta.get(&row.activity_id).cloned();
+                        let lc_state = activity_lifecycle_state(row, row_meta.as_ref());
                         let amount_str = signed_amount_label(row, row_meta.as_ref(), currency, fiat_code, &fx_rates);
                         let rel_time = format_relative_time(row.sort_ts_ms, now);
-                        let when_str = if rel_time != "—" {
-                            rel_time
-                        } else if !row.status.trim().is_empty() {
-                            row.status.clone()
-                        } else {
-                            "Confirmed".into()
-                        };
-                        // Subtitle: failure reason, non-wallet app origin, item collection/app, counterparty, or note.
-                        let origin = row
-                            .app_origin
-                            .clone()
-                            .filter(|o| !o.is_empty() && o != "wallet" && o != "handcash");
-                        let subtitle: Option<String> = if failed {
-                            row_meta
-                                .as_ref()
-                                .and_then(|m| m.failure_reason.clone())
-                                .or_else(|| Some(row.status.clone()))
-                                .filter(|s| !s.trim().is_empty())
-                        } else {
-                            origin
-                                .or_else(|| row_meta.as_ref().and_then(|m| m.item_app.clone()))
-                                .or_else(|| row.counterparty.clone())
-                                .or_else(|| {
-                                    row_meta
-                                        .as_ref()
-                                        .and_then(|m| m.note.clone())
-                                        .filter(|n| !n.eq_ignore_ascii_case(&row.title))
-                                })
-                        };
-                        let right_sub = when_str;
+                        let right_sub = activity_row_state_label(row, row_meta.as_ref())
+                            .unwrap_or_else(|| {
+                                if rel_time != "—" {
+                                    rel_time
+                                } else {
+                                    "Confirmed".into()
+                                }
+                            });
+                        let subtitle: Option<String> = activity_row_subtitle(row, row_meta.as_ref());
                         let row_clone = (*row).clone();
                         let own_prof = snap.own_profile.clone();
                         let is_item_or_zero = failed || row.satoshis.unsigned_abs() <= 1 || row_meta.as_ref().is_some_and(|m| m.is_item);
@@ -623,8 +905,8 @@ pub fn ActivityFeed(
                             li {
                                 key: "{row.activity_id}",
                                 "data-aeon-scope": "activity-row",
-                                "data-aeon-state": "{row.status}",
-                                "data-activity-failed": if failed { Some("") } else { None },
+                                "data-aeon-state": "{lc_state}",
+                                "data-activity-failed": if failed || lc_state == "invalidated" { Some("") } else { None },
                                 button {
                                     r#type: "button",
                                     class: if failed { "history-row history-row-btn is-failed" } else { "history-row history-row-btn" },
@@ -633,9 +915,21 @@ pub fn ActivityFeed(
                                     },
                                     HistoryIconCluster { row: row_clone, meta: row_meta, own_profile: own_prof }
                                     div { class: "history-body history-progress-body",
-                                        strong { class: "history-title", "{row.title}" }
+                                        strong { class: "history-title",
+                                            crate::ui::primitives::TextOverflowCarousel {
+                                                label: row.title.clone(),
+                                                class: "history-title-text".to_string(),
+                                                max_fit_chars: 28,
+                                            }
+                                        }
                                         if let Some(ref sub) = subtitle {
-                                            span { class: "history-when", title: "{sub}", "{sub}" }
+                                            span { class: "history-when", title: "{sub}",
+                                                crate::ui::primitives::TextOverflowCarousel {
+                                                    label: sub.clone(),
+                                                    class: "history-when-text".to_string(),
+                                                    max_fit_chars: 32,
+                                                }
+                                            }
                                         }
                                     }
                                     div { class: "history-amount-block",
@@ -915,6 +1209,31 @@ pub fn PaymentDetailsPanel(
         (p, s)
     };
     let when_str = format_relative_time(row.sort_ts_ms, now_ms());
+    let lc_state = activity_lifecycle_state(&row, meta.as_ref());
+    let is_double_spent = activity_is_double_spent(&row, meta.as_ref());
+    let status_label = activity_status_label(&row, meta.as_ref());
+    let invalidation_reason = activity_invalidation_reason(&row, meta.as_ref());
+    let retry_meta_line = format_retry_meta_line(meta.as_ref(), now_ms());
+    let conflict_txid = meta.as_ref().and_then(|m| m.conflict_txid.clone());
+    let conflict_explorer_url = conflict_txid
+        .as_ref()
+        .filter(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|t| tx_explorer_url(t, &chain));
+    let double_spent_outpoints = meta
+        .as_ref()
+        .map(|m| m.double_spent_outpoints.clone())
+        .unwrap_or_default();
+    let can_rebroadcast = activity_can_rebroadcast(&row, meta.as_ref());
+    let can_clear = failed || matches!(lc_state, "invalidated" | "failed");
+    let show_attempt_banner = matches!(lc_state, "invalidated" | "failed" | "retrying" | "orphaned")
+        || can_rebroadcast
+        || retry_meta_line.is_some();
+    let services_ctx = try_use_context::<std::sync::Arc<AppServices>>();
+    let action_chart = use_aeon_machine::<handcash_machines::async_action::AsyncActionMachine>();
+    let action_busy = matches!(
+        action_chart.state(),
+        handcash_machines::async_action::AsyncActionState::Busy
+    );
     let explorer_url = row
         .txid
         .as_ref()
@@ -929,9 +1248,9 @@ pub fn PaymentDetailsPanel(
     rsx! {
         div {
             class: "nav-child-panel payment-details",
-            style: "display:flex;flex-direction:column;align-items:stretch;min-width:0;overflow:auto;",
+            style: "display:flex;flex-direction:column;align-items:stretch;width:100%;max-width:100%;min-width:0;box-sizing:border-box;overflow-x:hidden;overflow-y:auto;",
             "data-aeon-scope": "payment-details",
-            "data-aeon-state": if failed { "failed" } else { "{row.status}" },
+            "data-aeon-state": "{lc_state}",
 
             div { class: "payment-details-hero",
                 HistoryIconCluster {
@@ -965,22 +1284,246 @@ pub fn PaymentDetailsPanel(
                             }
                         }
                     }
-                    p { class: "history-when", "{row.status} · {when_str}" }
+                    p { class: "history-when", "{status_label} · {when_str}" }
                 }
             }
 
             div { class: "payment-details-amount",
-                style: "display:flex;flex-direction:column;gap:4px;flex-shrink:0;",
+                style: "display:flex;flex-direction:column;gap:4px;flex-shrink:0;min-width:0;max-width:100%;box-sizing:border-box;",
                 strong { "{primary}" }
                 if !secondary.is_empty() {
                     span { class: "payment-details-secondary", "{secondary}" }
                 }
             }
 
-            dl { class: "payment-details-meta",
+            if show_attempt_banner {
+                div {
+                    class: "payment-attempt-actions",
+                    style: "margin-bottom:16px;min-width:0;max-width:100%;box-sizing:border-box;",
+                    "data-aeon-state": "{lc_state}",
+                    if is_double_spent {
+                        strong { "Double-spent — conflicting inputs flagged" }
+                    }
+                    if let Some(ref inv) = invalidation_reason {
+                        p { style: "overflow-wrap:anywhere;", "{inv}" }
+                    } else if lc_state == "retrying" {
+                        p { "HandCash is retrying broadcast automatically in the background. You can also retry right now via another node." }
+                    } else if lc_state == "orphaned" {
+                        p { "This transaction was orphaned by a chain reorganization. HandCash is watching for re-inclusion." }
+                    } else if failed {
+                        p { "This transaction did not reach the network." }
+                    }
+                    if let Some(ref retry_line) = retry_meta_line {
+                        p {
+                            class: "payment-attempt-meta-line",
+                            style: "overflow-wrap:anywhere;",
+                            "{retry_line}"
+                        }
+                    }
+                    if can_rebroadcast || conflict_explorer_url.is_some() || can_clear {
+                        div { class: "payment-attempt-buttons",
+                            if can_rebroadcast {
+                                if let (Some(txid_retry), Some(svc_retry)) = (row.txid.clone(), services_ctx.clone()) {
+                                    button::Root {
+                                        variant: button::ButtonVariant::Solid,
+                                        class: "btn btn-primary",
+                                        disabled: action_busy,
+                                        onclick: move |_| {
+                                            if matches!(action_chart.state(), handcash_machines::async_action::AsyncActionState::Busy) { return; }
+                                            action_chart.send(handcash_machines::async_action::AsyncActionEvent::Start { action: "rebroadcast".into() });
+                                            let svc = svc_retry.clone();
+                                            let tx = txid_retry.clone();
+                                            spawn(async move {
+                                                let res = tokio::task::spawn_blocking(move || svc.rebroadcast_tx_now(&tx)).await;
+                                                match res {
+                                                    Ok(Ok(handcash_engine::RebroadcastResult::Accepted { provider, .. })) => {
+                                                        action_chart.send(handcash_machines::async_action::AsyncActionEvent::Succeed);
+                                                        toast.set(Some(ToastNotice {
+                                                            title: "Broadcast accepted".into(),
+                                                            body: Some(format!("Submitted via {provider}.")),
+                                                            tone: "success",
+                                                        }));
+                                                    }
+                                                    Ok(Ok(handcash_engine::RebroadcastResult::Queued { last_error, .. })) => {
+                                                        action_chart.send(handcash_machines::async_action::AsyncActionEvent::Succeed);
+                                                        toast.set(Some(ToastNotice {
+                                                            title: "Broadcast queued".into(),
+                                                            body: last_error.or_else(|| Some("Will retry automatically.".into())),
+                                                            tone: "info",
+                                                        }));
+                                                    }
+                                                    Ok(Ok(handcash_engine::RebroadcastResult::Rejected { reason, .. })) => {
+                                                        action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail { error: reason.clone() });
+                                                        toast.set(Some(ToastNotice {
+                                                            title: "Broadcast rejected".into(),
+                                                            body: Some(reason),
+                                                            tone: "error",
+                                                        }));
+                                                    }
+                                                    Ok(Ok(handcash_engine::RebroadcastResult::Unavailable { reason, .. })) => {
+                                                        action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail { error: reason.clone() });
+                                                        toast.set(Some(ToastNotice {
+                                                            title: "Cannot rebroadcast".into(),
+                                                            body: Some(reason),
+                                                            tone: "error",
+                                                        }));
+                                                    }
+                                                    Ok(Err(e)) => {
+                                                        action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail { error: e.clone() });
+                                                        toast.set(Some(ToastNotice {
+                                                            title: "Retry failed".into(),
+                                                            body: Some(e),
+                                                            tone: "error",
+                                                        }));
+                                                    }
+                                                    Err(e) => {
+                                                        action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail { error: e.to_string() });
+                                                    }
+                                                }
+                                            });
+                                        },
+                                        button::Label { "Retry broadcast now" }
+                                    }
+                                }
+                            }
+                            if let Some(ref c_url) = conflict_explorer_url {
+                                {
+                                    let c_open = c_url.clone();
+                                    rsx! {
+                                        button::Root {
+                                            variant: button::ButtonVariant::Ghost,
+                                            class: "btn btn-ghost",
+                                            onclick: move |_| match open_external_url(&c_open) {
+                                                Ok(()) => {}
+                                                Err(e) => toast.set(Some(ToastNotice {
+                                                    title: "Open explorer".into(),
+                                                    body: Some(e),
+                                                    tone: "error",
+                                                })),
+                                            },
+                                            LaunchIcon { size: 14 }
+                                            button::Label { "Inspect conflicting tx" }
+                                        }
+                                    }
+                                }
+                            }
+                            if can_clear {
+                                if let Some(svc_clear) = services_ctx.clone() {
+                                    {
+                                        let aid_clear = row.activity_id.clone();
+                                        let nav_close = nav_child;
+                                        rsx! {
+                                            button::Root {
+                                                variant: button::ButtonVariant::Ghost,
+                                                class: "btn btn-ghost",
+                                                disabled: action_busy,
+                                                onclick: move |_| {
+                                                    if matches!(action_chart.state(), handcash_machines::async_action::AsyncActionState::Busy) { return; }
+                                                    action_chart.send(handcash_machines::async_action::AsyncActionEvent::Start { action: "clear".into() });
+                                                    let svc = svc_clear.clone();
+                                                    let aid = aid_clear.clone();
+                                                    spawn(async move {
+                                                        let res = tokio::task::spawn_blocking(move || svc.delete_clearable_activity_row(&aid)).await;
+                                                        match res {
+                                                            Ok(Ok(true)) => {
+                                                                action_chart.send(handcash_machines::async_action::AsyncActionEvent::Succeed);
+                                                                if let Some(mut nav) = nav_close {
+                                                                    nav.set(None);
+                                                                }
+                                                            }
+                                                            Ok(Ok(false)) => {
+                                                                action_chart.send(handcash_machines::async_action::AsyncActionEvent::Succeed);
+                                                            }
+                                                            Ok(Err(e)) => {
+                                                                action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail { error: e.clone() });
+                                                                toast.set(Some(ToastNotice {
+                                                                    title: "Clear failed".into(),
+                                                                    body: Some(e),
+                                                                    tone: "error",
+                                                                }));
+                                                            }
+                                                            Err(e) => {
+                                                                action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail { error: e.to_string() });
+                                                            }
+                                                        }
+                                                    });
+                                                },
+                                                button::Label { "Clear" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            dl {
+                class: "payment-details-meta",
+                style: "min-width:0;max-width:100%;box-sizing:border-box;",
                 if let Some(ref reason) = meta.as_ref().and_then(|m| m.failure_reason.clone()) {
                     dt { "Reason" }
-                    dd { "{reason}" }
+                    dd { style: "min-width:0;overflow-wrap:anywhere;", "{reason}" }
+                }
+                if let Some(ref c_txid) = conflict_txid {
+                    {
+                        let c_copy = c_txid.clone();
+                        rsx! {
+                            dt { "Conflict" }
+                            dd {
+                                button {
+                                    r#type: "button",
+                                    class: "mono payment-tx-id is-link",
+                                    title: "Copy conflicting TXID",
+                                    onclick: move |_| match copy_to_clipboard(&c_copy) {
+                                        Ok(()) => toast.set(Some(ToastNotice {
+                                            title: "TXID copied".into(),
+                                            body: Some(truncate_mid(&c_copy, 12)),
+                                            tone: "success",
+                                        })),
+                                        Err(e) => toast.set(Some(ToastNotice {
+                                            title: "Copy failed".into(),
+                                            body: Some(e),
+                                            tone: "error",
+                                        })),
+                                    },
+                                    "{truncate_mid(c_txid, 14)}"
+                                }
+                            }
+                        }
+                    }
+                }
+                if !double_spent_outpoints.is_empty() {
+                    dt { "Double-spent inputs" }
+                    dd { style: "display:flex;flex-direction:column;gap:4px;min-width:0;overflow-wrap:anywhere;",
+                        for op in double_spent_outpoints.iter() {
+                            {
+                                let op_copy = op.clone();
+                                rsx! {
+                                    button {
+                                        key: "{op}",
+                                        r#type: "button",
+                                        class: "mono payment-tx-id is-link",
+                                        title: "Copy double-spent input outpoint",
+                                        onclick: move |_| match copy_to_clipboard(&op_copy) {
+                                            Ok(()) => toast.set(Some(ToastNotice {
+                                                title: "Outpoint copied".into(),
+                                                body: Some(truncate_mid(&op_copy, 12)),
+                                                tone: "success",
+                                            })),
+                                            Err(e) => toast.set(Some(ToastNotice {
+                                                title: "Copy failed".into(),
+                                                body: Some(e),
+                                                tone: "error",
+                                            })),
+                                        },
+                                        "{truncate_mid(op, 16)}"
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if let Some(ref note) = meta.as_ref().and_then(|m| m.note.clone()).filter(|n| !n.eq_ignore_ascii_case(&row.title)) {
@@ -1086,7 +1629,7 @@ pub fn PaymentDetailsPanel(
                 }
 
                 dt { "Status" }
-                dd { "{row.status}" }
+                dd { "data-aeon-part": "tx-status", "data-aeon-state": "{lc_state}", "{status_label}" }
 
                 dt { "Network" }
                 dd { "{network_label}" }
@@ -1744,6 +2287,69 @@ mod activity_subcomponent_tests {
         assert_eq!(accept_single_pairing_digit("123456", "1234567", 6), None);
     }
 
+    #[test]
+    fn activity_row_subtitle_matches_ts_recent_activity() {
+        let base_row = |kind: &str, satoshis: i64, status: &str, origin: Option<&str>| ActivityRow {
+            activity_id: "a1".into(),
+            txid: Some("00".repeat(32)),
+            kind: kind.into(),
+            direction: "out".into(),
+            satoshis,
+            status: status.into(),
+            title: "Sent to $bob".into(),
+            counterparty: Some("$bob".into()),
+            app_origin: origin.map(ToString::to_string),
+            sort_ts_ms: 1_700_000_000_000,
+        };
+        // Normal BSV payment with counterparty/origin/note -> None (never repeats counterparty/note)
+        let meta_with_note = ActivityDisplayMeta {
+            note: Some("lunch".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            activity_row_subtitle(
+                &base_row("payment", -500, "confirmed", Some("https://app.example")),
+                Some(&meta_with_note)
+            ),
+            None
+        );
+        // Failed row -> failure_reason
+        let failed_meta = ActivityDisplayMeta {
+            failure_reason: Some("Insufficient funds".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            activity_row_subtitle(&base_row("payment", -500, "failed", None), Some(&failed_meta)),
+            Some("Insufficient funds".into())
+        );
+        // Event row with non-wallet origin -> origin
+        let mut ev = base_row("connect", 0, "confirmed", Some("https://arcade.example"));
+        ev.direction = "in".into();
+        assert_eq!(
+            activity_row_subtitle(&ev, None),
+            Some("https://arcade.example".into())
+        );
+        // Item row -> item_app
+        let item_meta = ActivityDisplayMeta {
+            is_item: true,
+            item_app: Some("Haste Arcade".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            activity_row_subtitle(&base_row("item", 1, "confirmed", None), Some(&item_meta)),
+            Some("Haste Arcade".into())
+        );
+        // Native non-BSV coin row -> On <Chain>
+        let ltc_meta = ActivityDisplayMeta {
+            method: Some("ltc-receive".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            activity_row_subtitle(&base_row("ltc-receive", 1000, "confirmed", None), Some(&ltc_meta)),
+            Some("On Litecoin".into())
+        );
+    }
+
     #[cfg(feature = "aeon")]
     #[test]
     fn activity_icon_cluster_places_all_four_corner_subscripts_without_overlap() {
@@ -1939,5 +2545,333 @@ mod activity_subcomponent_tests {
         assert!(html.contains("Items in this transaction (2)"), "NFT batch details must list all moved assets");
         assert!(html.contains("Pixel Fox #2"), "breakdown must include second batch asset");
         assert!(html.contains("Import 1Sat ordinal"), "original description must be preserved as Note");
+    }
+
+    #[test]
+    fn history_icon_cluster_omits_zero_badge_for_raw_pubkey_counterparty() {
+        #[component]
+        fn RawPubkeyScene() -> Element {
+            let row = ActivityRow {
+                activity_id: "act-rx-raw".into(),
+                txid: Some("c".repeat(64)),
+                kind: "earned".into(),
+                direction: "in".into(),
+                satoshis: 100_000,
+                status: "completed".into(),
+                title: "Received 100000 sats".into(),
+                counterparty: Some(format!("02{}", "ab".repeat(32))),
+                app_origin: None,
+                sort_ts_ms: 1,
+            };
+            rsx! { HistoryIconCluster { row, meta: None, own_profile: None } }
+        }
+        let mut dom = VirtualDom::new(RawPubkeyScene);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(!html.contains("history-app-badge"), "unresolved pubkey counterparty must not render a 0 badge: {html}");
+
+        #[component]
+        fn NamedSenderScene() -> Element {
+            let row = ActivityRow {
+                activity_id: "act-rx-named".into(),
+                txid: Some("d".repeat(64)),
+                kind: "earned".into(),
+                direction: "in".into(),
+                satoshis: 100_000,
+                status: "completed".into(),
+                title: "Received 100000 sats".into(),
+                counterparty: Some(format!("02{}", "ab".repeat(32))),
+                app_origin: None,
+                sort_ts_ms: 1,
+            };
+            let meta = ActivityDisplayMeta {
+                sender_name: Some("Alice".into()),
+                ..Default::default()
+            };
+            rsx! { HistoryIconCluster { row, meta: Some(meta), own_profile: None } }
+        }
+        let mut dom2 = VirtualDom::new(NamedSenderScene);
+        dom2.rebuild_in_place();
+        let html2 = dioxus_ssr::render(&dom2);
+        assert!(html2.contains("history-app-badge"), "resolved sender_name must render sender badge: {html2}");
+        assert!(html2.contains("From: Alice"), "sender badge must label resolved sender: {html2}");
+    }
+
+    #[test]
+    fn payment_details_formats_proven_rejected_sync_error_without_raw_status() {
+        let row = ActivityRow {
+            activity_id: "tx:sync1".into(),
+            txid: Some("83ba91a5f9ebebddcfac3dc048f089550b3fbdc8172848c7615f2379ae87ec67".into()),
+            kind: "send".into(),
+            direction: "out".into(),
+            satoshis: -1_000_050,
+            status: "proven_rejected".into(),
+            title: "Send 1000000 sats".into(),
+            counterparty: None,
+            app_origin: None,
+            sort_ts_ms: now_ms(),
+        };
+        let reason = "SERVICE_UNAVAILABLE (50): [ProcessTransaction][83ba91a5f9ebebddcfac3dc048f089550b3fbdc8172848c7615f2379ae87ec67] node is syncing, or not yet known to be past its highest checkpoint, and accepts no unmined transactions until it is";
+        let meta = ActivityDisplayMeta {
+            failure_reason: Some(reason.into()),
+            tx_status: Some("proven_rejected".into()),
+            arc_status: Some("REJECTED".into()),
+            has_beef: true,
+            ..Default::default()
+        };
+        assert_eq!(activity_status_label(&row, Some(&meta)), "Invalidated");
+        assert!(activity_can_rebroadcast(&row, Some(&meta)));
+        let inv = activity_invalidation_reason(&row, Some(&meta)).unwrap();
+        assert!(inv.contains("temporarily syncing"), "expected plain sync explanation, got: {inv}");
+
+        // With a conflict_txid, rebroadcast must remain blocked.
+        let mut conflicted = meta.clone();
+        conflicted.conflict_txid = Some("aa".repeat(32));
+        assert!(!activity_can_rebroadcast(&row, Some(&conflicted)));
+
+        #[component]
+        fn RejectedScene() -> Element {
+            let mut snap = WalletSnapshot::default();
+            let row = ActivityRow {
+                activity_id: "tx:sync1".into(),
+                txid: Some("83ba91a5f9ebebddcfac3dc048f089550b3fbdc8172848c7615f2379ae87ec67".into()),
+                kind: "send".into(),
+                direction: "out".into(),
+                satoshis: -1_000_050,
+                status: "proven_rejected".into(),
+                title: "Send 1000000 sats".into(),
+                counterparty: None,
+                app_origin: None,
+                sort_ts_ms: now_ms(),
+            };
+            let mut meta_map = std::collections::HashMap::new();
+            meta_map.insert(
+                "tx:sync1".to_string(),
+                ActivityDisplayMeta {
+                    failure_reason: Some("SERVICE_UNAVAILABLE (50): [ProcessTransaction][83ba91a5f9ebebddcfac3dc048f089550b3fbdc8172848c7615f2379ae87ec67] node is syncing, or not yet known to be past its highest checkpoint, and accepts no unmined transactions until it is".into()),
+                    tx_status: Some("proven_rejected".into()),
+                    arc_status: Some("REJECTED".into()),
+                    has_beef: true,
+                    ..Default::default()
+                },
+            );
+            snap.activity = std::sync::Arc::new(vec![row]);
+            snap.activity_meta = std::sync::Arc::new(meta_map);
+            let toast = use_signal(|| Option::<ToastNotice>::None);
+            rsx! {
+                PaymentDetailsPanel {
+                    entry_id: "tx:sync1".to_string(),
+                    chain: "main".to_string(),
+                    snap,
+                    currency: DisplayCurrency::Usd,
+                    fiat_code: FiatCode::Usd,
+                    fx_rates: FxRates::default(),
+                    toast,
+                }
+            }
+        }
+        let mut dom = VirtualDom::new(RejectedScene);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(!html.contains("proven_rejected"), "raw proven_rejected must not appear in PaymentDetailsPanel: {html}");
+        assert!(!html.contains("Reclaim funds"), "manual Reclaim funds must not exist in PaymentDetailsPanel: {html}");
+        assert!(html.contains("Invalidated"), "human-readable Invalidated status must render");
+        assert!(html.contains("temporarily syncing"), "plain-language syncing cause must render");
+    }
+
+    #[test]
+    fn payment_details_shows_double_spent_status_and_flagged_inputs_without_manual_reclaim() {
+        let conflict_tx = "aa".repeat(32);
+        let ds_outpoint = format!("{}_3", "bb".repeat(32));
+        let row = ActivityRow {
+            activity_id: "tx:ds1".into(),
+            txid: Some("cc".repeat(32)),
+            kind: "send".into(),
+            direction: "out".into(),
+            satoshis: -50_000,
+            status: "invalidated".into(),
+            title: "Send 50000 sats".into(),
+            counterparty: None,
+            app_origin: None,
+            sort_ts_ms: now_ms(),
+        };
+        let meta = ActivityDisplayMeta {
+            failure_reason: Some(format!("UTXO_SPENT (70): {}:3 utxo already spent by tx {conflict_tx}[0]", "bb".repeat(32))),
+            tx_status: Some("invalidated".into()),
+            arc_status: Some("DOUBLE_SPEND_ATTEMPTED".into()),
+            conflict_txid: Some(conflict_tx.clone()),
+            double_spent_outpoints: vec![ds_outpoint.clone()],
+            has_beef: true,
+            ..Default::default()
+        };
+        assert!(activity_is_double_spent(&row, Some(&meta)));
+        assert_eq!(activity_status_label(&row, Some(&meta)), "Double-spent");
+        assert!(!activity_can_rebroadcast(&row, Some(&meta)), "double-spent tx must not offer rebroadcast");
+
+        #[component]
+        fn DoubleSpentScene() -> Element {
+            let mut snap = WalletSnapshot::default();
+            let conflict_tx = "aa".repeat(32);
+            let ds_outpoint = format!("{}_3", "bb".repeat(32));
+            let row = ActivityRow {
+                activity_id: "tx:ds1".into(),
+                txid: Some("cc".repeat(32)),
+                kind: "send".into(),
+                direction: "out".into(),
+                satoshis: -50_000,
+                status: "invalidated".into(),
+                title: "Send 50000 sats".into(),
+                counterparty: None,
+                app_origin: None,
+                sort_ts_ms: now_ms(),
+            };
+            let mut meta_map = std::collections::HashMap::new();
+            meta_map.insert(
+                "tx:ds1".to_string(),
+                ActivityDisplayMeta {
+                    failure_reason: Some(format!("UTXO_SPENT (70): {}:3 utxo already spent by tx {conflict_tx}[0]", "bb".repeat(32))),
+                    tx_status: Some("invalidated".into()),
+                    arc_status: Some("DOUBLE_SPEND_ATTEMPTED".into()),
+                    conflict_txid: Some(conflict_tx),
+                    double_spent_outpoints: vec![ds_outpoint],
+                    has_beef: true,
+                    ..Default::default()
+                },
+            );
+            snap.activity = std::sync::Arc::new(vec![row]);
+            snap.activity_meta = std::sync::Arc::new(meta_map);
+            let toast = use_signal(|| Option::<ToastNotice>::None);
+            rsx! {
+                PaymentDetailsPanel {
+                    entry_id: "tx:ds1".to_string(),
+                    chain: "main".to_string(),
+                    snap,
+                    currency: DisplayCurrency::Usd,
+                    fiat_code: FiatCode::Usd,
+                    fx_rates: FxRates::default(),
+                    toast,
+                }
+            }
+        }
+        let mut dom = VirtualDom::new(DoubleSpentScene);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("Double-spent — conflicting inputs flagged"), "double-spend banner must render: {html}");
+        assert!(html.contains("Double-spent inputs"), "flagged inputs row must render: {html}");
+        assert!(html.contains("Inspect conflicting tx"), "conflict explorer action must render: {html}");
+        assert!(!html.contains("Reclaim funds"), "manual Reclaim funds must not render: {html}");
+        assert!(!html.contains("Retry broadcast now"), "double-spent tx must not render Retry broadcast: {html}");
+    }
+
+    #[cfg(feature = "aeon")]
+    #[test]
+    fn payment_details_long_unbroken_reason_never_clips_or_scrolls_horizontally() {
+        use aeon_native::AeonNativeSession;
+        use crate::css_scope::{PLATFORM, ROOT_CLASSES, SCOPED_SHEETS};
+        use crate::theme::{build_theme_override_css, read_resolved_theme};
+
+        #[component]
+        fn Scene() -> Element {
+            let resolved = read_resolved_theme();
+            let override_css = build_theme_override_css(&resolved);
+            let sheets: &str = &SCOPED_SHEETS;
+            let mut snap = WalletSnapshot::default();
+            let row = ActivityRow {
+                activity_id: "tx:sync1".into(),
+                txid: Some("83ba91a5f9ebebddcfac3dc048f089550b3fbdc8172848c7615f2379ae87ec67".into()),
+                kind: "send".into(),
+                direction: "out".into(),
+                satoshis: -1_000_050,
+                status: "proven_rejected".into(),
+                title: "Send 1000000 sats".into(),
+                counterparty: None,
+                app_origin: None,
+                sort_ts_ms: now_ms(),
+            };
+            let mut meta_map = std::collections::HashMap::new();
+            meta_map.insert(
+                "tx:sync1".to_string(),
+                ActivityDisplayMeta {
+                    failure_reason: Some("SERVICE_UNAVAILABLE (50): [ProcessTransaction][83ba91a5f9ebebddcfac3dc048f089550b3fbdc8172848c7615f2379ae87ec67] node is syncing, or not yet known to be past its highest checkpoint, and accepts no unmined transactions until it is".into()),
+                    tx_status: Some("proven_rejected".into()),
+                    arc_status: Some("REJECTED".into()),
+                    has_beef: true,
+                    ..Default::default()
+                },
+            );
+            snap.activity = std::sync::Arc::new(vec![row]);
+            snap.activity_meta = std::sync::Arc::new(meta_map);
+            let toast = use_signal(|| Option::<ToastNotice>::None);
+            rsx! {
+                style { "{sheets}" }
+                style { "{override_css}" }
+                div {
+                    class: ROOT_CLASSES,
+                    "data-hc": "",
+                    "data-aeon-mode": resolved.mode.as_str(),
+                    "data-aeon-platform": PLATFORM,
+                    style: "display:flex;flex-direction:column;width:100%;height:100%;",
+                    div { class: "nav-child-body",
+                        PaymentDetailsPanel {
+                            entry_id: "tx:sync1".to_string(),
+                            chain: "main".to_string(),
+                            snap,
+                            currency: DisplayCurrency::Usd,
+                            fiat_code: FiatCode::Usd,
+                            fx_rates: FxRates::default(),
+                            toast,
+                        }
+                    }
+                }
+            }
+        }
+
+        for (label, width) in [("desktop-stage", 700.0f32), ("compact", 420.0f32)] {
+            let dom = VirtualDom::new(Scene);
+            let session = AeonNativeSession::from_virtual_dom(dom, width, 700.0);
+            let panel_node = session
+                .tree
+                .nodes
+                .iter()
+                .flatten()
+                .find(|n| n.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|t| t == "payment-details")))
+                .expect("payment-details node");
+            let panel_rect = session.layout.get(panel_node.id).unwrap().abs_rect;
+            assert!(
+                panel_node.scroll.max_scroll_x() <= 1.0,
+                "{label}: payment-details must not scroll horizontally, got max_scroll_x={}",
+                panel_node.scroll.max_scroll_x()
+            );
+            for needle in ["payment-details-hero", "payment-details-amount", "payment-details-meta"] {
+                let child = session
+                    .tree
+                    .nodes
+                    .iter()
+                    .flatten()
+                    .find(|n| n.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|t| t == needle)))
+                    .unwrap_or_else(|| panic!("{label}: missing {needle}"));
+                let rect = session.layout.get(child.id).unwrap().abs_rect;
+                assert!(
+                    rect.x >= panel_rect.x - 0.5,
+                    "{label}: {needle} clipped on left: {rect:?} vs {panel_rect:?}"
+                );
+                assert!(
+                    rect.x + rect.width <= panel_rect.x + panel_rect.width + 2.0,
+                    "{label}: {needle} overflows right: {rect:?} vs {panel_rect:?}"
+                );
+            }
+            // Every text node inside payment-details-meta must stay within the panel width.
+            for n in session.tree.nodes.iter().flatten() {
+                if let Some(txt) = n.text() {
+                    if txt.contains("SERVICE_UNAVAILABLE") || txt.contains("83ba91a5") {
+                        let rect = session.layout.get(n.id).unwrap().abs_rect;
+                        assert!(
+                            rect.x >= panel_rect.x && rect.x + rect.width <= panel_rect.x + panel_rect.width + 2.0,
+                            "{label}: long error text overflows payment-details: {rect:?} vs {panel_rect:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

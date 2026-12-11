@@ -149,6 +149,39 @@ export type HoldingCheck = {
   incomplete: boolean
 }
 
+const MAX_INCREMENTAL_PROBE_SCAN = 32
+
+/**
+ * Probe `nextAccountIndex` upward for additional accounts spun up on another
+ * device since initial discovery finished. Stops at the first absent record
+ * (1 lightweight GET when nothing new exists) and lists any found accounts as
+ * held elsewhere (or here if this device's own holder record is present).
+ */
+export async function probeNewVaultAccounts(
+  master: VaultMaster,
+  opts: { io?: HolderIo; maxScan?: number } = {},
+): Promise<number[]> {
+  const io = opts.io ?? (await defaultIo())
+  const deviceId = io.deviceId()
+  const masterIdentityKey = vaultIdentityKey(master)
+  const maxScan = opts.maxScan ?? MAX_INCREMENTAL_PROBE_SCAN
+  let index = nextAccountIndex(ensureVaultAccounts(master))
+  const found: number[] = []
+  for (let scanned = 0; scanned < maxScan; scanned++) {
+    const read = await io.read(keysFor(master, index))
+    if (read.kind !== 'record') break
+    const holding = holdingFromRecord(read.record, deviceId)
+    if (!readVaultAccounts(masterIdentityKey).accounts.some((a) => a.index === index)) {
+      createVaultAccount({ master, name: `Wallet ${index}`, index, holding })
+    } else {
+      setAccountHolding(masterIdentityKey, index, holding)
+    }
+    found.push(index)
+    index += 1
+  }
+  return found
+}
+
 /**
  * Reconcile every listed account (or `indices`) with its holder record and
  * publish the ones this install holds but never announced.
@@ -184,6 +217,12 @@ export async function checkVaultAccountHoldings(
   if (after.takeover && after.discovered && !incomplete && !opts.indices) {
     after.takeover = false
     writeVaultAccounts(after)
+  }
+  // On full checks (unlock / periodic watch, never single-index spend guards),
+  // probe beyond the highest listed index so accounts newly created on another
+  // device appear without having to click "+ Add wallet".
+  if (!opts.indices && !incomplete) {
+    await probeNewVaultAccounts(master, { io })
   }
   const ms = Date.now() - started
   if (displaced.length || gained.length || incomplete || ms > 250) {

@@ -139,9 +139,9 @@ pub fn HandCashThemeProvider(mode: AeonMode, children: Element) -> Element {
 pub const AEON_ELECTRON_CSS: &str =
     include_str!("../assets/styles/electron.css");
 
-/// The real HandCash Desktop stylesheets — single-sourced from `src/styles/` and rendered natively by aeon-native.
-pub const HANDCASH_CSS: &str = include_str!("../../../../src/styles/handcash.css");
-pub const LAYOUT_COMPACT_CSS: &str = include_str!("../../../../src/styles/layout-compact.css");
+/// The real HandCash Desktop stylesheets — bundled in native-desktop assets and rendered natively by aeon-native.
+pub const HANDCASH_CSS: &str = include_str!("../assets/styles/handcash.css");
+pub const LAYOUT_COMPACT_CSS: &str = include_str!("../assets/styles/layout-compact.css");
 
 /// Bundled Syncopate Bold (Apache-2.0) — the exact display typeface loaded in `index.html`
 /// for `.brand-name` (`--hc-display`).
@@ -923,6 +923,52 @@ html, body {{
   white-space: nowrap;
   pointer-events: none;
 }}
+/* Aeon TextOverflow carousel (matches handcash.css [data-aeon-scope='text-overflow']) */
+[data-aeon-scope="text-overflow"] {{
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  vertical-align: bottom;
+}}
+[data-aeon-scope="text-overflow"] > [data-aeon-part="viewport"] {{
+  display: block;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  overflow: hidden;
+}}
+[data-aeon-scope="text-overflow"] [data-aeon-part="track"] {{
+  display: inline-flex;
+  align-items: center;
+  gap: 2rem;
+  width: max-content;
+  max-width: none;
+  white-space: nowrap;
+}}
+[data-aeon-scope="text-overflow"] [data-aeon-part="item"] {{
+  display: inline-block;
+  flex-shrink: 0;
+  white-space: nowrap;
+}}
+[data-aeon-scope="text-overflow"][data-aeon-state="carousel"] [data-aeon-part="track"] {{
+  animation: aeon-text-overflow-carousel var(--aeon-text-overflow-duration, 9s) linear infinite;
+}}
+[data-aeon-scope="text-overflow"][data-aeon-state="paused"] [data-aeon-part="track"] {{
+  animation: aeon-text-overflow-carousel var(--aeon-text-overflow-duration, 9s) linear infinite;
+  animation-play-state: paused;
+}}
+@keyframes aeon-text-overflow-carousel {{
+  from {{ transform: translateX(0); }}
+  to {{ transform: translateX(calc(-50% - 1rem)); }}
+}}
+@media (prefers-reduced-motion: reduce) {{
+  [data-aeon-scope="text-overflow"][data-aeon-state="carousel"] [data-aeon-part="track"],
+  [data-aeon-scope="text-overflow"][data-aeon-state="paused"] [data-aeon-part="track"] {{
+    animation: none;
+  }}
+}}
 /* Status pill carousel (TS TextOverflow mode="carousel") */
 .status-pill [data-aeon-scope="text-overflow"] {{
   display: inline-flex;
@@ -948,12 +994,100 @@ html, body {{
   width: max-content;
   max-width: none;
   white-space: nowrap;
-  animation: none;
 }}
 .status-pill [data-aeon-scope="text-overflow"] [data-aeon-part="item"] {{
   display: inline-block;
   flex-shrink: 0;
   white-space: nowrap;
+}}
+/* Constrain text inputs and textareas so they never overflow their containers */
+.field,
+.password-field {{
+  width: 100%;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}}
+input:not([type="checkbox"]):not([type="radio"]),
+textarea,
+.field-input {{
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}}
+.field-input {{
+  display: block;
+  width: 100%;
+  border-radius: var(--hc-radius);
+  border: 1px solid hsl(var(--input));
+  background: hsl(var(--secondary));
+  color: var(--hc-text);
+  padding: var(--hc-space-3) var(--hc-space-4);
+  font-family: var(--hc-font);
+  font-size: var(--hc-text-md);
+  outline: none;
+}}
+.field-input:focus {{
+  border-color: hsl(var(--primary) / 0.55);
+  box-shadow: 0 0 0 3px hsl(var(--primary) / 0.15);
+}}
+/* Side-by-side layout parity for actions and connected-app-tabs-button (no grid-auto-flow: column in aeon-native) */
+.actions {{
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}}
+.connected-app-tabs-button {{
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}}
+/* App launcher square tiles: explicit 72x72 sizing because aeon-native ignores grid-auto-rows */
+[data-aeon-scope="app-launcher"] {{
+  --launcher-cell: 72px;
+  list-style: none;
+  margin: 0;
+  padding: var(--hc-space-3);
+  display: grid;
+  grid-template-columns: repeat(auto-fill, 72px);
+  justify-content: center;
+  gap: 6px;
+}}
+[data-aeon-scope="app-launcher"] [data-aeon-part="cell"] {{
+  min-width: 0;
+  height: 72px;
+  position: relative;
+  box-sizing: border-box;
+}}
+[data-aeon-scope="app-launcher"] [data-aeon-part="cell"][data-aeon-state="idle"] {{
+  width: 72px;
+  aspect-ratio: 1 / 1;
+}}
+[data-aeon-scope="app-launcher"] [data-aeon-part="cell"][data-aeon-state="focused"] {{
+  width: 100%;
+  height: 72px;
+  z-index: 2;
+}}
+[data-aeon-scope="app-launcher"] [data-aeon-part="tile"] {{
+  width: 100%;
+  height: 100%;
+  min-width: 72px;
+  min-height: 72px;
+  aspect-ratio: 1 / 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+}}
+[data-aeon-scope="app-launcher"] [data-aeon-part="panel"] {{
+  width: 100%;
+  height: 72px;
+  grid-template-columns: 72px 1fr;
+  box-sizing: border-box;
 }}
 /* Docked WalletActionBar slots inside the unified pill */
 .wallet-action-bar.wallet-action-bar--nav {{
@@ -1057,6 +1191,15 @@ html, body {{
     grid-template-columns: minmax(0, 1fr) 320px;
   }}
   .dashboard-main {{
+    min-width: 0;
+  }}
+  .wallet-hero-main {{
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
     min-width: 0;
   }}
   .dashboard-side {{
@@ -1569,12 +1712,19 @@ html, body {{
 .wallet-nav-stage,
 .wallet-nav-panel,
 .nav-child-stage,
-.nav-child-body,
 .nav-section-with-scroll,
 .history-embedded {{
   flex: 1 1 0;
   min-height: 0;
   overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}}
+.nav-child-body {{
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
 }}
@@ -1603,6 +1753,10 @@ html, body {{
   min-width: 0;
   max-width: 100%;
   box-sizing: border-box;
+}}
+.payment-details .history-list {{
+  flex: 0 0 auto;
+  overflow: visible;
 }}
 .dashboard-side > .history-panel {{
   flex: 1 1 0;
@@ -1740,7 +1894,7 @@ html, body {{
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
+  text-overflow: clip;
 }}
 .dashboard-side > .history-panel .history-row .history-amount {{
   color: var(--hc-text);
@@ -1753,7 +1907,7 @@ html, body {{
   font-size: 11px;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
+  text-overflow: clip;
 }}
 /* Collectables / Items page toolbar, issuer groups, selection boxes & details showcase */
 .collectables-search-field {{
@@ -2025,7 +2179,7 @@ html, body {{
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
+  text-overflow: clip;
   max-width: 100%;
 }}
 [data-aeon-scope="collectables"] {{
@@ -2120,7 +2274,7 @@ html, body {{
   max-width: 100%;
   overflow: hidden;
   white-space: nowrap;
-  text-overflow: ellipsis;
+  text-overflow: clip;
 }}
 .collectables-grid .collectable-card .collect-select {{
   position: relative;
@@ -2311,7 +2465,7 @@ html, body {{
 .collect-collection-name-text {{
   min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
+  text-overflow: clip;
   white-space: nowrap;
 }}
 .collect-collection-meta {{
@@ -2321,7 +2475,7 @@ html, body {{
   gap: 4px;
   min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
+  text-overflow: clip;
   white-space: nowrap;
   color: var(--hc-muted);
   font-size: var(--hc-text-xs);
@@ -2454,14 +2608,14 @@ html, body {{
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
+  text-overflow: clip;
 }}
 .connected-app-host {{
   color: var(--hc-muted);
   font-size: 12px;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
+  text-overflow: clip;
 }}
 [data-aeon-scope="connect-permission"][data-aeon-state="pending"],
 [data-aeon-scope="action-permission"][data-aeon-state="pending"] {{
@@ -2652,6 +2806,7 @@ a.history-row-link:focus-visible,
   padding: 0;
   margin: 0;
   flex-shrink: 0;
+  white-space: nowrap;
 }}
 .permission-origin {{
   margin: 0;
@@ -3029,9 +3184,12 @@ mod tests {
         assert!(css.contains("position: relative;\n  inset: auto;"));
         // Status pill uses a real hidden sizer span (so aeon-native without ::before never collapses to 0px)
         assert!(css.contains(".status-pill > .status-pill-sizer {\n  visibility: hidden;\n  grid-column: 2;\n  grid-row: 1;"));
-        // Status pill carousel keeps grid-cell width (0/100%) and disables CSS keyframes collision
+        // TextOverflow carousel uses aeon-text-overflow-carousel animation and status pill keeps grid-cell width (0/100%)
         assert!(css.contains(".status-pill [data-aeon-scope=\"text-overflow\"] {\n  display: inline-flex;\n  align-items: center;\n  grid-column: 2;\n  grid-row: 1;\n  width: 0;\n  min-width: 100%;"));
-        assert!(css.contains("animation: none;"));
+        assert!(css.contains("animation: aeon-text-overflow-carousel var(--aeon-text-overflow-duration, 9s) linear infinite;"));
+        assert!(css.contains("@keyframes aeon-text-overflow-carousel"));
+        assert!(css.contains("[data-aeon-scope=\"app-launcher\"] [data-aeon-part=\"tile\"]"));
+        assert!(css.contains("min-height: 72px;"));
         // BSV logo uses object-fit: contain (not cover)
         assert!(css.contains(".bsv-logo {\n  display: block;\n  border-radius: 0;\n  object-fit: contain;"));
         // Collectables tiles always have a visible surface and disable container-type in aeon-native

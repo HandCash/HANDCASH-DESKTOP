@@ -20,14 +20,14 @@ use crate::layers::HoldingFreshness;
 use crate::projector::{DirtySlices, ViewProjector};
 use crate::scheduler::WorkScheduler;
 use crate::send::{derive_utxo_signing_key_with_bill_root, DEFAULT_SAT_PER_KB};
-use crate::spend_pipeline::{DraftPlan, SpendPipelineError};
+use crate::spend_pipeline::{validate_beef_unproven_txs, DraftPlan, SpendPipelineError};
 use handcash_bitcoin::beef::Beef;
 use handcash_bitcoin::signer::{
     estimate_p2pkh_fee, p2pkh_locking_script_from_pubkey, sign_p2pkh_input, verify_p2pkh_input,
     SIGHASH_ALL_FORKID,
 };
 use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
-use handcash_net::{BroadcastVerdict, Broadcaster, ChainFetcher, TxSourceKind};
+use handcash_net::{Broadcaster, ChainFetcher, TxSourceKind};
 use handcash_primitives::keys::{BillRole, KeyDeriver, UnexposedBillRoot};
 use handcash_storage::{AccountStore, NewOutputSpec, SpendingKeyRecord, UtxoRecord};
 use serde::{Deserialize, Serialize};
@@ -466,14 +466,19 @@ pub async fn run_inbox_sweep_with_context(
     broadcast: bool,
 ) -> Result<SweepPassSummary, EngineError> {
 
+        let ts = now_ms();
+        let released_expired = store.release_expired_reservations(ts).unwrap_or(0);
         let utxos = store.list_spendable_funding_utxos_with_scripts()?;
+        let script_by_outpoint: HashMap<String, Vec<u8>> = utxos
+            .iter()
+            .filter_map(|(u, s, _)| s.as_ref().map(|bytes| (u.outpoint.clone(), bytes.clone())))
+            .collect();
         let key_map: HashMap<String, SpendingKeyRecord> = store
             .list_spending_keys()?
             .into_iter()
             .map(|r| (r.pub_key_hash.clone(), r))
             .collect();
         let identity_hex = deriver.root_key().public_key_hex().ok();
-        let ts = now_ms();
 
         let plan = plan_inbox_sweeps(
             &utxos,
@@ -497,6 +502,19 @@ pub async fn run_inbox_sweep_with_context(
         }
 
         if plan.sweeps.is_empty() {
+            if released_expired > 0 {
+                projector.mark_dirty(
+                    account_id,
+                    generation,
+                    DirtySlices {
+                        balance: true,
+                        activity: false,
+                        items: false,
+                        sync: false,
+                    },
+                    store.balance_summary().ok(),
+                );
+            }
             return Ok(summary);
         }
 
@@ -507,6 +525,26 @@ pub async fn run_inbox_sweep_with_context(
         for (sweep_idx, planned) in plan.sweeps.into_iter().enumerate() {
             if scheduler.is_spend_active() {
                 break;
+            }
+            // Pre-verify local signing keys against cached scripts BEFORE reserving UTXOs,
+            // so unsignable/unkeyed outputs never get locked in `reserved` or stall in hydration.
+            let precheck_ok = planned.inputs.iter().all(|utxo| {
+                let Ok(privkey) = derive_utxo_signing_key_with_bill_root(deriver, Some(bill_root), utxo) else {
+                    return false;
+                };
+                let Ok(pubkey) = privkey.public_key_compressed() else {
+                    return false;
+                };
+                let expected_lock = p2pkh_locking_script_from_pubkey(&pubkey);
+                match script_by_outpoint.get(&utxo.outpoint) {
+                    Some(cached_script) => {
+                        handcash_bitcoin::recover::script_pays_lock(cached_script, &expected_lock)
+                    }
+                    None => true,
+                }
+            });
+            if !precheck_ok {
+                continue;
             }
             let outpoints: Vec<String> = planned.inputs.iter().map(|u| u.outpoint.clone()).collect();
             let sweep_ts = now_ms();
@@ -541,6 +579,22 @@ pub async fn run_inbox_sweep_with_context(
                 }
             }
             if !merge_ok {
+                continue;
+            }
+
+            // Verify every input's unproven ancestry (no rejected/invalidated ancestors and
+            // valid unproven P2PKH signatures) BEFORE allocating vault bills or signing.
+            let mut ancestry_ok = true;
+            for utxo in &planned.inputs {
+                let tid_norm = utxo.txid.trim().to_ascii_lowercase();
+                if let Err(verr) =
+                    validate_beef_unproven_txs(&store, &beef, std::slice::from_ref(&tid_norm))
+                {
+                    let _ = store.quarantine_invalid_cached_tx(&tid_norm, &verr.to_string(), sweep_ts);
+                    ancestry_ok = false;
+                }
+            }
+            if !ancestry_ok {
                 continue;
             }
 
@@ -676,26 +730,7 @@ pub async fn run_inbox_sweep_with_context(
             if broadcast {
                 let verdict = broadcaster.post_beef(&atomic_beef).await;
                 let drain_ts = now_ms();
-                if let Ok(due) = store.list_due_outbox(drain_ts + 60_000, 32) {
-                    for entry in due
-                        .into_iter()
-                        .filter(|e| e.txid.as_deref() == Some(signed.txid.as_str()))
-                    {
-                        match &verdict {
-                            BroadcastVerdict::Accepted { .. } => {
-                                let _ = store.mark_outbox_delivered(&entry.id, drain_ts);
-                                let _ = store.update_tx_status(&signed.txid, "broadcast", drain_ts);
-                            }
-                            BroadcastVerdict::ProvenRejected { .. } => {
-                                let _ = store.mark_outbox_delivered(&entry.id, drain_ts);
-                                let _ = store.update_tx_status(&signed.txid, "rejected", drain_ts);
-                            }
-                            BroadcastVerdict::Retryable { .. } => {
-                                let _ = store.bump_outbox_retry(&entry.id, drain_ts + 15_000, drain_ts);
-                            }
-                        }
-                    }
-                }
+                crate::send::apply_immediate_broadcast_verdict(&store, &signed.txid, &verdict, drain_ts);
             }
 
             summary.swept_txids.push(txid);
@@ -704,7 +739,10 @@ pub async fn run_inbox_sweep_with_context(
             summary.total_fee_sats = summary.total_fee_sats.saturating_add(planned.estimated_fee_sats);
         }
 
-        if !summary.swept_txids.is_empty() || summary.quarantined_exposed_dust_count > 0 {
+        if released_expired > 0
+            || !summary.swept_txids.is_empty()
+            || summary.quarantined_exposed_dust_count > 0
+        {
             projector.mark_dirty(
                 account_id,
                 generation,

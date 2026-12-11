@@ -32,6 +32,7 @@ import {
   type WalletRuntime,
 } from './walletRuntime'
 import { noteTxLanded, resetLandedTxForTests, txLanded } from './landedTx'
+import { applyArcStatus, getTxByTxid, markTxInvalidatedByTxid } from './txStore'
 import { normalizeTxid } from './txid'
 import {
   decideLanding,
@@ -186,6 +187,26 @@ async function retireDeadCheque(args: {
   const { removePendingMinerSubmit } = await import('./pendingMinerOutbox')
   removePendingMinerSubmit(txid, args.owner)
   try {
+    const conflictTxid = evidence.spentElsewhere[0]?.spender ?? null
+    const cause =
+      fate.cause === 'input-spent-elsewhere'
+        ? 'input-spent-elsewhere'
+        : fate.cause === 'parent-rejected'
+          ? 'parent-rejected'
+          : conflictTxid
+            ? 'double-spend'
+            : 'network-rejected'
+    markTxInvalidatedByTxid({
+      txid,
+      cause,
+      detail: deadLabel(fate),
+      conflictTxid,
+      doubleSpentOutpoints: evidence.spentElsewhere.map((row) => row.outpoint),
+    })
+  } catch {
+    /* optional */
+  }
+  try {
     const { rememberGhostTx } = await import('./ghostTxSuppress')
     rememberGhostTx(txid)
   } catch {
@@ -335,8 +356,17 @@ async function checkLanding(args: {
   if (!runtimeIsCurrent(runtime)) {
     return { fate: { kind: 'waiting', reason: 'account changed' }, arcade, evidence }
   }
-  if (fate.kind === 'landed') noteTxLanded(txid)
-  else if (fate.kind === 'dead' && evidence) {
+  if (fate.kind === 'landed') {
+    noteTxLanded(txid)
+    try {
+      const rec = getTxByTxid(txid)
+      if (rec && rec.status !== 'MINED') {
+        applyArcStatus(rec.id, 'SEEN_ON_NETWORK')
+      }
+    } catch {
+      /* optional */
+    }
+  } else if (fate.kind === 'dead' && evidence) {
     const retired = await retireDeadCheque({
       txid,
       fate,

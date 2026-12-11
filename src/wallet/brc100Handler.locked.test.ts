@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { handleBrc100Request } from './brc100Handler'
+import { parseBrc263Version } from './brc263Version'
 import { resetAccountLocalKeyScopeForTests } from './accountLocalKeys'
 import type { FetchedBlockHeader } from './blockHeaders'
 
@@ -51,6 +52,10 @@ describe('BRC-100 bridge while locked', () => {
     expect(typeof verBody.version).toBe('string')
     expect(Buffer.byteLength(verBody.version, 'utf8')).toBeGreaterThanOrEqual(7)
     expect(Buffer.byteLength(verBody.version, 'utf8')).toBeLessThanOrEqual(30)
+    const parsedVer = parseBrc263Version(verBody.version)
+    expect(parsedVer).not.toBeNull()
+    expect(parsedVer && !parsedVer.legacy ? parsedVer.vendor : null).toBe('handcash')
+    expect(parsedVer && !parsedVer.legacy ? [...parsedVer.registeredFlags] : null).toEqual([])
 
     const net = await handleBrc100Request(
       { method: 'POST', path: '/getNetwork', headers: {}, body: '{}', request_id: 2 },

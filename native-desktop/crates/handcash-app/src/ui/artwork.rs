@@ -457,14 +457,24 @@ pub fn ArtworkImage(
         let current = resolved.as_ref().filter(|(k, _)| *k == key);
         let pixels = cached.or_else(|| current.and_then(|(_, pixels)| pixels.clone()));
         let state = if pixels.is_some() { "ready" } else if current.is_some() { "unavailable" } else { "loading" };
+        if let Some(p) = pixels {
+            return rsx! {
+                img {
+                    class,
+                    alt,
+                    width: width.map(|n| n.to_string()),
+                    height: height.map(|n| n.to_string()),
+                    "data-aeon-state": state,
+                    "aeon-image": aeon_native::ImageAttr::new(p).into_attr_value(),
+                }
+            };
+        }
         return rsx! {
-            img {
-                class,
-                alt,
-                width: width.map(|n| n.to_string()),
-                height: height.map(|n| n.to_string()),
+            span {
+                class: "collectable-media-fallback",
                 "data-aeon-state": state,
-                "aeon-image": pixels.map(|p| aeon_native::ImageAttr::new(p).into_attr_value()),
+                "aria-hidden": "true",
+                crate::icons::CollectablesIcon { size: 22 }
             }
         };
     }

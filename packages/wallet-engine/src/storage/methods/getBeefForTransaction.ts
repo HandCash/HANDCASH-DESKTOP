@@ -3,6 +3,7 @@ import { StorageProvider } from '../StorageProvider'
 import { ProvenOrRawTx, StorageGetBeefOptions } from '../../sdk/WalletStorage.interfaces'
 import { EntityProvenTx } from '../schema/entities/EntityProvenTx'
 import { WERR_INVALID_MERKLE_ROOT, WERR_INVALID_OPERATION, WERR_INVALID_PARAMETER } from '../../sdk/WERR_errors'
+import { pruneBeefForTxids } from '../../utility/beefForTxids'
 
 interface BeefFrontierItem {
   txid: string
@@ -72,7 +73,7 @@ export async function getBeefForTransaction(
     frontier = next
   }
 
-  return beef
+  return await upgradeUnprovenAncestorsFromStorage(storage, beef, [txid], options)
 }
 
 /**
@@ -111,13 +112,67 @@ export async function getBeefForTransactions(
     frontier = next
   }
 
-  return beef
+  return await upgradeUnprovenAncestorsFromStorage(storage, beef, roots, options)
 }
 
 function mergeTarget(options: StorageGetBeefOptions): Beef {
   if (options.mergeToBeef instanceof Beef) return options.mergeToBeef
   if (options.mergeToBeef != null) return Beef.fromBinaryStrict(options.mergeToBeef)
   return new Beef()
+}
+
+function hasMatchingBumpForTx(beef: Beef, txid: string): boolean {
+  const entry = beef.findTxid(txid)
+  if (entry == null) return false
+  const idx = entry.bumpIndex
+  if (idx == null || !Number.isSafeInteger(idx) || idx < 0 || idx >= beef.bumps.length) return false
+  return beef.bumps[idx]?.path[0]?.some(leaf => leaf.hash === entry.txid) ?? false
+}
+
+/**
+ * Upgrade any unproven ancestors carried inside a cached `inputBEEF` that have
+ * since been recorded in `proven_txs`, then prune subtrees beneath newly-proven
+ * transactions when building a standalone BEEF.
+ */
+async function upgradeUnprovenAncestorsFromStorage(
+  storage: StorageProvider,
+  beef: Beef,
+  roots: string[],
+  options: StorageGetBeefOptions
+): Promise<Beef> {
+  if (options.ignoreStorage === true || options.trustSelf === 'known' || options.minProofLevel !== undefined) {
+    return beef
+  }
+  const unproven: string[] = []
+  const visited = new Set<string>()
+  const stack = [...roots]
+  while (stack.length > 0) {
+    const cur = stack.pop()!
+    if (visited.has(cur)) continue
+    visited.add(cur)
+    const entry = beef.findTxid(cur)
+    if (entry == null || entry.isTxidOnly || hasMatchingBumpForTx(beef, cur)) continue
+    unproven.push(cur)
+    for (const parent of entry.inputTxids) {
+      if (!visited.has(parent)) stack.push(parent)
+    }
+  }
+  if (unproven.length > 0) {
+    const stored = await storage.getProvenOrRawTxs(unproven)
+    for (const txid of unproven) {
+      const proven = stored.get(txid)?.proven
+      if (proven == null) continue
+      const merklePath = new EntityProvenTx(proven).getMerklePath()
+      if (options.chainTracker != null) {
+        const root = merklePath.computeRoot()
+        const isValid = await options.chainTracker.isValidRootForHeight(root, proven.height)
+        if (isValid !== true) continue
+      }
+      beef.mergeBump(merklePath)
+    }
+  }
+  if (options.mergeToBeef != null) return beef
+  return pruneBeefForTxids(beef, roots) ?? beef
 }
 
 function requiresSingleRootPolicy(options: StorageGetBeefOptions): boolean {

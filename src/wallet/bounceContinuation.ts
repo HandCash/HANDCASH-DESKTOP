@@ -67,6 +67,15 @@ function atomicBeefBytes(result: unknown): number[] | null {
   return null
 }
 
+function bytesToBase64(bytes: number[]): string {
+  const CHUNK = 0x8000
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode(...bytes.slice(i, i + CHUNK))
+  }
+  return btoa(binary)
+}
+
 /**
  * Broadcast the refund and credit it. Never throws: a failure leaves the
  * page's own retry, which runs when the browser tab thaws.
@@ -92,7 +101,7 @@ export async function continueTxBounceRefund(args: {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         txid,
-        atomicBeef: beef,
+        atomicBeef: bytesToBase64(beef),
         outputIndex: 0,
         senderIdentityKey: args.identityKey,
         derivationPrefix: deposit.derivationPrefix,

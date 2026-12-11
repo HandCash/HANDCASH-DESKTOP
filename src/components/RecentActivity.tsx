@@ -75,6 +75,11 @@ import {
 } from "../wallet/appActivity";
 import { getTxByTxid, subscribeTxStore } from "../wallet/txStore";
 import {
+  getPendingMinerSubmit,
+  subscribePendingMinerOutbox,
+} from "../wallet/pendingMinerOutbox";
+import { plainInvalidationCause } from "../wallet/settlementCopy";
+import {
   clearAllFailedSpends,
   countClearableFailedSpends,
   countRebroadcastableFailedSpends,
@@ -677,30 +682,59 @@ function HistoryRow({
 
   const entryKey = rowKey ?? activityEntryKey(entry);
   const rec = entry.txid ? getTxByTxid(entry.txid) : null;
+  const outboxEntry = entry.txid ? getPendingMinerSubmit(entry.txid) : null;
   // One token: the live phase while the action runs, the settlement after.
   const rowState = activityRowState({
     entry,
     live,
     chainProof: rec?.chainProof,
     arcStatus: rec?.arcStatus,
+    txStatus: rec?.status,
+    diagnostic: rec?.diagnostic,
+    invalidationCause: rec?.invalidationCause,
+    conflictTxid: rec?.conflictTxid,
+    retrying: outboxEntry != null,
   });
   const stateLabel = activityRowStateLabel(rowState, {
     minedHeight: rec?.minedHeight,
+    retryAttempts: outboxEntry?.attempts,
   });
+  const invalidated = rowState === "invalidated";
+  const orphaned = rowState === "orphaned";
+  const retryingBroadcast = rowState === "retrying";
+  const rowFailed = failed || invalidated;
+  const invalidationSubtitle = invalidated
+    ? plainInvalidationCause({
+        cause: rec?.invalidationCause,
+        diagnostic: rec?.diagnostic,
+        detail: rec?.diagnosticDetail ?? failureReason,
+      })
+    : null;
+  const effectiveSubtitle =
+    subtitle ??
+    withNetwork(
+      network,
+      invalidationSubtitle ??
+        (orphaned
+          ? "Orphaned by block reorg"
+          : retryingBroadcast && outboxEntry?.lastError
+            ? outboxEntry.lastError
+            : null)
+    );
   const liveRow = entry.id.startsWith(LIVE_ROW_PREFIX);
 
   return (
     <li
       data-activity-key={entryKey}
       data-activity-newest={newest ? "" : undefined}
-      data-activity-pending={showPending || depositWaiting ? "" : undefined}
-      data-activity-failed={failed ? "" : undefined}
+      data-activity-pending={showPending || depositWaiting || retryingBroadcast || orphaned ? "" : undefined}
+      data-activity-failed={rowFailed ? "" : undefined}
       data-aeon-scope="activity-row"
       data-aeon-state={rowState}
     >
       <button
         type="button"
-        className={`history-row history-row-btn${failed ? " is-failed" : ""}`}
+        className={`history-row history-row-btn${rowFailed ? " is-failed" : ""}`}
         onClick={() => {
           if (liveRow) return;
           if (utxoHeal) return;
@@ -718,14 +752,14 @@ function HistoryRow({
           <strong className="history-title" title={batchNames ?? undefined}>
             {title}
           </strong>
-          {subtitle ? (
+          {effectiveSubtitle ? (
             <span
               className="history-when"
-              title={subtitle}
+              title={effectiveSubtitle}
               data-aeon-part={noticeState ? "payee-notice" : undefined}
               data-aeon-state={noticeState ?? undefined}
             >
-              {subtitle}
+              {effectiveSubtitle}
             </span>
           ) : null}
         </div>
@@ -734,21 +768,21 @@ function HistoryRow({
             className={
               utxoHealDone || moneyLabel
                 ? "history-amount"
-                : event || item || failed || approving
+                : event || item || rowFailed || approving
                 ? "history-amount history-amount-item"
                 : "history-amount"
             }
             title={amountLabel}
           >
-            {failed ? "Failed" : signed}
+            {invalidated ? "Invalidated" : failed ? "Failed" : signed}
           </span>
           {deposit && depositWaiting ? (
             <span className="history-when" data-aeon-part="row-state">
               <CoinDepositBadge chain={receivedCoin!} phase={deposit.phase} />
             </span>
-          ) : showWhen ? (
+          ) : showWhen || (rowState !== "settled" && stateLabel) ? (
             <span className="history-when" data-aeon-part="row-state">
-              {(showPending || live) && stateLabel ? stateLabel : <WhenLabel at={entry.at} />}
+              {rowState !== "settled" && stateLabel ? stateLabel : <WhenLabel at={entry.at} />}
             </span>
           ) : null}
         </div>
@@ -960,6 +994,10 @@ function useActivityFeed(limit: number) {
       window.clearTimeout(txTimer);
       txTimer = window.setTimeout(() => setRepaint((n) => n + 1), 280);
     });
+    const unsubOutbox = subscribePendingMinerOutbox(() => {
+      window.clearTimeout(txTimer);
+      txTimer = window.setTimeout(() => setRepaint((n) => n + 1), 280);
+    });
     txSubscribed = true;
     return () => {
       window.clearTimeout(assetTimer);
@@ -970,6 +1008,7 @@ function useActivityFeed(limit: number) {
       unsubApps();
       unsubItems();
       unsubTx();
+      unsubOutbox();
     };
   }, [limit]);
 

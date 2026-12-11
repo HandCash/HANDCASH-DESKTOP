@@ -32,8 +32,21 @@ import {
   type ActivityEntry,
   type ActivityItem,
 } from '../wallet/appActivity'
-import { inFlightSettlementLabel } from '../wallet/settlementCopy'
-import { getTxByTxid } from '../wallet/txStore'
+import {
+  classifyActivitySettlement,
+  confirmationsFromHeights,
+  formatSettlementLabel,
+  inFlightSettlementLabel,
+  plainInvalidationCause,
+} from '../wallet/settlementCopy'
+import { getTxByTxid, subscribeTxStore } from '../wallet/txStore'
+import {
+  getPendingMinerSubmit,
+  retryPendingMinerSubmitNow,
+  subscribePendingMinerOutbox,
+} from '../wallet/pendingMinerOutbox'
+import { signedChequeAtomic } from '../wallet/signedChequeArchive'
+import { activityRowState } from '../features/activity/activityRowState'
 import { viewActivityItem } from '../wallet/activityItemView'
 import { activityContactLink } from '../wallet/itemHistory'
 import {
@@ -79,7 +92,6 @@ import {
 import {
   clearSpendAttempt,
   isSpendAttempt,
-  reclaimSpendAttempt,
   releaseSpendAttemptFunds,
   resolveSpendAttemptFate,
   retrySpendAttempt,
@@ -310,7 +322,8 @@ export function PaymentDetailsPanel({ entryId, chain }: Props) {
   const [attemptFate, setAttemptFate] = useState<SpendAttemptFate>({
     kind: 'notAttempt',
   })
-  // One exclusive mutation at a time — retry / clear / release / reclaim — with
+  const [, setLifecycleRev] = useState(0)
+  // One exclusive mutation at a time — retry / clear / release — with
   // its failure reason; the chart replaces four booleans OR-ed into `disabled`.
   const action = useActivityAction()
   const { reset: resetAction } = action
@@ -318,6 +331,15 @@ export function PaymentDetailsPanel({ entryId, chain }: Props) {
 
   useEffect(() => subscribeUsdRate(setUsdPerBsv), [])
   useEffect(() => subscribeDisplayCurrency(setCurrency), [])
+  useEffect(() => {
+    const bump = () => setLifecycleRev((n) => n + 1)
+    const unsubTx = subscribeTxStore(bump)
+    const unsubOutbox = subscribePendingMinerOutbox(bump)
+    return () => {
+      unsubTx()
+      unsubOutbox()
+    }
+  }, [])
   useEffect(() => {
     // Keep the previous object when nothing the screen reads changed: the fate
     // effect below keys on this row, and resolving a fate can itself write to
@@ -440,14 +462,93 @@ export function PaymentDetailsPanel({ entryId, chain }: Props) {
   )
   const showPending = pending && (spent || !inventoryProven)
   const rec = entry.txid ? getTxByTxid(entry.txid) : null
+  const outboxEntry = entry.txid ? getPendingMinerSubmit(entry.txid) : null
+  const rowState = activityRowState({
+    entry,
+    live: null,
+    chainProof: rec?.chainProof,
+    arcStatus: rec?.arcStatus,
+    txStatus: rec?.status,
+    diagnostic: rec?.diagnostic,
+    invalidationCause: rec?.invalidationCause,
+    conflictTxid: rec?.conflictTxid,
+    retrying: outboxEntry != null,
+  })
+  const settlementPhrase = classifyActivitySettlement({
+    status: entry.status,
+    hasTxid: Boolean(entry.txid?.trim()),
+    chainProof: rec?.chainProof,
+    arcStatus: rec?.arcStatus,
+    txStatus: rec?.status,
+    diagnostic: rec?.diagnostic,
+    invalidationCause: rec?.invalidationCause,
+    conflictTxid: rec?.conflictTxid,
+    retrying: outboxEntry != null,
+  })
+  const isDoubleSpent = Boolean(
+    rec?.conflictTxid ||
+      (rec?.doubleSpentOutpoints?.length ?? 0) > 0 ||
+      rec?.arcStatus === 'DOUBLE_SPEND_ATTEMPTED' ||
+      rec?.diagnostic === 'ARC_DOUBLE_SPEND' ||
+      rec?.invalidationCause === 'double-spend' ||
+      rec?.invalidationCause === 'input-spent-elsewhere',
+  )
+  const doubleSpentOutpoints = rec?.doubleSpentOutpoints ?? []
+  const statusDisplay =
+    rowState === 'invalidated'
+      ? isDoubleSpent
+        ? 'Double-spent'
+        : 'Invalidated'
+      : rowState === 'orphaned'
+        ? 'Orphaned'
+        : rowState === 'retrying'
+          ? 'Retrying broadcast'
+          : failed
+            ? 'Failed'
+            : entry.txid
+              ? formatSettlementLabel({
+                  phrase: settlementPhrase,
+                  confirmations: confirmationsFromHeights(rec?.minedHeight, null),
+                })
+              : showPending
+                ? 'Sending…'
+                : 'Confirmed'
+  const invalidationReason =
+    rowState === 'invalidated'
+      ? plainInvalidationCause({
+          cause: rec?.invalidationCause,
+          diagnostic: rec?.diagnostic,
+          detail: rec?.diagnosticDetail ?? failureReason,
+        })
+      : null
+  const coinChain = coinActivityChain(entry)
+  const conflictTxid = rec?.conflictTxid ?? null
+  const conflictExplorer =
+    conflictTxid && isExplorerTxid(conflictTxid) ? txExplorerUrl(conflictTxid, chain) : null
+  const canRetryBroadcastNow = Boolean(
+    entry.txid &&
+      !coinChain &&
+      !isDoubleSpent &&
+      rowState !== 'invalidated' &&
+      rowState !== 'settled' &&
+      !failed &&
+      (outboxEntry != null ||
+        rowState === 'orphaned' ||
+        (rowState === 'signed' && signedChequeAtomic(entry.txid) != null)),
+  )
   const pendingLabel =
     inFlightSettlementLabel({
       status: entry.status,
       txid: entry.txid,
       chainProof: rec?.chainProof,
       arcStatus: rec?.arcStatus,
+      txStatus: rec?.status,
+      diagnostic: rec?.diagnostic,
+      invalidationCause: rec?.invalidationCause,
+      conflictTxid: rec?.conflictTxid,
+      retrying: outboxEntry != null,
       minedHeight: rec?.minedHeight,
-    }) ?? (spent ? 'Signed' : 'Signed')
+    }) ?? statusDisplay
   // Identity as the wallet knows it now, not as the row froze it on arrival.
   const shownItem = entry.item ? viewActivityItem(entry.item) : undefined
   const detailLabel = activityDetailLabel(entry)
@@ -503,7 +604,6 @@ export function PaymentDetailsPanel({ entryId, chain }: Props) {
   const moneyLeg = moneyLegForEntry(entry, recent)
   const breakdown = expandedActivityLegs(entry, recent)
   const showBreakdown = breakdown.length > 1
-  const coinChain = coinActivityChain(entry)
   const explorer = isExplorerTxid(entry.txid)
     ? coinChain ? coinTxExplorerUrl(coinChain, entry.txid) : txExplorerUrl(entry.txid!, chain)
     : null
@@ -538,36 +638,6 @@ export function PaymentDetailsPanel({ entryId, chain }: Props) {
     }
   }
 
-  const reclaimAttempt = async () => {
-    if (!entry) return
-    const outcome = await action.run(
-      'reclaim',
-      async () => {
-        const { inputs } = await reclaimSpendAttempt(entry, chain)
-        toastSuccess(
-          'Coins taken back',
-          inputs > 0
-            ? `${inputs} input${inputs === 1 ? '' : 's'} are spendable again. The transfer is cancelled.`
-            : 'The transfer is cancelled and its coins are spendable again.',
-        )
-        setAttemptFate({ kind: 'checking' })
-        setAttemptFate(await resolveSpendAttemptFate(entry, chain))
-      },
-      {
-        confirm: {
-          title: 'Take these coins back?',
-          body:
-            'Nothing was published, so the coins are yours to spend again. If the recipient publishes their copy later it will be rejected as a double spend — the transfer is cancelled by doing this.',
-          confirmLabel: 'Take the coins back',
-          danger: true,
-        },
-      },
-    )
-    if (!outcome.ok && outcome.error !== null) {
-      toastError('Could not take the coins back', outcome.error)
-    }
-  }
-
   const clearAttempt = async () => {
     if (!entry) return
     const outcome = await action.run(
@@ -594,6 +664,40 @@ export function PaymentDetailsPanel({ entryId, chain }: Props) {
     )
     if (!outcome.ok && outcome.error !== null) {
       toastError('Clear failed', outcome.error)
+    }
+  }
+
+  const retryBroadcastNow = async () => {
+    const txid = entry.txid
+    if (!txid) return
+    const outcome = await action.run('retryBroadcast', async () => {
+      const res = await retryPendingMinerSubmitNow(txid)
+      if (res.kind === 'accepted') {
+        toastSuccess(
+          'Broadcast sent',
+          'The signed transaction was accepted by the network.',
+        )
+      } else if (res.kind === 'queued') {
+        toastSuccess(
+          'Broadcast retried',
+          res.lastError
+            ? `Still waiting on miners (${res.lastError}). Automatic retry stays active.`
+            : 'The signed transaction stays queued for automatic retry.',
+        )
+      } else if (res.kind === 'rejected') {
+        toastError('Transaction invalidated', res.reason)
+      } else {
+        throw new Error(
+          'The signed transaction body is no longer stored on this device.',
+        )
+      }
+      if (isSpendAttempt(entry)) {
+        setAttemptFate({ kind: 'checking' })
+        setAttemptFate(await resolveSpendAttemptFate(entry, chain))
+      }
+    })
+    if (!outcome.ok && outcome.error !== null) {
+      toastError('Broadcast retry failed', outcome.error)
     }
   }
 
@@ -650,14 +754,22 @@ export function PaymentDetailsPanel({ entryId, chain }: Props) {
             ) : null}
           </div>
           <p className="history-when">
-            {showPending
-              ? pendingLabel
-              : failed && failureReason
-                ? failureReason
-                : new Date(entry.at).toLocaleString(undefined, {
-                    dateStyle: 'medium',
-                    timeStyle: 'short',
-                  })}
+            {rowState === 'invalidated' && invalidationReason
+              ? `${isDoubleSpent ? 'Double-spent' : 'Invalidated'} · ${invalidationReason}`
+              : rowState === 'orphaned'
+                ? 'Orphaned · waiting for re-inclusion or rebroadcast'
+                : rowState === 'retrying'
+                  ? outboxEntry && outboxEntry.attempts > 0
+                    ? `Retrying broadcast · attempt ${outboxEntry.attempts}`
+                    : 'Retrying broadcast'
+                  : showPending || (rowState !== 'settled' && !failed)
+                    ? pendingLabel
+                    : failed && failureReason
+                      ? failureReason
+                      : new Date(entry.at).toLocaleString(undefined, {
+                          dateStyle: 'medium',
+                          timeStyle: 'short',
+                        })}
           </p>
         </div>
       </div>
@@ -719,6 +831,42 @@ export function PaymentDetailsPanel({ entryId, chain }: Props) {
       ) : null}
 
       <dl className="payment-details-meta">
+        <dt>Status</dt>
+        <dd data-aeon-part="tx-status" data-aeon-state={rowState}>
+          {statusDisplay}
+        </dd>
+        {invalidationReason ? (
+          <>
+            <dt>Cause</dt>
+            <dd>{invalidationReason}</dd>
+          </>
+        ) : null}
+        {conflictTxid ? (
+          <>
+            <dt>Conflicting tx</dt>
+            <dd className="mono">
+              {conflictExplorer ? (
+                <button
+                  type="button"
+                  className="payment-tx-id is-link"
+                  onClick={() => openExplorer(conflictExplorer)}
+                >
+                  {conflictTxid}
+                </button>
+              ) : (
+                conflictTxid
+              )}
+            </dd>
+          </>
+        ) : null}
+        {doubleSpentOutpoints.length > 0 ? (
+          <>
+            <dt>Double-spent inputs</dt>
+            <dd className="mono">
+              {doubleSpentOutpoints.join(', ')}
+            </dd>
+          </>
+        ) : null}
         <dt>Type</dt>
         <dd>{detailLabel}</dd>
         {coinChain ? (
@@ -828,20 +976,98 @@ export function PaymentDetailsPanel({ entryId, chain }: Props) {
         ) : null}
       </dl>
 
+      {canRetryBroadcastNow ? (
+        <section
+          className="payment-attempt-actions"
+          aria-live="polite"
+          data-aeon-part="broadcast-retry"
+          data-aeon-state={rowState === 'orphaned' ? 'orphaned' : 'retrying'}
+        >
+          <strong>
+            {rowState === 'orphaned'
+              ? 'Transaction orphaned by block reorg'
+              : 'Retrying broadcast'}
+          </strong>
+          <p>
+            {rowState === 'orphaned'
+              ? 'The block that originally confirmed this transaction was replaced by a heavier chain. You can rebroadcast the original signed transaction without creating a new spend.'
+              : 'This transaction is signed and queued for automatic miner retry. Retrying submits the exact same transaction and never sends the money twice.'}
+          </p>
+          {outboxEntry ? (
+            <p className="payment-attempt-meta-line" data-aeon-part="broadcast-retry-meta">
+              {outboxEntry.attempts > 0
+                ? `Attempts: ${outboxEntry.attempts}`
+                : 'Queued for first retry'}
+              {outboxEntry.nextAttemptAt > Date.now()
+                ? ` · Next retry ${new Date(outboxEntry.nextAttemptAt).toLocaleTimeString(undefined, { timeStyle: 'short' })}`
+                : ' · Due now'}
+              {outboxEntry.lastError ? ` · ${outboxEntry.lastError}` : ''}
+            </p>
+          ) : null}
+          {action.error && action.action === 'retryBroadcast' ? (
+            <p className="form-error">{action.error}</p>
+          ) : null}
+          <div
+            className="payment-attempt-buttons"
+            data-aeon-part="broadcast-retry-actions"
+            data-aeon-state={action.stateAttr}
+          >
+            <Button.Root
+              variant="solid"
+              className="btn btn-primary"
+              disabled={action.busy}
+              onClick={() => void retryBroadcastNow()}
+            >
+              <Button.Label>
+                {action.running('retryBroadcast')
+                  ? 'Retrying broadcast…'
+                  : 'Retry broadcast now'}
+              </Button.Label>
+            </Button.Root>
+          </div>
+        </section>
+      ) : null}
+      {rowState === 'invalidated' &&
+      (attemptFate.kind === 'notAttempt' || attemptFate.kind === 'confirmed') ? (
+        <section
+          className="payment-attempt-actions"
+          aria-live="polite"
+          data-aeon-part="tx-invalidated"
+          data-aeon-state="invalidated"
+        >
+          <strong>{isDoubleSpent ? 'Double-spent — conflicting inputs flagged' : 'Transaction invalidated'}</strong>
+          <p>{invalidationReason ?? 'This transaction was rejected by the network and will not confirm.'}</p>
+          {conflictExplorer && conflictTxid ? (
+            <div className="payment-attempt-buttons">
+              <Button.Root
+                variant="outline"
+                className="btn btn-secondary"
+                onClick={() => openExplorer(conflictExplorer)}
+              >
+                <Button.Label>Inspect conflicting transaction</Button.Label>
+              </Button.Root>
+            </div>
+          ) : null}
+        </section>
+      ) : null}
       {attemptFate.kind !== 'notAttempt' &&
       attemptFate.kind !== 'confirmed' ? (
         <section
           className="payment-attempt-actions"
           aria-live="polite"
           data-aeon-part="spend-attempt"
-          data-aeon-state={spendAttemptState(attemptFate)}
+          data-aeon-state={rowState === 'invalidated' ? 'invalidated' : spendAttemptState(attemptFate)}
         >
           <strong>
             {spendAttemptState(attemptFate) === SPEND_ATTEMPT_PEER_PUBLISHES
               ? 'Sent — the recipient publishes it'
-              : isFailedActivity(entry)
-              ? 'Failed send'
-              : 'Unconfirmed send'}
+              : rowState === 'invalidated'
+                ? isDoubleSpent
+                  ? 'Double-spent — conflicting inputs flagged'
+                  : 'Transaction invalidated'
+                : isFailedActivity(entry)
+                  ? 'Failed send'
+                  : 'Unconfirmed send'}
           </strong>
           <p>
             {attemptFate.kind === 'checking'
@@ -883,18 +1109,6 @@ export function PaymentDetailsPanel({ entryId, chain }: Props) {
                 <Button.Label>{action.running('clear') ? 'Clearing…' : 'Clear from Activity'}</Button.Label>
               </Button.Root>
             )}
-            {(attemptFate.kind === 'refuse' ||
-              attemptFate.kind === 'retry') &&
-            attemptFate.mayReclaimInputs ? (
-              <Button.Root variant="outline"
-                className="btn btn-secondary"
-                disabled={action.busy}
-                onClick={() => void reclaimAttempt()}
-                title="Spend these coins again. Only possible while the transaction is absent from the chain, and it cancels the transfer."
-              >
-                <Button.Label>{action.running('reclaim') ? 'Taking back…' : 'Take the coins back'}</Button.Label>
-              </Button.Root>
-            ) : null}
             {attemptFate.kind === 'refuse' &&
             !attemptFate.mayClear &&
             attemptFate.mayReleaseFunds ? (

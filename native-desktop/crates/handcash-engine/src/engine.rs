@@ -5,9 +5,10 @@
 //! coalesced view projection.
 
 use crate::background::{
-    header_to_row, load_or_fetch_verified_header, run_brc150_pass, run_lane2_sync_pass,
-    spawn_background_runtime, verify_brc150_with_hydration, verify_brc150_with_hydration_and_beef,
-    BackgroundContext, BackgroundHandle, BackgroundStats, Lane2SyncSummary,
+    header_to_row, ingest_receive_address_utxos_with_context, load_or_fetch_verified_header,
+    run_brc150_pass, run_lane2_sync_pass, spawn_background_runtime, verify_brc150_with_hydration,
+    verify_brc150_with_hydration_and_beef, AddressIngestSummary, BackgroundContext,
+    BackgroundHandle, BackgroundStats, Lane2SyncSummary,
 };
 use crate::bills::{
     classify_utxo_hygiene, extract_p2pkh_hash, issue_denominated_receive_template, BillPolicy,
@@ -23,13 +24,13 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use handcash_bitcoin::beef::Beef;
 use handcash_bitcoin::brc150::Brc150Verdict;
-use handcash_net::{Broadcaster, ChainFetcher, HeaderFetcher, TxSourceKind};
+use handcash_net::{BroadcastVerdict, Broadcaster, ChainFetcher, HeaderFetcher, TxSourceKind};
 use handcash_primitives::brc39::{decrypt_brc39, encrypt_brc39};
 use handcash_primitives::encoding::{encode_hex, sha256};
 use handcash_primitives::keys::{KeyDeriver, UnexposedBillRoot};
 use handcash_storage::{
     import_brc38_json, AccountStore, ActivityPage, BalanceBreakdown, Brc38ImportStats,
-    FactSegment, ItemCardPage, StorageError,
+    FactSegment, ItemCardPage, StorageError, TxLifecycleMeta,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -38,6 +39,30 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum RebroadcastResult {
+    Accepted {
+        txid: String,
+        provider: String,
+    },
+    Queued {
+        txid: String,
+        attempts: u32,
+        next_retry_at_ms: i64,
+        last_error: Option<String>,
+    },
+    Rejected {
+        txid: String,
+        reason: String,
+        conflict_txid: Option<String>,
+    },
+    Unavailable {
+        txid: String,
+        reason: String,
+    },
+}
 
 #[derive(Debug)]
 pub enum EngineError {
@@ -236,6 +261,7 @@ impl WalletEngine {
         }
         let db_path = self.db_path_for_account(trimmed);
         let store = Arc::new(AccountStore::open(&db_path, 3)?);
+        let _ = store.release_expired_reservations(now_ms());
         let balance = store.balance_summary()?;
 
         let generation = {
@@ -650,6 +676,260 @@ impl WalletEngine {
             .map_err(EngineError::Storage)
     }
 
+    /// Lane 1 interactive WAL read: batch-fetch transaction lifecycle and outbox retry metadata.
+    pub async fn read_tx_lifecycle_map(
+        &self,
+        account_id: &str,
+        generation: u64,
+        txids: Vec<String>,
+    ) -> Result<HashMap<String, TxLifecycleMeta>, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        self.scheduler
+            .run_read(move || store.list_tx_lifecycle_map(&txids))
+            .await
+            .map_err(EngineError::InvalidParam)?
+            .map_err(EngineError::Storage)
+    }
+
+    /// Re-submit an already-signed transaction's original BEEF through the broadcaster
+    /// without creating a new transaction. Refuses mined, invalidated, or missing-BEEF rows.
+    pub async fn rebroadcast_tx_now(
+        &self,
+        account_id: &str,
+        generation: u64,
+        txid: &str,
+    ) -> Result<RebroadcastResult, EngineError> {
+        let needle = txid.trim().to_ascii_lowercase();
+        if needle.len() != 64 || !needle.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(RebroadcastResult::Unavailable {
+                txid: needle,
+                reason: "Invalid transaction ID.".into(),
+            });
+        }
+        let ctx = self.fenced_context(account_id, generation)?;
+        let now = now_ms();
+        let entry = ctx
+            .store
+            .requeue_outbox_broadcast_now(&needle, now)
+            .map_err(EngineError::Storage)?;
+        let Some(entry) = entry else {
+            return Ok(RebroadcastResult::Unavailable {
+                txid: needle,
+                reason: "This transaction cannot be rebroadcast (already mined, invalidated, or signed payload unavailable).".into(),
+            });
+        };
+        let Some(beef_bytes) = ctx
+            .store
+            .get_blob(&entry.payload_blob_hash)
+            .map_err(EngineError::Storage)?
+        else {
+            return Ok(RebroadcastResult::Unavailable {
+                txid: needle,
+                reason: "Signed transaction payload is not stored locally.".into(),
+            });
+        };
+        // Pre-flight: if any unproven ancestor embedded in this BEEF is already permanently
+        // rejected (e.g. TX_INVALID or invalidated), fail closed immediately instead of
+        // letting Arcade's async STORED response falsely report acceptance.
+        if let Some((anc_txid, anc_reason)) =
+            crate::background::find_permanently_rejected_ancestor(&ctx.store, &beef_bytes)
+        {
+            let ts = now_ms();
+            let _ = ctx.store.mark_tx_blocked_by_rejected_ancestor(
+                &needle,
+                &anc_txid,
+                &anc_reason,
+                ts,
+            );
+            let short = &anc_txid[..anc_txid.len().min(12)];
+            let reason = format!("Blocked by rejected ancestor {short}: {anc_reason}");
+            ctx.projector.mark_dirty(
+                account_id,
+                generation,
+                DirtySlices {
+                    balance: true,
+                    items: false,
+                    activity: true,
+                    sync: true,
+                },
+                ctx.store.balance_summary().ok(),
+            );
+            return Ok(RebroadcastResult::Rejected {
+                txid: needle,
+                reason,
+                conflict_txid: None,
+            });
+        }
+        let prev_failure = ctx.store.get_tx_failure_reason(&needle).ok().flatten();
+        let prefer_fallback = prev_failure
+            .as_deref()
+            .is_some_and(handcash_net::is_transient_arcade_reason);
+        let (mut verdict, rejected_anc) = if prefer_fallback {
+            match ctx.broadcaster.post_beef_fallback(&beef_bytes).await {
+                v @ BroadcastVerdict::Accepted { .. } => (v, None),
+                _ => ctx.broadcaster.post_beef_chain(&beef_bytes).await,
+            }
+        } else {
+            ctx.broadcaster.post_beef_chain(&beef_bytes).await
+        };
+        if let Some((anc_txid, BroadcastVerdict::ProvenRejected {
+            reason: anc_reason,
+            conflict_txid,
+            conflict_outpoints,
+            ..
+        })) = rejected_anc
+        {
+            let ts = now_ms();
+            let _ = ctx.store.mark_tx_rejected_with_conflicts(
+                &anc_txid,
+                "proven_rejected",
+                &anc_reason,
+                conflict_txid.as_deref(),
+                &conflict_outpoints,
+                ts,
+            );
+            let _ = ctx.store.mark_tx_blocked_by_rejected_ancestor(
+                &needle,
+                &anc_txid,
+                &anc_reason,
+                ts,
+            );
+            let short = &anc_txid[..anc_txid.len().min(12)];
+            ctx.projector.mark_dirty(
+                account_id,
+                generation,
+                DirtySlices {
+                    balance: true,
+                    items: false,
+                    activity: true,
+                    sync: true,
+                },
+                ctx.store.balance_summary().ok(),
+            );
+            return Ok(RebroadcastResult::Rejected {
+                txid: needle,
+                reason: format!("Blocked by rejected ancestor {short}: {anc_reason}"),
+                conflict_txid: None,
+            });
+        }
+        // Arcade V2 POST /tx is asynchronous (HTTP 200 STORED/RECEIVED before validation).
+        // Pause briefly and poll GET /tx/{txid} once so immediate async rejections
+        // (e.g. parent rejected / TX_INVALID) are surfaced truthfully instead of toasting
+        // a false "Broadcast accepted".
+        if matches!(&verdict, BroadcastVerdict::Accepted { provider, .. } if provider == "arcade") {
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            match ctx.broadcaster.fetch_arcade_tx_status(&needle).await {
+                handcash_net::ArcadeTxQueryStatus::Rejected {
+                    reason,
+                    conflict_txid,
+                    conflict_outpoints,
+                    ..
+                } => {
+                    verdict = BroadcastVerdict::ProvenRejected {
+                        provider: "arcade".into(),
+                        status_code: 460,
+                        reason,
+                        conflict_txid,
+                        conflict_outpoints,
+                    };
+                }
+                handcash_net::ArcadeTxQueryStatus::PendingRetry { reason, .. } => {
+                    verdict = match ctx.broadcaster.post_beef_fallback(&beef_bytes).await {
+                        v @ BroadcastVerdict::Accepted { .. } => v,
+                        _ => BroadcastVerdict::Retryable { reason },
+                    };
+                }
+                _ => {}
+            }
+        }
+        let ts = now_ms();
+        let result = match verdict {
+            BroadcastVerdict::Accepted { provider, .. } => {
+                let _ = ctx.store.mark_outbox_delivered(&entry.id, ts);
+                let arc_tag = if provider == "arcade" { "STORED" } else { "ANNOUNCED_TO_NETWORK" };
+                let _ = ctx.store.mark_tx_broadcast_accepted(&needle, Some(arc_tag), ts);
+                RebroadcastResult::Accepted {
+                    txid: needle.clone(),
+                    provider,
+                }
+            }
+            BroadcastVerdict::ProvenRejected { reason, conflict_txid, conflict_outpoints, .. } => {
+                let _ = ctx.store.mark_tx_rejected_with_conflicts(
+                    &needle,
+                    "proven_rejected",
+                    &reason,
+                    conflict_txid.as_deref(),
+                    &conflict_outpoints,
+                    ts,
+                );
+                RebroadcastResult::Rejected {
+                    txid: needle.clone(),
+                    reason,
+                    conflict_txid,
+                }
+            }
+            BroadcastVerdict::Retryable { reason } => {
+                let next_attempts = entry.attempts.saturating_add(1);
+                let backoff_ms = 15_000i64 * (1i64 << entry.attempts.min(5));
+                let next_retry_at_ms = ts + backoff_ms;
+                let _ = ctx.store.update_tx_status_with_arc(&needle, "queued", Some("REJECTED"), ts);
+                let _ = ctx
+                    .store
+                    .bump_outbox_retry_with_error(&entry.id, next_retry_at_ms, &reason, ts);
+                RebroadcastResult::Queued {
+                    txid: needle.clone(),
+                    attempts: next_attempts,
+                    next_retry_at_ms,
+                    last_error: Some(reason),
+                }
+            }
+        };
+        let balance_changed = matches!(result, RebroadcastResult::Rejected { .. } | RebroadcastResult::Accepted { .. });
+        ctx.projector.mark_dirty(
+            account_id,
+            generation,
+            DirtySlices {
+                balance: balance_changed,
+                items: false,
+                activity: true,
+                sync: true,
+            },
+            ctx.store.balance_summary().ok(),
+        );
+        Ok(result)
+    }
+
+    /// Remove a single clearable failed/invalidated/abandoned activity row.
+    pub async fn delete_clearable_activity_row(
+        &self,
+        account_id: &str,
+        generation: u64,
+        activity_id: &str,
+    ) -> Result<bool, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        let id_owned = activity_id.to_string();
+        let deleted = self
+            .scheduler
+            .run_maintenance_blocking(move || store.delete_clearable_activity_row(&id_owned))
+            .await
+            .map_err(EngineError::InvalidParam)?
+            .map_err(EngineError::Storage)?;
+        if deleted {
+            self.projector.mark_dirty(
+                account_id,
+                generation,
+                DirtySlices {
+                    balance: false,
+                    items: false,
+                    activity: true,
+                    sync: false,
+                },
+                None,
+            );
+        }
+        Ok(deleted)
+    }
+
     /// Lane 1 interactive WAL read: fetch one content-addressed blob (e.g. item art or chat file) by SHA-256 hex.
     pub async fn read_blob(
         &self,
@@ -716,6 +996,47 @@ impl WalletEngine {
             .map_err(EngineError::Storage)
     }
 
+    /// Compact an internalized AtomicBEEF against locally stored BUMPs before persisting it,
+    /// and enqueue a background proof request if the subject tx is still unconfirmed so Lane 2
+    /// settles its BUMP once mined (preventing bounce/receive ancestry snowballing).
+    pub async fn compact_and_store_internalized_beef(
+        &self,
+        account_id: &str,
+        generation: u64,
+        txid: String,
+        tx_bytes: Vec<u8>,
+    ) -> Result<String, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        let now = now_ms();
+        self.scheduler
+            .run_maintenance_blocking(move || {
+                let (compact_bytes, is_proven) =
+                    match handcash_bitcoin::beef::Beef::from_bytes(&tx_bytes) {
+                        Ok(mut beef) => {
+                            crate::spend_pipeline::upgrade_beef_from_local_store(
+                                &store,
+                                &mut beef,
+                                std::slice::from_ref(&txid),
+                            );
+                            let proven = beef.has_matching_bump(&txid);
+                            let compact = beef
+                                .to_atomic_bytes(&txid)
+                                .unwrap_or_else(|_| tx_bytes.clone());
+                            (compact, proven)
+                        }
+                        Err(_) => (tx_bytes, false),
+                    };
+                let hash = store.upsert_tx_blob(&txid, "beef", &compact_bytes, now)?;
+                if !is_proven {
+                    let _ = store.enqueue_proof_request(&txid, now);
+                }
+                Ok(hash)
+            })
+            .await
+            .map_err(EngineError::InvalidParam)?
+            .map_err(EngineError::Storage)
+    }
+
     /// Return true if any spendable/unconfirmed funding UTXO lacks `derivation_json`.
     pub fn has_unkeyed_funding_utxos(&self, account_id: &str, generation: u64) -> Result<bool, EngineError> {
         let store = self.fenced_store(account_id, generation)?;
@@ -736,6 +1057,50 @@ impl WalletEngine {
             .await
             .map_err(EngineError::InvalidParam)?
             .map_err(EngineError::Storage)
+    }
+
+    /// Validate an incoming AtomicBEEF/BEEF payload before crediting any outputs as spendable.
+    /// Rejects malformed BEEF, transactions descending from rejected/invalidated ancestors,
+    /// and unproven transactions whose P2PKH signatures or value conservation fail locally.
+    pub fn validate_incoming_beef(
+        &self,
+        account_id: &str,
+        generation: u64,
+        beef_bytes: &[u8],
+    ) -> Result<String, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        let mut beef = handcash_bitcoin::beef::Beef::from_bytes(beef_bytes)
+            .map_err(|e| EngineError::InvalidParam(format!("Invalid BEEF: {e}")))?;
+        beef.link_matching_bumps();
+        let txid = beef
+            .atomic_txid
+            .clone()
+            .or_else(|| beef.txs.keys().next().cloned())
+            .ok_or_else(|| EngineError::InvalidParam("BEEF contains no transaction".into()))?;
+        crate::spend_pipeline::upgrade_beef_from_local_store(
+            &store,
+            &mut beef,
+            std::slice::from_ref(&txid),
+        );
+        crate::spend_pipeline::validate_beef_unproven_txs(
+            &store,
+            &beef,
+            std::slice::from_ref(&txid),
+        )
+        .map_err(|e| EngineError::InvalidParam(e.to_string()))?;
+        Ok(txid)
+    }
+
+    /// Validate an incoming raw transaction before crediting any outputs as spendable.
+    pub fn validate_incoming_raw_tx(
+        &self,
+        account_id: &str,
+        generation: u64,
+        raw_bytes: &[u8],
+    ) -> Result<String, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        crate::spend_pipeline::validate_raw_tx_against_store(&store, raw_bytes)
+            .map_err(|e| EngineError::InvalidParam(e.to_string()))
     }
 
     /// Persist an incoming or newly created UTXO (optionally storing its locking script blob)
@@ -1034,6 +1399,79 @@ impl WalletEngine {
         Ok(store.get_tx_source_bytes(txid)?)
     }
 
+    /// Submit an AtomicBEEF/BEEF payload through the active account's broadcaster (used when
+    /// verifying/relaying an inbound P2P BRC-29 payment before crediting it).
+    pub async fn broadcast_beef_bytes(
+        &self,
+        account_id: &str,
+        generation: u64,
+        beef_bytes: &[u8],
+    ) -> Result<BroadcastVerdict, EngineError> {
+        let ctx = self.fenced_context(account_id, generation)?;
+        let (verdict, _) = ctx.broadcaster.post_beef_chain(beef_bytes).await;
+        Ok(verdict)
+    }
+
+    /// Fetch BEEF or raw transaction bytes from chain providers for inbound P2P payment ingest.
+    pub async fn fetch_tx_bytes_for_ingest(
+        &self,
+        account_id: &str,
+        generation: u64,
+        txid: &str,
+    ) -> Result<Option<(handcash_net::TxSourceKind, Vec<u8>)>, EngineError> {
+        let ctx = self.fenced_context(account_id, generation)?;
+        match ctx.fetcher.fetch_tx_source(txid, true).await {
+            Ok(src) => Ok(Some((src.kind, src.bytes))),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Record an incoming receive activity row if none exists yet for `txid` and mark activity dirty.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_received_activity_if_missing(
+        &self,
+        account_id: &str,
+        generation: u64,
+        txid: String,
+        satoshis: u64,
+        title: String,
+        counterparty: Option<String>,
+        confirmed: bool,
+    ) -> Result<bool, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        let store_for_dirty = Arc::clone(&store);
+        let now = now_ms();
+        let inserted = self
+            .scheduler
+            .run_maintenance_blocking(move || {
+                store.record_received_activity_if_missing(
+                    &txid,
+                    satoshis,
+                    &title,
+                    counterparty.as_deref(),
+                    confirmed,
+                    now,
+                )
+            })
+            .await
+            .map_err(EngineError::InvalidParam)?
+            .map_err(EngineError::Storage)?;
+        if inserted {
+            self.projector.mark_dirty(
+                account_id,
+                generation,
+                DirtySlices {
+                    balance: true,
+                    items: false,
+                    activity: true,
+                    sync: false,
+                },
+                store_for_dirty.balance_summary().ok(),
+            );
+        }
+        Ok(inserted)
+    }
+
     /// Verify BRC-150 lineage and return both the verdict and the full hydrated BEEF bytes.
     pub async fn build_brc150_provenance_beef(
         &self,
@@ -1164,6 +1602,20 @@ impl WalletEngine {
             .scheduler
             .run_chain_sync(|| run_lane2_sync_pass(&ctx))
             .await)
+    }
+
+    /// Scan `address` for unspent BSV funding UTXOs not yet in local SQLite and ingest them.
+    pub async fn ingest_receive_address_utxos(
+        &self,
+        account_id: &str,
+        generation: u64,
+        address: &str,
+    ) -> Result<AddressIngestSummary, EngineError> {
+        let ctx = self.fenced_context(account_id, generation)?;
+        self.scheduler
+            .run_chain_sync(|| ingest_receive_address_utxos_with_context(&ctx, address))
+            .await
+            .map_err(EngineError::InvalidParam)
     }
 
     /// Phase 2: Run one Lane 3 idle BRC-150 pass on demand.
@@ -1721,6 +2173,130 @@ mod tests {
         // 4. Stopping background for this account marks background stopped.
         assert!(engine.stop_background_for_account("test:acct-res"));
         assert!(!engine.stop_background_for_account("test:other"));
+
+        engine.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn activate_account_reaps_expired_reservations_into_balance() {
+        let dir = std::env::temp_dir().join(format!("hc-engine-reap-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = WalletEngine::open(&dir, true).unwrap();
+        let a1 = engine.activate_account("test:acct-reap").unwrap();
+        let txid = "ab".repeat(32);
+        let brc38 = json!({
+            "schema": "bsv-wallet-toolbox-storage-v1",
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [{ "transactionId": 1, "txid": txid, "status": "completed", "satoshis": 500_000 }],
+                "outputs": [{ "outputId": 1, "transactionId": 1, "txid": txid, "vout": 0, "satoshis": 500_000, "basketId": 1, "spendable": true, "change": true }]
+            }
+        });
+        engine
+            .runtime_handle()
+            .block_on(engine.import_brc38("test:acct-reap", a1.generation, brc38.to_string()))
+            .unwrap();
+
+        // Simulate an abandoned sweep reservation whose 60s TTL already expired before restart.
+        let db_path = engine.db_path_for_account("test:acct-reap");
+        let store = handcash_storage::AccountStore::open(&db_path, 1).unwrap();
+        let op = format!("{txid}.0");
+        store.reserve_utxos("sweep-crashed", &[op], 1_000, 60_000).unwrap();
+        let while_reserved = store.balance_summary().unwrap();
+        assert_eq!(while_reserved.spendable_sats, 0);
+        assert_eq!(while_reserved.displayed_sats, 500_000);
+        drop(store);
+        engine.lock();
+
+        // Re-activating the account must reap the expired reservation immediately before reporting balance.
+        let a2 = engine.activate_account("test:acct-reap").unwrap();
+        assert_eq!(a2.balance.spendable_sats, 500_000);
+        assert_eq!(a2.balance.displayed_sats, 500_000);
+
+        engine.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebroadcast_tx_now_rejects_child_of_permanently_rejected_ancestor() {
+        use handcash_bitcoin::beef::Beef;
+        use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
+        let dir = std::env::temp_dir().join(format!("hc-engine-rebroad-anc-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = WalletEngine::open(&dir, true).unwrap();
+        let a1 = engine.activate_account("test:acct-rebroad").unwrap();
+
+        // Build a 2-tx unproven chain: parent -> child.
+        let parent_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "11".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 100_000,
+                locking_script: vec![0x51],
+            }],
+            lock_time: 0,
+        };
+        let parent_raw = parent_tx.to_bytes().unwrap();
+        let mut beef = Beef::default();
+        let parent_txid = beef.merge_raw_tx(&parent_raw).unwrap();
+        let child_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: parent_txid.clone(),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 99_900,
+                locking_script: vec![0x51],
+            }],
+            lock_time: 0,
+        };
+        let child_raw = child_tx.to_bytes().unwrap();
+        let child_txid = beef.merge_raw_tx(&child_raw).unwrap();
+        let atomic_beef = beef.to_atomic_bytes(&child_txid).unwrap();
+
+        let db_path = engine.db_path_for_account("test:acct-rebroad");
+        let store = handcash_storage::AccountStore::open(&db_path, 1).unwrap();
+        let _ = store.upsert_tx_blob(&parent_txid, "raw_tx", &parent_raw, 1_000).unwrap();
+        store
+            .mark_tx_rejected(
+                &parent_txid,
+                "proven_rejected",
+                "TX_INVALID (31): Script failed an OP_EQUALVERIFY operation",
+                None,
+                1_500,
+            )
+            .unwrap();
+        let _ = store.upsert_tx_blob(&child_txid, "beef", &atomic_beef, 2_000).unwrap();
+        store
+            .mark_tx_broadcast_accepted(&child_txid, Some("STORED"), 2_100)
+            .unwrap();
+        drop(store);
+
+        let res = engine
+            .runtime_handle()
+            .block_on(engine.rebroadcast_tx_now("test:acct-rebroad", a1.generation, &child_txid))
+            .unwrap();
+        match res {
+            RebroadcastResult::Rejected { reason, .. } => {
+                assert!(reason.contains("Blocked by rejected ancestor"), "unexpected reason: {reason}");
+                assert!(reason.contains("OP_EQUALVERIFY"), "should preserve ancestor cause: {reason}");
+            }
+            other => panic!("expected Rejected for child of permanently rejected ancestor, got {other:?}"),
+        }
+        let meta = engine
+            .runtime_handle()
+            .block_on(engine.read_tx_lifecycle_map("test:acct-rebroad", a1.generation, vec![child_txid.clone()]))
+            .unwrap();
+        assert_eq!(meta.get(&child_txid).unwrap().status, "proven_rejected");
 
         engine.lock();
         let _ = std::fs::remove_dir_all(&dir);

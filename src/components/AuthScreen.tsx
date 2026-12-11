@@ -1,3 +1,4 @@
+import { currentBsvReceiveAddress } from '../wallet/bsvReceiveAddress'
 import { errorText } from '../wallet/errorText'
 import { Button, Field } from '@aeon-ui/react'
 import { useMachine } from '@xstate/react'
@@ -360,7 +361,7 @@ export function AuthScreen({
     const profile: WalletProfile = {
       handle: unlocked.record.handle,
       identityKey: active.identityKey,
-      address: active.address,
+      address: currentBsvReceiveAddress(active).address,
       chain: unlocked.record.chain,
     }
     // Linear onboarding: backup then what it accepts (create), or history (restore); then protect.
@@ -474,7 +475,7 @@ export function AuthScreen({
       {
         handle: unlocked.record.handle,
         identityKey: active.identityKey,
-        address: active.address,
+        address: currentBsvReceiveAddress(active).address,
         chain: unlocked.record.chain,
       },
       balanceSats,

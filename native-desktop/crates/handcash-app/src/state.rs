@@ -47,6 +47,8 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 pub const APP_VERSION: &str = env!("HANDCASH_PACKAGE_VERSION");
+pub const NETWORK_DISABLED_STORAGE_KEY: &str = "handcash.network.disabled";
+pub const CLOUD_MIGRATION_INTENT_KEY: &str = "handcash.cloud.migrationIntent.v1";
 pub const DEVICE_LOCK_MODE_KEY: &str = "handcash.brc100.deviceLock.mode";
 pub const OPEN_UNLOCK_SECRET_KEY: &str = "handcash.brc100.vault.openSecret.v1";
 /// `storageRegistry.backupConfirmed` / `backupDeferred` / `backupFormatsSaved`.
@@ -237,9 +239,23 @@ impl FxRates {
         })
     }
 
-    /// Hydrate non-BSV coin USD prices from TS durable market caches (`handcash.brc100.*Market`).
+    /// Hydrate non-BSV coin USD prices (and fallback BSV USD price) from TS durable market caches (`handcash.brc100.*Market`).
     pub fn hydrate_coin_prices_from_durable(&mut self, durable: &DurableStore) {
         self.coin_usd_prices.entry("arc-usd".into()).or_insert(1.0);
+        if !(self.usd_per_bsv.is_finite() && self.usd_per_bsv > 0.0) {
+            if let Some(raw) = durable.get(crate::coin_market::cache_key(MarketCoin::Bsv)) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(price) = v
+                        .get("priceUsd")
+                        .and_then(Value::as_f64)
+                        .filter(|x| x.is_finite() && *x > 0.0)
+                    {
+                        self.usd_per_bsv = price;
+                        self.per_bsv.entry("usd".into()).or_insert(price);
+                    }
+                }
+            }
+        }
         for (coin, key) in COIN_MARKET_CACHE_KEYS {
             if self.coin_usd_prices.contains_key(coin) {
                 continue;
@@ -440,6 +456,16 @@ pub struct FriendRecord {
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messagebox: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerBrc29Remittance {
+    pub recipient_identity_key: String,
+    pub derivation_prefix: String,
+    pub derivation_suffix: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messagebox: Option<String>,
 }
@@ -693,6 +719,17 @@ pub struct ActivityDisplayMeta {
     pub token_amount_display: Option<String>,
     pub note: Option<String>,
     pub failure_reason: Option<String>,
+    pub tx_status: Option<String>,
+    pub arc_status: Option<String>,
+    pub conflict_txid: Option<String>,
+    pub double_spent_outpoints: Vec<String>,
+    pub block_height: Option<u64>,
+    pub has_beef: bool,
+    pub outbox_status: Option<String>,
+    pub outbox_attempts: u32,
+    pub outbox_next_retry_at_ms: Option<i64>,
+    pub outbox_last_error: Option<String>,
+    pub outbox_last_tried_at_ms: Option<i64>,
     pub batch_count: u32,
     pub stack_images: Vec<String>,
     pub assets: Vec<ActivityAssetDetail>,
@@ -705,12 +742,14 @@ pub struct WalletSnapshot {
     pub items_total: u64,
     pub item_art: Arc<HashMap<String, String>>,
     pub item_meta: Arc<HashMap<String, ItemDisplayMeta>>,
+    pub bnt_assets: Arc<Vec<crate::bnt_native::SnapshotBntAsset>>,
     pub held_coins: HeldCoins,
     pub activity: Arc<Vec<ActivityRow>>,
     pub activity_meta: Arc<HashMap<String, ActivityDisplayMeta>>,
     pub activity_total: u64,
     pub activity_next_cursor: Option<(i64, String)>,
     pub own_profile: Option<AccountProfileView>,
+    pub vault_accounts: Arc<Vec<VaultAccountRow>>,
     pub bridge_online: bool,
     pub bridge_http_url: String,
     pub bridge_https_url: String,
@@ -734,9 +773,12 @@ impl PartialEq for WalletSnapshot {
             && (Arc::ptr_eq(&self.items, &other.items) || self.items == other.items)
             && (Arc::ptr_eq(&self.item_art, &other.item_art) || self.item_art == other.item_art)
             && (Arc::ptr_eq(&self.item_meta, &other.item_meta) || self.item_meta == other.item_meta)
+            && (Arc::ptr_eq(&self.bnt_assets, &other.bnt_assets) || self.bnt_assets == other.bnt_assets)
             && (Arc::ptr_eq(&self.activity, &other.activity) || self.activity == other.activity)
             && (Arc::ptr_eq(&self.activity_meta, &other.activity_meta)
                 || self.activity_meta == other.activity_meta)
+            && (Arc::ptr_eq(&self.vault_accounts, &other.vault_accounts)
+                || self.vault_accounts == other.vault_accounts)
     }
 }
 
@@ -1775,9 +1817,19 @@ pub struct AppServices {
     last_peer_identity_sync_ms: std::sync::atomic::AtomicI64,
     /// Guard ensuring at most one BRC-249 background holding service loop runs per unlock session.
     holding_service_running: std::sync::atomic::AtomicBool,
+    /// Guard & cooldown for lightweight background vault-account discovery probes.
+    vault_discovery_inflight: std::sync::atomic::AtomicBool,
+    last_vault_discovery_ms: std::sync::atomic::AtomicI64,
+    /// Shared CoinGecko 429 rate-limit backoff deadline (epoch ms).
+    market_rate_limited_until_ms: std::sync::atomic::AtomicI64,
+    /// Dedup guard for in-flight `/coins/markets` board fetches.
+    market_board_inflight: std::sync::atomic::AtomicBool,
+    /// Per-coin dedup guard for in-flight `/coins/{id}/market_chart` fetches.
+    market_chart_inflight: Mutex<HashSet<MarketCoin>>,
     patch_tx: watch::Sender<u64>,
     theme_tx: watch::Sender<ResolvedTheme>,
     fx_tx: watch::Sender<FxRates>,
+    market_tx: watch::Sender<crate::coin_market::MarketBoard>,
     health_tx: watch::Sender<crate::health::DependencyHealthSnapshot>,
 }
 
@@ -1842,6 +1894,8 @@ impl AppServices {
             .unwrap_or_default();
         initial_fx.hydrate_coin_prices_from_durable(&durable);
         let (fx_tx, _) = watch::channel(initial_fx);
+        let initial_market = crate::coin_market::MarketBoard::load_from_durable(&durable);
+        let (market_tx, _) = watch::channel(initial_market);
         let (health_tx, _) = watch::channel(crate::health::DependencyHealthSnapshot::default());
         {
             let tx = patch_tx.clone();
@@ -1874,9 +1928,15 @@ impl AppServices {
             dev_wallet_cache: Mutex::new(HashMap::new()),
             last_peer_identity_sync_ms: std::sync::atomic::AtomicI64::new(0),
             holding_service_running: std::sync::atomic::AtomicBool::new(false),
+            vault_discovery_inflight: std::sync::atomic::AtomicBool::new(false),
+            last_vault_discovery_ms: std::sync::atomic::AtomicI64::new(0),
+            market_rate_limited_until_ms: std::sync::atomic::AtomicI64::new(0),
+            market_board_inflight: std::sync::atomic::AtomicBool::new(false),
+            market_chart_inflight: Mutex::new(HashSet::new()),
             patch_tx,
             theme_tx,
             fx_tx,
+            market_tx,
             health_tx,
         });
         crate::brc100_native::install_direct_handler(&services);
@@ -1904,6 +1964,270 @@ impl AppServices {
         self.fx_tx.send_replace(fx);
     }
 
+    pub fn current_market_board(&self) -> crate::coin_market::MarketBoard {
+        self.market_tx.borrow().clone()
+    }
+
+    pub fn subscribe_market(&self) -> watch::Receiver<crate::coin_market::MarketBoard> {
+        self.market_tx.subscribe()
+    }
+
+    /// Reload cached coin market sparklines & % changes from durable storage.
+    pub fn reload_market_from_durable(&self) {
+        let board = crate::coin_market::MarketBoard::load_from_durable(&self.durable);
+        self.market_tx.send_replace(board);
+    }
+
+    fn is_market_rate_limited(&self) -> bool {
+        let until = self
+            .market_rate_limited_until_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        until > 0 && now_ms() < until
+    }
+
+    fn note_market_rate_limited(&self) {
+        self.market_rate_limited_until_ms.store(
+            now_ms().saturating_add(crate::coin_market::RATE_BACKOFF_MS),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Sync newly fetched coin USD spot prices into `FxRates` (rescaling fiat cross-rates
+    /// when BSV/USD changes) so the ticker, coin selector, and hero balance always agree.
+    fn merge_coin_prices_into_fx(&self, updates: &[(MarketCoin, f64)]) {
+        if updates.is_empty() {
+            return;
+        }
+        let prev = self.current_fx_rates();
+        let mut per_bsv = prev.per_bsv.clone();
+        let mut usd_per_bsv = prev.usd_per_bsv;
+        let mut coin_usd_prices = prev.coin_usd_prices.clone();
+        coin_usd_prices.entry("arc-usd".into()).or_insert(1.0);
+        let mut changed = false;
+        for &(coin, price) in updates {
+            if !price.is_finite() || price <= 0.0 {
+                continue;
+            }
+            if coin == MarketCoin::Bsv {
+                if (usd_per_bsv - price).abs() > f64::EPSILON {
+                    if prev.usd_per_bsv > 0.0 {
+                        for code in FiatCode::ALL {
+                            let k = code.as_str();
+                            if k == "usd" {
+                                continue;
+                            }
+                            if let Some(&old) = prev.per_bsv.get(k) {
+                                if old > 0.0 {
+                                    per_bsv.insert(k.to_string(), (old / prev.usd_per_bsv) * price);
+                                }
+                            }
+                        }
+                    }
+                    per_bsv.insert("usd".into(), price);
+                    usd_per_bsv = price;
+                    changed = true;
+                }
+            } else if coin != MarketCoin::ArcUsd {
+                let prev_px = coin_usd_prices.get(coin.as_str()).copied().unwrap_or(0.0);
+                if (prev_px - price).abs() > f64::EPSILON {
+                    coin_usd_prices.insert(coin.as_str().to_string(), price);
+                    changed = true;
+                }
+            }
+        }
+        if !changed || !(usd_per_bsv.is_finite() && usd_per_bsv > 0.0) {
+            return;
+        }
+        let next = FxRates {
+            per_bsv,
+            usd_per_bsv,
+            fetched_at_ms: now_ms(),
+            coin_usd_prices,
+        };
+        let _ = self
+            .durable
+            .set(BSV_USD_STORAGE_KEY, &next.to_json_string(), false);
+        self.fx_tx.send_replace(next);
+    }
+
+    /// Fetch every ticker coin's spot price, 24h/7d/30d % change, and 7-day hourly sparkline
+    /// in one CoinGecko `/api/v3/coins/markets` request (1:1 parity with `refreshMarketBoard`).
+    pub async fn refresh_market_board_async(self: Arc<Self>, force: bool) {
+        if self.is_network_disabled() || self.is_market_rate_limited() {
+            return;
+        }
+        let sol_lab = self.lab_enabled(LabFeature::Solana);
+        let coins = crate::solana::visible_market_coins(sol_lab);
+        let now = now_ms();
+        if !force && self.current_market_board().is_board_fresh(&coins, now) {
+            return;
+        }
+        if self
+            .market_board_inflight
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        struct ResetFlag<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for ResetFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _guard = ResetFlag(&self.market_board_inflight);
+
+        let ids: Vec<&'static str> = coins
+            .iter()
+            .copied()
+            .filter_map(crate::coin_market::gecko_id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let client = match reqwest::Client::builder()
+            .user_agent(format!("HandCash-Desktop/{APP_VERSION}"))
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+        {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let url = format!(
+            "https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&ids={}&price_change_percentage=24h,7d,30d&sparkline=true",
+            ids.join(",")
+        );
+        let Ok(resp) = client.get(&url).send().await else {
+            return;
+        };
+        if resp.status().as_u16() == 429 {
+            self.note_market_rate_limited();
+            return;
+        }
+        if !resp.status().is_success() {
+            return;
+        }
+        let Ok(Value::Array(rows)) = resp.json::<Value>().await else {
+            return;
+        };
+        let mut board = self.current_market_board();
+        let ts = now_ms();
+        let mut fx_updates: Vec<(MarketCoin, f64)> = Vec::new();
+        let mut updated_any = false;
+        for &coin in &coins {
+            if coin == MarketCoin::ArcUsd {
+                let peg = crate::coin_market::CoinMarketStats::arc_usd_peg(ts);
+                let _ = self.durable.set(
+                    crate::coin_market::cache_key(coin),
+                    &peg.to_json_string(),
+                    false,
+                );
+                board.coins.insert(coin, peg);
+                continue;
+            }
+            let Some(gid) = crate::coin_market::gecko_id(coin) else {
+                continue;
+            };
+            let Some(row) = rows
+                .iter()
+                .find(|r| r.get("id").and_then(Value::as_str) == Some(gid))
+            else {
+                continue;
+            };
+            let cached = board.get(coin);
+            if let Some(stats) = crate::coin_market::stats_from_board_row(coin, row, cached, ts) {
+                let _ = self.durable.set(
+                    crate::coin_market::cache_key(coin),
+                    &stats.to_json_string(),
+                    false,
+                );
+                fx_updates.push((coin, stats.price_usd));
+                board.coins.insert(coin, stats);
+                updated_any = true;
+            }
+        }
+        if updated_any {
+            self.market_tx.send_replace(board);
+            self.merge_coin_prices_into_fx(&fx_updates);
+        }
+    }
+
+    /// Fetch one coin's 30-day hourly price history from CoinGecko `/api/v3/coins/{id}/market_chart`
+    /// so 24h, 7D, and 1M sparklines & percentage changes are all backed by real timestamped series.
+    pub async fn refresh_coin_market_chart_async(self: Arc<Self>, coin: MarketCoin, force: bool) {
+        if self.is_network_disabled() {
+            return;
+        }
+        let Some(gid) = crate::coin_market::gecko_id(coin) else {
+            return;
+        };
+        if self.is_market_rate_limited() {
+            return;
+        }
+        let now = now_ms();
+        if !force && !self.current_market_board().needs_30d_chart(coin, now) {
+            return;
+        }
+        {
+            let Ok(mut set) = self.market_chart_inflight.lock() else {
+                return;
+            };
+            if !set.insert(coin) {
+                return;
+            }
+        }
+        struct ResetCoin<'a>(&'a Mutex<HashSet<MarketCoin>>, MarketCoin);
+        impl Drop for ResetCoin<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut set) = self.0.lock() {
+                    set.remove(&self.1);
+                }
+            }
+        }
+        let _guard = ResetCoin(&self.market_chart_inflight, coin);
+
+        let client = match reqwest::Client::builder()
+            .user_agent(format!("HandCash-Desktop/{APP_VERSION}"))
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+        {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let url = format!(
+            "https://api.coingecko.com/api/v3/coins/{gid}/market_chart?vs_currency=usd&days=30"
+        );
+        let Ok(resp) = client.get(&url).send().await else {
+            return;
+        };
+        if resp.status().as_u16() == 429 {
+            self.note_market_rate_limited();
+            return;
+        }
+        if !resp.status().is_success() {
+            return;
+        }
+        let Ok(payload) = resp.json::<Value>().await else {
+            return;
+        };
+        let mut board = self.current_market_board();
+        let cached = board.get(coin);
+        let spot_override = self.current_fx_rates().coin_price_usd(coin);
+        let ts = now_ms();
+        if let Some(stats) =
+            crate::coin_market::stats_from_market_chart(coin, &payload, cached, spot_override, ts)
+        {
+            let _ = self.durable.set(
+                crate::coin_market::cache_key(coin),
+                &stats.to_json_string(),
+                false,
+            );
+            let px = stats.price_usd;
+            board.coins.insert(coin, stats);
+            self.market_tx.send_replace(board);
+            self.merge_coin_prices_into_fx(&[(coin, px)]);
+        }
+    }
+
     pub fn dependency_health(&self) -> crate::health::DependencyHealthSnapshot {
         self.health_tx.borrow().clone()
     }
@@ -1918,6 +2242,15 @@ impl AppServices {
     pub async fn refresh_dependency_health_async(
         self: Arc<Self>,
     ) -> crate::health::DependencyHealthSnapshot {
+        if self.is_network_disabled() {
+            let snap = crate::health::DependencyHealthSnapshot {
+                at: now_ms(),
+                probes: Vec::new(),
+                summary: "Network access is disabled.".into(),
+            };
+            let _ = self.health_tx.send(snap.clone());
+            return snap;
+        }
         let probes = crate::health::run_probes().await;
         let summary = crate::health::summarize(&probes);
         self.host_log.append("info", "dependency-health", &summary);
@@ -1939,6 +2272,9 @@ impl AppServices {
 
     /// Fetch live BSV/fiat exchange rates for all 25 supported currencies and persist to durable store.
     pub async fn refresh_fx_rates_async(self: Arc<Self>) {
+        if self.is_network_disabled() {
+            return;
+        }
         let client = match reqwest::Client::builder()
             .user_agent(format!("HandCash-Desktop/{APP_VERSION}"))
             .timeout(std::time::Duration::from_secs(8))
@@ -1966,7 +2302,9 @@ impl AppServices {
             "https://api.coingecko.com/api/v3/simple/price?ids={cg_ids}&vs_currencies={vs}"
         );
         if let Ok(resp) = client.get(&cg_url).send().await {
-            if resp.status().is_success() {
+            if resp.status().as_u16() == 429 {
+                self.note_market_rate_limited();
+            } else if resp.status().is_success() {
                 if let Ok(v) = resp.json::<Value>().await {
                     if let Some(obj) = v.get("bitcoin-cash-sv").and_then(Value::as_object) {
                         for (k, val) in obj {
@@ -1997,6 +2335,7 @@ impl AppServices {
                 }
             }
         }
+        let mut fell_back_to_woc = false;
         // Fallback to WhatsOnChain USD rate if CoinGecko was rate-limited or unreachable.
         if !per_bsv.contains_key("usd") {
             if let Ok(resp) = client
@@ -2015,6 +2354,7 @@ impl AppServices {
                             .filter(|x| x.is_finite() && *x > 0.0);
                         if let Some(usd) = rate {
                             per_bsv.insert("usd".into(), usd);
+                            fell_back_to_woc = true;
                         }
                     }
                 }
@@ -2062,6 +2402,21 @@ impl AppServices {
             .durable
             .set(BSV_USD_STORAGE_KEY, &next.to_json_string(), false);
         self.fx_tx.send_replace(next);
+        if fell_back_to_woc {
+            let mut board = self.current_market_board();
+            let fallback = crate::coin_market::apply_bsv_spot_fallback(
+                board.get(MarketCoin::Bsv),
+                usd,
+                now_ms(),
+            );
+            let _ = self.durable.set(
+                crate::coin_market::cache_key(MarketCoin::Bsv),
+                &fallback.to_json_string(),
+                false,
+            );
+            board.coins.insert(MarketCoin::Bsv, fallback);
+            self.market_tx.send_replace(board);
+        }
     }
 
     pub fn load_identity_details(&self, profile: &SessionSummary) -> IdentityDetails {
@@ -2469,6 +2824,79 @@ impl AppServices {
         }
     }
 
+    /// Read persisted BRC-73/116 monthly spendingAuthorization grant for an origin.
+    pub fn get_spending_authorization_grant(&self, origin: &str) -> Option<(u64, String, i64)> {
+        let key = if let Some(s) = self.current_session_summary() {
+            format!("handcash.spendingAuthorization.v1:wallet:{}:{}:{}", s.chain, s.account_index, s.identity_key.trim().to_ascii_lowercase())
+        } else {
+            return None;
+        };
+        let raw = self.durable.get(&key)?;
+        let map: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let norm = crate::brc100_native::normalize_origin_host(origin);
+        let entry = map.get(&norm)?;
+        let amount = entry.get("amountSats").and_then(|v| v.as_u64()).filter(|&n| n > 0)?;
+        let desc = entry.get("description").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let granted_at = entry.get("grantedAt").and_then(|v| v.as_i64()).unwrap_or(0);
+        Some((amount, desc, granted_at))
+    }
+
+    /// Persist a BRC-73/116 monthly spendingAuthorization grant for an origin.
+    pub fn set_spending_authorization_grant(&self, origin: &str, amount_sats: u64, description: &str) {
+        let Some(s) = self.current_session_summary() else { return; };
+        if amount_sats == 0 { return; }
+        let key = format!("handcash.spendingAuthorization.v1:wallet:{}:{}:{}", s.chain, s.account_index, s.identity_key.trim().to_ascii_lowercase());
+        let mut map: serde_json::Map<String, serde_json::Value> = self
+            .durable
+            .get(&key)
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let norm = crate::brc100_native::normalize_origin_host(origin);
+        map.insert(norm, serde_json::json!({
+            "amountSats": amount_sats,
+            "description": description.trim(),
+            "grantedAt": now_ms(),
+        }));
+        if let Ok(json) = serde_json::to_string(&map) {
+            let _ = self.durable.set(&key, &json, false);
+        }
+    }
+
+    /// Sum satoshis spent by an origin in recorded app activity since `since_ms` (used for 24h UI & Auto-pay/BRC-73 caps).
+    pub fn get_origin_spent_sats_since(&self, origin: &str, since_ms: i64) -> u64 {
+        let norm = crate::brc100_native::normalize_origin_host(origin);
+        if norm.is_empty() {
+            return 0;
+        }
+        let Some(summary) = self.current_session_summary() else {
+            return 0;
+        };
+        let rows = self.read_app_activity_rows(&summary);
+        let mut total: u64 = 0;
+        for row in rows {
+            let at = row.get("at").and_then(|v| v.as_i64()).unwrap_or(0);
+            if at < since_ms {
+                continue;
+            }
+            let row_origin = row.get("origin").and_then(|v| v.as_str()).unwrap_or_default();
+            if crate::brc100_native::normalize_origin_host(row_origin) != norm {
+                continue;
+            }
+            let kind = row.get("kind").and_then(|v| v.as_str()).unwrap_or_default();
+            if kind == "spent" || kind == "send" {
+                let sats = row.get("sats").and_then(|v| v.as_i64()).unwrap_or(0).unsigned_abs();
+                total = total.saturating_add(sats);
+            }
+        }
+        total
+    }
+
+    /// Signal the UI that a local BRC-100 app requested access while the wallet is locked.
+    pub fn request_unlock_for_bridge(&self) {
+        let _ = self.durable.set("handcash.bridge.unlockRequestedAt", &now_ms().to_string(), false);
+        self.notify_snapshot_changed();
+    }
+
     fn auto_pay_storage_key(&self) -> String {
         if let Some(s) = self.current_session_summary() {
             format!("{AUTO_PAY_STORAGE_KEY}:{}:{}", s.chain, s.identity_key)
@@ -2543,8 +2971,8 @@ impl AppServices {
         let entries: Arc<Vec<(String, ConnectedAppRecord)>> = Arc::new(
             list.into_iter()
                 .map(|a| {
-                    let host = crate::brc100_native::normalize_origin_host(&a.origin);
-                    (host, a)
+                    let key = crate::brc100_native::canonical_origin_grant_key(&a.origin);
+                    (key, a)
                 })
                 .collect(),
         );
@@ -2560,14 +2988,15 @@ impl AppServices {
         }
     }
 
-    /// Fast hot-path lookup of a non-expired connected BRC-100 app by normalized host.
-    pub fn find_connected_app_by_host(&self, origin_host: &str) -> Option<ConnectedAppRecord> {
+    /// Fast hot-path lookup of a non-expired connected BRC-100 app by canonical grant key (scheme + host + caller namespace).
+    pub fn find_connected_app_by_host(&self, origin: &str) -> Option<ConnectedAppRecord> {
+        let target = crate::brc100_native::canonical_origin_grant_key(origin);
         let entries = self.cached_connected_apps();
         let now = now_ms();
         entries
             .iter()
-            .find(|(host, app)| {
-                host == origin_host && app.expires_at.map(|exp| exp > now).unwrap_or(true)
+            .find(|(key, app)| {
+                key == &target && app.expires_at.map(|exp| exp > now).unwrap_or(true)
             })
             .map(|(_, app)| app.clone())
     }
@@ -2586,8 +3015,8 @@ impl AppServices {
     pub fn save_connected_app(&self, record: ConnectedAppRecord) -> Result<(), String> {
         let scoped = self.connected_apps_storage_key();
         let mut list = self.list_connected_apps();
-        let norm = crate::brc100_native::normalize_origin_host(&record.origin);
-        list.retain(|a| crate::brc100_native::normalize_origin_host(&a.origin) != norm);
+        let norm = crate::brc100_native::canonical_origin_grant_key(&record.origin);
+        list.retain(|a| crate::brc100_native::canonical_origin_grant_key(&a.origin) != norm);
         list.insert(0, record);
         let json = serde_json::to_string(&list).map_err(|e| e.to_string())?;
         if !self.durable.set(&scoped, &json, false) {
@@ -2601,10 +3030,10 @@ impl AppServices {
     pub fn set_connected_app_accept_incoming(&self, origin: &str, enabled: bool) -> Result<(), String> {
         let scoped = self.connected_apps_storage_key();
         let mut list = self.list_connected_apps();
-        let norm = crate::brc100_native::normalize_origin_host(origin);
+        let norm = crate::brc100_native::canonical_origin_grant_key(origin);
         let mut updated = false;
         for app in list.iter_mut() {
-            if crate::brc100_native::normalize_origin_host(&app.origin) == norm {
+            if crate::brc100_native::canonical_origin_grant_key(&app.origin) == norm {
                 app.accept_incoming_funds = Some(enabled);
                 updated = true;
             }
@@ -2624,9 +3053,9 @@ impl AppServices {
     pub fn revoke_connected_app(&self, origin: &str) -> Result<(), String> {
         let scoped = self.connected_apps_storage_key();
         let mut list = self.list_connected_apps();
-        let norm = crate::brc100_native::normalize_origin_host(origin);
+        let norm = crate::brc100_native::canonical_origin_grant_key(origin);
         let before = list.len();
-        list.retain(|a| crate::brc100_native::normalize_origin_host(&a.origin) != norm);
+        list.retain(|a| crate::brc100_native::canonical_origin_grant_key(&a.origin) != norm);
         crate::brc100_native::revoke_session_grant(origin);
         if list.len() == before {
             return Err("App not found.".into());
@@ -2837,6 +3266,10 @@ impl AppServices {
         active.deriver = deriver;
         active.summary = summary.clone();
         drop(guard);
+        self.brc100.set_account_context(Some(format!(
+            "{}:{}:{}",
+            summary.account_id, summary.account_index, summary.generation
+        )));
         if let Ok(mut asked) = self.meta_backfill_asked.lock() {
             asked.clear();
         }
@@ -3000,11 +3433,57 @@ impl AppServices {
         let _ = self.patch_tx.send(next);
     }
 
+    /// Unified network opt-out kill-switch (1:1 with `src/wallet/networkPrefs.ts`).
+    pub fn is_network_disabled(&self) -> bool {
+        self.durable
+            .get(NETWORK_DISABLED_STORAGE_KEY)
+            .as_deref()
+            == Some("true")
+    }
+
+    pub fn set_network_disabled(&self, disabled: bool) {
+        if disabled {
+            let _ = self.durable.set(NETWORK_DISABLED_STORAGE_KEY, "true", false);
+        } else {
+            let _ = self.durable.remove(NETWORK_DISABLED_STORAGE_KEY);
+        }
+    }
+
+    /// Onboarding cloud migration checkpoint (1:1 with `src/wallet/cloudMigrationIntent.ts`).
+    pub fn arm_cloud_migration_intent(&self) -> bool {
+        self.durable.set(CLOUD_MIGRATION_INTENT_KEY, "pending", false)
+    }
+
+    pub fn peek_cloud_migration_intent(&self) -> bool {
+        self.durable
+            .get(CLOUD_MIGRATION_INTENT_KEY)
+            .as_deref()
+            == Some("pending")
+    }
+
+    pub fn consume_cloud_migration_intent(&self) -> bool {
+        if !self.peek_cloud_migration_intent() {
+            return false;
+        }
+        let _ = self.durable.remove(CLOUD_MIGRATION_INTENT_KEY);
+        true
+    }
+
+    pub fn cancel_cloud_migration_intent(&self) {
+        let _ = self.durable.remove(CLOUD_MIGRATION_INTENT_KEY);
+    }
+
     /// Trigger a non-blocking background sync of missing identity profiles and BAP packages
     /// from connected same-identity peer devices.
     pub fn spawn_sync_identities_from_peers(self: &Arc<Self>) {
+        if self.is_network_disabled() {
+            return;
+        }
         let svc = Arc::clone(self);
         self.engine.runtime_handle().spawn(async move {
+            if svc.is_network_disabled() {
+                return;
+            }
             let _ = crate::device_peer::sync_identities_from_connected_peers(&svc).await;
         });
     }
@@ -3014,6 +3493,9 @@ impl AppServices {
     /// held account so incoming `release-request`s from other devices are accepted and released
     /// automatically. Stops cleanly when the vault locks.
     pub fn spawn_holding_service(self: &Arc<Self>) {
+        if self.is_network_disabled() {
+            return;
+        }
         if self
             .holding_service_running
             .compare_exchange(
@@ -3028,18 +3510,36 @@ impl AppServices {
         }
         let svc = Arc::clone(self);
         self.engine.runtime_handle().spawn(async move {
-            crate::native_services::reconcile_vault_holdings(&svc).await;
+            if !svc.is_network_disabled() {
+                crate::native_services::reconcile_vault_holdings(&svc).await;
+            }
             let mut tick: u64 = 0;
             while svc
                 .holding_service_running
                 .load(std::sync::atomic::Ordering::SeqCst)
                 && svc.current_session_summary().is_some()
             {
-                crate::native_services::serve_holding_channels_once(&svc).await;
-                tick = tick.wrapping_add(1);
-                // Re-check holder.json roughly every 5 minutes (60 * 5 s = HOLDING_WATCH_MS).
-                if tick % 60 == 0 {
-                    crate::native_services::reconcile_vault_holdings(&svc).await;
+                if !svc.is_network_disabled() {
+                    crate::native_services::serve_holding_channels_once(&svc).await;
+                    // Poll incoming BRC-29 payment notices, BNT transfers, swap-settle HTLC box, and Exolix swap status.
+                    if tick % 3 == 0 {
+                        let _ = crate::messagebox::flush_pending_brc29_payment_notices(&svc).await;
+                        let _ = crate::messagebox::poll_active_account_brc29_inbox(&svc).await;
+                        let _ = crate::messagebox::poll_active_account_bnt_inbox(&svc).await;
+                        let _ = crate::p2p_chat_calls::poll_chat_inbox_once(&svc).await;
+                        let _ = crate::p2p_chat_calls::poll_call_signals_once(&svc).await;
+                        let _ = crate::swap_service::refresh_exolix_swap_records(&svc).await;
+                        crate::swap_settle::serve_swap_settle(&svc, false).await;
+                    }
+                    // Refresh live non-BSV UTXO/Arc USDC balances and BRC-213 §7 coin-payment inbox every ~60 s.
+                    if tick % 12 == 0 {
+                        crate::coin_wallet::refresh_all_coin_wallets(&svc).await;
+                    }
+                    tick = tick.wrapping_add(1);
+                    // Re-check holder.json roughly every 5 minutes (60 * 5 s = HOLDING_WATCH_MS).
+                    if tick % 60 == 0 {
+                        crate::native_services::reconcile_vault_holdings(&svc).await;
+                    }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(
                     crate::native_services::HOLDING_SERVE_MS,
@@ -3047,6 +3547,42 @@ impl AppServices {
                 .await;
             }
             svc.holding_service_running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
+    /// Trigger a rate-limited, deduped background probe for additional BRC-208 vault
+    /// accounts created on other devices (`max_index + 1, ...`). Updates durable
+    /// `vault-accounts.v1` and notifies `WalletSnapshot` immediately if any are found.
+    pub fn spawn_discover_new_vault_accounts(self: &Arc<Self>) {
+        if self.is_network_disabled() || self.current_session_summary().is_none() {
+            return;
+        }
+        let now = now_ms();
+        let last = self
+            .last_vault_discovery_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if now - last < 5_000 {
+            return;
+        }
+        if self
+            .vault_discovery_inflight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return;
+        }
+        self.last_vault_discovery_ms
+            .store(now, std::sync::atomic::Ordering::Relaxed);
+        let svc = Arc::clone(self);
+        self.engine.runtime_handle().spawn(async move {
+            let _ = crate::native_services::discover_vault_accounts(&svc, true).await;
+            svc.vault_discovery_inflight
                 .store(false, std::sync::atomic::Ordering::SeqCst);
         });
     }
@@ -3059,7 +3595,7 @@ impl AppServices {
         chain: &str,
         snap: &WalletSnapshot,
     ) {
-        if snap.items.is_empty() {
+        if snap.items.is_empty() || self.is_network_disabled() {
             return;
         }
         let now = now_ms();
@@ -3292,6 +3828,9 @@ impl AppServices {
         }
         match mode {
             "none" => {
+                if !self.os_key_storage_available() {
+                    return Err("No-password unlock requires OS credential storage, which is unavailable on this device.".into());
+                }
                 if !self.set_open_unlock_secret(wrap_password) {
                     return Err("Failed to save the device unlock secret.".into());
                 }
@@ -3584,6 +4123,11 @@ impl AppServices {
             deriver,
             summary: summary.clone(),
         });
+        drop(guard);
+        self.brc100.set_account_context(Some(format!(
+            "{}:{}:{}",
+            summary.account_id, summary.account_index, summary.generation
+        )));
         self.host_log.append(
             "info",
             "native-app",
@@ -3650,8 +4194,8 @@ impl AppServices {
         self.activate_unlocked(unlocked)
     }
 
-    /// Mirrors `src/components/AuthScreen.tsx` create flow: generates a wrap secret,
-    /// sets device lock mode to `none` until `OnboardProtectPanel` completes.
+    /// Mirrors `src/components/AuthScreen.tsx` create flow: generates an in-memory wrap secret
+    /// only; never persists passwordless auto-unlock until `apply_onboard_lock` runs on Protect.
     pub fn create_vault_onboard(
         &self,
         handle: &str,
@@ -3660,12 +4204,10 @@ impl AppServices {
         let wrap = generate_wrap_secret();
         let wrap_str = wrap.as_str().to_string();
         let (sum, phrase) = self.create_vault(handle, &wrap_str, chain)?;
-        self.set_open_unlock_secret(&wrap_str);
-        self.set_device_lock_mode("none");
         Ok((sum, phrase, wrap_str))
     }
 
-    /// Mirrors `src/components/AuthScreen.tsx` phrase restore flow with wrap secret.
+    /// Mirrors `src/components/AuthScreen.tsx` phrase restore flow with in-memory wrap secret.
     pub fn restore_vault_onboard(
         &self,
         handle: &str,
@@ -3677,13 +4219,11 @@ impl AppServices {
         let wrap = generate_wrap_secret();
         let wrap_str = wrap.as_str().to_string();
         let sum = self.restore_vault(handle, mnemonic, passphrase, &wrap_str, chain, scheme)?;
-        self.set_open_unlock_secret(&wrap_str);
-        self.set_device_lock_mode("none");
         let _ = self.mark_keys_backup_confirmed("phrase");
         Ok((sum, wrap_str))
     }
 
-    /// Mirrors `src/components/AuthScreen.tsx` emergency root key restore flow with wrap secret.
+    /// Mirrors `src/components/AuthScreen.tsx` emergency root key restore flow with in-memory wrap secret.
     pub fn restore_vault_root_key_onboard(
         &self,
         handle: &str,
@@ -3699,8 +4239,6 @@ impl AppServices {
             return Err("Failed to save restored vault to durable store.".into());
         }
         let sum = self.activate_unlocked(unlocked)?;
-        self.set_open_unlock_secret(&wrap_str);
-        self.set_device_lock_mode("none");
         let _ = self.mark_keys_backup_confirmed("key");
         Ok((sum, wrap_str))
     }
@@ -3827,8 +4365,6 @@ impl AppServices {
                 }
             }
         }
-        self.set_open_unlock_secret(&wrap_str);
-        self.set_device_lock_mode("none");
         let _ = self.mark_keys_backup_confirmed("approved-device");
         Ok((sum, wrap_str))
     }
@@ -3907,6 +4443,7 @@ impl AppServices {
         if let Ok(mut guard) = self.session.lock() {
             *guard = None;
         }
+        self.brc100.set_account_context(None);
         self.engine.lock();
         if let Ok(mut viewed) = self.viewed_cloud_snapshots.lock() {
             viewed.clear();
@@ -3968,6 +4505,7 @@ impl AppServices {
         let Some(summary) = self.current_session_summary() else {
             return snap;
         };
+        snap.vault_accounts = Arc::new(self.list_vault_accounts());
 
         // 1. Prefer the live pure-Rust AccountStore (`engine-accounts/`) whenever it has any
         //    persisted wallet state (including spent UTXOs or transactions), so spends, BRC-39
@@ -4096,9 +4634,13 @@ impl AppServices {
             );
         }
 
-        fill_item_art_remote_with_meta(&summary.chain, &snap.items, &snap.item_meta, Arc::make_mut(&mut snap.item_art));
+        if !self.is_network_disabled() {
+            fill_item_art_remote_with_meta(&summary.chain, &snap.items, &snap.item_meta, Arc::make_mut(&mut snap.item_art));
+        }
 
-        // 2d. Other-coin balances (read-only) from the shared TS coin-wallet records.
+        // 2d. BNT/IPT token & item holdings (native ledger + AccountStore + legacy ToolboxDb)
+        //     and other-coin balances (read-only) from the shared TS coin-wallet records.
+        snap.bnt_assets = Arc::new(crate::bnt_native::read_bnt_assets_for_snapshot(self, &summary));
         snap.held_coins = self.read_held_coins(&summary);
 
         // 3. Proven collectables already applied in step 2b before art lookup.
@@ -4123,6 +4665,11 @@ impl AppServices {
                 &snap.items,
                 &snap.item_meta,
                 &snap.item_art,
+            );
+            self.enrich_activity_from_tx_lifecycle(
+                &summary,
+                Arc::make_mut(&mut snap.activity).as_mut_slice(),
+                Arc::make_mut(&mut snap.activity_meta),
             );
         }
         snap.activity_total = snap.activity_total.max(snap.activity.len() as u64);
@@ -4554,7 +5101,9 @@ impl AppServices {
                 Arc::make_mut(&mut snap.item_art),
             );
         }
-        fill_item_art_remote_with_meta(&summary.chain, &snap.items, &snap.item_meta, Arc::make_mut(&mut snap.item_art));
+        if !self.is_network_disabled() {
+            fill_item_art_remote_with_meta(&summary.chain, &snap.items, &snap.item_meta, Arc::make_mut(&mut snap.item_art));
+        }
 
         snap.held_coins = self.read_held_coins(summary);
         snap.own_profile =
@@ -4606,7 +5155,7 @@ impl AppServices {
     /// Prefetch missing collectable artwork in bounded parallel batches, storing results in
     /// session memory and persisting bounded entries to the shared `handcash.itemArt.v1` cache.
     pub fn prefetch_missing_item_art(self: &Arc<Self>, chain: &str, snap: &WalletSnapshot) {
-        if snap.items.is_empty() {
+        if snap.items.is_empty() || self.is_network_disabled() {
             return;
         }
         let svc = Arc::clone(self);
@@ -4973,7 +5522,7 @@ impl AppServices {
         chain: &str,
         snap: &WalletSnapshot,
     ) {
-        if snap.items.is_empty() {
+        if snap.items.is_empty() || self.is_network_disabled() {
             return;
         }
         let svc = Arc::clone(self);
@@ -5271,10 +5820,13 @@ impl AppServices {
         let art_cache = art_cache_val.as_ref().and_then(Value::as_object);
         let mem_art_guard = self.item_art_mem.lock().ok();
 
-        let mut by_txid: HashMap<String, usize> = HashMap::new();
+        let mut by_txid_dir: HashMap<(String, String), usize> = HashMap::new();
+        let mut by_txid_any: HashMap<String, usize> = HashMap::new();
         for (idx, r) in rows.iter().enumerate() {
             if let Some(ref tx) = r.txid {
-                by_txid.insert(tx.to_ascii_lowercase(), idx);
+                let tx_low = tx.to_ascii_lowercase();
+                by_txid_dir.insert((tx_low.clone(), r.direction.clone()), idx);
+                by_txid_any.entry(tx_low).or_insert(idx);
             }
         }
         let mut proven_outpoints: HashSet<String> = HashSet::new();
@@ -5584,6 +6136,7 @@ impl AppServices {
                 batch_count: if is_item && !is_token { 1 } else { 0 },
                 stack_images: Vec::new(),
                 assets: asset_detail.into_iter().collect(),
+                ..Default::default()
             };
 
             // Fold batch collectable rows sharing the same txid + direction into one record
@@ -5623,7 +6176,9 @@ impl AppServices {
                         continue;
                     }
                     if let Some(ref tx) = txid {
-                        if let Some(&existing_idx) = by_txid.get(&tx.to_ascii_lowercase()) {
+                        if let Some(&existing_idx) =
+                            by_txid_dir.get(&(tx.to_ascii_lowercase(), direction.clone()))
+                        {
                             batch_by_key.insert(bkey, existing_idx);
                         }
                     }
@@ -5631,7 +6186,33 @@ impl AppServices {
             }
 
             if let Some(ref tx) = txid {
-                if let Some(&existing_idx) = by_txid.get(&tx.to_ascii_lowercase()) {
+                let tx_low = tx.to_ascii_lowercase();
+                let matched_idx = by_txid_dir
+                    .get(&(tx_low.clone(), direction.clone()))
+                    .copied()
+                    .or_else(|| {
+                        let idx = *by_txid_any.get(&tx_low)?;
+                        let existing_kind = rows[idx].kind.to_ascii_lowercase();
+                        let incoming_method = method
+                            .as_deref()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        let is_market = incoming_method.starts_with("market-")
+                            || existing_kind.starts_with("market-");
+                        let is_self_deal = (incoming_method.starts_with("market-purchase")
+                            && existing_kind.starts_with("market-sale"))
+                            || (incoming_method.starts_with("market-sale")
+                                && existing_kind.starts_with("market-purchase"));
+                        let is_action_mint_or_token = direction == "in"
+                            && (is_item || is_token)
+                            && matches!(existing_kind.as_str(), "action" | "tx" | "payment" | "");
+                        if (is_market && !is_self_deal) || is_action_mint_or_token {
+                            Some(idx)
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(existing_idx) = matched_idx {
                     let row = &mut rows[existing_idx];
                     if !title.is_empty() && (!is_generic_activity_title(&title) || is_generic_activity_title(&row.title)) {
                         row.title = title;
@@ -5740,9 +6321,11 @@ impl AppServices {
             if !id.is_empty() {
                 let new_idx = rows.len();
                 if let Some(ref tx) = txid {
-                    by_txid.insert(tx.to_ascii_lowercase(), new_idx);
+                    let tx_low = tx.to_ascii_lowercase();
+                    by_txid_dir.insert((tx_low.clone(), direction.clone()), new_idx);
+                    by_txid_any.entry(tx_low.clone()).or_insert(new_idx);
                     if is_item && !is_token {
-                        batch_by_key.insert(format!("{}:{}", tx.to_ascii_lowercase(), direction), new_idx);
+                        batch_by_key.insert(format!("{tx_low}:{direction}"), new_idx);
                     }
                 } else if is_item && !is_token {
                     if let Some(g) = entry
@@ -5774,6 +6357,155 @@ impl AppServices {
     }
 
     /// Enrich Activity rows (including older history items from `activity_view`) with
+    /// Batch-enrich loaded activity rows with durable transaction lifecycle and broadcast
+    /// outbox retry diagnostics from SQLite (`transactions` + `outbox`).
+    fn enrich_activity_from_tx_lifecycle(
+        &self,
+        summary: &SessionSummary,
+        rows: &mut [ActivityRow],
+        activity_meta: &mut HashMap<String, ActivityDisplayMeta>,
+    ) {
+        let txids: Vec<String> = rows
+            .iter()
+            .filter_map(|r| r.txid.as_deref())
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if txids.is_empty() {
+            return;
+        }
+        let Ok(lifecycle_map) = self.engine.block_on(self.engine.read_tx_lifecycle_map(
+            &summary.account_id,
+            summary.generation,
+            txids,
+        )) else {
+            return;
+        };
+        if lifecycle_map.is_empty() {
+            return;
+        }
+        for row in rows.iter_mut() {
+            let Some(ref tx_raw) = row.txid else {
+                continue;
+            };
+            let tx_low = tx_raw.trim().to_ascii_lowercase();
+            let Some(lc) = lifecycle_map.get(&tx_low) else {
+                continue;
+            };
+            let meta = activity_meta.entry(row.activity_id.clone()).or_default();
+            meta.tx_status = Some(lc.status.clone());
+            meta.arc_status = lc.arc_status.clone();
+            meta.conflict_txid = lc.conflict_txid.clone();
+            meta.double_spent_outpoints = lc.double_spent_outpoints.clone();
+            meta.block_height = lc.block_height;
+            meta.has_beef = lc.has_beef;
+            meta.outbox_status = lc.outbox_status.clone();
+            meta.outbox_attempts = lc.outbox_attempts;
+            meta.outbox_next_retry_at_ms = lc.outbox_next_retry_at_ms;
+            meta.outbox_last_error = lc.outbox_last_error.clone();
+            meta.outbox_last_tried_at_ms = lc.outbox_last_tried_at_ms;
+            if meta.failure_reason.is_none() {
+                meta.failure_reason = lc.failure_reason.clone();
+            }
+            let lc_low = lc.status.to_ascii_lowercase();
+            let row_low = row.status.to_ascii_lowercase();
+            let authoritative = matches!(
+                lc_low.as_str(),
+                "reorg_orphaned"
+                    | "invalidated"
+                    | "proven_rejected"
+                    | "abandoned"
+                    | "mined"
+                    | "seen"
+                    | "queued"
+                    | "accepted"
+            );
+            if authoritative && (row_low != "mined" || lc_low == "reorg_orphaned") {
+                row.status = lc.status.clone();
+            }
+        }
+    }
+
+    /// Re-submit an existing signed transaction's BEEF through the broadcaster without
+    /// creating a new spend. Refuses mined, invalidated, or missing-BEEF transactions.
+    /// When the transaction carries a peer BRC-29 payment notice, re-delivers it on
+    /// Accepted/Queued or voids it on permanent rejection.
+    pub fn rebroadcast_tx_now(&self, txid: &str) -> Result<handcash_engine::RebroadcastResult, String> {
+        let (summary, root) = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard
+                .as_ref()
+                .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+            (active.summary.clone(), active.deriver.root_key().clone())
+        };
+        let res = self
+            .engine
+            .block_on(self.engine.rebroadcast_tx_now(
+                &summary.account_id,
+                summary.generation,
+                txid,
+            ))
+            .map_err(|e| e.to_string())?;
+        match &res {
+            handcash_engine::RebroadcastResult::Accepted { .. }
+            | handcash_engine::RebroadcastResult::Queued { .. } => {
+                if let Some(notice) = crate::messagebox::load_brc29_payment_notice(
+                    self,
+                    &summary.chain,
+                    &summary.identity_key,
+                    txid,
+                ) {
+                    if notice.status != "void" {
+                        let beef = self
+                            .engine
+                            .get_tx_source_bytes(&summary.account_id, summary.generation, txid)
+                            .ok()
+                            .flatten()
+                            .filter(|(k, _)| k == "beef")
+                            .map(|(_, b)| b);
+                        let _ = self.engine.block_on(
+                            crate::messagebox::deliver_brc29_payment_notice(
+                                self,
+                                &root,
+                                &summary.chain,
+                                &summary.identity_key,
+                                &notice,
+                                beef.as_deref(),
+                            ),
+                        );
+                    }
+                }
+            }
+            handcash_engine::RebroadcastResult::Rejected { .. } => {
+                crate::messagebox::mark_brc29_payment_notice_status(
+                    self,
+                    &summary.chain,
+                    &summary.identity_key,
+                    txid,
+                    "void",
+                );
+            }
+            handcash_engine::RebroadcastResult::Unavailable { .. } => {}
+        }
+        Ok(res)
+    }
+
+    /// Remove a single clearable failed/invalidated/abandoned activity row.
+    pub fn delete_clearable_activity_row(&self, activity_id: &str) -> Result<bool, String> {
+        let (account_id, generation) = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard
+                .as_ref()
+                .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+            (active.summary.account_id.clone(), active.summary.generation)
+        };
+        self.engine
+            .block_on(self.engine.delete_clearable_activity_row(&account_id, generation, activity_id))
+            .map_err(|e| e.to_string())
+    }
+
     /// `1sat` NFT and `bsv21`/`bnt` token metadata, images, batch counts, and asset
     /// breakdowns from SQLite `utxos`/`items` and local inscription/art caches.
     fn enrich_activity_from_ledger_assets(
@@ -6403,10 +7135,11 @@ impl AppServices {
         }
         self.notify_snapshot_changed();
         Ok(format!(
-            "Sync complete: tip={}, proofs_settled={}, spent_reconciled={spent_reconciled}, brc150_proven={proven}",
+            "Sync complete: tip={}, proofs_settled={}, ingested={}, spent_reconciled={spent_reconciled}, brc150_proven={proven}",
             tip.map(|h| h.to_string())
                 .unwrap_or_else(|| "offline".into()),
-            lane2.proofs_settled
+            lane2.proofs_settled,
+            lane2.address_utxos_ingested
         ))
     }
 
@@ -6421,13 +7154,15 @@ impl AppServices {
     }
 
     /// Derive the active account's native deposit address for any supported coin
-    /// (`1…` BSV, `ltc1q…` LTC, `bitcoincash:q…` BCH, `bc1q…` BTC, `D…` DOGE, `0x…` Arc USDC).
+    /// (rotating non-identity BSV `1…`, `ltc1q…` LTC, `bitcoincash:q…` BCH, `bc1q…` BTC, `D…` DOGE, `0x…` Arc USDC).
     pub fn derive_account_coin_address(&self, coin: MarketCoin) -> Result<String, String> {
         let summary = self
             .current_session_summary()
             .ok_or_else(|| "Unlock the wallet to derive coin addresses.".to_string())?;
         if coin == MarketCoin::Bsv {
-            return Ok(summary.address);
+            return crate::coin_wallet::current_bsv_receive_address(self)
+                .map(|(addr, _)| addr)
+                .or(Ok(summary.address));
         }
         let root = self
             .active_root_secret()
@@ -6504,24 +7239,39 @@ impl AppServices {
         Ok((total, fee))
     }
 
-    /// Execute a multi-coin send.
+    /// Execute a real multi-coin send (BSV, LTC, BCH, BTC, DOGE, or Arc USDC).
     pub fn execute_coin_send(
         &self,
         coin: MarketCoin,
         recipient: &str,
         units: u64,
     ) -> Result<String, String> {
-        let (total, fee) = self.preview_coin_send(coin, recipient, units)?;
-        let normalized = crate::multicoin::validate_coin_address(coin, recipient)?;
-        let amt_str = crate::multicoin::format_coin_units(coin, units as u128);
+        if coin == MarketCoin::Bsv {
+            return self.engine.block_on(self.send_bsv_async(recipient, units, "Send BSV"));
+        }
+        let _ = self.preview_coin_send(coin, recipient, units)?;
+        if coin == MarketCoin::ArcUsd {
+            let res = self.engine.runtime_handle().block_on(
+                crate::arc_usd::send_arc_usd_async(self, recipient, units as u128, None, None),
+            )?;
+            return Ok(format!(
+                "Sent {} USDC to {} · tx {}",
+                crate::multicoin::format_coin_units(coin, units as u128),
+                recipient.trim(),
+                res.txid
+            ));
+        }
+        let res = self.engine.runtime_handle().block_on(
+            crate::coin_wallet::send_coin_payment_async(
+                self, coin, recipient, units, None, None, None, None,
+            ),
+        )?;
         Ok(format!(
-            "Prepared {} send of {} {} (+{} fee, total {}) to {}",
-            coin.name(),
-            amt_str,
+            "Sent {} {} to {} · tx {}",
+            crate::multicoin::format_coin_units(coin, units as u128),
             coin.code(),
-            crate::multicoin::format_coin_units(coin, fee as u128),
-            crate::multicoin::format_coin_units(coin, total as u128),
-            normalized
+            recipient.trim(),
+            res.txid
         ))
     }
 
@@ -6538,6 +7288,164 @@ impl AppServices {
         };
         let fee = estimate_p2pkh_fee(1, &[out], 100);
         Ok((satoshis + fee, fee))
+    }
+
+    /// Resolve a send recipient (P2PKH address, `peerpay:` URI, 66-hex identity key, or `$handle`)
+    /// into its BSV output locking script, counterparty label, optional `NewOutputSpec` for
+    /// self-sends, and optional BRC-29 remittance for peer sends (needed to notify the payee).
+    pub fn resolve_send_recipient_detailed(
+        &self,
+        raw: &str,
+        satoshis: u64,
+        summary: &SessionSummary,
+        deriver: &KeyDeriver,
+    ) -> Result<
+        (
+            Vec<u8>,
+            Option<String>,
+            Option<handcash_storage::NewOutputSpec>,
+            Option<PeerBrc29Remittance>,
+        ),
+        String,
+    > {
+        let kind = crate::machines::classify_recipient(raw)
+            .ok_or_else(|| "Enter a valid BSV address, peerpay: URI, $handle, or wallet key.".to_string())?;
+        let own_ik_low = summary.identity_key.trim().to_ascii_lowercase();
+        let own_root_script = address_to_locking_script(summary.address.trim()).ok();
+        let derive_self_brc29 = || -> Result<(Vec<u8>, handcash_storage::NewOutputSpec), String> {
+            let nonce = sha256(format!("handcash-selfpay:{own_ik_low}:{}", now_ms()).as_bytes());
+            let prefix = base64::engine::general_purpose::STANDARD.encode(&nonce[..12]);
+            let suffix = base64::engine::general_purpose::STANDARD.encode(&nonce[12..24]);
+            let key_id = format!("{prefix} {suffix}");
+            let pk = deriver
+                .derive_public_key(
+                    handcash_engine::send::BRC29_PROTOCOL,
+                    &key_id,
+                    handcash_primitives::keys::Counterparty::SelfParty,
+                    true,
+                )
+                .map_err(|e| format!("Could not derive self recipient key: {e}"))?;
+            let script = handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey(&pk);
+            let deriv_json = serde_json::json!({
+                "protocol": "wallet payment",
+                "derivationPrefix": prefix,
+                "derivationSuffix": suffix,
+                "senderIdentityKey": "self",
+                "hygieneTier": "tier1_counterparty_hash_locked",
+                "provenance": "identity_rooted",
+                "privacyContext": "identity_self",
+            })
+            .to_string();
+            let spec = handcash_storage::NewOutputSpec {
+                vout: 0,
+                satoshis,
+                basket: "default".into(),
+                is_change: true,
+                derivation_json: Some(deriv_json),
+                script_bytes: Some(script.clone()),
+            };
+            Ok((script, spec))
+        };
+        let derive_peer_brc29 = |peer_ik: &str, peer_mb: Option<String>| -> Result<(Vec<u8>, PeerBrc29Remittance), String> {
+            let rand_key = handcash_primitives::keys::SecretKeyBytes::random();
+            let prefix = base64::engine::general_purpose::STANDARD.encode(&rand_key.as_bytes()[..16]);
+            let suffix = base64::engine::general_purpose::STANDARD.encode(&rand_key.as_bytes()[16..32]);
+            let key_id = format!("{prefix} {suffix}");
+            let peer_norm = peer_ik.trim().to_ascii_lowercase();
+            let pk = deriver
+                .derive_public_key(
+                    handcash_engine::send::BRC29_PROTOCOL,
+                    &key_id,
+                    handcash_primitives::keys::Counterparty::PublicKeyHex(peer_norm.clone()),
+                    false,
+                )
+                .map_err(|e| format!("Could not derive recipient key: {e}"))?;
+            let script = handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey(&pk);
+            let remit = PeerBrc29Remittance {
+                recipient_identity_key: peer_norm,
+                derivation_prefix: prefix,
+                derivation_suffix: suffix,
+                messagebox: peer_mb,
+            };
+            Ok((script, remit))
+        };
+        match kind {
+            crate::machines::RecipientKind::P2pkhAddress(addr) => {
+                let script = address_to_locking_script(&addr)
+                    .map_err(|_| "Invalid BSV P2PKH address.".to_string())?;
+                let self_spec = if own_root_script.as_deref() == Some(script.as_slice()) {
+                    Some(handcash_storage::NewOutputSpec {
+                        vout: 0,
+                        satoshis,
+                        basket: "default".into(),
+                        is_change: true,
+                        derivation_json: None,
+                        script_bytes: Some(script.clone()),
+                    })
+                } else {
+                    None
+                };
+                Ok((script, Some(addr), self_spec, None))
+            }
+            crate::machines::RecipientKind::PeerPay { identity_key }
+            | crate::machines::RecipientKind::IdentityKey(identity_key) => {
+                if identity_key.trim().eq_ignore_ascii_case(&own_ik_low) {
+                    let (script, spec) = derive_self_brc29()?;
+                    Ok((script, Some(identity_key), Some(spec), None))
+                } else {
+                    let peer_mb = self
+                        .list_friends()
+                        .into_iter()
+                        .find(|f| f.identity_key.trim().eq_ignore_ascii_case(&identity_key))
+                        .and_then(|f| f.messagebox);
+                    let (script, remit) = derive_peer_brc29(&identity_key, peer_mb)?;
+                    Ok((script, Some(identity_key), None, Some(remit)))
+                }
+            }
+            crate::machines::RecipientKind::Handle(handle) => {
+                let needle = handle.trim_start_matches('$').to_ascii_lowercase();
+                let own_handle = summary.handle.trim().trim_start_matches('$').to_ascii_lowercase();
+                if !own_handle.is_empty() && needle == own_handle {
+                    let (script, spec) = derive_self_brc29()?;
+                    return Ok((script, Some(format!("${needle}")), Some(spec), None));
+                }
+                let friends = self.list_friends();
+                let found = friends.into_iter().find(|f| {
+                    f.handle
+                        .as_deref()
+                        .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
+                        .is_some_and(|h| h == needle)
+                        || f.label.trim().trim_start_matches('$').to_ascii_lowercase() == needle
+                });
+                let Some(friend) = found else {
+                    return Err(format!(
+                        "Handle ${needle} is not in your contacts yet — add them or send to a BSV address or peerpay: URI."
+                    ));
+                };
+                if friend.identity_key.trim().eq_ignore_ascii_case(&own_ik_low) {
+                    let (script, spec) = derive_self_brc29()?;
+                    Ok((script, Some(format!("${needle}")), Some(spec), None))
+                } else {
+                    let (script, remit) = derive_peer_brc29(&friend.identity_key, friend.messagebox)?;
+                    Ok((script, Some(format!("${needle}")), None, Some(remit)))
+                }
+            }
+        }
+    }
+
+    /// Resolve a send recipient (P2PKH address, `peerpay:` URI, 66-hex identity key, or `$handle`)
+    /// into its BSV output locking script, counterparty label, and an optional `NewOutputSpec`
+    /// when the recipient is the active account itself (so self-sends are ingested immediately).
+    pub fn resolve_send_recipient_with_self_output(
+        &self,
+        raw: &str,
+        satoshis: u64,
+        summary: &SessionSummary,
+        deriver: &KeyDeriver,
+    ) -> Result<(Vec<u8>, Option<String>, Option<handcash_storage::NewOutputSpec>), String> {
+        let (script, cp, self_spec, _) =
+            self.resolve_send_recipient_detailed(raw, satoshis, summary, deriver)?;
+        Ok((script, cp, self_spec))
     }
 
     /// Resolve a send recipient (P2PKH address, `peerpay:` URI, 66-hex identity key, or `$handle`)
@@ -6633,6 +7541,18 @@ impl AppServices {
             }
             crate::machines::RecipientKind::Handle(handle) => {
                 let needle = handle.trim_start_matches('$').to_ascii_lowercase();
+                let own_handle = if let Some(idx) = viewed_index {
+                    self.view_account_summary(idx).map(|s| s.handle)
+                } else {
+                    self.current_session_summary().map(|s| s.handle)
+                };
+                if own_handle
+                    .as_deref()
+                    .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
+                    .is_some_and(|h| !h.is_empty() && h == needle)
+                {
+                    return Ok(());
+                }
                 let friends = self.list_friends_for_account(viewed_index);
                 let found = friends.into_iter().find(|f| {
                     f.handle
@@ -6696,10 +7616,17 @@ impl AppServices {
             )
         };
         let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
-        let (locking_script, counterparty) = self.resolve_send_recipient(recipient, &deriver)?;
+        let (locking_script, counterparty, self_output_spec, peer_brc29) =
+            self.resolve_send_recipient_detailed(recipient, satoshis, &summary, &deriver)?;
+        let is_self_send = self_output_spec.is_some();
+        let recipient_script_for_notice = locking_script.clone();
         crate::native_services::ensure_holding_fresh(self).await?;
         let description = if memo.trim().is_empty() {
-            format!("Send {} sats", satoshis)
+            if is_self_send {
+                format!("Send {} sats to self", satoshis)
+            } else {
+                format!("Send {} sats", satoshis)
+            }
         } else {
             memo.trim().to_string()
         };
@@ -6719,7 +7646,7 @@ impl AppServices {
                     sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
                     broadcast: true,
                     extra_inputs: Vec::new(),
-                    extra_new_outputs: Vec::new(),
+                    extra_new_outputs: self_output_spec.into_iter().collect(),
                     tx_type: None,
                     mark_items_dirty: false,
                 },
@@ -6735,6 +7662,51 @@ impl AppServices {
             self.persist_last_trusted_balance(&summary, bal.displayed_sats);
         }
         let rejected = matches!(&res.broadcast_verdict, Some(handcash_net::BroadcastVerdict::ProvenRejected { .. }));
+        let send_ts = now_ms();
+        if let (Some(remit), false) = (peer_brc29, rejected) {
+            let output_index = handcash_bitcoin::beef::Beef::from_bytes(&res.atomic_beef)
+                .ok()
+                .and_then(|beef| {
+                    beef.find_tx(&res.txid).and_then(|tx| {
+                        tx.outputs
+                            .iter()
+                            .position(|o| {
+                                o.locking_script == recipient_script_for_notice
+                                    && o.satoshis == satoshis
+                            })
+                            .map(|idx| idx as u32)
+                    })
+                })
+                .unwrap_or(0);
+            let notice = crate::messagebox::StoredPeerBrc29Notice {
+                txid: res.txid.clone(),
+                output_index,
+                satoshis,
+                recipient_identity_key: remit.recipient_identity_key,
+                derivation_prefix: remit.derivation_prefix,
+                derivation_suffix: remit.derivation_suffix,
+                messagebox: remit.messagebox,
+                memo: memo.trim().to_string(),
+                status: "pending".into(),
+                created_at_ms: send_ts,
+                delivered_at_ms: None,
+            };
+            crate::messagebox::save_brc29_payment_notice(
+                self,
+                &summary.chain,
+                &summary.identity_key,
+                notice.clone(),
+            );
+            let _ = crate::messagebox::deliver_brc29_payment_notice(
+                self,
+                deriver.root_key(),
+                &summary.chain,
+                &summary.identity_key,
+                &notice,
+                Some(&res.atomic_beef),
+            )
+            .await;
+        }
         self.record_app_activity(
             &summary,
             serde_json::json!({
@@ -6746,9 +7718,30 @@ impl AppServices {
                 "status": if rejected { "failed" } else { "complete" },
                 "description": description,
                 "counterparty": counterparty,
-                "at": now_ms(),
+                "at": send_ts,
             }),
         );
+        if is_self_send && !rejected {
+            let recv_desc = if memo.trim().is_empty() {
+                format!("Received {} sats", satoshis)
+            } else {
+                memo.trim().to_string()
+            };
+            self.record_app_activity(
+                &summary,
+                serde_json::json!({
+                    "id": format!("recv:{}", res.txid),
+                    "kind": "earned",
+                    "method": "receive",
+                    "txid": res.txid,
+                    "sats": satoshis as i64,
+                    "status": "complete",
+                    "description": recv_desc,
+                    "counterparty": counterparty,
+                    "at": send_ts.saturating_add(1),
+                }),
+            );
+        }
         match res.broadcast_verdict {
             Some(handcash_net::BroadcastVerdict::ProvenRejected { reason, .. }) => {
                 Err(format!("Broadcast rejected by miner: {reason}"))
@@ -6868,7 +7861,11 @@ impl AppServices {
         let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
         crate::native_services::ensure_holding_fresh(self).await?;
         let description = if memo.trim().is_empty() {
-            format!("Burn {} collectable(s)", outpoints.len())
+            if outpoints.len() == 1 {
+                "Burn collectable".to_string()
+            } else {
+                format!("Burn {} collectables", outpoints.len())
+            }
         } else {
             memo.trim().to_string()
         };
@@ -7310,6 +8307,38 @@ impl AppServices {
             .brc39_archive
             .write_snapshot(&summary.identity_key, &b64, Some(now_ms() as u64));
         Ok(bytes)
+    }
+
+    /// Return a refusal message if the active account is currently held on another device.
+    pub fn active_account_spend_refusal(&self) -> Option<String> {
+        let (master_ik, account_index) = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard.as_ref()?;
+            (
+                active.vault.record.identity_key.clone(),
+                active.summary.account_index,
+            )
+        };
+        if crate::native_services::read_local_holding(self, &master_ik, account_index).is_here() {
+            None
+        } else {
+            Some(
+                "ACCOUNT_HELD_ELSEWHERE: This account is held on another device. Move it here before spending."
+                    .to_string(),
+            )
+        }
+    }
+
+    /// Read persisted durable appActivity entries for `summary`.
+    pub fn read_app_activity_rows(&self, summary: &SessionSummary) -> Vec<Value> {
+        let scoped = format!(
+            "{APP_ACTIVITY_STORAGE_KEY}:{}:{}",
+            summary.chain, summary.identity_key
+        );
+        self.durable
+            .get(&scoped)
+            .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
+            .unwrap_or_default()
     }
 
     /// Append or update a durable appActivity entry for `summary` and wake live UI listeners.
@@ -7971,6 +9000,7 @@ impl AppServices {
         let _ = self.create_brc39_backup_bytes();
 
         self.lock();
+        self.brc100.reset_brc185_continuity();
         let _ = std::fs::remove_dir_all(self.user_data_dir.join("engine-accounts"));
         let _ = std::fs::remove_dir_all(self.user_data_dir.join("toolbox-sqlite"));
         self.durable.wipe_all();
@@ -9610,6 +10640,50 @@ impl AppServices {
             .map_err(|e| format!("Failed to read chat attachment: {e}"))
     }
 
+    /// Persist an incoming peer chat message received from the `handcash-chat` messagebox.
+    pub fn receive_chat_message(
+        &self,
+        peer_id: &str,
+        text: &str,
+        sent_at_ms: i64,
+        dedupe_id: Option<&str>,
+    ) -> Result<bool, String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let key = self.messages_storage_key();
+        let mut all: Vec<ChatMessageEntry> = self
+            .durable
+            .get(&key)
+            .and_then(|r| serde_json::from_str(&r).ok())
+            .unwrap_or_default();
+        let msg_id = dedupe_id
+            .map(|d| format!("in-{d}"))
+            .unwrap_or_else(|| format!("in-{sent_at_ms}-{}", all.len() + 1));
+        if all.iter().any(|m| m.id == msg_id) {
+            return Ok(false);
+        }
+        all.push(ChatMessageEntry {
+            id: msg_id,
+            peer_id: peer_id.to_string(),
+            direction: "in".into(),
+            text: trimmed.to_string(),
+            at: if sent_at_ms > 0 { sent_at_ms } else { now_ms() },
+            attachment: None,
+        });
+        if all.len() > 2000 {
+            let drain = all.len() - 2000;
+            all.drain(..drain);
+        }
+        let json = serde_json::to_string(&all).map_err(|e| e.to_string())?;
+        if !self.durable.set(&key, &json, false) {
+            return Err("Failed to save incoming chat message.".into());
+        }
+        self.notify_snapshot_changed();
+        Ok(true)
+    }
+
     pub fn send_chat_message(
         &self,
         peer_id: &str,
@@ -9887,13 +10961,14 @@ impl HistoryBackupPrefs {
         }
     }
 
+    /// Effective configured cloud backup URL, or empty string when opted out (file-only mode).
+    /// 1:1 with `resolveHistoryBackupBaseUrl` in `src/wallet/historyBackupPrefs.ts`.
     pub fn effective_base_url(&self) -> &str {
-        let trimmed = self.base_url.trim().trim_end_matches('/');
-        if trimmed.is_empty() {
-            SUGGESTED_HISTORY_BACKUP_BASE_URL
-        } else {
-            trimmed
-        }
+        self.base_url.trim().trim_end_matches('/')
+    }
+
+    pub fn is_cloud_enabled(&self) -> bool {
+        !self.effective_base_url().is_empty()
     }
 
     pub fn is_custom_host(&self) -> bool {
@@ -10979,5 +12054,198 @@ mod tests {
         assert_eq!(ord_uri, raw_uri);
 
         assert!(decode_engine_art_blob(b"{\"p\":\"bsv-20\"}", Some("application/json")).is_none());
+    }
+
+    #[test]
+    fn self_send_ingests_output_immediately_for_own_address_peerpay_and_handle() {
+        let tmp = std::env::temp_dir().join(format!("hc-self-send-ingest-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let svc = AppServices::open_in(tmp.clone(), false).expect("open services");
+        let (summary, _) = svc.create_vault("alice", "TestPass123!", "main").expect("create vault");
+        let deriver = {
+            let g = svc.session.lock().unwrap();
+            g.as_ref().unwrap().deriver.clone()
+        };
+        let own_script = address_to_locking_script(&summary.address).unwrap();
+
+        // Seed one hydrated 50,000 sat root funding UTXO into the active account.
+        let parent_tx = handcash_bitcoin::tx::Transaction {
+            version: 1,
+            inputs: vec![handcash_bitcoin::tx::TxInput {
+                prev_txid: "aa".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![handcash_bitcoin::tx::TxOutput {
+                satoshis: 50_000,
+                locking_script: own_script.clone(),
+            }],
+            lock_time: 0,
+        };
+        let parent_raw = parent_tx.to_bytes().unwrap();
+        let parent_txid = parent_tx.txid_hex().unwrap();
+        let rt = svc.engine.runtime_handle();
+        rt.block_on(svc.engine.upsert_tx_blob(
+            &summary.account_id,
+            summary.generation,
+            parent_txid.clone(),
+            "raw".into(),
+            parent_raw,
+        ))
+        .unwrap();
+        rt.block_on(svc.engine.upsert_utxo_with_script(
+            &summary.account_id,
+            summary.generation,
+            handcash_storage::UtxoRecord {
+                outpoint: format!("{parent_txid}.0"),
+                txid: parent_txid,
+                vout: 0,
+                satoshis: 50_000,
+                basket: "default".into(),
+                state: handcash_storage::UtxoState::Spendable,
+                is_change: true,
+                derivation_json: None,
+                script_blob_hash: None,
+                spent_by_txid: None,
+            },
+            Some(own_script.clone()),
+        ))
+        .unwrap();
+
+        svc.engine
+            .record_holding_checked_for(&summary.account_id, summary.generation, now_ms() as u64);
+
+        // 1. Self-send to own P2PKH address returns a self NewOutputSpec and commits spendable balance.
+        let (script_addr, _cp1, spec_addr) = svc
+            .resolve_send_recipient_with_self_output(&summary.address, 10_000, &summary, &deriver)
+            .expect("resolve own address");
+        assert_eq!(script_addr, own_script);
+        assert!(spec_addr.is_some());
+        let res1 = rt
+            .block_on(svc.engine.send_bsv(
+                handcash_engine::SendBsvRequest {
+                    account_id: summary.account_id.clone(),
+                    generation: summary.generation,
+                    outputs: vec![handcash_engine::SendOutputSpec {
+                        locking_script: script_addr,
+                        satoshis: 10_000,
+                    }],
+                    description: "Self send address".into(),
+                    counterparty: Some(summary.address.clone()),
+                    app_origin: None,
+                    sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
+                    broadcast: false,
+                    extra_inputs: Vec::new(),
+                    extra_new_outputs: spec_addr.into_iter().collect(),
+                    tx_type: None,
+                    mark_items_dirty: false,
+                },
+                &deriver,
+            ))
+            .expect("self-send to own address");
+        let bal1 = rt
+            .block_on(svc.engine.read_balance(&summary.account_id, summary.generation))
+            .unwrap();
+        assert_eq!(
+            bal1.displayed_sats,
+            50_000 - res1.fee_sats,
+            "self-send must preserve sent sats and only deduct network fee"
+        );
+
+        // 2. Self-send to own peerpay: URI derives BRC-29 self key, commits it, and is immediately spendable.
+        let peerpay_uri = format!("peerpay:{}", summary.identity_key);
+        let (script_pp, _cp2, spec_pp) = svc
+            .resolve_send_recipient_with_self_output(&peerpay_uri, 15_000, &summary, &deriver)
+            .expect("resolve own peerpay");
+        assert!(spec_pp.is_some());
+        let res2 = rt
+            .block_on(svc.engine.send_bsv(
+                handcash_engine::SendBsvRequest {
+                    account_id: summary.account_id.clone(),
+                    generation: summary.generation,
+                    outputs: vec![handcash_engine::SendOutputSpec {
+                        locking_script: script_pp,
+                        satoshis: 15_000,
+                    }],
+                    description: "Self send peerpay".into(),
+                    counterparty: Some(summary.identity_key.clone()),
+                    app_origin: None,
+                    sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
+                    broadcast: false,
+                    extra_inputs: Vec::new(),
+                    extra_new_outputs: spec_pp.into_iter().collect(),
+                    tx_type: None,
+                    mark_items_dirty: false,
+                },
+                &deriver,
+            ))
+            .expect("self-send to own peerpay");
+        let bal2 = rt
+            .block_on(svc.engine.read_balance(&summary.account_id, summary.generation))
+            .unwrap();
+        assert_eq!(bal2.displayed_sats, bal1.displayed_sats - res2.fee_sats);
+
+        // Both self-sends must produce 2 activity rows each: one send (out) and one receive (in),
+        // both in SQLite activity_view and after merge_durable_app_activity.
+        let act_page = rt
+            .block_on(svc.engine.read_activity_page(&summary.account_id, summary.generation, None, 20))
+            .unwrap();
+        for (txid, expected_sats) in [(&res1.txid, 10_000i64), (&res2.txid, 15_000i64)] {
+            let tx_rows: Vec<_> = act_page
+                .rows
+                .iter()
+                .filter(|r| r.txid.as_deref() == Some(txid.as_str()))
+                .collect();
+            assert_eq!(tx_rows.len(), 2, "self-send {txid} must have send + receive rows");
+            assert!(tx_rows.iter().any(|r| r.direction == "out" && r.satoshis <= -expected_sats));
+            assert!(tx_rows.iter().any(|r| r.direction == "in" && r.satoshis == expected_sats));
+        }
+        let send_ts = now_ms();
+        svc.record_app_activity(
+            &summary,
+            serde_json::json!({
+                "id": format!("send:{}", res2.txid),
+                "kind": "spent",
+                "method": "send",
+                "txid": res2.txid,
+                "sats": 15_000,
+                "status": "complete",
+                "description": "Send 15000 sats to self",
+                "at": send_ts,
+            }),
+        );
+        svc.record_app_activity(
+            &summary,
+            serde_json::json!({
+                "id": format!("recv:{}", res2.txid),
+                "kind": "earned",
+                "method": "receive",
+                "txid": res2.txid,
+                "sats": 15_000,
+                "status": "complete",
+                "description": "Received 15000 sats",
+                "at": send_ts + 1,
+            }),
+        );
+        let mut merged_rows = act_page.rows.clone();
+        let mut merged_meta = HashMap::new();
+        svc.merge_durable_app_activity(&summary, &mut merged_rows, &mut merged_meta, &[], &HashMap::new());
+        let merged_res2: Vec<_> = merged_rows
+            .iter()
+            .filter(|r| r.txid.as_deref() == Some(res2.txid.as_str()))
+            .collect();
+        assert_eq!(merged_res2.len(), 2, "merge_durable_app_activity must keep send + receive rows");
+        assert!(merged_res2.iter().any(|r| r.direction == "out"));
+        assert!(merged_res2.iter().any(|r| r.direction == "in"));
+
+        // 3. Self-send to own $handle resolves and passes validation.
+        svc.validate_send_recipient("$alice", None).expect("own $handle validates");
+        let (_script_h, _cp3, spec_h) = svc
+            .resolve_send_recipient_with_self_output("$alice", 5_000, &summary, &deriver)
+            .expect("resolve own handle");
+        assert!(spec_h.is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

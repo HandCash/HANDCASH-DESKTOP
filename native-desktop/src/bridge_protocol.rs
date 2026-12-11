@@ -42,6 +42,7 @@ const READ_METHODS: &[&str] = &[
     "getmarketsettlementreceipt",
     "getmarketlistingstatus",
     "listbntassets",
+    "listdirectoffers",
     "getltcdepositaddress",
     "listltcdeposits",
     "getcoinaddress",
@@ -138,15 +139,34 @@ pub fn wallet_failure_for(code: Option<&str>, status: u16, path: &str) -> Wallet
             | "HANDLE_ISSUE_GRANT_REVOKED" => return DENIED,
             "HANDLE_ISSUE_GRANT_EXPIRED" => return GRANT_EXPIRED,
             "ORIGIN_REFUSED"
+            | "INVALID_ORIGIN"
             | "MARKET_ORIGIN_DENIED"
             | "MIGRATION_ORIGIN_DENIED"
             | "PROTOCOL_REFUSE"
             | "RESERVED_KEY"
+            | "RESERVED_KEY_REFUSED"
+            | "PRIVILEGED_UNSUPPORTED"
             | "ORIGIN_BOUND_IN_APP"
             | "HANDLE_ISSUE_GRANT_USED"
-            | "HANDLE_ISSUE_TAKEN" => return POLICY,
+            | "HANDLE_ISSUE_TAKEN"
+            | "ARC_USDC_LAB"
+            | "ARC_USDC_CHAIN"
+            | "ARC_USDC_TOKEN"
+            | "BNT_RELINQUISH_REFUSED"
+            | "BNT_RELINQUISH_FORBIDDEN"
+            | "BNT_INPUT_FORBIDDEN"
+            | "ONESAT_SPEND_LABEL_REQUIRED"
+            | "ACCOUNT_HELD_ELSEWHERE" => return POLICY,
             "WALLET_BRIDGE_UNAVAILABLE" => return UNREACHABLE,
             "BAD_REQUEST"
+            | "INVALID_PARAM"
+            | "INVALID_JSON"
+            | "INVALID_TX"
+            | "INVALID_BEEF"
+            | "INVALID_REMITTANCE"
+            | "UNKNOWN_METHOD"
+            | "UNKNOWN_REFERENCE"
+            | "ALREADY_SIGNED"
             | "BODY_TOO_LARGE"
             | "INVALID_SATOSHIS"
             | "INVALID_TOKEN_SCOPE"
@@ -163,15 +183,39 @@ pub fn wallet_failure_for(code: Option<&str>, status: u16, path: &str) -> Wallet
             | "EMPTY_INPUTS"
             | "DUST_OUTPUT"
             | "COIN_OWN_ADDRESS"
+            | "LTC_OWN_ADDRESS"
+            | "COIN_BAD_ARGS"
+            | "LTC_BAD_ARGS"
+            | "ARC_USD_AMOUNT"
+            | "ARC_USDC_ATOMS"
+            | "ARC_USDC_TX"
+            | "ARC_USDC_LOG"
+            | "ARC_USDC_TO"
+            | "ARC_WRAP_ALREADY_WRAPPED"
+            | "ARC_WRAP_DEPOSIT_MISMATCH"
+            | "SIGN_ERROR"
+            | "KEY_DERIVATION_ERROR"
+            | "CRYPTO_ERROR"
+            | "LINKAGE_ERROR"
             | "HANDLE_ISSUE_INVALID"
             | "HANDLE_ISSUE_WRONG_KEY"
+            | "INVALID_KEYRING"
+            | "KEYRING_DECRYPT_FAILED"
+            | "KEYRING_ENCRYPT_FAILED"
+            | "KEYRING_ERROR"
             | "HANDLE_ISSUE_CHALLENGE_REJECTED" => return INVALID,
             "WALLET_BRIDGE_PENDING"
             | "ACTION_IN_PROGRESS"
+            | "ACTION_FAILED"
             | "SPEND_REGION_ABANDONED"
             | "INSUFFICIENT_OR_STALE_FUNDS" => return UNCERTAIN,
             "WALLET_BRIDGE_TIMEOUT"
             | "WALLET_BALANCE_TIMEOUT"
+            | "SESSION_CHANGED"
+            | "HEADER_HEIGHT_UNAVAILABLE"
+            | "HEADER_FETCH_FAILED"
+            | "NETWORK_DISABLED"
+            | "ARC_USD_RPC"
             | "INPUTS_UNVERIFIED"
             | "OFFLINE_PAYMENTS_DISABLED"
             | "CHANGE_CHAINING_REQUIRED"
@@ -179,7 +223,9 @@ pub fn wallet_failure_for(code: Option<&str>, status: u16, path: &str) -> Wallet
             "UNIMPLEMENTED"
             | "INDEX_EXPANSION_UNAVAILABLE"
             | "ASSET_PROTOCOL_RETIRED"
+            | "RETIRED_FUNGIBLE_BASKET"
             | "COIN_UNSUPPORTED_CHAIN"
+            | "LTC_UNSUPPORTED_CHAIN"
             | "BNT_WALLET_ONLY"
             | "COUNTERSIGNED_WALLET_ONLY"
             | "MARKET_LISTING_REFUSED"
@@ -285,13 +331,69 @@ pub fn bridge_error_reply(message: &str, path: &str) -> BridgeReply {
     }
 }
 
+pub fn is_loopback_origin_host(host: &str) -> bool {
+    let h = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".localhost") || h == "::1" {
+        return true;
+    }
+    let parts: Vec<u8> = h.split('.').filter_map(|p| p.parse::<u8>().ok()).collect();
+    parts.len() == 4 && parts[0] == 127
+}
+
+pub fn validate_bridge_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed != raw
+        || trimmed.eq_ignore_ascii_case("null")
+        || trimmed.ends_with('/')
+    {
+        return None;
+    }
+    let url = reqwest::Url::parse(trimmed).ok()?;
+    let host = url.host_str()?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return None;
+    }
+    match url.scheme() {
+        "https" => {
+            let serialized = url.origin().ascii_serialization();
+            (serialized != "null" && serialized == trimmed).then_some(serialized)
+        }
+        "http" if is_loopback_origin_host(host) => {
+            let serialized = url.origin().ascii_serialization();
+            (serialized != "null" && serialized == trimmed).then_some(serialized)
+        }
+        "chrome-extension" | "moz-extension" | "safari-web-extension" => {
+            let serialized = format!("{}://{}", url.scheme(), host.to_ascii_lowercase());
+            (serialized == trimmed).then_some(serialized)
+        }
+        _ => None,
+    }
+}
+
+pub fn bridge_cors_headers_for_origin(origin: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut headers = vec![
+        ("Access-Control-Allow-Private-Network", "true".to_string()),
+        ("Vary", "Origin".to_string()),
+    ];
+    if let Some(o) = origin {
+        headers.push(("Access-Control-Allow-Origin", o.to_string()));
+        headers.push(("Access-Control-Allow-Headers", "*".to_string()));
+        headers.push(("Access-Control-Allow-Methods", "GET, POST, OPTIONS".to_string()));
+        headers.push(("Access-Control-Expose-Headers", "*".to_string()));
+    }
+    headers
+}
+
 pub fn bridge_cors_headers() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("Access-Control-Allow-Origin", "*"),
-        ("Access-Control-Allow-Headers", "*"),
-        ("Access-Control-Allow-Methods", "*"),
-        ("Access-Control-Expose-Headers", "*"),
         ("Access-Control-Allow-Private-Network", "true"),
+        ("Vary", "Origin"),
     ]
 }
 
@@ -355,7 +457,6 @@ pub fn health_json() -> String {
 
 const WALLET_ORIGINS: &[&str] = &[
     "http://localhost:5173",
-    "null",
     "https://localhost",
     "capacitor://localhost",
 ];
@@ -461,7 +562,10 @@ mod tests {
     fn enforces_device_peer_origin_allowlist() {
         assert!(device_peer_origin_allowed(None));
         assert!(device_peer_origin_allowed(Some("http://localhost:5173")));
+        assert!(device_peer_origin_allowed(Some("https://localhost")));
         assert!(device_peer_origin_allowed(Some("capacitor://localhost")));
+        assert!(!device_peer_origin_allowed(Some("null")));
+        assert!(device_peer_cors_headers(Some("null")).is_empty());
         assert!(!device_peer_origin_allowed(Some("https://evil.example")));
         assert!(device_peer_cors_headers(Some("https://evil.example")).is_empty());
         assert!(!device_peer_cors_headers(Some("http://localhost:5173")).is_empty());

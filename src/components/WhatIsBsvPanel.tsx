@@ -48,13 +48,13 @@ function Sparkline({ values, up }: { values: number[]; up: boolean }) {
     if (values.length < 2) return null
     const min = Math.min(...values)
     const max = Math.max(...values)
-    const span = max - min || 1
+    const span = max - min
     const w = 280
     const h = 72
     const step = w / (values.length - 1)
     const pts = values.map((v, i) => {
       const x = i * step
-      const y = h - ((v - min) / span) * (h - 8) - 4
+      const y = span === 0 ? h / 2 : h - ((v - min) / span) * (h - 8) - 4
       return `${x.toFixed(1)},${y.toFixed(1)}`
     })
     return { d: `M ${pts.join(' L ')}`, w, h }

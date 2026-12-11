@@ -958,6 +958,39 @@ pub fn render_qr_svg_data_uri(data: &str) -> String {
     }
 }
 
+/// Render a QR code as an `aeon_native::ImageAttr` (straight-alpha RGBA8 pixels) for pure `AeonTree` views.
+#[cfg(feature = "aeon")]
+pub fn render_qr_aeon_image_attr(data: &str, target_px: u32) -> Option<aeon_native::ImageAttr> {
+    let code = QrCode::with_error_correction_level(data.as_bytes(), EcLevel::M).ok()?;
+    let w = code.width();
+    let quiet = 2usize;
+    let total = w + quiet * 2;
+    let scale = ((target_px as usize) / total).max(2);
+    let dim = total * scale;
+    let mut rgba = vec![255u8; dim * dim * 4];
+    let colors = code.to_colors();
+    for my in 0..w {
+        for mx in 0..w {
+            if colors[my * w + mx] == qrcode::Color::Dark {
+                let py0 = (my + quiet) * scale;
+                let px0 = (mx + quiet) * scale;
+                for dy in 0..scale {
+                    let row_off = (py0 + dy) * dim;
+                    for dx in 0..scale {
+                        let idx = (row_off + px0 + dx) * 4;
+                        rgba[idx] = 0;
+                        rgba[idx + 1] = 0;
+                        rgba[idx + 2] = 0;
+                        rgba[idx + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+    let pixels = aeon_native::ImagePixels::rgba8(dim as u32, dim as u32, rgba).ok()?;
+    Some(aeon_native::ImageAttr::new(pixels))
+}
+
 /// Render a QR code as straight-alpha RGBA8 pixels (`aeon-image` for `aeon-native`, `None` on non-aeon builds).
 pub fn render_qr_image_attr(
     data: &str,
@@ -965,34 +998,7 @@ pub fn render_qr_image_attr(
 ) -> Option<dioxus::dioxus_core::AttributeValue> {
     #[cfg(feature = "aeon")]
     {
-        let code = QrCode::with_error_correction_level(data.as_bytes(), EcLevel::M).ok()?;
-        let w = code.width();
-        let quiet = 2usize;
-        let total = w + quiet * 2;
-        let scale = ((target_px as usize) / total).max(2);
-        let dim = total * scale;
-        let mut rgba = vec![255u8; dim * dim * 4];
-        let colors = code.to_colors();
-        for my in 0..w {
-            for mx in 0..w {
-                if colors[my * w + mx] == qrcode::Color::Dark {
-                    let py0 = (my + quiet) * scale;
-                    let px0 = (mx + quiet) * scale;
-                    for dy in 0..scale {
-                        let row_off = (py0 + dy) * dim;
-                        for dx in 0..scale {
-                            let idx = (row_off + px0 + dx) * 4;
-                            rgba[idx] = 0;
-                            rgba[idx + 1] = 0;
-                            rgba[idx + 2] = 0;
-                            rgba[idx + 3] = 255;
-                        }
-                    }
-                }
-            }
-        }
-        let pixels = aeon_native::ImagePixels::rgba8(dim as u32, dim as u32, rgba).ok()?;
-        Some(aeon_native::ImageAttr::new(pixels).into_attr_value())
+        render_qr_aeon_image_attr(data, target_px).map(|img| img.into_attr_value())
     }
     #[cfg(not(feature = "aeon"))]
     {
@@ -1136,8 +1142,15 @@ mod tests {
             let master = VaultMaster::Brc42 { key_hex: vault_root.to_hex().to_string() };
             assert_eq!(account.identity_key, master.account_private_key(index).unwrap().public_key_hex().unwrap());
         }
+        // P0-2: scan-login install must NOT persist auto-unlock before Protect step.
+        assert_eq!(svc.open_unlock_secret(), None);
+        let wrap_password = match svc.scan_login.current_phase() {
+            ScanLoginPhase::Installed { wrap_password, .. } => wrap_password,
+            other => panic!("expected Installed phase, got {other:?}"),
+        };
         // Protection/password changes and a later unlock must retain the full list.
-        svc.set_password_from_open("Strong-test-password-42!").unwrap();
+        svc.apply_onboard_lock(&wrap_password, "password", Some("Strong-test-password-42!"))
+            .unwrap();
         svc.unlock_with_password("Strong-test-password-42!").unwrap();
         assert_eq!(svc.list_vault_accounts(), accounts);
     }

@@ -330,6 +330,20 @@ pub enum NavChild {
     FriendDetails(String),
     Messages(Option<String>),
     AppDetails(String),
+    AppLaunch {
+        origin: String,
+        name: String,
+        url: String,
+    },
+    AppBrowser {
+        origin: String,
+        name: String,
+        url: String,
+    },
+    Permission {
+        origin: String,
+        scope_id: String,
+    },
     Notes,
     DevKeys,
     ChartApp(String),
@@ -355,6 +369,9 @@ impl NavChild {
             Self::FriendDetails(_) => "Friend",
             Self::Messages(_) => "Messages",
             Self::AppDetails(_) => "App",
+            Self::AppLaunch { .. } => "Launch app",
+            Self::AppBrowser { .. } => "Browser",
+            Self::Permission { .. } => "Permission",
             Self::Notes => "Notes",
             Self::DevKeys => "Developer keys",
             Self::ChartApp(_) => "App",
@@ -382,6 +399,9 @@ impl NavChild {
             Self::FriendDetails(_) => "friend",
             Self::Messages(_) => "messages",
             Self::AppDetails(_) => "app",
+            Self::AppLaunch { .. } => "app-launch",
+            Self::AppBrowser { .. } => "app-browser",
+            Self::Permission { .. } => "permission",
             Self::Notes => "notes",
             Self::DevKeys => "dev-keys",
             Self::ChartApp(_) => "chart-app",
@@ -391,7 +411,7 @@ impl NavChild {
 }
 
 /// Mirrors `MarketCoin` in `src/wallet/tickerCoin.ts` (`bsv | ltc | bch | btc | doge | arc-usd | sol`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MarketCoin {
     #[default]
     Bsv,
@@ -906,6 +926,7 @@ pub enum PaymentStatusFilter {
     #[default]
     All,
     Success,
+    Unconfirmed,
     Failed,
 }
 
@@ -970,11 +991,26 @@ impl PaymentFilters {
             return false;
         }
 
-        let is_failed =
-            status.contains("fail") || status.contains("error") || status.contains("reject");
+        let is_failed = status.contains("fail")
+            || status.contains("error")
+            || status.contains("reject")
+            || status.contains("invalidat")
+            || status == "abandoned";
+        let is_unconfirmed = !is_failed
+            && (status.contains("pending")
+                || status.contains("unconfirmed")
+                || status.contains("unproven")
+                || status.contains("orphan")
+                || status.contains("retry")
+                || status == "signed"
+                || status == "queued"
+                || status == "accepted"
+                || status == "broadcast"
+                || status == "seen");
         let status_ok = match self.status {
             PaymentStatusFilter::All => true,
             PaymentStatusFilter::Success => !is_failed,
+            PaymentStatusFilter::Unconfirmed => is_unconfirmed,
             PaymentStatusFilter::Failed => is_failed,
         };
         if !status_ok {

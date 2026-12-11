@@ -7,14 +7,39 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 #[cfg(not(target_os = "android"))]
 use keyring::Entry;
 use rand::RngCore;
-use std::sync::Mutex;
+#[cfg(test)]
+use std::cell::Cell;
 
 pub const SEALED_PREFIX: &str = "sealed:native:v1:";
 const SERVICE: &str = "io.handcash.desktop.thin-shell";
 const ACCOUNT: &str = "vault-aes-key-v1";
 
-/// Test-only override so unit tests never touch the real OS keyring.
-static TEST_KEY: Mutex<Option<[u8; 32]>> = Mutex::new(None);
+/// Test-only thread-local override so unit tests never touch the real OS keyring or race each other.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TestSealOverride {
+    Key([u8; 32]),
+    Unavailable,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_OVERRIDE: Cell<Option<TestSealOverride>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_override<F, R>(mode: TestSealOverride, f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let prev = TEST_OVERRIDE.with(|slot| slot.replace(Some(mode)));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    TEST_OVERRIDE.with(|slot| slot.set(prev));
+    match res {
+        Ok(v) => v,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
 
 pub fn is_available() -> bool {
     load_or_create_key().is_ok()
@@ -64,10 +89,14 @@ pub fn unseal(value: &str) -> Result<String, String> {
 /// Read an existing key from the OS keyring without ever creating or overwriting it.
 /// Returns `Ok(None)` strictly on `keyring::Error::NoEntry`; all other errors fail closed.
 fn load_existing_key() -> Result<Option<[u8; 32]>, String> {
-    if let Ok(guard) = TEST_KEY.lock() {
-        if let Some(k) = *guard {
-            return Ok(Some(k));
-        }
+    #[cfg(test)]
+    if let Some(mode) = TEST_OVERRIDE.with(|slot| slot.get()) {
+        return match mode {
+            TestSealOverride::Key(k) => Ok(Some(k)),
+            TestSealOverride::Unavailable => {
+                Err("OS credential store unavailable (test override)".into())
+            }
+        };
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -104,7 +133,10 @@ fn load_or_create_key() -> Result<[u8; 32], String> {
         entry
             .set_password(&B64.encode(key))
             .map_err(|e| format!("OS credential store unavailable: {e}"))?;
-        Ok(key)
+        match load_existing_key()? {
+            Some(readback) if readback == key => Ok(key),
+            _ => Err("OS credential store did not persist seal key".into()),
+        }
     }
     #[cfg(target_os = "android")]
     {
@@ -120,10 +152,10 @@ mod tests {
     fn seal_round_trip() {
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
-        *TEST_KEY.lock().unwrap() = Some(key);
-        let sealed = seal("hello-vault").expect("seal");
-        assert!(is_sealed(&sealed));
-        assert_eq!(unseal(&sealed).expect("unseal"), "hello-vault");
-        *TEST_KEY.lock().unwrap() = None;
+        with_test_override(TestSealOverride::Key(key), || {
+            let sealed = seal("hello-vault").expect("seal");
+            assert!(is_sealed(&sealed));
+            assert_eq!(unseal(&sealed).expect("unseal"), "hello-vault");
+        });
     }
 }

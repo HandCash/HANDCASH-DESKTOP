@@ -22,7 +22,7 @@ use handcash_bitcoin::brc150::{
 };
 use handcash_bitcoin::bump::Bump;
 use handcash_bitcoin::header::BlockHeader;
-use handcash_net::{BroadcastVerdict, Broadcaster, ChainFetcher, HeaderFetcher, TxSourceKind};
+use handcash_net::{ArcadeTxQueryStatus, BroadcastVerdict, Broadcaster, ChainFetcher, HeaderFetcher, TxSourceKind};
 use handcash_primitives::keys::{KeyDeriver, UnexposedBillRoot};
 use handcash_storage::{AccountStore, BlockHeaderRow};
 use serde::{Deserialize, Serialize};
@@ -234,23 +234,144 @@ pub fn spawn_background_runtime(
 pub struct Lane2SyncSummary {
     pub tip_height: Option<u64>,
     pub broadcasts_accepted: u64,
+    pub broadcasts_rejected: u64,
+    pub txs_seen: u64,
+    pub txs_orphaned: u64,
     pub proofs_settled: u64,
+    pub address_utxos_ingested: usize,
+    pub address_sats_ingested: u64,
+}
+
+/// Compare a newly verified header at `verified_header.height` against locally mined
+/// transactions recorded at that height. If a mined transaction's stored merkle root
+/// no longer matches the heavier chain's header, transition it to `reorg_orphaned`
+/// and re-queue its original signed BEEF and proof request.
+pub fn detect_reorg_orphans_for_header(
+    store: &AccountStore,
+    verified_header: &BlockHeader,
+    now_ms: i64,
+) -> usize {
+    let Ok(mined) = store.list_mined_txs_from_height(verified_header.height) else {
+        return 0;
+    };
+    let mut orphaned = 0usize;
+    for (txid, height, stored_mr) in mined {
+        if height != verified_header.height || stored_mr.trim().is_empty() {
+            continue;
+        }
+        if !stored_mr.eq_ignore_ascii_case(&verified_header.merkle_root) {
+            if store
+                .mark_tx_orphaned(&txid, "Block replaced by a heavier chain", now_ms)
+                .unwrap_or(false)
+            {
+                orphaned += 1;
+            }
+        }
+    }
+    orphaned
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddressIngestSummary {
+    pub scanned: usize,
+    pub imported: usize,
+    pub imported_sats: u64,
+}
+
+/// Inspect unproven ancestors embedded in `beef_bytes` and return the first one
+/// that is already marked permanently rejected (`TX_INVALID`, `invalidated`, etc.)
+/// in local SQLite. Transient rejections (`node is syncing`) are ignored.
+pub(crate) fn find_permanently_rejected_ancestor(
+    store: &AccountStore,
+    beef_bytes: &[u8],
+) -> Option<(String, String)> {
+    let ancestors = handcash_net::unproven_ancestor_txids(beef_bytes);
+    if ancestors.is_empty() {
+        return None;
+    }
+    let statuses = store.list_tx_statuses_and_reasons(&ancestors).ok()?;
+    for anc in ancestors {
+        if let Some((status, reason)) = statuses.get(&anc) {
+            if handcash_net::is_permanent_rejection_reason(status, reason.as_deref()) {
+                let msg = reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("ancestor permanently rejected by network")
+                    .to_string();
+                return Some((anc, msg));
+            }
+        }
+    }
+    None
 }
 
 /// One Lane 2 pass: sync tip header -> drain durable broadcast outbox -> SPV-verify due proof_requests.
 pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
     let mut out = Lane2SyncSummary::default();
     let now = now_ms();
+    let expired_reservations_released = ctx.store.release_expired_reservations(now).unwrap_or(0);
 
-    // 1. Sync PoW-verified chain tip header.
+    // 1. Sync PoW-verified chain tip header and check recent mined blocks for reorg orphans.
     if let Some(tip) = ctx.headers.fetch_tip_header().await {
         let row = header_to_row(&tip);
         let _ = ctx.store.put_verified_header(&row, now);
+        out.txs_orphaned += detect_reorg_orphans_for_header(&ctx.store, &tip, now) as u64;
+        let reorg_floor = tip.height.saturating_sub(6);
+        if let Ok(recent_mined) = ctx.store.list_mined_txs_from_height(reorg_floor) {
+            let mut checked_heights = HashSet::new();
+            checked_heights.insert(tip.height);
+            for (_txid, height, stored_mr) in recent_mined {
+                if stored_mr.trim().is_empty() || !checked_heights.insert(height) {
+                    continue;
+                }
+                if let Some(chain_hdr) = ctx.headers.fetch_header_at_height(height).await {
+                    let _ = ctx.store.put_verified_header(&header_to_row(&chain_hdr), now_ms());
+                    out.txs_orphaned +=
+                        detect_reorg_orphans_for_header(&ctx.store, &chain_hdr, now_ms()) as u64;
+                }
+            }
+        }
         out.tip_height = Some(tip.height);
     }
 
     if ctx.scheduler.is_spend_active() {
         return out;
+    }
+
+    // 1b. Quarantine any unconfirmed incoming (`cached`) transactions whose ancestry is
+    //     rejected/invalidated or fails local P2PKH verification so they can never be spent.
+    if let Ok(cached_txids) = ctx.store.list_spendable_cached_txids() {
+        for cached_tid in cached_txids {
+            if let Ok(Some((kind, bytes))) = ctx.store.get_tx_source_bytes(&cached_tid) {
+                let check = if kind == "beef" {
+                    handcash_bitcoin::beef::Beef::from_bytes(&bytes)
+                        .map_err(|e| format!("invalid cached BEEF: {e}"))
+                        .and_then(|mut beef| {
+                            beef.link_matching_bumps();
+                            crate::spend_pipeline::upgrade_beef_from_local_store(
+                                &ctx.store,
+                                &mut beef,
+                                std::slice::from_ref(&cached_tid),
+                            );
+                            crate::spend_pipeline::validate_beef_unproven_txs(
+                                &ctx.store,
+                                &beef,
+                                std::slice::from_ref(&cached_tid),
+                            )
+                            .map_err(|e| e.to_string())
+                        })
+                } else {
+                    crate::spend_pipeline::validate_raw_tx_against_store(&ctx.store, &bytes)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                };
+                if let Err(reason) = check {
+                    let _ = ctx.store.quarantine_invalid_cached_tx(&cached_tid, &reason, now);
+                }
+            }
+        }
     }
 
     // 2. Drain durable broadcast outbox (never aborts a signed tx on network silence).
@@ -265,25 +386,196 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
             let Ok(Some(bytes)) = ctx.store.get_blob(&entry.payload_blob_hash) else {
                 continue;
             };
-            match ctx.broadcaster.post_beef(&bytes).await {
+            let ts = now_ms();
+            if let Some((anc_txid, anc_reason)) =
+                find_permanently_rejected_ancestor(&ctx.store, &bytes)
+            {
+                if let Some(txid) = &entry.txid {
+                    let _ = ctx.store.mark_tx_blocked_by_rejected_ancestor(
+                        txid,
+                        &anc_txid,
+                        &anc_reason,
+                        ts,
+                    );
+                } else {
+                    let _ = ctx.store.mark_outbox_delivered(&entry.id, ts);
+                }
+                out.broadcasts_rejected += 1;
+                continue;
+            }
+            let (verdict, rejected_anc) = ctx.broadcaster.post_beef_chain(&bytes).await;
+            if let Some((anc_txid, BroadcastVerdict::ProvenRejected {
+                reason: anc_reason,
+                conflict_txid,
+                conflict_outpoints,
+                ..
+            })) = rejected_anc
+            {
+                let _ = ctx.store.mark_tx_rejected_with_conflicts(
+                    &anc_txid,
+                    "proven_rejected",
+                    &anc_reason,
+                    conflict_txid.as_deref(),
+                    &conflict_outpoints,
+                    ts,
+                );
+                if let Some(txid) = &entry.txid {
+                    let _ = ctx.store.mark_tx_blocked_by_rejected_ancestor(
+                        txid,
+                        &anc_txid,
+                        &anc_reason,
+                        ts,
+                    );
+                } else {
+                    let _ = ctx.store.mark_outbox_delivered(&entry.id, ts);
+                }
+                out.broadcasts_rejected += 1;
+                continue;
+            }
+            match verdict {
                 BroadcastVerdict::Accepted { .. } => {
-                    let _ = ctx.store.mark_outbox_delivered(&entry.id, now_ms());
+                    let _ = ctx.store.mark_outbox_delivered(&entry.id, ts);
                     if let Some(txid) = &entry.txid {
-                        let _ = ctx.store.update_tx_status(txid, "accepted", now_ms());
+                        let _ = ctx.store.update_tx_status_with_arc(txid, "accepted", Some("STORED"), ts);
                     }
                     out.broadcasts_accepted += 1;
                 }
-                BroadcastVerdict::ProvenRejected { .. } => {
-                    let _ = ctx.store.mark_outbox_delivered(&entry.id, now_ms());
+                BroadcastVerdict::ProvenRejected { reason, conflict_txid, conflict_outpoints, .. } => {
                     if let Some(txid) = &entry.txid {
-                        let _ = ctx.store.update_tx_status(txid, "proven_rejected", now_ms());
+                        let confirmed_double_spend = crate::spend_pipeline::is_confirmed_double_spend_rejection(
+                            &reason,
+                            conflict_txid.as_deref(),
+                            &conflict_outpoints,
+                        );
+                        if confirmed_double_spend || !crate::send::tx_is_locally_valid_in_store(&ctx.store, txid) {
+                            let _ = ctx.store.mark_tx_rejected_with_conflicts(
+                                txid,
+                                "proven_rejected",
+                                &reason,
+                                conflict_txid.as_deref(),
+                                &conflict_outpoints,
+                                ts,
+                            );
+                            out.broadcasts_rejected += 1;
+                        } else {
+                            let backoff_ms = 30_000i64 * (1i64 << entry.attempts.min(5));
+                            let _ = ctx.store.bump_outbox_retry_with_error(
+                                &entry.id,
+                                ts + backoff_ms,
+                                &reason,
+                                ts,
+                            );
+                        }
+                    } else {
+                        let _ = ctx.store.mark_outbox_delivered(&entry.id, ts);
+                        out.broadcasts_rejected += 1;
                     }
                 }
-                BroadcastVerdict::Retryable { .. } => {
+                BroadcastVerdict::Retryable { reason } => {
                     let backoff_ms = 15_000i64 * (1i64 << entry.attempts.min(5));
                     let _ = ctx
                         .store
-                        .bump_outbox_retry(&entry.id, now_ms() + backoff_ms, now_ms());
+                        .bump_outbox_retry_with_error(&entry.id, ts + backoff_ms, &reason, ts);
+                }
+            }
+        }
+    }
+
+    // 2b. Check Arcade landing status for unconfirmed transactions (seen / pending retry / rejected).
+    if !ctx.scheduler.is_spend_active() {
+        if let Ok(unconfirmed) = ctx.store.list_unconfirmed_landing_txids(6) {
+            for txid in unconfirmed {
+                if ctx.scheduler.is_spend_active() {
+                    break;
+                }
+                let ts = now_ms();
+                if let Ok(Some((kind, bytes))) = ctx.store.get_tx_source_bytes(&txid) {
+                    if kind == "beef" {
+                        if let Some((anc_txid, anc_reason)) =
+                            find_permanently_rejected_ancestor(&ctx.store, &bytes)
+                        {
+                            let _ = ctx.store.mark_tx_blocked_by_rejected_ancestor(
+                                &txid,
+                                &anc_txid,
+                                &anc_reason,
+                                ts,
+                            );
+                            out.broadcasts_rejected += 1;
+                            continue;
+                        }
+                    }
+                }
+                match ctx.broadcaster.fetch_arcade_tx_status(&txid).await {
+                    ArcadeTxQueryStatus::SeenOnNetwork { status } => {
+                        let _ = ctx.store.update_tx_status_with_arc(&txid, "seen", Some(&status), ts);
+                        out.txs_seen += 1;
+                    }
+                    ArcadeTxQueryStatus::Sent { status } => {
+                        let _ = ctx.store.update_tx_status_with_arc(&txid, "accepted", Some(&status), ts);
+                    }
+                    ArcadeTxQueryStatus::PendingRetry { status, reason } => {
+                        // Arcade stalled or its backing Teranode is syncing: immediately try
+                        // non-Arcade fallback miners (Bitails -> WhatsOnChain) if we have the
+                        // stored BEEF so valid sends land instead of looping on Arcade.
+                        let mut landed_via_fallback = false;
+                        if let Ok(Some(entry)) = ctx.store.requeue_outbox_broadcast_now(&txid, ts) {
+                            if let Ok(Some(bytes)) = ctx.store.get_blob(&entry.payload_blob_hash) {
+                                if let BroadcastVerdict::Accepted { .. } =
+                                    ctx.broadcaster.post_beef_fallback(&bytes).await
+                                {
+                                    let _ = ctx.store.mark_outbox_delivered(&entry.id, ts);
+                                    let _ = ctx.store.mark_tx_broadcast_accepted(
+                                        &txid,
+                                        Some("ANNOUNCED_TO_NETWORK"),
+                                        ts,
+                                    );
+                                    out.broadcasts_accepted += 1;
+                                    landed_via_fallback = true;
+                                }
+                            }
+                            if !landed_via_fallback {
+                                let _ = ctx.store.update_tx_status_with_arc(&txid, "queued", Some(&status), ts);
+                                let backoff_ms = 15_000i64 * (1i64 << entry.attempts.min(5));
+                                let _ = ctx.store.bump_outbox_retry_with_error(&entry.id, ts + backoff_ms, &reason, ts);
+                            }
+                        } else {
+                            let _ = ctx.store.update_tx_status_with_arc(&txid, "queued", Some(&status), ts);
+                        }
+                    }
+                    ArcadeTxQueryStatus::Rejected { reason, conflict_txid, conflict_outpoints, .. } => {
+                        let confirmed_double_spend = crate::spend_pipeline::is_confirmed_double_spend_rejection(
+                            &reason,
+                            conflict_txid.as_deref(),
+                            &conflict_outpoints,
+                        );
+                        if confirmed_double_spend || !crate::send::tx_is_locally_valid_in_store(&ctx.store, &txid) {
+                            let _ = ctx.store.mark_tx_rejected_with_conflicts(
+                                &txid,
+                                "proven_rejected",
+                                &reason,
+                                conflict_txid.as_deref(),
+                                &conflict_outpoints,
+                                ts,
+                            );
+                            out.broadcasts_rejected += 1;
+                        } else {
+                            // Validly signed tx rejected by Arcade for a non-double-spend reason:
+                            // keep change visible and retry via outbox/fallback broadcasters.
+                            if let Ok(Some(entry)) = ctx.store.requeue_outbox_broadcast_now(&txid, ts) {
+                                let backoff_ms = 30_000i64 * (1i64 << entry.attempts.min(5));
+                                let _ = ctx.store.bump_outbox_retry_with_error(
+                                    &entry.id,
+                                    ts + backoff_ms,
+                                    &reason,
+                                    ts,
+                                );
+                            }
+                            let _ = ctx.store.touch_tx_updated_at(&txid, ts);
+                        }
+                    }
+                    ArcadeTxQueryStatus::Unknown => {
+                        let _ = ctx.store.touch_tx_updated_at(&txid, ts);
+                    }
                 }
             }
         }
@@ -306,13 +598,47 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
         }
     }
 
-    if out.proofs_settled > 0 || out.broadcasts_accepted > 0 {
+    // 3b. Scan the active account's receive P2PKH address for incoming BSV funding UTXOs.
+    if !ctx.scheduler.is_spend_active() {
+        let is_testnet = ctx.account_id.starts_with("test:") || ctx.fetcher.is_testnet();
+        let receive_addr = ctx
+            .active_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|(deriver, _)| deriver.root_key().p2pkh_address(is_testnet).ok());
+        if let Some(addr) = receive_addr {
+            if let Ok(ing) = ingest_receive_address_utxos_with_context(ctx, &addr).await {
+                out.address_utxos_ingested = out.address_utxos_ingested.saturating_add(ing.imported);
+                out.address_sats_ingested = out.address_sats_ingested.saturating_add(ing.imported_sats);
+            }
+        }
+    }
+
+    // 3c. Recover any pre-fix self-sent BRC-29 PeerPay outputs whose derivation nonce was
+    //     previously discarded by `resolve_send_recipient`.
+    if !ctx.scheduler.is_spend_active() {
+        let rec = recover_legacy_self_peerpay_utxos_with_context(ctx).await;
+        out.address_utxos_ingested = out.address_utxos_ingested.saturating_add(rec.imported);
+        out.address_sats_ingested = out.address_sats_ingested.saturating_add(rec.imported_sats);
+    }
+
+    if expired_reservations_released > 0
+        || out.proofs_settled > 0
+        || out.broadcasts_accepted > 0
+        || out.broadcasts_rejected > 0
+        || out.txs_seen > 0
+        || out.txs_orphaned > 0
+    {
         let bal = ctx.store.balance_summary().ok();
         ctx.projector.mark_dirty(
             &ctx.account_id,
             ctx.generation,
             DirtySlices {
-                balance: out.proofs_settled > 0,
+                balance: expired_reservations_released > 0
+                    || out.proofs_settled > 0
+                    || out.broadcasts_rejected > 0
+                    || out.txs_orphaned > 0,
                 items: false,
                 activity: true,
                 sync: true,
@@ -322,6 +648,505 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
     }
 
     out
+}
+
+/// Verify and persist one discovered receive-address funding output (`satoshis > 1`)
+/// from its fetched BEEF or raw transaction bytes. Fails closed if the output does not
+/// exist, does not match `expected_script`, or does not match `expected_satoshis`.
+/// Returns `Ok(true)` when newly persisted, `Ok(false)` when already known in SQLite.
+pub fn ingest_discovered_address_output(
+    store: &AccountStore,
+    address: &str,
+    expected_script: &[u8],
+    txid: &str,
+    vout: u32,
+    expected_satoshis: u64,
+    confirmed: bool,
+    source_kind: TxSourceKind,
+    source_bytes: &[u8],
+    now_ms: i64,
+) -> Result<bool, String> {
+    let txid_low = txid.trim().to_ascii_lowercase();
+    if expected_satoshis <= 1 {
+        return Ok(false);
+    }
+    let outpoint = format!("{txid_low}.{vout}");
+    if !store
+        .get_utxos_by_outpoints(&[outpoint.clone()])
+        .map_err(|e| e.to_string())?
+        .is_empty()
+    {
+        return Ok(false);
+    }
+
+    let tx = match source_kind {
+        TxSourceKind::Beef => {
+            let beef = Beef::from_bytes(source_bytes)
+                .map_err(|e| format!("invalid BEEF for {txid_low}: {e}"))?;
+            beef.find_tx(&txid_low)
+                .cloned()
+                .ok_or_else(|| format!("tx {txid_low} missing from BEEF"))?
+        }
+        TxSourceKind::RawTx => handcash_bitcoin::tx::Transaction::from_bytes(source_bytes)
+            .map_err(|e| format!("invalid raw tx for {txid_low}: {e}"))?,
+    };
+    let actual_txid = tx.txid_hex().map_err(|e| format!("txid calc failed: {e}"))?;
+    if !actual_txid.eq_ignore_ascii_case(&txid_low) {
+        return Err(format!("fetched txid mismatch: expected {txid_low}, got {actual_txid}"));
+    }
+    let Some(tx_out) = tx.outputs.get(vout as usize) else {
+        return Err(format!("output {outpoint} out of range"));
+    };
+    if tx_out.satoshis != expected_satoshis {
+        return Err(format!(
+            "output {outpoint} satoshis mismatch: indexer={}, tx={}",
+            expected_satoshis, tx_out.satoshis
+        ));
+    }
+    if tx_out.locking_script != expected_script {
+        return Err(format!("output {outpoint} locking script does not pay {address}"));
+    }
+
+    let kind_str = match source_kind {
+        TxSourceKind::Beef => "beef",
+        TxSourceKind::RawTx => "raw",
+    };
+    store
+        .upsert_tx_blob(&txid_low, kind_str, source_bytes, now_ms)
+        .map_err(|e| e.to_string())?;
+    let script_hash = store
+        .put_blob("script", expected_script, now_ms)
+        .map_err(|e| e.to_string())?;
+    let rec = handcash_storage::UtxoRecord {
+        outpoint: outpoint.clone(),
+        txid: txid_low.clone(),
+        vout,
+        satoshis: tx_out.satoshis,
+        basket: "default".into(),
+        state: handcash_storage::UtxoState::Spendable,
+        is_change: true,
+        derivation_json: None,
+        script_blob_hash: Some(script_hash),
+        spent_by_txid: None,
+    };
+    store.upsert_utxo(&rec, now_ms).map_err(|e| e.to_string())?;
+
+    if let Some(pkh) = handcash_storage::pub_key_hash_hex_from_p2pkh(expected_script) {
+        if let Ok(key_state) = store.record_incoming_key_funding(
+            &pkh,
+            "tier1_counterparty_hash_locked",
+            "identity_rooted",
+            Some("receive_address"),
+            Some("identity_self"),
+            now_ms,
+        ) {
+            let policy = BillPolicy::default();
+            if key_state == "exposed" && tx_out.satoshis < policy.dust_threshold_sats {
+                let _ = store.quarantine_utxo(&outpoint, now_ms);
+            }
+        }
+    }
+
+    let title = format!("Received {} sats", tx_out.satoshis);
+    let _ = store.record_received_activity_if_missing(
+        &txid_low,
+        tx_out.satoshis,
+        &title,
+        Some(address),
+        confirmed,
+        now_ms,
+    );
+    Ok(true)
+}
+
+/// Scan `address` for unspent BSV funding UTXOs (`satoshis > 1`) not yet in local SQLite,
+/// hydrate each from BEEF/raw tx, verify its script and value, and ingest into `AccountStore`.
+pub async fn ingest_receive_address_utxos_with_context(
+    ctx: &BackgroundContext,
+    address: &str,
+) -> Result<AddressIngestSummary, String> {
+    let addr = address.trim();
+    if addr.is_empty() {
+        return Ok(AddressIngestSummary::default());
+    }
+    let expected_script = handcash_bitcoin::signer::address_to_locking_script(addr)
+        .map_err(|e| format!("invalid receive address {addr}: {e}"))?;
+    let is_testnet = ctx.account_id.starts_with("test:") || ctx.fetcher.is_testnet();
+    let fetcher = ctx.fetcher.with_testnet(is_testnet);
+    let rows = fetcher
+        .fetch_address_unspent(addr)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut summary = AddressIngestSummary {
+        scanned: rows.len(),
+        imported: 0,
+        imported_sats: 0,
+    };
+    if rows.is_empty() {
+        return Ok(summary);
+    }
+
+    let candidates: Vec<_> = rows.into_iter().filter(|r| r.satoshis > 1).collect();
+    if candidates.is_empty() {
+        return Ok(summary);
+    }
+    let candidate_ops: Vec<String> = candidates
+        .iter()
+        .map(|r| format!("{}.{}", r.txid, r.vout))
+        .collect();
+    let existing_ops: HashSet<String> = ctx
+        .store
+        .get_utxos_by_outpoints(&candidate_ops)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|u| u.outpoint)
+        .collect();
+    let missing: Vec<_> = candidates
+        .into_iter()
+        .filter(|r| !existing_ops.contains(&format!("{}.{}", r.txid, r.vout)))
+        .collect();
+    if missing.is_empty() {
+        return Ok(summary);
+    }
+
+    let now = now_ms();
+    for row in missing {
+        if ctx.scheduler.is_spend_active() {
+            break;
+        }
+        let Ok(src) = fetcher.fetch_tx_source(&row.txid, true).await else {
+            continue;
+        };
+        if let Ok(true) = ingest_discovered_address_output(
+            &ctx.store,
+            addr,
+            &expected_script,
+            &row.txid,
+            row.vout,
+            row.satoshis,
+            row.height.is_some_and(|h| h > 0),
+            src.kind,
+            &src.bytes,
+            now,
+        ) {
+            summary.imported += 1;
+            summary.imported_sats = summary.imported_sats.saturating_add(row.satoshis);
+        }
+    }
+
+    if summary.imported > 0 {
+        let bal = ctx.store.balance_summary().ok();
+        ctx.projector.mark_dirty(
+            &ctx.account_id,
+            ctx.generation,
+            DirtySlices {
+                balance: true,
+                items: false,
+                activity: true,
+                sync: true,
+            },
+            bal,
+        );
+    }
+    Ok(summary)
+}
+
+fn legacy_self_peerpay_scanned() -> &'static Mutex<HashSet<String>> {
+    static SCANNED: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    SCANNED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Recover self-sent BRC-29 PeerPay outputs created before immediate self-send ingestion
+/// was wired, where `resolve_send_recipient` derived `(prefix, suffix)` from
+/// `sha256("handcash-peerpay:{own_ik}:{t}")` and discarded the nonce.
+///
+/// Fail-closed: only persists an output when the derived BRC-29 private key's P2PKH
+/// locking script matches the transaction output's locking script byte-for-byte, and
+/// never overwrites or resurrects an outpoint already present in `utxos`.
+pub fn recover_legacy_self_peerpay_utxos(
+    store: &AccountStore,
+    deriver: &KeyDeriver,
+    account_scope: Option<&str>,
+    now_ms: i64,
+    max_lookback_ms: i64,
+) -> AddressIngestSummary {
+    recover_legacy_self_peerpay_utxos_inner(store, deriver, account_scope, now_ms, max_lookback_ms).0
+}
+
+fn recover_legacy_self_peerpay_utxos_inner(
+    store: &AccountStore,
+    deriver: &KeyDeriver,
+    account_scope: Option<&str>,
+    now_ms: i64,
+    max_lookback_ms: i64,
+) -> (AddressIngestSummary, usize) {
+    use base64::Engine as _;
+    use handcash_primitives::keys::Counterparty;
+    use sha2::{Digest, Sha256};
+
+    let mut summary = AddressIngestSummary::default();
+    let mut activity_added = 0usize;
+    let Ok(own_ik_low) = deriver.root_key().public_key_hex() else {
+        return (summary, activity_added);
+    };
+    let own_ik_low = own_ik_low.to_ascii_lowercase();
+    let Ok(page) = store.read_activity_page(None, 200) else {
+        return (summary, activity_added);
+    };
+
+    for row in page.rows {
+        if row.direction != "out" || row.kind != "send" {
+            continue;
+        }
+        let Some(cp) = row.counterparty.as_deref() else {
+            continue;
+        };
+        if !cp.trim().eq_ignore_ascii_case(&own_ik_low) {
+            continue;
+        }
+        let Some(txid) = row.txid.as_deref() else {
+            continue;
+        };
+        let txid_low = txid.trim().to_ascii_lowercase();
+        let scan_key = account_scope.map(|scope| format!("{scope}:{txid_low}"));
+        if let Some(ref k) = scan_key {
+            if legacy_self_peerpay_scanned()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(k)
+            {
+                continue;
+            }
+        }
+
+        let tx = match store.get_tx_raw_bytes(&txid_low) {
+            Ok(Some(raw)) => handcash_bitcoin::tx::Transaction::from_bytes(&raw).ok(),
+            _ => match store.get_tx_source_bytes(&txid_low) {
+                Ok(Some((kind, bytes))) if kind == "beef" => Beef::from_bytes(&bytes)
+                    .ok()
+                    .and_then(|b| b.find_tx(&txid_low).cloned()),
+                Ok(Some((_, bytes))) => handcash_bitcoin::tx::Transaction::from_bytes(&bytes).ok(),
+                _ => None,
+            },
+        };
+        let Some(tx) = tx else {
+            continue;
+        };
+
+        let candidates: Vec<(u32, u64, Vec<u8>)> = tx
+            .outputs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, o)| {
+                if o.satoshis > 1
+                    && o.locking_script.len() == 25
+                    && o.locking_script[0] == 0x76
+                    && o.locking_script[1] == 0xa9
+                    && o.locking_script[2] == 0x14
+                    && o.locking_script[23] == 0x88
+                    && o.locking_script[24] == 0xac
+                {
+                    Some((idx as u32, o.satoshis, o.locking_script.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if candidates.is_empty() {
+            if let Some(k) = scan_key {
+                legacy_self_peerpay_scanned()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(k);
+            }
+            continue;
+        }
+
+        let candidate_ops: Vec<String> = candidates
+            .iter()
+            .map(|(vout, _, _)| format!("{txid_low}.{vout}"))
+            .collect();
+        let existing_utxos = store
+            .get_utxos_by_outpoints(&candidate_ops)
+            .unwrap_or_default();
+        // Backfill the companion receive activity row for already-recovered self-send UTXOs.
+        for u in &existing_utxos {
+            if u.derivation_json
+                .as_deref()
+                .is_some_and(|d| d.contains("identity_self"))
+            {
+                let title = format!("Received {} sats", u.satoshis);
+                if store
+                    .record_received_activity_if_missing(
+                        &txid_low,
+                        u.satoshis,
+                        &title,
+                        Some(&own_ik_low),
+                        row.status == "mined",
+                        row.sort_ts_ms.saturating_add(1),
+                    )
+                    .unwrap_or(false)
+                {
+                    activity_added += 1;
+                }
+            }
+        }
+        let existing_ops: HashSet<String> = existing_utxos
+            .into_iter()
+            .map(|u| u.outpoint)
+            .collect();
+        let mut missing: Vec<(u32, u64, Vec<u8>)> = candidates
+            .into_iter()
+            .filter(|(vout, _, _)| !existing_ops.contains(&format!("{txid_low}.{vout}")))
+            .collect();
+        if missing.is_empty() {
+            if let Some(k) = scan_key {
+                legacy_self_peerpay_scanned()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(k);
+            }
+            continue;
+        }
+
+        summary.scanned += missing.len();
+        let anchor_ts = row.sort_ts_ms;
+        let own_cp = Counterparty::PublicKeyHex(own_ik_low.clone());
+        let try_ts = |t: i64, targets: &[(u32, u64, Vec<u8>)]| -> Option<(usize, String, String)> {
+            let nonce = Sha256::digest(format!("handcash-peerpay:{own_ik_low}:{t}").as_bytes());
+            let prefix = base64::engine::general_purpose::STANDARD.encode(&nonce[..12]);
+            let suffix = base64::engine::general_purpose::STANDARD.encode(&nonce[12..24]);
+            let key_id = format!("{prefix} {suffix}");
+            let sk = deriver
+                .derive_private_key(crate::send::BRC29_PROTOCOL, &key_id, own_cp.clone())
+                .ok()?;
+            let pk = sk.public_key_compressed().ok()?;
+            let script = handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey(&pk);
+            let pos = targets.iter().position(|(_, _, s)| *s == script)?;
+            Some((pos, prefix, suffix))
+        };
+
+        let mut recovered: Vec<(u32, u64, Vec<u8>, String, String)> = Vec::new();
+        let mut check_t = |t: i64| -> bool {
+            if missing.is_empty() {
+                return true;
+            }
+            if let Some((pos, prefix, suffix)) = try_ts(t, &missing) {
+                let (vout, sats, script) = missing.remove(pos);
+                recovered.push((vout, sats, script, prefix, suffix));
+            }
+            missing.is_empty()
+        };
+
+        let mut done = false;
+        for delta in 0..=max_lookback_ms.max(0) {
+            if check_t(anchor_ts.saturating_sub(delta)) {
+                done = true;
+                break;
+            }
+        }
+        if !done {
+            let forward_cap = max_lookback_ms.clamp(0, 1_000);
+            for delta in 1..=forward_cap {
+                if check_t(anchor_ts.saturating_add(delta)) {
+                    break;
+                }
+            }
+        }
+
+        for (vout, sats, script, prefix, suffix) in recovered {
+            let outpoint = format!("{txid_low}.{vout}");
+            let Ok(script_hash) = store.put_blob("script", &script, now_ms) else {
+                continue;
+            };
+            let deriv_json = serde_json::json!({
+                "protocol": "wallet payment",
+                "derivationPrefix": prefix,
+                "derivationSuffix": suffix,
+                "senderIdentityKey": own_ik_low,
+                "hygieneTier": "tier1_counterparty_hash_locked",
+                "provenance": "identity_rooted",
+                "privacyContext": "identity_self",
+            })
+            .to_string();
+            let rec = handcash_storage::UtxoRecord {
+                outpoint: outpoint.clone(),
+                txid: txid_low.clone(),
+                vout,
+                satoshis: sats,
+                basket: "default".into(),
+                state: handcash_storage::UtxoState::Spendable,
+                is_change: true,
+                derivation_json: Some(deriv_json),
+                script_blob_hash: Some(script_hash),
+                spent_by_txid: None,
+            };
+            if store.upsert_utxo(&rec, now_ms).is_ok() {
+                let title = format!("Received {} sats", sats);
+                if store
+                    .record_received_activity_if_missing(
+                        &txid_low,
+                        sats,
+                        &title,
+                        Some(&own_ik_low),
+                        row.status == "mined",
+                        row.sort_ts_ms.saturating_add(1),
+                    )
+                    .unwrap_or(false)
+                {
+                    activity_added += 1;
+                }
+                summary.imported += 1;
+                summary.imported_sats = summary.imported_sats.saturating_add(sats);
+            }
+        }
+
+        if let Some(k) = scan_key {
+            legacy_self_peerpay_scanned()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(k);
+        }
+    }
+
+    (summary, activity_added)
+}
+
+pub async fn recover_legacy_self_peerpay_utxos_with_context(
+    ctx: &BackgroundContext,
+) -> AddressIngestSummary {
+    let deriver = ctx
+        .active_keys
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(d, _)| d.clone());
+    let Some(deriver) = deriver else {
+        return AddressIngestSummary::default();
+    };
+    let store = Arc::clone(&ctx.store);
+    let account_id = ctx.account_id.clone();
+    let now = now_ms();
+    let (summary, activity_added) = tokio::task::spawn_blocking(move || {
+        recover_legacy_self_peerpay_utxos_inner(&store, &deriver, Some(&account_id), now, 60_000)
+    })
+    .await
+    .unwrap_or_default();
+    if summary.imported > 0 || activity_added > 0 {
+        let bal = ctx.store.balance_summary().ok();
+        ctx.projector.mark_dirty(
+            &ctx.account_id,
+            ctx.generation,
+            DirtySlices {
+                balance: summary.imported > 0,
+                items: false,
+                activity: true,
+                sync: summary.imported > 0,
+            },
+            bal,
+        );
+    }
+    summary
 }
 
 async fn settle_proof_request(ctx: &BackgroundContext, txid: &str) -> bool {
@@ -346,7 +1171,10 @@ async fn settle_proof_request(ctx: &BackgroundContext, txid: &str) -> bool {
     };
     let bump_bytes = bump.to_bytes();
     let now = now_ms();
-    let _ = ctx.store.upsert_tx_blob(txid, "beef", &src.bytes, now);
+    let compact_beef = beef
+        .to_atomic_bytes(txid)
+        .unwrap_or_else(|_| src.bytes.clone());
+    let _ = ctx.store.upsert_tx_blob(txid, "beef", &compact_beef, now);
     ctx.store
         .mark_tx_mined(txid, header.height, &merkle_root, &bump_bytes, now)
         .is_ok()
@@ -1189,5 +2017,266 @@ mod tests {
         assert_eq!(parsed.txs.len(), 9);
         assert!(parsed.has_matching_bump(&mined_id));
         assert!(parsed.find_tx(&wide_parent_id).is_none());
+    }
+
+    #[test]
+    fn ingest_discovered_address_output_verifies_persists_and_never_resurrects_spent() {
+        let tmp = std::env::temp_dir().join(format!("hc-addr-ingest-test-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = AccountStore::open(&tmp.join("wallet.sqlite3"), 2).unwrap();
+        let sk = handcash_primitives::keys::SecretKeyBytes::from_bytes([0x42u8; 32]).unwrap();
+        let addr = sk.p2pkh_address(false).unwrap();
+        let expected_script = handcash_bitcoin::signer::address_to_locking_script(&addr).unwrap();
+        let wrong_script = vec![0x76, 0xa9, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 0x88, 0xac];
+
+        let tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "11".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![
+                TxOutput {
+                    satoshis: 12_345,
+                    locking_script: expected_script.clone(),
+                },
+                TxOutput {
+                    satoshis: 1,
+                    locking_script: expected_script.clone(),
+                },
+                TxOutput {
+                    satoshis: 9_999,
+                    locking_script: wrong_script,
+                },
+            ],
+            lock_time: 0,
+        };
+        let raw = tx.to_bytes().unwrap();
+        let txid = tx.txid_hex().unwrap();
+
+        // 1. Valid funding output (>1 sat, matching script & value) ingests cleanly.
+        assert_eq!(
+            ingest_discovered_address_output(
+                &store,
+                &addr,
+                &expected_script,
+                &txid,
+                0,
+                12_345,
+                true,
+                TxSourceKind::RawTx,
+                &raw,
+                1_000,
+            )
+            .unwrap(),
+            true
+        );
+        let bal = store.balance_summary().unwrap();
+        assert_eq!(bal.spendable_sats, 12_345);
+        assert_eq!(bal.displayed_sats, 12_345);
+        let act = store.read_activity_page(None, 10).unwrap();
+        assert_eq!(act.rows.len(), 1);
+        assert_eq!(act.rows[0].direction, "in");
+        assert_eq!(act.rows[0].satoshis, 12_345);
+
+        // 2. Duplicate scan is a no-op.
+        assert_eq!(
+            ingest_discovered_address_output(
+                &store,
+                &addr,
+                &expected_script,
+                &txid,
+                0,
+                12_345,
+                true,
+                TxSourceKind::RawTx,
+                &raw,
+                2_000,
+            )
+            .unwrap(),
+            false
+        );
+
+        // 3. 1-sat output is skipped (not funding).
+        assert_eq!(
+            ingest_discovered_address_output(
+                &store,
+                &addr,
+                &expected_script,
+                &txid,
+                1,
+                1,
+                true,
+                TxSourceKind::RawTx,
+                &raw,
+                2_000,
+            )
+            .unwrap(),
+            false
+        );
+
+        // 4. Mismatched locking script fails closed.
+        assert!(ingest_discovered_address_output(
+            &store,
+            &addr,
+            &expected_script,
+            &txid,
+            2,
+            9_999,
+            true,
+            TxSourceKind::RawTx,
+            &raw,
+            2_000,
+        )
+        .is_err());
+
+        // 5. Spent outpoint is NEVER resurrected by stale indexer data.
+        let op = format!("{txid}.0");
+        assert!(store.mark_outpoint_spent(&op, Some(&"22".repeat(32)), 3_000).unwrap());
+        assert_eq!(store.balance_summary().unwrap().displayed_sats, 0);
+        assert_eq!(
+            ingest_discovered_address_output(
+                &store,
+                &addr,
+                &expected_script,
+                &txid,
+                0,
+                12_345,
+                true,
+                TxSourceKind::RawTx,
+                &raw,
+                4_000,
+            )
+            .unwrap(),
+            false
+        );
+        assert_eq!(store.balance_summary().unwrap().displayed_sats, 0);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn recover_legacy_self_peerpay_utxos_recovers_and_signs_pre_fix_self_send() {
+        use base64::Engine as _;
+        use handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey;
+        use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
+        use handcash_primitives::keys::{Counterparty, KeyDeriver, SecretKeyBytes};
+        use sha2::{Digest, Sha256};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hc-bg-self-peerpay-{}",
+            now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let store = AccountStore::open(&tmp.join("w.sqlite3"), 2).unwrap();
+        let sk = SecretKeyBytes::from_bytes([0x42u8; 32]).unwrap();
+        let deriver = KeyDeriver::new(sk);
+        let own_ik = deriver.root_key().public_key_hex().unwrap().to_ascii_lowercase();
+
+        // Simulate the pre-fix `resolve_send_recipient` BRC-29 derivation 1,234 ms before tx_signed.
+        let anchor_ts: i64 = 1_796_611_926_748;
+        let nonce_ts = anchor_ts - 1_234;
+        let nonce = Sha256::digest(format!("handcash-peerpay:{own_ik}:{nonce_ts}").as_bytes());
+        let prefix = base64::engine::general_purpose::STANDARD.encode(&nonce[..12]);
+        let suffix = base64::engine::general_purpose::STANDARD.encode(&nonce[12..24]);
+        let key_id = format!("{prefix} {suffix}");
+        let derived_pk = deriver
+            .derive_public_key(
+                crate::send::BRC29_PROTOCOL,
+                &key_id,
+                Counterparty::PublicKeyHex(own_ik.clone()),
+                false,
+            )
+            .unwrap();
+        let self_script = p2pkh_locking_script_from_pubkey(&derived_pk);
+        let change_pk = deriver.root_key().public_key_compressed().unwrap();
+        let change_script = p2pkh_locking_script_from_pubkey(&change_pk);
+
+        let tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "11".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![
+                TxOutput {
+                    satoshis: 5_000,
+                    locking_script: change_script.clone(),
+                },
+                TxOutput {
+                    satoshis: 1_000_000,
+                    locking_script: self_script.clone(),
+                },
+            ],
+            lock_time: 0,
+        };
+        let raw = tx.to_bytes().unwrap();
+        let txid = tx.txid_hex().unwrap();
+
+        // Commit as an outgoing send where only vout 0 (change) was recorded in utxos.
+        store
+            .commit_signed_tx(&handcash_storage::CommitSignedTx {
+                intent_id: "test-self-peerpay".into(),
+                txid: txid.clone(),
+                description: "Send 1000000 sats".into(),
+                kind: "send".into(),
+                net_satoshis: -1_000_106,
+                fee_sats: 106,
+                counterparty: Some(own_ik.clone()),
+                app_origin: None,
+                spent_outpoints: vec![],
+                new_outputs: vec![handcash_storage::NewOutputSpec {
+                    vout: 0,
+                    satoshis: 5_000,
+                    basket: "default".into(),
+                    is_change: true,
+                    derivation_json: None,
+                    script_bytes: Some(change_script),
+                }],
+                raw_tx: raw.clone(),
+                atomic_beef: raw,
+                now_ms: anchor_ts,
+            })
+            .unwrap();
+        assert_eq!(store.balance_summary().unwrap().displayed_sats, 5_000);
+
+        // Recover the missing vout 1 output.
+        let rec = recover_legacy_self_peerpay_utxos(&store, &deriver, None, anchor_ts + 5_000, 5_000);
+        assert_eq!(rec.imported, 1);
+        assert_eq!(rec.imported_sats, 1_000_000);
+        assert_eq!(store.balance_summary().unwrap().displayed_sats, 1_005_000);
+
+        // Both the send (out) and receive (in) activity rows must exist for the self-send.
+        let act = store.read_activity_page(None, 10).unwrap();
+        let tx_rows: Vec<_> = act
+            .rows
+            .iter()
+            .filter(|r| r.txid.as_deref() == Some(txid.as_str()))
+            .collect();
+        assert_eq!(tx_rows.len(), 2, "self-send must have send + receive rows");
+        assert!(tx_rows.iter().any(|r| r.direction == "out" && r.satoshis == -1_000_106));
+        assert!(tx_rows.iter().any(|r| r.direction == "in" && r.satoshis == 1_000_000));
+
+        // Verify the recovered UTXO's derivation_json derives the exact signing key for self_script.
+        let op = format!("{txid}.1");
+        let utxo = store.get_utxos_by_outpoints(&[op.clone()]).unwrap().remove(0);
+        let signing_sk = crate::send::derive_utxo_signing_key(&deriver, &utxo).unwrap();
+        let signing_pk = signing_sk.public_key_compressed().unwrap();
+        assert_eq!(p2pkh_locking_script_from_pubkey(&signing_pk), self_script);
+
+        // Second pass is a no-op.
+        let rec2 = recover_legacy_self_peerpay_utxos(&store, &deriver, None, anchor_ts + 6_000, 5_000);
+        assert_eq!(rec2.imported, 0);
+
+        // Spending the recovered UTXO prevents resurrection.
+        assert!(store.mark_outpoint_spent(&op, Some(&"22".repeat(32)), anchor_ts + 7_000).unwrap());
+        let rec3 = recover_legacy_self_peerpay_utxos(&store, &deriver, None, anchor_ts + 8_000, 5_000);
+        assert_eq!(rec3.imported, 0);
+        assert_eq!(store.balance_summary().unwrap().displayed_sats, 5_000);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

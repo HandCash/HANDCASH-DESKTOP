@@ -20,8 +20,8 @@ use handcash_machines::unlock::{
     password_progress, UnlockEvent, UnlockMachine, UnlockSetupFactor, UnlockState as MachineUnlockState,
 };
 use handcash_primitives::brc140::{
-    extract_brc140_shares, share_download_filename, slice_set_label, Brc140IssuedSet,
-    BRC140_DESTINATION_HINTS,
+    create_brc140_shares, extract_brc140_shares, share_download_filename, slice_set_label,
+    Brc140IssuedSet, BRC140_DEFAULT_THRESHOLD, BRC140_DEFAULT_TOTAL, BRC140_DESTINATION_HINTS,
 };
 use handcash_primitives::keys::MnemonicScheme;
 use std::collections::BTreeSet;
@@ -67,6 +67,52 @@ mod onboarding_completion_tests {
             assert_eq!(actor.context().error, None);
         }
     }
+}
+
+/// Route legacy HandCash recovery / BRC-100 migration entry actions.
+/// Under `recovery_only`, wallet creation is blocked so migration routes to phrase restore.
+/// Otherwise, arms the durable `handcash.cloud.migrationIntent.v1` checkpoint before entering
+/// wallet creation (1:1 with `src/components/AuthScreen.tsx:startBrc100Migration`).
+pub(crate) fn resolve_migration_entry_action(
+    services: &AppServices,
+    recovery_only: bool,
+) -> Result<AuthFormMode, String> {
+    if recovery_only {
+        services.cancel_cloud_migration_intent();
+        return Ok(AuthFormMode::Phrase);
+    }
+    if !services.arm_cloud_migration_intent() {
+        return Err("The migration checkpoint could not be saved. Check device storage and try again.".into());
+    }
+    Ok(AuthFormMode::Create)
+}
+
+/// Derive a standalone 2-of-3 BRC-140 slice set from a mnemonic when `CreateKeysBackupPanel`
+/// is rendered outside an unlocked `AppServices` context.
+pub(crate) fn issue_brc140_set_from_mnemonic(mnemonic: &str) -> Result<Brc140IssuedSet, String> {
+    let unlocked = handcash_primitives::vault::restore_vault_from_mnemonic(
+        "wallet",
+        mnemonic,
+        "",
+        "temp-brc140-preview-wrap",
+        "main",
+        MnemonicScheme::Brc157,
+    )
+    .map_err(|e| e.to_string())?;
+    let split = create_brc140_shares(
+        unlocked.master.key_hex(),
+        BRC140_DEFAULT_THRESHOLD,
+        BRC140_DEFAULT_TOTAL,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Brc140IssuedSet {
+        threshold: split.threshold,
+        total_shares: split.total_shares,
+        shares: split.shares,
+        integrity: split.integrity,
+        issued_at: crate::state::now_ms(),
+        origin: "issued".into(),
+    })
 }
 
 const AUTH_ENTRY_TAGLINES: &[&str] = &[
@@ -1125,6 +1171,7 @@ pub fn AuthFlow(
         let app_ctx = app_machine.context();
         let recovery_only = app_ctx.recovery_only;
         let recovery_notice = if recovery_only { app_ctx.error.clone() } else { None };
+        let svc_migrate_entry = Arc::clone(&services);
         return rsx! {
             section {
                 class: "auth-screen",
@@ -1167,7 +1214,10 @@ pub fn AuthFlow(
                         "data-aeon-part": "migrate",
                         onclick: move |_| {
                             error_msg.set(None);
-                            auth_mode.set(AuthFormMode::Create);
+                            match resolve_migration_entry_action(&svc_migrate_entry, recovery_only) {
+                                Ok(next_mode) => auth_mode.set(next_mode),
+                                Err(err) => error_msg.set(Some(err)),
+                            }
                         },
                         button::Label { "Recover an old HandCash wallet" }
                     }
@@ -1184,6 +1234,8 @@ pub fn AuthFlow(
 
     // ── DeviceSignInPanel (`src/components/DeviceSignInPanel.tsx`) ──
     if !is_locked && mode == AuthFormMode::Signin {
+        let recovery_only = app_machine.context().recovery_only;
+        let svc_migrate_signin = Arc::clone(&services);
         return rsx! {
             section {
                 class: "auth-screen",
@@ -1192,7 +1244,10 @@ pub fn AuthFlow(
                 DeviceSignInPanel {
                     on_start_migration: move |_| {
                         error_msg.set(None);
-                        auth_mode.set(AuthFormMode::Create);
+                        match resolve_migration_entry_action(&svc_migrate_signin, recovery_only) {
+                            Ok(next_mode) => auth_mode.set(next_mode),
+                            Err(err) => error_msg.set(Some(err)),
+                        }
                     },
                     on_other_ways: move |_| {
                         error_msg.set(None);
@@ -1212,8 +1267,11 @@ pub fn AuthFlow(
     }
 
     let is_restore = mode.is_restore_method();
+    let migration_armed = mode == AuthFormMode::Create && services.peek_cloud_migration_intent();
     let title = if is_restore {
         "Restore on this device"
+    } else if migration_armed {
+        "Migrate your HandCash wallet"
     } else if mode == AuthFormMode::Create {
         "Create wallet"
     } else {
@@ -1228,6 +1286,9 @@ pub fn AuthFlow(
             "Paste every BRC-140 key slice you have, one per line. HandCash finds two from the same set."
         }
         AuthFormMode::Key => "Paste your emergency root key (64 hex chars).",
+        AuthFormMode::Create if migration_armed => {
+            "Create a receiving wallet first. HandCash will open the encrypted legacy migration import next."
+        }
         AuthFormMode::Create => "Your keys stay on this device.",
         AuthFormMode::Unlock | AuthFormMode::Entry | AuthFormMode::Signin => {
             if (services.should_auto_unlock() || services.is_no_device_lock())
@@ -1295,7 +1356,16 @@ pub fn AuthFlow(
                     match mode {
                         AuthFormMode::Unlock | AuthFormMode::Entry | AuthFormMode::Signin => {
                             let pw = password.read().clone();
-                            match svc_submit.unlock_with_password(&pw) {
+                            let unlock_res = if pw.is_empty() && svc_submit.is_no_device_lock() {
+                                svc_submit.try_auto_unlock().unwrap_or_else(|| {
+                                    Err("This wallet has no unlock factor on this device. Restore from a backup.".into())
+                                })
+                            } else if pw.is_empty() && !svc_submit.has_memorable_password() {
+                                Err("This wallet has no unlock factor on this device. Restore from a backup.".into())
+                            } else {
+                                svc_submit.unlock_with_password(&pw)
+                            };
+                            match unlock_res {
                                 Ok(sum) => {
                                     password.set(String::new());
                                     unlock_chart.send(UnlockEvent::Success);
@@ -1725,12 +1795,30 @@ pub fn CreateKeysBackupPanel(
     mnemonic: String,
     #[props(default)] on_done: Option<EventHandler<()>>,
 ) -> Element {
+    let services = try_use_context::<Arc<AppServices>>();
     let mut backup_kind = use_signal(|| "phrase");
     let mut phrase_copied = use_signal(|| false);
+    let mut share_set = use_signal(|| Option::<Brc140IssuedSet>::None);
+    let mut split_error = use_signal(|| Option::<String>::None);
+    let mut saved_slices = use_signal(BTreeSet::<usize>::new);
+    let toast = use_signal(|| Option::<ToastNotice>::None);
+
     let cur_kind = *backup_kind.read();
     let words: Vec<String> = mnemonic.split_whitespace().map(ToString::to_string).collect();
-    let can_confirm = *phrase_copied.read();
+    let share_set_opt = share_set.read().clone();
+    let can_confirm = if cur_kind == "split" {
+        share_set_opt
+            .as_ref()
+            .is_some_and(|set| saved_slices.read().len() >= set.threshold)
+    } else {
+        *phrase_copied.read()
+    };
     let phrase_for_copy = mnemonic.clone();
+    let mnemonic_for_split = mnemonic.clone();
+    let mnemonic_for_rotate = mnemonic.clone();
+    let svc_for_split = services.clone();
+    let svc_for_rotate = services.clone();
+    let svc_for_confirm = services.clone();
     rsx! {
         div {
             class: "wallet-setup-config keys-backup",
@@ -1743,7 +1831,10 @@ pub fn CreateKeysBackupPanel(
                         role: "tab",
                         aria_selected: if cur_kind == "phrase" { "true" } else { "false" },
                         class: if cur_kind == "phrase" { "btn btn-primary keys-backup-tab" } else { "btn btn-ghost keys-backup-tab" },
-                        onclick: move |_| backup_kind.set("phrase"),
+                        onclick: move |_| {
+                            split_error.set(None);
+                            backup_kind.set("phrase");
+                        },
                         "Phrase"
                     }
                     button {
@@ -1751,21 +1842,65 @@ pub fn CreateKeysBackupPanel(
                         role: "tab",
                         aria_selected: if cur_kind == "split" { "true" } else { "false" },
                         class: if cur_kind == "split" { "btn btn-primary keys-backup-tab" } else { "btn btn-ghost keys-backup-tab" },
-                        onclick: move |_| backup_kind.set("split"),
+                        onclick: move |_| {
+                            split_error.set(None);
+                            if share_set.read().is_none() {
+                                let res = if let Some(ref svc) = svc_for_split {
+                                    svc.load_or_issue_brc140_set()
+                                } else {
+                                    issue_brc140_set_from_mnemonic(&mnemonic_for_split)
+                                };
+                                match res {
+                                    Ok(set) => {
+                                        saved_slices.set(BTreeSet::new());
+                                        share_set.set(Some(set));
+                                    }
+                                    Err(err) => split_error.set(Some(err)),
+                                }
+                            }
+                            backup_kind.set("split");
+                        },
                         "Key slices"
                     }
                 }
             }
             div { class: "keys-backup-body", "data-aeon-scroll": "hover",
-                div { class: "split-backup-shares",
-                    ol { class: "recovery-phrase-grid", "data-words": "{words.len()}",
-                        for (i, word) in words.iter().enumerate() {
-                            li { key: "{i}-{word}",
-                                span { class: "recovery-phrase-index", "{i + 1}" }
-                                span { class: "recovery-phrase-word", "{word}" }
+                if cur_kind == "phrase" {
+                    div { class: "split-backup-shares",
+                        ol { class: "recovery-phrase-grid", "data-words": "{words.len()}",
+                            for (i, word) in words.iter().enumerate() {
+                                li { key: "{i}-{word}",
+                                    span { class: "recovery-phrase-index", "{i + 1}" }
+                                    span { class: "recovery-phrase-word", "{word}" }
+                                }
                             }
                         }
                     }
+                } else if let Some(set) = share_set_opt {
+                    div { class: "split-backup-shares",
+                        KeySliceList {
+                            set,
+                            saved_indices: saved_slices,
+                            toast,
+                            on_rotate: move |_| {
+                                let res = if let Some(ref svc) = svc_for_rotate {
+                                    svc.rotate_brc140_set()
+                                } else {
+                                    issue_brc140_set_from_mnemonic(&mnemonic_for_rotate)
+                                };
+                                match res {
+                                    Ok(next_set) => {
+                                        saved_slices.set(BTreeSet::new());
+                                        share_set.set(Some(next_set));
+                                        split_error.set(None);
+                                    }
+                                    Err(err) => split_error.set(Some(err)),
+                                }
+                            },
+                        }
+                    }
+                } else if let Some(ref err) = *split_error.read() {
+                    p { class: "error", role: "alert", "{err}" }
                 }
             }
             footer { class: "keys-backup-foot",
@@ -1785,6 +1920,9 @@ pub fn CreateKeysBackupPanel(
                     class: "btn btn-primary",
                     disabled: !can_confirm,
                     onclick: move |_| {
+                        if let Some(ref svc) = svc_for_confirm {
+                            let _ = svc.mark_keys_backup_confirmed(cur_kind);
+                        }
                         if let Some(cb) = on_done {
                             cb.call(());
                         }

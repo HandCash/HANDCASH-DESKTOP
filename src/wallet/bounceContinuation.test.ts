@@ -62,7 +62,7 @@ describe('bounce continuation', () => {
     expect(url).toBe(`https://${HOST}/v1/tx-bounce/refund`)
     expect(JSON.parse(String(init.body))).toMatchObject({
       txid: TXID,
-      atomicBeef: [9, 9],
+      atomicBeef: 'CQk=',
       outputIndex: 0,
       senderIdentityKey: SENDER,
       derivationPrefix: 'abc',

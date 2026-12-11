@@ -1,30 +1,20 @@
 /**
- * A chain tracker that will not reject a payment it merely cannot see yet.
+ * A chain tracker that verifies merkle roots against the anchored BSV PoW
+ * header chain first, then falls back to multi-source quorum (never trusting a
+ * single disagreeing public API) while the anchored chain catches up.
  *
- * `Beef.verify` asks one question — "is this merkle root the real root at this
- * height?" — and everything that brings value into the wallet depends on the
- * answer: internalizing an ordinal, the AtomicBEEF check on a received item, the
- * input BEEF on a legacy sweep, the monitor's proof review.
- *
- * The interface only allows `true` or `false`, and that is the trap. A tracker
- * whose header store is behind the chain tip answers `false` for a height it has
- * simply never reached — indistinguishable, to the caller, from "this proof is
- * forged". The Chaintracks host sat 72 blocks behind while the user's payment was
- * mined above it, so every recent deposit was declared invalid and surfaced as
- * "valid AtomicBEEF" or "valid Beef when factoring options.trustSelf": wording
- * that blames the data for what was really a stale index.
- *
- * So `false` is only believed from a source that demonstrably holds the height in
- * question. Anything else — an error, a timeout, a height past the source's tip,
- * a 404 — is "unknown", and the question moves to the next source. `true` needs a
- * source to affirmatively confirm the root, so nothing is ever waved through
- * unverified. When no source can answer we throw rather than deny, because a
- * denial is permanent and wrong while a throw is retried on the next sync.
+ * `false` is only believed from the anchored chain or agreeing sources that
+ * demonstrably hold the height in question. Anything else — an error, a
+ * timeout, a height past the source's tip, a 404, or a conflict between
+ * independent sources — throws so the caller retries rather than permanently
+ * discarding a valid deposit or accepting a spoofed root.
  */
 import { withTimeout } from './timing'
 import type { ChainTracker } from '@bsv/sdk'
 
 import { appendAppLog } from './appLog'
+import { getBsvHeaderChain } from './bsvHeaderChain'
+import { isNetworkDisabled } from './networkPrefs'
 import { DEFAULT_BRC_CLOUD_BASE_URL } from './walletConfig'
 import { arcadeV2BaseUrl } from './arcadeV2'
 import type { Chain } from './vault'
@@ -41,19 +31,14 @@ type HeaderSource = {
 }
 
 const REQUEST_TIMEOUT_MS = 8_000
-/**
- * Chaintracks often hangs until the browser fires `net::ERR_TIMED_OUT` (~30s+).
- * Fail over to Bitails / WoC long before that so ingest and verify stay live.
- */
 const CHAINTRACKS_FAST_FAIL_MS = 3_000
-/** A tip moves every ~10 minutes; re-asking more often than this buys nothing. */
 const TIP_CACHE_MS = 30_000
-/** Don't re-probe a source that just failed on every single root. */
 const SOURCE_COOLDOWN_MS = 60_000
-/** Roots are immutable per height, so verdicts are cached — but bounded. */
 const VERDICT_CACHE_MAX = 500
+const ROOT_QUORUM = 2
 
 async function fetchJson(url: string): Promise<unknown | null> {
+  if (isNetworkDisabled()) return null
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
   try {
@@ -61,8 +46,6 @@ async function fetchJson(url: string): Promise<unknown | null> {
       signal: controller.signal,
       headers: { Accept: 'application/json' },
     })
-    // A rate-limited response has no CORS headers in a WebView and lands in the
-    // catch below as a network error; a 404 lands here. Neither is an answer.
     if (!res.ok) return null
     return await res.json()
   } catch {
@@ -92,15 +75,6 @@ function whatsOnChainSource(chain: Chain): HeaderSource {
   }
 }
 
-/**
- * Mainnet only, and deliberately tried first.
- *
- * The toolbox's own service rotation leans on WhatsOnChain for raw transactions,
- * UTXO scans and exchange rates, so by the time a merkle root needs checking the
- * device is often already rate-limited there — which a WebView reports as an
- * indistinguishable network failure. Bitails is a second opinion under a
- * separate budget.
- */
 function bitailsSource(): HeaderSource {
   return {
     name: 'Bitails',
@@ -110,7 +84,6 @@ function bitailsSource(): HeaderSource {
   }
 }
 
-/** Arcade V2 go-chaintracks — Babbage wallet-services header store. */
 function arcadeV2Source(chain: Chain): HeaderSource | null {
   const base = arcadeV2BaseUrl(chain)
   if (!base) return null
@@ -124,7 +97,6 @@ function arcadeV2Source(chain: Chain): HeaderSource | null {
   }
 }
 
-/** BRC-CLOUD HandCash Chain — KV-cached headers with Bitails/WoC upstream. */
 function handcashChainSource(): HeaderSource {
   const base = DEFAULT_BRC_CLOUD_BASE_URL.replace(/\/+$/, '')
   return {
@@ -160,8 +132,6 @@ function primarySource(primary: ChainTracker): {
   return {
     name: 'Arcade V2',
     check: async (root, height) => {
-      // Without knowing how far this tracker has synced, its `false` cannot be
-      // told apart from "not there yet" — so refuse to interpret it.
       const known = await tip()
       if (known == null || height > known) return 'unknown'
       try {
@@ -204,24 +174,19 @@ export function createFallbackChainTracker(
     }
   }
 
-  async function checkHeaderSource(
-    source: HeaderSource,
-    root: string,
-    height: number,
-  ): Promise<Verdict> {
-    const actual = await source.rootAt(height)
-    if (actual == null) {
-      noteUnreachable(source.name)
-      return 'unknown'
-    }
-    return actual.toLowerCase() === root.toLowerCase() ? 'valid' : 'invalid'
-  }
-
   return {
     async isValidRootForHeight(root: string, height: number): Promise<boolean> {
-      const key = `${height}:${root.toLowerCase()}`
+      const wanted = root.toLowerCase()
+      const key = `${height}:${wanted}`
       const cached = verdicts.get(key)
       if (cached !== undefined) return cached
+
+      // 1. Anchored BSV PoW header chain is authoritative without any API call.
+      const anchored = getBsvHeaderChain(chain)?.isValidRootForHeight(wanted, height)
+      if (anchored !== null && anchored !== undefined) {
+        remember(key, anchored)
+        return anchored
+      }
 
       let denied: string | null = null
 
@@ -231,39 +196,59 @@ export function createFallbackChainTracker(
           remember(key, true)
           return true
         }
-        // Keep the denial but keep asking: a stale tracker sounds exactly like
-        // this, and it is the reason deposits were being thrown away.
         if (verdict === 'invalid') denied = first.name
         else noteUnreachable(first.name)
       }
 
-      for (const source of headerSources) {
-        if (!usable(source.name)) continue
-        const verdict = await checkHeaderSource(source, root, height)
-        if (verdict === 'valid') {
-          if (denied != null && !loggedStale) {
-            loggedStale = true
-            appendAppLog(
-              'warn',
-              `[chaintracker] ${denied} rejected a root ${source.name} confirms at height ${height} — treating it as behind the tip`,
-            )
-          }
-          remember(key, true)
-          return true
-        }
-        if (verdict === 'invalid') {
-          // A source that served the header and disagrees about its root has
-          // genuinely answered the question.
-          remember(key, false)
-          return false
-        }
+      if (isNetworkDisabled()) {
+        throw new Error(`network access is disabled; cannot verify merkle root at height ${height}`)
       }
 
-      // Reached only when nothing could serve the header. A denial from the
-      // primary is deliberately not enough to end up here as `false`: it reports
-      // a tip separately from what its store can actually serve, so its `false`
-      // may still just mean "not indexed yet". Throwing is retried on the next
-      // sync; denying is permanent and silently eats the deposit.
+      // 2. Multi-source quorum fallback while the anchored header chain catches up.
+      let consensusRoot: string | null = null
+      let consensusSource = ''
+      let agreeCount = 0
+
+      for (const source of headerSources) {
+        if (!usable(source.name)) continue
+        const actual = await source.rootAt(height)
+        if (actual == null) {
+          noteUnreachable(source.name)
+          continue
+        }
+        const normalized = actual.toLowerCase()
+        if (consensusRoot == null) {
+          consensusRoot = normalized
+          consensusSource = source.name
+          agreeCount = 1
+          continue
+        }
+        if (consensusRoot !== normalized) {
+          appendAppLog(
+            'warn',
+            `[chaintracker] conflicting merkle roots at height ${height} between ${consensusSource} and ${source.name} — refusing both`,
+          )
+          throw new Error(
+            `conflicting merkle roots at height ${height} between ${consensusSource} and ${source.name}`,
+          )
+        }
+        agreeCount += 1
+        if (agreeCount >= ROOT_QUORUM) break
+      }
+
+      if (consensusRoot != null) {
+        const valid = consensusRoot === wanted
+        if (valid && denied != null && !loggedStale) {
+          loggedStale = true
+          appendAppLog(
+            'warn',
+            `[chaintracker] ${denied} rejected a root ${consensusSource} confirms at height ${height} — treating it as behind the tip`,
+          )
+        }
+        remember(key, valid)
+        return valid
+      }
+
       throw new Error(
         denied != null
           ? `${denied} rejected the merkle root at height ${height} and no independent source could confirm or refute it`
@@ -272,6 +257,11 @@ export function createFallbackChainTracker(
     },
 
     async currentHeight(): Promise<number> {
+      if (isNetworkDisabled()) {
+        const anchoredTip = getBsvHeaderChain(chain)?.tip().height
+        if (anchoredTip != null) return anchoredTip
+        throw new Error('network access is disabled; cannot report current height')
+      }
       if (first != null && usable(first.name)) {
         try {
           const height = await withTimeout(

@@ -30,9 +30,10 @@ pub const SWAP_FEE_BPS: u128 = 50;
 pub const FEE_FLOOR_CLAIMS: u128 = 10;
 pub const HANDCASH_SWAP_FEE_PUB: &str =
     "03a7844691b951beb4261441a53e5248fba582babb72ce189e8b21e8dfe8442487";
-pub const TAKER_LOCK_S: u64 = 36 * 3600;
-pub const MAKER_LOCK_S: u64 = 12 * 3600;
-pub const MAKER_FUND_WITHIN_S: u64 = 24 * 3600;
+pub const TAKER_LOCK_S: u64 = 72 * 3600;
+pub const MAKER_LOCK_S: u64 = 48 * 3600;
+pub const MAKER_FUND_WITHIN_S: u64 = 28 * 3600;
+pub const EXOLIX_PAYOUT_FOLLOW_MS: i64 = 2 * 24 * 3600 * 1000;
 pub const SWAP_RECORDS_KEY_BASE: &str = "handcash.swap.exolix.v1";
 
 const OFFER_DOMAIN: &str = "handcash swap offer v1\n";
@@ -705,6 +706,9 @@ pub fn swap_record_status_label(status: &str, stage: &str) -> &'static str {
     if stage == "pay-failed" {
         return "Deposit failed";
     }
+    if stage == "created" {
+        return "Deposit not paid";
+    }
     match status {
         "wait" => "Waiting for deposit",
         "confirmation" => "Confirming deposit",
@@ -716,6 +720,41 @@ pub fn swap_record_status_label(status: &str, stage: &str) -> &'static str {
         "refunded" => "Refunded",
         _ => "In progress",
     }
+}
+
+pub fn exolix_status_text(record: &SwapRecord) -> String {
+    if record.stage == "created" {
+        return "Opened, deposit not paid".into();
+    }
+    if record.stage == "pay-failed" {
+        return match record.error {
+            Some(ref e) if !e.is_empty() => format!("Deposit not paid — {e}"),
+            _ => "Deposit not paid".into(),
+        };
+    }
+    match record.status.as_str() {
+        "wait" => "Deposit sent, Exolix waiting for it".into(),
+        "confirmation" | "confirmed" => "Exolix confirming your deposit".into(),
+        "exchanging" => "Exolix swapping".into(),
+        "sending" => "Exolix paying out to this wallet".into(),
+        "success" => "Paid out to this wallet".into(),
+        "overdue" => "Expired at Exolix".into(),
+        "refunded" => "Refunded to this wallet".into(),
+        _ => "In progress".into(),
+    }
+}
+
+pub fn is_exolix_final(status: &str) -> bool {
+    matches!(status, "success" | "overdue" | "refunded")
+}
+
+pub fn should_follow_exolix_record(r: &SwapRecord, now_ms: i64) -> bool {
+    r.via == "exolix"
+        && r.stage == "paid"
+        && (!is_exolix_final(&r.status)
+            || (r.status != "overdue"
+                && r.payout_txid.is_none()
+                && now_ms - r.updated_at < EXOLIX_PAYOUT_FOLLOW_MS))
 }
 
 fn http_client() -> Result<reqwest::Client, String> {
@@ -807,9 +846,33 @@ pub async fn fetch_exolix_quote(
     })
 }
 
-/// Create an Exolix fixed-rate exchange and verify payout, refund, and deposit addresses
+/// Create an Exolix fixed-rate exchange and verify payout, refund, deposit address, and amounts
 /// against the confirmed quote before any coin leaves the wallet.
 pub async fn create_exolix_exchange(
+    from: MarketCoin,
+    to: MarketCoin,
+    pay: u128,
+    quoted_receive: u128,
+    own_withdrawal: &str,
+    own_refund: &str,
+    now_ms: i64,
+) -> Result<SwapRecord, String> {
+    create_exolix_exchange_at(
+        EXOLIX_TX_URL,
+        from,
+        to,
+        pay,
+        quoted_receive,
+        own_withdrawal,
+        own_refund,
+        now_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_exolix_exchange_at(
+    tx_url: &str,
     from: MarketCoin,
     to: MarketCoin,
     pay: u128,
@@ -833,7 +896,7 @@ pub async fn create_exolix_exchange(
         "rateType": "fixed",
     });
     let res = client
-        .post(EXOLIX_TX_URL)
+        .post(tx_url)
         .json(&payload)
         .send()
         .await
@@ -872,6 +935,18 @@ pub async fn create_exolix_exchange(
     }
     validate_coin_address(from, &deposit_address)
         .map_err(|e| format!("Exolix deposit address invalid for {}: {e}", from.code()))?;
+    if deposit_address.eq_ignore_ascii_case(own_refund.trim()) {
+        return Err("Exolix deposit address matched this wallet's refund address; refused.".into());
+    }
+    if let Some(actual_pay) = body.get("amount").and_then(|v| {
+        v.as_f64()
+            .and_then(|f| decimal_f64_to_units(from, f))
+            .or_else(|| v.as_str().and_then(|s| decimal_to_units(from, s)))
+    }) {
+        if actual_pay != pay {
+            return Err("Exolix deposit amount changed from the confirmed quote; refused before paying.".into());
+        }
+    }
     let actual_receive = body
         .get("amountTo")
         .and_then(|v| {
@@ -905,6 +980,221 @@ pub async fn create_exolix_exchange(
         created_at: now_ms,
         updated_at: now_ms,
     })
+}
+
+/// Poll Exolix for one exchange's latest status and optional payout txid (`fetchExolixStatus`).
+pub async fn fetch_exolix_status(
+    id: &str,
+    tx_url_base: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    let client = http_client()?;
+    let base = tx_url_base.unwrap_or(EXOLIX_TX_URL).trim_end_matches('/');
+    let url = format!("{base}/{id}");
+    let res = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Exolix status failed: {e}"))?;
+    if !res.status().is_success() {
+        return Err(format!("Exolix status HTTP {}", res.status().as_u16()));
+    }
+    let body: Value = res.json().await.unwrap_or(Value::Null);
+    let status = body
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|s| {
+            matches!(
+                *s,
+                "wait"
+                    | "confirmation"
+                    | "confirmed"
+                    | "exchanging"
+                    | "sending"
+                    | "success"
+                    | "overdue"
+                    | "refunded"
+            )
+        })
+        .ok_or_else(|| "Exolix returned an unknown status.".to_string())?
+        .to_string();
+    let payout_txid = body
+        .get("hashOut")
+        .and_then(|h| h.get("hash"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    Ok((status, payout_txid))
+}
+
+/// Poll Exolix for every open or payout-pending Exolix swap record (`refreshSwapRecords`).
+pub async fn refresh_exolix_swap_records(services: &crate::state::AppServices) -> usize {
+    refresh_exolix_swap_records_at(services, None).await
+}
+
+pub async fn refresh_exolix_swap_records_at(
+    services: &crate::state::AppServices,
+    tx_url_base: Option<&str>,
+) -> usize {
+    let now = crate::state::now_ms();
+    let mut updated = 0usize;
+    for mut rec in services.list_swap_records() {
+        if !should_follow_exolix_record(&rec, now) {
+            continue;
+        }
+        if let Ok((status, payout_txid)) = fetch_exolix_status(&rec.id, tx_url_base).await {
+            let payout_changed = payout_txid.is_some() && payout_txid != rec.payout_txid;
+            if status != rec.status || payout_changed {
+                rec.status = status;
+                if let Some(p) = payout_txid {
+                    rec.payout_txid = Some(p);
+                }
+                rec.updated_at = crate::state::now_ms();
+                services.save_swap_record(rec);
+                updated += 1;
+            }
+        }
+    }
+    if updated > 0 {
+        services.bump_patch();
+    }
+    updated
+}
+
+/// Execute a full Exolix swap matching TS `runSwap.ts:runExolix`:
+/// 1) verify spendable balance, 2) derive own payout & refund addresses,
+/// 3) create & validate Exolix exchange, 4) persist `stage: created` before paying,
+/// 5) pay the deposit from own wallet balance, 6) persist `stage: paid` (or `pay-failed`).
+pub async fn execute_exolix_swap(
+    services: &std::sync::Arc<crate::state::AppServices>,
+    from: MarketCoin,
+    to: MarketCoin,
+    pay_units: u128,
+    quoted_receive: u128,
+) -> Result<SwapRecord, String> {
+    execute_exolix_swap_with(services, from, to, pay_units, quoted_receive, None, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_exolix_swap_with(
+    services: &std::sync::Arc<crate::state::AppServices>,
+    from: MarketCoin,
+    to: MarketCoin,
+    pay_units: u128,
+    quoted_receive: u128,
+    exolix_tx_url: Option<&str>,
+    coin_explorer_base: Option<&str>,
+) -> Result<SwapRecord, String> {
+    if pay_units == 0 {
+        return Err("Enter a positive swap amount.".into());
+    }
+    if let Some(viewed_idx) = services.persisted_viewed_account_index() {
+        services.take_viewed_account_for_spend(viewed_idx).await?;
+    }
+    let summary = services
+        .current_session_summary()
+        .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+    let root = services
+        .active_root_secret()
+        .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+
+    // Check spendable balance before opening an Exolix exchange.
+    if from == MarketCoin::Bsv {
+        let bal = services
+            .engine
+            .read_balance(&summary.account_id, summary.generation)
+            .await
+            .map_err(|e| e.to_string())?;
+        if (bal.spendable_sats as u128) < pay_units {
+            return Err(format!(
+                "This wallet can spend {} BSV, less than {}.",
+                units_to_decimal(from, bal.spendable_sats as u128),
+                units_to_decimal(from, pay_units)
+            ));
+        }
+    } else if matches!(
+        from,
+        MarketCoin::Ltc | MarketCoin::Btc | MarketCoin::Bch | MarketCoin::Doge
+    ) {
+        let own_addr = crate::multicoin::derive_native_coin_address(&root, from, false)?;
+        let client = match coin_explorer_base {
+            Some(b) => crate::coin_tx::CoinChainClient::with_base_url(b)?,
+            None => crate::coin_tx::CoinChainClient::new()?,
+        };
+        let utxos = client.address_utxos(from, &own_addr).await?;
+        let spendable: u128 = utxos.iter().map(|u| u.value as u128).sum();
+        if spendable < pay_units {
+            return Err(format!(
+                "This wallet can spend {} {}, less than {}.",
+                units_to_decimal(from, spendable),
+                from.code(),
+                units_to_decimal(from, pay_units)
+            ));
+        }
+    } else {
+        return Err(format!("Exolix does not support paying from {}.", from.code()));
+    }
+
+    let own_withdrawal = services.derive_account_coin_address(to)?;
+    let own_refund = services.derive_account_coin_address(from)?;
+    let now = crate::state::now_ms();
+    let mut rec = create_exolix_exchange_at(
+        exolix_tx_url.unwrap_or(EXOLIX_TX_URL),
+        from,
+        to,
+        pay_units,
+        quoted_receive,
+        &own_withdrawal,
+        &own_refund,
+        now,
+    )
+    .await?;
+    // Persist created record BEFORE sending deposit so crashes never lose track of an exchange.
+    services.save_swap_record(rec.clone());
+
+    // Pay the deposit from own wallet balance.
+    let pay_res: Result<String, String> = if from == MarketCoin::Bsv {
+        services
+            .send_bsv_async(&rec.deposit_address, pay_units as u64, "Exolix swap")
+            .await
+    } else {
+        let client = match coin_explorer_base {
+            Some(b) => crate::coin_tx::CoinChainClient::with_base_url(b)?,
+            None => crate::coin_tx::CoinChainClient::new()?,
+        };
+        let own_addr = crate::multicoin::derive_native_coin_address(&root, from, false)?;
+        let utxos = client.address_utxos(from, &own_addr).await?;
+        let dest_script =
+            crate::coin_tx::address_to_coin_locking_script(from, &rec.deposit_address)?;
+        let fee_rate = client.fee_rate(from).await;
+        let (_tx, raw_hex, _txid, _fee) = crate::coin_tx::build_and_sign_coin_tx(
+            from,
+            &root,
+            &utxos,
+            &[(dest_script, pay_units as u64)],
+            fee_rate,
+        )?;
+        client.broadcast(from, &raw_hex).await
+    };
+
+    match pay_res {
+        Ok(txid) => {
+            rec.stage = "paid".into();
+            rec.txid = Some(txid);
+            rec.error = None;
+            rec.updated_at = crate::state::now_ms();
+            services.save_swap_record(rec.clone());
+            services.bump_patch();
+            Ok(rec)
+        }
+        Err(err) => {
+            rec.stage = "pay-failed".into();
+            rec.error = Some(err.clone());
+            rec.updated_at = crate::state::now_ms();
+            services.save_swap_record(rec);
+            services.bump_patch();
+            Err(err)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1017,6 +1307,33 @@ pub async fn publish_swap_offer(
         return Err(format!("Offer book refused the offer: {detail}"));
     }
     Ok(signed)
+}
+
+/// Tell the BRC-CLOUD offer book how much of a part-fillable standing offer has been taken.
+pub async fn report_swap_offer_filled(
+    nonce: &str,
+    filled: u128,
+    root: &SecretKeyBytes,
+) -> Result<(), String> {
+    let sig = sign_swap_offer_filled(nonce, filled, root)?;
+    let client = http_client()?;
+    let res = client
+        .post(swap_offer_book_url(&format!("/{nonce}/filled")))
+        .json(&json!({ "filled": filled.to_string(), "sig": sig }))
+        .send()
+        .await
+        .map_err(|e| format!("Offer fill report failed: {e}"))?;
+    if !res.status().is_success() {
+        let code = res.status().as_u16();
+        let body: Value = res.json().await.unwrap_or(Value::Null);
+        let detail = body
+            .get("error")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("HTTP {code}"));
+        return Err(format!("Offer book refused fill report: {detail}"));
+    }
+    Ok(())
 }
 
 /// Withdraw this wallet's standing offer by posting a signed cancel to BRC-CLOUD.

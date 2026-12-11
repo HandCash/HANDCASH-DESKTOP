@@ -8,10 +8,16 @@ import { getActiveWallet } from './session'
 import { type ActiveWallet } from './session'
 import {
   scanLegacyAddress,
+  scanAddressForUtxos,
   importLegacyUtxos,
   type LegacyScanResult,
   type LegacyUtxo,
 } from './legacyScan'
+import {
+  currentBsvReceiveAddress,
+  listIssuedBsvReceiveAddresses,
+  rotateBsvReceiveAddress,
+} from './bsvReceiveAddress'
 import { mergeIndexedTips, scanAddressOrdinalTxos } from './tipAddressScan'
 import { forgetLegacyImported } from './legacyImportGuard'
 import { retryableStuckSweeps } from './legacyStuckSweep'
@@ -368,10 +374,27 @@ export async function ingestLegacyAddressUtxos(
     })
   }
 
+  // Scan both the legacy root identity address (sweep-only) and all issued
+  // rotating non-identity BSV receive addresses so deposits on either are swept.
+  let issuedReceiveEntries: Array<{ index: number; address: string; key: { toHex(): string } }> = []
+  try {
+    if (active.rootKeyHex && active.identityKey) {
+      issuedReceiveEntries = listIssuedBsvReceiveAddresses(active, 0)
+    }
+  } catch {
+    issuedReceiveEntries = []
+  }
+
   // Inscribed 1Sat items are absent from a plain P2PKH address scan; the
   // ordinal index lists them.
-  const [addressScan, ordinalTxos, basketListed] = await Promise.all([
+  const [addressScan, rotatingScans, ordinalTxos, basketListed] = await Promise.all([
     scanLegacyAddress(active),
+    Promise.all(
+      issuedReceiveEntries.map(async (entry) => ({
+        entry,
+        scan: await scanAddressForUtxos(entry.address, active.chain, active),
+      })),
+    ),
     fundingOnly
       ? Promise.resolve<LegacyUtxo[]>([])
       : scanAddressOrdinalTxos(active.address, active.chain),
@@ -384,7 +407,53 @@ export async function ingestLegacyAddressUtxos(
   ])
   guard()
 
-  const scan = mergeIndexedTips(addressScan, ordinalTxos)
+  const spendKeys = new Map<string, string>()
+  const seenScanOps = new Set<string>()
+  const combinedUtxos: LegacyUtxo[] = []
+  let combinedSats = addressScan.sats
+  for (const u of addressScan.utxos) {
+    const key = outpointKey(u.outpoint)
+    seenScanOps.add(key)
+    combinedUtxos.push(u)
+    if (active.rootKeyHex) spendKeys.set(key, active.rootKeyHex)
+  }
+  let hasRotatingUtxos = false
+  let sawCurrentReceiveDeposit = false
+  let currentReceiveAddr: string | null = null
+  try {
+    if (issuedReceiveEntries.length > 0) {
+      currentReceiveAddr = currentBsvReceiveAddress(active).address
+    }
+  } catch {
+    currentReceiveAddr = null
+  }
+  for (const { entry, scan: rotScan } of rotatingScans) {
+    if (rotScan.utxos.length > 0 && currentReceiveAddr && entry.address === currentReceiveAddr) {
+      sawCurrentReceiveDeposit = true
+    }
+    const keyHex = entry.key.toHex()
+    for (const u of rotScan.utxos) {
+      const key = outpointKey(u.outpoint)
+      if (seenScanOps.has(key)) continue
+      seenScanOps.add(key)
+      combinedUtxos.push(u)
+      combinedSats += u.satoshis
+      spendKeys.set(key, keyHex)
+      hasRotatingUtxos = true
+    }
+  }
+  if (sawCurrentReceiveDeposit) {
+    try {
+      rotateBsvReceiveAddress(active)
+    } catch {
+      /* best-effort rotation */
+    }
+  }
+  const mergedAddressScan: LegacyScanResult = hasRotatingUtxos
+    ? { ...addressScan, sats: combinedSats, utxos: combinedUtxos }
+    : addressScan
+
+  const scan = mergeIndexedTips(mergedAddressScan, ordinalTxos)
   if (scan.utxos.length > 0) {
     console.info(
       `[chain-ingest] legacy address scan: ${scan.utxos.length} UTXO(s), ${scan.sats} sats via ${scan.source}`,
@@ -512,7 +581,10 @@ export async function ingestLegacyAddressUtxos(
   if (funding.length > 0) {
     yieldToSpendIfNeeded()
     guard()
-    let result = await importLegacyUtxos(funding, active)
+    const importOpts = hasRotatingUtxos ? { spendKeys } : undefined
+    let result = importOpts
+      ? await importLegacyUtxos(funding, active, importOpts)
+      : await importLegacyUtxos(funding, active)
     guard()
     importedFunding = result.imported
     fundingFailed = result.failed
@@ -531,7 +603,9 @@ export async function ingestLegacyAddressUtxos(
         console.warn(
           `[chain-ingest] ${retryable.length} legacy out(s) marked imported but ${scan.sats} sats still on address and no sweep tx on chain — retrying sweep`,
         )
-        result = await importLegacyUtxos(funding, active)
+        result = importOpts
+          ? await importLegacyUtxos(funding, active, importOpts)
+          : await importLegacyUtxos(funding, active)
         guard()
         importedFunding = result.imported
         fundingFailed = result.failed

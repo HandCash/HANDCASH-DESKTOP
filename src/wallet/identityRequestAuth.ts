@@ -1,4 +1,5 @@
 import { signIdentityText } from './messageboxAuth'
+import { isNetworkDisabled } from './networkPrefs'
 
 const BOUND_HEADERS = [
   'content-type', 'content-disposition', 'x-handcash-recipient', 'x-brc33-recipient',
@@ -41,5 +42,8 @@ export async function signedIdentityHeaders(rootKeyHex: string, scope: string, u
 /** Sign the exact final body immediately before each fetch, including retries. */
 export async function signedIdentityFetch(rootKeyHex: string, scope: string, url: string,
   init: RequestInit = {}): Promise<Response> {
+  if (isNetworkDisabled()) {
+    throw new Error('Network access is disabled in wallet settings.')
+  }
   return fetch(url, { ...init, headers: await signedIdentityHeaders(rootKeyHex, scope, url, init) })
 }

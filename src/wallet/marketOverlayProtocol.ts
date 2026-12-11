@@ -9,6 +9,30 @@ import {
   Signature,
   Utils,
 } from '@bsv/sdk'
+import { BRC29_PROTOCOL, brc29KeyID } from './brc29Keys'
+
+/** BRC-29 derivation prefix for per-settlement marketplace fee outputs (matches BRC-CLOUD brc29.js). */
+export const MARKET_FEE_DERIVATION_PREFIX = 'market-fee'
+
+/**
+ * Derive a fresh, per-settlement BRC-29 P2PKH fee address from the marketplace
+ * operator's `feeIdentityKey` and the listing's unique `nonce` (counterparty
+ * `anyone` so seller, buyer, and overlay derive the exact same address, while
+ * the operator derives the child private key from its root + `nonce`).
+ */
+export function deriveMarketFeeAddress(feeIdentityKey: string, nonce: string): string {
+  const pub = PublicKey.fromString(feeIdentityKey.trim().toLowerCase()).toString()
+  const suffix = nonce.trim().toLowerCase()
+  if (!/^[0-9a-f]{32}$/.test(suffix)) {
+    throw new Error('Invalid offer nonce for market fee derivation')
+  }
+  const child = new KeyDeriver('anyone').derivePublicKey(
+    BRC29_PROTOCOL,
+    brc29KeyID(MARKET_FEE_DERIVATION_PREFIX, suffix),
+    pub,
+  )
+  return child.toAddress('mainnet')
+}
 
 /** BRC-48 PushDrop field vocabulary for the HandCash 1Sat market overlay. */
 export const MARKET_OFFER_MAGIC = '1SAT-MARKET'
@@ -196,8 +220,17 @@ export function normalizeMarketOfferFields(
     if (payTo === identityAddress) throw new Error('Offer payTo is the seller identity address')
     new P2PKH().lock(payTo)
   }
-  if (PublicKey.fromString(feeIdentityKey).toAddress('mainnet') !== feePayTo) {
-    throw new Error('Offer fee address does not match fee identity')
+  const nonce = normalizeHex(value.nonce, 16, 'offer nonce')
+  const feeIdentityAddress = PublicKey.fromString(feeIdentityKey).toAddress('mainnet')
+  if (version === 1) {
+    if (feeIdentityAddress !== feePayTo) {
+      throw new Error('Offer fee address does not match fee identity')
+    }
+  } else {
+    const derivedFeeAddress = deriveMarketFeeAddress(feeIdentityKey, nonce)
+    if (feePayTo !== derivedFeeAddress && feePayTo !== feeIdentityAddress) {
+      throw new Error('Offer fee address does not match derived BRC-29 fee identity')
+    }
   }
   const grossPriceSats = Number(value.grossPriceSats)
   const feeBasisPoints = Number(value.feeBasisPoints)
@@ -243,7 +276,7 @@ export function normalizeMarketOfferFields(
     provenanceSize,
     provenanceVersion: 2,
     expiresAt,
-    nonce: normalizeHex(value.nonce, 16, 'offer nonce'),
+    nonce,
     depositSats: MARKET_OFFER_DEPOSIT_SATS,
     messagebox,
   }

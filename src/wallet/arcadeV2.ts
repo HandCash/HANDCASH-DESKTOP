@@ -104,15 +104,19 @@ const ARC_STATUS_NOT_FINAL = 476
 const PARENT_REJECTED_RE =
   /parent rejected \(ancestor ([0-9a-f]{64})\): retryable/i
 const NO_VERDICT_RE = /^no network verdict after \d+/i
+const TRANSIENT_NODE_RE =
+  /service_unavailable|node is syncing|accepts no unmined transactions|highest checkpoint|maximum batch size|too many requests|rate limit|temporarily|backpressure|unavailable|timed?\s*out/i
 const SPENT_BY_RE = /([0-9a-f]{64}):(\d+) utxo already spent by tx ([0-9a-f]{64})/i
 
 /** Interpret Arcade's authoritative transaction lifecycle response. */
 export function classifyArcadeTxStatus(body: unknown): ArcadeTxFate {
   if (body == null || typeof body !== 'object') return { kind: 'unknown' }
-  const record = body as { txStatus?: unknown; extraInfo?: unknown; status?: unknown }
+  const record = body as { txStatus?: unknown; extraInfo?: unknown; detail?: unknown; status?: unknown }
   const status = String(record.txStatus ?? '').trim().toUpperCase()
   const extraInfo = String(record.extraInfo ?? '').trim()
-  const reason = (extraInfo || status).slice(0, 240)
+  const detail = String(record.detail ?? '').trim()
+  const infoText = extraInfo || detail
+  const reason = (infoText || status).slice(0, 240)
   const code = Number(record.status)
   if (!status) return { kind: 'unknown' }
   if (status === 'REJECTED' && /parent rejected/i.test(reason) && /retryable/i.test(reason)) {
@@ -126,7 +130,14 @@ export function classifyArcadeTxStatus(body: unknown): ArcadeTxFate {
   if (status === 'REJECTED' && code === ARC_STATUS_NOT_FINAL) {
     return { kind: 'retryable', status, reason }
   }
-  if (status === 'REJECTED' && NO_VERDICT_RE.test(extraInfo)) {
+  if (
+    status === 'REJECTED' &&
+    (NO_VERDICT_RE.test(infoText) ||
+      code === 408 ||
+      code === 429 ||
+      (Number.isFinite(code) && code >= 500) ||
+      TRANSIENT_NODE_RE.test(infoText))
+  ) {
     return { kind: 'stalled', status, reason }
   }
   if (

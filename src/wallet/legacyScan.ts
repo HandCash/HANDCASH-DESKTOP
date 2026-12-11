@@ -1,3 +1,4 @@
+import { isNetworkDisabled } from './networkPrefs'
 import { sleep } from './timing'
 import { getActiveWallet } from './session'
 
@@ -692,6 +693,24 @@ async function enrichZeroSatRows(
 export async function scanLegacyAddress(active?: ActiveWallet | null): Promise<LegacyScanResult> {
   const wallet = active ?? getActiveWallet()
   if (!wallet) throw new Error('Wallet locked')
+  return scanAddressForUtxos(wallet.address, wallet.chain, wallet)
+}
+
+export async function scanAddressForUtxos(
+  address: string,
+  chain: Chain,
+  wallet?: ActiveWallet | null,
+): Promise<LegacyScanResult> {
+  if (isNetworkDisabled()) {
+    return {
+      address,
+      chain,
+      sats: 0,
+      utxos: [],
+      source: 'services',
+      error: 'Network access is disabled in wallet settings.',
+    }
+  }
 
   const now = Date.now()
   const starters: Array<() => Promise<LegacyScanResult>> = []
@@ -699,7 +718,7 @@ export async function scanLegacyAddress(active?: ActiveWallet | null): Promise<L
   if (isViteDevBrowser() && handcashChainLikelyUp() && now >= handcashChainCooldownUntil) {
     starters.push(async () => {
       try {
-        const result = await scanAddressViaHandcashChain(wallet.address, wallet.chain)
+        const result = await scanAddressViaHandcashChain(address, chain)
         handcashChainCooldownUntil = 0
         return result
       } catch (err) {
@@ -710,11 +729,11 @@ export async function scanLegacyAddress(active?: ActiveWallet | null): Promise<L
     })
   }
 
-  if (bitailsBase(wallet.chain)) {
+  if (bitailsBase(chain)) {
     if (now >= bitailsCooldownUntil) {
       starters.push(async () => {
         try {
-          const result = await scanAddressViaBitails(wallet.address, wallet.chain)
+          const result = await scanAddressViaBitails(address, chain)
           bitailsCooldownUntil = 0
           return result
         } catch (err) {
@@ -734,7 +753,7 @@ export async function scanLegacyAddress(active?: ActiveWallet | null): Promise<L
   if (handcashChainLikelyUp() && now >= handcashChainCooldownUntil) {
     starters.push(async () => {
       try {
-        const result = await scanAddressViaHandcashChain(wallet.address, wallet.chain)
+        const result = await scanAddressViaHandcashChain(address, chain)
         handcashChainCooldownUntil = 0
         return result
       } catch (err) {
@@ -752,9 +771,9 @@ export async function scanLegacyAddress(active?: ActiveWallet | null): Promise<L
   if (now >= wocCooldownUntil) {
     starters.push(async () => {
       try {
-        const woc = await scanAddressViaWhatsOnChain(wallet.address, wallet.chain)
+        const woc = await scanAddressViaWhatsOnChain(address, chain)
         wocCooldownUntil = 0
-        return await enrichZeroSatRows(woc, wallet)
+        return wallet ? await enrichZeroSatRows(woc, wallet) : woc
       } catch (err) {
         wocCooldownUntil = Date.now() + HOST_COOLDOWN_MS
         console.warn('[legacy-scan] WhatsOnChain failed', err)
@@ -765,13 +784,13 @@ export async function scanLegacyAddress(active?: ActiveWallet | null): Promise<L
     console.info('[legacy-scan] skipping WhatsOnChain (recently failed)')
   }
 
-  const services = wallet.services
+  const services = wallet?.services
   if (services) {
     starters.push(async () => {
       const viaServices = await scanAddressViaServices(
         services,
-        wallet.address,
-        wallet.chain,
+        address,
+        chain,
       )
       // Services sometimes omit satoshis (0) — those cannot be classified as funding.
       if (viaServices.utxos.length > 0 && viaServices.utxos.every((u) => !(u.satoshis > 0))) {
@@ -784,11 +803,11 @@ export async function scanLegacyAddress(active?: ActiveWallet | null): Promise<L
   }
 
   // BananaBlocks last — optional GorillaPool mirror, never preferred / never hedge #2.
-  if (bananablocksBase(wallet.chain)) {
+  if (bananablocksBase(chain)) {
     if (now >= bananablocksCooldownUntil) {
       starters.push(async () => {
         try {
-          const result = await scanAddressViaBananaBlocks(wallet.address, wallet.chain)
+          const result = await scanAddressViaBananaBlocks(address, chain)
           bananablocksCooldownUntil = 0
           return result
         } catch (err) {

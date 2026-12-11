@@ -16,7 +16,13 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use handcash_primitives::encoding::{decode_hex, encode_hex, sha256};
-use handcash_primitives::keys::{sign_ecdsa_compact, verify_ecdsa_der, SecretKeyBytes};
+use handcash_primitives::keys::{
+    brc78_decrypt, brc78_encrypt, sign_ecdsa_compact, sign_ecdsa_der, verify_ecdsa_der,
+    SecretKeyBytes,
+};
+use handcash_primitives::x25519_seal::{
+    open_from_self_x25519, seal_to_self_x25519, X25519_SEAL_MAGIC,
+};
 use handcash_shell::log_privacy::LogScrubber;
 use hkdf::Hkdf;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -74,6 +80,18 @@ pub fn prepare_scrubbed_log_payload(raw_logs: &str) -> (String, usize) {
         count += 1;
     }
     (out, count)
+}
+
+pub async fn upload_support_logs_guarded(
+    services: &AppServices,
+    upload_url: &str,
+    raw_logs: &str,
+    app_version: &str,
+) -> Result<LogUploadReceipt, String> {
+    if services.is_network_disabled() {
+        return Err("Network access is disabled.".into());
+    }
+    upload_support_logs(upload_url, raw_logs, app_version).await
 }
 
 pub async fn upload_support_logs(
@@ -159,16 +177,21 @@ pub fn check_history_upload_guard(
 
 const BRC39_MEDIA: &str = "application/vnd.brc39.wallet";
 
-pub fn resolved_history_base_url(services: &AppServices) -> String {
+/// Returns the configured remote BRC-39 backup base URL, or `None` when opted out (file-only mode)
+/// or when network access is disabled (`src/wallet/historyBackupPrefs.ts:resolveHistoryBackupBaseUrl`).
+pub fn resolved_history_base_url(services: &AppServices) -> Option<String> {
+    if services.is_network_disabled() {
+        return None;
+    }
     let prefs = services.load_history_backup_prefs();
     let candidate = prefs.effective_base_url().trim();
     if candidate.starts_with("https://")
         || candidate.starts_with("http://127.0.0.1")
         || candidate.starts_with("http://localhost")
     {
-        candidate.trim_end_matches('/').to_string()
+        Some(candidate.trim_end_matches('/').to_string())
     } else {
-        crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string()
+        None
     }
 }
 
@@ -275,7 +298,12 @@ pub async fn upload_brc39_cloud(
     held_here: bool,
     force_manual: bool,
 ) -> Result<String, String> {
-    let base = resolved_history_base_url(services);
+    if services.is_network_disabled() {
+        return Err("Network access is disabled.".into());
+    }
+    let Some(base) = resolved_history_base_url(services) else {
+        return Err("Cloud history backup is disabled (file-only mode). Set a backup URL first.".into());
+    };
     upload_brc39_cloud_with_base(services, &base, ciphertext_bytes, held_here, force_manual).await
 }
 
@@ -339,6 +367,9 @@ pub async fn upload_brc39_cloud_with_base(
     held_here: bool,
     force_manual: bool,
 ) -> Result<String, String> {
+    if services.is_network_disabled() {
+        return Err("Network access is disabled.".into());
+    }
     let (root, identity_key, account_id, generation, master_ik, account_index, chain) = {
         let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
         let active = guard.as_ref().ok_or("Wallet is locked.")?;
@@ -513,8 +544,13 @@ pub async fn download_brc39_cloud_for_key(
     services: &AppServices,
     root: &SecretKeyBytes,
 ) -> Result<Vec<u8>, String> {
+    if services.is_network_disabled() {
+        return Err("Network access is disabled.".into());
+    }
     let identity_key = root.public_key_hex().map_err(|e| e.to_string())?.to_ascii_lowercase();
-    let base = resolved_history_base_url(services);
+    let Some(base) = resolved_history_base_url(services) else {
+        return Err("Cloud history backup is disabled (file-only mode).".into());
+    };
     let url = history_backup_object_url(&base, &identity_key);
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -549,7 +585,12 @@ pub async fn download_brc39_cloud(services: &AppServices) -> Result<Vec<u8>, Str
 /// Fails closed when the backup host is unreachable or merge fails; succeeds when HTTP 404
 /// confirms no remote backup exists.
 pub async fn merge_arrived_for_spend(services: &AppServices) -> Result<String, String> {
-    let base = resolved_history_base_url(services);
+    if services.is_network_disabled() {
+        return Err("Network access is disabled; cannot load remote history.".into());
+    }
+    let Some(base) = resolved_history_base_url(services) else {
+        return Err("Cloud history backup is disabled (file-only mode); cannot load remote history.".into());
+    };
     merge_arrived_for_spend_with_base(services, &base).await
 }
 
@@ -557,6 +598,9 @@ pub async fn merge_arrived_for_spend_with_base(
     services: &AppServices,
     base: &str,
 ) -> Result<String, String> {
+    if services.is_network_disabled() {
+        return Err("Network access is disabled; cannot load remote history.".into());
+    }
     let (root, identity_key, account_id) = {
         let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
         let active = guard.as_ref().ok_or("Wallet is locked.")?;
@@ -1349,7 +1393,7 @@ fn set_local_holding(
             // BRC-249 displaced-holder safety: immediately stop background broadcast/monitor.
             services.engine.stop_background_for_account(&acct_id);
             services.clear_account_hydrated(&acct_id);
-            if was_here {
+            if (found || account_index == 0) && was_here {
                 enqueue_pending_handover(services, master_ik, account_index, identity_key, now_ms());
             }
         }
@@ -1383,12 +1427,207 @@ fn clear_vault_takeover_if_discovered(services: &AppServices, master_ik: &str) {
     }
 }
 
+fn read_vault_discovered(services: &AppServices, master_ik: &str) -> bool {
+    let store_key = format!("{}{master_ik}", crate::state::VAULT_ACCOUNTS_PREFIX);
+    services
+        .durable
+        .get(&store_key)
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("discovered").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
+}
+
+fn mark_vault_discovered(services: &AppServices, master_ik: &str) {
+    let store_key = format!("{}{master_ik}", crate::state::VAULT_ACCOUNTS_PREFIX);
+    let mut v = services
+        .durable
+        .get(&store_key)
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .unwrap_or_else(|| {
+            json!({
+                "version": 1,
+                "masterIdentityKey": master_ik,
+                "activeIndex": 0,
+                "accounts": [{
+                    "index": 0,
+                    "name": "Primary",
+                    "identityKey": master_ik,
+                }]
+            })
+        });
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("discovered".into(), serde_json::Value::Bool(true));
+        if let Ok(updated) = serde_json::to_string(&v) {
+            let _ = services.durable.set(&store_key, &updated, false);
+        }
+    }
+}
+
+/// Probe whether a remote BRC-39 history backup exists for `identity_key` (`HEAD`).
+/// Returns `Some(true)` on 2xx, `Some(false)` on 404, `None` on network/other error.
+async fn probe_remote_brc39_present(
+    client: &reqwest::Client,
+    history_base: &str,
+    root: &SecretKeyBytes,
+    identity_key: &str,
+) -> Option<bool> {
+    let url = history_backup_object_url(history_base, identity_key);
+    let headers = signed_identity_request_headers(
+        root, "history", "HEAD", &url, "", &[], now_ms(), "", "", "",
+    )
+    .ok()?;
+    let mut req = client.head(&url);
+    for (k, v) in headers {
+        req = req.header(k, v);
+    }
+    let resp = req.send().await.ok()?;
+    let status = resp.status().as_u16();
+    if resp.status().is_success() {
+        Some(true)
+    } else if status == 404 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+const DISCOVERY_GAP: usize = 5;
+const MAX_DISCOVERY_INDEX: u32 = 1000;
+const MAX_INCREMENTAL_DISCOVERY_SCAN: usize = 32;
+
+/// Discover additional BRC-208 vault sub-accounts beyond the highest locally listed index.
+///
+/// - Before initial discovery completes (`discovered != true`), scans up to `DISCOVERY_GAP`
+///   consecutive unused indices (checking both `holder.json` and remote BRC-39 backups).
+/// - Once discovered, when `force_probe_next` is true, probes `max_index + 1, ...` stopping
+///   on the first absent `holder.json` (1 lightweight request when no new account exists).
+pub async fn discover_vault_accounts(services: &AppServices, force_probe_next: bool) -> Vec<u32> {
+    if services.is_network_disabled() {
+        return Vec::new();
+    }
+    let Some(history_base) = resolved_history_base_url(services) else {
+        return Vec::new();
+    };
+    discover_vault_accounts_with_url(services, &history_base, force_probe_next).await
+}
+
+pub async fn discover_vault_accounts_with_url(
+    services: &AppServices,
+    history_base: &str,
+    force_probe_next: bool,
+) -> Vec<u32> {
+    if services.is_network_disabled() || history_base.trim().is_empty() {
+        return Vec::new();
+    }
+    let existing = services.list_vault_accounts();
+    let (master_ik, start_index) = {
+        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = guard.as_ref() else {
+            return Vec::new();
+        };
+        let next = existing.iter().map(|a| a.index).max().map(|m| m + 1).unwrap_or(1);
+        (active.vault.record.identity_key.clone(), next)
+    };
+    let already_discovered = read_vault_discovered(services, &master_ik);
+    if already_discovered && !force_probe_next {
+        return Vec::new();
+    }
+    let takeover = read_vault_takeover(services, &master_ik);
+    let device_id = services.get_or_create_device_id();
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+    else {
+        return Vec::new();
+    };
+
+    let mut found = Vec::new();
+    let mut misses = 0usize;
+    let mut scanned = 0usize;
+    let mut interrupted = false;
+    let mut index = start_index;
+    while index <= MAX_DISCOVERY_INDEX {
+        if already_discovered && scanned >= MAX_INCREMENTAL_DISCOVERY_SCAN {
+            break;
+        }
+        if !already_discovered && misses >= DISCOVERY_GAP {
+            break;
+        }
+        scanned += 1;
+        let (key, ik) = {
+            let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(active) = guard.as_ref() else {
+                break;
+            };
+            let Ok(k) = active.vault.master.account_private_key(index) else {
+                break;
+            };
+            let Ok(ik) = k.public_key_hex() else {
+                break;
+            };
+            (k, ik.to_ascii_lowercase())
+        };
+        match read_holder_record(&client, history_base, &key).await {
+            HolderRead::Record { record, .. } => {
+                let holding = LocalHolding::from_record(&record, &device_id);
+                set_local_holding(services, &master_ik, index, &ik, &holding);
+                found.push(index);
+                misses = 0;
+            }
+            HolderRead::Absent => {
+                if already_discovered {
+                    break;
+                }
+                match probe_remote_brc39_present(&client, history_base, &key, &ik).await {
+                    Some(true) => {
+                        let holding = if takeover {
+                            LocalHolding::Here { seq: 0 }
+                        } else {
+                            LocalHolding::Elsewhere {
+                                seq: 0,
+                                device_id: None,
+                            }
+                        };
+                        set_local_holding(services, &master_ik, index, &ik, &holding);
+                        found.push(index);
+                        misses = 0;
+                    }
+                    Some(false) => {
+                        misses += 1;
+                    }
+                    None => {
+                        interrupted = true;
+                        break;
+                    }
+                }
+            }
+            HolderRead::Unreachable(_) | HolderRead::Unsupported => {
+                interrupted = true;
+                break;
+            }
+        }
+        index = index.saturating_add(1);
+    }
+    if !already_discovered && !interrupted {
+        mark_vault_discovered(services, &master_ik);
+    }
+    found
+}
+
 /// Allocate the next BRC-208 vault account by reserving its `holder.json` remotely with
 /// `If-None-Match: *` (`src/wallet/vaultAccountHolding.ts:claimVaultAccount`).
 pub async fn claim_vault_account(
     services: &AppServices,
 ) -> Result<(crate::state::VaultAccountRow, crate::state::SessionSummary), String> {
-    let history_base = resolved_history_base_url(services);
+    let Some(history_base) = resolved_history_base_url(services) else {
+        if services.list_vault_accounts().iter().any(|a| !a.held_here) {
+            return Err(
+                "Another device holds this vault's wallets, and no backup host is configured to reserve a new one."
+                    .into(),
+            );
+        }
+        return services.create_vault_account();
+    };
     claim_vault_account_with_url(services, &history_base).await
 }
 
@@ -1639,7 +1878,12 @@ async fn release_account_record(
 
 /// Move an account held on another device to this device (BRC-249, `accountMove.ts` + `accountMoveMachine.ts`).
 pub async fn move_account_here(services: &AppServices, account_index: u32) -> Result<String, String> {
-    let history_base = resolved_history_base_url(services);
+    if services.is_network_disabled() {
+        return Err("Network access is disabled.".into());
+    }
+    let Some(history_base) = resolved_history_base_url(services) else {
+        return Err("Cloud history backup host is not configured (file-only mode).".into());
+    };
     let messagebox_base = default_messagebox_base(services);
     move_account_here_with_config(
         services,
@@ -1911,7 +2155,12 @@ pub async fn move_account_here_with_config(
 /// Reconcile local `vault-accounts` holding state against remote `holder.json` records
 /// (`src/wallet/vaultAccountHolding.ts:checkVaultAccountHoldings`).
 pub async fn reconcile_vault_holdings(services: &AppServices) {
-    let history_base = resolved_history_base_url(services);
+    if services.is_network_disabled() {
+        return;
+    }
+    let Some(history_base) = resolved_history_base_url(services) else {
+        return;
+    };
     reconcile_vault_holdings_with_url(services, &history_base, None).await;
 }
 
@@ -1920,7 +2169,7 @@ pub async fn reconcile_vault_holdings(services: &AppServices) {
 /// holding, fails closed if held elsewhere, and marks `HoldingFreshness` checked when held
 /// here (including when the backup host is unreachable or unsupported, per AGENTS.md).
 pub async fn ensure_holding_fresh(services: &AppServices) -> Result<(), String> {
-    let history_base = resolved_history_base_url(services);
+    let history_base = resolved_history_base_url(services).unwrap_or_default();
     ensure_holding_fresh_with_url(services, &history_base).await
 }
 
@@ -1973,6 +2222,14 @@ pub async fn reconcile_vault_holdings_with_url(
     history_base: &str,
     only_indices: Option<&[u32]>,
 ) {
+    if services.is_network_disabled() || history_base.trim().is_empty() {
+        return;
+    }
+    // On full reconciliation (unlock / periodic watch, never single-index spend-path checks),
+    // probe for additional accounts spun up on other devices so they appear immediately.
+    if only_indices.is_none() {
+        let _ = discover_vault_accounts_with_url(services, history_base, true).await;
+    }
     let rows = services.list_vault_accounts();
     let indices_to_check: Vec<u32> = match only_indices {
         Some(filter) => filter.to_vec(),
@@ -2093,7 +2350,12 @@ pub async fn reconcile_vault_holdings_with_url(
 /// Poll `account-holding` once for every locally held account and answer valid `release-request`s
 /// automatically (`src/wallet/accountMove.ts:serveHoldingChannel`).
 pub async fn serve_holding_channels_once(services: &AppServices) {
-    let history_base = resolved_history_base_url(services);
+    if services.is_network_disabled() {
+        return;
+    }
+    let Some(history_base) = resolved_history_base_url(services) else {
+        return;
+    };
     let messagebox_base = default_messagebox_base(services);
     serve_holding_channels_with_urls(services, &history_base, &messagebox_base).await;
 }
@@ -2103,6 +2365,9 @@ pub async fn serve_holding_channels_with_urls(
     history_base: &str,
     messagebox_base: &str,
 ) {
+    if services.is_network_disabled() || history_base.trim().is_empty() {
+        return;
+    }
     // Drive HoldingFreshness from real holding-service ticks so >15 s pauses
     // trigger FreshnessGap::ServePause and force a fresh holder.json check.
     let _ = services.engine.record_holding_serve_tick(now_ms() as u64);
@@ -2266,7 +2531,12 @@ pub(crate) async fn complete_accepted_release(
     local_seq: u64,
     is_active: bool,
 ) {
-    let history_base = resolved_history_base_url(services);
+    if services.is_network_disabled() {
+        return;
+    }
+    let Some(history_base) = resolved_history_base_url(services) else {
+        return;
+    };
     let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
@@ -2357,7 +2627,6 @@ const CUSTODY_JOURNAL_OBJECT: &str = "custody.journal";
 const NOTICE_JOURNAL_OBJECT: &str = "notices.journal";
 const CUSTODY_JOURNAL_INFO: &str = "handcash-custody-journal-v1";
 const NOTICE_JOURNAL_INFO: &str = "handcash-notice-journal-v1";
-const HANDOVER_SEAL_INFO: &str = "handcash-handover-seal-v1";
 const HANDOVER_PENDING_KEY: &str = "handcash.account-handover.pending.v1";
 pub const HANDOVER_PART_CHARS: usize = 150_000;
 pub const HANDOVER_MAX_PARTS: usize = 40;
@@ -2937,49 +3206,168 @@ fn enqueue_pending_handover(
     write_pending_handovers(services, &rows);
 }
 
-pub fn seal_handover_to_self(
-    root_key: &SecretKeyBytes,
-    identity_key: &str,
+/// Format a UTC millisecond timestamp as ISO-8601 (`YYYY-MM-DDTHH:MM:SS.sssZ`)
+/// matching JS `new Date().toISOString()` for BRC-169 §7 peer envelopes.
+fn iso8601_utc_from_ms(ms: i64) -> String {
+    let clamped = ms.max(0) as u64;
+    let secs = clamped / 1000;
+    let millis = clamped % 1000;
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hour = sod / 3600;
+    let min = (sod % 3600) / 60;
+    let sec = sod % 60;
+    // Howard Hinnant civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
+}
+
+/// Canonical RFC-8785 JSON preimage for BRC-169 §7 `PeerEnvelopeWire` metadata.
+fn peer_envelope_preimage(created: &str, recipient_ik: &str, sender_ik: &str) -> String {
+    let created_json = serde_json::to_string(created).unwrap_or_else(|_| "\"\"".to_string());
+    let recip_json = serde_json::to_string(recipient_ik).unwrap_or_else(|_| "\"\"".to_string());
+    let sender_json = serde_json::to_string(sender_ik).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        "{{\"created\":{created_json},\"metanetHandles\":\"1.0\",\"payment\":null,\"recipient\":{{\"identityKey\":{recip_json}}},\"sender\":{{\"identityKey\":{sender_json}}}}}"
+    )
+}
+
+/// Seal `plaintext` into a BRC-169 §7 peer envelope with BRC-78 ciphertext,
+/// byte-compatible with TS `src/wallet/messageEnvelope.ts::sealPeerMessage`.
+pub fn seal_peer_message(
+    sender_key: &SecretKeyBytes,
+    recipient_identity_key: &str,
     plaintext: &str,
 ) -> Result<String, String> {
-    let key_bytes = derive_journal_aes_key(HANDOVER_SEAL_INFO, root_key, identity_key)?;
-    let cipher = Aes256Gcm::new_from_slice(&key_bytes).map_err(|e| e.to_string())?;
-    let mut iv = [0u8; 12];
-    SystemRandom::new()
-        .fill(&mut iv)
-        .map_err(|_| "RNG failure".to_string())?;
-    let ct = cipher
-        .encrypt(Nonce::from_slice(&iv), plaintext.as_bytes())
-        .map_err(|_| "handover seal failed".to_string())?;
+    let sender_ik = encode_hex(&sender_key.public_key_compressed().map_err(|e| e.to_string())?);
+    let recip_ik = recipient_identity_key.trim().to_ascii_lowercase();
+    let cipher = brc78_encrypt(plaintext.as_bytes(), sender_key, &recip_ik)
+        .map_err(|e| format!("BRC-78 seal failed: {e}"))?;
+    let created = iso8601_utc_from_ms(now_ms());
+    let preimage = peer_envelope_preimage(&created, &recip_ik, &sender_ik);
+    let digest = sha256(preimage.as_bytes());
+    let sig_der = sign_ecdsa_der(sender_key, &digest).map_err(|e| e.to_string())?;
     Ok(json!({
-        "v": 1,
-        "seal": "brc78-self",
-        "iv": BASE64.encode(iv),
-        "ct": BASE64.encode(ct),
+        "metanetHandles": "1.0",
+        "recipient": { "identityKey": recip_ik },
+        "sender": { "identityKey": sender_ik },
+        "created": created,
+        "payment": serde_json::Value::Null,
+        "content": BASE64.encode(&cipher),
+        "signature": encode_hex(&sig_der),
     })
     .to_string())
 }
 
+/// Verify and open a BRC-169 §7 + BRC-78 peer envelope, byte-compatible with
+/// TS `src/wallet/messageEnvelope.ts::openPeerMessage`.
+pub fn open_peer_message(
+    recipient_key: &SecretKeyBytes,
+    sealed_body: &str,
+    expected_sender_identity_key: Option<&str>,
+) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(sealed_body.trim()).ok()?;
+    if v.get("metanetHandles").and_then(serde_json::Value::as_str) != Some("1.0") {
+        return None;
+    }
+    if !v.get("payment").is_none_or(serde_json::Value::is_null) {
+        return None;
+    }
+    let created = v.get("created")?.as_str()?;
+    let recipient_ik = v
+        .get("recipient")?
+        .get("identityKey")?
+        .as_str()?
+        .trim()
+        .to_ascii_lowercase();
+    let sender_ik = v
+        .get("sender")?
+        .get("identityKey")?
+        .as_str()?
+        .trim()
+        .to_ascii_lowercase();
+    let content_b64 = v.get("content")?.as_str()?;
+    let sig_hex = v.get("signature")?.as_str()?;
+    let self_ik = encode_hex(&recipient_key.public_key_compressed().ok()?);
+    if recipient_ik != self_ik {
+        return None;
+    }
+    if let Some(expected) = expected_sender_identity_key {
+        if sender_ik != expected.trim().to_ascii_lowercase() {
+            return None;
+        }
+    }
+    let sender_pk = decode_hex(&sender_ik).ok()?;
+    let sig_der = decode_hex(sig_hex.trim()).ok()?;
+    let preimage = peer_envelope_preimage(created, &recipient_ik, &sender_ik);
+    let digest = sha256(preimage.as_bytes());
+    if !verify_ecdsa_der(&sender_pk, &digest, &sig_der).unwrap_or(false) {
+        return None;
+    }
+    let cipher = BASE64.decode(content_b64.trim()).ok()?;
+    // Verify BRC-78 sender pubkey matches the signed envelope sender.
+    if cipher.len() < 4 + 33 || &cipher[4..37] != sender_pk.as_slice() {
+        return None;
+    }
+    let plain = brc78_decrypt(&cipher, recipient_key).ok()?;
+    String::from_utf8(plain).ok()
+}
+
+const HANDOVER_X25519_CONTEXT: &[u8] = b"handcash-handover-v2";
+
+/// Seal a BRC-249 handover payload to self using RFC 7748 X25519 + RFC 5869 HKDF-SHA-256
+/// + AES-256-GCM (`HCX1`, zero BRC-2 `V2C * P2S`).
+pub fn seal_handover_to_self(
+    root_key: &SecretKeyBytes,
+    _identity_key: &str,
+    plaintext: &str,
+) -> Result<String, String> {
+    let sealed = seal_to_self_x25519(root_key, HANDOVER_X25519_CONTEXT, plaintext.as_bytes())
+        .map_err(|e| format!("X25519 handover seal failed: {e}"))?;
+    Ok(BASE64.encode(&sealed))
+}
+
+/// Open a BRC-249 handover payload sealed to self (`HCX1` X25519 + HKDF-SHA-256 first,
+/// with backward-compatible fallback for legacy BRC-169 §7 / raw BRC-78 envelopes).
 pub fn open_handover_from_self(
     root_key: &SecretKeyBytes,
     identity_key: &str,
     sealed_body: &str,
 ) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(sealed_body).ok()?;
-    if v.get("v").and_then(serde_json::Value::as_u64) != Some(1)
-        || v.get("seal").and_then(serde_json::Value::as_str) != Some("brc78-self")
-    {
-        return None;
+    if let Ok(raw) = BASE64.decode(sealed_body.trim()) {
+        if raw.starts_with(&X25519_SEAL_MAGIC) {
+            let plain = open_from_self_x25519(root_key, HANDOVER_X25519_CONTEXT, &raw).ok()?;
+            return String::from_utf8(plain).ok();
+        }
     }
-    let iv = BASE64.decode(v.get("iv")?.as_str()?).ok()?;
-    if iv.len() != 12 {
-        return None;
+    let self_ik = encode_hex(&root_key.public_key_compressed().ok()?);
+    let expected = if identity_key.trim().is_empty() {
+        self_ik.as_str()
+    } else {
+        identity_key.trim()
+    };
+    if let Some(plain) = open_peer_message(root_key, sealed_body, Some(expected)) {
+        return Some(plain);
     }
-    let ct = BASE64.decode(v.get("ct")?.as_str()?).ok()?;
-    let key_bytes = derive_journal_aes_key(HANDOVER_SEAL_INFO, root_key, identity_key).ok()?;
-    let cipher = Aes256Gcm::new_from_slice(&key_bytes).ok()?;
-    let plain = cipher.decrypt(Nonce::from_slice(&iv), ct.as_slice()).ok()?;
-    String::from_utf8(plain).ok()
+    // Also accept raw base64 BRC-78 binary sealed directly to self.
+    let raw = BASE64.decode(sealed_body.trim()).ok()?;
+    if raw.len() >= 4 + 33 && raw[0..4] == [0x42, 0x42, 0x10, 0x33] {
+        let expected_pk = decode_hex(expected).ok()?;
+        if &raw[4..37] == expected_pk.as_slice() {
+            let plain = brc78_decrypt(&raw, root_key).ok()?;
+            return String::from_utf8(plain).ok();
+        }
+    }
+    None
 }
 
 fn split_handover_parts(
@@ -4161,9 +4549,16 @@ mod tests {
             assert!(read_pending_handovers(&svc).is_empty());
             let sent = mbox_sent.lock().unwrap().clone();
             assert_eq!(sent.len(), 1, "expected 1 sealed custody handover part");
+            let sent_raw = BASE64.decode(sent[0].trim()).expect("X25519 handover base64");
+            assert_eq!(&sent_raw[0..4], &X25519_SEAL_MAGIC, "handover must seal with X25519 HCX1, not BRC-2/78");
+            let wrong_key = SecretKeyBytes::random();
+            assert!(open_handover_from_self(&wrong_key, &sum.identity_key, &sent[0]).is_none());
             let opened = open_handover_from_self(&key, &sum.identity_key, &sent[0]).unwrap();
             let part = parse_handover_part(&opened, &sum.identity_key).unwrap();
             assert_eq!(part.kind.as_deref(), Some("custody"));
+            // Legacy BRC-78 handover payloads remain readable for cross-version migration.
+            let legacy_env = seal_peer_message(&key, &sum.identity_key, &opened).unwrap();
+            assert_eq!(open_handover_from_self(&key, &sum.identity_key, &legacy_env).as_deref(), Some(opened.as_str()));
 
             // Sealed journal round-trip parity check.
             let root = notice_journal_root(&svc, "test", &sum.identity_key);
@@ -4179,6 +4574,103 @@ mod tests {
 
             server.abort();
             let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn reconcile_discovers_newly_spun_up_remote_account_without_clicking_add() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let store: std::sync::Arc<std::sync::Mutex<HashMap<String, (String, String)>>> =
+                std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let store_srv = std::sync::Arc::clone(&store);
+            let server = tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut seq_etag = 0u64;
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let st = std::sync::Arc::clone(&store_srv);
+                    seq_etag += 1;
+                    let etag_num = seq_etag;
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 65536];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        let mut parts = first.split_whitespace();
+                        let method = parts.next().unwrap_or("GET");
+                        let path = parts.next().unwrap_or("/").to_string();
+                        let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("").to_string();
+                        let has_inm = req.to_ascii_lowercase().contains("if-none-match: *");
+                        let (status, extra_hdr, resp_body) = {
+                            let mut g = st.lock().unwrap();
+                            if method == "GET" && path.ends_with("/holder.json") {
+                                if let Some((b, et)) = g.get(&path) {
+                                    ("200 OK", format!("ETag: {et}\r\n"), b.clone())
+                                } else {
+                                    ("404 Not Found", String::new(), "{}".into())
+                                }
+                            } else if method == "PUT" && path.ends_with("/holder.json") {
+                                if has_inm && g.contains_key(&path) {
+                                    ("412 Precondition Failed", String::new(), "{}".into())
+                                } else {
+                                    let et = format!("\"e{etag_num}\"");
+                                    g.insert(path, (body.clone(), et.clone()));
+                                    ("200 OK", format!("ETag: {et}\r\n"), body)
+                                }
+                            } else {
+                                ("404 Not Found", String::new(), "{}".into())
+                            }
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let base = format!("http://{addr}");
+            let dir_a = std::env::temp_dir().join(format!("hc-disc-a-{}-{}", std::process::id(), now_ms()));
+            let dir_b = std::env::temp_dir().join(format!("hc-disc-b-{}-{}", std::process::id(), now_ms()));
+            let svc_a = AppServices::open_in(dir_a.clone(), false).unwrap();
+            let svc_b = AppServices::open_in(dir_b.clone(), false).unwrap();
+            let _ = svc_a.durable.set(crate::state::DEVICE_ID_STORAGE_KEY, "dev-a", false);
+            let _ = svc_b.durable.set(crate::state::DEVICE_ID_STORAGE_KEY, "dev-b", false);
+            let phrase = "absurd avoid scissors anxiety gather lottery category door army half long cage bachelor another expect people blade school educate curtain scrub monitor lady beyond";
+            let _ = svc_a
+                .restore_vault("alice", phrase, "", "Pass1234!", "main", handcash_primitives::keys::MnemonicScheme::Brc157)
+                .unwrap();
+            let _ = svc_b
+                .restore_vault("alice", phrase, "", "Pass1234!", "main", handcash_primitives::keys::MnemonicScheme::Brc157)
+                .unwrap();
+
+            // Device A finishes initial reconcile (only account 0 exists; marked discovered).
+            reconcile_vault_holdings_with_url(&svc_a, &base, None).await;
+            assert_eq!(svc_a.list_vault_accounts().len(), 1);
+
+            // Device B spins up Wallet 1 via claim_vault_account_with_url.
+            let (row1, _) = claim_vault_account_with_url(&svc_b, &base).await.unwrap();
+            assert_eq!(row1.index, 1);
+
+            // Device A reconciles again (without hitting '+') -> must immediately discover Wallet 1.
+            let snap_before = svc_a.read_snapshot();
+            reconcile_vault_holdings_with_url(&svc_a, &base, None).await;
+            let list_a = svc_a.list_vault_accounts();
+            assert_eq!(list_a.len(), 2, "expected Wallet 1 discovered on Device A, got {list_a:?}");
+            assert_eq!(list_a[1].index, 1);
+            assert!(!list_a[1].held_here);
+            assert!(read_pending_handovers(&svc_a).is_empty(), "discovering a remote account must not enqueue a handover");
+            let snap_after = svc_a.read_snapshot();
+            assert_ne!(snap_before, snap_after);
+            assert_eq!(snap_after.vault_accounts.len(), 2);
+
+            server.abort();
+            let _ = std::fs::remove_dir_all(&dir_a);
+            let _ = std::fs::remove_dir_all(&dir_b);
         });
     }
 }

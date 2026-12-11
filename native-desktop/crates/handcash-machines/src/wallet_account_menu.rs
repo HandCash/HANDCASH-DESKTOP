@@ -15,15 +15,10 @@ pub enum AfterSwitch {
     Profile,
 }
 
-#[allow(clippy::manual_non_exhaustive)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalletAccountMenuState {
     Closed,
     Open,
-    /// Unreachable legacy variant retained only so Dioxus `ui/chrome.rs` compiles
-    /// until Dioxus removal lands; never entered and excluded from `TOP_LEVEL_STATES`.
-    #[doc(hidden)]
-    Moving,
     Switching,
     Creating,
 }
@@ -99,9 +94,7 @@ impl Statechart for WalletAccountMenuMachine {
 
     fn state_value(state: &Self::State) -> StateValue {
         match state {
-            WalletAccountMenuState::Closed | WalletAccountMenuState::Moving => {
-                StateValue::leaf("closed")
-            }
+            WalletAccountMenuState::Closed => StateValue::leaf("closed"),
             WalletAccountMenuState::Open => StateValue::leaf("open"),
             WalletAccountMenuState::Switching => StateValue::leaf("switching"),
             WalletAccountMenuState::Creating => StateValue::leaf("creating"),
@@ -271,12 +264,13 @@ mod tests {
         assert!(menu.contains("WalletAccountMenuEvent::View"));
         assert!(!menu.contains("move_account_here"));
         assert!(!menu.contains("WalletAccountMenuEvent::Move {"));
+        assert!(!menu.contains("WalletAccountMenuState::Moving"));
         let dashboard = include_str!("../../handcash-app/src/ui/dashboard.rs");
         assert!(dashboard.contains("view_account_summary"));
         assert!(dashboard.contains("read_viewed_account_snapshot"));
         assert!(dashboard.contains("start_spend_from_view"));
         assert!(!dashboard.contains("On another device · Read only"));
-        let css = include_str!("../../../../src/styles/handcash.css");
+        let css = include_str!("../../handcash-app/assets/styles/handcash.css");
         assert!(css.contains(
             "max-height: 34px;\n  align-self: center;\n  grid-template-rows: 1fr;"
         ));

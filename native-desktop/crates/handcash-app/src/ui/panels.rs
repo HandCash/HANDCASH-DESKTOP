@@ -356,13 +356,15 @@ pub fn LogViewerPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                             "data-aeon-state": if cur_upload.trim().is_empty() { "idle" } else { "ready" },
                             disabled: cur_upload.trim().is_empty(),
                             onclick: {
+                                let svc_upload = Arc::clone(&services);
                                 let target_url = cur_upload.clone();
                                 let payload_text = raw_text.clone();
                                 move |_| {
+                                    let svc_bg = Arc::clone(&svc_upload);
                                     let u = target_url.clone();
                                     let body = payload_text.clone();
                                     spawn(async move {
-                                        match crate::native_services::upload_support_logs(&u, &body, crate::state::APP_VERSION).await {
+                                        match crate::native_services::upload_support_logs_guarded(&svc_bg, &u, &body, crate::state::APP_VERSION).await {
                                             Ok(r) => toast.set(Some(ToastNotice {
                                                 title: "Logs uploaded".into(),
                                                 body: Some(format!("Sent {} scrubbed lines ({} B).", r.lines_sent, r.bytes_sent)),
@@ -3016,9 +3018,24 @@ pub fn SettingsFeatureAbout(tags: &'static [&'static str], copy: &'static str) -
     }
 }
 
+/// Password re-authentication gate for revealing recovery material or rotating BRC-140 slices
+/// (`src/components/WalletBackupPanel.tsx:ConfirmPasswordGate` parity).
+pub(crate) fn verify_backup_reveal_gate(services: &AppServices, password: &str) -> Result<(), String> {
+    if services.current_session_summary().is_none() {
+        return Err("Unlock your wallet first.".into());
+    }
+    if services.is_no_device_lock() {
+        return Ok(());
+    }
+    if password.trim().is_empty() {
+        return Err("Enter your HandCash password to continue.".into());
+    }
+    services.verify_password(password)
+}
+
 /// 1:1 port of `src/components/WalletBackupPanel.tsx`.
 #[component]
-fn WalletBackupPanel(
+pub(crate) fn WalletBackupPanel(
     profile: SessionSummary,
     mut nav_child: Signal<Option<NavChild>>,
     mut toast: Signal<Option<ToastNotice>>,
@@ -3027,13 +3044,18 @@ fn WalletBackupPanel(
     let has_phrase = profile.has_mnemonic;
     let mut kind = use_signal(|| "split");
     let mut revealed = use_signal(|| false);
+    let mut reauth_verified = use_signal(|| false);
+    let mut gate_pw = use_signal(String::new);
+    let mut gate_err = use_signal(|| Option::<String>::None);
     let mut copied = use_signal(|| false);
     let mut brc140_set = use_signal(|| Option::<Brc140IssuedSet>::None);
     let mut brc140_err = use_signal(|| Option::<String>::None);
     let mut saved_slices = use_signal(BTreeSet::<usize>::new);
 
     let cur_kind = *kind.read();
-    let is_revealed = *revealed.read();
+    let needs_password = !services.is_no_device_lock();
+    let is_unlocked = services.current_session_summary().is_some();
+    let is_revealed = *revealed.read() && is_unlocked && (!needs_password || *reauth_verified.read());
     let can_confirm = *copied.read();
     let phrase_val = if is_revealed && cur_kind == "phrase" {
         services.current_mnemonic()
@@ -3067,6 +3089,10 @@ fn WalletBackupPanel(
                     class: if cur_kind == "split" { "btn btn-primary" } else { "btn btn-ghost" },
                     onclick: move |_| {
                         revealed.set(false);
+                        reauth_verified.set(false);
+                        gate_pw.set(String::new());
+                        gate_err.set(None);
+                        brc140_set.set(None);
                         copied.set(false);
                         kind.set("split");
                     },
@@ -3080,6 +3106,10 @@ fn WalletBackupPanel(
                     disabled: !has_phrase,
                     onclick: move |_| {
                         revealed.set(false);
+                        reauth_verified.set(false);
+                        gate_pw.set(String::new());
+                        gate_err.set(None);
+                        brc140_set.set(None);
                         copied.set(false);
                         kind.set("phrase");
                     },
@@ -3092,6 +3122,10 @@ fn WalletBackupPanel(
                     class: if cur_kind == "key" { "btn btn-primary" } else { "btn btn-ghost" },
                     onclick: move |_| {
                         revealed.set(false);
+                        reauth_verified.set(false);
+                        gate_pw.set(String::new());
+                        gate_err.set(None);
+                        brc140_set.set(None);
                         copied.set(false);
                         kind.set("key");
                     },
@@ -3100,21 +3134,17 @@ fn WalletBackupPanel(
             }
 
             if !is_revealed {
-                div { class: "confirm-password-gate", "data-aeon-scope": "reveal-recovery",
-                    div { class: "confirm-password-copy",
-                        h3 { class: "confirm-password-title", "Show recovery material" }
-                        p { class: "confirm-password-lede",
-                            "The wallet is unlocked; no password is needed to show backups."
-                        }
-                    }
-                    div {
-                        class: "actions",
-                        "data-aeon-part": "reveal-actions",
-                        "data-aeon-state": "idle",
-                        button::Root {
-                            variant: button::ButtonVariant::Solid,
-                            class: "btn btn-primary",
-                            onclick: move |_| {
+                form {
+                    class: "confirm-password-gate",
+                    "data-aeon-scope": "reveal-recovery",
+                    onsubmit: move |e| {
+                        e.prevent_default();
+                        gate_err.set(None);
+                        let pw = gate_pw.read().clone();
+                        match verify_backup_reveal_gate(&svc_reveal, &pw) {
+                            Ok(()) => {
+                                gate_pw.set(String::new());
+                                reauth_verified.set(true);
                                 copied.set(false);
                                 if *kind.read() == "split" && brc140_set.read().is_none() {
                                     match svc_reveal.load_or_issue_brc140_set() {
@@ -3126,7 +3156,44 @@ fn WalletBackupPanel(
                                     }
                                 }
                                 revealed.set(true);
-                            },
+                            }
+                            Err(err) => {
+                                reauth_verified.set(false);
+                                revealed.set(false);
+                                gate_err.set(Some(err));
+                            }
+                        }
+                    },
+                    div { class: "confirm-password-copy",
+                        h3 { class: "confirm-password-title", "Show recovery material" }
+                        p { class: "confirm-password-lede",
+                            if needs_password {
+                                "Confirm your HandCash password before revealing recovery keys on this screen."
+                            } else {
+                                "No device password is set on this wallet. Confirm to show recovery material."
+                            }
+                        }
+                    }
+                    if needs_password {
+                        PasswordField {
+                            id: "reveal-recovery-password",
+                            label: "HandCash password",
+                            placeholder: "Your password",
+                            value: gate_pw,
+                        }
+                    }
+                    if let Some(ref err) = *gate_err.read() {
+                        p { class: "error", role: "alert", "{err}" }
+                    }
+                    div {
+                        class: "actions",
+                        "data-aeon-part": "reveal-actions",
+                        "data-aeon-state": "idle",
+                        button::Root {
+                            variant: button::ButtonVariant::Solid,
+                            button_type: "submit",
+                            class: "btn btn-primary",
+                            disabled: needs_password && gate_pw.read().trim().is_empty(),
                             button::Label {
                                 if cur_kind == "split" {
                                     "Show slices"
@@ -3153,6 +3220,12 @@ fn WalletBackupPanel(
                                 saved_indices: saved_slices,
                                 toast,
                                 on_rotate: move |_| {
+                                    if !svc_rotate_split.is_no_device_lock() && !*reauth_verified.read() {
+                                        revealed.set(false);
+                                        brc140_set.set(None);
+                                        gate_err.set(Some("Confirm your password before rotating slices.".into()));
+                                        return;
+                                    }
                                     match svc_rotate_split.rotate_brc140_set() {
                                         Ok(new_set) => {
                                             saved_slices.set(BTreeSet::new());
@@ -3994,13 +4067,16 @@ fn HistoryBackupPanel(
     let _ = *rev.read();
 
     let cur_prefs = prefs.read().clone();
-    let custom_host = cur_prefs.is_custom_host();
+    let active_endpoint = cur_prefs.effective_base_url().to_string();
+    let cloud_enabled = cur_prefs.is_cloud_enabled();
+    let using_handcash_cloud = active_endpoint == crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL;
     let confirmed = services.is_history_backup_confirmed();
     let local_snapshots = services.list_local_brc39_archive();
     let id_prefix: String = profile.identity_key.chars().take(10).collect();
     let default_filename = format!("handcash-history-{id_prefix}.brc39");
 
     let svc_save_url = Arc::clone(&services);
+    let svc_handcash_url = Arc::clone(&services);
     let svc_clear_url = Arc::clone(&services);
     let svc_download = Arc::clone(&services);
     let svc_import = Arc::clone(&services);
@@ -4213,14 +4289,18 @@ fn HistoryBackupPanel(
             }
 
             section { class: "settings-group", "data-aeon-part": "history-host",
-                h3 { class: "settings-group-title", "Custom history host" }
+                h3 { class: "settings-group-title", "Cloud history host" }
                 p { class: "settings-row-desc",
-                    "Active endpoint: {cur_prefs.effective_base_url()}"
+                    if cloud_enabled {
+                        "Active endpoint: {active_endpoint}"
+                    } else {
+                        "Active endpoint: File-only (cloud backup off)"
+                    }
                 }
-                div { style: "display: flex; gap: 8px; margin-top: 8px; align-items: center;",
+                div { style: "display: flex; gap: 8px; margin-top: 8px; align-items: center; flex-wrap: wrap;",
                     input {
                         class: "mono",
-                        style: "flex: 1;",
+                        style: "flex: 1; min-width: 200px;",
                         placeholder: "https://your-brc39-host.example/history",
                         value: "{url_input}",
                         oninput: move |e| url_input.set(e.value()),
@@ -4241,7 +4321,26 @@ fn HistoryBackupPanel(
                         },
                         button::Label { "Save URL" }
                     }
-                    if custom_host {
+                    if !using_handcash_cloud {
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            onclick: move |_| {
+                                let mut next_p = prefs.read().clone();
+                                next_p.base_url = crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string();
+                                url_input.set(next_p.base_url.clone());
+                                svc_handcash_url.save_history_backup_prefs(&next_p);
+                                prefs.set(next_p);
+                                toast.set(Some(ToastNotice {
+                                    title: "HandCash cloud backup enabled".into(),
+                                    body: None,
+                                    tone: "success",
+                                }));
+                            },
+                            button::Label { "Use HandCash cloud" }
+                        }
+                    }
+                    if cloud_enabled {
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
@@ -4251,8 +4350,13 @@ fn HistoryBackupPanel(
                                 url_input.set(String::new());
                                 svc_clear_url.save_history_backup_prefs(&next_p);
                                 prefs.set(next_p);
+                                toast.set(Some(ToastNotice {
+                                    title: "Switched to file-only backup".into(),
+                                    body: Some("Cloud history requests are now disabled.".into()),
+                                    tone: "info",
+                                }));
                             },
-                            button::Label { "Use default" }
+                            button::Label { "File-only (no cloud backup)" }
                         }
                     }
                 }
@@ -4925,6 +5029,7 @@ pub fn ChartAppsPanel(
     mut toast: Signal<Option<ToastNotice>>,
     #[props(default)] initial_app_id: Option<String>,
 ) -> Element {
+    let services = use_context::<Arc<AppServices>>();
     let apps = use_hook(load_builtin_chart_apps);
     let initial_selected = initial_app_id
         .as_ref()
@@ -5024,7 +5129,7 @@ pub fn ChartAppsPanel(
             .raw_json
             .get("states")
             .and_then(|s| s.get(&cur_state));
-        let transitions: Vec<(String, String)> = state_obj
+        let transitions: Vec<(String, String, Option<serde_json::Value>)> = state_obj
             .and_then(|s| s.get("on"))
             .and_then(|o| o.as_object())
             .map(|map| {
@@ -5033,11 +5138,23 @@ pub fn ChartAppsPanel(
                         let t = target
                             .as_str()
                             .or_else(|| target.get("target").and_then(|v| v.as_str()))?;
-                        Some((evt.clone(), t.to_string()))
+                        let effect = target
+                            .get("effect")
+                            .or_else(|| target.get("walletEffect"))
+                            .cloned()
+                            .or_else(|| {
+                                app.raw_json
+                                    .get("states")
+                                    .and_then(|s| s.get(t))
+                                    .and_then(|st| st.get("effect").or_else(|| st.get("invoke")))
+                                    .cloned()
+                            });
+                        Some((evt.clone(), t.to_string(), effect))
                     })
                     .collect()
             })
             .unwrap_or_default();
+        let chart_origin = format!("https://{}.chart.handcash.app", app.id);
 
         return rsx! {
             div {
@@ -5073,11 +5190,13 @@ pub fn ChartAppsPanel(
                 p { class: "settings-row-desc", "{app.summary}" }
                 if !transitions.is_empty() {
                     div { class: "actions", style: "display: flex; gap: 8px; flex-wrap: wrap;",
-                        for (evt, target) in transitions {
+                        for (evt, target, effect_opt) in transitions {
                             {
                                 let next_target = target.clone();
                                 let evt_label = evt.clone();
                                 let evt_toast = evt.clone();
+                                let svc_eff = Arc::clone(&services);
+                                let orig_eff = chart_origin.clone();
                                 rsx! {
                                     button::Root {
                                         key: "{evt_label}",
@@ -5085,6 +5204,68 @@ pub fn ChartAppsPanel(
                                         class: "btn btn-primary",
                                         onclick: move |_| {
                                             active_state.set(next_target.clone());
+                                            if let Some(ref eff) = effect_opt {
+                                                if let Some(method) = eff
+                                                    .get("method")
+                                                    .or_else(|| eff.get("brc100"))
+                                                    .and_then(|v| v.as_str())
+                                                {
+                                                    let params = eff
+                                                        .get("params")
+                                                        .or_else(|| eff.get("args"))
+                                                        .cloned()
+                                                        .unwrap_or_else(|| serde_json::json!({}));
+                                                    let svc = Arc::clone(&svc_eff);
+                                                    let path = format!("/{}", method.trim_start_matches('/'));
+                                                    let body = params.to_string();
+                                                    let mut hdrs = std::collections::HashMap::new();
+                                                    hdrs.insert("origin".to_string(), orig_eff.clone());
+                                                    let mut t_sig = toast;
+                                                    let m_label = method.to_string();
+                                                    spawn(async move {
+                                                        let rt = svc.engine.runtime_handle().clone();
+                                                        let res = rt
+                                                            .spawn_blocking(move || {
+                                                                crate::brc100_native::handle_brc100_request(
+                                                                    &svc,
+                                                                    "POST",
+                                                                    &path,
+                                                                    &hdrs,
+                                                                    &body,
+                                                                )
+                                                            })
+                                                            .await;
+                                                        match res {
+                                                            Ok(reply) if reply.status == 200 => {
+                                                                t_sig.set(Some(ToastNotice {
+                                                                    title: format!("Executed {m_label}"),
+                                                                    body: None,
+                                                                    tone: "success",
+                                                                }));
+                                                            }
+                                                            Ok(reply) => {
+                                                                let msg = serde_json::from_str::<serde_json::Value>(&reply.body)
+                                                                    .ok()
+                                                                    .and_then(|v| v.get("description").and_then(|d| d.as_str()).map(ToString::to_string))
+                                                                    .unwrap_or(reply.body);
+                                                                t_sig.set(Some(ToastNotice {
+                                                                    title: format!("{m_label} declined"),
+                                                                    body: Some(msg),
+                                                                    tone: "error",
+                                                                }));
+                                                            }
+                                                            Err(e) => {
+                                                                t_sig.set(Some(ToastNotice {
+                                                                    title: format!("{m_label} failed"),
+                                                                    body: Some(e.to_string()),
+                                                                    tone: "error",
+                                                                }));
+                                                            }
+                                                        }
+                                                    });
+                                                    return;
+                                                }
+                                            }
                                             toast.set(Some(ToastNotice {
                                                 title: format!("Event: {evt_toast}"),
                                                 body: None,

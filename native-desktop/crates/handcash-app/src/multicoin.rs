@@ -11,8 +11,26 @@
 use crate::machines::MarketCoin;
 use handcash_primitives::encoding::{encode_hex, sha256};
 use handcash_primitives::keys::{hash160, Counterparty, KeyDeriver, SecretKeyBytes};
+use handcash_primitives::standard_hd::{
+    derive_standard_secp256k1_key_from_account_root, derive_stealth_output, StandardCoin,
+    StealthKeyPair, StealthMetaAddress, StealthOutput,
+};
 
-/// Exact BRC-42 protocol & key IDs matching the TypeScript coin wallets.
+/// Map a [`MarketCoin`] to its standard BIP-44/84 / SLIP-0010 [`StandardCoin`] (None for BSV).
+pub const fn standard_coin_for(coin: MarketCoin) -> Option<StandardCoin> {
+    match coin {
+        MarketCoin::Bsv => None,
+        MarketCoin::Btc => Some(StandardCoin::Btc),
+        MarketCoin::Ltc => Some(StandardCoin::Ltc),
+        MarketCoin::Bch => Some(StandardCoin::Bch),
+        MarketCoin::Doge => Some(StandardCoin::Doge),
+        MarketCoin::ArcUsd => Some(StandardCoin::ArcUsd),
+        MarketCoin::Sol => Some(StandardCoin::Sol),
+    }
+}
+
+/// Legacy pre-migration BRC-42 protocol & key IDs — retained strictly for read-only
+/// recovery and sweeping of existing balances created before the BIP-44/84 migration.
 pub fn coin_derivation_spec(coin: MarketCoin) -> Option<((u8, &'static str), &'static str)> {
     match coin {
         MarketCoin::Bsv => None, // Account root P2PKH address
@@ -90,8 +108,36 @@ pub const fn coin_receive_subtitle(coin: MarketCoin, peerpay_mode: bool) -> &'st
     }
 }
 
-/// Derive the account's native private key for a non-BSV coin (or account root for BSV).
+/// Derive the account's native private key for a non-BSV coin at `(change, index)` using
+/// standard pre-2016 BIP-44/84 derivation (zero BRC-42), or the account root for BSV.
+pub fn derive_coin_private_key_at(
+    root: &SecretKeyBytes,
+    coin: MarketCoin,
+    change: u32,
+    index: u32,
+) -> Result<SecretKeyBytes, String> {
+    match standard_coin_for(coin) {
+        None => Ok(root.clone()),
+        Some(StandardCoin::Sol) => {
+            Err("Solana keys are derived via SLIP-0010 in crate::solana".to_string())
+        }
+        Some(std_coin) => derive_standard_secp256k1_key_from_account_root(root, std_coin, change, index)
+            .map_err(|e| format!("{} BIP-44/84 key derivation failed: {e}", coin.code())),
+    }
+}
+
+/// Derive the account's primary native private key for a non-BSV coin (`change = 0, index = 0`)
+/// using standard BIP-44/84 (or account root for BSV).
 pub fn derive_coin_private_key(
+    root: &SecretKeyBytes,
+    coin: MarketCoin,
+) -> Result<SecretKeyBytes, String> {
+    derive_coin_private_key_at(root, coin, 0, 0)
+}
+
+/// Read-only recovery/sweep helper: derive the legacy pre-migration BRC-42 private key
+/// for a non-BSV coin so existing funds can always be watched and swept.
+pub fn derive_legacy_brc42_coin_private_key(
     root: &SecretKeyBytes,
     coin: MarketCoin,
 ) -> Result<SecretKeyBytes, String> {
@@ -101,52 +147,51 @@ pub fn derive_coin_private_key(
     let deriver = KeyDeriver::new(root.clone());
     deriver
         .derive_private_key(protocol, key_id, Counterparty::parse(Some("self"), true))
-        .map_err(|e| format!("{} key derivation failed: {e}", coin.code()))
+        .map_err(|e| format!("{} legacy BRC-42 key derivation failed: {e}", coin.code()))
 }
 
-/// Derive the account's native deposit address for any supported [`MarketCoin`],
-/// matching TypeScript byte-for-byte (`ltc1q…`, `bitcoincash:q…`, `bc1q…`, `D…`, `0x…`, `1…`).
-pub fn derive_native_coin_address(
-    root: &SecretKeyBytes,
+/// Encode a compressed 33-byte secp256k1 pubkey as the native address for `coin`.
+pub fn encode_coin_address_from_pubkey(
+    pubkey_compressed: &[u8; 33],
     coin: MarketCoin,
     testnet: bool,
 ) -> Result<String, String> {
-    let key = derive_coin_private_key(root, coin)?;
     match coin {
-        MarketCoin::Bsv => key
-            .p2pkh_address(testnet)
-            .map_err(|e| format!("BSV address failed: {e}")),
+        MarketCoin::Bsv => {
+            Ok(handcash_primitives::keys::p2pkh_address_from_pubkey(pubkey_compressed, testnet))
+        }
         MarketCoin::Ltc => {
-            let pk = key
-                .public_key_compressed()
-                .map_err(|e| format!("LTC pubkey failed: {e}"))?;
-            let h = hash160(&pk);
+            let h = hash160(pubkey_compressed);
             encode_segwit_address("ltc", 0, &h)
                 .ok_or_else(|| "LTC bech32 encode failed".to_string())
         }
         MarketCoin::Bch => {
-            let pk = key
-                .public_key_compressed()
-                .map_err(|e| format!("BCH pubkey failed: {e}"))?;
-            let h = hash160(&pk);
+            let h = hash160(pubkey_compressed);
             encode_cashaddr(CashAddrKind::P2pkh, &h)
                 .ok_or_else(|| "BCH CashAddr encode failed".to_string())
         }
         MarketCoin::Btc => {
-            let pk = key
-                .public_key_compressed()
-                .map_err(|e| format!("BTC pubkey failed: {e}"))?;
-            let h = hash160(&pk);
+            let h = hash160(pubkey_compressed);
             encode_segwit_address("bc", 0, &h)
                 .ok_or_else(|| "BTC bech32 encode failed".to_string())
         }
         MarketCoin::Doge => {
-            let pk = key
-                .public_key_compressed()
-                .map_err(|e| format!("DOGE pubkey failed: {e}"))?;
-            let h = hash160(&pk);
+            let h = hash160(pubkey_compressed);
             Ok(base58check_encode(0x1e, &h))
         }
+        MarketCoin::ArcUsd => {
+            Err("Arc USDC requires uncompressed 65-byte secp256k1 pubkey".to_string())
+        }
+        MarketCoin::Sol => Err("Solana addresses are derived exclusively in crate::solana".to_string()),
+    }
+}
+
+fn encode_coin_address_from_key(
+    key: &SecretKeyBytes,
+    coin: MarketCoin,
+    testnet: bool,
+) -> Result<String, String> {
+    match coin {
         MarketCoin::ArcUsd => {
             let pub_uncompressed = key
                 .public_key_uncompressed()
@@ -154,7 +199,87 @@ pub fn derive_native_coin_address(
             eth_address_from_uncompressed_pubkey(&pub_uncompressed)
         }
         MarketCoin::Sol => Err("Solana addresses are derived exclusively in crate::solana".to_string()),
+        _ => {
+            let pk = key
+                .public_key_compressed()
+                .map_err(|e| format!("{} pubkey failed: {e}", coin.code()))?;
+            encode_coin_address_from_pubkey(&pk, coin, testnet)
+        }
     }
+}
+
+/// Derive the account's native address at `(change, index)` using standard BIP-44/84
+/// (`ltc1q…`, `bitcoincash:q…`, `bc1q…`, `D…`, `0x…`, `1…`).
+pub fn derive_native_coin_address_at(
+    root: &SecretKeyBytes,
+    coin: MarketCoin,
+    change: u32,
+    index: u32,
+    testnet: bool,
+) -> Result<String, String> {
+    let key = derive_coin_private_key_at(root, coin, change, index)?;
+    encode_coin_address_from_key(&key, coin, testnet)
+}
+
+/// Derive the account's primary native deposit address for any supported [`MarketCoin`]
+/// using standard BIP-44/84 (`change = 0, index = 0`).
+pub fn derive_native_coin_address(
+    root: &SecretKeyBytes,
+    coin: MarketCoin,
+    testnet: bool,
+) -> Result<String, String> {
+    derive_native_coin_address_at(root, coin, 0, 0, testnet)
+}
+
+/// Read-only recovery/sweep helper: derive the legacy pre-migration BRC-42 deposit address
+/// for a non-BSV coin so pre-migration funds remain discoverable and spendable.
+pub fn derive_legacy_brc42_coin_address(
+    root: &SecretKeyBytes,
+    coin: MarketCoin,
+    testnet: bool,
+) -> Result<String, String> {
+    let key = derive_legacy_brc42_coin_private_key(root, coin)?;
+    encode_coin_address_from_key(&key, coin, testnet)
+}
+
+/// Derive the account's 2013/2014 Ephemeral Stealth keypair `(scan, spend)` for a UTXO coin
+/// (`BTC`, `LTC`, `BCH`, `DOGE`) from standard BIP-32 (zero BRC-42).
+pub fn derive_coin_stealth_keys(
+    root: &SecretKeyBytes,
+    coin: MarketCoin,
+) -> Result<StealthKeyPair, String> {
+    let std_coin = standard_coin_for(coin)
+        .ok_or_else(|| format!("{} does not use non-BSV stealth keys", coin.code()))?;
+    StealthKeyPair::derive_from_account_root(root, std_coin)
+        .map_err(|e| format!("{} stealth key derivation failed: {e}", coin.code()))
+}
+
+/// Sender side: derive a fresh unlinkable one-time native address and ephemeral pubkey `R`
+/// for a receiver's published [`StealthMetaAddress`] on `BTC`, `LTC`, `BCH`, or `DOGE`.
+pub fn derive_coin_stealth_address(
+    meta: &StealthMetaAddress,
+    coin: MarketCoin,
+    testnet: bool,
+) -> Result<(String, StealthOutput), String> {
+    if !standard_coin_for(coin).is_some_and(StandardCoin::supports_stealth) {
+        return Err(format!("{} does not support UTXO stealth addresses", coin.code()));
+    }
+    let out = derive_stealth_output(meta)
+        .map_err(|e| format!("{} stealth output derivation failed: {e}", coin.code()))?;
+    let addr = encode_coin_address_from_pubkey(&out.one_time_pub, coin, testnet)?;
+    Ok((addr, out))
+}
+
+/// Receiver side: recover the spending key for an incoming ephemeral stealth payment.
+pub fn recover_coin_stealth_key(
+    root: &SecretKeyBytes,
+    coin: MarketCoin,
+    ephemeral_pub: &[u8; 33],
+    expected_one_time_pub: Option<&[u8; 33]>,
+) -> Result<SecretKeyBytes, String> {
+    let kp = derive_coin_stealth_keys(root, coin)?;
+    kp.recover_private_key(ephemeral_pub, expected_one_time_pub)
+        .map_err(|e| format!("{} stealth recovery failed: {e}", coin.code()))
 }
 
 /// Validate a recipient address for a given coin, returning the normalized address.
@@ -750,8 +875,33 @@ mod tests {
         assert!(validate_coin_address(MarketCoin::Btc, &btc).is_ok());
         // BTC must refuse 1... addresses because they collide with BSV
         assert!(validate_coin_address(MarketCoin::Btc, &bsv).is_err());
-        assert!(validate_coin_address(MarketCoin::Doge, &doge).is_ok());
-        assert!(validate_coin_address(MarketCoin::ArcUsd, &usdc).is_ok());
+        // Standard BIP-44/84 derivation is distinct from legacy BRC-42 recovery addresses,
+        // while legacy BRC-42 addresses remain valid for read-only sweeping.
+        for coin in [
+            MarketCoin::Btc,
+            MarketCoin::Ltc,
+            MarketCoin::Bch,
+            MarketCoin::Doge,
+            MarketCoin::ArcUsd,
+        ] {
+            let std_addr = derive_native_coin_address(&root, coin, false).unwrap();
+            let legacy_addr = derive_legacy_brc42_coin_address(&root, coin, false).unwrap();
+            assert_ne!(std_addr, legacy_addr);
+            assert!(validate_coin_address(coin, &legacy_addr).is_ok());
+            let next_addr = derive_native_coin_address_at(&root, coin, 0, 1, false).unwrap();
+            assert_ne!(std_addr, next_addr);
+            assert!(validate_coin_address(coin, &next_addr).is_ok());
+        }
+
+        // Ephemeral stealth addresses work on all 4 UTXO coins and recover spending keys
+        for coin in [MarketCoin::Btc, MarketCoin::Ltc, MarketCoin::Bch, MarketCoin::Doge] {
+            let kp = derive_coin_stealth_keys(&root, coin).unwrap();
+            let meta = kp.meta_address().unwrap();
+            let (addr, out) = derive_coin_stealth_address(&meta, coin, false).unwrap();
+            assert!(validate_coin_address(coin, &addr).is_ok());
+            let recovered = recover_coin_stealth_key(&root, coin, &out.ephemeral_pub, Some(&out.one_time_pub)).unwrap();
+            assert_eq!(recovered.public_key_compressed().unwrap(), out.one_time_pub);
+        }
     }
 
     #[test]

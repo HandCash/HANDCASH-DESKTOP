@@ -18,7 +18,7 @@
     }
   },
   "dependencies": {
-    "@bsv/sdk": "^2.8.1",
+    "@bsv/sdk": "^4.2.2",
     "@noble/hashes": "^2.4.0",
     "hash-wasm": "^4.12.0",
     "idb": "^8.0.3"

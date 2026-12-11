@@ -952,6 +952,8 @@ fn main() -> Result<(), String> {
                 group_name = "permissions".to_string();
             } else if f.starts_with("screens") {
                 group_name = "screens".to_string();
+            } else if f.starts_with("ux-flows") {
+                group_name = "ux-flows".to_string();
             }
         }
     }
@@ -961,6 +963,12 @@ fn main() -> Result<(), String> {
     }
     if group_name == "permissions" {
         return run_permissions_audit(&fixture_dir, &out_dir, fixture_filter.as_deref());
+    }
+    if group_name == "ux-flows" {
+        return handcash_app::ux_simulator::run_ux_flows_visual_audit(
+            &out_dir,
+            fixture_filter.as_deref(),
+        );
     }
     let identity_path = fixture_dir.join("identity.json");
     let raw = std::fs::read_to_string(&identity_path)
@@ -1763,6 +1771,85 @@ fn eval_screen_shot(
         }
     }
 
+    // 2b. Global painted-text overlap & phantom text_layout check
+    {
+        let mut painted_texts: Vec<(NodeId, RectBox, String)> = Vec::new();
+        for node in session.tree.nodes.iter().flatten() {
+            // Flag any non-text, non-input element that retained a stale text_layout
+            if node.text().is_none() && !node.is_text_input() && session.layout.text_layouts.contains_key(&node.id) {
+                if overlaps.len() < 20 {
+                    overlaps.push(format!(
+                        "phantom text_layout on non-text node {}",
+                        node_label(&session, node.id)
+                    ));
+                }
+            }
+            let Some(raw_text) = node.text() else { continue; };
+            let trimmed = raw_text.trim();
+            if trimmed.is_empty() { continue; }
+            if session.tree.ancestors(node.id).into_iter().any(|anc| {
+                session.tree.get(anc).is_some_and(|n| matches!(n.tag(), Some("style" | "script" | "head" | "meta" | "link")))
+            }) {
+                continue;
+            }
+            let Some(mut r) = node_rect(&session, node.id) else { continue; };
+            if !r.is_valid() || r.w <= 1.0 || r.h <= 1.0 { continue; }
+            let mut visible = true;
+            let mut cur = Some(node.id);
+            while let Some(cid) = cur {
+                if let Some(comp) = session.layout.get(cid) {
+                    if comp.style.display == aeon_native::style::Display::None
+                        || comp.style.visibility_hidden
+                        || comp.style.opacity <= 0.0
+                    {
+                        visible = false;
+                        break;
+                    }
+                    if cid != node.id
+                        && (comp.style.overflow_x != aeon_native::style::Overflow::Visible
+                            || comp.style.overflow_y != aeon_native::style::Overflow::Visible)
+                    {
+                        if let Some(cr) = node_rect(&session, cid) {
+                            let x0 = r.x.max(cr.x);
+                            let y0 = r.y.max(cr.y);
+                            let x1 = r.right().min(cr.right());
+                            let y1 = r.bottom().min(cr.bottom());
+                            r = RectBox { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) };
+                            if r.w <= 1.0 || r.h <= 1.0 {
+                                visible = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                cur = session.tree.get(cid).and_then(|n| n.parent);
+            }
+            if !visible { continue; }
+            if dropdown_ids.iter().any(|&did| node.id == did || session.tree.ancestors(node.id).contains(&did)) {
+                continue;
+            }
+            painted_texts.push((node.id, r, trimmed.to_string()));
+        }
+        for i in 0..painted_texts.len() {
+            for j in (i + 1)..painted_texts.len() {
+                let (a_id, a, ref a_txt) = painted_texts[i];
+                let (b_id, b, ref b_txt) = painted_texts[j];
+                let ox = a.right().min(b.right()) - a.x.max(b.x);
+                let oy = a.bottom().min(b.bottom()) - a.y.max(b.y);
+                if ox > 3.0 && oy > 3.0 {
+                    let pa = session.tree.get(a_id).and_then(|n| n.parent).map(|p| node_label(&session, p)).unwrap_or_default();
+                    let pb = session.tree.get(b_id).and_then(|n| n.parent).map(|p| node_label(&session, p)).unwrap_or_default();
+                    if overlaps.len() < 20 {
+                        overlaps.push(format!(
+                            "text overlap: {pa}({a_txt:?} {:.1},{:.1},{:.1}x{:.1}) vs {pb}({b_txt:?} {:.1},{:.1},{:.1}x{:.1}) by {:.1}x{:.1}px",
+                            a.x, a.y, a.w, a.h, b.x, b.y, b.w, b.h, ox, oy
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     // 3. Scroll-clipped hit-test occlusion on visible interactive controls
     let clip_rect_for = |session: &AeonNativeSession, nid: NodeId| -> RectBox {
         let mut clip = RectBox { x: 0.0, y: 0.0, w: width as f32, h: height as f32 };
@@ -2002,9 +2089,11 @@ fn eval_screen_shot(
         if r.w < 20.0 || r.h < 14.0 || r.y < 0.0 || r.bottom() > height as f32 { continue; }
         if let Some((min_l, max_l)) = frame_luma_spread_in_rect(&frame, r) {
             if max_l - min_l < 14.0 {
+                let txt: String = node.children.iter().filter_map(|&c| session.tree.get(c).and_then(|cn| cn.text())).collect::<Vec<_>>().join(" ");
+                let parent_lbl = node.parent.map(|p| node_label(&session, p)).unwrap_or_default();
                 visual_issues.push(format!(
-                    "low contrast / invisible text in {} (luma spread {:.1}..{:.1})",
-                    node_label(&session, node.id), min_l, max_l
+                    "low contrast / invisible text in {} [parent={}, text='{}', rect=({:.0},{:.0} {:.0}x{:.0})] (luma spread {:.1}..{:.1})",
+                    node_label(&session, node.id), parent_lbl, txt.trim(), r.x, r.y, r.w, r.h, min_l, max_l
                 ));
             }
         }
