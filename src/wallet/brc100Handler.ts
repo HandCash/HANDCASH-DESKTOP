@@ -2582,18 +2582,32 @@ async function handleBrc100RequestInner(
     } else if (method === 'internalizeAction') {
       // BSV the app just credited must be selectable for the next createAction.
       const receivedTxid = extractTxid(result) ?? extractTxid(args)
+      const isMerge = Boolean(
+        result &&
+          typeof result === 'object' &&
+          !Array.isArray(result) &&
+          (result as { isMerge?: unknown }).isMerge === true,
+      )
       if (receivedTxid) await keepChangeOfSignedTx(receivedTxid)
       lapActionPhase(event.request_id, 'seal')
       if (isTokenReceiveArgs(method, args)) {
-        playWalletSound('receive')
+        if (!isMerge) playWalletSound('receive')
       } else if (isItemReceiveArgs(method, args)) {
-        paintAfterInternalizeItem(
-          active,
-          originator ?? WALLET_ACTIVITY_ORIGIN,
-          args,
-          result,
+        if (!isMerge) {
+          paintAfterInternalizeItem(
+            active,
+            originator ?? WALLET_ACTIVITY_ORIGIN,
+            args,
+            result,
+          )
+          playWalletSound('receive')
+        }
+      } else if (isMerge) {
+        console.info(
+          `[brc100] internalizeAction already internalized (merge) — no Activity row or receive sound (${
+            receivedTxid ? `${receivedTxid.slice(0, 12)}…` : 'no txid'
+          })`,
         )
-        playWalletSound('receive')
       } else {
         // Remittance requests identify the output but normally omit its value.
         // The validated wallet result is authoritative for the credited amount.

@@ -3336,6 +3336,14 @@ export function extractInternalizedSats(
   result: unknown,
   args: unknown
 ): number {
+  if (
+    result &&
+    typeof result === "object" &&
+    !Array.isArray(result) &&
+    (result as { isMerge?: unknown }).isMerge === true
+  ) {
+    return 0;
+  }
   return (
     extractSatsFromArgs("internalizeAction", result) ||
     extractSatsFromArgs("internalizeAction", args)

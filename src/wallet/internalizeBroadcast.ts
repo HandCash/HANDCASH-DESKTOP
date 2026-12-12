@@ -67,10 +67,12 @@ function creditedSatoshis(transaction: Transaction, args: unknown): number {
     args && typeof args === 'object' && Array.isArray((args as { outputs?: unknown }).outputs)
       ? (args as { outputs: Array<{ outputIndex?: unknown }> }).outputs
       : []
+  const seen = new Set<number>()
   let total = 0
   for (const output of outputs) {
     const index = Number(output?.outputIndex)
-    if (!Number.isInteger(index) || index < 0) continue
+    if (!Number.isInteger(index) || index < 0 || seen.has(index)) continue
+    seen.add(index)
     total += Number(transaction.outputs[index]?.satoshis || 0)
   }
   return total
@@ -110,16 +112,18 @@ export async function internalizeActionWithBroadcast(
     )
     const ms = Date.now() - started
     if (ms >= 250) console.info(`[spend] internalize done ${ms}ms`)
-    result = {
-      ...(accepted && typeof accepted === 'object' && !Array.isArray(accepted)
+    const acceptedObj =
+      accepted && typeof accepted === 'object' && !Array.isArray(accepted)
         ? (accepted as unknown as Record<string, unknown>)
-        : { accepted: true }),
+        : { accepted: true }
+    result = {
+      ...acceptedObj,
       txid,
-      satoshis,
+      satoshis: acceptedObj.isMerge === true ? 0 : satoshis,
     }
   } catch (error) {
     if (!alreadyInternalizedError(error)) throw error
-    result = { accepted: true, isMerge: true, txid, satoshis }
+    result = { accepted: true, isMerge: true, txid, satoshis: 0 }
   }
 
   void broadcastAtomicBeef(txid, atomic)

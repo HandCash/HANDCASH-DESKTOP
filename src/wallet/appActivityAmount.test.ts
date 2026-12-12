@@ -30,4 +30,13 @@ describe('internalized activity amount', () => {
       ),
     ).toBe(500)
   })
+
+  it('returns 0 on an idempotent isMerge result even if request args carry satoshis', () => {
+    expect(
+      extractInternalizedSats(
+        { accepted: true, isMerge: true, satoshis: 0 },
+        { outputs: [{ outputIndex: 0, satoshis: 500 }] },
+      ),
+    ).toBe(0)
+  })
 })

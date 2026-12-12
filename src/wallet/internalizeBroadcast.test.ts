@@ -138,7 +138,7 @@ describe('internalizeActionWithBroadcast', () => {
     expect(broadcastAtomicBeef).not.toHaveBeenCalled()
   })
 
-  it('returns the credited value when an idempotent ingest was already stored', async () => {
+  it('returns satoshis: 0 when an idempotent ingest was already stored', async () => {
     const { internalizeActionWithBroadcast } = await import(
       './internalizeBroadcast'
     )
@@ -159,12 +159,81 @@ describe('internalizeActionWithBroadcast', () => {
       accepted: true,
       isMerge: true,
       txid: fixture.txid,
-      satoshis: 1_000,
+      satoshis: 0,
     })
     expect(broadcastAtomicBeef).toHaveBeenCalledWith(
       fixture.txid,
       fixture.atomic,
     )
+  })
+
+  it('returns satoshis: 0 when wallet.internalizeAction resolves with isMerge: true', async () => {
+    const { internalizeActionWithBroadcast } = await import(
+      './internalizeBroadcast'
+    )
+    const fixture = atomicFixture()
+    const wallet = {
+      internalizeAction: vi.fn(async () => ({ accepted: true, isMerge: true })),
+    } as unknown as WalletInterface
+
+    await expect(
+      internalizeActionWithBroadcast(
+        wallet,
+        { tx: fixture.atomic, outputs: [{ outputIndex: 0 }] },
+        'example.com',
+      ),
+    ).resolves.toEqual({
+      accepted: true,
+      isMerge: true,
+      txid: fixture.txid,
+      satoshis: 0,
+    })
+  })
+
+  it('deduplicates repeated outputIndex entries when computing creditedSatoshis', async () => {
+    const { internalizeActionWithBroadcast } = await import(
+      './internalizeBroadcast'
+    )
+    const transaction = new Transaction()
+    transaction.addInput({
+      sourceTXID: 'd'.repeat(64),
+      sourceOutputIndex: 0,
+      unlockingScript: new UnlockingScript(),
+      sequence: 0xffffffff,
+    })
+    transaction.addP2PKHOutput(
+      PrivateKey.fromHex('3'.padStart(64, '0')).toAddress(),
+      1_000,
+    )
+    transaction.addP2PKHOutput(
+      PrivateKey.fromHex('4'.padStart(64, '0')).toAddress(),
+      400,
+    )
+    const atomic = Array.from(transaction.toAtomicBEEF())
+    const txid = transaction.id('hex')
+    const wallet = {
+      internalizeAction: vi.fn(async () => ({ accepted: true })),
+    } as unknown as WalletInterface
+
+    await expect(
+      internalizeActionWithBroadcast(
+        wallet,
+        {
+          tx: atomic,
+          outputs: [
+            { outputIndex: 0 },
+            { outputIndex: 0 },
+            { outputIndex: 1 },
+            { outputIndex: 0 },
+          ],
+        },
+        'example.com',
+      ),
+    ).resolves.toEqual({
+      accepted: true,
+      txid,
+      satoshis: 1_400,
+    })
   })
 
   it('accepts Uint8Array AtomicBEEF and normalizes tx to number[]', async () => {
