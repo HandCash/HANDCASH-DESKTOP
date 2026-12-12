@@ -96,6 +96,7 @@ pub struct RuntimeConfig {
     pub bridge_url: String,
     pub origin: String,
     pub format: OutputFormat,
+    pub format_explicit: bool,
     pub timeout_secs: u64,
     pub quiet: bool,
     pub verbose: bool,
@@ -174,16 +175,16 @@ pub fn resolve_runtime_config(overrides: &GlobalOverrides) -> Result<RuntimeConf
         .or_else(|| std::env::var("HANDCASH_ORIGIN").ok().filter(|s| !s.trim().is_empty()))
         .unwrap_or(profile.origin);
 
-    let format = if let Some(fmt) = overrides.format {
-        fmt
+    let (format, format_explicit) = if let Some(fmt) = overrides.format {
+        (fmt, true)
     } else if let Ok(env_fmt) = std::env::var("HANDCASH_FORMAT") {
         if env_fmt.trim().is_empty() {
-            OutputFormat::parse(&profile.format).unwrap_or(OutputFormat::Table)
+            (OutputFormat::parse(&profile.format).unwrap_or(OutputFormat::Table), false)
         } else {
-            OutputFormat::parse(&env_fmt)?
+            (OutputFormat::parse(&env_fmt)?, true)
         }
     } else {
-        OutputFormat::parse(&profile.format).unwrap_or(OutputFormat::Table)
+        (OutputFormat::parse(&profile.format).unwrap_or(OutputFormat::Table), false)
     };
 
     let timeout_secs = overrides.timeout_secs.unwrap_or(profile.timeout_secs).max(1);
@@ -195,6 +196,7 @@ pub fn resolve_runtime_config(overrides: &GlobalOverrides) -> Result<RuntimeConf
         bridge_url: bridge_url.trim_end_matches('/').to_string(),
         origin,
         format,
+        format_explicit,
         timeout_secs,
         quiet: overrides.quiet,
         verbose: overrides.verbose,

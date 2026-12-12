@@ -3,6 +3,13 @@ import { durableGetItem, durableSetItem } from './durableStorage'
 import { accountLocalKey } from './accountLocalKeys'
 import { vaultLocalKey } from './vaultLocalKeys'
 import { DEFAULT_HISTORY_BACKUP_SETUP_URL, getWalletConfigPrefs } from './walletConfig'
+import {
+  activeHandCashBackupServiceIdentityKey,
+  isHandCashBackupServiceUrl,
+  resolveHandCashHistoryBackupCandidates,
+  resolveHandCashHistoryBackupUrl,
+} from './serviceDirectory'
+import { HANDCASH_BACKUP_SERVICE_IDENTITY_KEY } from './handcashTrustRoot'
 
 const KEY = storageRegistry.historyBackup.key
 
@@ -28,6 +35,11 @@ export const DEFAULT_HISTORY_BACKUP_BASE_URL =
 export type HistoryBackupPrefs = {
   /** Remote base URL (no trailing slash). Empty = file-only backups. */
   baseUrl: string
+  /**
+   * Cryptographic service identity key when anchored to a managed backup service
+   * (such as HandCash BRC-39 backup). Null/absent for custom user URLs or file-only.
+   */
+  serviceIdentityKey?: string | null
   lastUploadedAt: number | null
   lastError: string | null
   /**
@@ -39,14 +51,24 @@ export type HistoryBackupPrefs = {
   highWaterSpendableSats: number | null
   /** Action count paired with {@link highWaterSpendableSats}. */
   highWaterActionCount: number | null
+  /** ETag of the last remote BRC-39 blob uploaded, restored, or decrypted here. */
+  lastSyncedEtag?: string | null
+  /** Client-verified spendable sats for {@link lastSyncedEtag} (never sent in plaintext headers). */
+  remoteVerifiedSpendableSats?: number | null
+  /** Client-verified action count for {@link lastSyncedEtag} (never sent in plaintext headers). */
+  remoteVerifiedActionCount?: number | null
 }
 
 const DEFAULTS: HistoryBackupPrefs = {
   baseUrl: DEFAULT_HISTORY_BACKUP_BASE_URL,
+  serviceIdentityKey: null,
   lastUploadedAt: null,
   lastError: null,
   highWaterSpendableSats: null,
   highWaterActionCount: null,
+  lastSyncedEtag: null,
+  remoteVerifiedSpendableSats: null,
+  remoteVerifiedActionCount: null,
 }
 
 function normalizeBaseUrl(raw: string): string {
@@ -70,6 +92,23 @@ function storedBaseUrl(stored: StoredPrefs | null): string | null {
   return typeof stored.customBaseUrl === 'string' && stored.customBaseUrl ? stored.customBaseUrl : null
 }
 
+function storedServiceIdentityKey(stored: StoredPrefs | null): string | null {
+  if (!stored) return null
+  if (typeof stored.serviceIdentityKey === 'string' && stored.serviceIdentityKey.trim()) {
+    return stored.serviceIdentityKey.trim().toLowerCase()
+  }
+  return null
+}
+
+function isHandCashIdentityAnchor(key: string | null | undefined): boolean {
+  if (!key) return false
+  const lower = key.trim().toLowerCase()
+  return (
+    lower === HANDCASH_BACKUP_SERVICE_IDENTITY_KEY ||
+    lower === activeHandCashBackupServiceIdentityKey()
+  )
+}
+
 /**
  * The backup host is vault policy: it lives on the master account's record and
  * every sub-account uses it. Upload status and the spend-down high-water
@@ -82,11 +121,19 @@ export function getHistoryBackupPrefs(): HistoryBackupPrefs {
     const parsed = readStored(ownKey)
     const vaultKey = vaultLocalKey(KEY)
     const vault = vaultKey === ownKey ? parsed : readStored(vaultKey)
-    const baseUrl =
-      storedBaseUrl(vault) ?? storedBaseUrl(parsed) ?? DEFAULT_HISTORY_BACKUP_BASE_URL
-    if (!parsed) return { ...DEFAULTS, baseUrl: normalizeBaseUrl(baseUrl) }
+    const baseUrl = normalizeBaseUrl(
+      storedBaseUrl(vault) ?? storedBaseUrl(parsed) ?? DEFAULT_HISTORY_BACKUP_BASE_URL,
+    )
+    const rawServiceKey = storedServiceIdentityKey(vault) ?? storedServiceIdentityKey(parsed)
+    const serviceIdentityKey =
+      rawServiceKey ??
+      (baseUrl && isHandCashBackupServiceUrl(baseUrl)
+        ? activeHandCashBackupServiceIdentityKey()
+        : null)
+    if (!parsed) return { ...DEFAULTS, baseUrl, serviceIdentityKey }
     return {
-      baseUrl: normalizeBaseUrl(baseUrl),
+      baseUrl,
+      serviceIdentityKey,
       lastUploadedAt:
         typeof parsed.lastUploadedAt === 'number' ? parsed.lastUploadedAt : null,
       lastError: typeof parsed.lastError === 'string' ? parsed.lastError : null,
@@ -100,6 +147,20 @@ export function getHistoryBackupPrefs(): HistoryBackupPrefs {
         Number.isFinite(parsed.highWaterActionCount)
           ? Math.max(0, Math.trunc(parsed.highWaterActionCount))
           : null,
+      lastSyncedEtag:
+        typeof parsed.lastSyncedEtag === 'string' && parsed.lastSyncedEtag.trim()
+          ? parsed.lastSyncedEtag.trim()
+          : null,
+      remoteVerifiedSpendableSats:
+        typeof parsed.remoteVerifiedSpendableSats === 'number' &&
+        Number.isFinite(parsed.remoteVerifiedSpendableSats)
+          ? Math.max(0, Math.trunc(parsed.remoteVerifiedSpendableSats))
+          : null,
+      remoteVerifiedActionCount:
+        typeof parsed.remoteVerifiedActionCount === 'number' &&
+        Number.isFinite(parsed.remoteVerifiedActionCount)
+          ? Math.max(0, Math.trunc(parsed.remoteVerifiedActionCount))
+          : null,
     }
   } catch {
     return { ...DEFAULTS }
@@ -108,11 +169,22 @@ export function getHistoryBackupPrefs(): HistoryBackupPrefs {
 
 export function setHistoryBackupPrefs(patch: Partial<HistoryBackupPrefs>): HistoryBackupPrefs {
   const current = getHistoryBackupPrefs()
+  const nextBaseUrl =
+    patch.baseUrl !== undefined ? normalizeBaseUrl(patch.baseUrl) : current.baseUrl
+  let nextServiceKey = current.serviceIdentityKey ?? null
+  if (patch.serviceIdentityKey !== undefined) {
+    nextServiceKey = patch.serviceIdentityKey ? patch.serviceIdentityKey.trim().toLowerCase() : null
+  } else if (patch.baseUrl !== undefined) {
+    nextServiceKey =
+      nextBaseUrl && isHandCashBackupServiceUrl(nextBaseUrl)
+        ? activeHandCashBackupServiceIdentityKey()
+        : null
+  }
   const next: HistoryBackupPrefs = {
     ...current,
     ...patch,
-    baseUrl:
-      patch.baseUrl !== undefined ? normalizeBaseUrl(patch.baseUrl) : current.baseUrl,
+    baseUrl: nextBaseUrl,
+    serviceIdentityKey: nextServiceKey,
   }
   const ownKey = accountLocalKey(KEY)
   const vaultKey = vaultLocalKey(KEY)
@@ -125,9 +197,9 @@ export function setHistoryBackupPrefs(patch: Partial<HistoryBackupPrefs>): Histo
   // when the vault has none; it is never dropped from the account silently.
   const promoteLegacy =
     storedBaseUrl(vaultStored) == null && storedBaseUrl(readStored(ownKey)) != null
-  const { baseUrl, ...accountState } = next
-  if (patch.baseUrl !== undefined || promoteLegacy) {
-    durableSetItem(vaultKey, JSON.stringify({ ...vaultStored, baseUrl }))
+  const { baseUrl, serviceIdentityKey, ...accountState } = next
+  if (patch.baseUrl !== undefined || patch.serviceIdentityKey !== undefined || promoteLegacy) {
+    durableSetItem(vaultKey, JSON.stringify({ ...vaultStored, baseUrl, serviceIdentityKey }))
   }
   durableSetItem(ownKey, JSON.stringify(accountState))
   return next
@@ -150,35 +222,96 @@ export function noteSpendableHighWater(spendableSats: number, actionCount: numbe
 }
 
 /**
+ * Record client-verified richness for a specific remote BRC-39 ETag (from our
+ * own upload, a restore, or decrypting an unseen remote blob) so subsequent
+ * thin-backup checks do not need plaintext balance/action headers.
+ */
+export function noteVerifiedRemoteBackup(
+  etag: string | null,
+  spendableSats: number,
+  actionCount: number,
+): void {
+  if (!etag?.trim()) return
+  setHistoryBackupPrefs({
+    lastSyncedEtag: etag.trim(),
+    remoteVerifiedSpendableSats: Math.max(0, Math.trunc(spendableSats)),
+    remoteVerifiedActionCount: Math.max(0, Math.trunc(actionCount)),
+  })
+}
+
+/**
  * After a guarded push (or forced operator upload), align high-water to what
  * we actually published so future spend-downs compare against the new baseline.
  */
 export function setSpendableHighWaterFromPush(
   spendableSats: number,
   actionCount: number,
+  etag?: string | null,
 ): void {
+  const sats = Math.max(0, Math.trunc(spendableSats))
+  const actions = Math.max(0, Math.trunc(actionCount))
   setHistoryBackupPrefs({
-    highWaterSpendableSats: Math.max(0, Math.trunc(spendableSats)),
-    highWaterActionCount: Math.max(0, Math.trunc(actionCount)),
+    highWaterSpendableSats: sats,
+    highWaterActionCount: actions,
+    ...(etag !== undefined
+      ? {
+          lastSyncedEtag: etag?.trim() || null,
+          remoteVerifiedSpendableSats: etag?.trim() ? sats : null,
+          remoteVerifiedActionCount: etag?.trim() ? actions : null,
+        }
+      : {}),
   })
 }
 
-export function resolveHistoryBackupBaseUrl(prefs = getHistoryBackupPrefs()): string {
-  return normalizeBaseUrl(prefs.baseUrl)
+/** True when this vault uses the HandCash-managed backup service (by key or known origin). */
+export function isUsingHandCashBackupService(prefs = getHistoryBackupPrefs()): boolean {
+  const saved = normalizeBaseUrl(prefs.baseUrl)
+  if (!saved && !prefs.serviceIdentityKey) return false
+  if (isHandCashIdentityAnchor(prefs.serviceIdentityKey)) {
+    return !saved || isHandCashBackupServiceUrl(saved)
+  }
+  return Boolean(saved && isHandCashBackupServiceUrl(saved))
 }
 
-/** Display value: saved URL, else the suggested HandCash cloud host. */
+export function resolveHistoryBackupBaseUrl(prefs = getHistoryBackupPrefs()): string {
+  const saved = normalizeBaseUrl(prefs.baseUrl)
+  if (!saved && !isHandCashIdentityAnchor(prefs.serviceIdentityKey)) return ''
+  if (isUsingHandCashBackupService(prefs)) {
+    return resolveHandCashHistoryBackupUrl(saved || SUGGESTED_HISTORY_BACKUP_BASE_URL)
+  }
+  return saved
+}
+
+/** Display value: saved/resolved URL, else the suggested HandCash cloud host. */
 export function displayHistoryBackupBaseUrl(prefs = getHistoryBackupPrefs()): string {
   const saved = resolveHistoryBackupBaseUrl(prefs)
-  return saved || SUGGESTED_HISTORY_BACKUP_BASE_URL
+  return saved || resolveHandCashHistoryBackupUrl(SUGGESTED_HISTORY_BACKUP_BASE_URL)
 }
 
 /** Persist HandCash cloud when the user has none yet (not if they chose no backup). */
 export function ensureSuggestedHistoryBackupUrl(): HistoryBackupPrefs {
   const prefs = getHistoryBackupPrefs()
-  if (prefs.baseUrl.trim()) return prefs
+  if (prefs.baseUrl.trim() || prefs.serviceIdentityKey) return prefs
   if (getWalletConfigPrefs().mode === 'none') return prefs
-  return setHistoryBackupPrefs({ baseUrl: SUGGESTED_HISTORY_BACKUP_BASE_URL })
+  return setHistoryBackupPrefs({
+    baseUrl: resolveHandCashHistoryBackupUrl(SUGGESTED_HISTORY_BACKUP_BASE_URL),
+    serviceIdentityKey: activeHandCashBackupServiceIdentityKey(),
+  })
+}
+
+/** Ordered PUT/GET candidate URLs for failover when anchored to HandCash backup service. */
+export function historyBackupCandidateObjectUrls(
+  identityKey: string,
+  prefs = getHistoryBackupPrefs(),
+): string[] {
+  const id = encodeURIComponent(identityKey.trim())
+  if (isUsingHandCashBackupService(prefs)) {
+    return resolveHandCashHistoryBackupCandidates(
+      normalizeBaseUrl(prefs.baseUrl) || SUGGESTED_HISTORY_BACKUP_BASE_URL,
+    ).map((base) => `${base}/v1/wallets/${id}/wallet.brc39`)
+  }
+  const base = resolveHistoryBackupBaseUrl(prefs)
+  return base ? [`${base}/v1/wallets/${id}/wallet.brc39`] : []
 }
 
 /** PUT/GET target for a wallet.brc39 blob. */

@@ -64,6 +64,7 @@ const WALLET_ASSET_PROTOCOLS = new Set([
   'swap order',
   'swap settle',
   'swap secret',
+  'handcash app identity',
 ])
 
 /**

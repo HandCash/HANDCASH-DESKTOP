@@ -60,3 +60,5 @@ identity (BRC-208). Two installs share the vault by **holding different wallets*
 - BRC-140 key slices remain offline key recovery — orthogonal to device backup.
 - There is no hosted key deposit or release path. BRC-39 stores encrypted wallet
   history only; it never stores or releases custody keys.
+- For leaving HandCash Desktop and recovering spendable funds and certificates in
+  an independent BSV Toolbox wallet, see [`docs/wallet-exit-portability.md`](./wallet-exit-portability.md).

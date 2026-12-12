@@ -1,5 +1,6 @@
 import { COIN_INFO, coinChainOfApprovalTitle } from './coins/coinChains'
 import { plaintextHostAllowed } from './bridgeOrigin'
+import { isAppPrincipalKey, parseAppPrincipalKey } from './appIdentityCert'
 
 export type AppPermissionScope = {
   id: string
@@ -136,9 +137,24 @@ export function getPermissionScope(scopeId: string): AppPermissionScope | null {
   return ALL_PERMISSION_SCOPES.find((scope) => scope.id === normalized) ?? null
 }
 
+const certifiedAppNames = new Map<string, { name: string; trustedFirstParty: boolean }>()
+
+export function rememberAppPrincipalName(
+  principalOrKey: string,
+  name: string,
+  trustedFirstParty = false,
+): void {
+  const trimmed = name.trim()
+  if (!trimmed) return
+  const key = parseAppPrincipalKey(principalOrKey) ?? principalOrKey.trim().toLowerCase()
+  certifiedAppNames.set(`app:${key}`, { name: trimmed, trustedFirstParty })
+}
+
 export function normalizeAppHost(origin: string | undefined): string {
   if (!origin || !origin.trim()) return 'unknown-app'
-  const raw = origin.trim().toLowerCase()
+  const trimmed = origin.trim()
+  if (isAppPrincipalKey(trimmed)) return trimmed.toLowerCase()
+  const raw = trimmed.toLowerCase()
   try {
     if (raw.includes('://')) return new URL(raw).host
   } catch {
@@ -199,9 +215,19 @@ function claimsHandCashName(name: string): boolean {
  * a local host anyone on this device can claim shows the bare host instead:
  * the prompt title is what the user trusts.
  */
-export function appDisplayName(origin: string | undefined): string {
+export function appDisplayName(origin: string | undefined, overrideName?: string): string {
   const host = normalizeAppHost(origin)
   if (host === 'unknown-app') return 'Unknown app'
+
+  const appKey = parseAppPrincipalKey(host)
+  if (appKey) {
+    const remembered = certifiedAppNames.get(host)
+    const candidate = overrideName?.trim() || remembered?.name
+    if (candidate && (remembered?.trustedFirstParty || !claimsHandCashName(candidate))) {
+      return candidate
+    }
+    return `App ${appKey.slice(0, 8)}…${appKey.slice(-6)}`
+  }
 
   const base = host.split(':')[0] ?? host
   if (base === 'localhost' || base === '127.0.0.1') return 'Local app'
@@ -241,7 +267,7 @@ function derivedAppName(base: string, host: string): string {
 
 export function appHomepage(origin: string | undefined): string | null {
   const host = normalizeAppHost(origin)
-  if (host === 'unknown-app') return null
+  if (host === 'unknown-app' || isAppPrincipalKey(host)) return null
   if (host === 'localhost' || host.startsWith('127.0.0.1')) {
     return `http://${host}`
   }

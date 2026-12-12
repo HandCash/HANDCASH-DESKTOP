@@ -117,6 +117,7 @@ export function LogViewerPanel() {
     const outcome = await logs.run('upload', async () => {
       const result = await shipAppLogs(url)
       if (!result.ok) throw new Error(result.error)
+      setLogUploadUrlState(getLogUploadUrl())
       toastSuccess('Logs uploaded', 'bytes' in result ? `${result.bytes} bytes` : '')
     })
     if (!outcome.ok && outcome.error !== null) {

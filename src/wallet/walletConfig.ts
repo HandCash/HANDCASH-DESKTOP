@@ -4,6 +4,13 @@ import { storageRegistry } from '../storage/registry'
  * History backup on BRC-CLOUD is the default. Custody keys remain local.
  */
 import { durableGetItem, durableRemoveItem, durableSetItem } from './durableStorage'
+export {
+  DEFAULT_HANDCASH_SERVICE_ROOT_KEY,
+  HANDCASH_BACKUP_SERVICE_ID,
+  HANDCASH_BACKUP_SERVICE_IDENTITY_KEY,
+  HANDCASH_SERVICE_ROOT_KEY,
+  KNOWN_HANDCASH_BACKUP_ORIGINS,
+} from './handcashTrustRoot'
 
 const KEY = storageRegistry.walletConfig.key
 const DEPRECATED_CLOUD_KEY_STORAGE_KEYS = [

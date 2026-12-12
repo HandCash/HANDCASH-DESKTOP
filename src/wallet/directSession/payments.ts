@@ -16,15 +16,11 @@ import {
   type WalletLike,
 } from '@bsv/webrtpay'
 import { createBoxPoller, type PollIo } from './boxPoller'
+import { directSessionRtcConfig } from './privacySettings'
 import type { RtcConstructor } from './session'
 
 export type SignalBoxIo = PollIo & { send: (to: string, body: string) => Promise<void> }
 export type TakePayment = (payment: IncomingPayment, txid: string) => Promise<PaymentDecision>
-
-const ICE_SERVERS: RTCIceServer[] = [
-  { urls: 'stun:stun.cloudflare.com:3478' },
-  { urls: 'stun:stun.l.google.com:19302' },
-]
 
 /** A `webrtpay/1` carrier on a polled box: envelope JSON as the message body (§7.7). */
 export function createBoxSignaler(
@@ -108,12 +104,22 @@ export async function receiveDirectPayments(args: {
   rtc?: RtcConstructor
   cadence?: { receiveMs?: number; dialMs?: number }
 }): Promise<() => Promise<void>> {
+  const baseRtc =
+    args.rtc ?? (globalThis as { RTCPeerConnection?: RtcConstructor }).RTCPeerConnection
+  const rtcCfg = directSessionRtcConfig(baseRtc)
+  if (rtcCfg.blocked) {
+    console.info('[direct-pay] skipped — relay-only WebRTC privacy mode requires a TURN relay')
+    return async () => {}
+  }
   const signaler = createBoxSignaler(args.io, 'direct-pay', args.cadence)
   const client = new DirectPayClient({
     wallet: channelWallet(args.rootKeyHex),
     signaler,
     chain: args.chain,
-    rtc: { iceServers: ICE_SERVERS, ...(args.rtc ? { RTCPeerConnection: args.rtc } : {}) },
+    rtc: {
+      iceServers: rtcCfg.iceServers,
+      ...(rtcCfg.RTCPeerConnection ? { RTCPeerConnection: rtcCfg.RTCPeerConnection } : {}),
+    },
   })
   await client.startReceiving({
     onPayment: (payment, ctx) => args.take(payment, ctx.txid),

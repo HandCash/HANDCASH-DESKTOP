@@ -95,6 +95,7 @@ export class FakeDataChannel extends Events {
 
 export class FakePeerConnection extends Events {
   readonly fingerprint: string
+  readonly config?: RTCConfiguration
   channel: FakeDataChannel | null = null
   localDescription: RTCSessionDescriptionInit | null = null
   remoteDescription: RTCSessionDescriptionInit | null = null
@@ -103,8 +104,9 @@ export class FakePeerConnection extends Events {
   signalingState: RTCSignalingState = 'stable'
   closed = false
 
-  constructor() {
+  constructor(config?: RTCConfiguration) {
     super()
+    this.config = config
     counter += 1
     this.fingerprint = Array.from({ length: 32 }, (_, i) => ((counter * 7 + i) & 255).toString(16).padStart(2, '0').toUpperCase()).join(':')
     registry.set(this.fingerprint, this)
@@ -175,8 +177,8 @@ export class FakePeerConnection extends Events {
 /** An RTCPeerConnection constructor whose instances land in `created`. */
 export function fakeRtc(created: FakePeerConnection[] = []): typeof RTCPeerConnection {
   return class extends FakePeerConnection {
-    constructor() {
-      super()
+    constructor(config?: RTCConfiguration) {
+      super(config)
       created.push(this)
     }
   } as unknown as typeof RTCPeerConnection

@@ -89,6 +89,39 @@ pub const COMMAND_GROUPS: &[CommandGroupDoc] = &[
         ],
     },
     CommandGroupDoc {
+        name: "evidence",
+        category: "WALLET",
+        summary: "Read-only AI-agent evidence queries (settled vs unconfirmed/proposed, redacted JSON)",
+        subcommands: &[
+            SubcommandDoc {
+                name: "summary",
+                summary: "Scoped read-only wallet evidence summary (balance, receipts, holdings, certs)",
+                usage: "handcash evidence summary [--limit N] [--basket NAME]... [--label LABEL]... [--include-tokens] [--settled-only]",
+            },
+            SubcommandDoc {
+                name: "receipts",
+                summary: "Classify wallet action receipts into verified_settled, unconfirmed, proposed, or failed",
+                usage: "handcash evidence receipts [--limit N] [--offset N] [--label LABEL]... [--txid HEX] [--state all|settled|unconfirmed|proposed|failed] [--settled-only]",
+            },
+            SubcommandDoc {
+                name: "holdings",
+                summary: "Inspect scoped basket/1sat/token holdings with BRC-150 provenance and secret redaction",
+                usage: "handcash evidence holdings [--basket NAME]... [--limit N] [--offset N] [--tag TAG]... [--include-tokens] [--state all|settled|unconfirmed|proposed] [--settled-only]",
+            },
+            SubcommandDoc {
+                name: "certificates",
+                summary: "Inspect BRC-52 certificates with trust classification and redacted field values/keyrings",
+                usage: "handcash evidence certificates [--certifier KEY]... [--type TYPE]... [--limit N] [--offset N] [--state all|settled|unconfirmed|proposed|failed] [--settled-only]",
+            },
+        ],
+        examples: &[
+            "handcash evidence summary",
+            "handcash evidence receipts --settled-only --limit 25",
+            "handcash evidence holdings --basket default --basket 1sat --include-tokens",
+            "handcash evidence certificates --state settled",
+        ],
+    },
+    CommandGroupDoc {
         name: "activity",
         category: "WALLET",
         summary: "Inspect recent wallet actions and transactions",
@@ -154,6 +187,39 @@ pub const COMMAND_GROUPS: &[CommandGroupDoc] = &[
         examples: &["handcash certs list", "handcash certs list --json"],
     },
     CommandGroupDoc {
+        name: "trust",
+        category: "IDENTITY",
+        summary: "Sign and verify HandCash service directories and app identity certs",
+        subcommands: &[
+            SubcommandDoc {
+                name: "whoami",
+                summary: "Check active HandCash Desktop account against the pinned root key",
+                usage: "handcash trust whoami [--expected-signer KEY] [--strict]",
+            },
+            SubcommandDoc {
+                name: "sign-directory",
+                summary: "Sign /.well-known/handcash-service.json via the local BRC-100 bridge",
+                usage: "handcash trust sign-directory [--seq N] [--backup-url URL] [--fallback-url URL]... [--app-certifier KEY]... [--revoke SERIAL]... [--expires-days N] [--out PATH] [--header | --header-only]",
+            },
+            SubcommandDoc {
+                name: "sign-app-cert",
+                summary: "Sign a first-party AppIdentityCertificate via the local BRC-100 bridge",
+                usage: "handcash trust sign-app-cert --app-key KEY --name NAME [--origin URL]... [--capability CAP]... [--serial ID] [--expires-days N] [--out PATH] [--header | --header-only]",
+            },
+            SubcommandDoc {
+                name: "verify",
+                summary: "Verify a signed service directory or app cert offline (JSON or base64url)",
+                usage: "handcash trust verify <file|-> [--expected-signer KEY]",
+            },
+        ],
+        examples: &[
+            "handcash trust whoami",
+            "handcash trust sign-directory --seq 1 --backup-url https://brc-cloud.bcryderman.workers.dev --out handcash-service.json",
+            "handcash trust sign-app-cert --app-key 02... --name HandCash --origin https://handcash.io --capability handle-claim --header-only",
+            "handcash trust verify handcash-service.json",
+        ],
+    },
+    CommandGroupDoc {
         name: "crypto",
         category: "PROTOCOL",
         summary: "BRC-42/43 key derivation, signing, HMAC, and encryption",
@@ -193,6 +259,28 @@ pub const COMMAND_GROUPS: &[CommandGroupDoc] = &[
             "handcash crypto pubkey --identity",
             "handcash crypto pubkey --protocol 0,handcash-cli --key-id demo",
             "handcash crypto sign --protocol 0,handcash-cli --key-id demo --data hello",
+        ],
+    },
+    CommandGroupDoc {
+        name: "http",
+        category: "PROTOCOL",
+        summary: "BRC-105 HTTP micropayment (402 Payment Required) client (alias: pay-http)",
+        subcommands: &[
+            SubcommandDoc {
+                name: "fetch",
+                summary: "Send an HTTP request and pay BRC-105 402 challenges up to --max-sats",
+                usage: "handcash http fetch <url> [-X METHOD] [-H 'K: V']... [-d BODY | --data-file PATH] [--content-type MIME] [--max-sats N] [--dry-run] [--label LABEL]... [--description TEXT] [--max-body-bytes N] [--out PATH]",
+            },
+            SubcommandDoc {
+                name: "probe",
+                summary: "Inspect an HTTP 402 BRC-105 payment challenge without spending",
+                usage: "handcash http probe <url> [-X METHOD] [-H 'K: V']... [--max-sats N]",
+            },
+        ],
+        examples: &[
+            "handcash http probe https://api.example.com/paid --json",
+            "handcash http fetch https://api.example.com/paid --max-sats 500 --json",
+            "handcash pay-http https://api.example.com/submit -d '{\"q\":\"bsv\"}' --max-sats 250 --json",
         ],
     },
     CommandGroupDoc {
@@ -454,7 +542,12 @@ pub fn print_root_help(no_color: bool) {
 }
 
 pub fn print_group_help(group_name: &str, no_color: bool) -> bool {
-    let Some(group) = COMMAND_GROUPS.iter().find(|g| g.name == group_name) else {
+    let canonical = if group_name == "pay-http" {
+        "http"
+    } else {
+        group_name
+    };
+    let Some(group) = COMMAND_GROUPS.iter().find(|g| g.name == canonical) else {
         return false;
     };
     let color = !no_color && io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
@@ -466,8 +559,8 @@ pub fn print_group_help(group_name: &str, no_color: bool) -> bool {
     if !group.subcommands.is_empty() {
         println!("{bold}SUBCOMMANDS{reset}");
         for sub in group.subcommands {
-            println!("  {:<14}{}", sub.name, sub.summary);
-            println!("                {}", sub.usage);
+            println!("  {:<16}{}", sub.name, sub.summary);
+            println!("                  {}", sub.usage);
         }
         println!();
     }
@@ -560,7 +653,10 @@ mod tests {
         for sh in ["bash", "zsh", "fish"] {
             let script = generate_completions(sh).unwrap();
             assert!(script.contains("wallet"));
+            assert!(script.contains("evidence"));
+            assert!(script.contains("http"));
             assert!(script.contains("brc100"));
+            assert!(script.contains("trust"));
         }
         assert!(generate_completions("powershell").is_err());
     }

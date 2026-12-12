@@ -28,7 +28,7 @@ pub const HANDLE_MARKET_MIN_LENGTH: usize = 3;
 pub const HANDLE_MARKET_SCOPE: &str = "handle-market";
 
 /// Canonical BRC-169 home handle namespace.
-pub const HOME_HANDLE_DOMAIN: &str = "brc-cloud.handcash.io";
+pub const HOME_HANDLE_DOMAIN: &str = "brc-cloud.bcryderman.workers.dev";
 
 /// Durable storage key prefix (scoped per account as `{key}:wallet:{chain}:{idx}:{ik}`).
 pub const HANDLE_PURCHASES_STORAGE_KEY: &str = "handcash.handleMarket.purchases.v1";
@@ -1321,9 +1321,8 @@ mod tests {
     }
 
     #[test]
-    fn home_handle_domain_uses_pinned_handcash_host() {
-        assert_eq!(HOME_HANDLE_DOMAIN, "brc-cloud.handcash.io");
-        assert_eq!(display_handle("alice"), "@alice@brc-cloud.handcash.io");
-        assert!(!HOME_HANDLE_DOMAIN.contains("workers.dev"));
+    fn home_handle_domain_matches_live_brc_cloud_host() {
+        assert_eq!(HOME_HANDLE_DOMAIN, "brc-cloud.bcryderman.workers.dev");
+        assert_eq!(display_handle("alice"), "@alice@brc-cloud.bcryderman.workers.dev");
     }
 }

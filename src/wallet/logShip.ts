@@ -15,7 +15,7 @@ import {
   getPreviousSessionLogs,
   type AppLogEntry,
 } from './appLog'
-import { getLogUploadUrl } from './logUploadPrefs'
+import { getLogUploadUrl, isDefaultLogBucketUrl, rotateLogUploadBucket } from './logUploadPrefs'
 import { APP_VERSION } from '../version'
 
 export type LogShipResult =
@@ -161,7 +161,11 @@ export async function shipAppLogs(url = getLogUploadUrl()): Promise<LogShipResul
     return { ok: false, error: 'Network access is disabled in wallet settings.' }
   }
   if (!url) return { ok: false, error: 'Set an upload URL first' }
-  return post(url, await buildUploadBody('manual'), 'manual')
+  const result = await post(url, await buildUploadBody('manual'), 'manual')
+  if (result.ok && isDefaultLogBucketUrl(url)) {
+    rotateLogUploadBucket()
+  }
+  return result
 }
 
 // There is no automatic upload: no boot, interval, hidden, failure or crash-recovery

@@ -219,7 +219,8 @@ pub fn resolved_history_base_url(services: &AppServices) -> Option<String> {
         return None;
     }
     let prefs = services.load_history_backup_prefs();
-    validate_history_backup_url(prefs.effective_base_url()).ok()
+    let resolved = crate::service_directory::resolve_history_backup_url(services, prefs.effective_base_url());
+    validate_history_backup_url(&resolved).ok()
 }
 
 /// Canonical BRC-39 object URL (`src/wallet/historyBackupPrefs.ts:historyBackupObjectUrl`).
@@ -695,6 +696,13 @@ async fn upload_brc39_cloud_for_account_with_base(
         req = req.header(k, v);
     }
     let resp = req.send().await.map_err(|e| format!("Cloud backup upload failed: {e}"))?;
+    if let Some(dir_hdr) = resp
+        .headers()
+        .get("x-handcash-service-directory")
+        .and_then(|v| v.to_str().ok())
+    {
+        let _ = crate::service_directory::try_ingest_service_directory_header(services, dir_hdr);
+    }
     let status = resp.status().as_u16();
     if status == 412 {
         return Err("Cloud backup upload rejected (HTTP 412 Precondition Failed: ETag changed).".into());
@@ -732,6 +740,13 @@ pub async fn download_brc39_cloud_for_key(
         req = req.header(k, v);
     }
     let resp = req.send().await.map_err(|e| format!("Cloud backup download failed: {e}"))?;
+    if let Some(dir_hdr) = resp
+        .headers()
+        .get("x-handcash-service-directory")
+        .and_then(|v| v.to_str().ok())
+    {
+        let _ = crate::service_directory::try_ingest_service_directory_header(services, dir_hdr);
+    }
     if !resp.status().is_success() {
         return Err(format!("No cloud backup available (HTTP {}).", resp.status().as_u16()));
     }

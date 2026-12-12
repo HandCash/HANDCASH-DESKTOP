@@ -17,6 +17,7 @@
  * a change but cannot forge or roll one back.
  */
 import { PrivateKey } from '@bsv/sdk'
+import { base64ToBytes, bytesToBase64 } from './base64Binary'
 import { signIdentityText, verifyIdentityText } from './messageboxAuth'
 
 export type AccountHolding =
@@ -38,6 +39,20 @@ export type HolderRecord = {
   seq: number
   at: number
   signature: string
+}
+
+/**
+ * Sealed holder record stored at `/v1/wallets/<identityKey>/holder.json`.
+ * Encrypts the signed {@link HolderRecord} with AES-256-GCM under
+ * HKDF(accountRootKey) so the backup host never sees cleartext `deviceId`,
+ * `state`, `seq`, or timestamps — preventing cross-account device linkage
+ * while keeping `vaultLink`, `accountMove`, and `startHoldingService` intact.
+ */
+export type SealedHolderRecord = {
+  v: 2
+  identityKey: string
+  iv: string
+  ciphertext: string
 }
 
 export type HolderRead =
@@ -91,6 +106,88 @@ export function signHolderRecord(
   return { v: 1, ...unsigned, signature }
 }
 
+
+const HOLDER_SEAL_INFO = 'handcash-holder-record-v1'
+
+function bufferOf(bytes: Uint8Array): ArrayBuffer {
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+}
+
+async function holderSealKey(rootKeyHex: string, identityKey: string): Promise<CryptoKey> {
+  const raw = Uint8Array.from(PrivateKey.fromHex(rootKeyHex.trim()).toArray('be', 32))
+  const base = await crypto.subtle.importKey('raw', bufferOf(raw), 'HKDF', false, ['deriveKey'])
+  return crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: bufferOf(new TextEncoder().encode(identityKey.trim().toLowerCase())),
+      info: bufferOf(new TextEncoder().encode(HOLDER_SEAL_INFO)),
+    },
+    base,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  )
+}
+
+/** Seal a signed holder record so the backup host sees no cleartext deviceId or state. */
+export async function sealHolderRecord(
+  rootKeyHex: string,
+  record: HolderRecord,
+): Promise<SealedHolderRecord> {
+  const owner = PrivateKey.fromHex(rootKeyHex.trim()).toPublicKey().toString().toLowerCase()
+  if (record.identityKey.trim().toLowerCase() !== owner) {
+    throw new Error('Holder record identityKey does not match root key')
+  }
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const plain = new TextEncoder().encode(JSON.stringify(record))
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: bufferOf(iv) },
+    await holderSealKey(rootKeyHex, owner),
+    bufferOf(plain),
+  )
+  return {
+    v: 2,
+    identityKey: owner,
+    iv: bytesToBase64(iv),
+    ciphertext: bytesToBase64(new Uint8Array(ciphertext)),
+  }
+}
+
+/**
+ * Open a `v: 2` sealed holder record or verify a legacy `v: 1` plaintext record.
+ * Returns null when decryption, identity matching, or signature verification fails.
+ */
+export async function openHolderRecord(
+  raw: unknown,
+  account: AccountKeys,
+): Promise<HolderRecord | null> {
+  if (!raw || typeof raw !== 'object') return null
+  const owner = account.identityKey.trim().toLowerCase()
+  const obj = raw as Partial<SealedHolderRecord>
+  if (obj.v === 2) {
+    if (
+      typeof obj.identityKey !== 'string' ||
+      obj.identityKey.trim().toLowerCase() !== owner ||
+      typeof obj.iv !== 'string' ||
+      typeof obj.ciphertext !== 'string'
+    ) {
+      return null
+    }
+    try {
+      const plain = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: bufferOf(base64ToBytes(obj.iv)) },
+        await holderSealKey(account.rootKeyHex, owner),
+        bufferOf(base64ToBytes(obj.ciphertext)),
+      )
+      const inner: unknown = JSON.parse(new TextDecoder().decode(plain))
+      return parseHolderRecord(inner, owner)
+    } catch {
+      return null
+    }
+  }
+  return parseHolderRecord(raw, owner)
+}
 
 /** A record for `identityKey` signed by it, or null. */
 export function parseHolderRecord(raw: unknown, identityKey: string): HolderRecord | null {

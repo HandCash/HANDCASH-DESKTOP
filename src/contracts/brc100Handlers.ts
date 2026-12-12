@@ -76,6 +76,8 @@ export const BRC100_HANDLER_MANIFEST = Object.freeze({
   getHeight: 'wallet',
   getHeaderForHeight: 'wallet',
   health: 'wallet',
+  appAuthChallenge: 'identity',
+  appAuthVerify: 'identity',
 } as const)
 
 export type Brc100HandlerMethod = keyof typeof BRC100_HANDLER_MANIFEST

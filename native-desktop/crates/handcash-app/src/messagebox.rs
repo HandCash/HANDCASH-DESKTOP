@@ -127,7 +127,7 @@ fn parse_iso_utc_ms(s: &str) -> Option<i64> {
 
 /// Resolve default BRC-33 messagebox base URL from `walletConfig.v1` or `PUBLIC_BRC_CLOUD_ORIGIN`.
 pub fn default_messagebox_base(services: &AppServices) -> String {
-    let origin = services
+    let raw_origin = services
         .durable
         .get(WALLET_CONFIG_KEY)
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -139,6 +139,12 @@ pub fn default_messagebox_base(services: &AppServices) -> String {
                 .map(ToString::to_string)
         })
         .unwrap_or_else(|| PUBLIC_BRC_CLOUD_ORIGIN.to_string());
+    let resolved = crate::service_directory::resolve_history_backup_url(services, &raw_origin);
+    let origin = if resolved.is_empty() {
+        raw_origin
+    } else {
+        resolved
+    };
     let trimmed = origin.trim_end_matches('/');
     if trimmed.ends_with("/messagebox") {
         trimmed.to_string()
@@ -147,8 +153,9 @@ pub fn default_messagebox_base(services: &AppServices) -> String {
     }
 }
 
-/// True when `base_url` is BRC-CLOUD (`https://brc-cloud.handcash.io`), which accepts `X-BRC103-*`
-/// and `HandCash-request-v1` (`X-HandCash-*`) headers (`src/wallet/messageTransport.ts:messageboxHostAllowsAuthrite`).
+/// True when `base_url` is a known HandCash BRC-CLOUD origin (`brc-cloud.bcryderman.workers.dev`
+/// or `brc-cloud.handcash.io`), which accepts `X-BRC103-*` and `HandCash-request-v1` (`X-HandCash-*`)
+/// headers (`src/wallet/messageTransport.ts:messageboxHostAllowsAuthrite`).
 pub fn messagebox_host_allows_authrite(base_url: &str) -> bool {
     let trimmed = base_url.trim();
     if trimmed.starts_with('/') && !trimmed.starts_with("//") {
@@ -159,9 +166,10 @@ pub fn messagebox_host_allows_authrite(base_url: &str) -> bool {
         return false;
     };
     url.scheme() == "https"
-        && url
-            .host_str()
-            .is_some_and(|h| h.eq_ignore_ascii_case("brc-cloud.handcash.io"))
+        && url.host_str().is_some_and(|h| {
+            h.eq_ignore_ascii_case("brc-cloud.bcryderman.workers.dev")
+                || h.eq_ignore_ascii_case("brc-cloud.handcash.io")
+        })
 }
 
 /// Build exact `X-BRC33-*` and `X-BRC103-*` auth headers matching `src/wallet/messageboxAuth.ts`.
@@ -2200,6 +2208,17 @@ pub async fn deliver_brc29_payment_notice(
         mark_brc29_payment_notice_status(services, chain, own_ik, &notice.txid, "delivered");
         return true;
     }
+    let host = handcash_shell::bridge_protocol::parse_strict_https_or_loopback_url(&base_url)
+        .and_then(|u| u.host_str().map(ToString::to_string))
+        .unwrap_or_else(|| "unknown".into());
+    let detail = code
+        .map(|c| format!("HTTP {c}"))
+        .unwrap_or_else(|| "network/DNS error".into());
+    services.host_log.append(
+        "warn",
+        "brc29-notice",
+        &format!("payment notice delivery failed ({detail}) via {host}"),
+    );
     false
 }
 
@@ -2280,6 +2299,13 @@ pub async fn flush_pending_brc29_payment_notices(services: &Arc<AppServices>) ->
         )
         .await
         {
+            crate::native_services::settle_journal_notice(
+                services,
+                &summary.chain,
+                &summary.identity_key,
+                &notice.txid,
+                notice.output_index,
+            );
             delivered += 1;
         }
     }
@@ -3903,14 +3929,24 @@ mod tests {
 
     #[test]
     fn messagebox_url_validation_and_authrite_host_check_enforce_strict_rules() {
+        assert!(messagebox_host_allows_authrite("https://brc-cloud.bcryderman.workers.dev/v1/messagebox"));
         assert!(messagebox_host_allows_authrite("https://brc-cloud.handcash.io/v1/messagebox"));
         assert!(messagebox_host_allows_authrite("/v1/messagebox"));
-        assert!(!messagebox_host_allows_authrite("https://brc-cloud.bcryderman.workers.dev/v1/messagebox"));
+        assert!(!messagebox_host_allows_authrite("https://evil.example/v1/messagebox"));
+        assert!(!messagebox_host_allows_authrite("http://brc-cloud.bcryderman.workers.dev/v1/messagebox"));
         assert!(!messagebox_host_allows_authrite("http://brc-cloud.handcash.io/v1/messagebox"));
-        assert!(!messagebox_host_allows_authrite("https://user@brc-cloud.handcash.io/v1/messagebox"));
+        assert!(!messagebox_host_allows_authrite("https://user@brc-cloud.bcryderman.workers.dev/v1/messagebox"));
         assert!(!messagebox_host_allows_authrite("//evil.example/v1/messagebox"));
 
-        let fb = "https://brc-cloud.handcash.io/v1/messagebox";
+        let dir = std::env::temp_dir().join(format!("hc-msgbox-default-{}", now_ms()));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        assert_eq!(
+            default_messagebox_base(&svc),
+            "https://brc-cloud.bcryderman.workers.dev/v1/messagebox"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let fb = "https://brc-cloud.bcryderman.workers.dev/v1/messagebox";
         assert_eq!(
             normalize_peer_messagebox_base(Some("https://peer.example"), fb),
             "https://peer.example/v1/messagebox"

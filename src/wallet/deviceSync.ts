@@ -36,6 +36,7 @@ import {
   historyBackupObjectUrl,
   resolveHistoryBackupBaseUrl,
 } from './historyBackupPrefs'
+import { isHandCashBackupServiceUrl } from './serviceDirectory'
 
 import { sessionBackupCredential } from './sessionBackupAuth'
 import { readTrustedBalance } from './balanceSnapshot'
@@ -152,7 +153,10 @@ export function activityBackupObjectUrl(
 }
 
 export function backupUrlsMatch(a: string, b: string): boolean {
-  return normalizeBase(a).toLowerCase() === normalizeBase(b).toLowerCase()
+  const normA = normalizeBase(a).toLowerCase()
+  const normB = normalizeBase(b).toLowerCase()
+  if (normA === normB) return true
+  return isHandCashBackupServiceUrl(normA) && isHandCashBackupServiceUrl(normB)
 }
 
 /** Push friends list to the shared backup host (same base as BRC-39). */

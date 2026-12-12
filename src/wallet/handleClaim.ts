@@ -22,6 +22,7 @@ import { BRC169_HANDLE_CERT_TYPE, HANDLE_CERTIFIERS } from './handleCertificate'
 import { HOME_HANDLE_DOMAIN } from './handleDomain'
 import { formatHandCashHandle, normalizeHandleName } from './handleFormat'
 import { isMigrationOrigin } from './migration'
+import { hasFirstPartyCapability, type VerifiedAppIdentity } from './appIdentityCert'
 
 const STORAGE_KEY = storageRegistry.claimedHandle.key
 
@@ -59,9 +60,22 @@ export function isHandleClaimMethod(method: string): boolean {
   return isHandleClaimWriteMethod(method) || isHandleClaimReadMethod(method)
 }
 
-/** Origins allowed to mint / clear a claim (HandCash web hosts only). */
+/** Origins allowed to mint / clear a claim (transition fallback alongside HandCash-signed certs). */
 export function isHandleClaimOrigin(origin: string | undefined): boolean {
   return isMigrationOrigin(origin)
+}
+
+/**
+ * Identity-first authorization for first-party handle claim writes:
+ * accepts a HandCash-signed app certificate carrying `handle-claim` from any
+ * origin, falling back to the legacy HandCash host allowlist during transition.
+ */
+export function isAuthorizedHandleClaimCaller(
+  origin: string | undefined,
+  identity?: VerifiedAppIdentity,
+): boolean {
+  if (hasFirstPartyCapability(identity, 'handle-claim')) return true
+  return isHandleClaimOrigin(origin)
 }
 
 function normalizeCloudHandle(raw: string): string {

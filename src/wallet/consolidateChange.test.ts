@@ -158,33 +158,133 @@ describe('maybeConsolidateChange', () => {
     mod.__resetConsolidationCooldownForTests()
   })
 
-  it('collapses a fragmented pool with one maxPossibleSatoshis self-payment', async () => {
+  it('leaves a healthy mixed-denomination pool untouched in default inventory mode', async () => {
     findOutputs.mockImplementation(async (args: unknown) =>
-      offsetOf(args) === 0 ? changeRows(MIN_FRAGMENTS_TO_CONSOLIDATE + 5, 5_000) : [],
+      offsetOf(args) === 0
+        ? [
+            ...changeRows(10, 500),
+            ...changeRows(12, 5_000),
+            ...changeRows(10, 50_000),
+            ...changeRows(8, 250_000),
+          ]
+        : [],
     )
-    const { maybeConsolidateChange, MAX_POSSIBLE_SATOSHIS } = await import(
+    const { maybeConsolidateChange, setConsolidationPolicyMode } = await import(
       './consolidateChange'
     )
+    setConsolidationPolicyMode('inventory')
+
+    const outcome = await maybeConsolidateChange()
+    expect(outcome).toEqual({ ran: false, reason: 'inventoryHealthy' })
+    expect(createAction).not.toHaveBeenCalled()
+  })
+
+  it('rebalances an overcrowded bucket into multiple denomination-preserving outputs without MAX_POSSIBLE_SATOSHIS', async () => {
+    findOutputs.mockImplementation(async (args: unknown) =>
+      offsetOf(args) === 0
+        ? [
+            ...changeRows(MIN_FRAGMENTS_TO_CONSOLIDATE + 5, 5_000),
+            ...changeRows(4, 500_000),
+          ]
+        : [],
+    )
+    const { maybeConsolidateChange, MAX_POSSIBLE_SATOSHIS, setConsolidationPolicyMode } =
+      await import('./consolidateChange')
+    setConsolidationPolicyMode('inventory')
 
     const outcome = await maybeConsolidateChange()
     expect(outcome.ran).toBe(true)
+    if (outcome.ran) {
+      expect(outcome.mode).toBe('inventory')
+      expect(outcome.bucket).toBe('small')
+      expect(outcome.outputsCreated).toBeGreaterThanOrEqual(2)
+    }
+
+    expect(createAction).toHaveBeenCalledTimes(1)
+    const args = createAction.mock.calls[0]?.[0] as {
+      outputs: Array<{ satoshis: number; lockingScript: string }>
+    }
+    expect(args.outputs.length).toBeGreaterThanOrEqual(2)
+    for (const out of args.outputs) {
+      expect(out.satoshis).not.toBe(MAX_POSSIBLE_SATOSHIS)
+      expect(out.satoshis).toBeGreaterThanOrEqual(1_000)
+    }
+    // Consumed coins are retired, broadcast is confirmed, and every replacement
+    // output is internalized back into managed change.
+    expect(sealSpentInputsOfSignedTx).toHaveBeenCalledTimes(1)
+    expect(submitAtomicBeefToMiners).toHaveBeenCalledTimes(1)
+    expect(internalizeAction).toHaveBeenCalledTimes(1)
+    const internalizeArgs = internalizeAction.mock.calls[0]?.[0] as {
+      outputs: Array<{ outputIndex: number }>
+    }
+    expect(internalizeArgs.outputs.map((o) => o.outputIndex)).toEqual(
+      args.outputs.map((_, idx) => idx),
+    )
+    expect(sealWindowWasOpen).toBe(true)
+    expect(internalizeWindowWasOpen).toBe(true)
+    expect(selfFundsRewriteActive()).toBe(false)
+    expect(bumpBalanceAfterHeal).toHaveBeenCalled()
+  })
+
+  it('collapses a fragmented pool with MAX_POSSIBLE_SATOSHIS only when opt-in aggressive mode is enabled', async () => {
+    findOutputs.mockImplementation(async (args: unknown) =>
+      offsetOf(args) === 0 ? changeRows(MIN_FRAGMENTS_TO_CONSOLIDATE + 5, 5_000) : [],
+    )
+    const { maybeConsolidateChange, MAX_POSSIBLE_SATOSHIS, setConsolidationPolicyMode } =
+      await import('./consolidateChange')
+    setConsolidationPolicyMode('aggressive')
+
+    const outcome = await maybeConsolidateChange()
+    expect(outcome.ran).toBe(true)
+    if (outcome.ran) {
+      expect(outcome.mode).toBe('aggressive')
+      expect(outcome.outputsCreated).toBe(1)
+    }
 
     expect(createAction).toHaveBeenCalledTimes(1)
     const args = createAction.mock.calls[0]?.[0] as {
       outputs: Array<{ satoshis: number }>
     }
+    expect(args.outputs).toHaveLength(1)
     expect(args.outputs[0]?.satoshis).toBe(MAX_POSSIBLE_SATOSHIS)
-    // Consumed coins are retired, broadcast is confirmed, and the single output
-    // is internalized back into managed change.
-    expect(sealSpentInputsOfSignedTx).toHaveBeenCalledTimes(1)
-    expect(submitAtomicBeefToMiners).toHaveBeenCalledTimes(1)
-    expect(internalizeAction).toHaveBeenCalledTimes(1)
-    // The seal → internalize gap is not observable, and the settled figure is
-    // republished afterwards. Leaving that window open showed an empty wallet.
-    expect(sealWindowWasOpen).toBe(true)
-    expect(internalizeWindowWasOpen).toBe(true)
-    expect(selfFundsRewriteActive()).toBe(false)
-    expect(bumpBalanceAfterHeal).toHaveBeenCalled()
+    setConsolidationPolicyMode('inventory')
+  })
+
+  it('skips immediately when consolidation policy mode is off', async () => {
+    findOutputs.mockImplementation(async (args: unknown) =>
+      offsetOf(args) === 0 ? changeRows(MIN_FRAGMENTS_TO_CONSOLIDATE + 5, 5_000) : [],
+    )
+    const { maybeConsolidateChange, setConsolidationPolicyMode } = await import(
+      './consolidateChange'
+    )
+    setConsolidationPolicyMode('off')
+    const outcome = await maybeConsolidateChange()
+    expect(outcome).toEqual({ ran: false, reason: 'disabled' })
+    expect(createAction).not.toHaveBeenCalled()
+    setConsolidationPolicyMode('inventory')
+  })
+
+  it('is single-flight idempotent when called concurrently before storage enumeration finishes', async () => {
+    let releaseOutputs!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseOutputs = resolve
+    })
+    findOutputs.mockImplementation(async (args: unknown) => {
+      await gate
+      return offsetOf(args) === 0 ? changeRows(MIN_FRAGMENTS_TO_CONSOLIDATE + 5, 5_000) : []
+    })
+    const { maybeConsolidateChange, setConsolidationPolicyMode } = await import(
+      './consolidateChange'
+    )
+    setConsolidationPolicyMode('inventory')
+
+    const firstPromise = maybeConsolidateChange()
+    const secondOutcome = await maybeConsolidateChange()
+    expect(secondOutcome).toEqual({ ran: false, reason: 'inFlight' })
+    releaseOutputs()
+    const firstOutcome = await firstPromise
+    expect(firstOutcome.ran).toBe(true)
+    expect(createAction).toHaveBeenCalledTimes(1)
   })
 
   it('keeps a verified consolidation sealed when miners only queue it — it still lands', async () => {

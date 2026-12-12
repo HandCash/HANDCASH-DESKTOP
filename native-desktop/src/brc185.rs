@@ -1197,7 +1197,7 @@ pub fn brc185_response_headers(cors_origin: Option<&str>, is_preflight: bool) ->
             headers.push(("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS".to_string()));
             headers.push((
                 "Access-Control-Allow-Headers",
-                "Content-Type, BRC-185-Epoch, BRC-185-Instance, BRC-185-Key, BRC-185-Context, Originator".to_string(),
+                "Content-Type, BRC-185-Epoch, BRC-185-Instance, BRC-185-Key, BRC-185-Context, Originator, X-HandCash-App-Cert, X-HandCash-App-Session, X-HandCash-App-Key, X-HandCash-App-Challenge, X-HandCash-App-Signature".to_string(),
             ));
         }
     }

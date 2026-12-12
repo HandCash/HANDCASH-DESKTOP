@@ -4,7 +4,8 @@
 import { timeoutSignal } from './timing'
 import { errorText } from './errorText'
 import {
-  parseHolderRecord,
+  openHolderRecord,
+  sealHolderRecord,
   signHolderRecord,
   type AccountKeys,
   type HolderCondition,
@@ -49,7 +50,7 @@ export async function readHolderRecord(account: AccountKeys): Promise<HolderRead
   } catch {
     return { kind: 'unreachable', reason: 'holder record is not JSON' }
   }
-  const record = parseHolderRecord(raw, account.identityKey)
+  const record = await openHolderRecord(raw, account)
   if (!record) return { kind: 'unreachable', reason: 'holder record failed verification' }
   return { kind: 'record', record, etag: res.headers.get('ETag') }
 }
@@ -68,6 +69,7 @@ export async function writeHolderRecord(
     return { kind: 'unreachable', reason: 'backup host sent no ETag for the holder record' }
   }
   const record = signHolderRecord(account.rootKeyHex, fields)
+  const sealed = await sealHolderRecord(account.rootKeyHex, record)
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json',
@@ -79,7 +81,7 @@ export async function writeHolderRecord(
     res = await signedIdentityFetch(account.rootKeyHex, 'history', url, {
       method: 'PUT',
       headers,
-      body: JSON.stringify(record),
+      body: JSON.stringify(sealed),
       signal: timeoutSignal(REQUEST_TIMEOUT_MS),
     })
   } catch (error) {

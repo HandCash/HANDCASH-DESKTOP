@@ -46,6 +46,10 @@ vi.mock('./legacyScan', () => ({
   importLegacyUtxos: (...args: unknown[]) => mockImportLegacyUtxos(...args),
   txExistsOnChain: vi.fn(async () => null),
   spentStatusOfOutpoint: vi.fn(async () => 'unknown' as const),
+  parseOutpoint: (op: string) => {
+    const m = op.trim().match(/^([0-9a-f]{64})[._](\d+)$/i)
+    return m ? { txid: m[1]!.toLowerCase(), vout: Number(m[2]) } : null
+  },
 }))
 
 vi.mock('./txReconcile', () => ({
@@ -680,5 +684,17 @@ describe('refreshFromChain receive announcement', () => {
     await refreshFromChain({ forceReview: true, announceReceive: true })
 
     expect(toastSuccess).toHaveBeenCalledWith('Payment received', expect.any(String))
+  })
+
+  it('skips dependencyHealth network probes on background refresh and probes only on explicit forceReview', async () => {
+    const { refreshDependencyHealth } = await import('./dependencyHealth')
+    vi.mocked(refreshDependencyHealth).mockClear()
+    const { refreshFromChain } = await import('./chainIngest')
+
+    await refreshFromChain({ announceReceive: false })
+    expect(refreshDependencyHealth).not.toHaveBeenCalled()
+
+    await refreshFromChain({ forceReview: true, announceReceive: false })
+    expect(refreshDependencyHealth).toHaveBeenCalledTimes(1)
   })
 })

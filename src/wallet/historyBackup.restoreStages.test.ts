@@ -14,7 +14,7 @@ vi.mock('./reimportDerivedChange', () => ({ echoAllDerivedOutputs: state.echo, r
 vi.mock('./brc39Encrypt', () => ({ decryptBrc39Document: state.decrypt, encryptBrc39Document: vi.fn() }))
 vi.mock('./historyCryptoSecret', () => ({ historyCryptoSecret: () => 'secret' }))
 vi.mock('@handcash/wallet-engine', () => ({ importBRC38: state.import, importBRC39: vi.fn(), exportBRC38Json: vi.fn(), SetupClient: { createStorageIdb: async () => ({ destroy: state.destroy }) } }))
-vi.mock('./historyBackupPrefs', () => ({ getHistoryBackupPrefs: () => ({}), historyBackupObjectUrl: () => 'https://history.test/backup', setHistoryBackupPrefs: vi.fn(), noteSpendableHighWater: vi.fn(), setSpendableHighWaterFromPush: vi.fn() }))
+vi.mock('./historyBackupPrefs', () => ({ getHistoryBackupPrefs: () => ({}), historyBackupObjectUrl: () => 'https://history.test/backup', isUsingHandCashBackupService: () => false, setHistoryBackupPrefs: vi.fn(), noteSpendableHighWater: vi.fn(), noteVerifiedRemoteBackup: vi.fn(), setSpendableHighWaterFromPush: vi.fn() }))
 vi.mock('./appLog', () => ({ appendAppLog: vi.fn() }))
 vi.mock('./vault', () => ({ revealRootKeyHex: vi.fn() }))
 vi.mock('./cloudBackupHealth', () => ({ refreshCloudBackupHealth: vi.fn() }))

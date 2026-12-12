@@ -16,10 +16,16 @@ import {
   runtimeIsCurrent,
   type WalletRuntime,
 } from './walletRuntime'
-import { Utils, type WalletInterface } from '@bsv/sdk'
+import { Hash, Utils, type WalletInterface } from '@bsv/sdk'
 import { isNetworkDisabled } from './networkPrefs'
 import { fetchBlockHeaderForHeight } from './blockHeaders'
 import { createFallbackChainTracker } from './chainTrackerFallback'
+import {
+  APP_SCOPED_IDENTITY_PROTOCOL,
+  brc100Contract,
+  isAppIdentityMode,
+  type AppIdentityMode,
+} from '../contracts/brc100'
 import { brc100HandlerOwner } from '../contracts/brc100Handlers'
 import { bumpBalanceAfterHeal, fetchFastBalanceSats, getActiveWallet } from './session'
 import {
@@ -27,12 +33,14 @@ import {
   filterItemOutputsForOrigin,
   filterTokenOutputsForOrigin,
   gateOriginAccess,
+  getAppIdentityMode,
   isActionMethod,
   isPublicMethod,
   isSilentAuthMethod,
   normalizeOrigin,
   noteInboundWalletRequest,
   requestActionApproval,
+  requestBalanceReadApproval,
   requestItemViewApproval,
   requestTokenViewApproval,
   requestCountersignedViewApproval,
@@ -40,11 +48,18 @@ import {
 import { normalizeAppHost } from './appIdentity'
 import {
   bridgeCallerHost,
+  bridgeCallerPrincipal,
   bridgeOriginRefusalDescription,
   channelMayUseGrant,
   resolveBridgeCaller,
+  resolveBrowserOrigin,
   type BridgeChannel,
 } from './bridgeOrigin'
+import {
+  appAuthRefusalDescription,
+  issueAppAuthChallenge,
+  verifyAppAuthHandshake,
+} from './appIdentityCert'
 import { getAutoPaySettings, isBudgetedPayment, reserveApprovedPayment, settleAutoPayReservation, type AutoPayReservation } from './autoPay'
 import {
   isTokenReceiveArgs,
@@ -92,7 +107,7 @@ import {
   claimCloudHandlePayload,
   clearClaimedCloudHandlePayload,
   getClaimedCloudHandleVerified,
-  isHandleClaimOrigin,
+  isAuthorizedHandleClaimCaller,
   isHandleClaimWriteMethod,
 } from './handleClaim'
 import {
@@ -102,8 +117,8 @@ import {
 } from './handleIssuance'
 import {
   getLegacyAddressPayload,
+  isAuthorizedMigrationCaller,
   isMigrationMethod,
-  isMigrationOrigin,
   listMigrationTxids,
   openKeyRecoveryPayload,
   beginHandCashImport,
@@ -178,6 +193,359 @@ import {
 /** One market mutation per method/item, even if a browser repeats its request. */
 const inFlightMarketActions = new Set<string>()
 const BRC_ACTION_PREFLIGHT_TIMEOUT_MS = 10_000
+
+const IDENTITY_SCOPE_HEADER = 'x-handcash-identity-scope'
+const ORIGIN_ACTION_LABEL_PREFIX = 'hc origin '
+const ORIGIN_ACTION_LABEL_RE = /^hc origin [0-9a-f]{12}$/
+const ORIGIN_BASKET_RE = /^app ([0-9a-f]{12}) (.+)$/
+const SHARED_PROTECTED_BASKETS = new Set(['1sat', 'bntft', 'bntnft', 'iptft', 'iptnft'])
+const FORBIDDEN_SECRET_JSON_KEY_RE =
+  /"(?:privateKey|privKey|rootKeyHex|rootKey|secretKey|secretScalar|wif|xprv|tprv|mnemonic)"\s*:/i
+const EXTENDED_PRIVKEY_RE = /(?<![A-Za-z0-9])(?:xprv|tprv)[1-9A-HJ-NP-Za-km-z]{20,}(?![A-Za-z0-9])/
+
+export class Brc100PrivacyBoundaryError extends Error {
+  readonly status: number
+  readonly code: string
+  constructor(status: number, code: string, message: string) {
+    super(message)
+    this.name = 'Brc100PrivacyBoundaryError'
+    this.status = status
+    this.code = code
+  }
+}
+
+function headerCaseInsensitive(headers: Record<string, string>, name: string): string | undefined {
+  const lower = name.toLowerCase()
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower) return typeof v === 'string' ? v.trim() || undefined : undefined
+  }
+  return undefined
+}
+
+/** Deterministic 12-hex namespace tag for a normalized origin (idempotent). */
+export function originNamespaceTag(origin: string): string {
+  const key = normalizeOrigin(origin)
+  const bytes = Utils.toArray(`handcash-origin-ns:${key}`, 'utf8')
+  return Utils.toHex(Hash.sha256(bytes)).slice(0, 12)
+}
+
+/** Valid BRC-100 lowercase+space label stamping an action with its owning origin. */
+export function originActionLabel(origin: string): string {
+  return `${ORIGIN_ACTION_LABEL_PREFIX}${originNamespaceTag(origin)}`
+}
+
+/** Deterministic, idempotent BRC-43 keyID for an origin's pairwise identity key. */
+export function pairwiseIdentityKeyId(origin: string): string {
+  return `pairwise:${normalizeOrigin(origin)}`
+}
+
+/**
+ * Resolve a custom basket name into an origin-isolated namespace.
+ *
+ * - Rejects reserved internal baskets (`default`, `change`, `admin*`, `specOp*`, empty).
+ * - Passes wallet-gated shared asset baskets (`1sat`, `bntft`, `bntnft`, `iptft`, `iptnft`)
+ *   through unchanged so their dedicated P-basket view gates enforce visibility.
+ * - Namespaces custom app baskets as `app <12hex> <basket>`, idempotently for
+ *   the caller's own prefix and refusing any foreign `app <other12hex> ...` prefix.
+ */
+export function originScopedBasketName(
+  origin: string,
+  basket: unknown,
+): { ok: true; basket: string } | { ok: false; code: 'BASKET_ACCESS_DENIED'; description: string } {
+  if (typeof basket !== 'string' || !basket.trim()) {
+    return {
+      ok: false,
+      code: 'BASKET_ACCESS_DENIED',
+      description: 'Third-party apps must name an explicit non-internal basket.',
+    }
+  }
+  const normalized = basket.trim().toLowerCase()
+  if (brc100Contract.isReservedInternalBasket(normalized)) {
+    return {
+      ok: false,
+      code: 'BASKET_ACCESS_DENIED',
+      description: 'Wallet-internal baskets and special operations are not accessible to connected apps.',
+    }
+  }
+  if (SHARED_PROTECTED_BASKETS.has(normalized)) {
+    return { ok: true, basket: normalized }
+  }
+  const tag = originNamespaceTag(origin)
+  const match = ORIGIN_BASKET_RE.exec(normalized)
+  if (match) {
+    if (match[1] !== tag) {
+      return {
+        ok: false,
+        code: 'BASKET_ACCESS_DENIED',
+        description: 'Cannot access another application\'s isolated basket namespace.',
+      }
+    }
+    return { ok: true, basket: normalized }
+  }
+  return { ok: true, basket: `app ${tag} ${normalized}`.slice(0, 300) }
+}
+
+function containsForbiddenSpecOpTag(tags: unknown): boolean {
+  if (!Array.isArray(tags)) return false
+  return tags.some((t) => brc100Contract.isInternalSpecOp(t))
+}
+
+function isForbiddenThirdPartyLabel(origin: string, label: unknown): boolean {
+  if (typeof label !== 'string') return false
+  const lower = label.trim().toLowerCase()
+  if (!lower) return false
+  if (brc100Contract.isInternalSpecOp(lower)) return true
+  if (lower.startsWith('admin')) return true
+  if (lower === 'handcash-consolidate' || lower.startsWith('handcash-consolidate-')) return true
+  if (ORIGIN_ACTION_LABEL_RE.test(lower) && lower !== originActionLabel(origin)) return true
+  return false
+}
+
+function validateThirdPartyLabels(origin: string, labels: unknown, code: 'ACTION_READ_DENIED' | 'ACTION_LABEL_DENIED'): void {
+  if (!Array.isArray(labels)) return
+  for (const label of labels) {
+    if (isForbiddenThirdPartyLabel(origin, label)) {
+      throw new Brc100PrivacyBoundaryError(
+        403,
+        code,
+        'Requested action label is reserved or belongs to another application.',
+      )
+    }
+  }
+}
+
+function stampOriginActionLabels(origin: string, args: unknown): unknown {
+  const body =
+    args && typeof args === 'object' && !Array.isArray(args)
+      ? { ...(args as Record<string, unknown>) }
+      : {}
+  validateThirdPartyLabels(origin, body.labels, 'ACTION_LABEL_DENIED')
+  const tag = originActionLabel(origin)
+  const existing = Array.isArray(body.labels)
+    ? body.labels.filter((l): l is string => typeof l === 'string')
+    : []
+  body.labels = existing.includes(tag) ? existing : [...existing, tag]
+  return body
+}
+
+function scopeCreateActionForOrigin(origin: string, args: unknown): unknown {
+  const body = stampOriginActionLabels(origin, args) as Record<string, unknown>
+  if (Array.isArray(body.outputs)) {
+    body.outputs = body.outputs.map((raw) => {
+      if (!raw || typeof raw !== 'object') return raw
+      const out = raw as Record<string, unknown>
+      if (containsForbiddenSpecOpTag(out.tags)) {
+        throw new Brc100PrivacyBoundaryError(
+          403,
+          'BASKET_ACCESS_DENIED',
+          'Wallet-internal special operation tags are not allowed.',
+        )
+      }
+      if (out.basket === undefined || out.basket === null) return raw
+      const scoped = originScopedBasketName(origin, out.basket)
+      if (!scoped.ok) {
+        throw new Brc100PrivacyBoundaryError(403, scoped.code, scoped.description)
+      }
+      return { ...out, basket: scoped.basket }
+    })
+  }
+  return body
+}
+
+function scopeInternalizeActionForOrigin(origin: string, args: unknown): unknown {
+  const body = stampOriginActionLabels(origin, args) as Record<string, unknown>
+  if (Array.isArray(body.outputs)) {
+    body.outputs = body.outputs.map((raw) => {
+      if (!raw || typeof raw !== 'object') return raw
+      const out = raw as Record<string, unknown>
+      const rem =
+        out.insertionRemittance && typeof out.insertionRemittance === 'object'
+          ? (out.insertionRemittance as Record<string, unknown>)
+          : null
+      if (!rem) return raw
+      if (containsForbiddenSpecOpTag(rem.tags)) {
+        throw new Brc100PrivacyBoundaryError(
+          403,
+          'BASKET_ACCESS_DENIED',
+          'Wallet-internal special operation tags are not allowed.',
+        )
+      }
+      if (rem.basket === undefined || rem.basket === null) return raw
+      const scoped = originScopedBasketName(origin, rem.basket)
+      if (!scoped.ok) {
+        throw new Brc100PrivacyBoundaryError(403, scoped.code, scoped.description)
+      }
+      return { ...out, insertionRemittance: { ...rem, basket: scoped.basket } }
+    })
+  }
+  return body
+}
+
+function scopeListOutputsForOrigin(origin: string, args: unknown): Record<string, unknown> {
+  const body =
+    args && typeof args === 'object' && !Array.isArray(args)
+      ? { ...(args as Record<string, unknown>) }
+      : {}
+  if (containsForbiddenSpecOpTag(body.tags)) {
+    throw new Brc100PrivacyBoundaryError(
+      403,
+      'BASKET_ACCESS_DENIED',
+      'Wallet-internal special operation tags are not accessible to connected apps.',
+    )
+  }
+  const scoped = originScopedBasketName(origin, body.basket)
+  if (!scoped.ok) {
+    throw new Brc100PrivacyBoundaryError(403, scoped.code, scoped.description)
+  }
+  body.basket = scoped.basket
+  return body
+}
+
+function scopeListActionsForOrigin(origin: string, args: unknown): {
+  scopedArgs: Record<string, unknown>
+  callerAskedForLabels: boolean
+  callerLabels: string[]
+  labelQueryMode: 'any' | 'all'
+} {
+  const body =
+    args && typeof args === 'object' && !Array.isArray(args)
+      ? { ...(args as Record<string, unknown>) }
+      : {}
+  validateThirdPartyLabels(origin, body.labels, 'ACTION_READ_DENIED')
+  const originTag = originActionLabel(origin)
+  const callerLabels = Array.isArray(body.labels)
+    ? body.labels.filter((l): l is string => typeof l === 'string' && l.trim().length > 0)
+    : []
+  const labelQueryMode = body.labelQueryMode === 'all' ? 'all' : 'any'
+  const callerAskedForLabels = body.includeLabels === true
+  const scopedArgs: Record<string, unknown> = {
+    ...body,
+    includeLabels: true,
+    labels: callerLabels.length === 0 ? [originTag] : callerLabels,
+  }
+  return { scopedArgs, callerAskedForLabels, callerLabels, labelQueryMode }
+}
+
+/**
+ * Strictly isolate `listActions` responses to actions owned by `origin`,
+ * stripping internal origin tags, `customInstructions`, and rewriting
+ * `totalActions` so wallet-wide activity counts never leak.
+ */
+export function filterActionsForOrigin(
+  origin: string,
+  result: unknown,
+  callerAskedForLabels: boolean,
+  callerLabels: readonly string[] = [],
+  labelQueryMode: 'any' | 'all' = 'any',
+): unknown {
+  if (!result || typeof result !== 'object') return { totalActions: 0, actions: [] }
+  const body = result as { totalActions?: number; actions?: unknown[] }
+  if (!Array.isArray(body.actions)) return { ...body, totalActions: 0, actions: [] }
+  const ownTag = originActionLabel(origin)
+  const filtered: unknown[] = []
+  for (const raw of body.actions) {
+    if (!raw || typeof raw !== 'object') continue
+    const action = raw as Record<string, unknown>
+    const rawLabels = Array.isArray(action.labels)
+      ? action.labels.filter((l): l is string => typeof l === 'string')
+      : []
+    const lowerLabels = rawLabels.map((l) => l.trim().toLowerCase())
+    // Must carry this origin's ownership tag and no internal/foreign tags.
+    if (!lowerLabels.includes(ownTag)) continue
+    if (lowerLabels.some((l) => l === 'handcash-consolidate' || l.startsWith('handcash-consolidate-'))) continue
+    if (lowerLabels.some((l) => ORIGIN_ACTION_LABEL_RE.test(l) && l !== ownTag)) continue
+
+    const visibleLabels = rawLabels.filter((l) => !ORIGIN_ACTION_LABEL_RE.test(l.trim().toLowerCase()))
+    if (callerLabels.length > 0) {
+      const matchesCaller =
+        labelQueryMode === 'all'
+          ? callerLabels.every((want) => visibleLabels.includes(want))
+          : callerLabels.some((want) => visibleLabels.includes(want))
+      if (!matchesCaller) continue
+    }
+
+    const nextAction: Record<string, unknown> = { ...action }
+    if (callerAskedForLabels) {
+      nextAction.labels = visibleLabels
+    } else {
+      delete nextAction.labels
+    }
+    if (Array.isArray(nextAction.outputs)) {
+      nextAction.outputs = nextAction.outputs.map((out) => {
+        if (!out || typeof out !== 'object') return out
+        const copy = { ...(out as Record<string, unknown>) }
+        delete copy.customInstructions
+        return copy
+      })
+    }
+    filtered.push(nextAction)
+  }
+  return {
+    ...body,
+    totalActions: filtered.length,
+    actions: filtered,
+  }
+}
+
+/** Resolve optional negotiated identity scope (`account` | `pairwise`) from request body or header. */
+function resolveRequestedIdentityMode(
+  args: unknown,
+  headers?: Record<string, string>,
+): { ok: true; mode?: AppIdentityMode } | { ok: false; description: string } {
+  const bodyRaw =
+    args && typeof args === 'object' && !Array.isArray(args)
+      ? (args as { identityScope?: unknown }).identityScope
+      : undefined
+  const headerRaw = headers ? headerCaseInsensitive(headers, IDENTITY_SCOPE_HEADER) : undefined
+  const candidate = bodyRaw !== undefined ? bodyRaw : headerRaw
+  if (candidate === undefined || candidate === null || candidate === '') {
+    return { ok: true, mode: undefined }
+  }
+  const normalized = typeof candidate === 'string' ? candidate.trim().toLowerCase() : candidate
+  if (!isAppIdentityMode(normalized)) {
+    return {
+      ok: false,
+      description: 'identityScope must be "account" or "pairwise".',
+    }
+  }
+  return { ok: true, mode: normalized }
+}
+
+/**
+ * Effective identity mode for a third-party caller. A stored `pairwise` user
+ * policy always wins over an app's request for `account`.
+ */
+export function resolveEffectiveIdentityMode(
+  origin: string | undefined,
+  requested?: AppIdentityMode,
+): AppIdentityMode {
+  if (!isThirdPartyOriginator(origin)) return 'account'
+  if (getAppIdentityMode(origin) === 'pairwise') return 'pairwise'
+  if (requested === 'pairwise') return 'pairwise'
+  return 'account'
+}
+
+/**
+ * Outbound response privacy guard: detects any active root key scalar,
+ * forbidden secret JSON key, or extended private key before a BRC-100 HTTP
+ * response can leave the wallet.
+ */
+export function detectPrivateScalarLeak(
+  body: string,
+  activeRootKeyHex?: string,
+): 'active-root-key' | 'forbidden-secret-field' | 'extended-private-key' | null {
+  const root = typeof activeRootKeyHex === 'string' ? activeRootKeyHex.trim().toLowerCase() : ''
+  if (/^[0-9a-f]{64}$/.test(root) && body.toLowerCase().includes(root)) {
+    return 'active-root-key'
+  }
+  if (FORBIDDEN_SECRET_JSON_KEY_RE.test(body)) {
+    return 'forbidden-secret-field'
+  }
+  if (EXTENDED_PRIVKEY_RE.test(body)) {
+    return 'extended-private-key'
+  }
+  return null
+}
 
 /** BRC-230 catalog packs live on `feature/brc-230-index-expansion`, not this release. */
 const RETIRED_INDEX_EXPANSION_METHODS = new Set([
@@ -822,26 +1190,76 @@ export async function dispatchWalletMethod(
       return wallet.getNetwork({})
     case 'isAuthenticated':
       return { authenticated: true }
-    case 'waitForAuthentication':
-      return { authenticated: true }
-    case 'getPublicKey':
-      return wallet.getPublicKey((args ?? {}) as never, originator)
-    case 'createAction':
-      return wallet.createAction((args ?? {}) as never, originator)
+    case 'waitForAuthentication': {
+      const req = resolveRequestedIdentityMode(args)
+      const effective = resolveEffectiveIdentityMode(originator, req.ok ? req.mode : undefined)
+      return effective === 'pairwise'
+        ? { authenticated: true, identityScope: 'pairwise' as const }
+        : { authenticated: true }
+    }
+    case 'getPublicKey': {
+      const rawBody =
+        args && typeof args === 'object' && !Array.isArray(args)
+          ? (args as Record<string, unknown>)
+          : {}
+      const req = resolveRequestedIdentityMode(rawBody)
+      if (!req.ok) throw new Brc100PrivacyBoundaryError(400, 'BAD_REQUEST', req.description)
+      const { identityScope: _ignoredScope, ...sdkArgs } = rawBody
+      if (isThirdPartyOriginator(originator) && sdkArgs.identityKey === true) {
+        const effective = resolveEffectiveIdentityMode(originator, req.mode)
+        if (effective === 'pairwise') {
+          const derived = await wallet.getPublicKey({
+            protocolID: [...APP_SCOPED_IDENTITY_PROTOCOL],
+            keyID: pairwiseIdentityKeyId(originator!),
+            counterparty: 'self',
+          } as never)
+          return { publicKey: derived.publicKey, identityScope: 'pairwise' as const }
+        }
+      }
+      return wallet.getPublicKey(sdkArgs as never, originator)
+    }
+    case 'createAction': {
+      const scoped = isThirdPartyOriginator(originator)
+        ? scopeCreateActionForOrigin(originator!, args)
+        : (args ?? {})
+      return wallet.createAction(scoped as never, originator)
+    }
     case 'signAction':
       return wallet.signAction((args ?? {}) as never, originator)
     case 'abortAction':
       return wallet.abortAction((args ?? {}) as never, originator)
-    case 'listActions':
-      return wallet.listActions((args ?? {}) as never, originator)
-    case 'internalizeAction':
-      return wallet.internalizeAction((args ?? {}) as never, originator)
+    case 'listActions': {
+      if (!isThirdPartyOriginator(originator)) {
+        return wallet.listActions((args ?? {}) as never, originator)
+      }
+      const { scopedArgs, callerAskedForLabels, callerLabels, labelQueryMode } =
+        scopeListActionsForOrigin(originator!, args)
+      const raw = await wallet.listActions(scopedArgs as never, originator)
+      return filterActionsForOrigin(originator!, raw, callerAskedForLabels, callerLabels, labelQueryMode)
+    }
+    case 'internalizeAction': {
+      const scoped = isThirdPartyOriginator(originator)
+        ? scopeInternalizeActionForOrigin(originator!, args)
+        : (args ?? {})
+      return wallet.internalizeAction(scoped as never, originator)
+    }
     case 'listOutputs': {
+      const scoped = isThirdPartyOriginator(originator)
+        ? scopeListOutputsForOrigin(originator!, args)
+        : (args ?? {})
       const { listMarketBasketOutputs } = await import('./marketInventory')
-      return listMarketBasketOutputs(wallet, (args ?? {}) as never)
+      return listMarketBasketOutputs(wallet, scoped as never)
     }
     case 'relinquishOutput': {
-      const body = (args ?? {}) as { basket?: unknown; output?: unknown }
+      const rawBody = (args ?? {}) as { basket?: unknown; output?: unknown }
+      let body = rawBody
+      if (isThirdPartyOriginator(originator)) {
+        const scoped = originScopedBasketName(originator!, rawBody.basket)
+        if (!scoped.ok) {
+          throw new Brc100PrivacyBoundaryError(403, scoped.code, scoped.description)
+        }
+        body = { ...rawBody, basket: scoped.basket }
+      }
       if (isThirdPartyOriginator(originator) && isTokenFilingBasket(body.basket) && typeof body.output === 'string') {
         const outpoint = normalizeOutpoint(body.output)
         const page = await wallet.listOutputs({ basket: String(body.basket), include: 'locking scripts', includeTags: true, limit: 10000, seekPermission: false })
@@ -922,7 +1340,21 @@ export async function handleBrc100Request(
     }
   }
   try {
-    const result = await handleCoinAliasOrInner(event, runtime, method, args)
+    const rawResult = await handleCoinAliasOrInner(event, runtime, method, args)
+    const leak = detectPrivateScalarLeak(rawResult.body, runtime?.instance?.rootKeyHex)
+    const result = leak
+      ? (
+          appendAppLog('error', `[brc100] blocked response for ${method}: privacy guard (${leak})`),
+          {
+            status: 500,
+            body: JSON.stringify({
+              status: 'error',
+              code: 'PRIVACY_GUARD_BLOCKED',
+              description: 'Response blocked by wallet privacy guard.',
+            }),
+          }
+        )
+      : rawResult
     if (runtime && !runtimeIsCurrent(runtime)) {
       const changed = 'Wallet account changed during request'
       reportActionPhases(event.request_id, method, false, changed)
@@ -1147,22 +1579,6 @@ async function handleBrc100RequestInner(
     }
   }
 
-  const caller = resolveBridgeCaller(event.headers)
-  if (caller.kind === 'refuse' && !isPublicMethod(method)) {
-    appendAppLog('warn', `[brc100] refused ${method}: ${caller.reason}`)
-    return {
-      status: 403,
-      body: JSON.stringify({
-        status: 'error',
-        code: 'ORIGIN_REFUSED',
-        reason: caller.reason,
-        description: bridgeOriginRefusalDescription(caller.reason),
-      }),
-    }
-  }
-  const originator = bridgeCallerHost(caller)
-  const channel: BridgeChannel = event.channel === 'in-app' ? 'in-app' : 'socket'
-
   let args: unknown = undefined
   if (event.body && event.body.trim().length > 0) {
     try {
@@ -1178,6 +1594,87 @@ async function handleBrc100RequestInner(
       }
     }
   }
+
+  // Live cryptographic app-identity handshake endpoints (public; work before Connect/unlock).
+  if (method === 'appAuthChallenge' || method === 'appAuthVerify') {
+    const originCheck = resolveBrowserOrigin(event.headers)
+    if (originCheck.kind === 'refuse') {
+      return {
+        status: 403,
+        body: JSON.stringify({
+          status: 'error',
+          code: 'ORIGIN_REFUSED',
+          reason: originCheck.reason,
+          description: bridgeOriginRefusalDescription(originCheck.reason),
+        }),
+      }
+    }
+    const browserOrigin = originCheck.browserOrigin
+    if (method === 'appAuthChallenge') {
+      return { status: 200, body: JSON.stringify(issueAppAuthChallenge(browserOrigin)) }
+    }
+    const body = args && typeof args === 'object' && !Array.isArray(args)
+      ? (args as Record<string, unknown>)
+      : {}
+    const verdict = verifyAppAuthHandshake({
+      challenge: typeof body.challenge === 'string' ? body.challenge : '',
+      appKey: typeof body.appKey === 'string' ? body.appKey : '',
+      signature: typeof body.signature === 'string' ? body.signature : '',
+      cert: body.cert,
+      name: typeof body.name === 'string' ? body.name : undefined,
+      browserOrigin,
+    })
+    if (verdict.kind === 'refuse') {
+      return {
+        status: 403,
+        body: JSON.stringify({
+          status: 'error',
+          code: 'INVALID_APP_AUTH',
+          reason: verdict.reason,
+          description: appAuthRefusalDescription(verdict.reason),
+        }),
+      }
+    }
+    return {
+      status: 200,
+      body: JSON.stringify({
+        sessionToken: verdict.sessionToken,
+        appKey: verdict.identity.appKey,
+        principalKey: verdict.identity.principalKey,
+        expiresAt: verdict.expiresAt,
+        tier: verdict.identity.tier,
+        capabilities: verdict.identity.capabilities,
+        ...(verdict.identity.name ? { name: verdict.identity.name } : {}),
+      }),
+    }
+  }
+
+  const caller = resolveBridgeCaller(event.headers)
+  if (caller.kind === 'refuse') {
+    const isAppAuthError =
+      caller.reason === 'invalid-app-cert' || caller.reason === 'invalid-app-auth'
+    if (isAppAuthError || !isPublicMethod(method)) {
+      appendAppLog('warn', `[brc100] refused ${method}: ${caller.reason}`)
+      return {
+        status: 403,
+        body: JSON.stringify({
+          status: 'error',
+          code:
+            caller.reason === 'invalid-app-cert'
+              ? 'INVALID_APP_CERT'
+              : caller.reason === 'invalid-app-auth'
+                ? 'INVALID_APP_AUTH'
+                : 'ORIGIN_REFUSED',
+          reason: caller.authReason ?? caller.reason,
+          description: bridgeOriginRefusalDescription(caller.reason, caller.detail),
+        }),
+      }
+    }
+  }
+  const originator = bridgeCallerPrincipal(caller)
+  const callerHost = bridgeCallerHost(caller)
+  const callerIdentity = caller.kind === 'app' ? caller.identity : undefined
+  const channel: BridgeChannel = event.channel === 'in-app' ? 'in-app' : 'socket'
 
   // Grants live in account storage, which a locked wallet has not bound.
   const active = runtime?.instance ?? null
@@ -1313,7 +1810,38 @@ async function handleBrc100RequestInner(
     countersignedViewRequest = prepared.countersignedViewRequest
   }
 
-  const access = await gateOriginAccess(originator, method, channel)
+  let requestedIdentityMode: AppIdentityMode | undefined
+  if (method === 'waitForAuthentication' || method === 'getPublicKey') {
+    const reqMode = resolveRequestedIdentityMode(args, event.headers)
+    if (!reqMode.ok) {
+      return {
+        status: 400,
+        body: JSON.stringify({
+          status: 'error',
+          code: 'BAD_REQUEST',
+          description: reqMode.description,
+        }),
+      }
+    }
+    requestedIdentityMode = reqMode.mode
+    if (requestedIdentityMode) {
+      const base =
+        args && typeof args === 'object' && !Array.isArray(args)
+          ? (args as Record<string, unknown>)
+          : {}
+      if (base.identityScope === undefined) {
+        args = { ...base, identityScope: requestedIdentityMode }
+      }
+    }
+  }
+
+  const access = await gateOriginAccess(
+    originator,
+    method,
+    channel,
+    callerIdentity,
+    requestedIdentityMode,
+  )
   if (access === 'unauthenticated') {
     if (method === 'isAuthenticated' || method === 'waitForAuthentication') {
       return { status: 200, body: JSON.stringify({ authenticated: false }) }
@@ -1338,10 +1866,10 @@ async function handleBrc100RequestInner(
     }
   }
 
-  if (isMigrationMethod(method) && !isMigrationOrigin(originator)) {
+  if (isMigrationMethod(method) && !isAuthorizedMigrationCaller(callerHost, callerIdentity)) {
     // A silent 403 here looks like an import that simply never happened, so
     // name the refused origin in the session log.
-    const normalized = normalizeOrigin(originator)
+    const normalized = normalizeOrigin(callerHost)
     const isLocal = normalized === 'localhost' || normalized === '127.0.0.1'
     appendAppLog(
       'warn',
@@ -1353,7 +1881,7 @@ async function handleBrc100RequestInner(
         status: 'error',
         code: 'MIGRATION_ORIGIN_DENIED',
         description:
-          'Migration methods are only available to HandCash web hosts.' +
+          'Migration methods are only available to HandCash-certified apps or HandCash web hosts.' +
           (isLocal && !trustsLocalHandCashHosts()
             ? ' Enable Settings → Labs → Local HandCash hosts to test from localhost.'
             : ''),
@@ -1364,11 +1892,11 @@ async function handleBrc100RequestInner(
   // Market listing methods are open to any connected origin behind their
   // existing per-action user confirmation prompts (ACTION_BRC100_METHODS).
 
-  // Mint / clear stay HandCash-hosted. Read (`getClaimedCloudHandle`) is open to
-  // any authenticated app — Free Radio already proved the identity key and needs
+  // Mint / clear stay HandCash-certified or HandCash-hosted. Read (`getClaimedCloudHandle`)
+  // is open to any authenticated app — Free Radio already proved the identity key and needs
   // the bound handle without a username field that only localhost would allow.
-  if (isHandleClaimWriteMethod(method) && !isHandleClaimOrigin(originator)) {
-    const normalized = normalizeOrigin(originator)
+  if (isHandleClaimWriteMethod(method) && !isAuthorizedHandleClaimCaller(callerHost, callerIdentity)) {
+    const normalized = normalizeOrigin(callerHost)
     const isLocal = normalized === 'localhost' || normalized === '127.0.0.1'
     return {
       status: 403,
@@ -1376,7 +1904,7 @@ async function handleBrc100RequestInner(
         status: 'error',
         code: 'MIGRATION_ORIGIN_DENIED',
         description:
-          'Handle claim is only available to HandCash web hosts.' +
+          'Handle claim is only available to HandCash-certified apps or HandCash web hosts.' +
           (isLocal && !trustsLocalHandCashHosts()
             ? ' Enable Settings → Labs → Local HandCash hosts to test from localhost.'
             : ''),
@@ -1422,7 +1950,7 @@ async function handleBrc100RequestInner(
     // Binding to the requesting host *is* the proof: no alias, ever.
     const proof = validateWalletIdentityProofRequest(
       args,
-      normalizeAppHost(originator),
+      normalizeAppHost(callerHost),
     )
     if (proof.kind === 'invalid') {
       return {
@@ -1443,6 +1971,36 @@ async function handleBrc100RequestInner(
     return {
       status: 400,
       body: JSON.stringify({ status: 'error', code: 'RESERVED_KEY', description: reservedKeyRefusalDescription(reserved) }),
+    }
+  }
+
+  // Fail closed on forbidden internal baskets, specOp IDs, or cross-origin labels
+  // before prompting the user or invoking wallet storage.
+  if (isThirdPartyOriginator(originator)) {
+    try {
+      if (method === 'createAction') {
+        scopeCreateActionForOrigin(originator!, args)
+      } else if (method === 'internalizeAction') {
+        scopeInternalizeActionForOrigin(originator!, args)
+      } else if (method === 'relinquishOutput') {
+        const body = (args ?? {}) as { basket?: unknown }
+        const scoped = originScopedBasketName(originator!, body.basket)
+        if (!scoped.ok) throw new Brc100PrivacyBoundaryError(403, scoped.code, scoped.description)
+      } else if (method === 'listActions') {
+        scopeListActionsForOrigin(originator!, args)
+      }
+    } catch (err) {
+      if (err instanceof Brc100PrivacyBoundaryError) {
+        return {
+          status: err.status,
+          body: JSON.stringify({
+            status: 'error',
+            code: err.code,
+            description: err.message,
+          }),
+        }
+      }
+      throw err
     }
   }
 
@@ -1625,6 +2183,20 @@ async function handleBrc100RequestInner(
     await yieldForPermissionProjection()
   }
 
+  if (method === 'getBalance' && isThirdPartyOriginator(originator) && callerIdentity?.tier !== 'handcash-first-party') {
+    const balanceDecision = await requestBalanceReadApproval(originator)
+    if (balanceDecision !== 'allow') {
+      return {
+        status: 403,
+        body: JSON.stringify({
+          status: 'error',
+          code: 'BALANCE_READ_DENIED',
+          description: 'You denied this app access to view your wallet balance.',
+        }),
+      }
+    }
+  }
+
   if (method === 'listOutputs') {
     const basket =
       args && typeof args === 'object' && !Array.isArray(args)
@@ -1638,6 +2210,23 @@ async function handleBrc100RequestInner(
     }
     if (isRetiredIndexBasket(basket)) {
       return indexExpansionUnavailable()
+    }
+    if (isThirdPartyOriginator(originator)) {
+      try {
+        scopeListOutputsForOrigin(originator!, args)
+      } catch (err) {
+        if (err instanceof Brc100PrivacyBoundaryError) {
+          return {
+            status: err.status,
+            body: JSON.stringify({
+              status: 'error',
+              code: err.code,
+              description: err.message,
+            }),
+          }
+        }
+        throw err
+      }
     }
     // A view gate that sits here is invisible to the app (no reply) and to the
     // log (no verdict line). Name it once it is slow.
@@ -1765,14 +2354,15 @@ async function handleBrc100RequestInner(
         if (
           method === 'createAction' &&
           bounceDepositFromCreateAction(args) &&
-          bounceRefundUrl(originator)
+          bounceRefundUrl(callerHost, callerIdentity)
         ) {
           // Chrome freezes a background tab, so a bounce page cannot start its
           // refund until the user tabs back. Finish it here, while this app
           // is in front, but do not hold the deposit's reply on the refund
           // round trip — the deposit is already signed.
           void continueTxBounceRefund({
-            originator,
+            originator: callerHost,
+            identity: callerIdentity,
             request: args,
             result,
             identityKey: active.identityKey,
@@ -1845,8 +2435,11 @@ async function handleBrc100RequestInner(
       // Serialize with spends — ingest validates locally, then submits the exact
       // Atomic BEEF to Arcade without waiting for explorer visibility. Receiving
       // does not select inputs, so never run spend-change recovery here.
+      const scopedInternalizeArgs = isThirdPartyOriginator(originator)
+        ? scopeInternalizeActionForOrigin(originator!, args)
+        : args
       result = await runExclusiveSpend(
-        () => internalizeActionWithBroadcast(active.wallet, args, originator),
+        () => internalizeActionWithBroadcast(active.wallet, scopedInternalizeArgs, originator),
         undefined,
         { promote: false },
       )
@@ -2042,6 +2635,16 @@ async function handleBrc100RequestInner(
     return { status: 200, body: JSON.stringify(result ?? {}) }
   } catch (error) {
     if (isActionMethod(method)) playWalletSound('error')
+    if (error instanceof Brc100PrivacyBoundaryError) {
+      return {
+        status: error.status,
+        body: JSON.stringify({
+          status: 'error',
+          code: error.code,
+          description: error.message,
+        }),
+      }
+    }
     const flat = flattenJsonError(error)
     const code =
       error instanceof MarketListingError

@@ -7,6 +7,7 @@
  * round trip itself and the page's later call is a cache hit.
  */
 import { normalizeAppHost } from './appIdentity'
+import { hasFirstPartyCapability, type VerifiedAppIdentity } from './appIdentityCert'
 import { errorText } from './errorText'
 import { trustsLocalHandCashHosts } from './labs'
 import { alreadyInternalizedError } from './peerIngestHelpers'
@@ -63,9 +64,14 @@ function isBounceOrigin(origin: string | undefined): boolean {
   )
 }
 
-export function bounceRefundUrl(originator: string | undefined): string | null {
+export function bounceRefundUrl(
+  originator: string | undefined,
+  identity?: VerifiedAppIdentity,
+): string | null {
   const host = originator?.trim()
-  if (!host || !isBounceOrigin(host)) return null
+  if (!host) return null
+  const authorized = hasFirstPartyCapability(identity, 'tx-bounce') || isBounceOrigin(host)
+  if (!authorized) return null
   const bare = (host.split(':')[0] ?? host).toLowerCase()
   const proto = bare === 'localhost' || bare === '127.0.0.1' ? 'http' : 'https'
   return `${proto}://${host}/v1/tx-bounce/refund`
@@ -99,6 +105,7 @@ function bytesToBase64(bytes: number[]): string {
  */
 export async function continueTxBounceRefund(args: {
   originator: string | undefined
+  identity?: VerifiedAppIdentity
   request: unknown
   result: unknown
   identityKey: string
@@ -106,7 +113,7 @@ export async function continueTxBounceRefund(args: {
   fetchImpl?: typeof fetch
 }): Promise<void> {
   const deposit = bounceDepositFromCreateAction(args.request)
-  const url = bounceRefundUrl(args.originator)
+  const url = bounceRefundUrl(args.originator, args.identity)
   const beef = atomicBeefBytes(args.result)
   const txid = String((args.result as { txid?: unknown } | null)?.txid ?? '').trim().toLowerCase()
   if (!deposit || !url || !beef || !/^[0-9a-f]{64}$/.test(txid)) return

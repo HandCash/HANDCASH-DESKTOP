@@ -36,8 +36,11 @@ const FIAT = /(?<![\w$])(-?)\$\d[\d,]*(?:\.\d+)?/g
 const LABELLED_PEER =
   /\b(peer|sender|recipient|counterparty|counterpartyKey|friend|handle|paymail|identityKey|publicKey|pubkey|displayName)(["']?\s*[:=]\s*["']?)([^\s"',}\])]+)/gi
 const LABELLED_TX = /\b(txid|txn?hash|outpoint)(["']?\s*[:=]\s*["']?)([^\s"',}\])]+)/gi
+const LABELLED_SECRET =
+  /\b(privateKey|privKey|rootKeyHex|rootKey|secretKey|secretScalar|scalar|wif|xprv|tprv|mnemonic|seed|passphrase)(["']?\s*[:=]\s*["']?)(\[REDACTED\]|[^\s"',}\])]+)/gi
+const XPRV_TOKEN = /(?<![A-Za-z0-9])(?:xprv|tprv)[1-9A-HJ-NP-Za-km-z]{20,}(?![A-Za-z0-9])/g
 
-const SCRUBBED_ID = /^(?:[0-9a-f]{8,}(?:[._]\d+)?|\$h-[0-9a-f]{6}|p-[0-9a-f]{6}@paymail|id-[0-9a-f]{6}|\[[a-z]+\])$/
+const SCRUBBED_ID = /^(?:[0-9a-f]{8,}(?:[._]\d+)?|\$h-[0-9a-f]{6}|p-[0-9a-f]{6}@paymail|id-[0-9a-f]{6}|\[[a-zA-Z]+\])$/
 
 function mixed(s: string): boolean {
   return /[A-Z]/.test(s) && /[a-z]/.test(s) && /\d/.test(s)
@@ -100,6 +103,8 @@ export function createLogScrubber(key: LogKey = newLogKey()): (line: string) => 
 
   return (line: string): string =>
     line
+      .replace(LABELLED_SECRET, (_m, label: string, sep: string) => `${label}${sep}[REDACTED]`)
+      .replace(XPRV_TOKEN, '[REDACTED]')
       .replace(BLOB, (m) => (/^[0-9A-Fa-f]+$/.test(m) || !mixed(m) ? m : '[blob]'))
       .replace(ADDRESS, (m) => (mixed(m) ? '[address]' : m))
       .replace(PAYMAIL, (m) => (/^p-[0-9a-f]{6}@paymail$/.test(m) ? m : `p-${tag(key, 'p', m)}@paymail`))

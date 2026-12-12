@@ -5,6 +5,7 @@
 mod aeon_adherence;
 #[cfg(test)]
 mod beta_p0_tests;
+pub mod app_identity_auth;
 pub mod arc_usd;
 pub mod bnt_native;
 pub mod brc100_native;
@@ -35,6 +36,7 @@ pub mod p2p_chat_calls;
 mod parity;
 pub mod platform;
 pub mod scan_login;
+pub mod service_directory;
 pub mod shell;
 pub mod solana;
 pub mod solana_bridge;

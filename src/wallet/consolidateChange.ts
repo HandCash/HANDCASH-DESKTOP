@@ -3,27 +3,25 @@ import { getActiveWallet } from './session'
 import { isAssetFilingBasket } from './assetBaskets'
 
 /**
- * Background change consolidation.
+ * Background change consolidation (privacy-preserving denomination inventory
+ * by default; full-pool collapse opt-in only).
  *
- * Many small BRC-29 receives leave the wallet with a fragmented managed-change
- * pool, and `createAction` coin selection walks that pool on every send — so a
- * badly fragmented wallet signs slowly. This pass collapses the whole spendable
- * change pool into a single managed-change UTXO with one self-payment, using the
- * toolbox `maxPossibleSatoshis` "largest fundable amount" output. That is the
- * same primitive the toolbox's own `Wallet.sweepTo` uses, aimed at our own
- * identity instead of another wallet.
+ * Unconditionally sweeping every spendable UTXO into one output links unrelated
+ * receives on-chain via common-input-ownership and destroys useful small/medium
+ * denominations. By default (`inventory` mode), this pass keeps healthy small,
+ * medium, and large UTXOs intact and only trims excessive fragmentation inside
+ * a single overcrowded bucket in bounded batches into denomination-preserving
+ * outputs. Users who explicitly opt into `aggressive` mode may still collapse
+ * the full pool into one output via `MAX_POSSIBLE_SATOSHIS`.
  *
  * Safety (mirrors `.cursor/rules/explicit-wallet-paths.mdc`):
  * - The decision is a tagged union ({@link planChangeConsolidation}) — never a
  *   bare `count > N`.
  * - Only spendable managed change is selected. Assets (items and tokens) live in
- *   their own baskets and the toolbox change allocator never touches them, so a
- *   consolidation can never sweep an ordinal or a token.
- * - It runs in the exclusive spend region ({@link runExclusiveSpend}), so it can
- *   never race a user send; a queued send simply waits out the one self-payment.
- * - It yields when a spend is already waiting, is rate-limited by a cooldown,
- *   and is fully fail-closed: any error logs and returns, never throwing into
- *   chain ingest.
+ *   their own baskets and are never touched.
+ * - Runs in the exclusive spend region ({@link runExclusiveSpend}), is
+ *   single-flight idempotent, yields when a spend is waiting, is rate-limited
+ *   by cooldown, and fails closed.
  */
 import { createNonce, P2PKH, PublicKey } from '@bsv/sdk'
 import {
@@ -49,16 +47,21 @@ import {
   atomicBeefFromCreateAction,
 } from './sendBrc29Payment'
 import {
+  DEFAULT_CONSOLIDATION_POLICY_MODE,
+  isConsolidationPolicyMode,
   planChangeConsolidation,
+  type ChangeConsolidationPlan,
   type ChangeConsolidationStats,
+  type ConsolidatableBucket,
+  type ConsolidationPolicyMode,
 } from './changeConsolidationPath'
 import { LIVE_LOCAL_TX_STATUSES, failOrphanedLocalTxs } from './localTxClosure'
+import { durableGetItem, durableSetItem } from './durableStorage.js'
+import { storageRegistry } from '../storage/registry'
 
 /**
- * Mirror of wallet-toolbox `generateChange.maxPossibleSatoshis`. One output of
- * this value is adjusted down by the toolbox to the largest fundable amount,
- * which pulls in every available change input — exactly the consolidation we
- * want. Kept as a local constant so we do not import a deep toolbox path.
+ * Mirror of wallet-toolbox `generateChange.maxPossibleSatoshis`. Used ONLY when
+ * the user explicitly opts into `aggressive` full-pool consolidation.
  */
 export const MAX_POSSIBLE_SATOSHIS = 2_099_999_999_999_999
 
@@ -68,17 +71,40 @@ const ENUM_PAGE = 500
 const ENUM_MAX_PAGES = 20
 
 let lastConsolidationAttemptAt = 0
+let consolidationInFlight = false
 
-/** Test-only — reset the cooldown between cases. */
+/** Test-only — reset the cooldown and single-flight latch between cases. */
 export function __resetConsolidationCooldownForTests(): void {
   lastConsolidationAttemptAt = 0
+  consolidationInFlight = false
+}
+
+/** Read the active UTXO consolidation policy mode (defaults to privacy-preserving `inventory`). */
+export function getConsolidationPolicyMode(): ConsolidationPolicyMode {
+  const raw = durableGetItem(storageRegistry.consolidationPolicy.key)
+  return isConsolidationPolicyMode(raw) ? raw : DEFAULT_CONSOLIDATION_POLICY_MODE
+}
+
+/** Persist the UTXO consolidation policy mode (`inventory` | `aggressive` | `off`). */
+export function setConsolidationPolicyMode(mode: ConsolidationPolicyMode): void {
+  if (!isConsolidationPolicyMode(mode)) return
+  durableSetItem(storageRegistry.consolidationPolicy.key, mode)
 }
 
 export type ConsolidationOutcome =
-  | { ran: true; txid: string; fragments: number }
+  | {
+      ran: true
+      txid: string
+      fragments: number
+      mode: 'inventory' | 'aggressive'
+      bucket?: ConsolidatableBucket
+      outputsCreated: number
+    }
   | {
       ran: false
       reason:
+        | 'disabled'
+        | 'inFlight'
         | 'cooldown'
         | 'spendPending'
         | 'locked'
@@ -86,6 +112,7 @@ export type ConsolidationOutcome =
         | 'offline'
         | 'noStorage'
         | 'tooFewFragments'
+        | 'inventoryHealthy'
         | 'belowFeeFloor'
         | 'unsettledChange'
         | 'error'
@@ -101,18 +128,25 @@ type OutputRow = {
 
 type TxRow = { transactionId?: number }
 
+type DerivedSelfOutput = {
+  satoshis: number
+  lockingScript: string
+  derivationPrefix: string
+  derivationSuffix: string
+  outputDescription: string
+}
+
 /**
- * Count spendable managed-change outputs in a single storage session.
+ * Enumerate spendable managed-change outputs and their satoshi denominations
+ * in a single storage session.
  *
  * Assets are excluded twice over: the loop skips the item and token baskets,
  * and only outputs flagged `change: true` (managed change) are counted. A
  * received 1-sat tip is neither.
- *
- * Fragments whose transaction the chain has not solidified are counted apart:
- * the plan refuses to build a self-payment on them.
  */
 async function countConsolidatableChange(
   active: ActiveWallet,
+  mode: ConsolidationPolicyMode,
 ): Promise<ChangeConsolidationStats | null> {
   const storage = active.wallet?.storage
   if (!storage?.runAsStorageProvider) return null
@@ -128,8 +162,6 @@ async function countConsolidatableChange(
       // pool cannot be called settled, so the pass stands down (fail closed).
       if (typeof sp.findTransactions !== 'function') return null
       const unsettledTxIds = new Set<number>()
-      // One status per query walks the status index; a status list with an
-      // empty partial walks every transaction, rawTx included.
       for (const status of LIVE_LOCAL_TX_STATUSES) {
         let afterTransactionId: number | undefined
         for (let page = 0; page < ENUM_MAX_PAGES; page += 1) {
@@ -153,6 +185,7 @@ async function countConsolidatableChange(
       let fragments = 0
       let totalSats = 0
       let unsettledFragments = 0
+      const utxoSats: number[] = []
       let afterOutputId: number | undefined
       for (let page = 0; page < ENUM_MAX_PAGES; page += 1) {
         let batch: OutputRow[] = []
@@ -183,12 +216,13 @@ async function countConsolidatableChange(
           if (sats <= 1) continue
           fragments += 1
           totalSats += sats
+          utxoSats.push(sats)
           const txId = Number(row.transactionId)
           if (Number.isFinite(txId) && unsettledTxIds.has(txId)) unsettledFragments += 1
         }
         if (batch.length < ENUM_PAGE) break
       }
-      return { fragments, totalSats, unsettledFragments }
+      return { fragments, totalSats, unsettledFragments, utxoSats, mode }
     })
   } catch (err) {
     console.warn('[consolidate] enumerate change failed', err)
@@ -196,15 +230,49 @@ async function countConsolidatableChange(
   }
 }
 
+async function deriveSelfOutput(
+  active: ActiveWallet,
+  satoshis: number,
+  outputDescription: string,
+): Promise<DerivedSelfOutput> {
+  const [derivationPrefix, derivationSuffix] = await Promise.all([
+    createNonce(active.wallet, 'self'),
+    createNonce(active.wallet, 'self'),
+  ])
+  const keyID = `${derivationPrefix} ${derivationSuffix}`
+  const { publicKey } = await active.wallet.getPublicKey({
+    protocolID: BRC29_PROTOCOL_ID,
+    keyID,
+    counterparty: active.identityKey,
+  })
+  if (typeof publicKey !== 'string' || !publicKey.trim()) {
+    throw new Error('Failed to derive self key for change consolidation')
+  }
+  const address = PublicKey.fromString(publicKey).toAddress(
+    active.chain === 'main' ? 'mainnet' : 'testnet',
+  )
+  const lockingScript = new P2PKH().lock(address).toHex()
+  return {
+    satoshis,
+    lockingScript,
+    derivationPrefix,
+    derivationSuffix,
+    outputDescription,
+  }
+}
+
+type ExecutableConsolidationPlan = Exclude<ChangeConsolidationPlan, { action: 'skip' }>
+
 /**
- * Sign, broadcast and internalize a single self-payment that collapses the
- * spendable change pool into one managed-change output.
+ * Sign, broadcast and internalize a silent self-consolidation transaction
+ * matching `plan`.
  *
- * This is a self-consolidation, not a user payment: it is silent (no Activity
- * row, no receive toast), internalizing the output directly like the toolbox's
- * `sweepTo`. Delivery / remittance do not apply — the counterparty is us.
+ * - `consolidateBucket` creates bounded denomination-preserving outputs (never
+ *   sweeping the full wallet with `MAX_POSSIBLE_SATOSHIS`).
+ * - `consolidateFullPool` (opt-in `aggressive` mode only) collapses the pool
+ *   into a single `MAX_POSSIBLE_SATOSHIS` output.
  */
-async function runSelfConsolidation(): Promise<string> {
+async function runSelfConsolidation(plan: ExecutableConsolidationPlan): Promise<string> {
   return runExclusiveSpend(async () => {
     assertOnlineForPayment()
     const active = getActiveWallet()
@@ -213,43 +281,40 @@ async function runSelfConsolidation(): Promise<string> {
     const { releaseStuckNosends } = await import('./actionReview')
     await releaseStuckNosends(active)
 
-    // Derive a BRC-29 output to our own identity, then internalize it back as
-    // managed change. Same shape as a selfReceive send, minus the delivery.
-    const [derivationPrefix, derivationSuffix] = await Promise.all([
-      createNonce(active.wallet, 'self'),
-      createNonce(active.wallet, 'self'),
-    ])
-    const keyID = `${derivationPrefix} ${derivationSuffix}`
-    const { publicKey } = await active.wallet.getPublicKey({
-      protocolID: BRC29_PROTOCOL_ID,
-      keyID,
-      counterparty: active.identityKey,
-    })
-    if (typeof publicKey !== 'string' || !publicKey.trim()) {
-      throw new Error('Failed to derive self key for change consolidation')
-    }
-    const address = PublicKey.fromString(publicKey).toAddress(
-      active.chain === 'main' ? 'mainnet' : 'testnet',
-    )
-    const lockingScript = new P2PKH().lock(address).toHex()
+    const selfOutputs: DerivedSelfOutput[] =
+      plan.action === 'consolidateFullPool'
+        ? [await deriveSelfOutput(active, MAX_POSSIBLE_SATOSHIS, 'Consolidated change')]
+        : await Promise.all(
+            plan.outputAmounts.map((amount, idx) =>
+              deriveSelfOutput(
+                active,
+                amount,
+                `Rebalanced ${plan.bucket} change #${idx + 1}`,
+              ),
+            ),
+          )
+
+    const labels =
+      plan.action === 'consolidateBucket'
+        ? ['handcash-consolidate', `handcash-consolidate-${plan.bucket}`]
+        : ['handcash-consolidate', 'handcash-consolidate-full']
 
     const createActionArgs = {
-      description: 'Consolidate change',
-      labels: ['handcash-consolidate'],
-      outputs: [
-        {
-          lockingScript,
-          // Adjusted down to the largest fundable amount — pulls in every
-          // spendable change input and returns a single output.
-          satoshis: MAX_POSSIBLE_SATOSHIS,
-          outputDescription: 'Consolidated change',
-          customInstructions: JSON.stringify({
-            derivationPrefix,
-            derivationSuffix,
-            payee: active.identityKey,
-          }),
-        },
-      ],
+      description:
+        plan.action === 'consolidateBucket'
+          ? `Rebalance ${plan.bucket} change inventory`
+          : 'Consolidate change',
+      labels,
+      outputs: selfOutputs.map((out) => ({
+        lockingScript: out.lockingScript,
+        satoshis: out.satoshis,
+        outputDescription: out.outputDescription,
+        customInstructions: JSON.stringify({
+          derivationPrefix: out.derivationPrefix,
+          derivationSuffix: out.derivationSuffix,
+          payee: active.identityKey,
+        }),
+      })),
       options: {
         randomizeOutputs: false as const,
         signAndProcess: true as const,
@@ -294,22 +359,16 @@ async function runSelfConsolidation(): Promise<string> {
     }
 
     const txid = realTxid
-    // From here until the replacement output is internalized, this wallet's own
-    // coins are sealed with nothing standing in for them. Mark the window so a
-    // balance read cannot publish that intermediate state as an empty wallet.
     const endRewrite = beginSelfFundsRewrite()
     try {
       return await internalizeConsolidated({
         active,
         txid,
         atomicBeef,
-        derivationPrefix,
-        derivationSuffix,
+        selfOutputs,
       })
     } finally {
       endRewrite()
-      // The window suppressed reads; publish the settled figure now that the
-      // consolidated output exists (or the inputs are back).
       invalidateBalanceReads(active.wallet)
       bumpBalanceAfterHeal()
     }
@@ -317,35 +376,27 @@ async function runSelfConsolidation(): Promise<string> {
 }
 
 /**
- * Broadcast the signed consolidation, then take its single output back as
+ * Broadcast the signed consolidation, then take its replacement outputs back as
  * managed change. Split out so the funds-rewrite window has one exit.
  */
 async function internalizeConsolidated(args: {
   active: ActiveWallet
   txid: string
   atomicBeef: number[] | undefined
-  derivationPrefix: string
-  derivationSuffix: string
+  selfOutputs: readonly DerivedSelfOutput[]
 }): Promise<string> {
-  const { active, txid, atomicBeef, derivationPrefix, derivationSuffix } = args
-  // Retire the coins this transaction consumed before anything else can pick
-  // them — same protection the send paths use after createAction.
+  const { active, txid, atomicBeef, selfOutputs } = args
   await sealSpentInputsOfSignedTx(txid, atomicBeef)
   const { releaseSealedInputsOfUnsentTx } = await import('./staleOutputRelease')
   if (!atomicBeef?.length) {
     await releaseSealedInputsOfUnsentTx(txid, atomicBeef)
     throw new Error('Consolidate signed but no transaction body was returned')
   }
-  // A throw here has already settled the seal on its own evidence (hard
-  // reject, invalid body). Everything else was posted or durably queued to be,
-  // and a queued consolidation still lands — releasing its inputs would hand
-  // mined-spent coins back as spendable.
   const { submitAtomicBeefToMiners } = await import('./minerSubmit')
   const miner = await submitAtomicBeefToMiners(txid, atomicBeef)
   const { spvVerifiedHere } = await import('./spvPackage')
   if (!spvVerifiedHere(txid)) {
     if (miner.kind === 'queued' && miner.reason === 'unverified') {
-      // Held by local SPV before any miner saw it: it never left this device.
       await releaseSealedInputsOfUnsentTx(txid, atomicBeef)
       throw new Error('Consolidate did not verify — nothing was sent')
     }
@@ -355,26 +406,21 @@ async function internalizeConsolidated(args: {
     throw new Error('Consolidate queued before it could be verified — inputs stay sealed')
   }
 
-  // Internalize the single output back into managed change, silently. Direct
-  // internalizeAction (not internalizeBrc29Payment) so there is no inbound
-  // "Payment received" Activity row for money that never left the wallet.
   if (atomicBeef?.length) {
     await withVisibleOnChainBeef(() =>
       active.wallet.internalizeAction({
         tx: atomicBeef,
         description: 'Consolidated change',
         labels: ['handcash-consolidate'],
-        outputs: [
-          {
-            outputIndex: 0,
-            protocol: 'wallet payment',
-            paymentRemittance: {
-              derivationPrefix,
-              derivationSuffix,
-              senderIdentityKey: active.identityKey,
-            },
+        outputs: selfOutputs.map((out, outputIndex) => ({
+          outputIndex,
+          protocol: 'wallet payment' as const,
+          paymentRemittance: {
+            derivationPrefix: out.derivationPrefix,
+            derivationSuffix: out.derivationSuffix,
+            senderIdentityKey: active.identityKey,
           },
-        ],
+        })),
         seekPermission: false,
       }),
     )
@@ -385,14 +431,22 @@ async function internalizeConsolidated(args: {
 }
 
 /**
- * Consolidate the change pool if it is fragmented enough to be worth it.
+ * Rebalance or consolidate managed change according to the active policy.
  *
- * Safe to call after every chain-ingest pass: the cooldown and the tagged-union
- * plan make it cheap when nothing is needed, and it fails closed. Fire it
- * *after* the chain-ingest lock is released — it acquires the spend region,
- * which is exclusive with chain ingest.
+ * Safe to call after every chain-ingest pass: single-flight, rate-limited, and
+ * fail-closed. In default `inventory` mode, healthy denomination pools are left
+ * completely untouched and only excessive dust/bucket fragmentation is trimmed.
  */
-export async function maybeConsolidateChange(): Promise<ConsolidationOutcome> {
+export async function maybeConsolidateChange(
+  options?: { mode?: ConsolidationPolicyMode },
+): Promise<ConsolidationOutcome> {
+  const mode = options?.mode ?? getConsolidationPolicyMode()
+  if (mode === 'off') {
+    return { ran: false, reason: 'disabled' }
+  }
+  if (consolidationInFlight) {
+    return { ran: false, reason: 'inFlight' }
+  }
   const now = Date.now()
   if (now - lastConsolidationAttemptAt < CONSOLIDATION_COOLDOWN_MS) {
     return { ran: false, reason: 'cooldown' }
@@ -416,49 +470,69 @@ export async function maybeConsolidateChange(): Promise<ConsolidationOutcome> {
     return { ran: false, reason: 'offline' }
   }
 
-  // The pool must be a valid state before it is measured: a child of a failed
-  // tx still counting its change is exactly what a sweep must not collect.
-  await failOrphanedLocalTxs(active)
+  consolidationInFlight = true
+  try {
+    // The pool must be a valid state before it is measured: a child of a failed
+    // tx still counting its change is exactly what a sweep must not collect.
+    await failOrphanedLocalTxs(active)
 
-  const stats = await countConsolidatableChange(active)
-  if (!stats) return { ran: false, reason: 'noStorage' }
+    const stats = await countConsolidatableChange(active, mode)
+    if (!stats) return { ran: false, reason: 'noStorage' }
 
-  const plan = planChangeConsolidation(stats)
-  if (plan.action === 'skip') {
-    if (plan.reason === 'unsettledChange') {
+    const plan = planChangeConsolidation(stats)
+    if (plan.action === 'skip') {
+      if (plan.reason === 'unsettledChange') {
+        console.info(
+          `[consolidate] ${stats.unsettledFragments} of ${plan.fragments} change output(s) still unsettled — waiting for the chain`,
+        )
+      }
+      return { ran: false, reason: plan.reason }
+    }
+
+    // Cool down on the attempt itself so a repeatedly failing consolidation does
+    // not retry on every poll.
+    lastConsolidationAttemptAt = now
+    if (plan.action === 'consolidateBucket') {
       console.info(
-        `[consolidate] ${stats.unsettledFragments} of ${plan.fragments} change output(s) still unsettled — waiting for the chain`,
+        `[consolidate] rebalancing ${plan.fragments} ${plan.bucket} change output(s) into ${plan.outputAmounts.length} output(s) (preserving ${plan.preservedFragments} UTXOs)`,
+      )
+    } else {
+      console.info(
+        `[consolidate] opt-in aggressive pass collapsing ${plan.fragments} change output(s) into one`,
       )
     }
-    return { ran: false, reason: plan.reason }
-  }
-
-  // Cool down on the attempt itself so a repeatedly failing consolidation does
-  // not retry on every poll.
-  lastConsolidationAttemptAt = now
-  console.info(
-    `[consolidate] collapsing ${plan.fragments} change output(s) (~${plan.totalSats} sats, est fee ${plan.estFeeSats}) into one`,
-  )
-  try {
-    const txid = await runSelfConsolidation()
-    console.info(
-      `[consolidate] done — ${plan.fragments} output(s) collapsed by ${txid.slice(0, 12)}…`,
-    )
-    return { ran: true, txid, fragments: plan.fragments }
-  } catch (err) {
-    console.warn(
-      '[consolidate] pass failed — pool left as-is',
-      errorText(err),
-    )
     try {
-      const { reclaimSealedInputsNeverSpent } = await import('./staleOutputRelease')
-      const reclaimed = await reclaimSealedInputsNeverSpent({ forSpendChain: true })
-      if (reclaimed > 0) {
-        console.info(`[consolidate] reclaimed ${reclaimed} input(s) after failed pass`)
+      const txid = await runSelfConsolidation(plan)
+      const outputsCreated =
+        plan.action === 'consolidateBucket' ? plan.outputAmounts.length : 1
+      console.info(
+        `[consolidate] done — ${plan.fragments} output(s) consolidated by ${txid.slice(0, 12)}…`,
+      )
+      return {
+        ran: true,
+        txid,
+        fragments: plan.fragments,
+        mode: plan.action === 'consolidateBucket' ? 'inventory' : 'aggressive',
+        ...(plan.action === 'consolidateBucket' ? { bucket: plan.bucket } : {}),
+        outputsCreated,
       }
-    } catch (reclaimErr) {
-      console.warn('[consolidate] post-fail reclaim skipped', reclaimErr)
+    } catch (err) {
+      console.warn(
+        '[consolidate] pass failed — pool left as-is',
+        errorText(err),
+      )
+      try {
+        const { reclaimSealedInputsNeverSpent } = await import('./staleOutputRelease')
+        const reclaimed = await reclaimSealedInputsNeverSpent({ forSpendChain: true })
+        if (reclaimed > 0) {
+          console.info(`[consolidate] reclaimed ${reclaimed} input(s) after failed pass`)
+        }
+      } catch (reclaimErr) {
+        console.warn('[consolidate] post-fail reclaim skipped', reclaimErr)
+      }
+      return { ran: false, reason: 'error' }
     }
-    return { ran: false, reason: 'error' }
+  } finally {
+    consolidationInFlight = false
   }
 }

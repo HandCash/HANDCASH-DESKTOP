@@ -2,8 +2,11 @@
 //! Command dispatcher and core commands (`status`, `doctor`, `auth`, `wallet`).
 
 pub mod crypto;
+pub mod evidence;
+pub mod http;
 pub mod ledger;
 pub mod meta;
+pub mod trust;
 
 use crate::bridge::{BridgeClient, CliError};
 use crate::cli::{print_group_help, print_root_help, CLI_NAME, CLI_VERSION};
@@ -46,6 +49,7 @@ pub fn dispatch(
         "config" => meta::run_config(rest, cfg, printer),
         "completions" => meta::run_completions(rest),
         "doctor" => run_doctor(cfg, printer),
+        "trust" => trust::run_trust(rest, cfg, printer),
         _ => {
             let client = BridgeClient::new(
                 &cfg.bridge_url,
@@ -57,12 +61,14 @@ pub fn dispatch(
                 "status" => run_status(&client, cfg, printer),
                 "auth" => run_auth(rest, &client, printer),
                 "wallet" => run_wallet(rest, &client, printer),
+                "evidence" => evidence::run_evidence(rest, &client, cfg, printer),
                 "activity" => ledger::run_activity(rest, &client, printer),
                 "outputs" => ledger::run_outputs(rest, &client, printer),
                 "items" => ledger::run_items(rest, &client, printer),
                 "tokens" => ledger::run_tokens(rest, &client, printer),
                 "certs" => ledger::run_certs(rest, &client, printer),
                 "crypto" => crypto::run_crypto(rest, &client, printer),
+                "http" | "pay-http" => http::run_http(rest, &client, cfg, printer),
                 "brc100" => crypto::run_brc100(rest, &client, printer),
                 other => Err(CliError::usage(format!(
                     "Unknown command '{other}'. Run '{CLI_NAME} --help' for available commands."

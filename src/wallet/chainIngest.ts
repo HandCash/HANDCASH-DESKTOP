@@ -1,5 +1,5 @@
 import { errorText } from './errorText'
-import { getActiveWallet } from './session'
+import { getActiveWallet, type ActiveWallet } from './session'
 import { getWalletRuntime, runtimeIsCurrent } from './walletRuntime'
 /**
  * Chain ingest — finder of coins that are not yet in localState.
@@ -328,9 +328,11 @@ export async function refreshFromChainExclusive(
     phase: 'syncing',
     message: syncMessage,
   })
-  void import('./dependencyHealth')
-    .then(({ refreshDependencyHealth }) => refreshDependencyHealth())
-    .catch(() => {})
+  if (forceReview) {
+    void import('./dependencyHealth')
+      .then(({ refreshDependencyHealth }) => refreshDependencyHealth())
+      .catch(() => {})
+  }
   startWalletProgress({
     kind: 'refresh',
     phase: fundingOnly ? 'funding' : 'scanning',
@@ -442,7 +444,7 @@ export async function refreshFromChainExclusive(
     // Explicit Refresh always runs it; background receipt polling is throttled.
     try {
       guard()
-      await runChainMaintenance(active.chain)
+      await runChainMaintenance(active)
     } catch (err) {
       if (err instanceof ChainIngestYieldToSpendError) {
         return finishEarlyForSpend(active, {
@@ -843,7 +845,8 @@ async function finishEarlyForSpend(
  * Pre-scan maintenance that does not depend on each other — parallelized so
  * Refresh wall-clock is max(step) instead of sum(step). Failures stay isolated.
  */
-async function runChainMaintenance(chain: Chain): Promise<void> {
+async function runChainMaintenance(active: ActiveWallet): Promise<void> {
+  const { chain } = active
   if (shouldYieldChainIngestToSpend()) return
 
   const throwIfYieldToSpend = (): void => {
@@ -855,8 +858,9 @@ async function runChainMaintenance(chain: Chain): Promise<void> {
     { healGhostSentItems, healScanHiddenSentItems },
     { pruneMissingOnChainActivity, expireStaleInboundPending },
     { rehideInputsOfLiveLocalTxs, restoreLiveSpendableOutputs, reclaimSealedInputsNeverSpent, promotePendingLocalChangeOutputs },
-    { txExistsOnChain, spentStatusOfOutpoint },
+    { txExistsOnChain, spentStatusOfOutpoint, parseOutpoint },
     { forgetOneSatImported },
+    { isTxLocallyHeaderProven, txExistsLocalFirst },
   ] = await Promise.all([
     import('./txReconcile'),
     import('./sentItemGuard'),
@@ -864,7 +868,73 @@ async function runChainMaintenance(chain: Chain): Promise<void> {
     import('./staleOutputRelease'),
     import('./legacyScan'),
     import('./oneSatImportGuard'),
+    import('./chainProbeClient'),
   ])
+
+  // Prefer local BEEF + header-only SPV proofs before touching external
+  // indexers, and deduplicate overlapping probes across parallel arms.
+  const probeTxExists = (txid: string, probeChain: Chain): Promise<boolean | null> =>
+    txExistsLocalFirst(txid, probeChain, txExistsOnChain)
+
+  const spentMemo = new Map<string, Promise<'spent' | 'unspent' | 'unknown'>>()
+  const probeSpentStatus = (
+    outpoint: string,
+    probeChain: Chain,
+  ): Promise<'spent' | 'unspent' | 'unknown'> => {
+    const parsed = parseOutpoint(outpoint)
+    const key = parsed ? `${probeChain}:${parsed.txid}.${parsed.vout}` : `${probeChain}:${outpoint}`
+    const existing = spentMemo.get(key)
+    if (existing) return existing
+    const run = (async (): Promise<'spent' | 'unspent' | 'unknown'> => {
+      if (parsed) {
+        const storage = active?.wallet?.storage as
+          | {
+              getAuth?: () => Promise<{ userId?: number }>
+              runAsStorageProvider?: <T>(fn: (sp: {
+                findOutputs(args: unknown): Promise<Array<{ spendable?: boolean; spentBy?: number | null }>>
+                findTransactions(args: unknown): Promise<Array<{ txid?: string }>>
+              }) => Promise<T>) => Promise<T>
+            }
+          | undefined
+        if (
+          active?.chain === probeChain &&
+          typeof storage?.getAuth === 'function' &&
+          typeof storage?.runAsStorageProvider === 'function'
+        ) {
+          try {
+            const { userId } = await storage.getAuth()
+            if (typeof userId === 'number') {
+              const spenderTxid = await storage.runAsStorageProvider(async (sp) => {
+                const rows = await sp.findOutputs({
+                  partial: { userId, txid: parsed.txid, vout: parsed.vout },
+                  noScript: true,
+                  paged: { limit: 1 },
+                })
+                const row = rows[0]
+                if (!row || row.spendable !== false || typeof row.spentBy !== 'number' || row.spentBy <= 0) {
+                  return null
+                }
+                const txs = await sp.findTransactions({
+                  partial: { userId, transactionId: row.spentBy },
+                  noRawTx: true,
+                  paged: { limit: 1 },
+                })
+                return typeof txs[0]?.txid === 'string' ? txs[0].txid : null
+              })
+              if (spenderTxid && (await isTxLocallyHeaderProven(spenderTxid, probeChain))) {
+                return 'spent'
+              }
+            }
+          } catch {
+            /* fall through to external spent probe */
+          }
+        }
+      }
+      return spentStatusOfOutpoint(outpoint, probeChain)
+    })()
+    spentMemo.set(key, run)
+    return run
+  }
 
   // Parallel steps used to finish via allSettled only — a Yield from the
   // spendable-restore arm waited on dual-layer / ghost / prune siblings, so a
@@ -895,7 +965,7 @@ async function runChainMaintenance(chain: Chain): Promise<void> {
         })(),
         (async () => {
           const healed = await inUiPhase('heal-ghost-sent', () =>
-            healGhostSentItems(chain, txExistsOnChain),
+            healGhostSentItems(chain, probeTxExists),
           )
           if (healed.length > 0) {
             forgetOneSatImported(healed)
@@ -907,7 +977,7 @@ async function runChainMaintenance(chain: Chain): Promise<void> {
         })(),
         (async () => {
           const healed = await inUiPhase('heal-scan-hidden', () =>
-            healScanHiddenSentItems(chain, spentStatusOfOutpoint),
+            healScanHiddenSentItems(chain, probeSpentStatus),
           )
           if (healed.length > 0) {
             forgetOneSatImported(healed)
@@ -934,7 +1004,7 @@ async function runChainMaintenance(chain: Chain): Promise<void> {
             console.info(`[chain-ingest] expired ${expired} stale Verifying… row(s)`)
           }
           const pruned = await inUiPhase('prune-activity', () =>
-            pruneMissingOnChainActivity(chain, txExistsOnChain),
+            pruneMissingOnChainActivity(chain, probeTxExists),
           )
           if (pruned > 0) {
             console.info(`[chain-ingest] pruned ${pruned} Activity row(s) missing on-chain`)

@@ -73,4 +73,19 @@ describe('log privacy scrubber', () => {
     expect(twice.join('\n')).not.toContain('alice')
     expect(twice.join('\n')).toContain('[amt]')
   })
+
+  it('unconditionally redacts labelled private scalars, WIFs, mnemonics, and xprv tokens', () => {
+    const secretHex = 'f1e2d3c4b5a697887766554433221100ffeeddccbbaa99887766554433221100'
+    const fakeXprv = 'xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi'
+    const line = `dump privateKey=${secretHex} rootKeyHex="${secretHex}" wif=L1aW4aubDFB7yfras2S1mN3bqg9nwySY8nkoLmJebSLD5BWv3ENZ ${fakeXprv}`
+    const out = scrub(line)
+    expect(out).not.toContain(secretHex)
+    expect(out).not.toContain(secretHex.slice(0, 8))
+    expect(out).not.toContain('L1aW4aub')
+    expect(out).not.toContain('xprv9s21')
+    expect(out).toContain('privateKey=[REDACTED]')
+    expect(out).toContain('rootKeyHex="[REDACTED]"')
+    expect(out).toContain('wif=[REDACTED]')
+    expect(scrub(out)).toBe(out)
+  })
 })

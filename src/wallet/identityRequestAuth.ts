@@ -4,7 +4,7 @@ import { isNetworkDisabled } from './networkPrefs'
 const BOUND_HEADERS = [
   'content-type', 'content-disposition', 'x-handcash-recipient', 'x-brc33-recipient',
   'x-handcash-filename', 'x-brc33-filename', 'x-handcash-exported-at',
-  'x-handcash-spendable-sats', 'x-handcash-action-count', 'if-match',
+  'if-match',
 ] as const
 
 async function bodyBytes(body?: BodyInit | null): Promise<Uint8Array<ArrayBuffer>> {

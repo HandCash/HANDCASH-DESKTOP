@@ -89,3 +89,61 @@ export function peerSnapshotFromBrc38(doc: unknown): PeerSnapshot {
   }
   return { storageIdentityKey, txs }
 }
+
+export type Brc38Richness = {
+  spendableSats: number
+  actionCount: number
+}
+
+const LISTED_ACTION_STATUSES: ReadonlySet<string> = new Set([
+  'completed',
+  'unprocessed',
+  'sending',
+  'unproven',
+  'unsigned',
+  'nosend',
+  'nonfinal',
+])
+
+const NON_CASH_BASKETS: ReadonlySet<string> = new Set([
+  '1sat',
+  'bntft',
+  'bntnft',
+  'bap',
+  'bap issuer',
+])
+
+/**
+ * Extract spendable managed cash and listed action count from a decrypted
+ * BRC-38 document so thin-backup protection works client-side without
+ * plaintext balance/action headers on the backup host.
+ */
+export function richnessFromBrc38(doc: unknown): Brc38Richness {
+  const data = (doc && typeof doc === 'object' ? doc : {}) as Row
+  const basketNameById = new Map<number, string>()
+  for (const row of rows(data.tables, 'outputBaskets')) {
+    const basketId = id(row.basketId)
+    const name = typeof row.name === 'string' ? row.name.trim().toLowerCase() : ''
+    if (basketId != null && name) basketNameById.set(basketId, name)
+  }
+
+  let spendableSats = 0
+  for (const row of rows(data.tables, 'outputs')) {
+    if (row.spendable !== true) continue
+    const sats = Number(row.satoshis)
+    if (!Number.isFinite(sats) || sats <= 0) continue
+    const basketId = id(row.basketId)
+    const basketName = basketId != null ? basketNameById.get(basketId) : undefined
+    if (basketName && NON_CASH_BASKETS.has(basketName)) continue
+    if (row.change === true || basketName === 'default') {
+      spendableSats += Math.trunc(sats)
+    }
+  }
+
+  let actionCount = 0
+  for (const row of rows(data.tables, 'transactions')) {
+    const status = String(row.status ?? '').toLowerCase()
+    if (LISTED_ACTION_STATUSES.has(status)) actionCount += 1
+  }
+  return { spendableSats, actionCount }
+}

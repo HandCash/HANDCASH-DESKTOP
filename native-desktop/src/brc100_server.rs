@@ -1584,7 +1584,19 @@ impl Brc100Bridge {
                 .get("origin")
                 .or_else(|| req.headers.get("originator"))
                 .map(String::as_str);
-            let key = spend_request_key(origin, &req.path, &body_str);
+            let app_auth = req
+                .headers
+                .get("x-handcash-app-session")
+                .or_else(|| req.headers.get("x-handcash-app-key"))
+                .or_else(|| req.headers.get("x-handcash-app-cert"))
+                .map(String::as_str);
+            let combined_caller = match (origin, app_auth) {
+                (Some(o), Some(a)) => Some(format!("{o}|{a}")),
+                (None, Some(a)) => Some(a.to_string()),
+                (Some(o), None) => Some(o.to_string()),
+                (None, None) => None,
+            };
+            let key = spend_request_key(combined_caller.as_deref(), &req.path, &body_str);
             match self.spend_ledger.begin(key, request_id) {
                 SpendBegin::Replay(reply) => {
                     self.log.append(

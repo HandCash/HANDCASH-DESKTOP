@@ -6,8 +6,9 @@
  * BRC-150 remittance map, cloud-backup watchdog, …) survived, so a “new”
  * wallet painted the previous King token and replayed foreign activity.
  *
- * Appearance / SFX / update mode / log upload URL are device prefs, not
- * wallet state — keep them across wipe.
+ * Appearance / SFX / update mode are device prefs, not wallet state — keep
+ * them across wipe. `handcash.logs.uploadUrl` is intentionally wiped so a new
+ * wallet rotates to a fresh, unlinkable `hc-<hex>` support bucket.
  *
  * The derived-change echo also survives. It is keyed by identity, so only the
  * same seed ever reads it, and it holds no keys — only the random BRC-29
@@ -23,7 +24,6 @@ import { storageRegistry } from '../storage/registry'
 export const WIPE_SURVIVE_KEYS = new Set<string>([
   'handcash.appearance',
   'handcash.sfx.enabled',
-  'handcash.logs.uploadUrl',
   'handcash.update.mode',
 ])
 

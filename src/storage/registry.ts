@@ -46,6 +46,10 @@ export const storageRegistry = Object.freeze({
     key: 'handcash.verifiedIssuers.v1', owner: 'identity', scope: 'device', version: 1,
     retention: 'rebuildable',
   }),
+  serviceDirectory: defineStorage({
+    key: 'handcash.serviceDirectory.v1', owner: 'identity', scope: 'device', version: 1,
+    retention: 'rebuildable',
+  }),
   toolboxDatabasePointer: defineStorage({
     key: 'handcash.toolboxDatabasePointer.v1:', owner: 'history', scope: 'device', version: 1,
   }),
@@ -235,6 +239,12 @@ export const storageRegistry = Object.freeze({
   callSettings: defineStorage({
     key: 'handcash.calls.settings.v1',
     owner: 'calls',
+    scope: 'device',
+    version: 1,
+  }),
+  directSessionPrivacy: defineStorage({
+    key: 'handcash.directSession.privacy.v1',
+    owner: 'directSession',
     scope: 'device',
     version: 1,
   }),
@@ -1090,6 +1100,12 @@ export const storageRegistry = Object.freeze({
     key: 'handcash.bsv.receiveAddresses.v1',
     owner: 'custody',
     scope: 'wallet',
+    version: 1,
+  }),
+  consolidationPolicy: defineStorage({
+    key: 'handcash.wallet.consolidationPolicy.v1',
+    owner: 'transactions',
+    scope: 'device',
     version: 1,
   }),
 })

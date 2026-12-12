@@ -7,6 +7,7 @@ import {
   cloudAddressUnspent,
   cloudSpentStatus,
   cloudTxExists,
+  resetChainProbeClientForTests,
 } from './chainProbeClient'
 import type { Services } from '@handcash/wallet-engine'
 import { type ActiveWallet } from './session'
@@ -133,6 +134,7 @@ export function resetLegacyScanCooldownForTests(): void {
   bitailsCooldownUntil = 0
   handcashChainCooldownUntil = 0
   bananablocksCooldownUntil = 0
+  resetChainProbeClientForTests()
 }
 
 function isAbortError(err: unknown): boolean {

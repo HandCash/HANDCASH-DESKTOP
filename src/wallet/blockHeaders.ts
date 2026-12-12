@@ -320,6 +320,21 @@ async function fetchQuorumHeader(
 }
 
 /**
+ * Synchronously read a locally held block header from the anchored PoW chain
+ * or durable header cache without touching the network.
+ */
+export function peekLocalBlockHeader(
+  chain: Chain,
+  height: number,
+): FetchedBlockHeader | undefined {
+  if (!Number.isInteger(height) || height < 0) return undefined
+  const anchored = getBsvHeaderChain(chain)?.getHeader(height)
+  if (anchored != null) return anchored
+  hydrateDurable()
+  return cache.get(`${chain}:${height}`)
+}
+
+/**
  * The header at `height` from the anchored BSV PoW header chain, durable cache,
  * or multi-source PoW quorum fallback, or undefined if none can prove one.
  */

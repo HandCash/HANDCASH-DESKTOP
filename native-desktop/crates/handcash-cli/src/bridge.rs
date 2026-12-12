@@ -123,7 +123,8 @@ impl BridgeClient {
             serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }))
         };
 
-        if (200..300).contains(&status) {
+        let is_error_body = parsed.get("status").and_then(Value::as_str) == Some("error");
+        if (200..300).contains(&status) && !is_error_body {
             return Ok(parsed);
         }
 
@@ -132,8 +133,9 @@ impl BridgeClient {
             .and_then(Value::as_str)
             .or_else(|| parsed.get("error").and_then(|e| e.get("code")).and_then(Value::as_str));
         let msg = parsed
-            .get("message")
+            .get("description")
             .and_then(Value::as_str)
+            .or_else(|| parsed.get("message").and_then(Value::as_str))
             .or_else(|| parsed.get("error").and_then(Value::as_str))
             .or_else(|| parsed.get("error").and_then(|e| e.get("message")).and_then(Value::as_str))
             .unwrap_or("Bridge request failed");

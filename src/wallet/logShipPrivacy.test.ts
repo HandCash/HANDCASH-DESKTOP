@@ -158,4 +158,41 @@ describe('log upload privacy evidence', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1)
     expect(store.has('handcash.logs.uploadUrl')).toBe(true)
   })
+
+  it('rotates auto-provisioned default hc-<hex> buckets after each successful upload', async () => {
+    let seed = 0x11
+    vi.stubGlobal('crypto', {
+      getRandomValues: (a: Uint8Array) => {
+        a.fill(seed)
+        seed += 1
+        return a
+      },
+    })
+    const prefs = await import('./logUploadPrefs')
+    prefs.setLogUploadUrl('')
+    const firstUrl = prefs.getLogUploadUrl()
+    expect(prefs.isDefaultLogBucketUrl(firstUrl)).toBe(true)
+
+    const ship = await import('./logShip')
+    const firstRes = await ship.shipAppLogs()
+    expect(firstRes.ok).toBe(true)
+    const secondUrl = prefs.getLogUploadUrl()
+    expect(secondUrl).not.toBe(firstUrl)
+    expect(prefs.isDefaultLogBucketUrl(secondUrl)).toBe(true)
+
+    const secondRes = await ship.shipAppLogs()
+    expect(secondRes.ok).toBe(true)
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe(firstUrl)
+    expect(fetchSpy.mock.calls[1]?.[0]).toBe(secondUrl)
+  })
+
+  it('preserves user-configured custom upload URLs without rotating them', async () => {
+    const prefs = await import('./logUploadPrefs')
+    const custom = 'https://example.test/v1/logs/synthetic-only'
+    prefs.setLogUploadUrl(custom)
+    expect(prefs.isDefaultLogBucketUrl(custom)).toBe(false)
+    const ship = await import('./logShip')
+    await ship.shipAppLogs()
+    expect(prefs.getLogUploadUrl()).toBe(custom)
+  })
 })

@@ -9,7 +9,7 @@ describe('wipePolicy', () => {
   it('keeps device prefs and clears wallet-state caches', () => {
     expect(shouldWipeHandcashKey('handcash.appearance')).toBe(false)
     expect(shouldWipeHandcashKey('handcash.sfx.enabled')).toBe(false)
-    expect(shouldWipeHandcashKey('handcash.logs.uploadUrl')).toBe(false)
+    expect(shouldWipeHandcashKey('handcash.logs.uploadUrl')).toBe(true)
     expect(shouldWipeHandcashKey('handcash.update.mode')).toBe(false)
 
     expect(shouldWipeHandcashKey('handcash.brc100.vault.v1')).toBe(true)
@@ -45,7 +45,7 @@ describe('wipePolicy', () => {
     }
     const wipe = listLocalHandcashKeysToWipe(storage)
     expect(wipe.sort()).toEqual(
-      ['handcash.brc29.pendingOutbox.v1', 'handcash.fungibles.list.v1'].sort(),
+      ['handcash.brc29.pendingOutbox.v1', 'handcash.fungibles.list.v1', 'handcash.logs.uploadUrl'].sort(),
     )
     for (const kept of WIPE_SURVIVE_KEYS) {
       expect(wipe).not.toContain(kept)

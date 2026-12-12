@@ -9,6 +9,7 @@ import { storageRegistry } from '../storage/registry'
  */
 
 import { normalizeAppHost } from './appIdentity'
+import { hasFirstPartyCapability, type VerifiedAppIdentity } from './appIdentityCert'
 import { brc100Contract } from '../contracts/brc100'
 import { parseRecoveryHints, rememberRecoveryHints, requestImportKind } from './import'
 import { trustsLocalHandCashHosts } from './labs'
@@ -49,7 +50,7 @@ export type RefreshLegacyAddressArgs = {
   items?: MigrationItem[]
 }
 
-/** Origins allowed to call migration methods (after connect). */
+/** Origins allowed to call migration methods (transition fallback alongside HandCash-signed certs). */
 export function isMigrationOrigin(origin: string | undefined): boolean {
   const host = normalizeAppHost(origin)
   const bare = (host.split(':')[0] ?? host).toLowerCase()
@@ -62,6 +63,19 @@ export function isMigrationOrigin(origin: string | undefined): boolean {
     bare === 'market.handcash.io' ||
     bare === 'preprod-market.handcash.io'
   )
+}
+
+/**
+ * Identity-first authorization for first-party migration methods:
+ * accepts a HandCash-signed app certificate carrying the `migration` capability
+ * from any origin, falling back to the legacy host allowlist during transition.
+ */
+export function isAuthorizedMigrationCaller(
+  origin: string | undefined,
+  identity?: VerifiedAppIdentity,
+): boolean {
+  if (hasFirstPartyCapability(identity, 'migration')) return true
+  return isMigrationOrigin(origin)
 }
 
 export function isMigrationMethod(method: string): boolean {

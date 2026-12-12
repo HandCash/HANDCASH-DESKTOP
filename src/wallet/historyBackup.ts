@@ -26,10 +26,16 @@ import { historyCryptoSecret } from './historyCryptoSecret'
 import {
   getHistoryBackupPrefs,
   historyBackupObjectUrl,
+  isUsingHandCashBackupService,
   noteSpendableHighWater,
+  noteVerifiedRemoteBackup,
   setHistoryBackupPrefs,
   setSpendableHighWaterFromPush,
 } from './historyBackupPrefs'
+import {
+  refreshHandCashServiceDirectory,
+  tryIngestServiceDirectoryHeader,
+} from './serviceDirectory'
 import { bootWallet } from './session'
 import { revealRootKeyHex } from './vault'
 import { refreshCloudBackupHealth } from './cloudBackupHealth'
@@ -45,7 +51,9 @@ import {
   repairProvenTxReqHistoryNulls,
   type ProvenTxReqHistoryStore,
 } from './brc38HistoryRepair'
-import { decideHistoryPush } from './historyEmptyGuard'
+import { decideHistoryPush, MIN_REMOTE_BYTES_TO_PROTECT } from './historyEmptyGuard'
+import { ifMatchEtag } from './httpEtag'
+import { richnessFromBrc38 } from './peerSnapshot'
 import { purgeRetiredProofRequests, type ProofRequestStore } from './provenTxReqPurge'
 import { assertHistoryDocumentEncryptable, HISTORY_BACKUP_MAX_BYTES } from './historyDocumentBudget'
 import { inspectLocalToolboxState } from './layers'
@@ -137,12 +145,114 @@ export class HistoryThinOverwriteError extends Error {
   }
 }
 
-function parseOptionalIntHeader(res: Response, name: string): number | null {
-  const raw = res.headers.get(name)
-  if (raw == null || raw === '') return null
-  const n = Number(raw)
-  if (!Number.isFinite(n) || n < 0) return null
-  return Math.trunc(n)
+/**
+ * Perform a signed HandCash history fetch, ingesting any signed service-directory
+ * update header (`X-HandCash-Service-Directory`). When the vault is anchored to
+ * the HandCash backup service identity key and the current endpoint fails with
+ * a transport error or 410/5xx, refresh the signed service directory and retry
+ * once against a newly verified endpoint.
+ */
+async function signedHistoryBackupFetch(
+  rootKeyHex: string,
+  identityKey: string,
+  init: RequestInit,
+  prefs = getHistoryBackupPrefs(),
+): Promise<{ res: Response; url: string }> {
+  const url = historyBackupObjectUrl(identityKey, prefs)
+  const managed = isUsingHandCashBackupService(prefs)
+  let firstErr: unknown
+  try {
+    const res = await signedIdentityFetch(rootKeyHex, 'history', url, init)
+    tryIngestServiceDirectoryHeader(res.headers.get('X-HandCash-Service-Directory'))
+    if (
+      res.ok ||
+      !managed ||
+      (res.status !== 410 && res.status !== 301 && res.status !== 308 && res.status < 500)
+    ) {
+      return { res, url }
+    }
+    // Managed endpoint returned 410/301/308/5xx — check for a signed domain move.
+    await refreshHandCashServiceDirectory({ force: true })
+    const nextUrl = historyBackupObjectUrl(identityKey, getHistoryBackupPrefs())
+    if (nextUrl === url) return { res, url }
+    appendAppLog('info', `[cloud-backup] signed service directory moved endpoint → ${nextUrl}`)
+    const retryRes = await signedIdentityFetch(rootKeyHex, 'history', nextUrl, init)
+    tryIngestServiceDirectoryHeader(retryRes.headers.get('X-HandCash-Service-Directory'))
+    return { res: retryRes, url: nextUrl }
+  } catch (err) {
+    firstErr = err
+    if (!managed) throw err
+  }
+  await refreshHandCashServiceDirectory({ force: true })
+  const nextUrl = historyBackupObjectUrl(identityKey, getHistoryBackupPrefs())
+  if (nextUrl === url) throw firstErr
+  appendAppLog('info', `[cloud-backup] signed service directory failover → ${nextUrl}`)
+  const retryRes = await signedIdentityFetch(rootKeyHex, 'history', nextUrl, init)
+  tryIngestServiceDirectoryHeader(retryRes.headers.get('X-HandCash-Service-Directory'))
+  return { res: retryRes, url: nextUrl }
+}
+
+/**
+ * Resolve remote richness for thin-backup protection without plaintext server
+ * balance/action headers: reuse locally cached richness when the remote ETag
+ * matches our last upload/restore/probe, fall back to legacy headers if a
+ * third-party host still sends them, or decrypt the remote BRC-39 blob once
+ * client-side and cache its richness under that ETag.
+ */
+async function resolveRemoteRichnessForPush(
+  rootKeyHex: string,
+  remote: {
+    exists: boolean
+    etag?: string | null
+    bytes: number | null
+    spendableSats: number | null
+    actionCount: number | null
+  } | null,
+  prefs: ReturnType<typeof getHistoryBackupPrefs>,
+  force: boolean,
+): Promise<{ spendableSats: number | null; actionCount: number | null }> {
+  if (!remote?.exists) return { spendableSats: null, actionCount: null }
+  if (remote.etag && prefs.lastSyncedEtag && remote.etag === prefs.lastSyncedEtag) {
+    const spendableSats = prefs.remoteVerifiedSpendableSats ?? prefs.highWaterSpendableSats
+    const actionCount = prefs.remoteVerifiedActionCount ?? prefs.highWaterActionCount
+    if (spendableSats != null && actionCount != null) {
+      return { spendableSats, actionCount }
+    }
+  }
+  if (remote.spendableSats != null && remote.actionCount != null) {
+    return { spendableSats: remote.spendableSats, actionCount: remote.actionCount }
+  }
+  const protectedRemote =
+    remote.bytes == null || remote.bytes >= MIN_REMOTE_BYTES_TO_PROTECT
+  if (force || !protectedRemote) {
+    return { spendableSats: null, actionCount: null }
+  }
+  try {
+    const fetched = await fetchRemoteBrc39Bytes()
+    if (!fetched) return { spendableSats: null, actionCount: null }
+    const document = await decryptBrc39Document(fetched.bytes, historyCryptoSecret(rootKeyHex))
+    const richness = richnessFromBrc38(document)
+    noteVerifiedRemoteBackup(remote.etag ?? null, richness.spendableSats, richness.actionCount)
+    return richness
+  } catch (err) {
+    appendAppLog(
+      'warn',
+      `[cloud-backup] could not verify encrypted remote backup richness — ${(err as Error)?.message ?? String(err)}`,
+    )
+    return { spendableSats: null, actionCount: null }
+  }
+}
+
+async function extractUploadedEtag(res: Response): Promise<string | null> {
+  const fromHeader = ifMatchEtag(res.headers.get('ETag'))
+  if (fromHeader) return fromHeader
+  try {
+    const body = (await res.clone().json()) as { etag?: unknown } | null
+    if (typeof body?.etag === 'string') return ifMatchEtag(body.etag)
+  } catch {
+    /* non-JSON response */
+  }
+  return null
 }
 
 /**
@@ -355,14 +465,20 @@ export async function uploadBrc39Backup(
     throw new HistoryThinOverwriteError(msg)
   }
   const prefsNow = getHistoryBackupPrefs()
+  const remoteRichness = await resolveRemoteRichnessForPush(
+    active.rootKeyHex,
+    remote,
+    prefsNow,
+    opts.force === true,
+  )
   const gate = decideHistoryPush({
     remoteExists: remote?.exists ?? false,
     remoteBytes: remote?.bytes ?? null,
     localLooksEmpty: local.looksEmpty,
     localSpendableSats: local.spendableSats,
     localActionCount: local.actionCount,
-    remoteSpendableSats: remote?.spendableSats ?? null,
-    remoteActionCount: remote?.actionCount ?? null,
+    remoteSpendableSats: remoteRichness.spendableSats,
+    remoteActionCount: remoteRichness.actionCount,
     highWaterSpendableSats: prefsNow.highWaterSpendableSats,
     highWaterActionCount: prefsNow.highWaterActionCount,
     force: opts.force === true,
@@ -400,40 +516,44 @@ export async function uploadBrc39Backup(
   const exportedAt = Date.now()
   appendAppLog(
     'info',
-    `[cloud-backup] uploading ${bytes.byteLength} bytes → ${url} (spendable=${local.spendableSats} actions=${local.actionCount})`,
+    `[cloud-backup] uploading ${bytes.byteLength} bytes → ${url}`,
   )
 
-  const res = await signedIdentityFetch(active.rootKeyHex, 'history', url, {
-    method: 'PUT',
-    headers: {
-      ...(remote?.etag ? { 'If-Match': remote.etag } : {}),
-      'Content-Type': BRC39_MEDIA,
-      Accept: 'application/json, application/octet-stream, */*',
-      'X-HandCash-Exported-At': String(exportedAt),
-      'X-HandCash-Spendable-Sats': String(local.spendableSats),
-      'X-HandCash-Action-Count': String(local.actionCount),
+  const { res, url: usedUrl } = await signedHistoryBackupFetch(
+    active.rootKeyHex,
+    active.identityKey,
+    {
+      method: 'PUT',
+      headers: {
+        ...(remote?.etag ? { 'If-Match': remote.etag } : {}),
+        'Content-Type': BRC39_MEDIA,
+        Accept: 'application/json, application/octet-stream, */*',
+        'X-HandCash-Exported-At': String(exportedAt),
+      },
+      body: new Blob([bytes], { type: BRC39_MEDIA }),
     },
-    body: new Blob([bytes], { type: BRC39_MEDIA }),
-  })
+    prefs,
+  )
   if (!res.ok) {
     const detail = (await res.text().catch(() => '')).slice(0, 200)
     const msg = `Upload failed (${res.status})${detail ? `: ${detail}` : ''}`
     appendAppLog('error', `[cloud-backup] ${msg}`)
     if (res.status === 429 || res.status >= 500) {
-      holdHistoryHost(url, res.status, res.headers.get('Retry-After'), `upload ${res.status}`)
+      holdHistoryHost(usedUrl, res.status, res.headers.get('Retry-After'), `upload ${res.status}`)
     }
     setHistoryBackupPrefs({ lastError: msg })
     void refreshCloudBackupHealth()
     throw new Error(msg)
   }
 
-  releaseHistoryHost(url)
+  const uploadedEtag = await extractUploadedEtag(res)
+  releaseHistoryHost(usedUrl)
   setHistoryBackupPrefs({ lastUploadedAt: exportedAt, lastError: null })
-  setSpendableHighWaterFromPush(local.spendableSats, local.actionCount)
+  setSpendableHighWaterFromPush(local.spendableSats, local.actionCount, uploadedEtag)
   appendAppLog('info', `[cloud-backup] upload ok (root-key) put done ${Date.now() - exportedAt}ms`)
   void refreshCloudBackupHealth()
   return {
-    url,
+    url: usedUrl,
     exportedAt,
     spendableSats: local.spendableSats,
     actionCount: local.actionCount,
@@ -490,16 +610,21 @@ export async function fetchRemoteBrc39Bytes(): Promise<{
   if (isNetworkDisabled()) return null
   const active = getActiveWallet()
   if (!active) return null
-  let url: string
+  let res: Response
   try {
-    url = historyBackupObjectUrl(active.identityKey, getHistoryBackupPrefs())
+    const fetched = await signedHistoryBackupFetch(
+      active.rootKeyHex,
+      active.identityKey,
+      {
+        method: 'GET',
+        headers: { Accept: `${BRC39_MEDIA}, application/octet-stream, */*` },
+      },
+      getHistoryBackupPrefs(),
+    )
+    res = fetched.res
   } catch {
     return null
   }
-  const res = await signedIdentityFetch(active.rootKeyHex, 'history', url, {
-    method: 'GET',
-    headers: { Accept: `${BRC39_MEDIA}, application/octet-stream, */*` },
-  })
   if (!res.ok) return null
   const exportedAt = Number(res.headers.get('X-HandCash-Exported-At') || '')
   return {
@@ -539,13 +664,19 @@ async function downloadAndRestoreBrc39BackupExclusive(
   if (!active) throw new Error('Unlock the wallet first')
 
   const prefs = getHistoryBackupPrefs()
-  const url = historyBackupObjectUrl(active.identityKey, prefs)
+  // Validate configured URL early so file-only mode throws synchronously.
+  historyBackupObjectUrl(active.identityKey, prefs)
 
   progress?.onStage?.('download')
-  const res = await signedIdentityFetch(active.rootKeyHex, 'history', url, {
-    method: 'GET',
-    headers: { Accept: `${BRC39_MEDIA}, application/octet-stream, */*` },
-  })
+  const { res } = await signedHistoryBackupFetch(
+    active.rootKeyHex,
+    active.identityKey,
+    {
+      method: 'GET',
+      headers: { Accept: `${BRC39_MEDIA}, application/octet-stream, */*` },
+    },
+    prefs,
+  )
   if (res.status === 404) throw new Error('No BRC-39 backup found at this URL')
   if (!res.ok) {
     const detail = (await res.text().catch(() => '')).slice(0, 200)
@@ -553,6 +684,7 @@ async function downloadAndRestoreBrc39BackupExclusive(
   }
 
   const remoteExportedAt = Number(res.headers.get('X-HandCash-Exported-At') || '')
+  const remoteEtag = ifMatchEtag(res.headers.get('ETag'))
   const buf = await readBoundedBackup(res)
   progress?.onStage?.('merge')
   const result = await withActiveStorageProvider((storage) =>
@@ -572,11 +704,7 @@ async function downloadAndRestoreBrc39BackupExclusive(
   try {
     const state = await inspectLocalToolboxState()
     noteSpendableHighWater(state.spendableSats, state.actionCount)
-    const remoteSats = parseOptionalIntHeader(res, 'X-HandCash-Spendable-Sats')
-    const remoteActions = parseOptionalIntHeader(res, 'X-HandCash-Action-Count')
-    if (remoteSats != null) {
-      noteSpendableHighWater(remoteSats, remoteActions ?? state.actionCount)
-    }
+    noteVerifiedRemoteBackup(remoteEtag, state.spendableSats, state.actionCount)
   } catch {
     /* high-water best-effort */
   }
@@ -597,12 +725,11 @@ export async function replaceLocalHistoryFromCloud(
   const { rootKeyHex, handle, chain, identityKey, accountIndex, vaultMaster, mnemonic } = active
   progress?.onStage?.('download')
   const prefs = getHistoryBackupPrefs()
-  const url = historyBackupObjectUrl(identityKey, prefs)
-  const response = await signedIdentityFetch(rootKeyHex, 'history', url)
+  historyBackupObjectUrl(identityKey, prefs)
+  const { res: response } = await signedHistoryBackupFetch(rootKeyHex, identityKey, {}, prefs)
   if (!response.ok) throw new Error(`Download failed (${response.status})`)
   const remoteExportedAt = Number(response.headers.get('X-HandCash-Exported-At') || '')
-  const remoteSats = parseOptionalIntHeader(response, 'X-HandCash-Spendable-Sats')
-  const remoteActions = parseOptionalIntHeader(response, 'X-HandCash-Action-Count')
+  const remoteEtag = ifMatchEtag(response.headers.get('ETag'))
   const bytes = await readBoundedBackup(response)
   progress?.onStage?.('validate')
   let crypto: HistoryCryptoPath = 'root-key'
@@ -657,9 +784,7 @@ export async function replaceLocalHistoryFromCloud(
   try {
     const state = await inspectLocalToolboxState()
     noteSpendableHighWater(state.spendableSats, state.actionCount)
-    if (remoteSats != null) {
-      noteSpendableHighWater(remoteSats, remoteActions ?? state.actionCount)
-    }
+    noteVerifiedRemoteBackup(remoteEtag, state.spendableSats, state.actionCount)
   } catch {
     /* high-water best-effort */
   }

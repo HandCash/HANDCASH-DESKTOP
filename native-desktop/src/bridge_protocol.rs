@@ -14,6 +14,8 @@ pub const SPEND_DEADLINE_MS: u64 = 300_000;
 /// Anything else (including future methods) counts as a spend (`WALLET_BRIDGE_PENDING`).
 const READ_METHODS: &[&str] = &[
     "health",
+    "appauthchallenge",
+    "appauthverify",
     "getversion",
     "getnetwork",
     "getheight",
@@ -140,6 +142,8 @@ pub fn wallet_failure_for(code: Option<&str>, status: u16, path: &str) -> Wallet
             "HANDLE_ISSUE_GRANT_EXPIRED" => return GRANT_EXPIRED,
             "ORIGIN_REFUSED"
             | "INVALID_ORIGIN"
+            | "INVALID_APP_CERT"
+            | "INVALID_APP_AUTH"
             | "MARKET_ORIGIN_DENIED"
             | "MIGRATION_ORIGIN_DENIED"
             | "PROTOCOL_REFUSE"

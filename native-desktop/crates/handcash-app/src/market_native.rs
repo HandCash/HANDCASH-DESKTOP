@@ -66,8 +66,8 @@ pub const SELLER_SIGHASH_BYTE: u8 = 0xc3;
 const MARKET_AUTHS_KEY_PREFIX: &str = "handcash.market.listingAuths.v1";
 const MARKET_RECEIPTS_KEY_PREFIX: &str = "handcash.market.settlementReceipts.v1";
 const BRC29_PROTOCOL: (u8, &str) = (2, "3241645161d8");
-const PUBLIC_BRC_CLOUD_ORIGIN: &str = "https://brc-cloud.handcash.io";
-const PUBLIC_MESSAGEBOX_URL: &str = "https://brc-cloud.handcash.io/v1/messagebox";
+const PUBLIC_BRC_CLOUD_ORIGIN: &str = crate::health::PUBLIC_BRC_CLOUD_ORIGIN;
+const PUBLIC_MESSAGEBOX_URL: &str = "https://brc-cloud.bcryderman.workers.dev/v1/messagebox";
 const LISTING_DETAIL_TIMEOUT_SECS: u64 = 8;
 const INTENT_TTL_MS: i64 = 15 * 60_000;
 
@@ -4569,11 +4569,9 @@ mod tests {
     }
 
     #[test]
-    fn market_endpoints_and_origin_allowlist_use_pinned_handcash_domain() {
-        assert_eq!(PUBLIC_BRC_CLOUD_ORIGIN, "https://brc-cloud.handcash.io");
-        assert_eq!(PUBLIC_MESSAGEBOX_URL, "https://brc-cloud.handcash.io/v1/messagebox");
-        assert!(!PUBLIC_BRC_CLOUD_ORIGIN.contains("workers.dev"));
-        assert!(!PUBLIC_MESSAGEBOX_URL.contains("workers.dev"));
+    fn market_endpoints_and_origin_allowlist_match_live_brc_cloud() {
+        assert_eq!(PUBLIC_BRC_CLOUD_ORIGIN, "https://brc-cloud.bcryderman.workers.dev");
+        assert_eq!(PUBLIC_MESSAGEBOX_URL, "https://brc-cloud.bcryderman.workers.dev/v1/messagebox");
 
         let dir = std::env::temp_dir().join(format!(
             "hc-market-origins-{}",

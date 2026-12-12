@@ -1,9 +1,16 @@
 import {
   appDisplayName,
   normalizeAppHost,
+  rememberAppPrincipalName,
 } from './appIdentity'
+import {
+  revokeAppAuthSessions,
+  type AppTrustTier,
+  type VerifiedAppIdentity,
+} from './appIdentityCert'
+import { MARKET_FEE_BASIS_POINTS } from './walletConfig'
 import type { BridgeChannel } from './bridgeOrigin'
-import { brc100Contract } from '../contracts/brc100'
+import { brc100Contract, isAppIdentityMode, type AppIdentityMode } from '../contracts/brc100'
 import { storageRegistry } from '../storage/registry'
 import { canAutoProcessPayment, clearAutoPaySettings, reserveAutoPayPayment, type AutoPayReservation } from './autoPay'
 import {
@@ -63,6 +70,14 @@ export type ConnectedApp = {
   origin: string
   name: string
   connectedAt: number
+  /** Compressed secp256k1 app identity key when granted by cryptographic identity. */
+  appKey?: string
+  /** Certified app display name when provided by a verified certificate or handshake. */
+  displayName?: string
+  /** Origins last seen presenting this app identity. */
+  boundOrigins?: string[]
+  /** Trust tier established at connect time. */
+  trustTier?: AppTrustTier | 'origin'
   /** Collectable / NFT capabilities — never implied by Pay. */
   itemAccess?: ItemAccess
   /** Token view — never implied by item view. */
@@ -71,6 +86,10 @@ export type ConnectedApp = {
   countersignedViews?: CountersignedScheme[]
   /** Granted with Connect Authorize — automatic plain-BSV internalizeAction. */
   acceptIncomingFunds?: boolean
+  /** Explicit grant for `getBalance` reads; never implied by Connect for third-party apps. */
+  allowBalanceRead?: boolean
+  /** Negotiated app identity scope (`account` default for BRC-100 interop; `pairwise` for unlinkable per-origin key). */
+  identityMode?: AppIdentityMode
   /** `in-app`: connected in a Mobile app tab, so the loopback socket may not use it. */
   connectedVia?: 'in-app'
   /** BRC-73 grant lapse time (ms). Absent = never expires. Expired grants read as not connected. */
@@ -105,6 +124,8 @@ export type PendingPermission = {
   createdAt: number
   /** How long this Connect will last once approved. */
   grantDuration: GrantDuration
+  /** Identity scope chosen or negotiated for this Connect prompt (`account` | `pairwise`). */
+  identityMode?: AppIdentityMode
   /** BRC spendingAuthorization from the app's manifest.json (if any). */
   spendingAuthorization?: {
     amountSats: number
@@ -182,24 +203,43 @@ function migrateRaw(raw: string | null): ConnectedApp[] {
       }
       return (parsed as ConnectedApp[])
         .filter((a) => a && typeof a.origin === 'string')
-        .map((a) => ({
-          origin: normalizeAppHost(a.origin),
-          name: appDisplayName(a.origin),
-          connectedAt: typeof a.connectedAt === 'number' ? a.connectedAt : Date.now(),
-          itemAccess: a.itemAccess ? normalizeItemAccess(a.itemAccess) : undefined,
-          tokenAccess: a.tokenAccess ? normalizeTokenAccess(a.tokenAccess) : undefined,
-          ...(Array.isArray(a.countersignedViews) && a.countersignedViews.length
-            ? { countersignedViews: a.countersignedViews.filter((v) => v === 'iptft' || v === 'iptnft') }
-            : {}),
-          acceptIncomingFunds:
-            a.acceptIncomingFunds === true
-              ? true
-              : a.acceptIncomingFunds === false
-                ? false
-                : undefined,
-          ...(a.connectedVia === 'in-app' ? { connectedVia: 'in-app' as const } : {}),
-          ...(typeof a.expiresAt === 'number' ? { expiresAt: a.expiresAt } : {}),
-        }))
+        .map((a) => {
+          const origin = normalizeAppHost(a.origin)
+          const displayName = typeof a.displayName === 'string' && a.displayName.trim() ? a.displayName.trim() : undefined
+          if (displayName && a.appKey) {
+            rememberAppPrincipalName(origin, displayName, a.trustTier === 'handcash-first-party')
+          }
+          return {
+            origin,
+            name: appDisplayName(origin, displayName),
+            connectedAt: typeof a.connectedAt === 'number' ? a.connectedAt : Date.now(),
+            ...(typeof a.appKey === 'string' && a.appKey ? { appKey: a.appKey.toLowerCase() } : {}),
+            ...(displayName ? { displayName } : {}),
+            ...(Array.isArray(a.boundOrigins) && a.boundOrigins.length
+              ? { boundOrigins: a.boundOrigins.filter((o): o is string => typeof o === 'string') }
+              : {}),
+            ...(a.trustTier ? { trustTier: a.trustTier } : {}),
+            itemAccess: a.itemAccess ? normalizeItemAccess(a.itemAccess) : undefined,
+            tokenAccess: a.tokenAccess ? normalizeTokenAccess(a.tokenAccess) : undefined,
+            ...(Array.isArray(a.countersignedViews) && a.countersignedViews.length
+              ? { countersignedViews: a.countersignedViews.filter((v) => v === 'iptft' || v === 'iptnft') }
+              : {}),
+            acceptIncomingFunds:
+              a.acceptIncomingFunds === true
+                ? true
+                : a.acceptIncomingFunds === false
+                  ? false
+                  : undefined,
+            ...(a.allowBalanceRead === true
+              ? { allowBalanceRead: true }
+              : a.allowBalanceRead === false
+                ? { allowBalanceRead: false }
+                : {}),
+            ...(isAppIdentityMode(a.identityMode) ? { identityMode: a.identityMode } : {}),
+            ...(a.connectedVia === 'in-app' ? { connectedVia: 'in-app' as const } : {}),
+            ...(typeof a.expiresAt === 'number' ? { expiresAt: a.expiresAt } : {}),
+          }
+        })
     }
     if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { apps?: unknown }).apps)) {
       return migrateRaw(JSON.stringify((parsed as { apps: unknown[] }).apps))
@@ -374,6 +414,10 @@ export function isActionMethod(method: string): boolean {
   return brc100Contract.isActionMethod(method)
 }
 
+export function isWalletReadMethod(method: string): boolean {
+  return brc100Contract.isWalletReadMethod(method)
+}
+
 /** Identity / ownership proofs that often follow a Connect authorize. */
 export function isIdentityProofMethod(method: string): boolean {
   // Generic signatures are not automatically identity proofs and must never
@@ -493,23 +537,50 @@ export function connectedAppChannel(origin: string | undefined): BridgeChannel |
   return apps[idx]!.connectedVia === 'in-app' ? 'in-app' : 'socket'
 }
 
-export function allowOrigin(origin: string | undefined, channel: BridgeChannel = 'socket'): void {
+export function allowOrigin(
+  origin: string | undefined,
+  channel: BridgeChannel = 'socket',
+  identity?: VerifiedAppIdentity,
+  requestedIdentityMode?: AppIdentityMode,
+): void {
   const { idx, apps, key } = findConnectedApp(origin)
   const prior = idx >= 0 ? apps[idx] : undefined
   const existing = idx >= 0 ? apps.filter((_, i) => i !== idx) : apps
   const connectedVia = prior ? prior.connectedVia : channel === 'in-app' ? 'in-app' : undefined
+  const displayName = identity?.name ?? prior?.displayName
+  const appKey = identity?.appKey ?? prior?.appKey
+  const trustTier = identity?.tier ?? prior?.trustTier
+  if (displayName && appKey) {
+    rememberAppPrincipalName(key, displayName, trustTier === 'handcash-first-party')
+  }
+  const boundOrigins = Array.from(
+    new Set([
+      ...(prior?.boundOrigins ?? []),
+      ...(identity?.boundOrigin ? [identity.boundOrigin] : []),
+    ]),
+  )
+  const identityMode: AppIdentityMode | undefined =
+    prior?.identityMode === 'pairwise' || requestedIdentityMode === 'pairwise'
+      ? 'pairwise'
+      : requestedIdentityMode ?? prior?.identityMode
   writeConnected([
     {
       ...(connectedVia ? { connectedVia } : {}),
       origin: prior?.origin ?? key,
-      name: prior?.name ?? appDisplayName(key),
+      name: appDisplayName(prior?.origin ?? key, displayName),
       connectedAt: prior?.connectedAt ?? Date.now(),
+      ...(appKey ? { appKey } : {}),
+      ...(displayName ? { displayName } : {}),
+      ...(boundOrigins.length ? { boundOrigins } : {}),
+      ...(trustTier ? { trustTier } : {}),
       // Connect does not by itself grant item/token view. Reconnect must reuse
       // a prior View items / View tokens Allow so catalog reloads do not re-prompt.
       itemAccess: prior?.itemAccess,
       tokenAccess: prior?.tokenAccess,
       ...(prior?.countersignedViews?.length ? { countersignedViews: prior.countersignedViews } : {}),
       ...(prior?.expiresAt != null ? { expiresAt: prior.expiresAt } : {}),
+      ...(prior?.allowBalanceRead !== undefined ? { allowBalanceRead: prior.allowBalanceRead } : {}),
+      ...(identityMode ? { identityMode } : {}),
       // Plain BSV receive is part of Connect. Preserve an explicit user opt-out
       // ("Require receive approval"); otherwise grant / restore the default.
       acceptIncomingFunds: prior?.acceptIncomingFunds === false ? false : true,
@@ -517,6 +588,45 @@ export function allowOrigin(origin: string | undefined, channel: BridgeChannel =
     ...existing,
   ])
   markRecentlyConnected(key)
+}
+
+export function getAppIdentityMode(origin: string | undefined): AppIdentityMode {
+  const { idx, apps } = findConnectedApp(origin)
+  const mode = idx >= 0 ? apps[idx]?.identityMode : undefined
+  return isAppIdentityMode(mode) ? mode : 'account'
+}
+
+/** Idempotently set an app's identity scope (`account` or `pairwise`). */
+export function setAppIdentityMode(
+  origin: string | undefined,
+  mode: AppIdentityMode,
+): void {
+  if (!isAppIdentityMode(mode)) return
+  const { idx, apps } = ensureConnectedApp(origin)
+  if (apps[idx]?.identityMode === mode) return
+  const copy = [...apps]
+  copy[idx] = { ...copy[idx]!, identityMode: mode }
+  writeConnected(copy)
+}
+
+/** True when this origin is allowed to read the wallet's BSV balance via `getBalance`. */
+export function allowsBalanceRead(origin: string | undefined): boolean {
+  if (!isThirdPartyOriginator(origin) || isHandCashCatalogOrigin(origin)) return true
+  const { idx, apps } = findConnectedApp(origin)
+  if (idx < 0) return false
+  return apps[idx]?.allowBalanceRead === true
+}
+
+/** Explicitly allow or revoke `getBalance` read access for a connected app. */
+export function setAllowBalanceRead(
+  origin: string | undefined,
+  allowed: boolean,
+): void {
+  const { idx, apps } = ensureConnectedApp(origin)
+  if (apps[idx]?.allowBalanceRead === allowed) return
+  const copy = [...apps]
+  copy[idx] = { ...copy[idx]!, allowBalanceRead: allowed }
+  writeConnected(copy)
 }
 
 export function getItemAccess(origin: string | undefined): ItemAccess {
@@ -589,6 +699,7 @@ export function revokeOrigin(origin: string, reason: 'disconnect' | 'lapsed' = '
   const name = appDisplayName(key)
   writeConnected(readConnected().filter((a) => a.origin !== key))
   clearAutoPaySettings(key)
+  revokeAppAuthSessions(key)
   // Pending app writes die with the connection (Packet F).
   void import('./import/encryptedImport').then(({ revokeEncryptedImports }) => {
     revokeEncryptedImports(key)
@@ -610,6 +721,7 @@ export function revokeOrigin(origin: string, reason: 'disconnect' | 'lapsed' = '
 export function revokeAllOrigins(): void {
   writeConnected([])
   clearAutoPaySettings()
+  revokeAppAuthSessions()
   void import('./import/encryptedImport').then(({ revokeEncryptedImports }) => {
     revokeEncryptedImports()
   })
@@ -676,12 +788,22 @@ export function subscribeAllowedOrigins(cb: (origins: string[]) => void): () => 
 
 /** Lapse times chosen on approved Connect prompts, applied when the grant is written. */
 const grantChoices = new Map<string, number | null>()
+/** Identity modes chosen on approved Connect prompts, applied when the grant is written. */
+const identityChoices = new Map<string, AppIdentityMode>()
 
 /** Sets how long the open Connect prompt will last once approved. */
 export function setPendingGrantDuration(id: number, duration: GrantDuration): void {
   if (!current || current.request.id !== id || current.request.kind !== 'connect') return
   if (!GRANT_DURATIONS.some((d) => d.id === duration)) return
   current = { ...current, request: { ...current.request, grantDuration: duration } }
+  notify()
+}
+
+/** Sets the identity mode (`account` or `pairwise`) on the open Connect prompt. */
+export function setPendingIdentityMode(id: number, mode: AppIdentityMode): void {
+  if (!current || current.request.id !== id || current.request.kind !== 'connect') return
+  if (!isAppIdentityMode(mode)) return
+  current = { ...current, request: { ...current.request, identityMode: mode } }
   notify()
 }
 
@@ -696,6 +818,9 @@ export function resolvePermission(id: number, decision: PermissionDecision): boo
   current = null
   if (prompt.kind === 'connect' && decision === 'allow') {
     grantChoices.set(prompt.origin, grantExpiryFor(prompt.grantDuration, Date.now()))
+    if (isAppIdentityMode(prompt.identityMode)) {
+      identityChoices.set(prompt.origin, prompt.identityMode)
+    }
   }
   syncPermissionSpendPriority()
   void import('./appActivity').then(({ recordWalletEvent }) => {
@@ -825,12 +950,17 @@ export function cancelPendingPermissions(reason = 'cancelled'): void {
 export async function requestOriginPermission(
   origin: string | undefined,
   method: string,
+  requestedIdentityMode?: AppIdentityMode,
 ): Promise<PermissionDecision> {
   const key = normalizeOrigin(origin)
 
   if (isOriginAllowed(key)) return 'allow'
 
   if (current?.request.kind === 'connect' && current.request.origin === key) {
+    if (requestedIdentityMode === 'pairwise' && current.request.identityMode !== 'pairwise') {
+      current = { ...current, request: { ...current.request, identityMode: 'pairwise' } }
+      notify()
+    }
     return new Promise((resolve) => {
       const prev = current!
       current = {
@@ -847,6 +977,9 @@ export async function requestOriginPermission(
     (item) => item.request.kind === 'connect' && item.request.origin === key,
   )
   if (queued) {
+    if (requestedIdentityMode === 'pairwise' && queued.request.kind === 'connect') {
+      queued.request.identityMode = 'pairwise'
+    }
     return new Promise((resolve) => {
       const prevResolve = queued.resolve
       queued.resolve = (decision) => {
@@ -866,6 +999,7 @@ export async function requestOriginPermission(
     method,
     createdAt: Date.now(),
     grantDuration: DEFAULT_GRANT_DURATION,
+    identityMode: requestedIdentityMode ?? 'account',
   })
 
   void (async () => {
@@ -1242,15 +1376,28 @@ export function summarizeAction(method: string, args: unknown): {
 
   if (method === 'createMarketListingAdvert') {
     const price = Math.max(0, Math.trunc(Number(body.priceSats) || 0))
+    const feeSats = price > 0 ? Math.floor((price * MARKET_FEE_BASIS_POINTS) / 10_000) : 0
+    const sellerNetSats = Math.max(0, price - feeSats)
+    const feePct = MARKET_FEE_BASIS_POINTS / 100
     const label = (typeof body.name === 'string' && body.name.trim()) || 'item'
+    const itemOutpoint = normalizeItemOutpoint(body.outpoint) ?? undefined
     return {
       title: `List ${label} for sale`,
       summary: 'Create an on-chain BRC-48 offer for this collectable',
       amountSats: price || undefined,
       amountLabel: price ? formatBsvSignificant(price, 5) : undefined,
-      itemOutpoint: normalizeItemOutpoint(body.outpoint) ?? undefined,
+      itemOutpoint,
       previewKind: 'collectable',
-      details: [price ? `Price ${price.toLocaleString()} sats` : 'Price unset'],
+      details: [
+        ...(itemOutpoint ? [`Item: ${label} (${itemOutpoint.slice(0, 12)}…)`] : [`Item: ${label}`]),
+        ...(price
+          ? [
+              `Price: ${price.toLocaleString()} sats`,
+              `Market fee (${feePct}%): ${feeSats.toLocaleString()} sats · You receive: ${sellerNetSats.toLocaleString()} sats`,
+            ]
+          : ['Price unset']),
+        'Not covered by Pay or Auto-pay',
+      ],
     }
   }
 
@@ -1267,6 +1414,9 @@ export function summarizeAction(method: string, args: unknown): {
         ) || 0,
       ),
     )
+    const feeSats = price > 0 ? Math.floor((price * MARKET_FEE_BASIS_POINTS) / 10_000) : 0
+    const sellerNetSats = Math.max(0, price - feeSats)
+    const feePct = MARKET_FEE_BASIS_POINTS / 100
     const bought = preview?.itemName
     return {
       title: bought ? `Buy ${bought}` : 'Buy market item',
@@ -1280,7 +1430,11 @@ export function summarizeAction(method: string, args: unknown): {
       itemImageUrl: preview?.itemImageUrl,
       previewKind: preview?.previewKind,
       details: [
-        'Total includes the 5% market fee',
+        ...(price
+          ? [
+              `Total price: ${price.toLocaleString()} sats (includes ${feePct}% market fee: ${feeSats.toLocaleString()} sats · Seller receives: ${sellerNetSats.toLocaleString()} sats)`,
+            ]
+          : ['Total includes the 5% market fee']),
         'No payment is sent unless the exact item settlement can complete',
       ],
     }
@@ -1985,10 +2139,77 @@ export function filterTokenOutputsForOrigin(
   }
 }
 
+/**
+ * Gate `getBalance` reads for connected third-party apps. Connect grants
+ * authentication, not blanket wallet balance visibility; third-party apps
+ * prompt once and persist `allowBalanceRead` when approved. Coalesces
+ * concurrent requests from the same origin.
+ */
+export async function requestBalanceReadApproval(
+  origin: string | undefined,
+): Promise<PermissionDecision> {
+  if (allowsBalanceRead(origin)) return 'allow'
+  const key = normalizeOrigin(origin)
+
+  const grant = (decision: PermissionDecision) => {
+    if (decision === 'allow') setAllowBalanceRead(origin, true)
+    return decision
+  }
+
+  if (
+    current?.request.kind === 'action' &&
+    current.request.origin === key &&
+    current.request.method === 'getBalance'
+  ) {
+    return new Promise((resolve) => {
+      const prev = current!
+      current = {
+        request: prev.request,
+        resolve: (decision) => {
+          prev.resolve(grant(decision))
+          resolve(decision)
+        },
+      }
+    })
+  }
+
+  const queued = queue.find(
+    (item) =>
+      item.request.kind === 'action' &&
+      item.request.origin === key &&
+      item.request.method === 'getBalance',
+  )
+  if (queued) {
+    return new Promise((resolve) => {
+      const prevResolve = queued.resolve
+      queued.resolve = (decision) => {
+        prevResolve(grant(decision))
+        resolve(decision)
+      }
+    })
+  }
+
+  return enqueuePrompt({
+    id: idCounter++,
+    kind: 'action',
+    origin: key,
+    method: 'getBalance',
+    title: 'View wallet balance',
+    summary: 'See your spendable BSV balance in this wallet',
+    details: [
+      'Read only: this app cannot spend funds without approval',
+      'You can disconnect this app at any time to revoke access',
+    ],
+    createdAt: Date.now(),
+  }).then(grant)
+}
+
 export async function gateOriginAccess(
   origin: string | undefined,
   method: string,
   channel: BridgeChannel = 'socket',
+  identity?: VerifiedAppIdentity,
+  requestedIdentityMode?: AppIdentityMode,
 ): Promise<'allow' | 'deny' | 'unauthenticated'> {
   if (isPublicMethod(method)) return 'allow'
 
@@ -1998,12 +2219,35 @@ export async function gateOriginAccess(
     return isOriginAllowed(origin) ? 'allow' : 'unauthenticated'
   }
 
-  if (isOriginAllowed(origin)) return 'allow'
+  if (isOriginAllowed(origin)) {
+    if (identity?.name) {
+      rememberAppPrincipalName(
+        normalizeOrigin(origin),
+        identity.name,
+        identity.tier === 'handcash-first-party',
+      )
+    }
+    // Pairwise is strictly more private than account — idempotently upgrade
+    // when an already-connected app negotiates pairwise identity.
+    if (requestedIdentityMode === 'pairwise') {
+      setAppIdentityMode(origin, 'pairwise')
+    }
+    return 'allow'
+  }
 
-  const decision = await requestOriginPermission(origin, method)
+  if (identity?.name) {
+    rememberAppPrincipalName(
+      normalizeOrigin(origin),
+      identity.name,
+      identity.tier === 'handcash-first-party',
+    )
+  }
+  const decision = await requestOriginPermission(origin, method, requestedIdentityMode)
   if (decision === 'allow') {
-    allowOrigin(origin, channel)
     const key = normalizeOrigin(origin)
+    const chosenIdentity = identityChoices.get(key) ?? requestedIdentityMode
+    identityChoices.delete(key)
+    allowOrigin(origin, channel, identity, chosenIdentity)
     if (grantChoices.has(key)) {
       setGrantExpiry(key, grantChoices.get(key) ?? null)
       grantChoices.delete(key)

@@ -108,10 +108,16 @@ pub fn handle_brc100_request(
     if matches!(endpoint, "getVersion" | "getNetwork" | "getHeight" | "getHeaderForHeight" | "health") {
         return dispatch_brc100_request(services, http_method, path, headers, body_str);
     }
-    let origin = match request_origin(headers) {
-        Some(origin) => origin,
-        None => return err_reply(403, "INVALID_ORIGIN", "A valid caller origin is required."),
+    if matches!(endpoint, "appAuthChallenge" | "appAuthVerify") {
+        return handle_app_auth_endpoint(services, endpoint, headers, body_str);
+    }
+    let resolved = match resolve_bridge_caller(services, headers) {
+        Ok(r) => r,
+        Err(reply) => return reply,
     };
+    let origin = resolved.principal_key.clone();
+    let caller_host = resolved.caller_host.clone();
+    let caller_identity = resolved.identity.clone();
     let Some(owner) = services.current_session_summary() else {
         if endpoint == "isAuthenticated" {
             return json_reply(200, json!({ "authenticated": false }));
@@ -195,7 +201,7 @@ pub fn handle_brc100_request(
             None,
         );
     }
-    if let Some(refusal_reply) = pre_dispatch_refusal(services, &owner, &origin, endpoint, &body_val) {
+    if let Some(refusal_reply) = pre_dispatch_refusal(services, &owner, &origin, &caller_host, caller_identity.as_ref(), endpoint, &body_val) {
         return refusal_reply;
     }
     // Auto-accept receive applies ONLY to persisted apps explicitly opted into
@@ -273,7 +279,14 @@ pub fn handle_brc100_request(
     }) {
         return err_reply(403, "SESSION_CHANGED", "Wallet session changed during approval.");
     }
-    let reply = dispatch_brc100_request(services, http_method, path, headers, body_str);
+    let reply = dispatch_brc100_request_with_caller(
+        services,
+        http_method,
+        path,
+        headers,
+        body_str,
+        Some(&resolved),
+    );
     if reply.status == 200 {
         if spend_guard.is_active() {
             spend_guard.commit();
@@ -342,6 +355,9 @@ fn is_wallet_payment_only_internalize(body: &Value) -> bool {
 /// `Originator` headers can reuse a browser `Origin` grant.
 pub fn canonical_origin_grant_key(raw: &str) -> String {
     let trimmed = raw.trim();
+    if crate::app_identity_auth::is_app_principal_key(trimmed) {
+        return trimmed.to_ascii_lowercase();
+    }
     let (prefix, inner) = if let Some(rest) = trimmed.strip_prefix("originator:") {
         ("originator:", rest.trim())
     } else {
@@ -381,6 +397,9 @@ pub fn canonical_origin_grant_key(raw: &str) -> String {
 /// Normalize an origin URL or bare host to a lowercase host[:port] key (1:1 with `normalizeAppHost`).
 pub fn normalize_origin_host(raw: &str) -> String {
     let trimmed = raw.trim();
+    if crate::app_identity_auth::is_app_principal_key(trimmed) {
+        return trimmed.to_ascii_lowercase();
+    }
     let inner = trimmed.strip_prefix("originator:").unwrap_or(trimmed).trim();
     if let Ok(url) = reqwest::Url::parse(inner) {
         if let Some(host) = url.host_str() {
@@ -401,8 +420,169 @@ pub fn normalize_origin_host(raw: &str) -> String {
 }
 
 fn app_display_name(origin: &str) -> String {
+    if let Some(app_key) = crate::app_identity_auth::parse_app_principal_key(origin) {
+        if let Some((name, trusted)) = crate::app_identity_auth::lookup_remembered_app_name(origin) {
+            let folded: String = name
+                .to_ascii_lowercase()
+                .replace('4', "a")
+                .replace('5', "s")
+                .chars()
+                .filter(|c| c.is_ascii_alphabetic())
+                .collect();
+            if trusted || !folded.contains("handcash") {
+                return name;
+            }
+        }
+        return format!("App {}…{}", &app_key[..8], &app_key[app_key.len() - 6..]);
+    }
     let host = normalize_origin_host(origin);
     host.strip_prefix("www.").unwrap_or(&host).to_string()
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedBridgeCaller {
+    principal_key: String,
+    caller_host: String,
+    identity: Option<crate::app_identity_auth::VerifiedAppIdentity>,
+}
+
+fn validated_browser_origin(headers: &HashMap<String, String>) -> Result<Option<String>, BridgeReply> {
+    let raw_origin = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty());
+    let Some(raw) = raw_origin else {
+        return Ok(None);
+    };
+    if raw.eq_ignore_ascii_case("null") {
+        return Err(err_reply(403, "INVALID_ORIGIN", "A valid caller origin is required."));
+    }
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return Err(err_reply(403, "INVALID_ORIGIN", "A valid caller origin is required."));
+    };
+    let Some(host) = url.host_str() else {
+        return Err(err_reply(403, "INVALID_ORIGIN", "A valid caller origin is required."));
+    };
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(err_reply(403, "INVALID_ORIGIN", "A valid caller origin is required."));
+    }
+    match url.scheme() {
+        "https" => Ok(Some(url.origin().ascii_serialization().to_ascii_lowercase())),
+        "http" if plaintext_host_allowed(host) => {
+            Ok(Some(url.origin().ascii_serialization().to_ascii_lowercase()))
+        }
+        "chrome-extension" | "moz-extension" | "safari-web-extension" => {
+            Ok(Some(format!("{}://{}", url.scheme(), host.to_ascii_lowercase())))
+        }
+        _ => Err(err_reply(403, "INVALID_ORIGIN", "A valid caller origin is required.")),
+    }
+}
+
+fn resolve_bridge_caller(
+    services: &AppServices,
+    headers: &HashMap<String, String>,
+) -> Result<ResolvedBridgeCaller, BridgeReply> {
+    let browser_origin = validated_browser_origin(headers)?;
+    let transport_origin = request_origin(headers);
+    match crate::app_identity_auth::verify_bridge_app_identity_headers(
+        Some(services),
+        headers,
+        browser_origin.as_deref(),
+    ) {
+        crate::app_identity_auth::AppIdentityResolution::Refuse { code, description, .. } => {
+            Err(err_reply(403, code, description))
+        }
+        crate::app_identity_auth::AppIdentityResolution::Verified(identity) => {
+            let caller_host = transport_origin.unwrap_or_else(|| identity.principal_key.clone());
+            Ok(ResolvedBridgeCaller {
+                principal_key: identity.principal_key.clone(),
+                caller_host,
+                identity: Some(identity),
+            })
+        }
+        crate::app_identity_auth::AppIdentityResolution::None => {
+            let Some(origin) = transport_origin else {
+                return Err(err_reply(403, "INVALID_ORIGIN", "A valid caller origin is required."));
+            };
+            Ok(ResolvedBridgeCaller {
+                principal_key: origin.clone(),
+                caller_host: origin,
+                identity: None,
+            })
+        }
+    }
+}
+
+fn handle_app_auth_endpoint(
+    services: &AppServices,
+    endpoint: &str,
+    headers: &HashMap<String, String>,
+    body_str: &str,
+) -> BridgeReply {
+    let browser_origin = match validated_browser_origin(headers) {
+        Ok(o) => o,
+        Err(reply) => return reply,
+    };
+    if endpoint == "appAuthChallenge" {
+        let (challenge, expires_at) = crate::app_identity_auth::issue_app_auth_challenge(
+            browser_origin.as_deref(),
+            crate::state::now_ms(),
+        );
+        return json_reply(
+            200,
+            json!({
+                "challenge": challenge,
+                "expiresAt": expires_at,
+                "sessionHeader": "X-HandCash-App-Session",
+            }),
+        );
+    }
+    let body: Value = if body_str.trim().is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str(body_str) {
+            Ok(v) => v,
+            Err(e) => return err_reply(400, "INVALID_JSON", &format!("Invalid JSON body: {e}")),
+        }
+    };
+    let challenge = body.get("challenge").and_then(Value::as_str).unwrap_or_default();
+    let app_key = body.get("appKey").and_then(Value::as_str).unwrap_or_default();
+    let signature = body.get("signature").and_then(Value::as_str).unwrap_or_default();
+    let cert = body.get("cert");
+    let name = body.get("name").and_then(Value::as_str);
+    match crate::app_identity_auth::verify_app_auth_handshake(
+        Some(services),
+        challenge,
+        app_key,
+        signature,
+        cert,
+        name,
+        browser_origin.as_deref(),
+        crate::state::now_ms(),
+        None,
+    ) {
+        Ok((session_token, expires_at, identity)) => {
+            let mut out = json!({
+                "sessionToken": session_token,
+                "appKey": identity.app_key,
+                "principalKey": identity.principal_key,
+                "expiresAt": expires_at,
+                "tier": identity.tier.as_str(),
+                "capabilities": identity.capabilities,
+            });
+            if let Some(n) = identity.name {
+                out.as_object_mut().unwrap().insert("name".into(), json!(n));
+            }
+            json_reply(200, out)
+        }
+        Err((code, _reason, description)) => err_reply(403, code, description),
+    }
 }
 
 fn plaintext_host_allowed(hostname: &str) -> bool {
@@ -1439,6 +1619,8 @@ fn pre_dispatch_refusal(
     services: &AppServices,
     summary: &crate::state::SessionSummary,
     origin: &str,
+    caller_host: &str,
+    caller_identity: Option<&crate::app_identity_auth::VerifiedAppIdentity>,
     endpoint: &str,
     body: &Value,
 ) -> Option<BridgeReply> {
@@ -1482,7 +1664,7 @@ fn pre_dispatch_refusal(
         }
     }
     if endpoint == "createSignature" {
-        if let Some(reason) = validate_wallet_identity_proof_request(body, origin, crate::state::now_ms()) {
+        if let Some(reason) = validate_wallet_identity_proof_request(body, caller_host, crate::state::now_ms()) {
             return Some(err_reply(400, "INVALID_IDENTITY_PROOF", &reason));
         }
     }
@@ -1720,8 +1902,10 @@ fn pre_dispatch_refusal(
         | "openKeyRecovery"
         | "beginHandCashImport"
         | "completeHandCashImport" => {
-            if !is_migration_origin(services, origin) {
-                return Some(migration_origin_denied_reply(origin));
+            let certified = caller_identity
+                .is_some_and(|id| id.has_first_party_capability("migration"));
+            if !certified && !is_migration_origin(services, caller_host) {
+                return Some(migration_origin_denied_reply(caller_host));
             }
             if endpoint == "refreshLegacyAddress" {
                 return Some(err_reply(
@@ -1732,8 +1916,10 @@ fn pre_dispatch_refusal(
             }
         }
         "claimCloudHandle" | "clearClaimedCloudHandle" => {
-            if !is_migration_origin(services, origin) {
-                return Some(migration_origin_denied_reply(origin));
+            let certified = caller_identity
+                .is_some_and(|id| id.has_first_party_capability("handle-claim"));
+            if !certified && !is_migration_origin(services, caller_host) {
+                return Some(migration_origin_denied_reply(caller_host));
             }
         }
         "createAdminIdentityProof" => {
@@ -1773,16 +1959,28 @@ pub fn revoke_session_grant(origin: &str) {
         .unwrap_or_else(|e| e.into_inner())
         .retain(|k| !k.ends_with(&suffix));
     let host = normalize_origin_host(origin);
+    crate::app_identity_auth::revoke_app_auth_sessions(Some(origin));
     revoke_pending_handcash_imports(Some(&host));
     revoke_handle_issue_grants(Some(&host));
 }
 
 pub(crate) fn dispatch_brc100_request(
     services: &AppServices,
+    http_method: &str,
+    path: &str,
+    headers: &HashMap<String, String>,
+    body_str: &str,
+) -> BridgeReply {
+    dispatch_brc100_request_with_caller(services, http_method, path, headers, body_str, None)
+}
+
+fn dispatch_brc100_request_with_caller(
+    services: &AppServices,
     _http_method: &str,
     path: &str,
     headers: &HashMap<String, String>,
     body_str: &str,
+    pre_resolved: Option<&ResolvedBridgeCaller>,
 ) -> BridgeReply {
     let endpoint = path
         .split('?')
@@ -1916,8 +2114,22 @@ pub(crate) fn dispatch_brc100_request(
     let summary = active.summary.clone();
     drop(guard);
 
-    let origin_str = request_origin(headers).unwrap_or_default();
-    if let Some(refusal_reply) = pre_dispatch_refusal(services, &summary, &origin_str, &endpoint, &body) {
+    let (origin_str, caller_host_str, caller_identity_opt) = match pre_resolved {
+        Some(r) => (r.principal_key.clone(), r.caller_host.clone(), r.identity.clone()),
+        None => {
+            let fallback = request_origin(headers).unwrap_or_default();
+            (fallback.clone(), fallback, None)
+        }
+    };
+    if let Some(refusal_reply) = pre_dispatch_refusal(
+        services,
+        &summary,
+        &origin_str,
+        &caller_host_str,
+        caller_identity_opt.as_ref(),
+        &endpoint,
+        &body,
+    ) {
         return refusal_reply;
     }
 
@@ -4758,6 +4970,20 @@ fn build_prompt_view(
     } else {
         0
     };
+    if method == "createMarketListingAdvert" && market_price_sats > 0 {
+        let fee_sats = (market_price_sats * 500) / 10_000;
+        let seller_net = market_price_sats.saturating_sub(fee_sats);
+        details.push(format!("Price: {market_price_sats} sats"));
+        details.push(format!("Market fee (5%): {fee_sats} sats · You receive: {seller_net} sats"));
+        details.push("Not covered by Pay or Auto-pay".to_string());
+    } else if method == "purchaseMarketListing" && market_price_sats > 0 {
+        let fee_sats = (market_price_sats * 500) / 10_000;
+        let seller_net = market_price_sats.saturating_sub(fee_sats);
+        details.push(format!("Total price: {market_price_sats} sats (includes 5% market fee: {fee_sats} sats · Seller receives: {seller_net} sats)"));
+    }
+    if let Some(app_key) = crate::app_identity_auth::parse_app_principal_key(origin) {
+        details.push(format!("App identity: {}…{}", &app_key[..8], &app_key[app_key.len() - 6..]));
+    }
     let display_sats = if market_price_sats > 0 { market_price_sats } else { total_sats };
     let (amount_primary, amount_secondary) = if display_sats > 0 {
         let fx = services.current_fx_rates();
@@ -5602,7 +5828,7 @@ fn import_write_refusal_reply(
 // ---------------------------------------------------------------------------
 
 /// Canonical BRC-169 home handle namespace (`src/wallet/handleDomain.ts`).
-pub const HOME_HANDLE_DOMAIN: &str = "brc-cloud.handcash.io";
+pub const HOME_HANDLE_DOMAIN: &str = "brc-cloud.bcryderman.workers.dev";
 /// BRC-169 §4.5 handle-certificate type (`src/wallet/handleCertificate.ts`).
 pub const BRC169_HANDLE_CERT_TYPE: &str = "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=";
 /// Pinned certifier public key for `HOME_HANDLE_DOMAIN`.

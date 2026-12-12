@@ -36,6 +36,7 @@ import {
   type MessageSignal,
   type MessageSignalKind,
 } from './signal'
+import { directSessionRtcConfig } from './privacySettings'
 
 export const SESSION_ACK_MS = 1_000
 export const SESSION_IDLE_MS = 10 * 60_000
@@ -60,11 +61,6 @@ export type OfferPolicy = (identityKey: string) => boolean
 export type SignalDisposition = 'handled' | 'not-mine' | 'invalid'
 /** `device` is the sending install, as its signals named it. */
 export type InboundHandler = (sender: string, body: string, device: string) => void
-
-const ICE_SERVERS: RTCIceServer[] = [
-  { urls: 'stun:stun.cloudflare.com:3478' },
-  { urls: 'stun:stun.l.google.com:19302' },
-]
 
 type Live = {
   peer: string
@@ -125,14 +121,20 @@ export function createSessionTable(tag = 'direct-session') {
     return rtc ?? (globalThis as { RTCPeerConnection?: RtcConstructor }).RTCPeerConnection
   }
 
+  function resolvedRtc() {
+    return directSessionRtcConfig(rtcConstructor())
+  }
+
   function ready(): boolean {
-    return !!wallet && !!localIdentity && !!localDevice && !!sendSignal && !!rtcConstructor()
+    const cfg = resolvedRtc()
+    return !!wallet && !!localIdentity && !!localDevice && !!sendSignal && !cfg.blocked && !!cfg.RTCPeerConnection
   }
 
   function rtcOptions(): RtcOptions & { maxMessageBytes: number } {
+    const cfg = resolvedRtc()
     return {
-      RTCPeerConnection: rtcConstructor(),
-      iceServers: ICE_SERVERS,
+      RTCPeerConnection: cfg.RTCPeerConnection,
+      iceServers: cfg.iceServers,
       gatherTimeoutMs: GATHER_MS,
       maxMessageBytes: PRE_AUTH_MAX_BYTES,
     }

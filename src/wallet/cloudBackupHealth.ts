@@ -208,25 +208,30 @@ export async function refreshCloudBackupHealth(): Promise<CloudBackupHealth> {
     }
     // Do not invent lastUploadedAt from a HEAD probe — that blocks empty-local
     // recovery pull and lies that this device already pushed.
+    const remoteActionCount =
+      head.actionCount ??
+      (head.etag && prefs.lastSyncedEtag && head.etag === prefs.lastSyncedEtag
+        ? (prefs.remoteVerifiedActionCount ?? null)
+        : null)
     appendAppLog('info', '[cloud-backup] remote BRC-39 present')
     return setHealth({
       phase: 'ok',
       label:
         localActionCount != null &&
-        head.actionCount != null &&
-        localActionCount > head.actionCount
+        remoteActionCount != null &&
+        localActionCount > remoteActionCount
           ? 'Backup catching up'
           : 'Cloud synced',
       message:
-        localActionCount != null && head.actionCount != null
-          ? head.actionCount < localActionCount
-            ? `Cloud has ${head.actionCount} of ${localActionCount} actions — upload scheduled`
+        localActionCount != null && remoteActionCount != null
+          ? remoteActionCount < localActionCount
+            ? `Cloud has ${remoteActionCount} of ${localActionCount} actions — upload scheduled`
             : `Cloud has all ${localActionCount} actions`
           : prefs.lastUploadedAt
             ? 'Remote history backup is present'
             : 'Remote history present — unlock sync will merge if this device is empty',
       localActionCount,
-      remoteActionCount: head.actionCount,
+      remoteActionCount,
     })
   } catch (err) {
     const msg = `Remote backup check failed: ${errorText(err)}`
