@@ -8,6 +8,7 @@ use crate::native_ui::{ActionRegistry, InputField, TreeAction};
 use crate::scan_login::{
     format_comparison_code, render_qr_aeon_image_attr, ScanLoginEndReason, ScanLoginPhase,
 };
+use crate::state::SessionSummary;
 use aeon_native::{ImageAttr, NodeId, TreeBuilder};
 
 #[derive(Debug, Clone)]
@@ -17,6 +18,10 @@ pub struct AuthFormState {
     pub password: String,
     pub mnemonic: String,
     pub error: Option<String>,
+    /// Newly generated recovery phrase awaiting onboarding backup confirmation (`HC-S45-05`).
+    pub pending_backup_phrase: Option<String>,
+    pub pending_backup_summary: Option<SessionSummary>,
+    pub pending_backup_copied: bool,
 }
 
 impl Default for AuthFormState {
@@ -27,6 +32,9 @@ impl Default for AuthFormState {
             password: String::new(),
             mnemonic: String::new(),
             error: None,
+            pending_backup_phrase: None,
+            pending_backup_summary: None,
+            pending_backup_copied: false,
         }
     }
 }
@@ -53,12 +61,16 @@ pub fn project_auth(
     logo: Option<ImageAttr>,
     actions: &mut ActionRegistry,
 ) {
-    let state_attr = match form.mode {
-        AuthFormMode::Entry => "entry",
-        AuthFormMode::Signin => scan_phase.state_attr(),
-        AuthFormMode::Unlock => "unlock",
-        AuthFormMode::Create => "create",
-        AuthFormMode::Phrase | AuthFormMode::Shares | AuthFormMode::Key => "restore",
+    let state_attr = if form.pending_backup_phrase.is_some() {
+        "keys-backup"
+    } else {
+        match form.mode {
+            AuthFormMode::Entry => "entry",
+            AuthFormMode::Signin => scan_phase.state_attr(),
+            AuthFormMode::Unlock => "unlock",
+            AuthFormMode::Create => "create",
+            AuthFormMode::Phrase | AuthFormMode::Shares | AuthFormMode::Key => "restore",
+        }
     };
     builder
         .div(shell_parent)
@@ -83,6 +95,51 @@ pub fn project_auth(
                                         .inline_style("padding:10px 12px;border-radius:10px;background:rgba(239,68,68,0.14);color:#fca5a5;font-size:13px;")
                                         .text(err.clone());
                                 }
+                                if let Some(ref phrase) = form.pending_backup_phrase {
+                                    b.h2(content)
+                                        .inline_style("margin:0;font-size:18px;")
+                                        .text("Save your recovery phrase");
+                                    b.p(content)
+                                        .class("settings-row-desc")
+                                        .text("Write down these words in order. Anyone with this phrase controls your funds.");
+                                    b.div(content)
+                                        .class("status-banner")
+                                        .attr("data-aeon-part", "onboard-recovery-phrase")
+                                        .inline_style("font-family:monospace;padding:12px;border-radius:10px;line-height:1.5;")
+                                        .text(phrase.clone());
+                                    b.div(content)
+                                        .class("actions")
+                                        .inline_style("display:flex;flex-direction:column;gap:8px;")
+                                        .children(|b, col| {
+                                            let copy_id = b
+                                                .button(col)
+                                                .class("btn btn-secondary")
+                                                .clickable()
+                                                .text(if form.pending_backup_copied {
+                                                    "Copied (auto-clears in 60s)"
+                                                } else {
+                                                    "Copy phrase"
+                                                })
+                                                .finish();
+                                            actions.on_click(copy_id, TreeAction::CopyOnboardPhrase);
+
+                                            let confirm_id = b
+                                                .button(col)
+                                                .class("btn btn-primary")
+                                                .clickable()
+                                                .text("I've saved it — continue")
+                                                .finish();
+                                            actions.on_click(confirm_id, TreeAction::ConfirmOnboardBackup);
+
+                                            let defer_id = b
+                                                .button(col)
+                                                .class("btn btn-ghost")
+                                                .clickable()
+                                                .text("I'll do this later")
+                                                .finish();
+                                            actions.on_click(defer_id, TreeAction::DeferOnboardBackup);
+                                        });
+                                } else {
                                 match form.mode {
                                     AuthFormMode::Entry => {
                                         b.p(content)
@@ -459,6 +516,7 @@ pub fn project_auth(
                                                 );
                                             });
                                     }
+                                }
                                 }
                             });
                     });

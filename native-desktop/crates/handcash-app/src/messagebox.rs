@@ -135,7 +135,7 @@ pub fn default_messagebox_base(services: &AppServices) -> String {
             v.get("historyBaseUrl")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                .filter(|s| handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(s))
                 .map(ToString::to_string)
         })
         .unwrap_or_else(|| PUBLIC_BRC_CLOUD_ORIGIN.to_string());
@@ -147,21 +147,21 @@ pub fn default_messagebox_base(services: &AppServices) -> String {
     }
 }
 
-/// True when `base_url` is BRC-CLOUD, which accepts `X-BRC103-*` and `HandCash-request-v1`
-/// (`X-HandCash-*`) headers (`src/wallet/messageTransport.ts:messageboxHostAllowsAuthrite`).
+/// True when `base_url` is BRC-CLOUD (`https://brc-cloud.handcash.io`), which accepts `X-BRC103-*`
+/// and `HandCash-request-v1` (`X-HandCash-*`) headers (`src/wallet/messageTransport.ts:messageboxHostAllowsAuthrite`).
 pub fn messagebox_host_allows_authrite(base_url: &str) -> bool {
     let trimmed = base_url.trim();
-    if trimmed.starts_with('/') {
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
         return true;
     }
-    let Some(rest) = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
+    let Some(url) = handcash_shell::bridge_protocol::parse_strict_https_or_loopback_url(trimmed)
     else {
         return false;
     };
-    let host = rest.split('/').next().unwrap_or("");
-    host.eq_ignore_ascii_case("brc-cloud.bcryderman.workers.dev")
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("brc-cloud.handcash.io"))
 }
 
 /// Build exact `X-BRC33-*` and `X-BRC103-*` auth headers matching `src/wallet/messageboxAuth.ts`.
@@ -171,15 +171,25 @@ pub fn build_messagebox_auth_headers(
     message_box: &str,
     timestamp_ms: i64,
 ) -> Result<Vec<(&'static str, String)>, String> {
+    if !matches!(
+        method,
+        "sendMessage" | "listMessages" | "acknowledgeMessage" | "files"
+    ) {
+        return Err(format!("Invalid BRC-33 messagebox method: {method}"));
+    }
+    let box_name = message_box.trim();
+    if box_name.is_empty() || box_name.bytes().any(|b| b.is_ascii_control()) {
+        return Err("Invalid BRC-33 messageBox name".to_string());
+    }
     let ik = root
         .public_key_hex()
         .map_err(|e| e.to_string())?
         .to_ascii_lowercase();
     let nonce_key = SecretKeyBytes::random();
     let nonce = encode_hex(&nonce_key.as_bytes()[..16]);
-    let preimage = format!("BRC-33-lite\n{method}\n{message_box}\n{timestamp_ms}");
+    let preimage = format!("BRC-33-lite\n{method}\n{box_name}\n{timestamp_ms}");
     let authrite_preimage =
-        format!("BRC-103-identity\n{method}\n{message_box}\n{timestamp_ms}\n{nonce}");
+        format!("BRC-103-identity\n{method}\n{box_name}\n{timestamp_ms}\n{nonce}");
     let sig = sign_ecdsa_compact(root, preimage.as_bytes()).map_err(|e| e.to_string())?;
     let authrite_sig =
         sign_ecdsa_compact(root, authrite_preimage.as_bytes()).map_err(|e| e.to_string())?;
@@ -254,8 +264,30 @@ pub fn seal_peer_message(
     serde_json::to_string(&env).map_err(|e| e.to_string())
 }
 
+/// Decrypt a BRC-78 ciphertext and return `(authenticated_sender_pubkey_hex, plaintext)` (`HC-S20-06`).
+///
+/// Because BRC-78 derives the symmetric decryption key from `ECDH(recipient_priv, sender_pub)`
+/// and authenticates the payload with AES-GCM, a successful decrypt cryptographically binds
+/// the plaintext to `sender_pub = ciphertext[4..37]`.
+pub fn brc78_decrypt_authenticated(
+    ciphertext: &[u8],
+    recipient: &SecretKeyBytes,
+) -> Result<(String, Vec<u8>), String> {
+    if ciphertext.len() < 4 + 33 + 33 + 32 + 48 {
+        return Err("BRC-78 ciphertext too short".into());
+    }
+    if ciphertext[0..4] != [0x42, 0x42, 0x10, 0x33] {
+        return Err("BRC-78 version mismatch".into());
+    }
+    let sender_hex = encode_hex(&ciphertext[4..37]);
+    let sender_ik = normalize_issuer_identity_key(&sender_hex)
+        .ok_or_else(|| "Invalid BRC-78 sender public key".to_string())?;
+    let plaintext = brc78_decrypt(ciphertext, recipient).map_err(|e| e.to_string())?;
+    Ok((sender_ik, plaintext))
+}
+
 /// Open a BRC-169 §7 + BRC-78 peer envelope matching `openPeerMessage` in `messageEnvelope.ts`.
-/// Returns `Some((plaintext, sealed))`; returns `None` if an envelope fails signature/recipient/decrypt verification.
+/// Returns `Some((plaintext, sealed))`; returns `None` if an envelope fails signature/recipient/sender/decrypt verification.
 pub fn open_peer_message(
     recipient: &SecretKeyBytes,
     body: &str,
@@ -294,7 +326,7 @@ pub fn open_peer_message(
             return None;
         }
     }
-    let self_ik = recipient.public_key_hex().ok()?;
+    let self_ik = recipient.public_key_hex().ok()?.to_ascii_lowercase();
     if recipient_ik != self_ik {
         return None;
     }
@@ -320,7 +352,11 @@ pub fn open_peer_message(
     let ct = base64::engine::general_purpose::STANDARD
         .decode(content_b64)
         .ok()?;
-    let pt = brc78_decrypt(&ct, recipient).ok()?;
+    let (brc78_sender, pt) = brc78_decrypt_authenticated(&ct, recipient).ok()?;
+    // HC-S20-06: Cryptographically bind the BRC-78 ciphertext sender key to the signed envelope sender.
+    if brc78_sender != sender_ik {
+        return None;
+    }
     let text = String::from_utf8(pt).ok()?;
     Some((text, true))
 }
@@ -859,46 +895,533 @@ pub fn build_own_identity_card_v2(
     build_account_identity_card_v2(services, root, &summary.chain, summary.account_index)
 }
 
+const BRC104_AUTH_VERSION: &str = "0.1";
+const BRC104_INTERIM_RECHECK_MS: i64 = 30 * 60 * 1000;
+
+#[derive(Clone, Debug)]
+pub struct Brc104PeerSession {
+    pub peer_identity_key: String,
+    pub peer_nonce: String,
+}
+
+#[derive(Clone, Debug)]
+enum MessageboxAuthMode {
+    Brc104(Brc104PeerSession),
+    Interim { checked_at_ms: i64 },
+}
+
+static MESSAGEBOX_PEER_MODES: OnceLock<Mutex<HashMap<String, MessageboxAuthMode>>> =
+    OnceLock::new();
+
+fn peer_modes() -> &'static Mutex<HashMap<String, MessageboxAuthMode>> {
+    MESSAGEBOX_PEER_MODES.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+pub fn reset_messagebox_peer_auth_for_test() {
+    if let Ok(mut g) = peer_modes().lock() {
+        g.clear();
+    }
+}
+
+fn write_brc104_varint(out: &mut Vec<u8>, value: i64) {
+    if value < 0 {
+        out.push(0xff);
+        out.extend_from_slice(&(value as u64).to_le_bytes());
+        return;
+    }
+    let v = value as u64;
+    if v < 0xfd {
+        out.push(v as u8);
+    } else if v <= 0xffff {
+        out.push(0xfd);
+        out.extend_from_slice(&(v as u16).to_le_bytes());
+    } else if v <= 0xffff_ffff {
+        out.push(0xfe);
+        out.extend_from_slice(&(v as u32).to_le_bytes());
+    } else {
+        out.push(0xff);
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn write_brc104_optional_text(out: &mut Vec<u8>, s: &str) {
+    if s.is_empty() {
+        write_brc104_varint(out, -1);
+    } else {
+        write_brc104_varint(out, s.len() as i64);
+        out.extend_from_slice(s.as_bytes());
+    }
+}
+
+pub fn serialize_brc104_request(
+    request_id: &[u8; 32],
+    method: &str,
+    pathname: &str,
+    search: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + body.len());
+    out.extend_from_slice(request_id);
+    write_brc104_varint(&mut out, method.len() as i64);
+    out.extend_from_slice(method.as_bytes());
+    write_brc104_optional_text(&mut out, pathname);
+    write_brc104_optional_text(&mut out, search);
+    let mut sorted: Vec<(String, &str)> = headers
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), *v))
+        .collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    write_brc104_varint(&mut out, sorted.len() as i64);
+    for (k, v) in sorted {
+        write_brc104_varint(&mut out, k.len() as i64);
+        out.extend_from_slice(k.as_bytes());
+        write_brc104_varint(&mut out, v.len() as i64);
+        out.extend_from_slice(v.as_bytes());
+    }
+    if body.is_empty() {
+        write_brc104_varint(&mut out, -1);
+    } else {
+        write_brc104_varint(&mut out, body.len() as i64);
+        out.extend_from_slice(body);
+    }
+    out
+}
+
+pub fn serialize_brc104_response(
+    request_id: &[u8; 32],
+    status_code: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + body.len());
+    out.extend_from_slice(request_id);
+    write_brc104_varint(&mut out, status_code as i64);
+    let mut sorted: Vec<(String, String)> = headers
+        .iter()
+        .filter_map(|(k, v)| {
+            let kl = k.to_ascii_lowercase();
+            if kl.starts_with("x-bsv-") && !kl.starts_with("x-bsv-auth") {
+                Some((kl, v.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    write_brc104_varint(&mut out, sorted.len() as i64);
+    for (k, v) in sorted {
+        write_brc104_varint(&mut out, k.len() as i64);
+        out.extend_from_slice(k.as_bytes());
+        write_brc104_varint(&mut out, v.len() as i64);
+        out.extend_from_slice(v.as_bytes());
+    }
+    if body.is_empty() {
+        write_brc104_varint(&mut out, -1);
+    } else {
+        write_brc104_varint(&mut out, body.len() as i64);
+        out.extend_from_slice(body);
+    }
+    out
+}
+
+/// Verify a BRC-103 `initialResponse` from a messagebox server (`HC-S20-01`).
+///
+/// Enforces version, `yourNonce == client_nonce`, valid compressed `identityKey`,
+/// zero requested certificates, and cryptographic BRC-103 ECDSA signature verification
+/// over `base64_decode(client_nonce) || base64_decode(server_nonce)`.
+pub fn verify_brc103_initial_response(
+    root: &SecretKeyBytes,
+    client_nonce_b64: &str,
+    init_resp: &Value,
+) -> Result<Brc104PeerSession, String> {
+    if init_resp.get("version").and_then(Value::as_str) != Some(BRC104_AUTH_VERSION) {
+        return Err("BRC-103 server response version mismatch".into());
+    }
+    if init_resp.get("messageType").and_then(Value::as_str) != Some("initialResponse") {
+        return Err("BRC-103 server response is not initialResponse".into());
+    }
+    // Refuse any server asking for identity certificates during messagebox auth.
+    if let Some(req_certs) = init_resp.get("requestedCertificates").and_then(Value::as_object) {
+        let has_certifiers = req_certs
+            .get("certifiers")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let has_types = req_certs
+            .get("types")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty());
+        if has_certifiers || has_types {
+            return Err("BRC-103 server requested certificates, which messagebox sessions never reveal".into());
+        }
+    }
+    let peer_ik = init_resp
+        .get("identityKey")
+        .and_then(Value::as_str)
+        .and_then(normalize_issuer_identity_key)
+        .ok_or_else(|| "BRC-103 server response missing valid identityKey".to_string())?;
+    let server_nonce = init_resp
+        .get("initialNonce")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "BRC-103 server response missing initialNonce".to_string())?;
+    let your_nonce = init_resp
+        .get("yourNonce")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if your_nonce != client_nonce_b64 {
+        return Err("BRC-103 server yourNonce mismatch".into());
+    }
+    let sig_hex = init_resp
+        .get("signature")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "BRC-103 server response missing signature".to_string())?;
+    let sig_der = decode_hex(sig_hex)
+        .map_err(|_| "BRC-103 server response signature is not valid hex".to_string())?;
+    let client_nonce_bytes = base64::engine::general_purpose::STANDARD
+        .decode(client_nonce_b64)
+        .map_err(|_| "Invalid client initialNonce base64".to_string())?;
+    let server_nonce_bytes = base64::engine::general_purpose::STANDARD
+        .decode(server_nonce)
+        .map_err(|_| "Invalid server initialNonce base64".to_string())?;
+    let mut preimage = Vec::with_capacity(client_nonce_bytes.len() + server_nonce_bytes.len());
+    preimage.extend_from_slice(&client_nonce_bytes);
+    preimage.extend_from_slice(&server_nonce_bytes);
+    let deriver = KeyDeriver::new(root.clone());
+    let key_id = format!("{client_nonce_b64} {server_nonce}");
+    let sig_ok = deriver
+        .verify_signature(
+            (2, "auth message signature"),
+            &key_id,
+            Counterparty::PublicKeyHex(peer_ik.clone()),
+            false,
+            Some(&preimage),
+            None,
+            &sig_der,
+        )
+        .unwrap_or(false);
+    if !sig_ok {
+        return Err("BRC-103 server handshake signature verification failed".into());
+    }
+    Ok(Brc104PeerSession {
+        peer_identity_key: peer_ik,
+        peer_nonce: server_nonce.to_string(),
+    })
+}
+
+/// Verify a BRC-104 authenticated HTTP response against `session`, `request_nonce`, and `request_id` (`HC-S20-01`).
+pub fn verify_brc104_response_headers(
+    root: &SecretKeyBytes,
+    session: &Brc104PeerSession,
+    request_nonce: &str,
+    request_id: &[u8; 32],
+    status_code: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<(), String> {
+    let find_hdr = |name: &str| -> Option<&str> {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
+    };
+    let resp_ik = find_hdr("x-bsv-auth-identity-key")
+        .and_then(normalize_issuer_identity_key)
+        .ok_or_else(|| "BRC-104 response missing valid x-bsv-auth-identity-key".to_string())?;
+    if resp_ik != session.peer_identity_key {
+        return Err("BRC-104 response identity key does not match authenticated server".into());
+    }
+    let resp_your_nonce = find_hdr("x-bsv-auth-your-nonce").unwrap_or_default();
+    if resp_your_nonce != request_nonce {
+        return Err("BRC-104 response your-nonce mismatch".into());
+    }
+    let expected_req_id = base64::engine::general_purpose::STANDARD.encode(request_id);
+    let resp_req_id = find_hdr("x-bsv-auth-request-id").unwrap_or_default();
+    if resp_req_id != expected_req_id {
+        return Err("BRC-104 response request-id mismatch".into());
+    }
+    let resp_nonce = find_hdr("x-bsv-auth-nonce")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "BRC-104 response missing x-bsv-auth-nonce".to_string())?;
+    let sig_hex = find_hdr("x-bsv-auth-signature")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "BRC-104 response missing x-bsv-auth-signature".to_string())?;
+    let sig_der = decode_hex(sig_hex)
+        .map_err(|_| "BRC-104 response signature is not valid hex".to_string())?;
+    let payload = serialize_brc104_response(request_id, status_code, headers, body);
+    let deriver = KeyDeriver::new(root.clone());
+    let key_id = format!("{request_nonce} {resp_nonce}");
+    let sig_ok = deriver
+        .verify_signature(
+            (2, "auth message signature"),
+            &key_id,
+            Counterparty::PublicKeyHex(session.peer_identity_key.clone()),
+            false,
+            Some(&payload),
+            None,
+            &sig_der,
+        )
+        .unwrap_or(false);
+    if !sig_ok {
+        return Err("BRC-104 response signature verification failed".into());
+    }
+    Ok(())
+}
+
+async fn resolve_messagebox_auth_mode(
+    client: &reqwest::Client,
+    origin: &str,
+    root: &SecretKeyBytes,
+) -> Result<MessageboxAuthMode, String> {
+    if messagebox_host_allows_authrite(origin) {
+        return Ok(MessageboxAuthMode::Interim {
+            checked_at_ms: now_ms(),
+        });
+    }
+    let own_ik = root
+        .public_key_hex()
+        .map_err(|e| e.to_string())?
+        .to_ascii_lowercase();
+    let cache_key = format!("{origin}|{own_ik}");
+    if let Ok(g) = peer_modes().lock() {
+        if let Some(mode) = g.get(&cache_key) {
+            match mode {
+                MessageboxAuthMode::Brc104(_) => return Ok(mode.clone()),
+                MessageboxAuthMode::Interim { checked_at_ms }
+                    if now_ms().saturating_sub(*checked_at_ms) < BRC104_INTERIM_RECHECK_MS =>
+                {
+                    return Ok(mode.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let nonce_key = SecretKeyBytes::random();
+    let client_nonce = base64::engine::general_purpose::STANDARD.encode(nonce_key.as_bytes());
+    let auth_url = format!("{}/.well-known/auth", origin.trim_end_matches('/'));
+    let init_req = json!({
+        "version": BRC104_AUTH_VERSION,
+        "messageType": "initialRequest",
+        "identityKey": own_ik,
+        "initialNonce": client_nonce,
+        "requestedCertificates": { "certifiers": [], "types": {} },
+    });
+    let resp = match client
+        .post(&auth_url)
+        .header("content-type", "application/json")
+        .header("accept", "application/json")
+        .json(&init_req)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => {
+            let mode = MessageboxAuthMode::Interim {
+                checked_at_ms: now_ms(),
+            };
+            if let Ok(mut g) = peer_modes().lock() {
+                if !matches!(g.get(&cache_key), Some(MessageboxAuthMode::Brc104(_))) {
+                    g.insert(cache_key, mode.clone());
+                }
+            }
+            return Ok(mode);
+        }
+    };
+    let has_auth_hdr = resp
+        .headers()
+        .keys()
+        .any(|k| k.as_str().to_ascii_lowercase().starts_with("x-bsv-auth"));
+    let status_ok = resp.status().is_success();
+    let parsed_json = resp.json::<Value>().await.ok();
+    let claims_brc104 = has_auth_hdr
+        || parsed_json
+            .as_ref()
+            .and_then(|v| v.get("messageType").and_then(Value::as_str))
+            == Some("initialResponse");
+    if !claims_brc104 {
+        let mode = MessageboxAuthMode::Interim {
+            checked_at_ms: now_ms(),
+        };
+        if let Ok(mut g) = peer_modes().lock() {
+            if !matches!(g.get(&cache_key), Some(MessageboxAuthMode::Brc104(_))) {
+                g.insert(cache_key, mode.clone());
+            }
+        }
+        return Ok(mode);
+    }
+    if !status_ok {
+        return Err("BRC-104 handshake returned error status".into());
+    }
+    let Some(init_resp) = parsed_json else {
+        return Err("BRC-104 handshake returned non-JSON body".into());
+    };
+    // Fail closed: a box that claims BRC-104 and fails verification is refused, never downgraded.
+    let session = verify_brc103_initial_response(root, &client_nonce, &init_resp)?;
+    let mode = MessageboxAuthMode::Brc104(session);
+    if let Ok(mut g) = peer_modes().lock() {
+        g.insert(cache_key, mode.clone());
+    }
+    Ok(mode)
+}
+
+/// Send an authenticated BRC-33 POST request using BRC-103/104 when supported (failing closed
+/// on spoofed server responses) or interim `X-BRC33-*` proof for non-BRC-104 boxes.
+pub(crate) async fn post_messagebox_authenticated(
+    client: &reqwest::Client,
+    base_url: &str,
+    method: &str,
+    message_box: &str,
+    root: &SecretKeyBytes,
+    body_bytes: Vec<u8>,
+) -> Result<(u16, Vec<u8>), String> {
+    let parsed_base = handcash_shell::bridge_protocol::parse_strict_https_or_loopback_url(base_url)
+        .ok_or_else(|| "Rejected insecure or malformed messagebox base URL".to_string())?;
+    let origin = parsed_base.origin().ascii_serialization();
+    let url = format!("{}/{method}", base_url.trim_end_matches('/'));
+    let parsed_url = handcash_shell::bridge_protocol::parse_strict_https_or_loopback_url(&url)
+        .ok_or_else(|| "Rejected insecure or malformed messagebox endpoint URL".to_string())?;
+
+    match resolve_messagebox_auth_mode(client, &origin, root).await? {
+        MessageboxAuthMode::Brc104(session) => {
+            let own_ik = root
+                .public_key_hex()
+                .map_err(|e| e.to_string())?
+                .to_ascii_lowercase();
+            let req_id_key = SecretKeyBytes::random();
+            let mut request_id = [0u8; 32];
+            request_id.copy_from_slice(req_id_key.as_bytes());
+            let req_nonce_key = SecretKeyBytes::random();
+            let request_nonce =
+                base64::engine::general_purpose::STANDARD.encode(req_nonce_key.as_bytes());
+            let request_id_b64 = base64::engine::general_purpose::STANDARD.encode(request_id);
+            let pathname = parsed_url.path();
+            let search = parsed_url
+                .query()
+                .map(|q| format!("?{q}"))
+                .unwrap_or_default();
+            let payload = serialize_brc104_request(
+                &request_id,
+                "POST",
+                pathname,
+                &search,
+                &[("content-type", "application/json")],
+                &body_bytes,
+            );
+            let deriver = KeyDeriver::new(root.clone());
+            let sig_der = deriver
+                .create_signature(
+                    (2, "auth message signature"),
+                    &format!("{request_nonce} {}", session.peer_nonce),
+                    Counterparty::PublicKeyHex(session.peer_identity_key.clone()),
+                    Some(&payload),
+                    None,
+                )
+                .map_err(|e| format!("BRC-104 request signing failed: {e}"))?;
+            let resp = client
+                .post(&url)
+                .header("content-type", "application/json")
+                .header("x-bsv-auth-version", BRC104_AUTH_VERSION)
+                .header("x-bsv-auth-identity-key", &own_ik)
+                .header("x-bsv-auth-nonce", &request_nonce)
+                .header("x-bsv-auth-your-nonce", &session.peer_nonce)
+                .header("x-bsv-auth-signature", encode_hex(&sig_der))
+                .header("x-bsv-auth-request-id", &request_id_b64)
+                .body(body_bytes)
+                .send()
+                .await
+                .map_err(|e| format!("BRC-104 request failed: {e}"))?;
+            let status = resp.status().as_u16();
+            let resp_headers: Vec<(String, String)> = resp
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+                .collect();
+            let resp_body = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("BRC-104 response body failed: {e}"))?
+                .to_vec();
+            verify_brc104_response_headers(
+                root,
+                &session,
+                &request_nonce,
+                &request_id,
+                status,
+                &resp_headers,
+                &resp_body,
+            )?;
+            Ok((status, resp_body))
+        }
+        MessageboxAuthMode::Interim { .. } => {
+            let ts = now_ms();
+            let headers = build_messagebox_auth_headers(root, method, message_box, ts)?;
+            let allow_authrite = messagebox_host_allows_authrite(base_url);
+            let mut req = client
+                .post(&url)
+                .header("content-type", "application/json")
+                .header("accept", "application/json");
+            for (k, v) in headers {
+                if k.starts_with("X-BRC103-") && !allow_authrite {
+                    continue;
+                }
+                req = req.header(k, v);
+            }
+            if allow_authrite {
+                let id_headers = crate::native_services::signed_identity_request_headers(
+                    root,
+                    "messagebox",
+                    "POST",
+                    &url,
+                    "application/json",
+                    &body_bytes,
+                    ts,
+                    "",
+                    "",
+                    "",
+                )?;
+                for (k, v) in id_headers {
+                    req = req.header(k, v);
+                }
+            }
+            let resp = req
+                .body(body_bytes)
+                .send()
+                .await
+                .map_err(|e| format!("Messagebox request failed: {e}"))?;
+            let status = resp.status().as_u16();
+            let resp_body = resp.bytes().await.unwrap_or_default().to_vec();
+            Ok((status, resp_body))
+        }
+    }
+}
+
 pub(crate) async fn list_messages(
     client: &reqwest::Client,
     base_url: &str,
     root: &SecretKeyBytes,
     message_box: &str,
 ) -> Option<Vec<Value>> {
-    let ts = now_ms();
-    let url = format!("{}/listMessages", base_url.trim_end_matches('/'));
     let body_bytes = serde_json::to_vec(&json!({ "messageBox": message_box })).ok()?;
-    let headers = build_messagebox_auth_headers(root, "listMessages", message_box, ts).ok()?;
-    let mut req = client
-        .post(&url)
-        .header("content-type", "application/json")
-        .header("accept", "application/json");
-    for (k, v) in headers {
-        req = req.header(k, v);
-    }
-    if messagebox_host_allows_authrite(base_url) {
-        let id_headers = crate::native_services::signed_identity_request_headers(
-            root,
-            "messagebox",
-            "POST",
-            &url,
-            "application/json",
-            &body_bytes,
-            ts,
-            "",
-            "",
-            "",
-        )
-        .ok()?;
-        for (k, v) in id_headers {
-            req = req.header(k, v);
-        }
-    }
-    let resp = req.body(body_bytes).send().await.ok()?;
-    if !resp.status().is_success() {
+    let (status, resp_body) = post_messagebox_authenticated(
+        client,
+        base_url,
+        "listMessages",
+        message_box,
+        root,
+        body_bytes,
+    )
+    .await
+    .ok()?;
+    if !(200..300).contains(&status) {
         return None;
     }
-    let val = resp.json::<Value>().await.ok()?;
+    let val = serde_json::from_slice::<Value>(&resp_body).ok()?;
     val.get("messages").and_then(Value::as_array).cloned()
 }
 
@@ -910,8 +1433,6 @@ pub(crate) async fn send_message_status(
     message_box: &str,
     body: &str,
 ) -> Option<u16> {
-    let ts = now_ms();
-    let url = format!("{}/sendMessage", base_url.trim_end_matches('/'));
     let body_bytes = serde_json::to_vec(&json!({
         "message": {
             "recipient": recipient.trim().to_ascii_lowercase(),
@@ -920,34 +1441,17 @@ pub(crate) async fn send_message_status(
         }
     }))
     .ok()?;
-    let headers = build_messagebox_auth_headers(root, "sendMessage", message_box, ts).ok()?;
-    let mut req = client
-        .post(&url)
-        .header("content-type", "application/json")
-        .header("accept", "application/json");
-    for (k, v) in headers {
-        req = req.header(k, v);
-    }
-    if messagebox_host_allows_authrite(base_url) {
-        let id_headers = crate::native_services::signed_identity_request_headers(
-            root,
-            "messagebox",
-            "POST",
-            &url,
-            "application/json",
-            &body_bytes,
-            ts,
-            "",
-            "",
-            "",
-        )
-        .ok()?;
-        for (k, v) in id_headers {
-            req = req.header(k, v);
-        }
-    }
-    let resp = req.body(body_bytes).send().await.ok()?;
-    Some(resp.status().as_u16())
+    let (status, _) = post_messagebox_authenticated(
+        client,
+        base_url,
+        "sendMessage",
+        message_box,
+        root,
+        body_bytes,
+    )
+    .await
+    .ok()?;
+    Some(status)
 }
 
 pub(crate) async fn send_message(
@@ -973,44 +1477,21 @@ pub(crate) async fn acknowledge_messages(
     if message_ids.is_empty() {
         return;
     }
-    let ts = now_ms();
-    let url = format!("{}/acknowledgeMessage", base_url.trim_end_matches('/'));
     let Ok(body_bytes) = serde_json::to_vec(&json!({
         "messageBox": message_box,
         "messageIds": message_ids,
     })) else {
         return;
     };
-    let Ok(headers) = build_messagebox_auth_headers(root, "acknowledgeMessage", message_box, ts)
-    else {
-        return;
-    };
-    let mut req = client
-        .post(&url)
-        .header("content-type", "application/json")
-        .header("accept", "application/json");
-    for (k, v) in headers {
-        req = req.header(k, v);
-    }
-    if messagebox_host_allows_authrite(base_url) {
-        if let Ok(id_headers) = crate::native_services::signed_identity_request_headers(
-            root,
-            "messagebox",
-            "POST",
-            &url,
-            "application/json",
-            &body_bytes,
-            ts,
-            "",
-            "",
-            "",
-        ) {
-            for (k, v) in id_headers {
-                req = req.header(k, v);
-            }
-        }
-    }
-    let _ = req.body(body_bytes).send().await;
+    let _ = post_messagebox_authenticated(
+        client,
+        base_url,
+        "acknowledgeMessage",
+        message_box,
+        root,
+        body_bytes,
+    )
+    .await;
 }
 
 pub(crate) fn listed_sender(msg: &Value) -> Option<String> {
@@ -1518,7 +1999,10 @@ pub fn mark_brc29_payment_notice_status(
 }
 
 pub(crate) fn normalize_peer_messagebox_base(peer_url: Option<&str>, fallback: &str) -> String {
-    let Some(raw) = peer_url.map(str::trim).filter(|s| s.starts_with("https://") || s.starts_with("http://")) else {
+    let Some(raw) = peer_url
+        .map(str::trim)
+        .filter(|s| handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(s))
+    else {
         return fallback.to_string();
     };
     let trimmed = raw.trim_end_matches('/');
@@ -2259,6 +2743,9 @@ pub struct StoredPeerItemOutput {
     pub derivation_suffix: String,
     #[serde(default)]
     pub collection_id: Option<String>,
+    /// Optional verified BRC-150 v2 provenance remittance (`HC-S30-03`). Omitted when unproven or oversized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2433,13 +2920,22 @@ pub fn build_brc29_item_wire_body(
         .items
         .iter()
         .map(|it| {
-            json!({
+            let mut obj = json!({
                 "vout": it.vout,
                 "derivationPrefix": it.derivation_prefix,
                 "derivationSuffix": it.derivation_suffix,
-            })
+            });
+            if let Some(ref prov) = it.provenance {
+                obj["provenance"] = prov.clone();
+            }
+            obj
         })
         .collect();
+    if notice.items.len() == 1 {
+        if let Some(ref prov) = notice.items[0].provenance {
+            meta.insert("provenance".into(), prov.clone());
+        }
+    }
     meta.insert(
         "asset".into(),
         json!({
@@ -2974,8 +3470,8 @@ mod tests {
                 handcash_primitives::keys::MnemonicScheme::Brc157,
             )
             .unwrap();
-        // Device B switches to Account 1 while Device A holds Account 0 with a saved profile + avatar.
-        let _sum_b1 = svc_b.switch_vault_account(1).unwrap();
+        // Device B creates and switches to Account 1 while Device A holds Account 0 with a saved profile + avatar.
+        let (_row_b1, _sum_b1) = svc_b.create_vault_account().unwrap();
         let png_b64 = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\navatar");
         let img_url = format!("data:image/png;base64,{png_b64}");
         svc_a
@@ -3114,13 +3610,31 @@ mod tests {
         assert_eq!(cp.as_deref(), Some(sum_b.identity_key.as_str()));
         let remit = remit_opt.expect("peer send must return BRC-29 remittance");
 
-        // Build a synthetic tx where the recipient's output was shuffled to vout 1.
+        // Build a synthetic SPV-valid tx anchored on genesis where the recipient's output was shuffled to vout 1.
+        let genesis_hex = concat!(
+            "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d",
+            "04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73",
+            "ffffffff0100f2052a0100000043",
+            "4104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000"
+        );
+        let genesis_raw = decode_hex(genesis_hex).unwrap();
+        let genesis_tx = Transaction::from_bytes(&genesis_raw).unwrap();
+        let genesis_txid = genesis_tx.txid_hex().unwrap();
+        let genesis_bump = handcash_bitcoin::bump::Bump {
+            block_height: 0,
+            path: vec![vec![handcash_bitcoin::bump::BumpLeaf {
+                offset: 0,
+                hash: Some(genesis_tx.txid_internal_bytes().unwrap()),
+                txid: true,
+                duplicate: false,
+            }]],
+        };
         let dummy_pk = decode_hex(&deriver_a.root_key().public_key_hex().unwrap()).unwrap();
         let dummy_change_script = p2pkh_locking_script_from_pubkey(&dummy_pk);
         let tx = Transaction {
             version: 1,
             inputs: vec![TxInput {
-                prev_txid: "22".repeat(32),
+                prev_txid: genesis_txid,
                 prev_vout: 0,
                 unlocking_script: vec![0x51],
                 sequence: 0xffff_ffff,
@@ -3133,7 +3647,10 @@ mod tests {
         };
         let raw = tx.to_bytes().unwrap();
         let mut beef = Beef::default();
+        beef.merge_raw_tx(&genesis_raw).unwrap();
+        beef.bumps.push(genesis_bump);
         let txid = beef.merge_raw_tx(&raw).unwrap();
+        beef.link_matching_bumps();
         let atomic = beef.to_atomic_bytes(&txid).unwrap();
 
         let notice = StoredPeerBrc29Notice {
@@ -3240,14 +3757,32 @@ mod tests {
             .unwrap();
         let dest_script = handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey(&dest_pk);
 
-        // Build a synthetic valid 1-sat item transfer tx + parent tx in AtomicBEEF.
+        // Build a synthetic SPV-valid 1-sat item transfer tx + parent tx anchored on genesis in AtomicBEEF.
+        let genesis_hex = concat!(
+            "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d",
+            "04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73",
+            "ffffffff0100f2052a0100000043",
+            "4104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000"
+        );
+        let genesis_raw = handcash_primitives::encoding::decode_hex(genesis_hex).unwrap();
+        let genesis_tx = handcash_bitcoin::tx::Transaction::from_bytes(&genesis_raw).unwrap();
+        let genesis_txid = genesis_tx.txid_hex().unwrap();
+        let genesis_bump = handcash_bitcoin::bump::Bump {
+            block_height: 0,
+            path: vec![vec![handcash_bitcoin::bump::BumpLeaf {
+                offset: 0,
+                hash: Some(genesis_tx.txid_internal_bytes().unwrap()),
+                txid: true,
+                duplicate: false,
+            }]],
+        };
         let parent_sk = deriver_a.root_key();
         let parent_pk = parent_sk.public_key_compressed().unwrap();
         let parent_script = handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey(&parent_pk);
         let parent_tx = handcash_bitcoin::tx::Transaction {
             version: 1,
             inputs: vec![handcash_bitcoin::tx::TxInput {
-                prev_txid: "11".repeat(32),
+                prev_txid: genesis_txid,
                 prev_vout: 0,
                 unlocking_script: vec![0x51],
                 sequence: 0xffff_ffff,
@@ -3285,8 +3820,11 @@ mod tests {
         .unwrap();
         let xfer_raw = xfer_tx.to_bytes().unwrap();
         let mut beef = handcash_bitcoin::beef::Beef::default();
+        beef.merge_raw_tx(&genesis_raw).unwrap();
+        beef.bumps.push(genesis_bump);
         beef.merge_raw_tx(&parent_raw).unwrap();
         let txid = beef.merge_raw_tx(&xfer_raw).unwrap();
+        beef.link_matching_bumps();
         let atomic = beef.to_atomic_bytes(&txid).unwrap();
 
         let origin = format!("{parent_txid}.0");
@@ -3301,6 +3839,7 @@ mod tests {
                 derivation_prefix: prefix.into(),
                 derivation_suffix: suffix.into(),
                 collection_id: None,
+                provenance: None,
             }],
             status: "pending".into(),
             created_at_ms: now_ms(),
@@ -3360,5 +3899,136 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(again, 0);
+    }
+
+    #[test]
+    fn messagebox_url_validation_and_authrite_host_check_enforce_strict_rules() {
+        assert!(messagebox_host_allows_authrite("https://brc-cloud.handcash.io/v1/messagebox"));
+        assert!(messagebox_host_allows_authrite("/v1/messagebox"));
+        assert!(!messagebox_host_allows_authrite("https://brc-cloud.bcryderman.workers.dev/v1/messagebox"));
+        assert!(!messagebox_host_allows_authrite("http://brc-cloud.handcash.io/v1/messagebox"));
+        assert!(!messagebox_host_allows_authrite("https://user@brc-cloud.handcash.io/v1/messagebox"));
+        assert!(!messagebox_host_allows_authrite("//evil.example/v1/messagebox"));
+
+        let fb = "https://brc-cloud.handcash.io/v1/messagebox";
+        assert_eq!(
+            normalize_peer_messagebox_base(Some("https://peer.example"), fb),
+            "https://peer.example/v1/messagebox"
+        );
+        assert_eq!(
+            normalize_peer_messagebox_base(Some("http://127.0.0.1:4444"), fb),
+            "http://127.0.0.1:4444/v1/messagebox"
+        );
+        for bad in [
+            "http://evil.example",
+            "http://127.0.0.1.evil.tld",
+            "http://localhost@evil.example",
+            "https://user:pass@peer.example",
+            "javascript:alert(1)",
+        ] {
+            assert_eq!(normalize_peer_messagebox_base(Some(bad), fb), fb, "must fall back for {bad}");
+        }
+    }
+
+    #[test]
+    fn brc33_auth_headers_reject_invalid_methods_and_open_peer_message_binds_brc78_sender() {
+        let alice = SecretKeyBytes::random();
+        let bob = SecretKeyBytes::random();
+        let eve = SecretKeyBytes::random();
+        assert!(build_messagebox_auth_headers(&alice, "POST", "inbox", 1000).is_err());
+        assert!(build_messagebox_auth_headers(&alice, "sendMessage", "", 1000).is_err());
+        assert!(build_messagebox_auth_headers(&alice, "sendMessage", "inbox", 1000).is_ok());
+
+        let alice_ik = alice.public_key_hex().unwrap().to_ascii_lowercase();
+        let bob_ik = bob.public_key_hex().unwrap().to_ascii_lowercase();
+        let sealed = seal_peer_message(&alice, &bob_ik, "hello bob", "2026-01-01T00:00:00.000Z").unwrap();
+        assert_eq!(
+            open_peer_message(&bob, &sealed, Some(&alice_ik)),
+            Some(("hello bob".to_string(), true))
+        );
+
+        // Splice Eve's BRC-78 ciphertext into Alice's signed metadata envelope -> MUST be rejected.
+        let mut spliced: Value = serde_json::from_str(&sealed).unwrap();
+        let eve_ct = brc78_encrypt(b"spoofed from eve", &eve, &bob_ik).unwrap();
+        spliced["content"] = Value::String(base64::engine::general_purpose::STANDARD.encode(&eve_ct));
+        let spliced_str = spliced.to_string();
+        assert!(open_peer_message(&bob, &spliced_str, Some(&alice_ik)).is_none());
+        assert!(open_peer_message(&bob, &spliced_str, None).is_none());
+    }
+
+    #[test]
+    fn brc103_initial_response_and_brc104_response_verify_and_reject_forgeries() {
+        let client_sk = SecretKeyBytes::random();
+        let server_sk = SecretKeyBytes::random();
+        let client_ik = client_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let server_ik = server_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let server_deriver = KeyDeriver::new(server_sk);
+
+        let client_nonce_raw = [0x11u8; 32];
+        let server_nonce_raw = [0x22u8; 32];
+        let client_nonce = base64::engine::general_purpose::STANDARD.encode(client_nonce_raw);
+        let server_nonce = base64::engine::general_purpose::STANDARD.encode(server_nonce_raw);
+        let mut preimage = Vec::with_capacity(64);
+        preimage.extend_from_slice(&client_nonce_raw);
+        preimage.extend_from_slice(&server_nonce_raw);
+        let sig = server_deriver
+            .create_signature(
+                (2, "auth message signature"),
+                &format!("{client_nonce} {server_nonce}"),
+                Counterparty::PublicKeyHex(client_ik.clone()),
+                Some(&preimage),
+                None,
+            )
+            .unwrap();
+        let valid_resp = json!({
+            "version": "0.1",
+            "messageType": "initialResponse",
+            "identityKey": server_ik,
+            "initialNonce": server_nonce,
+            "yourNonce": client_nonce,
+            "signature": encode_hex(&sig),
+        });
+        let session = verify_brc103_initial_response(&client_sk, &client_nonce, &valid_resp).unwrap();
+        assert_eq!(session.peer_identity_key, server_ik);
+
+        // Tampered signature must fail closed.
+        let mut bad_sig = valid_resp.clone();
+        bad_sig["signature"] = json!("3044022000");
+        assert!(verify_brc103_initial_response(&client_sk, &client_nonce, &bad_sig).is_err());
+
+        // Wrong yourNonce must fail closed.
+        let mut bad_nonce = valid_resp.clone();
+        bad_nonce["yourNonce"] = json!("AAAA");
+        assert!(verify_brc103_initial_response(&client_sk, &client_nonce, &bad_nonce).is_err());
+
+        // Server requesting certificates must be refused.
+        let mut cert_req = valid_resp.clone();
+        cert_req["requestedCertificates"] = json!({ "certifiers": [server_ik], "types": {} });
+        assert!(verify_brc103_initial_response(&client_sk, &client_nonce, &cert_req).is_err());
+
+        // BRC-104 response signature verification.
+        let req_id = [0x33u8; 32];
+        let req_nonce = base64::engine::general_purpose::STANDARD.encode([0x44u8; 32]);
+        let resp_nonce = base64::engine::general_purpose::STANDARD.encode([0x55u8; 32]);
+        let resp_body = br#"{"messages":[]}"#;
+        let payload = serialize_brc104_response(&req_id, 200, &[], resp_body);
+        let resp_sig = server_deriver
+            .create_signature(
+                (2, "auth message signature"),
+                &format!("{req_nonce} {resp_nonce}"),
+                Counterparty::PublicKeyHex(client_ik),
+                Some(&payload),
+                None,
+            )
+            .unwrap();
+        let headers = vec![
+            ("x-bsv-auth-identity-key".into(), session.peer_identity_key.clone()),
+            ("x-bsv-auth-your-nonce".into(), req_nonce.clone()),
+            ("x-bsv-auth-nonce".into(), resp_nonce),
+            ("x-bsv-auth-request-id".into(), base64::engine::general_purpose::STANDARD.encode(req_id)),
+            ("x-bsv-auth-signature".into(), encode_hex(&resp_sig)),
+        ];
+        assert!(verify_brc104_response_headers(&client_sk, &session, &req_nonce, &req_id, 200, &headers, resp_body).is_ok());
+        assert!(verify_brc104_response_headers(&client_sk, &session, &req_nonce, &req_id, 200, &headers, b"{\"messages\":[1]}").is_err());
     }
 }

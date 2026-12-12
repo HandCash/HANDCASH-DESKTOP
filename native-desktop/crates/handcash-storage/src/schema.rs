@@ -6,11 +6,13 @@ use rusqlite::Connection;
 pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 
 /// Apply high-concurrency WAL pragmas for a writer connection.
+/// Uses `synchronous = FULL` (HC-S06-01) so point-of-no-return spend commits
+/// survive sudden power loss or OS crash without rolling back committed WAL frames.
 pub fn configure_writer(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "
         PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
+        PRAGMA synchronous = FULL;
         PRAGMA foreign_keys = ON;
         PRAGMA busy_timeout = 5000;
         PRAGMA temp_store = MEMORY;

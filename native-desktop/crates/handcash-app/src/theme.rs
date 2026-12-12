@@ -927,13 +927,16 @@ html, body {{
 [data-aeon-scope="text-overflow"] {{
   display: inline-flex;
   align-items: center;
+  width: 100%;
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
   vertical-align: bottom;
 }}
 [data-aeon-scope="text-overflow"] > [data-aeon-part="viewport"] {{
-  display: block;
+  display: flex;
+  align-items: center;
+  flex: 1 1 0;
   min-width: 0;
   width: 100%;
   max-width: 100%;
@@ -981,7 +984,9 @@ html, body {{
   overflow: hidden;
 }}
 .status-pill [data-aeon-scope="text-overflow"] > [data-aeon-part="viewport"] {{
-  display: block;
+  display: flex;
+  align-items: center;
+  flex: 1 1 0;
   min-width: 0;
   width: 100%;
   max-width: 100%;
@@ -1088,6 +1093,12 @@ textarea,
   height: 72px;
   grid-template-columns: 72px 1fr;
   box-sizing: border-box;
+}}
+[data-aeon-scope="app-launcher"] [data-aeon-part="label"] {{
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
 }}
 /* Docked WalletActionBar slots inside the unified pill */
 .wallet-action-bar.wallet-action-bar--nav {{
@@ -1791,6 +1802,7 @@ textarea,
   overflow-x: hidden;
 }}
 .history-list > li {{
+  flex: 0 0 auto;
   width: 100%;
   min-width: 0;
   max-width: 100%;
@@ -1901,6 +1913,53 @@ textarea,
   flex: 1 1 0;
   min-height: 0;
   width: 100%;
+}}
+.history-row {{
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: var(--hc-space-3);
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}}
+.history-row > .history-icon-wrap {{
+  flex: 0 0 36px;
+  flex-shrink: 0;
+}}
+.history-row > .history-body {{
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  gap: 2px;
+}}
+.history-row .history-progress-block {{
+  width: 100%;
+  min-width: 0;
+}}
+.history-row > .history-amount-block {{
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  flex-shrink: 0;
+  gap: 2px;
+}}
+.history-row .history-title,
+.history-row .history-body > .history-when {{
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}}
+.history-row .history-amount,
+.history-row .history-amount-block > .history-when {{
+  white-space: nowrap;
 }}
 .dashboard-side > .history-panel .history-row {{
   display: flex;
@@ -3235,6 +3294,7 @@ a.history-row-link:focus-visible,
   pointer-events: none;
 }}
 .history-app-badge [data-aeon-part="avatar"] {{
+  position: relative;
   width: 12px;
   height: 12px;
   display: flex;

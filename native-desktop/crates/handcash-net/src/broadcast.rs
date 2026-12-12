@@ -559,16 +559,15 @@ pub fn classify_arcade_post(code: u16, body: &str) -> BroadcastVerdict {
     let conflict_outpoints = extract_conflict_outpoints(&json, detail, extra);
 
     if (200..300).contains(&code) {
-        if matches!(
-            tx_status.as_str(),
-            "DOUBLE_SPEND_ATTEMPTED" | "SEEN_IN_ORPHAN_MEMPOOL"
-        ) {
-            return BroadcastVerdict::ProvenRejected {
-                provider: "arcade".into(),
-                status_code: code,
-                reason,
-                conflict_txid,
-                conflict_outpoints,
+        // HC-S05-03: HTTP 2xx envelopes carrying explicit Arcade failure or stale-block
+        // statuses must NEVER classify as Accepted.
+        if matches!(tx_status.as_str(), "PENDING_RETRY" | "MINED_IN_STALE_BLOCK") {
+            return BroadcastVerdict::Retryable {
+                reason: if reason.is_empty() {
+                    format!("arcade HTTP {code} {tx_status}")
+                } else {
+                    reason
+                },
             };
         }
         if tx_status == "REJECTED"
@@ -582,6 +581,40 @@ pub fn classify_arcade_post(code: u16, body: &str) -> BroadcastVerdict {
                 } else {
                     reason
                 },
+            };
+        }
+        if matches!(
+            tx_status.as_str(),
+            "DOUBLE_SPEND_ATTEMPTED"
+                | "SEEN_IN_ORPHAN_MEMPOOL"
+                | "REJECTED"
+                | "INVALID"
+                | "MALFORMED"
+        ) {
+            return BroadcastVerdict::ProvenRejected {
+                provider: "arcade".into(),
+                status_code: body_status.unwrap_or(code),
+                reason,
+                conflict_txid,
+                conflict_outpoints,
+            };
+        }
+        if let Some(embedded) = body_status.filter(|&c| c >= 400) {
+            if is_arc_service_error_status(embedded, detail, extra) {
+                return BroadcastVerdict::Retryable {
+                    reason: if reason.is_empty() {
+                        format!("arcade HTTP {embedded}")
+                    } else {
+                        reason
+                    },
+                };
+            }
+            return BroadcastVerdict::ProvenRejected {
+                provider: "arcade".into(),
+                status_code: embedded,
+                reason,
+                conflict_txid,
+                conflict_outpoints,
             };
         }
         return BroadcastVerdict::Accepted {
@@ -645,7 +678,7 @@ pub fn classify_arcade_tx_query(body: &str) -> ArcadeTxQueryStatus {
     if matches!(status.as_str(), "RECEIVED" | "STORED" | "ANNOUNCED_TO_NETWORK" | "SENT_TO_NETWORK") {
         return ArcadeTxQueryStatus::Sent { status };
     }
-    if status == "PENDING_RETRY"
+    if matches!(status.as_str(), "PENDING_RETRY" | "MINED_IN_STALE_BLOCK")
         || (status == "REJECTED"
             && (arc_code.is_some_and(|c| matches!(c, 408 | 429 | 476) || c >= 500)
                 || is_transient_arcade_reason(extra)
@@ -653,7 +686,10 @@ pub fn classify_arcade_tx_query(body: &str) -> ArcadeTxQueryStatus {
     {
         return ArcadeTxQueryStatus::PendingRetry { status, reason };
     }
-    if matches!(status.as_str(), "REJECTED" | "INVALID" | "DOUBLE_SPEND_ATTEMPTED") {
+    if matches!(
+        status.as_str(),
+        "REJECTED" | "INVALID" | "MALFORMED" | "DOUBLE_SPEND_ATTEMPTED"
+    ) {
         return ArcadeTxQueryStatus::Rejected {
             status,
             reason,
@@ -784,6 +820,70 @@ pub fn extract_conflict_outpoints(
     seen.into_iter().collect()
 }
 
+/// True when a rejection reason contains an explicit double-spend error code or
+/// spent-input proof wording (HC-S12-01).
+///
+/// Deliberately rejects loose substrings like bare `"conflict"` or `"double"` so
+/// unrelated HTTP 409 / lock / policy messages never falsely void a valid spend.
+pub fn is_explicit_double_spend_reason(reason: &str) -> bool {
+    let low = reason.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    [
+        "double_spend_attempted",
+        "double spend",
+        "double-spend",
+        "doublespend",
+        "utxo_spent",
+        "txn-mempool-conflict",
+        "already spent",
+        "already-spent",
+        "bad-txns-inputs-spent",
+    ]
+    .iter()
+    .any(|code| low.contains(code))
+}
+
+/// True when a non-double-spend rejection reason represents definite consensus/script
+/// invalidity or pre-broadcast rejection (a tx that can never confirm on chain),
+/// as opposed to transient outages or node-specific mempool policy refusals (HC-S11-03, HC-S06-04).
+pub fn is_definite_permanent_consensus_rejection(reason: &str) -> bool {
+    let low = reason.trim().to_ascii_lowercase();
+    if low.is_empty() || is_transient_arcade_reason(&low) || is_explicit_double_spend_reason(&low) {
+        return false;
+    }
+    if low.contains("blocked by rejected ancestor") {
+        return false;
+    }
+    [
+        "tx_invalid",
+        "malformed",
+        "failed to parse transaction",
+        "tx-decode-failed",
+        "script failed",
+        "op_equalverify",
+        "mandatory-script-verify",
+        "non-mandatory-script-verify",
+        "bad-txns-vout-negative",
+        "bad-txns-vout-toolarge",
+        "bad-txns-vin-empty",
+        "bad-txns-vout-empty",
+        "bad-txns-oversize",
+        "bad-txns-in-belowout",
+        "bad-txns-nonfinal",
+        "pre_broadcast_rejected",
+        "pre-broadcast",
+        "invalid_script",
+        "invalid_signature",
+        "sig_verify_failed",
+        "payload is not beef",
+        "beef has no subject transaction",
+    ]
+    .iter()
+    .any(|marker| low.contains(marker))
+}
+
 /// TS `isArcServiceErrorStatus` extended to inspect both `detail` and `extraInfo`.
 fn is_arc_service_error_status(code: u16, detail: &str, extra: &str) -> bool {
     if matches!(code, 408 | 429 | 476) || code >= 500 {
@@ -911,5 +1011,55 @@ mod tests {
         ));
         assert!(!is_permanent_rejection_reason("proven_rejected", None));
         assert!(!is_permanent_rejection_reason("accepted", Some("TX_INVALID (31)")));
+    }
+
+    #[test]
+    fn arcade_2xx_rejections_and_stale_block_never_classify_as_accepted() {
+        for (status, body) in [
+            (200, r#"{"txStatus":"REJECTED","extraInfo":"TX_INVALID (31): script failed"}"#),
+            (200, r#"{"txStatus":"INVALID","detail":"invalid transaction"}"#),
+            (201, r#"{"txStatus":"MALFORMED","detail":"bad wire format"}"#),
+            (202, r#"{"txStatus":"REJECTED"}"#),
+            (200, r#"{"status":460,"detail":"TX_INVALID"}"#),
+        ] {
+            let v = classify_arcade_post(status, body);
+            assert!(
+                matches!(v, BroadcastVerdict::ProvenRejected { .. }),
+                "expected ProvenRejected for HTTP {status} {body}, got {v:?}"
+            );
+        }
+
+        let stale = classify_arcade_post(200, r#"{"txStatus":"MINED_IN_STALE_BLOCK"}"#);
+        assert!(
+            !matches!(stale, BroadcastVerdict::Accepted { .. }),
+            "MINED_IN_STALE_BLOCK must never classify as Accepted: {stale:?}"
+        );
+        assert!(matches!(stale, BroadcastVerdict::Retryable { .. }));
+
+        let pending_retry = classify_arcade_post(200, r#"{"txStatus":"PENDING_RETRY"}"#);
+        assert!(matches!(pending_retry, BroadcastVerdict::Retryable { .. }));
+
+        assert!(matches!(
+            classify_arcade_tx_query(r#"{"txStatus":"MINED_IN_STALE_BLOCK"}"#),
+            ArcadeTxQueryStatus::PendingRetry { .. }
+        ));
+        assert!(matches!(
+            classify_arcade_tx_query(r#"{"txStatus":"MALFORMED","detail":"bad tx"}"#),
+            ArcadeTxQueryStatus::Rejected { .. }
+        ));
+    }
+
+    #[test]
+    fn explicit_double_spend_classifier_rejects_loose_conflict_substring() {
+        assert!(!is_explicit_double_spend_reason("HTTP 409 Conflict"));
+        assert!(!is_explicit_double_spend_reason("policy conflict on relay"));
+        assert!(!is_explicit_double_spend_reason("storage lock conflict"));
+        assert!(!is_explicit_double_spend_reason("double check fee rate"));
+
+        assert!(is_explicit_double_spend_reason("DOUBLE_SPEND_ATTEMPTED"));
+        assert!(is_explicit_double_spend_reason("UTXO_SPENT (70): already spent"));
+        assert!(is_explicit_double_spend_reason("txn-mempool-conflict"));
+        assert!(is_explicit_double_spend_reason("double-spend detected"));
+        assert!(is_explicit_double_spend_reason("bad-txns-inputs-spent"));
     }
 }

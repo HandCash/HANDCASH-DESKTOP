@@ -181,15 +181,13 @@ pub struct StoredCoinState {
     pub migrated: Option<bool>,
 }
 
-/// One-time `handcash.wltc.v1` -> `handcash.ltc.v1` durable migration (`ltcWallet.ts:81-118`).
-pub fn migrate_wltc_if_needed(services: &AppServices, summary: &SessionSummary, state: &mut StoredCoinState) -> bool {
+/// Pure helper applying legacy `handcash.wltc.v1` JSON into `state` without touching `DurableStore`.
+fn apply_wltc_migration_from_raw(legacy_raw: Option<&str>, state: &mut StoredCoinState) -> bool {
     if state.migrated == Some(true) {
         return false;
     }
-    let legacy_key = coin_scoped_key("handcash.wltc.v1", summary);
-    let legacy_raw = services.durable.get(&legacy_key);
     if let Some(raw) = legacy_raw {
-        if let Ok(legacy) = serde_json::from_str::<Value>(&raw) {
+        if let Ok(legacy) = serde_json::from_str::<Value>(raw) {
             if let Some(deps) = legacy.get("deposits").and_then(Value::as_object) {
                 for (outpoint, d) in deps {
                     if d.get("status").and_then(Value::as_str) != Some("credited")
@@ -276,8 +274,22 @@ pub fn migrate_wltc_if_needed(services: &AppServices, summary: &SessionSummary, 
         }
     }
     state.migrated = Some(true);
-    write_coin_state(services, summary, MarketCoin::Ltc, state);
     true
+}
+
+/// One-time `handcash.wltc.v1` -> `handcash.ltc.v1` durable migration (`ltcWallet.ts:81-118`).
+pub fn migrate_wltc_if_needed(services: &AppServices, summary: &SessionSummary, state: &mut StoredCoinState) -> bool {
+    if state.migrated == Some(true) {
+        return false;
+    }
+    let legacy_key = coin_scoped_key("handcash.wltc.v1", summary);
+    let legacy_raw = services.durable.get(&legacy_key);
+    if apply_wltc_migration_from_raw(legacy_raw.as_deref(), state) {
+        write_coin_state(services, summary, MarketCoin::Ltc, state);
+        true
+    } else {
+        false
+    }
 }
 
 pub fn read_coin_state(
@@ -311,8 +323,172 @@ pub fn write_coin_state(
     };
     let key = coin_scoped_key(base, summary);
     if let Ok(raw) = serde_json::to_string(state) {
-        let _ = services.durable.set(&key, &raw, false);
+        let _ = services.durable.try_set(&key, &raw, false);
     }
+}
+
+/// Atomically read-modify-write `StoredCoinState` under the key lock (`HC-S26-03`).
+pub fn update_coin_state<F, R>(
+    services: &AppServices,
+    summary: &SessionSummary,
+    coin: MarketCoin,
+    f: F,
+) -> Result<R, String>
+where
+    F: FnOnce(&mut StoredCoinState) -> Result<R, String>,
+{
+    let Some(base) = coin_storage_base(coin) else {
+        return Err(format!("unsupported coin store: {:?}", coin));
+    };
+    let key = coin_scoped_key(base, summary);
+    // Pre-read legacy wLTC outside `update_json` so we never re-enter the durable store mutex.
+    let legacy_raw = if coin == MarketCoin::Ltc {
+        services
+            .durable
+            .get(&coin_scoped_key("handcash.wltc.v1", summary))
+    } else {
+        None
+    };
+    services
+        .durable
+        .update_json::<StoredCoinState, _, _>(&key, StoredCoinState::default, |state| {
+            if coin == MarketCoin::Ltc && state.migrated != Some(true) {
+                apply_wltc_migration_from_raw(legacy_raw.as_deref(), state);
+            }
+            f(state)
+        })
+}
+
+/// Filter out non-BSV UTXOs already reserved or spent by an active/broadcasting payment (`HC-S23-08`).
+pub fn filter_unreserved_coin_utxos(
+    services: &AppServices,
+    summary: &SessionSummary,
+    coin: MarketCoin,
+    utxos: Vec<CoinUtxo>,
+) -> Vec<CoinUtxo> {
+    let state = read_coin_state(services, summary, coin);
+    let mut reserved = std::collections::HashSet::<String>::new();
+    for p in state.payments.values() {
+        if matches!(p.status.as_str(), "failed" | "rejected" | "void") {
+            continue;
+        }
+        for inp in &p.inputs {
+            reserved.insert(inp.to_ascii_lowercase());
+        }
+    }
+    utxos
+        .into_iter()
+        .filter(|u| !reserved.contains(&format!("{}:{}", u.txid.to_ascii_lowercase(), u.vout)))
+        .collect()
+}
+
+/// Atomically reserve non-BSV UTXOs in `StoredCoinState` BEFORE broadcasting (`HC-S23-08`, `HC-S23-03`).
+/// Fails closed if any input was concurrently reserved by another spend or swap.
+#[allow(clippy::too_many_arguments)]
+pub fn reserve_coin_utxos_pre_broadcast(
+    services: &AppServices,
+    summary: &SessionSummary,
+    coin: MarketCoin,
+    tx: &crate::coin_tx::CoinTx,
+    local_txid: &str,
+    raw_hex: &str,
+    recipient: &str,
+    amount_units: u64,
+    fee: u64,
+    change_vout: Option<(u32, u64)>,
+    reference: Option<String>,
+) -> Result<(), String> {
+    let spent_inputs: Vec<String> = tx
+        .inputs
+        .iter()
+        .map(|i| format!("{}:{}", i.txid.to_ascii_lowercase(), i.vout))
+        .collect();
+    let local_txid = local_txid.to_ascii_lowercase();
+    update_coin_state(services, summary, coin, |state| {
+        for (existing_txid, p) in &state.payments {
+            if existing_txid.eq_ignore_ascii_case(&local_txid)
+                || matches!(p.status.as_str(), "failed" | "rejected" | "void")
+            {
+                continue;
+            }
+            for inp in &p.inputs {
+                let low = inp.to_ascii_lowercase();
+                if spent_inputs.iter().any(|s| s == &low) {
+                    return Err(format!(
+                        "COIN_UTXO_RESERVED: input {low} is already reserved by pending {} transaction {existing_txid}",
+                        coin.code()
+                    ));
+                }
+            }
+        }
+        let change = change_vout.map(|(vout, val)| {
+            let ck = format!("{local_txid}:{vout}");
+            state.coins.insert(
+                ck,
+                StoredCoin {
+                    litoshi: val.to_string(),
+                    at: now_ms(),
+                    source: "change".into(),
+                    proven: Some(true),
+                    phase: Some(StoredCoinPhase {
+                        kind: "movable".into(),
+                        height: None,
+                        confirmations: Some(0),
+                    }),
+                    gone_at: None,
+                    reference: None,
+                    ephemeral_pub: None,
+                },
+            );
+            StoredCoinChange {
+                vout,
+                litoshi: val.to_string(),
+            }
+        });
+        state.payments.insert(
+            local_txid.clone(),
+            StoredCoinPayment {
+                address: recipient.to_string(),
+                litoshi: amount_units.to_string(),
+                fee: fee.to_string(),
+                hex: raw_hex.to_string(),
+                inputs: spent_inputs,
+                change,
+                to: None,
+                reference,
+                status: "broadcasting".into(),
+                confirmed: None,
+                at: now_ms(),
+                attempts: 1,
+                last_error: None,
+            },
+        );
+        Ok(())
+    })
+}
+
+/// Update a reserved coin payment status after broadcast completes or fails.
+pub fn mark_coin_payment_status(
+    services: &AppServices,
+    summary: &SessionSummary,
+    coin: MarketCoin,
+    txid: &str,
+    status: &str,
+    last_error: Option<String>,
+) {
+    let key_txid = txid.to_ascii_lowercase();
+    let _ = update_coin_state(services, summary, coin, |state| {
+        if let Some(p) = state.payments.get_mut(&key_txid) {
+            p.status = status.to_string();
+            p.last_error = last_error;
+            if matches!(status, "failed" | "rejected" | "void") {
+                if let Some(ref ch) = p.change {
+                    state.coins.remove(&format!("{key_txid}:{}", ch.vout));
+                }
+            }
+        }
+        Ok(())
+    });
 }
 
 /// Compute `(spendable, confirming)` units from a `StoredCoinState`.
@@ -367,94 +543,97 @@ pub async fn refresh_coin_wallet(
     let utxos = client.address_utxos(coin, &own_addr).await?;
     let tip_height = client.tip_height(coin).await.unwrap_or(0);
     let needed = coin_confirmations(coin);
-    let mut state = read_coin_state(services, &summary, coin);
-    let now = now_ms();
-    if state.discovered_at.is_none() {
-        state.discovered_at = Some(now);
-    }
-
-    let mut live_outpoints = std::collections::HashSet::<String>::new();
-    let mut newly_received = Vec::<(String, u64)>::new();
-    for u in &utxos {
-        let key = format!("{}:{}", u.txid, u.vout);
-        live_outpoints.insert(key.clone());
-        let confs = match u.block_height {
-            Some(h) if tip_height >= h && h > 0 => (tip_height - h + 1) as u32,
-            _ => 0,
-        };
-        let buried = confs >= needed;
-        let is_new = !state.coins.contains_key(&key);
-        let entry = state.coins.entry(key.clone()).or_insert_with(|| StoredCoin {
-            litoshi: u.value.to_string(),
-            at: now,
-            source: "received".into(),
-            proven: None,
-            phase: None,
-            gone_at: None,
-            reference: None,
-            ephemeral_pub: None,
-        });
-        entry.litoshi = u.value.to_string();
-        entry.gone_at = None;
-        if entry.source == "change" || entry.source == "claim" || buried {
-            entry.proven = Some(true);
-            entry.phase = Some(StoredCoinPhase {
-                kind: "movable".into(),
-                height: u.block_height,
-                confirmations: Some(confs),
-            });
-        } else if confs == 0 {
-            entry.phase = Some(StoredCoinPhase {
-                kind: "unconfirmed".into(),
-                height: None,
-                confirmations: Some(0),
-            });
-        } else {
-            entry.phase = Some(StoredCoinPhase {
-                kind: "confirming".into(),
-                height: u.block_height,
-                confirmations: Some(confs),
-            });
-        }
-        if is_new && entry.source == "received" {
-            newly_received.push((u.txid.clone(), u.value));
-        }
-    }
-
-    // Mark coins absent from live UTXO set as gone (unless newly created unconfirmed change).
-    let mut spent_by_payment = std::collections::HashSet::<String>::new();
-    for p in state.payments.values() {
-        for inp in &p.inputs {
-            spent_by_payment.insert(inp.clone());
-        }
-    }
-    for (key, c) in state.coins.iter_mut() {
-        if !live_outpoints.contains(key) && !spent_by_payment.contains(key) {
-            if c.gone_at.is_none() && (now - c.at > 60_000 || c.proven == Some(true)) {
-                c.gone_at = Some(now);
-            }
-        }
-    }
-
-    // Refresh unconfirmed payment confirmation statuses.
-    let unconfirmed_txids: Vec<String> = state
+    // Refresh unconfirmed payment confirmation statuses without holding the store lock across .await.
+    let unconfirmed_txids: Vec<String> = read_coin_state(services, &summary, coin)
         .payments
         .iter()
         .filter(|(_, p)| p.confirmed != Some(true))
         .map(|(k, _)| k.clone())
         .collect();
+    let mut confirmed_txids = Vec::<String>::new();
     for txid in unconfirmed_txids {
         if let Ok(st) = client.tx_status(coin, &txid).await {
             if st.confirmed {
-                if let Some(p) = state.payments.get_mut(&txid) {
-                    p.confirmed = Some(true);
-                    p.status = "sent".into();
-                }
+                confirmed_txids.push(txid);
             }
         }
     }
 
-    write_coin_state(services, &summary, coin, &state);
+    let now = now_ms();
+    let mut newly_received = Vec::<(String, u64)>::new();
+    let state = update_coin_state(services, &summary, coin, |state| {
+        if state.discovered_at.is_none() {
+            state.discovered_at = Some(now);
+        }
+        let mut live_outpoints = std::collections::HashSet::<String>::new();
+        for u in &utxos {
+            let key = format!("{}:{}", u.txid, u.vout);
+            live_outpoints.insert(key.clone());
+            let confs = match u.block_height {
+                Some(h) if tip_height >= h && h > 0 => (tip_height - h + 1) as u32,
+                _ => 0,
+            };
+            let buried = confs >= needed;
+            let is_new = !state.coins.contains_key(&key);
+            let entry = state.coins.entry(key.clone()).or_insert_with(|| StoredCoin {
+                litoshi: u.value.to_string(),
+                at: now,
+                source: "received".into(),
+                proven: None,
+                phase: None,
+                gone_at: None,
+                reference: None,
+                ephemeral_pub: None,
+            });
+            entry.litoshi = u.value.to_string();
+            entry.gone_at = None;
+            if entry.source == "change" || entry.source == "claim" || buried {
+                entry.proven = Some(true);
+                entry.phase = Some(StoredCoinPhase {
+                    kind: "movable".into(),
+                    height: u.block_height,
+                    confirmations: Some(confs),
+                });
+            } else if confs == 0 {
+                entry.phase = Some(StoredCoinPhase {
+                    kind: "unconfirmed".into(),
+                    height: None,
+                    confirmations: Some(0),
+                });
+            } else {
+                entry.phase = Some(StoredCoinPhase {
+                    kind: "confirming".into(),
+                    height: u.block_height,
+                    confirmations: Some(confs),
+                });
+            }
+            if is_new && entry.source == "received" {
+                newly_received.push((u.txid.clone(), u.value));
+            }
+        }
+
+        // Mark coins absent from live UTXO set as gone (unless newly created unconfirmed change).
+        let mut spent_by_payment = std::collections::HashSet::<String>::new();
+        for p in state.payments.values() {
+            for inp in &p.inputs {
+                spent_by_payment.insert(inp.clone());
+            }
+        }
+        for (key, c) in state.coins.iter_mut() {
+            if !live_outpoints.contains(key) && !spent_by_payment.contains(key) {
+                if c.gone_at.is_none() && (now - c.at > 60_000 || c.proven == Some(true)) {
+                    c.gone_at = Some(now);
+                }
+            }
+        }
+        for txid in &confirmed_txids {
+            if let Some(p) = state.payments.get_mut(txid) {
+                p.confirmed = Some(true);
+                p.status = "sent".into();
+            }
+        }
+        Ok(state.clone())
+    })?;
     for (txid, value) in newly_received {
         services.record_wallet_event(
             &summary,
@@ -542,13 +721,36 @@ pub async fn send_coin_payment_async(
         Some(b) => CoinChainClient::with_base_url(b)?,
         None => CoinChainClient::new()?,
     };
-    let utxos: Vec<CoinUtxo> = client.address_utxos(coin, &own_addr).await?;
+    let raw_utxos: Vec<CoinUtxo> = client.address_utxos(coin, &own_addr).await?;
+    let unreserved = filter_unreserved_coin_utxos(services, &summary, coin, raw_utxos);
+    let own_script = address_to_coin_locking_script(coin, &own_addr)?;
+    let utxos = client
+        .verify_utxos_from_prev_txs(coin, &own_script, &unreserved)
+        .await?;
     let dest_script = address_to_coin_locking_script(coin, &normalized_addr)?;
     let fee_rate = client.fee_rate(coin).await;
-    let (tx, raw_hex, txid, fee) =
+    let (tx, raw_hex, local_txid, fee) =
         build_and_sign_coin_tx(coin, &root, &utxos, &[(dest_script, amount_units)], fee_rate)?;
-    let broadcast_txid = client.broadcast(coin, &raw_hex).await?;
-    let final_txid = if broadcast_txid.len() == 64 { broadcast_txid } else { txid };
+    let change_vout = (tx.outputs.len() > 1).then(|| (1u32, tx.outputs[1].value));
+    reserve_coin_utxos_pre_broadcast(
+        services,
+        &summary,
+        coin,
+        &tx,
+        &local_txid,
+        &raw_hex,
+        &normalized_addr,
+        amount_units,
+        fee,
+        change_vout,
+        reference.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+    )?;
+    if let Err(err) = client.broadcast(coin, &raw_hex).await {
+        mark_coin_payment_status(services, &summary, coin, &local_txid, "failed", Some(err.clone()));
+        return Err(err);
+    }
+    // Always record locally computed txid rather than explorer-returned txid (`HC-S26-02`).
+    let final_txid = local_txid;
 
     // Persist payment and change output to durable CoinState.
     let mut state = read_coin_state(services, &summary, coin);
@@ -621,25 +823,47 @@ pub async fn send_coin_payment_async(
             notified,
         });
     }
-    state.payments.insert(
-        final_txid.clone(),
-        StoredCoinPayment {
-            address: normalized_addr.clone(),
-            litoshi: amount_units.to_string(),
-            fee: fee.to_string(),
-            hex: raw_hex.clone(),
-            inputs: spent_inputs,
-            change,
-            to: to_meta,
-            reference: clean_ref.clone(),
-            status: "sent".into(),
-            confirmed: None,
-            at: now_ms(),
-            attempts: 1,
-            last_error: None,
-        },
-    );
-    write_coin_state(services, &summary, coin, &state);
+    let payment_rec = StoredCoinPayment {
+        address: normalized_addr.clone(),
+        litoshi: amount_units.to_string(),
+        fee: fee.to_string(),
+        hex: raw_hex.clone(),
+        inputs: spent_inputs,
+        change: change.clone(),
+        to: to_meta,
+        reference: clean_ref.clone(),
+        status: "sent".into(),
+        confirmed: None,
+        at: now_ms(),
+        attempts: 1,
+        last_error: None,
+    };
+    let change_coin = change.as_ref().map(|ch| {
+        (
+            format!("{final_txid}:{}", ch.vout),
+            StoredCoin {
+                litoshi: ch.litoshi.clone(),
+                at: now_ms(),
+                source: "change".into(),
+                proven: Some(true),
+                phase: Some(StoredCoinPhase {
+                    kind: "movable".into(),
+                    height: None,
+                    confirmations: Some(0),
+                }),
+                gone_at: None,
+                reference: None,
+                ephemeral_pub: None,
+            },
+        )
+    });
+    let _ = update_coin_state(services, &summary, coin, |latest| {
+        if let Some((ck, cv)) = change_coin {
+            latest.coins.insert(ck, cv);
+        }
+        latest.payments.insert(final_txid.clone(), payment_rec);
+        Ok(())
+    });
     services.record_wallet_event(
         &summary,
         origin,
@@ -729,29 +953,30 @@ pub async fn poll_coin_payment_box(
                     .and_then(|b| <[u8; 33]>::try_from(b).ok())
                     .is_some_and(|arr| recover_coin_stealth_key(&root, coin, &arr, None).is_ok())
             });
-        let mut state = read_coin_state(services, &summary, coin);
         let key = format!("{txid}:{vout}");
-        let entry = state.coins.entry(key).or_insert_with(|| StoredCoin {
-            litoshi: amount,
-            at: now_ms(),
-            source: "received".into(),
-            proven: None,
-            phase: Some(StoredCoinPhase {
-                kind: "unconfirmed".into(),
-                height: None,
-                confirmations: Some(0),
-            }),
-            gone_at: None,
-            reference: None,
-            ephemeral_pub: None,
+        let _ = update_coin_state(services, &summary, coin, |state| {
+            let entry = state.coins.entry(key).or_insert_with(|| StoredCoin {
+                litoshi: amount,
+                at: now_ms(),
+                source: "received".into(),
+                proven: None,
+                phase: Some(StoredCoinPhase {
+                    kind: "unconfirmed".into(),
+                    height: None,
+                    confirmations: Some(0),
+                }),
+                gone_at: None,
+                reference: None,
+                ephemeral_pub: None,
+            });
+            if reference.is_some() {
+                entry.reference = reference;
+            }
+            if ephemeral_pub.is_some() {
+                entry.ephemeral_pub = ephemeral_pub;
+            }
+            Ok(())
         });
-        if reference.is_some() {
-            entry.reference = reference;
-        }
-        if ephemeral_pub.is_some() {
-            entry.ephemeral_pub = ephemeral_pub;
-        }
-        write_coin_state(services, &summary, coin, &state);
         if !msg_id.is_empty() {
             ack_ids.push(msg_id);
         }
@@ -1056,13 +1281,6 @@ fn read_bsv_receive_state(services: &AppServices, summary: &SessionSummary) -> B
     }
 }
 
-fn write_bsv_receive_state(services: &AppServices, summary: &SessionSummary, st: &BsvReceiveState) {
-    let key = bsv_receive_state_key(summary);
-    if let Ok(raw) = serde_json::to_string(st) {
-        let _ = services.durable.set(&key, &raw, false);
-    }
-}
-
 pub fn derive_bsv_receive_key(root: &SecretKeyBytes, index: u32) -> Result<SecretKeyBytes, String> {
     let deriver = KeyDeriver::new(root.clone());
     deriver
@@ -1096,12 +1314,19 @@ pub fn current_bsv_receive_address(services: &AppServices) -> Result<(String, u3
     let root = services
         .active_root_secret()
         .ok_or_else(|| "Account key is not available.".to_string())?;
-    let mut st = read_bsv_receive_state(services, &summary);
-    let needed_count = st.issued_count.max(st.next_index + 1);
-    if needed_count != st.issued_count {
-        st.issued_count = needed_count;
-        write_bsv_receive_state(services, &summary, &st);
-    }
+    let key = bsv_receive_state_key(&summary);
+    let st = services
+        .durable
+        .update_json::<BsvReceiveState, _, _>(&key, || BsvReceiveState {
+            next_index: 0,
+            issued_count: 1,
+        }, |st| {
+            let needed_count = st.issued_count.max(st.next_index + 1);
+            if needed_count != st.issued_count {
+                st.issued_count = needed_count;
+            }
+            Ok(st.clone())
+        })?;
     let testnet = summary.chain.eq_ignore_ascii_case("test");
     let addr = derive_bsv_receive_address(&root, st.next_index, testnet)?;
     Ok((addr, st.next_index))
@@ -1115,10 +1340,17 @@ pub fn rotate_bsv_receive_address(services: &AppServices) -> Result<(String, u32
     let root = services
         .active_root_secret()
         .ok_or_else(|| "Account key is not available.".to_string())?;
-    let mut st = read_bsv_receive_state(services, &summary);
-    st.next_index = st.next_index.saturating_add(1);
-    st.issued_count = st.issued_count.max(st.next_index + 1);
-    write_bsv_receive_state(services, &summary, &st);
+    let key = bsv_receive_state_key(&summary);
+    let st = services
+        .durable
+        .update_json::<BsvReceiveState, _, _>(&key, || BsvReceiveState {
+            next_index: 0,
+            issued_count: 1,
+        }, |st| {
+            st.next_index = st.next_index.saturating_add(1);
+            st.issued_count = st.issued_count.max(st.next_index + 1);
+            Ok(st.clone())
+        })?;
     let testnet = summary.chain.eq_ignore_ascii_case("test");
     let addr = derive_bsv_receive_address(&root, st.next_index, testnet)?;
     services.bump_patch();
@@ -1234,12 +1466,17 @@ pub async fn sweep_legacy_brc42_coin_async(
         Some(b) => CoinChainClient::with_base_url(b)?,
         None => CoinChainClient::new()?,
     };
-    let utxos = client.address_utxos(coin, &legacy_address).await?;
+    let raw_utxos = client.address_utxos(coin, &legacy_address).await?;
+    let legacy_script = address_to_coin_locking_script(coin, &legacy_address)?;
+    let utxos = client
+        .verify_utxos_from_prev_txs(coin, &legacy_script, &raw_utxos)
+        .await?;
     let fee_rate = client.fee_rate(coin).await;
-    let (_tx, raw_hex, txid, swept_units, fee) =
+    let (_tx, raw_hex, local_txid, swept_units, fee) =
         build_and_sign_sweep_coin_tx(coin, &legacy_key, &utxos, &dest_script, fee_rate)?;
-    let broadcast_txid = client.broadcast(coin, &raw_hex).await?;
-    let final_txid = if broadcast_txid.len() == 64 { broadcast_txid } else { txid };
+    let _ = client.broadcast(coin, &raw_hex).await?;
+    // Always record locally computed txid rather than explorer-returned txid (`HC-S26-02`).
+    let final_txid = local_txid;
     Ok(SendCoinOutcome {
         chain: coin.as_str().into(),
         txid: final_txid,

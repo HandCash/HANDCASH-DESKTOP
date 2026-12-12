@@ -2,11 +2,13 @@
 //! Pure-Rust P2P chat delivery (BRC-33 + BRC-78), file attachments (<= 8 MB),
 //! chat slash-commands (`/pay`, `/tip`, `/request`), and call signaling (`handcash-call`).
 
-use crate::messagebox::{build_messagebox_auth_headers, default_messagebox_base};
+use crate::messagebox::{
+    brc78_decrypt_authenticated, default_messagebox_base, send_message_status,
+};
 use crate::state::{now_ms, AppServices};
 use base64::Engine as _;
 use handcash_primitives::encoding::decode_hex;
-use handcash_primitives::keys::{brc78_decrypt, brc78_encrypt};
+use handcash_primitives::keys::brc78_encrypt;
 use handcash_primitives::x25519_seal::{
     open_from_self_x25519, seal_to_self_x25519, X25519_SEAL_MAGIC,
 };
@@ -122,45 +124,71 @@ pub async fn send_peer_chat_envelope(
             .root_key()
             .clone()
     };
-    let peer_pk = decode_hex(peer_identity_key)
+    let peer_ik = peer_identity_key.trim().to_ascii_lowercase();
+    let peer_pk = decode_hex(&peer_ik)
         .map_err(|_| "Peer identity key is not valid hex.".to_string())?;
-    if peer_pk.len() != 33 {
+    if peer_pk.len() != 33 || !(peer_ik.starts_with("02") || peer_ik.starts_with("03")) {
         return Err("Peer identity key must be 33-byte compressed secp256k1.".into());
     }
+    let sender_ik = root
+        .public_key_hex()
+        .map_err(|e| e.to_string())?
+        .to_ascii_lowercase();
     let payload = json!({
         "v": 1,
         "kind": "chat",
+        "sender": sender_ik,
         "text": text,
         "attachment": attachment,
         "sentAt": now_ms(),
     });
     let payload_str = payload.to_string();
-    let ct = brc78_encrypt(payload_str.as_bytes(), &root, peer_identity_key)
+    let ct = brc78_encrypt(payload_str.as_bytes(), &root, &peer_ik)
         .map_err(|e| format!("Chat encryption failed: {e}"))?;
     let body_b64 = base64::engine::general_purpose::STANDARD.encode(&ct);
     let base = default_messagebox_base(services);
-    let url = format!("{base}/sendMessage");
-    let headers = build_messagebox_auth_headers(&root, "POST", CHAT_MESSAGE_BOX, now_ms())?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .build()
         .map_err(|e| e.to_string())?;
-    let mut req = client.post(&url).json(&json!({
-        "recipient": peer_identity_key,
-        "messageBox": CHAT_MESSAGE_BOX,
-        "body": body_b64,
-    }));
-    for (k, v) in headers {
-        req = req.header(k, v);
-    }
-    let resp = req
-        .send()
+    let status = send_message_status(&client, &base, &root, &peer_ik, CHAT_MESSAGE_BOX, &body_b64)
         .await
-        .map_err(|e| format!("Chat delivery failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Messagebox returned HTTP {}", resp.status().as_u16()));
+        .ok_or_else(|| "Chat delivery failed: could not reach messagebox".to_string())?;
+    if !(200..300).contains(&status) {
+        return Err(format!("Messagebox returned HTTP {status}"));
     }
     Ok(())
+}
+
+/// Decrypt an incoming BRC-78 chat/call payload and return `(authenticated_sender_ik, payload)`.
+///
+/// Enforces cryptographic BRC-78 sender binding (`HC-S20-06`):
+/// - Derives the sender strictly from the authenticated BRC-78 header (`ct[4..37]`).
+/// - Rejects if `expected_sender` (e.g. messagebox server metadata) disagrees.
+/// - Rejects if the inner payload declares a `sender` field that disagrees.
+pub fn decrypt_peer_chat_envelope_authenticated(
+    root: &handcash_primitives::keys::SecretKeyBytes,
+    body_b64: &str,
+    expected_sender: Option<&str>,
+) -> Result<(String, Value), String> {
+    let ct = base64::engine::general_purpose::STANDARD
+        .decode(body_b64.trim())
+        .map_err(|e| format!("Invalid base64 chat payload: {e}"))?;
+    let (auth_sender, pt) = brc78_decrypt_authenticated(&ct, root)
+        .map_err(|e| format!("Chat decrypt failed: {e}"))?;
+    if let Some(exp) = expected_sender {
+        let exp_norm = exp.trim().to_ascii_lowercase();
+        if !exp_norm.is_empty() && exp_norm != auth_sender {
+            return Err("BRC-78 sender does not match messagebox sender metadata".into());
+        }
+    }
+    let val: Value = serde_json::from_slice(&pt).map_err(|e| format!("Invalid chat JSON: {e}"))?;
+    if let Some(claimed) = val.get("sender").and_then(Value::as_str) {
+        if !claimed.trim().eq_ignore_ascii_case(&auth_sender) {
+            return Err("BRC-78 sender does not match inner payload sender".into());
+        }
+    }
+    Ok((auth_sender, val))
 }
 
 /// Decrypt an incoming BRC-78 chat payload.
@@ -168,11 +196,7 @@ pub fn decrypt_peer_chat_envelope(
     root: &handcash_primitives::keys::SecretKeyBytes,
     body_b64: &str,
 ) -> Result<Value, String> {
-    let ct = base64::engine::general_purpose::STANDARD
-        .decode(body_b64.trim())
-        .map_err(|e| format!("Invalid base64 chat payload: {e}"))?;
-    let pt = brc78_decrypt(&ct, root).map_err(|e| format!("Chat decrypt failed: {e}"))?;
-    serde_json::from_slice(&pt).map_err(|e| format!("Invalid chat JSON: {e}"))
+    decrypt_peer_chat_envelope_authenticated(root, body_b64, None).map(|(_, v)| v)
 }
 
 /// Poll `handcash-chat` messagebox for encrypted peer messages, persist to durable chat
@@ -212,8 +236,10 @@ pub async fn poll_chat_inbox_once(services: &AppServices) -> Result<usize, Strin
         let Some(body_str) = m.get("body").and_then(Value::as_str) else {
             continue;
         };
-        let sender_ik = crate::messagebox::listed_sender(&m).unwrap_or_default();
-        let Ok(payload) = decrypt_peer_chat_envelope(&root, body_str) else {
+        let listed = crate::messagebox::listed_sender(&m);
+        let Ok((auth_sender, payload)) =
+            decrypt_peer_chat_envelope_authenticated(&root, body_str, listed.as_deref())
+        else {
             continue;
         };
         let text = payload
@@ -227,9 +253,9 @@ pub async fn poll_chat_inbox_once(services: &AppServices) -> Result<usize, Strin
             .unwrap_or_else(now_ms);
         let peer_id = friends
             .iter()
-            .find(|f| f.identity_key.eq_ignore_ascii_case(&sender_ik))
+            .find(|f| f.identity_key.eq_ignore_ascii_case(&auth_sender))
             .map(|f| f.id.clone())
-            .unwrap_or_else(|| sender_ik.clone());
+            .unwrap_or_else(|| auth_sender.clone());
         if !peer_id.is_empty() && !text.is_empty() {
             if services
                 .receive_chat_message(&peer_id, text, sent_at, (!msg_id.is_empty()).then_some(msg_id.as_str()))
@@ -246,6 +272,54 @@ pub async fn poll_chat_inbox_once(services: &AppServices) -> Result<usize, Strin
         crate::messagebox::acknowledge_messages(&client, &base, &root, CHAT_MESSAGE_BOX, &ack_ids).await;
     }
     Ok(received)
+}
+
+/// Authenticate and apply one BRC-78 encrypted call signal to `snapshot` (`HC-S20-06`).
+/// Rejects unencrypted plaintext signals, spoofed senders, and third-party answer/decline/hangup.
+pub fn apply_authenticated_call_signal(
+    root: &handcash_primitives::keys::SecretKeyBytes,
+    body_str: &str,
+    listed_sender: Option<&str>,
+    snapshot: &mut CallSnapshot,
+) -> Result<bool, String> {
+    let (auth_sender, v) = decrypt_peer_chat_envelope_authenticated(root, body_str, listed_sender)?;
+    let kind = v.get("kind").and_then(Value::as_str).unwrap_or_default();
+    match kind {
+        "offer" if snapshot.state == "idle" => {
+            *snapshot = CallSnapshot {
+                state: "incoming".into(),
+                peer_id: auth_sender.clone(),
+                peer_label: if auth_sender.len() > 12 {
+                    format!("{}…", &auth_sender[..10])
+                } else {
+                    auth_sender
+                },
+                status_label: "Incoming call…".into(),
+                started_at_ms: now_ms(),
+                muted: false,
+                camera_on: false,
+                encrypted: true,
+            };
+            Ok(true)
+        }
+        "answer" if snapshot.state == "outgoing" && snapshot.peer_id.eq_ignore_ascii_case(&auth_sender) => {
+            snapshot.state = "active".into();
+            snapshot.status_label = "Connected".into();
+            snapshot.started_at_ms = now_ms();
+            Ok(true)
+        }
+        "decline" | "hangup"
+            if snapshot.state != "idle" && snapshot.peer_id.eq_ignore_ascii_case(&auth_sender) =>
+        {
+            snapshot.state = "ended".into();
+            snapshot.status_label = "Call ended".into();
+            Ok(true)
+        }
+        "answer" | "decline" | "hangup" if snapshot.state != "idle" => {
+            Err("Call signal sender does not match active call peer".into())
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Poll `handcash-call` messagebox for incoming BRC-33 call signals (`offer`/`answer`/`decline`/`hangup`)
@@ -278,46 +352,18 @@ pub async fn poll_call_signals_once(services: &AppServices) -> Result<usize, Str
             .get("messageId")
             .and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
             .unwrap_or_default();
-        let sender_ik = crate::messagebox::listed_sender(&m).unwrap_or_default();
+        let listed = crate::messagebox::listed_sender(&m);
         let Some(body_str) = m.get("body").and_then(Value::as_str) else {
             continue;
         };
-        let plain = decrypt_peer_chat_envelope(&root, body_str)
-            .ok()
-            .or_else(|| serde_json::from_str::<Value>(body_str).ok());
-        if let Some(v) = plain {
-            let kind = v.get("kind").and_then(Value::as_str).unwrap_or_default();
-            let mut g = call_lock().lock().unwrap_or_else(|e| e.into_inner());
-            match kind {
-                "offer" if g.state == "idle" => {
-                    *g = CallSnapshot {
-                        state: "incoming".into(),
-                        peer_id: sender_ik.clone(),
-                        peer_label: if sender_ik.len() > 12 { format!("{}…", &sender_ik[..10]) } else { sender_ik.clone() },
-                        status_label: "Incoming call…".into(),
-                        started_at_ms: now_ms(),
-                        muted: false,
-                        camera_on: false,
-                        encrypted: true,
-                    };
-                    handled += 1;
-                }
-                "answer" if g.state == "outgoing" => {
-                    g.state = "active".into();
-                    g.status_label = "Connected".into();
-                    g.started_at_ms = now_ms();
-                    handled += 1;
-                }
-                "decline" | "hangup" if g.state != "idle" => {
-                    g.state = "ended".into();
-                    g.status_label = "Call ended".into();
-                    handled += 1;
-                }
-                _ => {}
+        let mut g = call_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(applied) = apply_authenticated_call_signal(&root, body_str, listed.as_deref(), &mut g) {
+            if applied {
+                handled += 1;
             }
-        }
-        if !msg_id.is_empty() {
-            ack_ids.push(msg_id);
+            if !msg_id.is_empty() {
+                ack_ids.push(msg_id);
+            }
         }
     }
     if !ack_ids.is_empty() {
@@ -601,7 +647,7 @@ pub fn dispatch_peer_chat_envelope(
     }
 }
 
-/// Send a BRC-33 call signal (`offer` | `answer` | `decline` | `hangup`).
+/// Send a BRC-33 + BRC-78 encrypted call signal (`offer` | `answer` | `decline` | `hangup`).
 pub async fn send_call_signal(
     services: &AppServices,
     peer_identity_key: &str,
@@ -616,24 +662,35 @@ pub async fn send_call_signal(
             .root_key()
             .clone()
     };
+    let peer_ik = peer_identity_key.trim().to_ascii_lowercase();
+    let peer_pk = decode_hex(&peer_ik)
+        .map_err(|_| "Peer identity key is not valid hex.".to_string())?;
+    if peer_pk.len() != 33 || !(peer_ik.starts_with("02") || peer_ik.starts_with("03")) {
+        return Err("Peer identity key must be 33-byte compressed secp256k1.".into());
+    }
+    let sender_ik = root
+        .public_key_hex()
+        .map_err(|e| e.to_string())?
+        .to_ascii_lowercase();
+    let payload = json!({
+        "v": 1,
+        "kind": signal_kind,
+        "sender": sender_ik,
+        "at": now_ms(),
+    });
+    let ct = brc78_encrypt(payload.to_string().as_bytes(), &root, &peer_ik)
+        .map_err(|e| format!("Call signal encryption failed: {e}"))?;
+    let body_b64 = base64::engine::general_purpose::STANDARD.encode(&ct);
     let base = default_messagebox_base(services);
-    let url = format!("{base}/sendMessage");
-    let headers = build_messagebox_auth_headers(&root, "POST", CALL_SIGNAL_BOX, now_ms())?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
-    let mut req = client.post(&url).json(&json!({
-        "recipient": peer_identity_key,
-        "messageBox": CALL_SIGNAL_BOX,
-        "body": json!({ "kind": signal_kind, "at": now_ms() }).to_string(),
-    }));
-    for (k, v) in headers {
-        req = req.header(k, v);
-    }
-    let resp = req.send().await.map_err(|e| format!("Call signal failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Call signal rejected (HTTP {})", resp.status().as_u16()));
+    let status = send_message_status(&client, &base, &root, &peer_ik, CALL_SIGNAL_BOX, &body_b64)
+        .await
+        .ok_or_else(|| "Call signal failed: could not reach messagebox".to_string())?;
+    if !(200..300).contains(&status) {
+        return Err(format!("Call signal rejected (HTTP {status})"));
     }
     Ok(())
 }
@@ -727,5 +784,54 @@ mod tests {
         let legacy_ct = brc78_encrypt(json!({ "v": 2, "kind": "answer" }).to_string().as_bytes(), &alice_root, &alice_ik).unwrap();
         let legacy_b64 = base64::engine::general_purpose::STANDARD.encode(&legacy_ct);
         assert_eq!(open_vault_link_signal(&alice_root, &legacy_b64).unwrap()["kind"], "answer");
+    }
+
+    #[test]
+    fn brc78_chat_and_call_signals_enforce_sender_binding_and_reject_plaintext() {
+        let alice = SecretKeyBytes::random();
+        let bob = SecretKeyBytes::random();
+        let eve = SecretKeyBytes::random();
+        let alice_ik = alice.public_key_hex().unwrap().to_ascii_lowercase();
+        let bob_ik = bob.public_key_hex().unwrap().to_ascii_lowercase();
+        let eve_ik = eve.public_key_hex().unwrap().to_ascii_lowercase();
+
+        // Chat: genuine BRC-78 envelope authenticates Alice and rejects spoofed metadata or inner sender.
+        let chat_payload = json!({ "v": 1, "kind": "chat", "sender": alice_ik, "text": "hi" }).to_string();
+        let chat_ct = brc78_encrypt(chat_payload.as_bytes(), &alice, &bob_ik).unwrap();
+        let chat_b64 = base64::engine::general_purpose::STANDARD.encode(&chat_ct);
+        let (sender, val) = decrypt_peer_chat_envelope_authenticated(&bob, &chat_b64, Some(&alice_ik)).unwrap();
+        assert_eq!(sender, alice_ik);
+        assert_eq!(val["text"], "hi");
+        // Spoofed messagebox sender metadata is rejected.
+        assert!(decrypt_peer_chat_envelope_authenticated(&bob, &chat_b64, Some(&eve_ik)).is_err());
+        // Inner payload claiming to be Alice while encrypted by Eve is rejected.
+        let spoofed_inner = json!({ "v": 1, "kind": "chat", "sender": alice_ik, "text": "imposter" }).to_string();
+        let eve_ct = brc78_encrypt(spoofed_inner.as_bytes(), &eve, &bob_ik).unwrap();
+        let eve_b64 = base64::engine::general_purpose::STANDARD.encode(&eve_ct);
+        assert!(decrypt_peer_chat_envelope_authenticated(&bob, &eve_b64, None).is_err());
+
+        // Call signals: plaintext JSON is strictly rejected.
+        let mut snap = CallSnapshot::default();
+        assert!(apply_authenticated_call_signal(&bob, r#"{"kind":"offer"}"#, Some(&alice_ik), &mut snap).is_err());
+        assert_eq!(snap.state, "idle");
+
+        // Genuine encrypted offer from Alice sets incoming call bound to Alice.
+        let offer_ct = brc78_encrypt(json!({ "v": 1, "kind": "offer", "sender": alice_ik }).to_string().as_bytes(), &alice, &bob_ik).unwrap();
+        let offer_b64 = base64::engine::general_purpose::STANDARD.encode(&offer_ct);
+        assert_eq!(apply_authenticated_call_signal(&bob, &offer_b64, Some(&alice_ik), &mut snap).unwrap(), true);
+        assert_eq!(snap.state, "incoming");
+        assert_eq!(snap.peer_id, alice_ik);
+
+        // Third-party hangup from Eve cannot terminate Alice's call.
+        let eve_hangup_ct = brc78_encrypt(json!({ "v": 1, "kind": "hangup", "sender": eve_ik }).to_string().as_bytes(), &eve, &bob_ik).unwrap();
+        let eve_hangup_b64 = base64::engine::general_purpose::STANDARD.encode(&eve_hangup_ct);
+        assert!(apply_authenticated_call_signal(&bob, &eve_hangup_b64, Some(&eve_ik), &mut snap).is_err());
+        assert_eq!(snap.state, "incoming");
+
+        // Genuine hangup from Alice ends the call.
+        let alice_hangup_ct = brc78_encrypt(json!({ "v": 1, "kind": "hangup", "sender": alice_ik }).to_string().as_bytes(), &alice, &bob_ik).unwrap();
+        let alice_hangup_b64 = base64::engine::general_purpose::STANDARD.encode(&alice_hangup_ct);
+        assert_eq!(apply_authenticated_call_signal(&bob, &alice_hangup_b64, Some(&alice_ik), &mut snap).unwrap(), true);
+        assert_eq!(snap.state, "ended");
     }
 }

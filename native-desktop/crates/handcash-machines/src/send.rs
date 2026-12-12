@@ -36,6 +36,16 @@ pub struct SendContext {
     pub friend_label: Option<String>,
     pub payee_identity_key: Option<String>,
     pub error: Option<String>,
+    /// Set when a signed transaction was durably committed and queued for automatic
+    /// broadcast retry (HC-S30-02, HC-S33-01). Never treated as Failure.
+    pub queued_txid: Option<String>,
+    pub retry_reason: Option<String>,
+}
+
+impl SendContext {
+    pub fn is_queued_for_retry(&self) -> bool {
+        self.queued_txid.is_some()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -57,6 +67,12 @@ pub enum SendEvent {
     Refuse,
     Back,
     Confirm,
+    /// Signed-and-committed transaction whose initial broadcast was retryable;
+    /// stays in pending `Handoff` with retry context rather than failing (HC-S30-02, HC-S33-01).
+    QueueForRetry {
+        txid: String,
+        reason: String,
+    },
     Fail { error: String },
     Reset,
 }
@@ -181,8 +197,16 @@ impl HandCashChart for SendMachine {
                 SendState::Editing(SendEditingState::Amount(SendAmountState::Idle))
             }
             (SendState::Confirming, SendEvent::Confirm) => SendState::Handoff,
+            (SendState::Confirming | SendState::Handoff, SendEvent::QueueForRetry { txid, reason }) => {
+                ctx.error = None;
+                ctx.queued_txid = Some(txid.trim().to_ascii_lowercase());
+                ctx.retry_reason = Some(reason);
+                SendState::Handoff
+            }
             (SendState::Confirming | SendState::Handoff, SendEvent::Fail { error }) => {
                 ctx.error = Some(error);
+                ctx.queued_txid = None;
+                ctx.retry_reason = None;
                 SendState::Failure
             }
             (SendState::Handoff, SendEvent::Reset) => {
@@ -330,5 +354,26 @@ mod tests {
         );
         actor.send(SendEvent::Back);
         assert_eq!(actor.state_attr(), "editing:amount:idle");
+    }
+
+    #[test]
+    fn retryable_broadcast_records_queued_for_retry_instead_of_failure() {
+        let mut actor = drafted();
+        actor.send(SendEvent::Next);
+        actor.send(SendEvent::Review);
+        actor.send(SendEvent::Confirm);
+        assert_eq!(actor.state_attr(), "handoff");
+        actor.send(SendEvent::QueueForRetry {
+            txid: "AABB".into(),
+            reason: "arcade unreachable".into(),
+        });
+        assert_eq!(actor.state_attr(), "handoff");
+        assert!(actor.context().is_queued_for_retry());
+        assert_eq!(actor.context().queued_txid.as_deref(), Some("aabb"));
+        assert_eq!(actor.context().retry_reason.as_deref(), Some("arcade unreachable"));
+        assert_eq!(actor.context().error, None);
+        actor.send(SendEvent::Reset);
+        assert!(!actor.context().is_queued_for_retry());
+        assert_eq!(actor.state_attr(), "editing:destination");
     }
 }

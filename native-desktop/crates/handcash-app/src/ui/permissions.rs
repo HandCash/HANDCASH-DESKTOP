@@ -12,8 +12,12 @@
 //! - `src/components/ConnectPermissionDialog.tsx`
 //! - `src/components/ActionPermissionDialog.tsx`
 
-use crate::icons::{CheckIcon, CloseIcon, CollectablesIcon};
+use crate::icons::CollectablesIcon;
 use crate::ui::apps::{AppAvatar, ScopeIcon};
+use crate::ui::chrome::{
+    use_wallet_action_dock, ActionIcon, ActionTone, DockActionSpec, DockSpec,
+    WalletActionBarFooter, WalletActionBarInline, WalletActionDock,
+};
 use crate::ui::primitives::DeferredImage;
 use aeon_dioxus::use_aeon_machine;
 use aeon_ui::{button, prompt, segment_group};
@@ -160,6 +164,9 @@ pub struct WalletRequestActions {
 }
 
 /// 1:1 port of `src/components/WalletRequestTemplate.tsx`.
+/// Docks into `WalletActionDock` when `placement == "nav"` and a dock context is present
+/// (unless `use_dock` is false, e.g. compact permission requests using their own bottom-bar bridge),
+/// and renders `WalletActionBarInline` when `placement == "inline"`.
 #[component]
 pub fn WalletRequestTemplate(
     scope: String,
@@ -167,11 +174,60 @@ pub fn WalletRequestTemplate(
     actions: WalletRequestActions,
     #[props(default = "nav".to_string())] placement: String,
     #[props(default)] class: Option<String>,
+    #[props(default)] dock_spec_override: Option<DockSpec>,
+    #[props(default = true)] use_dock: bool,
+    #[props(default)] on_tertiary: Option<EventHandler<()>>,
     #[props(default)] on_secondary: Option<EventHandler<()>>,
     #[props(default)] on_primary: Option<EventHandler<()>>,
     children: Element,
 ) -> Element {
-    let inline = placement == "inline";
+    let spec = dock_spec_override.unwrap_or_else(|| DockSpec {
+        aria_label: "Wallet decision",
+        secondary: Some(
+            DockActionSpec::new_owned(
+                "secondary",
+                actions.secondary_label.clone(),
+                ActionTone::Danger,
+                ActionIcon::Close,
+            )
+            .disabled(actions.secondary_disabled),
+        ),
+        primary: DockActionSpec::new_owned(
+            "primary",
+            actions.primary_label.clone(),
+            ActionTone::Primary,
+            ActionIcon::Check,
+        )
+        .disabled(actions.primary_disabled),
+    });
+    let dock = if placement == "nav" && use_dock {
+        WalletActionDock::try_use()
+    } else {
+        None
+    };
+    let inline = placement == "inline" || (placement == "nav" && use_dock && dock.is_none());
+    use_wallet_action_dock(
+        dock,
+        dock.is_some().then(|| spec.clone()),
+        move |action_id| match action_id {
+            "tertiary" => {
+                if let Some(cb) = on_tertiary {
+                    cb.call(());
+                }
+            }
+            "secondary" => {
+                if let Some(cb) = on_secondary {
+                    cb.call(());
+                }
+            }
+            "primary" => {
+                if let Some(cb) = on_primary {
+                    cb.call(());
+                }
+            }
+            _ => {}
+        },
+    );
     let cls = format!(
         "permission-request-panel {} {}",
         if inline { "permission-request-panel--column" } else { "" },
@@ -185,30 +241,27 @@ pub fn WalletRequestTemplate(
             "data-aeon-state": "{st}",
             if inline {
                 div { class: "permission-request-scroll", {children} }
-                div {
-                    class: "wallet-action-bar connect-actions permission-request-actions",
-                    role: "group",
-                    aria_label: "{actions.aria_label}",
-                    button::Root {
-                        variant: button::ButtonVariant::Ghost,
-                        class: "btn btn-ghost btn-danger",
-                        disabled: actions.secondary_disabled,
-                        onclick: move |_| {
-                            if let Some(cb) = on_secondary { cb.call(()); }
-                        },
-                        CloseIcon { size: 18 }
-                        button::Label { "{actions.secondary_label}" }
-                    }
-                    button::Root {
-                        variant: button::ButtonVariant::Solid,
-                        class: "btn btn-primary",
-                        disabled: actions.primary_disabled,
-                        onclick: move |_| {
-                            if let Some(cb) = on_primary { cb.call(()); }
-                        },
-                        CheckIcon { size: 18 }
-                        button::Label { "{actions.primary_label}" }
-                    }
+                WalletActionBarInline {
+                    spec,
+                    class: Some("connect-actions permission-request-actions".to_string()),
+                    on_action: move |action_id| match action_id {
+                        "tertiary" => {
+                            if let Some(cb) = on_tertiary {
+                                cb.call(());
+                            }
+                        }
+                        "secondary" => {
+                            if let Some(cb) = on_secondary {
+                                cb.call(());
+                            }
+                        }
+                        "primary" => {
+                            if let Some(cb) = on_primary {
+                                cb.call(());
+                            }
+                        }
+                        _ => {}
+                    },
                 }
             } else {
                 {children}
@@ -1034,6 +1087,7 @@ pub fn PermissionRequestPanel(
             state: Some(state),
             actions,
             placement,
+            use_dock: nav_dock.is_none(),
             on_secondary: Some(on_secondary),
             on_primary: Some(on_primary),
             div { class: "connect-app-hero",
@@ -1190,53 +1244,59 @@ pub fn CompactPermissionNavFooter(
         .as_ref()
         .map(|d| d.secondary_label.clone())
         .unwrap_or_else(|| "Deny".into());
-    // Match TS WalletActionBar: Cancel/Deny (danger secondaries) never rest selected.
-    let cta_attr = if primary_disabled { None } else { Some("primary") };
+    let spec = DockSpec {
+        aria_label: "Permission decision",
+        secondary: Some(
+            DockActionSpec::new_owned(
+                "deny",
+                secondary_label,
+                ActionTone::Danger,
+                ActionIcon::Close,
+            )
+            .disabled(secondary_disabled),
+        ),
+        primary: DockActionSpec::new_owned(
+            "approve",
+            primary_label,
+            ActionTone::Primary,
+            ActionIcon::Check,
+        )
+        .disabled(primary_disabled),
+    };
     rsx! {
-        footer {
-            class: "wallet-action-bar wallet-action-bar--nav",
-            role: "group",
-            aria_label: "Permission decision",
-            "data-cta": cta_attr,
-            span { class: "wallet-action-slot wallet-action-slot--neutral",
-                button {
-                    r#type: "button",
-                    class: "wallet-nav-tab wallet-nav-tab-danger",
-                    disabled: secondary_disabled,
-                    onclick: move |_| {
-                        if secondary_disabled { return; }
-                        if let Some(mut trig) = nav_trigger {
-                            trig.set(Some((request_id, false)));
-                        } else {
-                            let _ = crate::brc100_native::resolve_pending_permission(request_id, false);
-                        }
-                    },
-                    span { class: "wallet-nav-tab-icon", CloseIcon { size: 18 } }
-                    span { class: "wallet-nav-tab-label", "{secondary_label}" }
-                    span { class: "wallet-nav-tab-label-short", "{secondary_label}" }
+        WalletActionBarFooter {
+            spec,
+            on_action: move |action_id| match action_id {
+                "deny" => {
+                    if secondary_disabled {
+                        return;
+                    }
+                    if let Some(mut trig) = nav_trigger {
+                        trig.set(Some((request_id, false)));
+                    } else {
+                        let _ = crate::brc100_native::resolve_pending_permission(request_id, false);
+                    }
                 }
-            }
-            span {
-                class: if primary_disabled { "wallet-action-slot wallet-action-slot--neutral" } else { "wallet-action-slot wallet-action-slot--primary" },
-                "data-highlighted": if !primary_disabled { Some("") } else { None },
-                button {
-                    r#type: "button",
-                    class: "wallet-nav-tab wallet-nav-tab-accept",
-                    disabled: primary_disabled,
-                    "data-selected": if !primary_disabled { Some("") } else { None },
-                    onclick: move |_| {
-                        if primary_disabled { return; }
-                        if let Some(mut trig) = nav_trigger {
-                            trig.set(Some((request_id, true)));
-                        } else {
-                            let _ = resolve_permission_allow(request_id, is_connect, &origin, &app_name, &title, None, toast);
-                        }
-                    },
-                    span { class: "wallet-nav-tab-icon", CheckIcon { size: 18 } }
-                    span { class: "wallet-nav-tab-label", "{primary_label}" }
-                    span { class: "wallet-nav-tab-label-short", "{primary_label}" }
+                "approve" => {
+                    if primary_disabled {
+                        return;
+                    }
+                    if let Some(mut trig) = nav_trigger {
+                        trig.set(Some((request_id, true)));
+                    } else {
+                        let _ = resolve_permission_allow(
+                            request_id,
+                            is_connect,
+                            &origin,
+                            &app_name,
+                            &title,
+                            None,
+                            toast,
+                        );
+                    }
                 }
-            }
+                _ => {}
+            },
         }
     }
 }

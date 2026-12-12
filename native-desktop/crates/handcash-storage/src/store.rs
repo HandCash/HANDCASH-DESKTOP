@@ -56,6 +56,7 @@ pub enum UtxoState {
     Spent,
     Quarantined,
     DoubleSpent,
+    ReorgOrphaned,
 }
 
 impl UtxoState {
@@ -67,6 +68,7 @@ impl UtxoState {
             Self::Spent => "spent",
             Self::Quarantined => "quarantined",
             Self::DoubleSpent => "double_spent",
+            Self::ReorgOrphaned => "reorg_orphaned",
         }
     }
 
@@ -78,6 +80,7 @@ impl UtxoState {
             "spent" => Some(Self::Spent),
             "quarantined" => Some(Self::Quarantined),
             "double_spent" => Some(Self::DoubleSpent),
+            "reorg_orphaned" => Some(Self::ReorgOrphaned),
             _ => None,
         }
     }
@@ -393,6 +396,15 @@ impl AccountStore {
         f(&mut conn)
     }
 
+    /// Query the active `PRAGMA synchronous` level on the writer connection
+    /// (`0=OFF`, `1=NORMAL`, `2=FULL`, `3=EXTRA`).
+    pub fn writer_synchronous_mode(&self) -> Result<i64, StorageError> {
+        self.with_writer(|conn| {
+            let mode: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+            Ok(mode)
+        })
+    }
+
     /// Store an immutable content-addressed blob once, returning its lowercase SHA-256 hex key.
     pub fn put_blob(&self, kind: &str, data: &[u8], now_ms: i64) -> Result<String, StorageError> {
         let hash = encode_hex(&sha256(data));
@@ -563,7 +575,7 @@ impl AccountStore {
                  WHERE u.is_change = 1
                    AND u.state IN ('spendable', 'unconfirmed_change')
                    AND u.satoshis > 0
-                   AND COALESCE(t.status, 'mined') NOT IN ('proven_rejected', 'rejected', 'invalidated', 'abandoned')
+                   AND COALESCE(t.status, 'mined') NOT IN ('proven_rejected', 'rejected', 'invalidated', 'abandoned', 'reorg_orphaned')
                  ORDER BY
                     CASE WHEN (t.raw_blob_hash IS NOT NULL OR t.beef_blob_hash IS NOT NULL) THEN 0 ELSE 1 END,
                     CASE
@@ -615,7 +627,7 @@ impl AccountStore {
                  WHERE u.is_change = 1
                    AND u.state IN ('spendable', 'unconfirmed_change')
                    AND u.satoshis > 0
-                   AND COALESCE(t.status, 'mined') NOT IN ('proven_rejected', 'rejected', 'invalidated', 'abandoned')
+                   AND COALESCE(t.status, 'mined') NOT IN ('proven_rejected', 'rejected', 'invalidated', 'abandoned', 'reorg_orphaned')
                  ORDER BY
                     CASE WHEN (t.raw_blob_hash IS NOT NULL OR t.beef_blob_hash IS NOT NULL) THEN 0 ELSE 1 END,
                     CASE
@@ -1533,6 +1545,10 @@ impl AccountStore {
     }
 
     /// Insert or update a UTXO row (used by chain ingest and bootstrap import).
+    ///
+    /// Preserves terminal and protected local states (`spent`, `double_spent`, `reserved`,
+    /// and `quarantined`) so background chain/sync upserts can never clobber active spend
+    /// reservations or quarantine flags back to spendable (HC-S06-02).
     pub fn upsert_utxo(&self, rec: &UtxoRecord, now_ms: i64) -> Result<(), StorageError> {
         self.with_writer(|conn| {
             conn.execute(
@@ -1541,7 +1557,10 @@ impl AccountStore {
                     derivation_json, script_blob_hash, spent_by_txid, created_at_ms, updated_at_ms
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
                  ON CONFLICT(outpoint) DO UPDATE SET
-                    state = CASE WHEN utxos.state = 'spent' THEN 'spent' ELSE excluded.state END,
+                    state = CASE
+                        WHEN utxos.state IN ('spent', 'double_spent', 'reserved', 'quarantined', 'reorg_orphaned') THEN utxos.state
+                        ELSE excluded.state
+                    END,
                     spent_by_txid = COALESCE(utxos.spent_by_txid, excluded.spent_by_txid),
                     derivation_json = COALESCE(excluded.derivation_json, utxos.derivation_json),
                     script_blob_hash = COALESCE(excluded.script_blob_hash, utxos.script_blob_hash),
@@ -1718,10 +1737,15 @@ impl AccountStore {
                          WHERE t.txid = utxos.txid
                            AND t.status IN ('proven_rejected', 'rejected', 'invalidated', 'abandoned')
                      ) THEN 'quarantined'
+                     WHEN EXISTS (
+                         SELECT 1 FROM transactions t
+                         WHERE t.txid = utxos.txid
+                           AND t.status = 'reorg_orphaned'
+                     ) THEN 'reorg_orphaned'
                      WHEN is_change = 1 AND EXISTS (
                          SELECT 1 FROM transactions t
                          WHERE t.txid = utxos.txid
-                           AND t.status IN ('draft', 'signed', 'queued', 'accepted', 'broadcast', 'seen', 'reorg_orphaned')
+                           AND t.status IN ('draft', 'signed', 'nosend', 'queued', 'accepted', 'broadcast', 'seen')
                      ) THEN 'unconfirmed_change'
                      ELSE 'spendable'
                  END,
@@ -1747,10 +1771,15 @@ impl AccountStore {
                              WHERE t.txid = utxos.txid
                                AND t.status IN ('proven_rejected', 'rejected', 'invalidated', 'abandoned')
                          ) THEN 'quarantined'
+                         WHEN EXISTS (
+                             SELECT 1 FROM transactions t
+                             WHERE t.txid = utxos.txid
+                               AND t.status = 'reorg_orphaned'
+                         ) THEN 'reorg_orphaned'
                          WHEN is_change = 1 AND EXISTS (
                              SELECT 1 FROM transactions t
                              WHERE t.txid = utxos.txid
-                               AND t.status IN ('draft', 'signed', 'queued', 'accepted', 'broadcast', 'seen', 'reorg_orphaned')
+                               AND t.status IN ('draft', 'signed', 'nosend', 'queued', 'accepted', 'broadcast', 'seen')
                          ) THEN 'unconfirmed_change'
                          ELSE 'spendable'
                      END,
@@ -1768,7 +1797,25 @@ impl AccountStore {
     /// Seals inputs as `spent`, inserts new outputs, writes `transactions(status='signed')`,
     /// updates `activity_view`, appends an immutable `facts` entry, and enqueues `outbox`.
     pub fn commit_signed_tx(&self, commit: &CommitSignedTx) -> Result<String, StorageError> {
+        self.commit_signed_tx_with_options(commit, true, &[])
+    }
+
+    /// Atomic point-of-no-return commit with explicit `enqueue_broadcast` (`noSend` isolation,
+    /// HC-S11-01) and optional `extra_spent_outpoints` (atomic custom-input sealing, HC-S11-06).
+    ///
+    /// When `enqueue_broadcast` is `false`, NO durable `broadcast` outbox row or proof polling
+    /// request is created and the transaction is recorded with status `'nosend'`.
+    /// Any `extra_spent_outpoints` present in local `utxos` are validated and sealed as `'spent'`
+    /// inside the same `BEGIN IMMEDIATE` transaction (failing closed on conflict).
+    pub fn commit_signed_tx_with_options(
+        &self,
+        commit: &CommitSignedTx,
+        enqueue_broadcast: bool,
+        extra_spent_outpoints: &[String],
+    ) -> Result<String, StorageError> {
         self.with_writer(|conn| {
+            // HC-S06-01: guarantee synchronous = FULL before point-of-no-return spend commits.
+            conn.pragma_update(None, "synchronous", "FULL")?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
             let raw_hash = encode_hex(&sha256(&commit.raw_tx));
@@ -1792,7 +1839,10 @@ impl AccountStore {
             // Verify every spent input is owned by this reservation (or spendable), capture its
             // P2PKH pubKeyHash for BRC-264 durable retirement, and mark spent.
             let mut spent_pub_key_hashes: BTreeSet<String> = BTreeSet::new();
+            let mut sealed_outpoints: BTreeSet<String> = BTreeSet::new();
             for op in &commit.spent_outpoints {
+                let op_low = op.trim().to_ascii_lowercase();
+                sealed_outpoints.insert(op_low);
                 let script_opt: Option<Vec<u8>> = tx
                     .query_row(
                         "SELECT b.data FROM utxos u
@@ -1824,6 +1874,46 @@ impl AccountStore {
                 }
             }
 
+            // HC-S11-06: Atomically validate and seal any locally tracked custom inputs inside
+            // the same SQLite transaction before broadcast.
+            for raw_op in extra_spent_outpoints {
+                let op_low = raw_op.trim().to_ascii_lowercase();
+                if op_low.is_empty() || !sealed_outpoints.insert(op_low.clone()) {
+                    continue;
+                }
+                let existing: Option<(String, String, Option<String>, Option<Vec<u8>>)> = tx
+                    .query_row(
+                        "SELECT u.outpoint, u.state, u.lock_owner, b.data
+                         FROM utxos u
+                         LEFT JOIN blobs b ON b.sha256 = u.script_blob_hash
+                         WHERE lower(u.outpoint) = ?1",
+                        [&op_low],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?;
+                if let Some((stored_op, st, owner, script_opt)) = existing {
+                    let allowed = owner.as_deref() == Some(commit.intent_id.as_str())
+                        || matches!(st.as_str(), "spendable" | "unconfirmed_change");
+                    if !allowed {
+                        return Err(StorageError::Conflict(format!(
+                            "cannot seal custom input {stored_op}: state is {st}"
+                        )));
+                    }
+                    if let Some(script) = script_opt.as_deref() {
+                        if let Some(pkh) = pub_key_hash_hex_from_p2pkh(script) {
+                            spent_pub_key_hashes.insert(pkh);
+                        }
+                    }
+                    tx.execute(
+                        "UPDATE utxos
+                         SET state = 'spent', spent_by_txid = ?1, lock_owner = NULL,
+                             lock_expires_at_ms = NULL, updated_at_ms = ?2
+                         WHERE outpoint = ?3",
+                        params![commit.txid, commit.now_ms, stored_op],
+                    )?;
+                }
+            }
+
             // BRC-264 §1.3 & §5.1: durably retire every spent input key BEFORE broadcast.
             for pkh in &spent_pub_key_hashes {
                 tx.execute(
@@ -1839,19 +1929,21 @@ impl AccountStore {
                 )?;
             }
 
-            // Record transaction as 'signed'.
+            // Record transaction as 'signed' (or 'nosend' when broadcast is explicitly disabled).
+            let initial_status = if enqueue_broadcast { "signed" } else { "nosend" };
             tx.execute(
                 "INSERT INTO transactions (
                     txid, status, is_outgoing, satoshis, fee_sats, description,
                     raw_blob_hash, beef_blob_hash, created_at_ms, updated_at_ms
-                 ) VALUES (?1, 'signed', 1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                 ) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
                  ON CONFLICT(txid) DO UPDATE SET
-                    status = CASE WHEN transactions.status = 'mined' THEN 'mined' ELSE 'signed' END,
+                    status = CASE WHEN transactions.status = 'mined' THEN 'mined' ELSE excluded.status END,
                     raw_blob_hash = COALESCE(transactions.raw_blob_hash, excluded.raw_blob_hash),
                     beef_blob_hash = COALESCE(transactions.beef_blob_hash, excluded.beef_blob_hash),
                     updated_at_ms = excluded.updated_at_ms",
                 params![
                     commit.txid,
+                    initial_status,
                     commit.net_satoshis,
                     commit.fee_sats as i64,
                     commit.description,
@@ -1962,12 +2054,13 @@ impl AccountStore {
                 "INSERT OR REPLACE INTO activity_view (
                     activity_id, txid, kind, direction, satoshis, status,
                     title, counterparty, app_origin, sort_ts_ms
-                 ) VALUES (?1, ?2, ?3, 'out', ?4, 'signed', ?5, ?6, ?7, ?8)",
+                 ) VALUES (?1, ?2, ?3, 'out', ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     act_id,
                     commit.txid,
                     commit.kind,
                     commit.net_satoshis,
+                    initial_status,
                     commit.description,
                     commit.counterparty,
                     commit.app_origin,
@@ -1975,20 +2068,24 @@ impl AccountStore {
                 ],
             )?;
 
-            // Track lightweight proof request (no blob duplication).
-            tx.execute(
-                "INSERT OR IGNORE INTO proof_requests (txid, state, attempts, next_retry_at_ms, notified, updated_at_ms)
-                 VALUES (?1, 'pending', 0, ?2, 0, ?2)",
-                params![commit.txid, commit.now_ms],
-            )?;
+            // HC-S11-01: Never enqueue noSend transactions into durable broadcast outbox or
+            // proof polling.
+            if enqueue_broadcast {
+                // Track lightweight proof request (no blob duplication).
+                tx.execute(
+                    "INSERT OR IGNORE INTO proof_requests (txid, state, attempts, next_retry_at_ms, notified, updated_at_ms)
+                     VALUES (?1, 'pending', 0, ?2, 0, ?2)",
+                    params![commit.txid, commit.now_ms],
+                )?;
 
-            // Enqueue durable broadcast job.
-            let outbox_id = format!("broadcast:{}", commit.txid);
-            tx.execute(
-                "INSERT OR IGNORE INTO outbox (id, kind, txid, payload_blob_hash, attempts, next_retry_at_ms, status, created_at_ms, updated_at_ms)
-                 VALUES (?1, 'broadcast', ?2, ?3, 0, ?4, 'queued', ?4, ?4)",
-                params![outbox_id, commit.txid, beef_hash, commit.now_ms],
-            )?;
+                // Enqueue durable broadcast job.
+                let outbox_id = format!("broadcast:{}", commit.txid);
+                tx.execute(
+                    "INSERT OR IGNORE INTO outbox (id, kind, txid, payload_blob_hash, attempts, next_retry_at_ms, status, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'broadcast', ?2, ?3, 0, ?4, 'queued', ?4, ?4)",
+                    params![outbox_id, commit.txid, beef_hash, commit.now_ms],
+                )?;
+            }
 
             // Append immutable content-addressed fact.
             let fact_body = serde_json::json!({
@@ -2034,7 +2131,7 @@ impl AccountStore {
             tx.execute(
                 "UPDATE utxos
                  SET state = 'spendable', updated_at_ms = ?1
-                 WHERE txid = ?2 AND state = 'unconfirmed_change'",
+                 WHERE txid = ?2 AND state IN ('unconfirmed_change', 'reorg_orphaned')",
                 params![now_ms, txid],
             )?;
             tx.execute(
@@ -2229,31 +2326,228 @@ impl AccountStore {
         })
     }
 
+    fn normalize_header_hex32(raw: &str, field: &str) -> Result<String, StorageError> {
+        let norm = raw.trim().to_ascii_lowercase();
+        if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StorageError::InvalidInput(format!(
+                "invalid 32-byte hex for {field}: {raw}"
+            )));
+        }
+        Ok(norm)
+    }
+
     /// Persist a PoW-verified block header in SQLite WAL.
+    ///
+    /// Refuses unanchored `INSERT OR REPLACE` overwrites (`HC-S13-01`): if a different
+    /// header already exists at `header.height`, callers must prove a heavier anchored
+    /// branch via [`Self::replace_headers_for_reorg`]. Also verifies `previous_hash`
+    /// linkage against any already-stored adjacent parent (`height - 1`) or child (`height + 1`).
     pub fn put_verified_header(
         &self,
         header: &BlockHeaderRow,
         now_ms: i64,
     ) -> Result<(), StorageError> {
+        let hash = Self::normalize_header_hex32(&header.hash, "header.hash")?;
+        let previous_hash =
+            Self::normalize_header_hex32(&header.previous_hash, "header.previous_hash")?;
+        let merkle_root =
+            Self::normalize_header_hex32(&header.merkle_root, "header.merkle_root")?;
         self.with_writer(|conn| {
-            conn.execute(
-                "INSERT OR REPLACE INTO block_headers (
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some((existing_hash, existing_mr)) = tx
+                .query_row(
+                    "SELECT hash, merkle_root FROM block_headers WHERE height = ?1",
+                    [header.height as i64],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?
+            {
+                if existing_hash.eq_ignore_ascii_case(&hash)
+                    && existing_mr.eq_ignore_ascii_case(&merkle_root)
+                {
+                    tx.commit()?;
+                    return Ok(());
+                }
+                return Err(StorageError::Conflict(format!(
+                    "refusing unanchored header overwrite at height {} (existing {}, candidate {})",
+                    header.height, existing_hash, hash
+                )));
+            }
+            if header.height > 0 {
+                if let Some(parent_hash) = tx
+                    .query_row(
+                        "SELECT hash FROM block_headers WHERE height = ?1",
+                        [(header.height - 1) as i64],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                {
+                    if !parent_hash.eq_ignore_ascii_case(&previous_hash) {
+                        return Err(StorageError::InvalidInput(format!(
+                            "header at height {} previous_hash {} does not link to stored parent {}",
+                            header.height, previous_hash, parent_hash
+                        )));
+                    }
+                }
+            }
+            if let Some(child_prev) = tx
+                .query_row(
+                    "SELECT previous_hash FROM block_headers WHERE height = ?1",
+                    [(header.height + 1) as i64],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                if !child_prev.eq_ignore_ascii_case(&hash) {
+                    return Err(StorageError::InvalidInput(format!(
+                        "header at height {} hash {} does not link to stored child previous_hash {}",
+                        header.height, hash, child_prev
+                    )));
+                }
+            }
+            tx.execute(
+                "INSERT INTO block_headers (
                     height, hash, version, previous_hash, merkle_root,
                     time, bits, nonce, verified_at_ms
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     header.height as i64,
-                    header.hash,
+                    hash,
                     header.version as i64,
-                    header.previous_hash,
-                    header.merkle_root,
+                    previous_hash,
+                    merkle_root,
                     header.time as i64,
                     header.bits as i64,
                     header.nonce as i64,
                     now_ms,
                 ],
             )?;
+            tx.commit()?;
             Ok(())
+        })
+    }
+
+    /// Atomically replace stored headers above `fork_height` with a verified heavier branch.
+    /// Requires an already-stored anchor header at `fork_height` whose hash matches
+    /// `branch[0].previous_hash`, and contiguous `previous_hash` linkage throughout `branch`.
+    pub fn replace_headers_for_reorg(
+        &self,
+        fork_height: u64,
+        branch: &[BlockHeaderRow],
+        now_ms: i64,
+    ) -> Result<usize, StorageError> {
+        if branch.is_empty() {
+            return Err(StorageError::InvalidInput(
+                "reorg branch must not be empty".into(),
+            ));
+        }
+        let mut normalized: Vec<(u64, String, u32, String, String, u32, u32, u32)> =
+            Vec::with_capacity(branch.len());
+        let mut expected_height = fork_height.saturating_add(1);
+        let mut expected_prev: Option<String> = None;
+        for hdr in branch {
+            if hdr.height != expected_height {
+                return Err(StorageError::InvalidInput(format!(
+                    "non-contiguous reorg branch height: expected {expected_height}, got {}",
+                    hdr.height
+                )));
+            }
+            let hash = Self::normalize_header_hex32(&hdr.hash, "branch.hash")?;
+            let prev = Self::normalize_header_hex32(&hdr.previous_hash, "branch.previous_hash")?;
+            let mr = Self::normalize_header_hex32(&hdr.merkle_root, "branch.merkle_root")?;
+            if let Some(ref exp_p) = expected_prev {
+                if &prev != exp_p {
+                    return Err(StorageError::InvalidInput(format!(
+                        "broken previous_hash link in reorg branch at height {}",
+                        hdr.height
+                    )));
+                }
+            }
+            expected_prev = Some(hash.clone());
+            expected_height = expected_height.saturating_add(1);
+            normalized.push((hdr.height, hash, hdr.version, prev, mr, hdr.time, hdr.bits, hdr.nonce));
+        }
+
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let anchor_hash: Option<String> = tx
+                .query_row(
+                    "SELECT hash FROM block_headers WHERE height = ?1",
+                    [fork_height as i64],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(anchor_hash) = anchor_hash else {
+                return Err(StorageError::InvalidInput(format!(
+                    "unanchored reorg: missing stored header at fork height {fork_height}"
+                )));
+            };
+            if !anchor_hash.eq_ignore_ascii_case(&normalized[0].3) {
+                return Err(StorageError::InvalidInput(format!(
+                    "unanchored reorg: branch[0].previous_hash {} != anchor hash {}",
+                    normalized[0].3, anchor_hash
+                )));
+            }
+            tx.execute(
+                "DELETE FROM block_headers WHERE height > ?1",
+                [fork_height as i64],
+            )?;
+            for (height, hash, version, prev, mr, time, bits, nonce) in &normalized {
+                tx.execute(
+                    "INSERT INTO block_headers (
+                        height, hash, version, previous_hash, merkle_root,
+                        time, bits, nonce, verified_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        *height as i64,
+                        hash,
+                        *version as i64,
+                        prev,
+                        mr,
+                        *time as i64,
+                        *bits as i64,
+                        *nonce as i64,
+                        now_ms,
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok(normalized.len())
+        })
+    }
+
+    /// List stored headers in `[min_height, max_height]` ordered by ascending height.
+    pub fn list_headers_range(
+        &self,
+        min_height: u64,
+        max_height: u64,
+    ) -> Result<Vec<BlockHeaderRow>, StorageError> {
+        if min_height > max_height {
+            return Ok(Vec::new());
+        }
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT height, hash, version, previous_hash, merkle_root, time, bits, nonce
+                 FROM block_headers
+                 WHERE height >= ?1 AND height <= ?2
+                 ORDER BY height ASC",
+            )?;
+            let mut out = Vec::new();
+            for row in stmt.query_map(params![min_height as i64, max_height as i64], |r| {
+                Ok(BlockHeaderRow {
+                    height: r.get::<_, i64>(0)?.max(0) as u64,
+                    hash: r.get(1)?,
+                    version: r.get::<_, i64>(2)?.max(0) as u32,
+                    previous_hash: r.get(3)?,
+                    merkle_root: r.get(4)?,
+                    time: r.get::<_, i64>(5)?.max(0) as u32,
+                    bits: r.get::<_, i64>(6)?.max(0) as u32,
+                    nonce: r.get::<_, i64>(7)?.max(0) as u32,
+                })
+            })? {
+                out.push(row?);
+            }
+            Ok(out)
         })
     }
 
@@ -2767,15 +3061,10 @@ impl AccountStore {
         let is_confirmed_double_spend = clean_conflict.is_some()
             || !norm_outpoints.is_empty()
             || status.eq_ignore_ascii_case("invalidated")
-            || low_reason.contains("double")
-            || low_reason.contains("already spent")
-            || low_reason.contains("utxo_spent")
-            || low_reason.contains("conflict");
-        let is_consensus_script_invalid = low_reason.contains("tx_invalid")
-            || low_reason.contains("script failed")
-            || low_reason.contains("op_equalverify")
-            || low_reason.contains("mandatory-script-verify")
-            || low_reason.contains("bad-txns")
+            || is_explicit_double_spend_reason(&low_reason);
+        let is_definite_permanent_non_double_spend = !is_confirmed_double_spend
+            && is_definite_permanent_consensus_rejection(&low_reason);
+        let is_consensus_script_invalid = is_definite_permanent_non_double_spend
             || low_reason.contains("blocked by rejected ancestor");
         let should_quarantine_change = is_confirmed_double_spend || is_consensus_script_invalid;
         let norm_status = if is_confirmed_double_spend {
@@ -2833,7 +3122,7 @@ impl AccountStore {
                          lock_owner = NULL,
                          lock_expires_at_ms = NULL,
                          updated_at_ms = ?1
-                     WHERE lower(txid) = ?2 AND state IN ('unconfirmed_change', 'spendable', 'reserved')",
+                     WHERE lower(txid) = ?2 AND state IN ('unconfirmed_change', 'spendable', 'reserved', 'reorg_orphaned')",
                     params![now_ms, tx_needle],
                 )?;
             }
@@ -2876,16 +3165,7 @@ impl AccountStore {
                         let op_low = op.to_ascii_lowercase();
                         let op_canon = op_low.replace('.', "_").replace(':', "_");
                         if !conflict_set.contains(op_canon.as_str()) {
-                            restored_non_conflicting += tx.execute(
-                                "UPDATE utxos
-                                 SET state = 'spendable',
-                                     spent_by_txid = NULL,
-                                     lock_owner = NULL,
-                                     lock_expires_at_ms = NULL,
-                                     updated_at_ms = ?1
-                                 WHERE lower(outpoint) = ?2 AND state = 'spent'",
-                                params![now_ms, op_low],
-                            )?;
+                            restored_non_conflicting += Self::restore_sealed_input_in_tx(&tx, &op_low, now_ms)?;
                         }
                     }
                 } else {
@@ -2908,6 +3188,24 @@ impl AccountStore {
                         }
                     }
                 }
+            } else if is_definite_permanent_non_double_spend {
+                // HC-S11-03 / HC-S06-04: Definite pre-broadcast or permanent consensus/script
+                // rejection (non-double-spend): the tx can never confirm on chain, so restore
+                // its sealed inputs automatically to their parent-appropriate state.
+                let spent_by_this: Vec<String> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT outpoint FROM utxos WHERE lower(spent_by_txid) = ?1 AND state = 'spent'",
+                    )?;
+                    let mut rows = Vec::new();
+                    for r in stmt.query_map([&tx_needle], |r| r.get::<_, String>(0))? {
+                        rows.push(r?);
+                    }
+                    rows
+                };
+                for op in &spent_by_this {
+                    let op_low = op.to_ascii_lowercase();
+                    restored_non_conflicting += Self::restore_sealed_input_in_tx(&tx, &op_low, now_ms)?;
+                }
             }
 
             let fact_body = serde_json::json!({
@@ -2923,6 +3221,40 @@ impl AccountStore {
             tx.commit()?;
             Ok(())
         })
+    }
+
+    fn restore_sealed_input_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        op_low: &str,
+        now_ms: i64,
+    ) -> Result<usize, rusqlite::Error> {
+        tx.execute(
+            "UPDATE utxos
+             SET state = CASE
+                     WHEN EXISTS (
+                         SELECT 1 FROM transactions t
+                         WHERE lower(t.txid) = lower(utxos.txid)
+                           AND t.status IN ('proven_rejected', 'rejected', 'invalidated', 'abandoned')
+                     ) THEN 'quarantined'
+                     WHEN EXISTS (
+                         SELECT 1 FROM transactions t
+                         WHERE lower(t.txid) = lower(utxos.txid)
+                           AND t.status = 'reorg_orphaned'
+                     ) THEN 'reorg_orphaned'
+                     WHEN is_change = 1 AND EXISTS (
+                         SELECT 1 FROM transactions t
+                         WHERE lower(t.txid) = lower(utxos.txid)
+                           AND t.status IN ('draft', 'signed', 'nosend', 'queued', 'accepted', 'broadcast', 'seen')
+                     ) THEN 'unconfirmed_change'
+                     ELSE 'spendable'
+                 END,
+                 spent_by_txid = NULL,
+                 lock_owner = NULL,
+                 lock_expires_at_ms = NULL,
+                 updated_at_ms = ?1
+             WHERE lower(outpoint) = ?2 AND state = 'spent'",
+            params![now_ms, op_low],
+        )
     }
 
     /// List distinct txids of `cached` (unconfirmed incoming) transactions that currently
@@ -2993,20 +3325,23 @@ impl AccountStore {
     }
 
     /// Transition a previously mined (or mempool) transaction to `reorg_orphaned` when header
-    /// verification detects its block was replaced by a heavier chain, and re-queue proof/broadcast.
+    /// verification detects its block was replaced by a heavier chain: clears stale
+    /// `bump_blob_hash` (HC-S13-02), marks the orphaned tx's own change/outputs non-spendable
+    /// (`reorg_orphaned`, HC-S06-03), and re-queues proof/broadcast.
     pub fn mark_tx_orphaned(
         &self,
         txid: &str,
         reason: &str,
         now_ms: i64,
     ) -> Result<bool, StorageError> {
+        let tx_needle = txid.trim().to_ascii_lowercase();
         let truncated_reason: String = reason.trim().chars().take(240).collect();
         self.with_writer(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let beef_hash: Option<String> = tx
                 .query_row(
-                    "SELECT beef_blob_hash FROM transactions WHERE txid = ?1",
-                    [txid],
+                    "SELECT beef_blob_hash FROM transactions WHERE lower(txid) = ?1",
+                    [&tx_needle],
                     |r| r.get(0),
                 )
                 .optional()?
@@ -3014,37 +3349,48 @@ impl AccountStore {
             let changed = tx.execute(
                 "UPDATE transactions
                  SET status = 'reorg_orphaned', block_height = NULL, merkle_root = NULL,
-                     failure_reason = ?1, updated_at_ms = ?2
-                 WHERE txid = ?3 AND status IN ('mined', 'seen', 'accepted', 'broadcast')",
-                params![truncated_reason, now_ms, txid],
+                     bump_blob_hash = NULL, failure_reason = ?1, updated_at_ms = ?2
+                 WHERE lower(txid) = ?3 AND status IN ('mined', 'seen', 'accepted', 'broadcast')",
+                params![truncated_reason, now_ms, tx_needle],
             )?;
             if changed == 0 {
                 return Ok(false);
             }
+            // HC-S06-03: Mark the orphaned tx's own outputs/change non-spendable so coin
+            // selection never builds on an orphaned block.
             tx.execute(
-                "UPDATE activity_view SET status = 'reorg_orphaned' WHERE txid = ?1",
-                [txid],
+                "UPDATE utxos
+                 SET state = 'reorg_orphaned',
+                     lock_owner = NULL,
+                     lock_expires_at_ms = NULL,
+                     updated_at_ms = ?1
+                 WHERE lower(txid) = ?2 AND state IN ('spendable', 'unconfirmed_change', 'reserved')",
+                params![now_ms, tx_needle],
+            )?;
+            tx.execute(
+                "UPDATE activity_view SET status = 'reorg_orphaned' WHERE lower(txid) = ?1",
+                [&tx_needle],
             )?;
             tx.execute(
                 "INSERT OR REPLACE INTO proof_requests (txid, state, attempts, next_retry_at_ms, notified, updated_at_ms)
                  VALUES (?1, 'pending', 0, ?2, 0, ?2)",
-                params![txid, now_ms],
+                params![tx_needle, now_ms],
             )?;
             if let Some(hash) = beef_hash.filter(|h| !h.trim().is_empty()) {
-                let outbox_id = format!("broadcast:{txid}");
+                let outbox_id = format!("broadcast:{tx_needle}");
                 tx.execute(
                     "INSERT INTO outbox (id, kind, txid, payload_blob_hash, attempts, next_retry_at_ms, status, last_error, last_tried_at_ms, created_at_ms, updated_at_ms)
                      VALUES (?1, 'broadcast', ?2, ?3, 0, ?4, 'queued', ?5, NULL, ?4, ?4)
                      ON CONFLICT(id) DO UPDATE SET status = 'queued', next_retry_at_ms = ?4, last_error = ?5, updated_at_ms = ?4",
-                    params![outbox_id, txid, hash, now_ms, truncated_reason],
+                    params![outbox_id, tx_needle, hash, now_ms, truncated_reason],
                 )?;
             }
             let fact_body = serde_json::json!({
-                "txid": txid,
+                "txid": tx_needle,
                 "reason": truncated_reason,
             })
             .to_string();
-            insert_fact_in_tx(&tx, "tx_orphaned", txid, &fact_body, now_ms)?;
+            insert_fact_in_tx(&tx, "tx_orphaned", &tx_needle, &fact_body, now_ms)?;
             tx.commit()?;
             Ok(true)
         })
@@ -3470,6 +3816,72 @@ fn map_activity_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ActivityRow> {
         app_origin: r.get(8)?,
         sort_ts_ms: r.get(9)?,
     })
+}
+
+/// Explicit double-spend reason classifier (HC-S12-01): rejects loose `"conflict"` / `"double"`
+/// substrings so unrelated HTTP 409 or policy errors never void a valid spend.
+pub fn is_explicit_double_spend_reason(reason: &str) -> bool {
+    let low = reason.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    [
+        "double_spend_attempted",
+        "double spend",
+        "double-spend",
+        "doublespend",
+        "utxo_spent",
+        "txn-mempool-conflict",
+        "already spent",
+        "already-spent",
+        "bad-txns-inputs-spent",
+    ]
+    .iter()
+    .any(|code| low.contains(code))
+}
+
+/// Definite pre-broadcast or permanent consensus/script rejection (non-double-spend)
+/// whose transaction can never confirm on chain (HC-S11-03, HC-S06-04).
+pub fn is_definite_permanent_consensus_rejection(reason: &str) -> bool {
+    let low = reason.trim().to_ascii_lowercase();
+    if low.is_empty() || is_explicit_double_spend_reason(&low) {
+        return false;
+    }
+    if low.contains("blocked by rejected ancestor")
+        || low.contains("service_unavailable")
+        || low.contains("node is syncing")
+        || low.contains("temporarily")
+        || low.contains("timeout")
+        || low.contains("timed out")
+    {
+        return false;
+    }
+    [
+        "tx_invalid",
+        "malformed",
+        "failed to parse transaction",
+        "tx-decode-failed",
+        "script failed",
+        "op_equalverify",
+        "mandatory-script-verify",
+        "non-mandatory-script-verify",
+        "bad-txns-vout-negative",
+        "bad-txns-vout-toolarge",
+        "bad-txns-vin-empty",
+        "bad-txns-vout-empty",
+        "bad-txns-oversize",
+        "bad-txns-in-belowout",
+        "bad-txns-nonfinal",
+        "pre_broadcast_rejected",
+        "pre-broadcast",
+        "invalid_script",
+        "invalid_signature",
+        "sig_verify_failed",
+        "payload is not beef",
+        "beef has no subject transaction",
+    ]
+    .iter()
+    .any(|marker| low.contains(marker))
 }
 
 #[cfg(test)]
@@ -4268,6 +4680,482 @@ mod tests {
         store.mark_tx_rejected(&tx_policy, "proven_rejected", "mempool policy rejected", None, 5_000).unwrap();
         let bal = store.balance_summary().unwrap();
         assert_eq!(bal.pending_change_sats, 40_000, "non-double-spend policy rejection must not hide change");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn writer_enforces_pragma_synchronous_full_on_open_and_spend_commit() {
+        let path = temp_db("pragma-sync-full");
+        let store = AccountStore::open(&path, 1).unwrap();
+        assert_eq!(
+            store.writer_synchronous_mode().unwrap(),
+            2,
+            "writer connection must default to PRAGMA synchronous = FULL (2)"
+        );
+
+        let parent = "ab".repeat(32);
+        let op = format!("{parent}.0");
+        store
+            .upsert_utxo(
+                &UtxoRecord {
+                    outpoint: op.clone(),
+                    txid: parent,
+                    vout: 0,
+                    satoshis: 50_000,
+                    basket: "default".into(),
+                    state: UtxoState::Spendable,
+                    is_change: true,
+                    derivation_json: None,
+                    script_blob_hash: None,
+                    spent_by_txid: None,
+                },
+                1_000,
+            )
+            .unwrap();
+
+        // Even if the connection pragma were lowered, commit_signed_tx must restore FULL.
+        store
+            .with_writer(|conn| {
+                conn.pragma_update(None, "synchronous", "NORMAL")?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.writer_synchronous_mode().unwrap(), 1);
+
+        store
+            .commit_signed_tx(&CommitSignedTx {
+                intent_id: "sync-full-1".into(),
+                txid: "cd".repeat(32),
+                raw_tx: vec![1, 2, 3],
+                atomic_beef: vec![4, 5, 6],
+                spent_outpoints: vec![op],
+                new_outputs: vec![],
+                kind: "send".into(),
+                net_satoshis: -50_000,
+                fee_sats: 100,
+                description: "Spend with FULL sync".into(),
+                counterparty: None,
+                app_origin: None,
+                now_ms: 2_000,
+            })
+            .unwrap();
+
+        assert_eq!(
+            store.writer_synchronous_mode().unwrap(),
+            2,
+            "commit_signed_tx must enforce PRAGMA synchronous = FULL (2)"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn upsert_utxo_preserves_reserved_quarantined_spent_and_double_spent() {
+        let path = temp_db("upsert-preserve-states");
+        let store = AccountStore::open(&path, 2).unwrap();
+
+        let make = |tag: &str, state: UtxoState, deriv: Option<&str>| -> UtxoRecord {
+            let txid = tag.repeat(32);
+            UtxoRecord {
+                outpoint: format!("{txid}.0"),
+                txid,
+                vout: 0,
+                satoshis: 10_000,
+                basket: "default".into(),
+                state,
+                is_change: true,
+                derivation_json: deriv.map(ToString::to_string),
+                script_blob_hash: None,
+                spent_by_txid: None,
+            }
+        };
+
+        let reserved_rec = make("11", UtxoState::Spendable, None);
+        let quarantined_rec = make("22", UtxoState::Quarantined, None);
+        let spent_rec = make("33", UtxoState::Spent, None);
+        let ds_rec = make("44", UtxoState::DoubleSpent, None);
+        let unconf_rec = make("55", UtxoState::UnconfirmedChange, None);
+
+        for rec in [&reserved_rec, &quarantined_rec, &spent_rec, &ds_rec, &unconf_rec] {
+            store.upsert_utxo(rec, 1_000).unwrap();
+        }
+        store
+            .reserve_utxos("intent-keep", &[reserved_rec.outpoint.clone()], 2_000, 60_000)
+            .unwrap();
+
+        // Simulate chain sync attempting to upsert all of them back to Spendable with enriched derivation.
+        for rec in [&reserved_rec, &quarantined_rec, &spent_rec, &ds_rec, &unconf_rec] {
+            let mut sync_rec = rec.clone();
+            sync_rec.state = UtxoState::Spendable;
+            sync_rec.derivation_json = Some("{\"enriched\":true}".into());
+            store.upsert_utxo(&sync_rec, 3_000).unwrap();
+        }
+
+        let all = store
+            .get_utxos_by_outpoints(&[
+                reserved_rec.outpoint.clone(),
+                quarantined_rec.outpoint.clone(),
+                spent_rec.outpoint.clone(),
+                ds_rec.outpoint.clone(),
+                unconf_rec.outpoint.clone(),
+            ])
+            .unwrap();
+        let state_of = |op: &str| all.iter().find(|u| u.outpoint == op).unwrap();
+
+        assert_eq!(state_of(&reserved_rec.outpoint).state, UtxoState::Reserved);
+        assert_eq!(state_of(&quarantined_rec.outpoint).state, UtxoState::Quarantined);
+        assert_eq!(state_of(&spent_rec.outpoint).state, UtxoState::Spent);
+        assert_eq!(state_of(&ds_rec.outpoint).state, UtxoState::DoubleSpent);
+        assert_eq!(
+            state_of(&unconf_rec.outpoint).state,
+            UtxoState::Spendable,
+            "unconfirmed_change must still promote to spendable on sync"
+        );
+        // Metadata enrichment still applies even while protected state is preserved.
+        assert_eq!(
+            state_of(&reserved_rec.outpoint).derivation_json.as_deref(),
+            Some("{\"enriched\":true}")
+        );
+
+        // A competing reservation must still be rejected because the active lock stayed intact.
+        assert!(store
+            .reserve_utxos("competing-intent", &[reserved_rec.outpoint.clone()], 4_000, 60_000)
+            .is_err());
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn nosend_commit_never_enqueues_outbox_and_atomic_custom_input_sealing_rejects_spent() {
+        let path = temp_db("nosend-and-custom-seal");
+        let store = AccountStore::open(&path, 2).unwrap();
+        let fund_tx = "11".repeat(32);
+        let custom_tx = "22".repeat(32);
+        let fund_op = format!("{fund_tx}.0");
+        let custom_op = format!("{custom_tx}.0");
+        for (op, tid, is_chg, sats) in [
+            (&fund_op, &fund_tx, true, 50_000u64),
+            (&custom_op, &custom_tx, false, 1u64),
+        ] {
+            store
+                .upsert_utxo(
+                    &UtxoRecord {
+                        outpoint: op.clone(),
+                        txid: tid.clone(),
+                        vout: 0,
+                        satoshis: sats,
+                        basket: if is_chg { "default" } else { "bnt" }.into(),
+                        state: UtxoState::Spendable,
+                        is_change: is_chg,
+                        derivation_json: None,
+                        script_blob_hash: None,
+                        spent_by_txid: None,
+                    },
+                    1_000,
+                )
+                .unwrap();
+        }
+
+        let nosend_txid = "33".repeat(32);
+        store
+            .commit_signed_tx_with_options(
+                &CommitSignedTx {
+                    intent_id: "nosend-1".into(),
+                    txid: nosend_txid.clone(),
+                    description: "noSend action".into(),
+                    kind: "action".into(),
+                    net_satoshis: -1_000,
+                    fee_sats: 100,
+                    counterparty: None,
+                    app_origin: None,
+                    spent_outpoints: vec![fund_op.clone()],
+                    new_outputs: vec![NewOutputSpec {
+                        vout: 0,
+                        satoshis: 49_000,
+                        basket: "default".into(),
+                        is_change: true,
+                        derivation_json: None,
+                        script_bytes: None,
+                    }],
+                    raw_tx: vec![1, 2, 3],
+                    atomic_beef: vec![4, 5, 6],
+                    now_ms: 2_000,
+                },
+                false,
+                std::slice::from_ref(&custom_op),
+            )
+            .unwrap();
+
+        // HC-S11-01: Zero outbox rows and excluded from recoverable broadcasts.
+        assert!(store.list_due_outbox(9_999_999, 32).unwrap().is_empty());
+        assert!(store.list_recoverable_broadcast_txids(32).unwrap().is_empty());
+
+        // HC-S11-06: Custom input was atomically sealed as spent in the same commit.
+        let rows = store.get_utxos_by_outpoints(&[custom_op.clone()]).unwrap();
+        assert_eq!(rows[0].state, UtxoState::Spent);
+        assert_eq!(rows[0].spent_by_txid.as_deref(), Some(nosend_txid.as_str()));
+
+        // Attempting a second commit sealing the already-spent custom input fails closed atomically
+        // and must not seal the new funding UTXO.
+        let chg_op = format!("{nosend_txid}.0");
+        let second_err = store.commit_signed_tx_with_options(
+            &CommitSignedTx {
+                intent_id: "nosend-2".into(),
+                txid: "44".repeat(32),
+                description: "conflicting custom".into(),
+                kind: "action".into(),
+                net_satoshis: -100,
+                fee_sats: 100,
+                counterparty: None,
+                app_origin: None,
+                spent_outpoints: vec![chg_op.clone()],
+                new_outputs: Vec::new(),
+                raw_tx: vec![7, 8, 9],
+                atomic_beef: vec![10, 11, 12],
+                now_ms: 3_000,
+            },
+            true,
+            std::slice::from_ref(&custom_op),
+        );
+        assert!(matches!(second_err, Err(StorageError::Conflict(_))));
+        assert_eq!(
+            store.get_utxos_by_outpoints(&[chg_op]).unwrap()[0].state,
+            UtxoState::UnconfirmedChange,
+            "rolled-back commit must leave funding UTXO unspent"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn reorg_orphan_demotes_outputs_excludes_from_coin_selection_and_clears_stale_bump() {
+        let path = temp_db("reorg-orphan-demote");
+        let store = AccountStore::open(&path, 2).unwrap();
+        let fund_tx = "a1".repeat(32);
+        let fund_op = format!("{fund_tx}.0");
+        store
+            .upsert_utxo(
+                &UtxoRecord {
+                    outpoint: fund_op.clone(),
+                    txid: fund_tx,
+                    vout: 0,
+                    satoshis: 80_000,
+                    basket: "default".into(),
+                    state: UtxoState::Spendable,
+                    is_change: true,
+                    derivation_json: None,
+                    script_blob_hash: None,
+                    spent_by_txid: None,
+                },
+                1_000,
+            )
+            .unwrap();
+
+        let mined_tx = "b2".repeat(32);
+        let chg_op = format!("{mined_tx}.0");
+        store
+            .commit_signed_tx(&CommitSignedTx {
+                intent_id: "reorg-1".into(),
+                txid: mined_tx.clone(),
+                description: "Mined send".into(),
+                kind: "send".into(),
+                net_satoshis: -30_000,
+                fee_sats: 100,
+                counterparty: None,
+                app_origin: None,
+                spent_outpoints: vec![fund_op],
+                new_outputs: vec![NewOutputSpec {
+                    vout: 0,
+                    satoshis: 50_000,
+                    basket: "default".into(),
+                    is_change: true,
+                    derivation_json: None,
+                    script_bytes: None,
+                }],
+                raw_tx: vec![1, 2, 3],
+                atomic_beef: vec![4, 5, 6],
+                now_ms: 2_000,
+            })
+            .unwrap();
+        store
+            .mark_tx_mined(&mined_tx, 900_000, &"cc".repeat(32), &[0xde, 0xad, 0xbe, 0xef], 3_000)
+            .unwrap();
+        assert!(store.get_tx_bump_bytes(&mined_tx).unwrap().is_some());
+        assert_eq!(store.list_spendable_funding_utxos().unwrap().len(), 1);
+
+        // Reorg orphans the block: stale BUMP cleared + outputs marked reorg_orphaned.
+        assert!(store.mark_tx_orphaned(&mined_tx, "Block replaced", 4_000).unwrap());
+        assert!(
+            store.get_tx_bump_bytes(&mined_tx).unwrap().is_none(),
+            "HC-S13-02: stale bump_blob_hash must be cleared on reorg orphan"
+        );
+        assert_eq!(
+            store.get_utxos_by_outpoints(&[chg_op.clone()]).unwrap()[0].state,
+            UtxoState::ReorgOrphaned,
+            "HC-S06-03: orphaned tx change must be marked reorg_orphaned"
+        );
+        assert!(
+            store.list_spendable_funding_utxos().unwrap().is_empty(),
+            "HC-S06-03: reorg_orphaned outputs must be excluded from coin selection"
+        );
+        assert!(store.list_spendable_funding_utxos_with_scripts().unwrap().is_empty());
+        assert_eq!(store.balance_summary().unwrap().displayed_sats, 0);
+
+        // Upsert sync cannot silently clobber reorg_orphaned back to spendable.
+        store
+            .upsert_utxo(
+                &UtxoRecord {
+                    outpoint: chg_op.clone(),
+                    txid: mined_tx.clone(),
+                    vout: 0,
+                    satoshis: 50_000,
+                    basket: "default".into(),
+                    state: UtxoState::Spendable,
+                    is_change: true,
+                    derivation_json: None,
+                    script_blob_hash: None,
+                    spent_by_txid: None,
+                },
+                4_500,
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_utxos_by_outpoints(&[chg_op.clone()]).unwrap()[0].state,
+            UtxoState::ReorgOrphaned
+        );
+
+        // Once re-mined with a fresh BUMP on the winning chain, outputs promote back to spendable.
+        store
+            .mark_tx_mined(&mined_tx, 900_001, &"dd".repeat(32), &[0xca, 0xfe], 5_000)
+            .unwrap();
+        assert_eq!(
+            store.get_utxos_by_outpoints(&[chg_op]).unwrap()[0].state,
+            UtxoState::Spendable
+        );
+        assert_eq!(store.get_tx_bump_bytes(&mined_tx).unwrap().as_deref(), Some(&[0xca, 0xfe][..]));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn loose_conflict_does_not_invalidate_while_permanent_consensus_reject_restores_inputs() {
+        let path = temp_db("conflict-and-perm-restore");
+        let store = AccountStore::open(&path, 2).unwrap();
+        let p1 = "c1".repeat(32);
+        let p2 = "c2".repeat(32);
+        let op1 = format!("{p1}.0");
+        let op2 = format!("{p2}.0");
+        for (op, tid, sats) in [(&op1, &p1, 25_000u64), (&op2, &p2, 35_000u64)] {
+            store
+                .upsert_utxo(
+                    &UtxoRecord {
+                        outpoint: op.clone(),
+                        txid: tid.clone(),
+                        vout: 0,
+                        satoshis: sats,
+                        basket: "default".into(),
+                        state: UtxoState::Spendable,
+                        is_change: true,
+                        derivation_json: None,
+                        script_blob_hash: None,
+                        spent_by_txid: None,
+                    },
+                    1_000,
+                )
+                .unwrap();
+        }
+
+        // 1. Loose 'conflict' string (HC-S12-01) must NOT flag inputs double_spent or invalidate.
+        let tx_loose = "d1".repeat(32);
+        store
+            .commit_signed_tx(&CommitSignedTx {
+                intent_id: "loose-1".into(),
+                txid: tx_loose.clone(),
+                description: "Send".into(),
+                kind: "send".into(),
+                net_satoshis: -10_000,
+                fee_sats: 100,
+                counterparty: None,
+                app_origin: None,
+                spent_outpoints: vec![op1.clone()],
+                new_outputs: vec![NewOutputSpec {
+                    vout: 0,
+                    satoshis: 14_900,
+                    basket: "default".into(),
+                    is_change: true,
+                    derivation_json: None,
+                    script_bytes: None,
+                }],
+                raw_tx: vec![1, 2],
+                atomic_beef: vec![3, 4],
+                now_ms: 2_000,
+            })
+            .unwrap();
+        store
+            .mark_tx_rejected(&tx_loose, "proven_rejected", "HTTP 409 Conflict: relay policy", None, 2_500)
+            .unwrap();
+        let meta1 = store.list_tx_lifecycle_map(std::slice::from_ref(&tx_loose)).unwrap();
+        assert_eq!(meta1[&tx_loose].status, "proven_rejected");
+        assert!(meta1[&tx_loose].double_spent_outpoints.is_empty());
+        assert_eq!(store.get_utxos_by_outpoints(&[op1]).unwrap()[0].state, UtxoState::Spent);
+
+        // 2. Definite permanent non-double-spend consensus rejection (HC-S11-03 / HC-S06-04)
+        // quarantines own change AND automatically restores sealed inputs.
+        let tx_bad = "d2".repeat(32);
+        let bad_chg = format!("{tx_bad}.0");
+        store
+            .commit_signed_tx(&CommitSignedTx {
+                intent_id: "perm-1".into(),
+                txid: tx_bad.clone(),
+                description: "Bad script tx".into(),
+                kind: "send".into(),
+                net_satoshis: -15_000,
+                fee_sats: 100,
+                counterparty: None,
+                app_origin: None,
+                spent_outpoints: vec![op2.clone()],
+                new_outputs: vec![NewOutputSpec {
+                    vout: 0,
+                    satoshis: 19_900,
+                    basket: "default".into(),
+                    is_change: true,
+                    derivation_json: None,
+                    script_bytes: None,
+                }],
+                raw_tx: vec![5, 6],
+                atomic_beef: vec![7, 8],
+                now_ms: 3_000,
+            })
+            .unwrap();
+        store
+            .mark_tx_rejected(
+                &tx_bad,
+                "proven_rejected",
+                "TX_INVALID (31): Script failed an OP_EQUALVERIFY operation",
+                None,
+                3_500,
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_utxos_by_outpoints(&[op2]).unwrap()[0].state,
+            UtxoState::Spendable,
+            "definite permanent non-double-spend consensus rejection must restore sealed input"
+        );
+        assert_eq!(
+            store.get_utxos_by_outpoints(&[bad_chg]).unwrap()[0].state,
+            UtxoState::Quarantined
+        );
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

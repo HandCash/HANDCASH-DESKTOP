@@ -89,7 +89,11 @@ pub fn find_ordinal_parent_vin(
     Ok(None)
 }
 
-/// Verify complete BRC-150 tip -> origin lineage strictly from `beef`.
+/// Verify complete BRC-150 tip -> true origin lineage strictly from `beef`.
+///
+/// Walks ALL the way back past re-inscriptions to the earliest 1-sat `ord` origin
+/// (`HC-S04-01`) and enforces AtomicBEEF subject binding when `beef.atomic_txid` is set
+/// (`HC-S04-04`).
 pub fn verify_lineage(
     tip_outpoint: &str,
     expected_origin: Option<&str>,
@@ -102,6 +106,15 @@ pub fn verify_lineage(
             missing_txid: None,
         };
     };
+    // Enforce AtomicBEEF subject binding when present (`HC-S04-04`).
+    if let Some(ref atomic) = beef.atomic_txid {
+        if !atomic.trim().eq_ignore_ascii_case(&cur_txid) {
+            return Brc150Verdict::Unproven {
+                reason: format!("AtomicBEEF subject {atomic} does not match tip txid {cur_txid}"),
+                missing_txid: None,
+            };
+        }
+    }
     let normalized_tip = format!("{cur_txid}.{cur_vout}");
     let normalized_expected = expected_origin
         .and_then(parse_outpoint)
@@ -110,6 +123,7 @@ pub fn verify_lineage(
     let cap = max_hops.clamp(1, 512);
     let mut path = Vec::new();
     let mut seen = HashSet::new();
+    let mut earliest_ord: Option<(String, OrdEnvelope, usize)> = None;
 
     for _hop in 0..cap {
         let cur_op = format!("{cur_txid}.{cur_vout}");
@@ -140,20 +154,15 @@ pub fn verify_lineage(
             };
         }
 
-        // Check if this output carries the origin `ord` inscription envelope.
-        if let Some(env) = parse_ord_envelope(&output.locking_script) {
-            if let Some(ref exp) = normalized_expected {
-                if exp != &cur_op {
-                    return Brc150Verdict::Unproven {
-                        reason: format!("found origin {cur_op}, expected {exp}"),
-                        missing_txid: None,
-                    };
-                }
-            }
-            return build_proven(cur_op, normalized_tip, path, env);
-        }
+        // Record any `ord` envelope on this hop, but DO NOT stop at a re-inscription (`HC-S04-01`):
+        // keep walking backward whenever a 1-sat FIFO parent exists so we always reach the true origin.
+        let cur_has_ord = if let Some(env) = parse_ord_envelope(&output.locking_script) {
+            earliest_ord = Some((cur_op.clone(), env, path.len()));
+            true
+        } else {
+            false
+        };
 
-        // Otherwise walk one hop backward using strict FIFO one-sat continuity.
         match find_ordinal_parent_vin(beef, tx, cur_vout) {
             Ok(Some(parent_vin)) => {
                 let inp = &tx.inputs[parent_vin];
@@ -161,12 +170,42 @@ pub fn verify_lineage(
                 cur_vout = inp.prev_vout;
             }
             Ok(None) => {
+                if let Some((origin_op, env, ord_path_len)) = earliest_ord {
+                    if let Some(ref exp) = normalized_expected {
+                        if exp != &origin_op {
+                            return Brc150Verdict::Unproven {
+                                reason: format!("found origin {origin_op}, expected {exp}"),
+                                missing_txid: None,
+                            };
+                        }
+                    }
+                    path.truncate(ord_path_len);
+                    return build_proven(origin_op, normalized_tip, path, env);
+                }
                 return Brc150Verdict::Unproven {
                     reason: format!("no 1-sat FIFO parent input for {cur_op}"),
                     missing_txid: None,
                 };
             }
             Err(missing_txid) => {
+                // Only treat a missing parent as the mint boundary when THIS hop itself carries
+                // the `ord` envelope AND no earlier ancestor in `beef` is referenced (e.g. a
+                // proven/mint origin tx whose funding inputs sit above the mint). If we already
+                // walked past a re-inscription onto a parent without an `ord` envelope, fail closed.
+                if cur_has_ord {
+                    if let Some((origin_op, env, ord_path_len)) = earliest_ord {
+                        if let Some(ref exp) = normalized_expected {
+                            if exp != &origin_op {
+                                return Brc150Verdict::Unproven {
+                                    reason: format!("found origin {origin_op}, expected {exp}"),
+                                    missing_txid: None,
+                                };
+                            }
+                        }
+                        path.truncate(ord_path_len);
+                        return build_proven(origin_op, normalized_tip, path, env);
+                    }
+                }
                 let is_hex_txid = missing_txid.len() == 64
                     && missing_txid.bytes().all(|b| b.is_ascii_hexdigit());
                 return Brc150Verdict::Unproven {
@@ -212,9 +251,7 @@ pub fn required_lineage_txids(tip_outpoint: &str, beef: &Beef, max_hops: usize) 
         if output.satoshis != 1 {
             break;
         }
-        if parse_ord_envelope(&output.locking_script).is_some() {
-            break;
-        }
+        // Continue walking past re-inscriptions whenever a 1-sat FIFO parent is present (`HC-S04-01`).
         match find_ordinal_parent_vin(beef, tx, cur_vout) {
             Ok(Some(parent_vin)) => {
                 for inp in tx.inputs.iter().take(parent_vin) {
@@ -408,6 +445,83 @@ mod tests {
             pinned,
             Brc150Verdict::Proven { ref content_type, ref body_bytes, .. }
                 if content_type == "text/plain" && body_bytes == b"hi"
+        ));
+    }
+
+    #[test]
+    fn reinscription_walks_to_true_origin_and_enforces_atomic_subject_binding() {
+        // True origin inscription (hello).
+        let origin = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "01".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![],
+                sequence: u32::MAX,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 1,
+                locking_script: make_ord_script(),
+            }],
+            lock_time: 0,
+        };
+        let origin_txid = origin.txid_hex().unwrap();
+        let origin_op = format!("{origin_txid}.0");
+
+        // Attacker re-inscribes on top of origin.0 with a second `ord` envelope (spoof).
+        let mut spoof_ord = vec![0x00, 0x63, 3];
+        spoof_ord.extend_from_slice(b"ord");
+        spoof_ord.push(0x51);
+        spoof_ord.push(10);
+        spoof_ord.extend_from_slice(b"text/plain");
+        spoof_ord.push(0x00);
+        spoof_ord.push(5);
+        spoof_ord.extend_from_slice(b"spoof");
+        spoof_ord.push(0x68);
+        let reinscribe = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: origin_txid.clone(),
+                prev_vout: 0,
+                unlocking_script: vec![],
+                sequence: u32::MAX,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 1,
+                locking_script: spoof_ord,
+            }],
+            lock_time: 0,
+        };
+        let reinscribe_txid = reinscribe.txid_hex().unwrap();
+        let tip_op = format!("{reinscribe_txid}.0");
+
+        let mut beef = Beef::default();
+        beef.merge_raw_tx(&origin.to_bytes().unwrap()).unwrap();
+        beef.merge_raw_tx(&reinscribe.to_bytes().unwrap()).unwrap();
+        beef.atomic_txid = Some(reinscribe_txid.clone());
+
+        // Must walk past the re-inscription to the true origin (`HC-S04-01`).
+        let verdict = verify_lineage(&tip_op, None, &beef, DEFAULT_MAX_HOPS);
+        match verdict {
+            Brc150Verdict::Proven { origin_outpoint, body_bytes, path, .. } => {
+                assert_eq!(origin_outpoint, origin_op);
+                assert_eq!(body_bytes, b"hello");
+                assert_eq!(path, vec![tip_op.clone(), origin_op.clone()]);
+            }
+            other => panic!("expected true origin Proven, got {other:?}"),
+        }
+        // Claiming the re-inscription itself as expected_origin MUST fail.
+        assert!(matches!(
+            verify_lineage(&tip_op, Some(&tip_op), &beef, DEFAULT_MAX_HOPS),
+            Brc150Verdict::Unproven { .. }
+        ));
+
+        // Mismatched AtomicBEEF subject MUST fail (`HC-S04-04`).
+        let mut wrong_atomic = beef.clone();
+        wrong_atomic.atomic_txid = Some(origin_txid);
+        assert!(matches!(
+            verify_lineage(&tip_op, Some(&origin_op), &wrong_atomic, DEFAULT_MAX_HOPS),
+            Brc150Verdict::Unproven { .. }
         ));
     }
 }

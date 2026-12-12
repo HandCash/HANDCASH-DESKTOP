@@ -121,7 +121,7 @@ pub fn handle_brc100_request(
     };
     let origin_grant_key = canonical_origin_grant_key(&origin);
     let session_grant_key = format!(
-        "{:p}:{}:{}:{}:{}",
+        "{:p}:{}:{}:{}|{}",
         services, owner.identity_key, owner.account_id, owner.generation, origin_grant_key
     );
     let has_session_grant = connection_grants()
@@ -207,7 +207,24 @@ pub fn handle_brc100_request(
             .and_then(|a| a.accept_incoming_funds)
             .unwrap_or(false)
         && is_wallet_payment_only_internalize(&body_val);
-    let auto_pay_allowed = try_auto_pay_budget_bypass(services, &origin, endpoint, &body_val);
+    let mut spend_guard = OriginSpendGuard::new(
+        services,
+        try_reserve_auto_pay_budget(services, &origin, endpoint, &body_val),
+    );
+    let auto_pay_allowed = spend_guard.is_active();
+    // For signAction, always build the consent prompt strictly from the persisted draft
+    // (never trust incoming body outputs/description which an app can tamper with).
+    let (sign_action_prompt_body, sign_action_draft_sats) = if endpoint == "signAction" {
+        let Some((draft_body, draft_sats)) =
+            sign_action_prompt_body_from_draft(&body_val, &owner, &origin)
+        else {
+            return err_reply(404, "UNKNOWN_REFERENCE", "Unknown signableTransaction reference.");
+        };
+        (Some(draft_body), draft_sats)
+    } else {
+        (None, 0)
+    };
+    let prompt_body_ref = sign_action_prompt_body.as_ref().unwrap_or(&body_val);
     // BRC-164 / BRC-165 view gates for protected listOutputs baskets (1sat, BNT, IPT).
     let mut list_outputs_gate_checked = false;
     if endpoint == "listOutputs" {
@@ -236,13 +253,13 @@ pub fn handle_brc100_request(
         && endpoint != "completeHandCashImport"
         && endpoint != "issueHandle"
     {
-        let outcome = request_consent(services, &origin, endpoint, &body_val, true);
+        let outcome = request_consent(services, &origin, endpoint, prompt_body_ref, true);
         if !outcome.approved {
             services.record_wallet_event(
                 &owner,
                 Some(&origin),
                 "deny",
-                &action_activity_note(endpoint, &body_val),
+                &action_activity_note(endpoint, prompt_body_ref),
                 None,
             );
             return err_reply(403, "PERMISSION_DENIED", "Action was not approved.");
@@ -257,6 +274,42 @@ pub fn handle_brc100_request(
         return err_reply(403, "SESSION_CHANGED", "Wallet session changed during approval.");
     }
     let reply = dispatch_brc100_request(services, http_method, path, headers, body_str);
+    if reply.status == 200 {
+        if spend_guard.is_active() {
+            spend_guard.commit();
+        } else {
+            let interactive_sats = match endpoint {
+                "createAction" => {
+                    let sign_and_process = body_val
+                        .get("options")
+                        .and_then(|o| o.get("signAndProcess"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    if sign_and_process {
+                        body_val
+                            .get("outputs")
+                            .and_then(Value::as_array)
+                            .map(|outs| {
+                                outs.iter()
+                                    .filter_map(|o| o.get("satoshis").and_then(Value::as_u64))
+                                    .fold(0u64, u64::saturating_add)
+                            })
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    }
+                }
+                "signAction" => sign_action_draft_sats,
+                "sendCoins" | "withdrawLtc" | "sendArcUsd" => {
+                    payment_cost_sats(services, endpoint, &body_val).unwrap_or(0)
+                }
+                _ => 0,
+            };
+            if interactive_sats > 0 {
+                record_origin_spend(services, &origin, interactive_sats, endpoint);
+            }
+        }
+    }
     if reply.status == 200
         && sensitive_method(endpoint)
         && !records_own_activity_on_success(endpoint, &body_val)
@@ -265,7 +318,7 @@ pub fn handle_brc100_request(
             &owner,
             Some(&origin),
             endpoint,
-            &action_activity_note(endpoint, &body_val),
+            &action_activity_note(endpoint, prompt_body_ref),
             None,
         );
     }
@@ -697,86 +750,133 @@ fn is_holding_guarded_method(endpoint: &str) -> bool {
     )
 }
 
-fn try_auto_pay_budget_bypass(
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OriginSpendEntry {
+    id: String,
+    at_ms: i64,
+    sats: u64,
+    method: String,
+}
+
+#[derive(Clone, Debug)]
+struct OriginSpendReservation {
+    id: String,
+    scope_key: String,
+    origin_key: String,
+    sats: u64,
+    at_ms: i64,
+    method: String,
+}
+
+#[derive(Default)]
+struct OriginSpendRuntime {
+    next_id: u64,
+    in_flight: Vec<OriginSpendReservation>,
+}
+
+fn origin_spend_runtime() -> &'static Mutex<OriginSpendRuntime> {
+    static RUNTIME: OnceLock<Mutex<OriginSpendRuntime>> = OnceLock::new();
+    RUNTIME.get_or_init(Default::default)
+}
+
+struct OriginSpendGuard<'a> {
+    services: &'a AppServices,
+    reservation: Option<OriginSpendReservation>,
+}
+
+impl<'a> OriginSpendGuard<'a> {
+    fn new(services: &'a AppServices, reservation: Option<OriginSpendReservation>) -> Self {
+        Self { services, reservation }
+    }
+
+    fn is_active(&self) -> bool {
+        self.reservation.is_some()
+    }
+
+    fn commit(&mut self) {
+        if let Some(res) = self.reservation.take() {
+            commit_origin_spend_reservation(self.services, res);
+        }
+    }
+}
+
+impl Drop for OriginSpendGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(res) = self.reservation.take() {
+            release_origin_spend_reservation(&res.id);
+        }
+    }
+}
+
+fn origin_spend_ledger_key(services: &AppServices) -> Option<String> {
+    let s = services.current_session_summary()?;
+    Some(format!(
+        "handcash.brc100.originSpendLedger.v1:{}:{}",
+        s.chain,
+        s.identity_key.trim().to_ascii_lowercase()
+    ))
+}
+
+fn read_origin_spend_ledger(
     services: &AppServices,
-    origin: &str,
-    endpoint: &str,
-    body: &Value,
-) -> bool {
-    let cost_sats: u64 = match endpoint {
-        "createAction" => {
-            // Custom inputs bypass auto-pay so apps cannot sweep arbitrary UTXOs silently.
-            if body
-                .get("inputs")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())
-            {
-                return false;
-            }
-            let Some(outputs) = body.get("outputs").and_then(Value::as_array) else {
-                return false;
-            };
-            if outputs.is_empty() {
-                return false;
-            }
-            outputs
+    scope_key: &str,
+) -> HashMap<String, Vec<OriginSpendEntry>> {
+    services
+        .durable
+        .get(scope_key)
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn spent_sats_locked(
+    services: &AppServices,
+    runtime: &OriginSpendRuntime,
+    scope_key: &str,
+    canon: &str,
+    since_ms: i64,
+) -> u64 {
+    let ledger = read_origin_spend_ledger(services, scope_key);
+    let durable_sum: u64 = ledger
+        .get(canon)
+        .map(|entries| {
+            entries
                 .iter()
-                .filter_map(|o| o.get("satoshis").and_then(Value::as_u64))
-                .fold(0u64, u64::saturating_add)
-        }
-        "sendCoins" => {
-            let Ok(coin) = crate::coin_wallet::parse_brc213_chain(body.get("chain").and_then(Value::as_str)) else {
-                return false;
-            };
-            let Some(units) = body
-                .get("amount")
-                .and_then(|v| v.as_u64().map(u128::from).or_else(|| v.as_str().and_then(|s| s.trim().parse::<u128>().ok())))
-            else {
-                return false;
-            };
-            let Some(sats) = crate::coin_wallet::coin_spend_sats_equivalent(services, coin, units) else {
-                return false;
-            };
-            sats
-        }
-        "withdrawLtc" => {
-            let Some(units) = body
-                .get("litoshi")
-                .or_else(|| body.get("amount"))
-                .and_then(|v| v.as_u64().map(u128::from).or_else(|| v.as_str().and_then(|s| s.trim().parse::<u128>().ok())))
-            else {
-                return false;
-            };
-            let Some(sats) = crate::coin_wallet::coin_spend_sats_equivalent(services, crate::machines::MarketCoin::Ltc, units) else {
-                return false;
-            };
-            sats
-        }
-        "sendArcUsd" => {
-            let Some(units) = body
-                .get("amount")
-                .and_then(|v| v.as_u64().map(u128::from).or_else(|| v.as_str().and_then(|s| s.trim().parse::<u128>().ok())))
-            else {
-                return false;
-            };
-            let Some(sats) = crate::coin_wallet::coin_spend_sats_equivalent(services, crate::machines::MarketCoin::ArcUsd, units) else {
-                return false;
-            };
-            sats
-        }
-        _ => return false,
-    };
+                .filter(|e| e.at_ms >= since_ms)
+                .fold(0u64, |acc, e| acc.saturating_add(e.sats))
+        })
+        .unwrap_or(0);
+    let in_flight_sum: u64 = runtime
+        .in_flight
+        .iter()
+        .filter(|r| r.scope_key == scope_key && r.origin_key == canon && r.at_ms >= since_ms)
+        .fold(0u64, |acc, r| acc.saturating_add(r.sats));
+    durable_sum.saturating_add(in_flight_sum)
+}
+
+fn budget_allows_locked(
+    services: &AppServices,
+    runtime: &OriginSpendRuntime,
+    scope_key: &str,
+    origin: &str,
+    canon: &str,
+    cost_sats: u64,
+    now: i64,
+) -> bool {
     if cost_sats == 0 {
         return false;
     }
-    let now = crate::state::now_ms();
     // 1. Check user-configured Auto-pay budget (USD window -> sats via live BSV price).
     if let Some(ap) = services.get_auto_pay_settings(origin) {
-        if ap.enabled && ap.max_usd > 0.0 {
-            if let Some(bsv_usd) = services.current_market_board().price_usd(crate::machines::MarketCoin::Bsv).filter(|p| *p > 0.0) {
+        if ap.enabled && ap.max_usd.is_finite() && ap.max_usd > 0.0 && ap.window_hours >= 1 {
+            if let Some(bsv_usd) = services
+                .current_market_board()
+                .price_usd(crate::machines::MarketCoin::Bsv)
+                .filter(|p| p.is_finite() && *p > 0.0)
+            {
                 let cap_sats = ((ap.max_usd / bsv_usd) * 100_000_000.0).floor().max(0.0) as u64;
-                let since = now.saturating_sub(i64::from(ap.window_hours.max(1)) * 3_600_000);
-                let spent = services.get_origin_spent_sats_since(origin, since);
+                let since = now.saturating_sub(i64::from(ap.window_hours.clamp(1, 744)) * 3_600_000);
+                let spent = spent_sats_locked(services, runtime, scope_key, canon, since);
                 if spent.saturating_add(cost_sats) <= cap_sats {
                     return true;
                 }
@@ -786,12 +886,359 @@ fn try_auto_pay_budget_bypass(
     // 2. Check BRC-73/116 monthly spendingAuthorization grant (30-day rolling window).
     if let Some((grant_sats, _desc, _granted_at)) = services.get_spending_authorization_grant(origin) {
         let since_30d = now.saturating_sub(30i64 * 24 * 3_600_000);
-        let spent = services.get_origin_spent_sats_since(origin, since_30d);
+        let spent = spent_sats_locked(services, runtime, scope_key, canon, since_30d);
         if spent.saturating_add(cost_sats) <= grant_sats {
             return true;
         }
     }
     false
+}
+
+pub(crate) fn get_origin_spent_sats_since(
+    services: &AppServices,
+    origin: &str,
+    since_ms: i64,
+) -> u64 {
+    let canon = canonical_origin_grant_key(origin);
+    if canon.is_empty() {
+        return 0;
+    }
+    let Some(scope_key) = origin_spend_ledger_key(services) else {
+        return 0;
+    };
+    let runtime = origin_spend_runtime().lock().unwrap_or_else(|e| e.into_inner());
+    spent_sats_locked(services, &runtime, &scope_key, &canon, since_ms)
+}
+
+fn commit_origin_spend_reservation(services: &AppServices, reservation: OriginSpendReservation) {
+    let mut runtime = origin_spend_runtime().lock().unwrap_or_else(|e| e.into_inner());
+    runtime.in_flight.retain(|r| r.id != reservation.id);
+    let mut ledger = read_origin_spend_ledger(services, &reservation.scope_key);
+    let cutoff = crate::state::now_ms().saturating_sub(31i64 * 24 * 3_600_000);
+    let entries = ledger.entry(reservation.origin_key.clone()).or_default();
+    entries.retain(|e| e.at_ms >= cutoff);
+    entries.push(OriginSpendEntry {
+        id: reservation.id,
+        at_ms: reservation.at_ms,
+        sats: reservation.sats,
+        method: reservation.method,
+    });
+    if let Ok(json) = serde_json::to_string(&ledger) {
+        let _ = services.durable.set(&reservation.scope_key, &json, false);
+    }
+}
+
+fn release_origin_spend_reservation(reservation_id: &str) {
+    let mut runtime = origin_spend_runtime().lock().unwrap_or_else(|e| e.into_inner());
+    runtime.in_flight.retain(|r| r.id != reservation_id);
+}
+
+pub(crate) fn record_origin_spend(services: &AppServices, origin: &str, sats: u64, method: &str) {
+    if sats == 0 {
+        return;
+    }
+    let Some(scope_key) = origin_spend_ledger_key(services) else { return; };
+    let canon = canonical_origin_grant_key(origin);
+    if canon.is_empty() {
+        return;
+    }
+    let now = crate::state::now_ms();
+    let mut runtime = origin_spend_runtime().lock().unwrap_or_else(|e| e.into_inner());
+    runtime.next_id = runtime.next_id.saturating_add(1);
+    let mut ledger = read_origin_spend_ledger(services, &scope_key);
+    let cutoff = now.saturating_sub(31i64 * 24 * 3_600_000);
+    let entries = ledger.entry(canon).or_default();
+    entries.retain(|e| e.at_ms >= cutoff);
+    entries.push(OriginSpendEntry {
+        id: format!("sp-{}-{}", now, runtime.next_id),
+        at_ms: now,
+        sats,
+        method: method.to_string(),
+    });
+    if let Ok(json) = serde_json::to_string(&ledger) {
+        let _ = services.durable.set(&scope_key, &json, false);
+    }
+}
+
+/// Purge all auto-pay budgets, BRC-73 spending grants, and spend counters/reservations
+/// for `(canonical_origin_with_scheme, active_account)` when an app is disconnected.
+pub(crate) fn purge_origin_spending_state(services: &AppServices, origin: &str) {
+    let canon = canonical_origin_grant_key(origin);
+    if canon.is_empty() {
+        return;
+    }
+    if let Some(scope_key) = origin_spend_ledger_key(services) {
+        let mut runtime = origin_spend_runtime().lock().unwrap_or_else(|e| e.into_inner());
+        runtime
+            .in_flight
+            .retain(|r| !(r.scope_key == scope_key && r.origin_key == canon));
+        let mut ledger = read_origin_spend_ledger(services, &scope_key);
+        if ledger.remove(&canon).is_some() {
+            if let Ok(json) = serde_json::to_string(&ledger) {
+                let _ = services.durable.set(&scope_key, &json, false);
+            }
+        }
+    }
+    // Purge persisted auto-pay setting for (canonical_origin, account).
+    let ap_key = if let Some(s) = services.current_session_summary() {
+        format!("{}:{}:{}", crate::state::AUTO_PAY_STORAGE_KEY, s.chain, s.identity_key.trim().to_ascii_lowercase())
+    } else {
+        crate::state::AUTO_PAY_STORAGE_KEY.to_string()
+    };
+    if let Some(raw) = services.durable.get(&ap_key) {
+        if let Ok(mut map) = serde_json::from_str::<HashMap<String, crate::state::AutoPayRecord>>(&raw) {
+            if map.remove(&canon).is_some() {
+                if let Ok(json) = serde_json::to_string(&map) {
+                    let _ = services.durable.set(&ap_key, &json, false);
+                }
+            }
+        }
+    }
+    // Purge persisted BRC-73/116 spendingAuthorization grant for (canonical_origin, account).
+    if let Some(s) = services.current_session_summary() {
+        let auth_key = format!(
+            "handcash.spendingAuthorization.v1:wallet:{}:{}:{}",
+            s.chain,
+            s.account_index,
+            s.identity_key.trim().to_ascii_lowercase()
+        );
+        if let Some(raw) = services.durable.get(&auth_key) {
+            if let Ok(mut map) = serde_json::from_str::<serde_json::Map<String, Value>>(&raw) {
+                if map.remove(&canon).is_some() {
+                    if let Ok(json) = serde_json::to_string(&map) {
+                        let _ = services.durable.set(&auth_key, &json, false);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// True only when a `createAction` request is a plain cash BSV payment (no inputs, no draft mode,
+/// no non-cash baskets/items/tokens, no ord envelopes, no non-P2PKH scripts, no 1-sat item outputs).
+fn is_plain_cash_create_action(body: &Value) -> Option<u64> {
+    if body
+        .get("inputs")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return None;
+    }
+    if body
+        .get("options")
+        .and_then(|o| o.get("signAndProcess"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return None;
+    }
+    if let Some(labels) = body.get("labels").and_then(Value::as_array) {
+        for lbl in labels.iter().filter_map(Value::as_str) {
+            let l = lbl.trim().to_ascii_lowercase();
+            if l == "1sat"
+                || l == "bnt"
+                || l == "ipt"
+                || l.starts_with("p 1sat")
+                || l.starts_with("p bnt")
+                || l.starts_with("p ipt")
+                || l.contains("ordinal")
+                || l.contains("token")
+            {
+                return None;
+            }
+        }
+    }
+    let outputs = body.get("outputs").and_then(Value::as_array)?;
+    if outputs.is_empty() {
+        return None;
+    }
+    let mut total_sats: u64 = 0;
+    for out in outputs {
+        // Any basket output creates or tracks a non-cash item/token/basket UTXO.
+        if out
+            .get("basket")
+            .and_then(Value::as_str)
+            .is_some_and(|b| !b.trim().is_empty())
+        {
+            return None;
+        }
+        if out
+            .get("customInstructions")
+            .and_then(Value::as_str)
+            .is_some_and(|c| !c.trim().is_empty())
+        {
+            return None;
+        }
+        if out
+            .get("tags")
+            .and_then(Value::as_array)
+            .is_some_and(|t| !t.is_empty())
+        {
+            return None;
+        }
+        let sats = out.get("satoshis").and_then(Value::as_u64)?;
+        if sats == 0 {
+            return None;
+        }
+        if let Some(script_hex) = out.get("lockingScript").and_then(Value::as_str) {
+            let script = decode_hex(script_hex.trim()).ok()?;
+            if handcash_bitcoin::ord::has_ord_envelope(&script) {
+                return None;
+            }
+            if handcash_storage::pub_key_hash_hex_from_p2pkh(&script).is_none() {
+                return None;
+            }
+            if sats == 1 {
+                return None;
+            }
+        }
+        total_sats = total_sats.checked_add(sats)?;
+    }
+    if total_sats == 0 {
+        return None;
+    }
+    Some(total_sats)
+}
+
+fn payment_cost_sats(services: &AppServices, endpoint: &str, body: &Value) -> Option<u64> {
+    match endpoint {
+        "createAction" => is_plain_cash_create_action(body),
+        "sendCoins" => {
+            let coin = crate::coin_wallet::parse_brc213_chain(body.get("chain").and_then(Value::as_str)).ok()?;
+            let units = body
+                .get("amount")
+                .and_then(|v| v.as_u64().map(u128::from).or_else(|| v.as_str().and_then(|s| s.trim().parse::<u128>().ok())))?;
+            if units == 0 {
+                return None;
+            }
+            crate::coin_wallet::coin_spend_sats_equivalent(services, coin, units).filter(|&s| s > 0)
+        }
+        "withdrawLtc" => {
+            let units = body
+                .get("litoshi")
+                .or_else(|| body.get("amount"))
+                .and_then(|v| v.as_u64().map(u128::from).or_else(|| v.as_str().and_then(|s| s.trim().parse::<u128>().ok())))?;
+            if units == 0 {
+                return None;
+            }
+            crate::coin_wallet::coin_spend_sats_equivalent(services, crate::machines::MarketCoin::Ltc, units).filter(|&s| s > 0)
+        }
+        "sendArcUsd" => {
+            let units = body
+                .get("amount")
+                .or_else(|| body.get("atoms"))
+                .and_then(|v| v.as_u64().map(u128::from).or_else(|| v.as_str().and_then(|s| s.trim().parse::<u128>().ok())))?;
+            if units == 0 {
+                return None;
+            }
+            crate::coin_wallet::coin_spend_sats_equivalent(services, crate::machines::MarketCoin::ArcUsd, units).filter(|&s| s > 0)
+        }
+        _ => None,
+    }
+}
+
+fn try_reserve_auto_pay_budget(
+    services: &AppServices,
+    origin: &str,
+    endpoint: &str,
+    body: &Value,
+) -> Option<OriginSpendReservation> {
+    let cost_sats = payment_cost_sats(services, endpoint, body)?;
+    let scope_key = origin_spend_ledger_key(services)?;
+    let canon = canonical_origin_grant_key(origin);
+    if canon.is_empty() {
+        return None;
+    }
+    let now = crate::state::now_ms();
+    let mut runtime = origin_spend_runtime().lock().unwrap_or_else(|e| e.into_inner());
+    if !budget_allows_locked(services, &runtime, &scope_key, origin, &canon, cost_sats, now) {
+        return None;
+    }
+    runtime.next_id = runtime.next_id.saturating_add(1);
+    let reservation = OriginSpendReservation {
+        id: format!("res-{}-{}", now, runtime.next_id),
+        scope_key,
+        origin_key: canon,
+        sats: cost_sats,
+        at_ms: now,
+        method: endpoint.to_string(),
+    };
+    runtime.in_flight.push(reservation.clone());
+    Some(reservation)
+}
+
+#[cfg(test)]
+fn try_auto_pay_budget_bypass(
+    services: &AppServices,
+    origin: &str,
+    endpoint: &str,
+    body: &Value,
+) -> bool {
+    let Some(cost_sats) = payment_cost_sats(services, endpoint, body) else {
+        return false;
+    };
+    let Some(scope_key) = origin_spend_ledger_key(services) else {
+        return false;
+    };
+    let canon = canonical_origin_grant_key(origin);
+    if canon.is_empty() {
+        return false;
+    }
+    let now = crate::state::now_ms();
+    let runtime = origin_spend_runtime().lock().unwrap_or_else(|e| e.into_inner());
+    budget_allows_locked(services, &runtime, &scope_key, origin, &canon, cost_sats, now)
+}
+
+/// Build a consent prompt JSON body strictly from the persisted `signAction` draft.
+/// Never reads `outputs`, `description`, or amounts from the incoming `signAction` request.
+fn sign_action_prompt_body_from_draft(
+    body: &Value,
+    summary: &crate::state::SessionSummary,
+    origin: &str,
+) -> Option<(Value, u64)> {
+    let reference = body.get("reference").and_then(Value::as_str)?;
+    let caller_canon = canonical_origin_grant_key(origin);
+    let pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = pending.get(reference)?;
+    if entry.signed
+        || entry.account_id != summary.account_id
+        || entry.generation != summary.generation
+    {
+        return None;
+    }
+    if let Some(ref draft_origin) = entry.origin {
+        if canonical_origin_grant_key(draft_origin) != caller_canon {
+            return None;
+        }
+    }
+    let mut total_sats: u64 = 0;
+    let mut outputs_json = Vec::with_capacity(entry.outputs.len());
+    for out in &entry.outputs {
+        total_sats = total_sats.saturating_add(out.spec.satoshis);
+        let has_ord = handcash_bitcoin::ord::has_ord_envelope(&out.spec.locking_script);
+        let mut obj = serde_json::Map::new();
+        obj.insert("satoshis".into(), json!(out.spec.satoshis));
+        if let Some(ref b) = out.basket {
+            obj.insert("basket".into(), json!(b));
+        }
+        if has_ord {
+            obj.insert("hasOrd".into(), json!(true));
+        }
+        if let Some(ref od) = out.output_description {
+            obj.insert("outputDescription".into(), json!(od));
+        }
+        outputs_json.push(Value::Object(obj));
+    }
+    let prompt_body = json!({
+        "reference": reference,
+        "description": entry.description,
+        "outputs": outputs_json,
+        "options": {
+            "noSend": entry.no_send,
+            "signAndProcess": true,
+        }
+    });
+    Some((prompt_body, total_sats))
 }
 
 /// Port of `validateWalletIdentityProofRequest` (`src/wallet/walletIdentityProof.ts`).
@@ -1148,6 +1595,44 @@ fn pre_dispatch_refusal(
             }
         }
     }
+    if endpoint == "signAction" {
+        let Some(reference) = body.get("reference").and_then(Value::as_str) else {
+            return Some(err_reply(400, "INVALID_PARAM", "reference is required"));
+        };
+        let pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = pending.get(reference) else {
+            return Some(err_reply(404, "UNKNOWN_REFERENCE", "Unknown signableTransaction reference."));
+        };
+        if entry.signed {
+            return Some(err_reply(409, "ALREADY_SIGNED", "Action has already been signed."));
+        }
+        if entry.account_id != summary.account_id || entry.generation != summary.generation {
+            return Some(err_reply(409, "SESSION_CHANGED", "Action belongs to another wallet session."));
+        }
+        if let Some(ref draft_origin) = entry.origin {
+            if !origin.is_empty() && canonical_origin_grant_key(draft_origin) != canonical_origin_grant_key(origin) {
+                return Some(err_reply(403, "ORIGIN_MISMATCH", "Action belongs to another application origin."));
+            }
+        }
+        if entry.outputs.is_empty() {
+            return Some(err_reply(400, "INVALID_PARAM", "signAction requires at least one output; cannot fabricate a transaction."));
+        }
+    }
+    if endpoint == "abortAction" {
+        if let Some(reference) = body.get("reference").and_then(Value::as_str) {
+            let pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = pending.get(reference) {
+                if entry.account_id != summary.account_id || entry.generation != summary.generation {
+                    return Some(err_reply(409, "SESSION_CHANGED", "Action belongs to another wallet session."));
+                }
+                if let Some(ref draft_origin) = entry.origin {
+                    if !origin.is_empty() && canonical_origin_grant_key(draft_origin) != canonical_origin_grant_key(origin) {
+                        return Some(err_reply(403, "ORIGIN_MISMATCH", "Action belongs to another application origin."));
+                    }
+                }
+            }
+        }
+    }
     if matches!(endpoint, "expandIndex" | "queryIndex" | "getIndexStatus") {
         return Some(err_reply(
             410,
@@ -1284,7 +1769,7 @@ fn connection_grants() -> &'static std::sync::Mutex<std::collections::HashSet<St
 /// Immediately clear any in-memory session grant for `origin` when disconnected.
 pub fn revoke_session_grant(origin: &str) {
     let grant_key = canonical_origin_grant_key(origin);
-    let suffix = format!(":{grant_key}");
+    let suffix = format!("|{grant_key}");
     connection_grants()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1867,11 +2352,12 @@ pub(crate) fn dispatch_brc100_request(
                 .into_iter()
                 .filter(|c| {
                     let cert_ok = certifiers.is_empty()
-                        || c.get("certifier").and_then(Value::as_str).is_some_and(|x| certifiers.iter().any(|q| q == x));
+                        || c.get("certifier").and_then(Value::as_str).is_some_and(|x| certifiers.iter().any(|q| q.eq_ignore_ascii_case(x)));
                     let type_ok = types.is_empty()
                         || c.get("type").and_then(Value::as_str).is_some_and(|x| types.iter().any(|q| q == x));
                     cert_ok && type_ok
                 })
+                .map(strip_internal_certificate_meta)
                 .collect();
             json_reply(200, json!({ "totalCertificates": filtered.len(), "certificates": filtered }))
         }
@@ -1883,54 +2369,80 @@ pub(crate) fn dispatch_brc100_request(
                 return err_reply(400, "INVALID_PARAM", "certifier is required");
             };
             let mut acquired_remote: Option<Value> = None;
-            if let Some(certifier_url) = body
+            if let Some(raw_certifier_url) = body
                 .get("certifierUrl")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|u| (u.starts_with("https://") || u.starts_with("http://127.0.0.1")) && !services.is_network_disabled())
+                .filter(|u| !u.is_empty())
             {
-                let url = format!("{}/signCertificate", certifier_url.trim_end_matches('/'));
-                let req_payload = json!({
-                    "type": cert_type,
-                    "subject": summary.identity_key,
-                    "certifier": certifier,
-                    "fields": body.get("fields").cloned().unwrap_or_else(|| json!({})),
-                });
-                if let Ok(client) = reqwest::blocking::Client::builder()
-                    .timeout(std::time::Duration::from_secs(8))
-                    .build()
-                {
-                    if let Ok(resp) = client.post(&url).json(&req_payload).send() {
-                        if resp.status().is_success() {
-                            if let Ok(v) = resp.json::<Value>() {
-                                if v.get("serialNumber").and_then(Value::as_str).is_some() {
-                                    acquired_remote = Some(v);
+                if !handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(raw_certifier_url) {
+                    return err_reply(400, "INVALID_PARAM", "certifierUrl must be https:// or loopback http://");
+                }
+                if !services.is_network_disabled() {
+                    let url = format!("{}/signCertificate", raw_certifier_url.trim_end_matches('/'));
+                    let req_payload = json!({
+                        "type": cert_type,
+                        "subject": summary.identity_key,
+                        "certifier": certifier,
+                        "fields": body.get("fields").cloned().unwrap_or_else(|| json!({})),
+                    });
+                    if let Ok(client) = reqwest::blocking::Client::builder()
+                        .timeout(std::time::Duration::from_secs(8))
+                        .build()
+                    {
+                        if let Ok(resp) = client.post(&url).json(&req_payload).send() {
+                            if resp.status().is_success() {
+                                if let Ok(v) = resp.json::<Value>() {
+                                    if v.get("serialNumber").and_then(Value::as_str).is_some() {
+                                        acquired_remote = Some(v);
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-            let serial = acquired_remote
-                .as_ref()
-                .and_then(|v| v.get("serialNumber").and_then(Value::as_str))
-                .or_else(|| body.get("serialNumber").and_then(Value::as_str))
-                .map(ToString::to_string)
-                .unwrap_or_else(|| encode_hex(&handcash_primitives::encoding::sha256(format!("{cert_type}:{certifier}:{}", crate::state::now_ms()).as_bytes())[..16]));
-            let cert = acquired_remote.unwrap_or_else(|| json!({
-                "type": cert_type,
-                "serialNumber": serial,
-                "subject": summary.identity_key,
-                "certifier": certifier,
-                "revocationOutpoint": body.get("revocationOutpoint").cloned().unwrap_or_else(|| json!("0000000000000000000000000000000000000000000000000000000000000000.0")),
-                "fields": body.get("fields").cloned().unwrap_or_else(|| json!({})),
-                "signature": body.get("signature").cloned().unwrap_or_else(|| json!("")),
-            }));
+            let mut cert = if let Some(remote) = acquired_remote {
+                remote
+            } else {
+                let Some(serial) = body.get("serialNumber").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                    return err_reply(400, "INVALID_CERTIFICATE", "Verified BRC-52 certificate with serialNumber and signature is required");
+                };
+                let Some(sig) = body.get("signature").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                    return err_reply(400, "INVALID_CERTIFICATE", "Certificate signature is required");
+                };
+                let mut obj = serde_json::Map::new();
+                obj.insert("type".into(), json!(cert_type));
+                obj.insert("serialNumber".into(), json!(serial));
+                obj.insert("subject".into(), body.get("subject").cloned().unwrap_or_else(|| json!(summary.identity_key)));
+                obj.insert("certifier".into(), json!(certifier));
+                obj.insert("revocationOutpoint".into(), body.get("revocationOutpoint").cloned().unwrap_or_else(|| json!("0000000000000000000000000000000000000000000000000000000000000000.0")));
+                obj.insert("fields".into(), body.get("fields").cloned().unwrap_or_else(|| json!({})));
+                obj.insert("signature".into(), json!(sig));
+                if let Some(kr) = body.get("keyringForSubject").filter(|v| v.is_object()) {
+                    obj.insert("keyringForSubject".into(), kr.clone());
+                }
+                if let Some(kr) = body.get("keyring").filter(|v| v.is_object()) {
+                    obj.insert("keyring".into(), kr.clone());
+                }
+                if let Some(rev) = body.get("keyringRevealer").filter(|v| v.is_string()) {
+                    obj.insert("keyringRevealer".into(), rev.clone());
+                }
+                Value::Object(obj)
+            };
+            // HC-S15-05 / HC-S16-01: Verify BRC-52 signature, subject binding, and keyring before storing.
+            if let Err((code, msg)) = verify_brc52_certificate_and_keyring(&cert, &summary.identity_key, Some(&deriver), false) {
+                return err_reply(400, code, &msg);
+            }
+            let owner_origin = certificate_owner_origin(headers);
+            if let Some(obj) = cert.as_object_mut() {
+                obj.insert("_origin".into(), json!(owner_origin));
+            }
             let mut certs = load_certificates(services, &summary.identity_key);
             certs.retain(|c| c.get("serialNumber") != cert.get("serialNumber"));
             certs.push(cert.clone());
             save_certificates(services, &summary.identity_key, &certs);
-            json_reply(200, cert)
+            json_reply(200, strip_internal_certificate_meta(cert))
         }
         "proveCertificate" => {
             let cert_arg = body.get("certificate").unwrap_or(&Value::Null);
@@ -1955,7 +2467,7 @@ pub(crate) fn dispatch_brc100_request(
                 .get("verifier")
                 .and_then(Value::as_str)
                 .unwrap_or("anyone");
-            // Look up the stored subject certificate + keyring (falling back to inline certificate.keyring).
+            // Look up the stored subject certificate + keyring (falling back to complete signed inline cert).
             let stored_cert = load_certificates(services, &summary.identity_key)
                 .into_iter()
                 .find(|c| {
@@ -1963,62 +2475,70 @@ pub(crate) fn dispatch_brc100_request(
                         && (cert_type.is_empty()
                             || c.get("type").and_then(Value::as_str) == Some(cert_type))
                 });
+            let effective_cert = stored_cert.as_ref().unwrap_or(cert_arg);
+            // HC-S15-05 / HC-S16-01: Never prove an unsigned, forged, or wrong-subject certificate.
+            if let Err((code, msg)) = verify_brc52_certificate_and_keyring(
+                effective_cert,
+                &summary.identity_key,
+                None,
+                false,
+            ) {
+                return err_reply(400, code, &msg);
+            }
             let source_keyring = stored_cert
                 .as_ref()
-                .and_then(|c| c.get("keyring"))
-                .or_else(|| cert_arg.get("keyring"))
+                .and_then(|c| c.get("keyringForSubject").or_else(|| c.get("keyring")))
+                .or_else(|| cert_arg.get("keyringForSubject").or_else(|| cert_arg.get("keyring")))
                 .and_then(Value::as_object);
             let effective_certifier = if !certifier.is_empty() {
                 certifier.to_string()
             } else {
-                stored_cert
-                    .as_ref()
-                    .and_then(|c| c.get("certifier"))
+                effective_cert
+                    .get("certifier")
                     .and_then(Value::as_str)
-                    .unwrap_or("self")
+                    .unwrap_or_default()
                     .to_string()
             };
+            if effective_certifier.is_empty() {
+                return err_reply(400, "INVALID_CERTIFICATE", "Certificate certifier is required");
+            }
             let certifier_cp = Counterparty::parse(Some(&effective_certifier), true);
             let verifier_cp = Counterparty::parse(Some(verifier), true);
             let mut keyring = serde_json::Map::new();
             for field in fields_to_reveal {
                 let key_id = format!("{serial} {field}");
-                // Real BRC-52 subject keyring decryption -> verifier re-encryption.
-                let field_key_bytes: Vec<u8> = if let Some(enc_b64) = source_keyring
+                // Real BRC-52 subject keyring decryption -> verifier re-encryption (no synthetic fallback).
+                let Some(enc_b64) = source_keyring
                     .and_then(|kr| kr.get(&field))
                     .and_then(Value::as_str)
-                {
-                    let Ok(enc_bytes) = BASE64.decode(enc_b64.trim()) else {
+                else {
+                    return err_reply(
+                        400,
+                        "INVALID_KEYRING",
+                        &format!("Certificate is missing a verified subject keyring entry for '{field}'."),
+                    );
+                };
+                let Ok(enc_bytes) = BASE64.decode(enc_b64.trim()) else {
+                    return err_reply(
+                        400,
+                        "INVALID_KEYRING",
+                        &format!("Certificate keyring entry for '{field}' is not valid base64."),
+                    );
+                };
+                let field_key_bytes = match deriver.decrypt(
+                    (2, "certificate field encryption"),
+                    &key_id,
+                    certifier_cp.clone(),
+                    &enc_bytes,
+                ) {
+                    Ok(pt) => pt,
+                    Err(e) => {
                         return err_reply(
                             400,
-                            "INVALID_KEYRING",
-                            &format!("Certificate keyring entry for '{field}' is not valid base64."),
+                            "KEYRING_DECRYPT_FAILED",
+                            &format!("Failed to decrypt certificate field key '{field}': {e}"),
                         );
-                    };
-                    match deriver.decrypt(
-                        (2, "certificate field encryption"),
-                        &key_id,
-                        certifier_cp.clone(),
-                        &enc_bytes,
-                    ) {
-                        Ok(pt) => pt,
-                        Err(e) => {
-                            return err_reply(
-                                400,
-                                "KEYRING_DECRYPT_FAILED",
-                                &format!("Failed to decrypt certificate field key '{field}': {e}"),
-                            );
-                        }
                     }
-                } else {
-                    // Subject-generated field key when no pre-encrypted certifier keyring was stored:
-                    // standard RFC 5869 HKDF-SHA-256 (zero BRC-2 `V2C * P2S`).
-                    handcash_primitives::encoding::hkdf_sha256_32(
-                        Some(key_id.as_bytes()),
-                        deriver.root_key().as_bytes(),
-                        b"handcash-cert-field-key-v2",
-                    )
-                    .to_vec()
                 };
                 match deriver.encrypt(
                     (2, "certificate field encryption"),
@@ -2041,13 +2561,34 @@ pub(crate) fn dispatch_brc100_request(
             json_reply(200, json!({ "keyringForVerifier": keyring }))
         }
         "relinquishCertificate" => {
-            let serial = body.get("serialNumber").and_then(Value::as_str).unwrap_or_default();
-            let cert_type = body.get("type").and_then(Value::as_str).unwrap_or_default();
+            let serial = body.get("serialNumber").and_then(Value::as_str).unwrap_or_default().trim();
+            if serial.is_empty() {
+                return err_reply(400, "INVALID_PARAM", "serialNumber is required");
+            }
+            let cert_type = body.get("type").and_then(Value::as_str).unwrap_or_default().trim();
+            let certifier = body.get("certifier").and_then(Value::as_str).unwrap_or_default().trim();
+            let caller_origin = certificate_owner_origin(headers);
+            let own_subject = summary.identity_key.trim().to_ascii_lowercase();
             let mut certs = load_certificates(services, &summary.identity_key);
             let before = certs.len();
+            // HC-S15-06: Scope relinquishCertificate strictly by subject + owning origin (and optional type/certifier).
             certs.retain(|c| {
-                !(c.get("serialNumber").and_then(Value::as_str) == Some(serial)
-                    && (cert_type.is_empty() || c.get("type").and_then(Value::as_str) == Some(cert_type)))
+                let serial_match = c.get("serialNumber").and_then(Value::as_str) == Some(serial);
+                let type_match = cert_type.is_empty() || c.get("type").and_then(Value::as_str) == Some(cert_type);
+                let certifier_match = certifier.is_empty()
+                    || c.get("certifier")
+                        .and_then(Value::as_str)
+                        .is_some_and(|x| x.eq_ignore_ascii_case(certifier));
+                let subject_match = c.get("subject")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(&own_subject));
+                let stored_origin = c
+                    .get("_origin")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "wallet".to_string());
+                let origin_match = stored_origin == caller_origin;
+                !(serial_match && type_match && certifier_match && subject_match && origin_match)
             });
             save_certificates(services, &summary.identity_key, &certs);
             json_reply(200, json!({ "relinquished": certs.len() < before }))
@@ -2056,13 +2597,14 @@ pub(crate) fn dispatch_brc100_request(
             let target_ik = body.get("identityKey").and_then(Value::as_str).unwrap_or_default();
             let mut certs: Vec<Value> = load_certificates(services, &summary.identity_key)
                 .into_iter()
-                .filter(|c| c.get("subject").and_then(Value::as_str) == Some(target_ik))
+                .filter(|c| c.get("subject").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case(target_ik)))
+                .map(strip_internal_certificate_meta)
                 .collect();
             if let Some(overlay_url) = body
                 .get("overlayUrl")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|u| (u.starts_with("https://") || u.starts_with("http://127.0.0.1")) && !services.is_network_disabled())
+                .filter(|u| handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(u) && !services.is_network_disabled())
             {
                 if let Ok(client) = reqwest::blocking::Client::builder()
                     .timeout(std::time::Duration::from_secs(6))
@@ -2075,9 +2617,12 @@ pub(crate) fn dispatch_brc100_request(
                             if let Ok(v) = resp.json::<Value>() {
                                 if let Some(arr) = v.get("certificates").and_then(Value::as_array) {
                                     for c in arr {
+                                        if !verify_brc52_certificate_signature(c) {
+                                            continue;
+                                        }
                                         let ser = c.get("serialNumber");
                                         if !certs.iter().any(|e| e.get("serialNumber") == ser) {
-                                            certs.push(c.clone());
+                                            certs.push(strip_internal_certificate_meta(c.clone()));
                                         }
                                     }
                                 }
@@ -2097,12 +2642,13 @@ pub(crate) fn dispatch_brc100_request(
                     let Some(fields) = c.get("fields").and_then(Value::as_object) else { return false; };
                     want.iter().all(|(k, v)| fields.get(k) == Some(v))
                 })
+                .map(strip_internal_certificate_meta)
                 .collect();
             if let Some(overlay_url) = body
                 .get("overlayUrl")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|u| (u.starts_with("https://") || u.starts_with("http://127.0.0.1")) && !services.is_network_disabled())
+                .filter(|u| handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(u) && !services.is_network_disabled())
             {
                 if let Ok(client) = reqwest::blocking::Client::builder()
                     .timeout(std::time::Duration::from_secs(6))
@@ -2115,9 +2661,12 @@ pub(crate) fn dispatch_brc100_request(
                             if let Ok(v) = resp.json::<Value>() {
                                 if let Some(arr) = v.get("certificates").and_then(Value::as_array) {
                                     for c in arr {
+                                        if !verify_brc52_certificate_signature(c) {
+                                            continue;
+                                        }
                                         let ser = c.get("serialNumber");
                                         if !certs.iter().any(|e| e.get("serialNumber") == ser) {
-                                            certs.push(c.clone());
+                                            certs.push(strip_internal_certificate_meta(c.clone()));
                                         }
                                     }
                                 }
@@ -2243,25 +2792,37 @@ pub(crate) fn dispatch_brc100_request(
                 Ok(b) => b,
                 Err(e) => return err_reply(400, "INVALID_BEEF", &format!("Invalid AtomicBEEF: {e}")),
             };
-            if let Err(e) = services.engine.validate_incoming_beef(
+            // HC-S15-02: Enforce unified W1.1 verify_beef_spv gate before crediting any outputs.
+            let verified_txid = match services.engine.validate_incoming_beef(
                 &summary.account_id,
                 summary.generation,
                 &tx_bytes,
             ) {
+                Ok(tid) => tid,
+                Err(e) => {
+                    return err_reply(
+                        400,
+                        "INVALID_TX",
+                        &format!("Incoming transaction rejected at SPV ingest: {e}"),
+                    );
+                }
+            };
+            if beef.atomic_txid.as_deref() != Some(verified_txid.as_str()) {
                 return err_reply(
                     400,
-                    "INVALID_TX",
-                    &format!("Incoming transaction rejected at ingest: {e}"),
+                    "INVALID_BEEF",
+                    "AtomicBEEF subject txid does not match verified SPV subject",
                 );
             }
-            let txid = beef
-                .atomic_txid
-                .clone()
-                .or_else(|| beef.txs.keys().next().cloned());
-            let subject_tx = txid
-                .as_deref()
-                .and_then(|id| beef.find_tx(id))
-                .or_else(|| beef.txs.keys().next().and_then(|id| beef.find_tx(id)));
+            let txid = Some(verified_txid.clone());
+            let Some(subject_tx) = beef.find_tx(&verified_txid) else {
+                return err_reply(
+                    400,
+                    "INVALID_BEEF",
+                    "AtomicBEEF is missing its verified subject transaction",
+                );
+            };
+            let subject_tx = Some(subject_tx);
             let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
             let description = body
                 .get("description")
@@ -2553,6 +3114,7 @@ pub(crate) fn dispatch_brc100_request(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("BRC-100 action")
                 .to_string();
+            let canonical_origin = request_origin(headers).map(|o| canonical_origin_grant_key(&o));
             let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
             let reference = encode_hex(&handcash_primitives::encoding::sha256(
                 format!("act:{}:{}:{}", summary.identity_key, crate::state::now_ms(), encode_hex(&handcash_primitives::keys::SecretKeyBytes::random().as_bytes()[..8])).as_bytes(),
@@ -2586,15 +3148,11 @@ pub(crate) fn dispatch_brc100_request(
                                 reserved_utxos: Vec::new(),
                                 outputs: parsed_outputs,
                                 description,
-                                origin,
+                                origin: canonical_origin.or(origin),
                                 no_send,
                             },
                         );
-                        json_reply(200, json!({
-                            "txid": sent.txid,
-                            "tx": sent.atomic_beef,
-                            "noSend": no_send,
-                        }))
+                        json_reply(200, brc100_action_reply_payload(&sent, no_send, true))
                     }
                     Err(e) => err_reply(400, "ACTION_FAILED", &e),
                 }
@@ -2681,7 +3239,7 @@ pub(crate) fn dispatch_brc100_request(
                         reserved_utxos,
                         outputs: parsed_outputs,
                         description,
-                        origin,
+                        origin: canonical_origin.or(origin),
                         no_send,
                     },
                 );
@@ -2704,6 +3262,11 @@ pub(crate) fn dispatch_brc100_request(
                 }
                 if entry.account_id != summary.account_id || entry.generation != summary.generation {
                     return err_reply(409, "SESSION_CHANGED", "Action belongs to another wallet session.");
+                }
+                if let Some(ref draft_origin) = entry.origin {
+                    if !origin_str.is_empty() && canonical_origin_grant_key(draft_origin) != canonical_origin_grant_key(&origin_str) {
+                        return err_reply(403, "ORIGIN_MISMATCH", "Action belongs to another application origin.");
+                    }
                 }
                 let res = entry
                     .reservation_intent_id
@@ -2746,10 +3309,7 @@ pub(crate) fn dispatch_brc100_request(
                         entry.reservation_intent_id = None;
                         entry.reserved_utxos.clear();
                     }
-                    json_reply(200, json!({
-                        "txid": sent.txid,
-                        "tx": sent.atomic_beef,
-                    }))
+                    json_reply(200, brc100_action_reply_payload(&sent, no_send, false))
                 }
                 Err(e) => {
                     if let Some(intent_id) = intent_for_cleanup {
@@ -3315,22 +3875,15 @@ fn persist_and_record_item_output(
     let item_origin = format!("{txid}_{vout}");
     let outpoint = format!("{txid}.{vout}");
     let now = crate::state::now_ms();
+    // HC-S44-02: Never stamp newly created dApp items `proven_brc150` without full BRC-150 proof.
     let item_row = handcash_storage::ItemCardRow {
         outpoint: outpoint.clone(),
         origin_outpoint: item_origin.clone(),
         basket: basket.to_string(),
-        authenticity_status: if method == "mint-collectable" {
-            "proven_brc150".to_string()
-        } else {
-            "unproven".to_string()
-        },
+        authenticity_status: "unproven".to_string(),
         authenticity_reason: None,
-        verified_at_ms: if method == "mint-collectable" {
-            Some(now as u64)
-        } else {
-            None
-        },
-        issuer_key: Some(summary.identity_key.clone()),
+        verified_at_ms: None,
+        issuer_key: None,
         name: name.clone(),
         mime: mime.clone(),
         art_blob_hash: None,
@@ -3360,7 +3913,7 @@ fn persist_and_record_item_output(
         "name": name,
         "origin": item_origin,
         "outpoint": outpoint,
-        "verified": method == "mint-collectable",
+        "verified": false,
     });
     if let Some(app_name) = ord
         .as_ref()
@@ -3389,6 +3942,56 @@ fn persist_and_record_item_output(
             "item": item_payload,
         }),
     );
+}
+
+/// Build BRC-100 `createAction` / `signAction` JSON reply carrying explicit
+/// post-commit broadcast delivery state (`HC-S30-02`, `HC-S33-01`).
+/// Signed transactions whose initial broadcast hit a retryable outage or policy
+/// delay return HTTP 200 with `sendWithResults[0].status = "sending"` and
+/// `broadcastStatus = "queuedForRetry"` instead of an error.
+fn brc100_action_reply_payload(
+    sent: &handcash_engine::SendBsvResult,
+    no_send: bool,
+    include_no_send: bool,
+) -> Value {
+    let mut payload = json!({
+        "txid": sent.txid,
+        "tx": sent.atomic_beef,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if include_no_send {
+            obj.insert("noSend".into(), Value::Bool(no_send));
+        }
+        match &sent.delivery_state {
+            handcash_engine::SendDeliveryState::Accepted { .. } => {
+                obj.insert("broadcastStatus".into(), json!("accepted"));
+                obj.insert(
+                    "sendWithResults".into(),
+                    json!([{ "txid": sent.txid, "status": "unproven" }]),
+                );
+            }
+            handcash_engine::SendDeliveryState::QueuedForRetry { reason } => {
+                obj.insert("broadcastStatus".into(), json!("queuedForRetry"));
+                obj.insert("retryReason".into(), json!(reason));
+                obj.insert(
+                    "sendWithResults".into(),
+                    json!([{ "txid": sent.txid, "status": "sending" }]),
+                );
+            }
+            handcash_engine::SendDeliveryState::NotBroadcast => {
+                obj.insert("broadcastStatus".into(), json!("notBroadcast"));
+            }
+            handcash_engine::SendDeliveryState::Rejected { reason, .. } => {
+                obj.insert("broadcastStatus".into(), json!("rejected"));
+                obj.insert("rejectReason".into(), json!(reason));
+                obj.insert(
+                    "sendWithResults".into(),
+                    json!([{ "txid": sent.txid, "status": "failed" }]),
+                );
+            }
+        }
+    }
+    payload
 }
 
 fn execute_brc100_outputs(
@@ -3617,6 +4220,8 @@ pub(crate) struct ConsentOutcome {
 struct QueuedPrompt {
     id: u64,
     origin_host: String,
+    origin_key: String,
+    method: String,
     is_action: bool,
     modal: PendingPermissionModal,
     waiters: Vec<std::sync::mpsc::Sender<ConsentOutcome>>,
@@ -3713,14 +4318,28 @@ pub fn pending_permission_diagnostics() -> PendingPermissionsDiagnostics {
 
 /// Enqueue a synthetic permission prompt for interactive UI demos (no live HTTP waiter).
 pub fn enqueue_demo_permission(modal: PendingPermissionModal) {
-    let (id, origin_host, is_action) = match &modal {
-        PendingPermissionModal::Connect(v) => (v.id, v.origin.clone(), false),
-        PendingPermissionModal::Action(v) => (v.id, v.origin.clone(), true),
+    let (id, origin_host, origin_key, method, is_action) = match &modal {
+        PendingPermissionModal::Connect(v) => (
+            v.id,
+            v.origin.clone(),
+            canonical_origin_grant_key(&v.origin),
+            v.method.clone(),
+            false,
+        ),
+        PendingPermissionModal::Action(v) => (
+            v.id,
+            v.origin.clone(),
+            canonical_origin_grant_key(&v.origin),
+            v.method.clone(),
+            true,
+        ),
     };
     let mut state = permission_queue().lock().unwrap_or_else(|e| e.into_inner());
     state.queue.push_back(QueuedPrompt {
         id,
         origin_host,
+        origin_key,
+        method,
         is_action,
         modal,
         waiters: Vec::new(),
@@ -3882,9 +4501,55 @@ fn build_prompt_view(
         | "collectDirectOfferProceeds" => true,
         _ => false,
     };
+    let output_baskets: Vec<String> = body
+        .get("outputs")
+        .and_then(Value::as_array)
+        .map(|outs| {
+            outs.iter()
+                .filter_map(|o| o.get("basket").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_ord_output = body
+        .get("outputs")
+        .and_then(Value::as_array)
+        .is_some_and(|outs| {
+            outs.iter().any(|o| {
+                o.get("hasOrd").and_then(Value::as_bool) == Some(true)
+                    || o.get("lockingScript")
+                        .and_then(Value::as_str)
+                        .and_then(|h| decode_hex(h.trim()).ok())
+                        .is_some_and(|s| handcash_bitcoin::ord::has_ord_envelope(&s))
+            })
+        });
+    let has_token_basket = output_baskets.iter().any(|b| {
+        let bl = b.to_ascii_lowercase();
+        bl.contains("bnt") || bl.contains("ipt") || bl == "tokens"
+    });
+    let has_non_cash_output = !output_baskets.is_empty() || has_ord_output;
     let title = match method {
-        "createAction" => if total_sats > 0 { "Pay app" } else { "Create transaction" }.into(),
-        "signAction" => "Sign transaction".into(),
+        "createAction" => {
+            if has_token_basket {
+                "Send token"
+            } else if has_non_cash_output {
+                "Send item"
+            } else if total_sats > 0 {
+                "Pay app"
+            } else {
+                "Create transaction"
+            }
+            .into()
+        }
+        "signAction" => {
+            if has_token_basket {
+                "Confirm token send"
+            } else if has_non_cash_output {
+                "Confirm item send"
+            } else {
+                "Sign transaction"
+            }
+            .into()
+        }
         "internalizeAction" => "Accept incoming funds".into(),
         "getBalance" => "View BSV balance".into(),
         "listCoins" => format!("View {} balance", coin_label_from_chain(body.get("chain").and_then(Value::as_str))),
@@ -4010,6 +4675,63 @@ fn build_prompt_view(
         details.push("Scope: Litecoin balance (read-only)".to_string());
     } else if method == "listArcUsd" {
         details.push("Scope: USDC balance (read-only)".to_string());
+    } else if method == "createDirectOffer" {
+        // Surface explicit give/want terms on direct-offer consent prompts (`HC-S22-04`).
+        if let Some(give) = body.get("give") {
+            let amt = give.get("amount").and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_u64().map(|n| n.to_string()))).unwrap_or_else(|| "?".into());
+            let tid = give.get("tokenId").or_else(|| give.get("assetId")).and_then(Value::as_str).unwrap_or("token");
+            let short_id = if tid.len() > 12 { format!("{}…{}", &tid[..6], &tid[tid.len() - 4..]) } else { tid.to_string() };
+            details.push(format!("Give: {amt} ({short_id})"));
+        }
+        if let Some(want) = body.get("want") {
+            match want.get("kind").and_then(Value::as_str) {
+                Some("sats") => {
+                    let sats = want.get("sats").and_then(Value::as_u64).unwrap_or(0);
+                    details.push(format!("Want: {sats} sats"));
+                }
+                Some("token" | "asset") => {
+                    let amt = want.get("amount").and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_u64().map(|n| n.to_string()))).unwrap_or_else(|| "?".into());
+                    let tid = want.get("tokenId").or_else(|| want.get("assetId")).and_then(Value::as_str).unwrap_or("token");
+                    let short_id = if tid.len() > 12 { format!("{}…{}", &tid[..6], &tid[tid.len() - 4..]) } else { tid.to_string() };
+                    details.push(format!("Want: {amt} ({short_id})"));
+                }
+                _ => {}
+            }
+        }
+    } else if method == "buyDirectOffer" {
+        if let Some(offer) = body.get("offer") {
+            if let Some(oid) = offer.get("offerId").and_then(Value::as_str) {
+                let short_oid = if oid.len() > 16 { format!("{}…{}", &oid[..8], &oid[oid.len() - 6..]) } else { oid.to_string() };
+                details.push(format!("Offer: {short_oid}"));
+            }
+            if let Some(give) = offer.get("give") {
+                let amt = give.get("amount").and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_u64().map(|n| n.to_string()))).unwrap_or_else(|| "?".into());
+                let sym = give.get("sym").and_then(Value::as_str).unwrap_or("units");
+                details.push(format!("Receive: {amt} {sym}"));
+            }
+            if let Some(want) = offer.get("want") {
+                match want.get("kind").and_then(Value::as_str) {
+                    Some("sats") => {
+                        let sats = want.get("sats").and_then(Value::as_u64).unwrap_or(0);
+                        details.push(format!("Pay: {sats} sats"));
+                    }
+                    Some("token" | "asset") => {
+                        let amt = want.get("amount").and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_u64().map(|n| n.to_string()))).unwrap_or_else(|| "?".into());
+                        let sym = want.get("sym").and_then(Value::as_str).unwrap_or("units");
+                        details.push(format!("Pay: {amt} {sym}"));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(pay_to) = offer.get("payTo").and_then(Value::as_str) {
+                details.push(format!("Pay to: {pay_to}"));
+            }
+        }
+    } else if method == "cancelDirectOffer" || method == "collectDirectOfferProceeds" {
+        if let Some(oid) = body.get("offerId").and_then(Value::as_str) {
+            let short_oid = if oid.len() > 16 { format!("{}…{}", &oid[..8], &oid[oid.len() - 6..]) } else { oid.to_string() };
+            details.push(format!("Offer: {short_oid}"));
+        }
     }
     if let Some(p) = proto_name {
         details.push(format!("Protocol: {p}"));
@@ -4023,6 +4745,9 @@ fn build_prompt_view(
         if !outs.is_empty() {
             details.push(format!("Outputs: {}", outs.len()));
         }
+    }
+    if !output_baskets.is_empty() {
+        details.push(format!("Baskets: {}", output_baskets.join(", ")));
     }
     let market_price_sats = if method == "purchaseMarketListing" || method == "createMarketPurchaseIntent" {
         body.get("listing").and_then(|l| l.get("priceSats")).and_then(Value::as_u64).unwrap_or(0)
@@ -4116,19 +4841,23 @@ pub(crate) fn request_consent_bounded(
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let origin_host = normalize_origin_host(origin);
+    let origin_key = canonical_origin_grant_key(origin);
+    let method_owned = method.to_string();
     let (tx, rx) = std::sync::mpsc::channel();
     let (id, became_active) = {
         let mut state = permission_queue().lock().unwrap_or_else(|e| e.into_inner());
-        // Coalesce concurrent connect prompts for the same origin (1:1 with TS permissions.ts).
+        // Coalesce concurrent connect prompts ONLY for the exact same canonical origin AND
+        // protocol method (never coalesce BRC-100 `waitForAuthentication` with `solana:connect`,
+        // nor across http:// vs https:// or originator: vs browser Origin).
         if !action {
             if let Some(cur) = state.current.as_mut() {
-                if !cur.is_action && cur.origin_host == origin_host {
+                if !cur.is_action && cur.origin_key == origin_key && cur.method == method_owned {
                     cur.waiters.push(tx);
                     (cur.id, false)
                 } else if let Some(queued) = state
                     .queue
                     .iter_mut()
-                    .find(|q| !q.is_action && q.origin_host == origin_host)
+                    .find(|q| !q.is_action && q.origin_key == origin_key && q.method == method_owned)
                 {
                     queued.waiters.push(tx);
                     (queued.id, false)
@@ -4138,6 +4867,8 @@ pub(crate) fn request_consent_bounded(
                     state.queue.push_back(QueuedPrompt {
                         id,
                         origin_host,
+                        origin_key,
+                        method: method_owned,
                         is_action: false,
                         modal: PendingPermissionModal::Connect(view),
                         waiters: vec![tx],
@@ -4151,6 +4882,8 @@ pub(crate) fn request_consent_bounded(
                 state.queue.push_back(QueuedPrompt {
                     id,
                     origin_host,
+                    origin_key,
+                    method: method_owned,
                     is_action: false,
                     modal: PendingPermissionModal::Connect(view),
                     waiters: vec![tx],
@@ -4165,6 +4898,8 @@ pub(crate) fn request_consent_bounded(
             state.queue.push_back(QueuedPrompt {
                 id,
                 origin_host,
+                origin_key,
+                method: method_owned,
                 is_action: true,
                 modal: PendingPermissionModal::Action(view),
                 waiters: vec![tx],
@@ -4237,6 +4972,8 @@ pub fn request_wallet_payment_consent(
         state.queue.push_back(QueuedPrompt {
             id,
             origin_host: "handcash.io".into(),
+            origin_key: "https://handcash.io".into(),
+            method: "walletPayment".into(),
             is_action: true,
             modal: PendingPermissionModal::Action(view),
             waiters: vec![tx],
@@ -4867,7 +5604,7 @@ fn import_write_refusal_reply(
 // ---------------------------------------------------------------------------
 
 /// Canonical BRC-169 home handle namespace (`src/wallet/handleDomain.ts`).
-pub const HOME_HANDLE_DOMAIN: &str = "brc-cloud.bcryderman.workers.dev";
+pub const HOME_HANDLE_DOMAIN: &str = "brc-cloud.handcash.io";
 /// BRC-169 §4.5 handle-certificate type (`src/wallet/handleCertificate.ts`).
 pub const BRC169_HANDLE_CERT_TYPE: &str = "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=";
 /// Pinned certifier public key for `HOME_HANDLE_DOMAIN`.
@@ -5016,7 +5753,7 @@ fn serialize_brc52_certificate_preimage(cert: &Value) -> Option<Vec<u8>> {
 }
 
 /// Verify a BRC-52 certificate signature using BRC-42 `anyone` derivation.
-fn verify_brc52_certificate_signature(cert: &Value) -> bool {
+pub(crate) fn verify_brc52_certificate_signature(cert: &Value) -> bool {
     let Some(preimage) = serialize_brc52_certificate_preimage(cert) else {
         return false;
     };
@@ -5050,6 +5787,97 @@ fn verify_brc52_certificate_signature(cert: &Value) -> bool {
     };
     let digest = sha256(&preimage);
     verify_ecdsa_der(&derived_pub, &digest, &sig_der).unwrap_or(false)
+}
+
+fn strip_internal_certificate_meta(mut cert: Value) -> Value {
+    if let Some(obj) = cert.as_object_mut() {
+        obj.remove("_origin");
+    }
+    cert
+}
+
+fn certificate_owner_origin(headers: &HashMap<String, String>) -> String {
+    request_origin(headers)
+        .map(|o| o.trim().to_ascii_lowercase())
+        .filter(|o| !o.is_empty())
+        .unwrap_or_else(|| "wallet".to_string())
+}
+
+/// Verify a BRC-52 certificate's subject binding, cryptographic certifier signature, and
+/// (when present or required) decryptability of its `keyringForSubject` / `keyring` entries.
+pub(crate) fn verify_brc52_certificate_and_keyring(
+    cert: &Value,
+    expected_subject: &str,
+    deriver: Option<&KeyDeriver>,
+    require_keyring: bool,
+) -> Result<(), (&'static str, String)> {
+    let Some(obj) = cert.as_object() else {
+        return Err(("INVALID_CERTIFICATE", "Certificate must be a JSON object".into()));
+    };
+    let subject = obj
+        .get("subject")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let expected = expected_subject.trim().to_ascii_lowercase();
+    if !is_compressed_pubkey_hex(&subject) || subject != expected {
+        return Err((
+            "INVALID_CERTIFICATE",
+            "Certificate subject does not match the active wallet identity key".into(),
+        ));
+    }
+    if !verify_brc52_certificate_signature(cert) {
+        return Err((
+            "INVALID_CERTIFICATE",
+            "Certificate failed BRC-52 cryptographic signature verification".into(),
+        ));
+    }
+    let serial = obj.get("serialNumber").and_then(Value::as_str).unwrap_or_default();
+    let certifier = obj.get("certifier").and_then(Value::as_str).unwrap_or_default();
+    let keyring_opt = obj
+        .get("keyringForSubject")
+        .or_else(|| obj.get("keyring"));
+    if let Some(kr_val) = keyring_opt {
+        let Some(kr_map) = kr_val.as_object() else {
+            return Err(("INVALID_KEYRING", "Certificate keyring must be an object".into()));
+        };
+        if require_keyring && kr_map.is_empty() {
+            return Err(("INVALID_KEYRING", "Certificate keyring cannot be empty".into()));
+        }
+        if let Some(kd) = deriver {
+            let certifier_cp = Counterparty::parse(Some(certifier), true);
+            for (field, val) in kr_map {
+                let Some(enc_b64) = val.as_str() else {
+                    return Err((
+                        "INVALID_KEYRING",
+                        format!("Certificate keyring entry for '{field}' must be a string"),
+                    ));
+                };
+                let Ok(enc_bytes) = BASE64.decode(enc_b64.trim()) else {
+                    return Err((
+                        "INVALID_KEYRING",
+                        format!("Certificate keyring entry for '{field}' is not valid base64"),
+                    ));
+                };
+                let key_id = format!("{serial} {field}");
+                let pt = kd
+                    .decrypt((2, "certificate field encryption"), &key_id, certifier_cp.clone(), &enc_bytes)
+                    .map_err(|e| (
+                        "KEYRING_DECRYPT_FAILED",
+                        format!("Certificate keyring entry '{field}' failed subject decryption: {e}"),
+                    ))?;
+                if pt.is_empty() {
+                    return Err((
+                        "INVALID_KEYRING",
+                        format!("Certificate keyring entry '{field}' decrypted to empty key"),
+                    ));
+                }
+            }
+        }
+    } else if require_keyring {
+        return Err(("INVALID_KEYRING", "Certificate is missing keyringForSubject".into()));
+    }
+    Ok(())
 }
 
 /// BRC-169 §4.1 handle-certificate verification result.
@@ -5178,7 +6006,7 @@ fn resolve_handles_base_url(services: &AppServices) -> String {
             v.get("historyBaseUrl")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                .filter(|s| handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(s))
                 .map(ToString::to_string)
         })
         .unwrap_or_else(|| crate::health::PUBLIC_BRC_CLOUD_ORIGIN.to_string())
@@ -5231,72 +6059,192 @@ fn persist_claimed_cloud_handle(
     }
 }
 
-fn sync_held_handle_certificate(
+/// Verified BRC-169 handle-to-identity resolution result (`HC-S43-01`, `HC-S31-05`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedCloudHandle {
+    pub handle: String,
+    pub domain: String,
+    pub display: String,
+    pub identity_key: String,
+    pub messagebox: Option<String>,
+    pub certificate: Value,
+}
+
+/// Resolve a `$handle` via BRC-CLOUD and cryptographically verify its BRC-169 handle certificate
+/// against the pinned certifier before trusting the handle-to-identity binding (`HC-S43-01`, `HC-S31-05`).
+pub fn resolve_and_verify_cloud_handle(
+    services: &AppServices,
+    raw_handle: &str,
+) -> Result<VerifiedCloudHandle, String> {
+    let base = resolve_handles_base_url(services);
+    resolve_and_verify_cloud_handle_with_base(raw_handle, &base, HOME_HANDLE_CERTIFIER_PUB)
+}
+
+pub fn resolve_and_verify_cloud_handle_with_base(
+    raw_handle: &str,
+    base_url: &str,
+    pinned_certifier: &str,
+) -> Result<VerifiedCloudHandle, String> {
+    let handle = normalize_cloud_handle(raw_handle)?;
+    if !handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(base_url) {
+        return Err("Handle directory URL must be https:// or loopback http://".into());
+    }
+    let url = format!(
+        "{}/.well-known/metanet-handles/resolve?handle={handle}",
+        base_url.trim_end_matches('/')
+    );
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("HTTP client init failed: {e}"))?;
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .send()
+        .map_err(|e| format!("Could not resolve ${handle}: {e}"))?;
+    let status = resp.status().as_u16();
+    if status == 404 || status == 410 {
+        return Err(format!("Handle ${handle} was not found."));
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Could not resolve ${handle} (HTTP {status})."));
+    }
+    let data: Value = resp
+        .json()
+        .map_err(|e| format!("Invalid resolve response for ${handle}: {e}"))?;
+    let resp_handle = data
+        .get("handle")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let resp_domain = data
+        .get("domain")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| HOME_HANDLE_DOMAIN.to_string());
+    let resp_ik = data
+        .get("identityKey")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if resp_handle != handle || !is_compressed_pubkey_hex(&resp_ik) {
+        return Err(format!("Handle directory answered with mismatched handle or key for ${handle}."));
+    }
+    let pinned = if resp_domain == HOME_HANDLE_DOMAIN {
+        Some(pinned_certifier)
+    } else {
+        None
+    };
+    let cert = match verify_handle_certificate(
+        data.get("certificate").unwrap_or(&Value::Null),
+        &resp_handle,
+        &resp_domain,
+        &resp_ik,
+        pinned,
+    ) {
+        HandleCertificateVerdict::Verified(c) => c,
+        HandleCertificateVerdict::Refused(reason) => {
+            return Err(format!("Handle ${handle} failed BRC-169 certificate verification ({reason})."));
+        }
+    };
+    let messagebox = data
+        .get("messagebox")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(u))
+        .map(ToString::to_string);
+    Ok(VerifiedCloudHandle {
+        display: format!("${resp_handle}"),
+        handle: resp_handle,
+        domain: resp_domain,
+        identity_key: resp_ik,
+        messagebox,
+        certificate: cert,
+    })
+}
+
+pub(crate) fn sync_held_handle_certificate(
     services: &AppServices,
     identity_key: &str,
     wallet_cert: Option<&Value>,
     pinned_certifier: &str,
-) {
+    deriver: Option<&KeyDeriver>,
+) -> bool {
     let mut certs = load_certificates(services, identity_key);
-    let valid_cert = wallet_cert.and_then(|raw| {
-        let obj = raw.as_object()?;
-        let cert_type = obj.get("type")?.as_str()?;
-        let serial = obj.get("serialNumber")?.as_str().filter(|s| !s.is_empty())?;
-        let subject = obj.get("subject")?.as_str()?.to_ascii_lowercase();
-        let certifier = obj.get("certifier")?.as_str()?.to_ascii_lowercase();
-        let rev = obj.get("revocationOutpoint")?.as_str().filter(|s| !s.is_empty())?;
-        let sig = obj.get("signature")?.as_str().filter(|s| !s.is_empty())?;
-        let fields = obj.get("fields")?.as_object()?;
-        let keyring = obj.get("keyringForSubject")?.as_object()?;
-        if !fields.values().all(Value::is_string) || !keyring.values().all(Value::is_string) {
-            return None;
-        }
-        if cert_type != BRC169_HANDLE_CERT_TYPE
-            || certifier != pinned_certifier.to_ascii_lowercase()
-            || subject != identity_key.to_ascii_lowercase()
-        {
-            return None;
-        }
-        Some(json!({
-            "type": cert_type,
-            "serialNumber": serial,
-            "subject": subject,
-            "certifier": certifier,
-            "revocationOutpoint": rev,
-            "fields": Value::Object(fields.clone()),
-            "signature": sig,
-            "keyringRevealer": "certifier",
-            "keyringForSubject": Value::Object(keyring.clone()),
-        }))
-    });
-    let wanted_serial = valid_cert
-        .as_ref()
-        .and_then(|c| c.get("serialNumber"))
-        .and_then(Value::as_str);
     let pinned_lower = pinned_certifier.to_ascii_lowercase();
-    let mut already_held = false;
-    certs.retain(|c| {
-        let is_handle_cert = c.get("type").and_then(Value::as_str) == Some(BRC169_HANDLE_CERT_TYPE)
-            && c.get("certifier")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.eq_ignore_ascii_case(&pinned_lower));
-        if !is_handle_cert {
-            return true;
-        }
-        if let Some(ws) = wanted_serial {
-            if c.get("serialNumber").and_then(Value::as_str) == Some(ws) {
-                already_held = true;
+    if let Some(raw) = wallet_cert {
+        let valid_cert = (|| -> Option<Value> {
+            let obj = raw.as_object()?;
+            let cert_type = obj.get("type")?.as_str()?;
+            let serial = obj.get("serialNumber")?.as_str().filter(|s| !s.is_empty())?;
+            let subject = obj.get("subject")?.as_str()?.to_ascii_lowercase();
+            let certifier = obj.get("certifier")?.as_str()?.to_ascii_lowercase();
+            let rev = obj.get("revocationOutpoint")?.as_str().filter(|s| !s.is_empty())?;
+            let sig = obj.get("signature")?.as_str().filter(|s| !s.is_empty())?;
+            let fields = obj.get("fields")?.as_object()?;
+            let keyring = obj.get("keyringForSubject")?.as_object()?;
+            if !fields.values().all(Value::is_string) || !keyring.values().all(Value::is_string) {
+                return None;
+            }
+            if cert_type != BRC169_HANDLE_CERT_TYPE
+                || certifier != pinned_lower
+                || subject != identity_key.to_ascii_lowercase()
+            {
+                return None;
+            }
+            let candidate = json!({
+                "type": cert_type,
+                "serialNumber": serial,
+                "subject": subject,
+                "certifier": certifier,
+                "revocationOutpoint": rev,
+                "fields": Value::Object(fields.clone()),
+                "signature": sig,
+                "keyringRevealer": "certifier",
+                "keyringForSubject": Value::Object(keyring.clone()),
+                "_origin": "wallet",
+            });
+            // HC-S14-01 / HC-S15-05 / HC-S16-01: Verify BRC-52 signature & subject keyring before storing.
+            verify_brc52_certificate_and_keyring(&candidate, identity_key, deriver, true).ok()?;
+            Some(candidate)
+        })();
+        let Some(cert) = valid_cert else {
+            // Refuse forged/invalid walletCertificate without clobbering any existing valid cert.
+            return false;
+        };
+        let wanted_serial = cert.get("serialNumber").and_then(Value::as_str);
+        let mut already_held = false;
+        certs.retain(|c| {
+            let is_handle_cert = c.get("type").and_then(Value::as_str) == Some(BRC169_HANDLE_CERT_TYPE)
+                && c.get("certifier")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&pinned_lower));
+            if !is_handle_cert {
                 return true;
             }
-        }
-        false
-    });
-    if let Some(cert) = valid_cert {
+            if let Some(ws) = wanted_serial {
+                if c.get("serialNumber").and_then(Value::as_str) == Some(ws) {
+                    already_held = true;
+                    return true;
+                }
+            }
+            false
+        });
         if !already_held {
             certs.push(cert);
         }
+        save_certificates(services, identity_key, &certs);
+        return true;
     }
+    // wallet_cert == None: explicitly relinquish held handle certificates for this certifier.
+    certs.retain(|c| {
+        !(c.get("type").and_then(Value::as_str) == Some(BRC169_HANDLE_CERT_TYPE)
+            && c.get("certifier")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case(&pinned_lower)))
+    });
     save_certificates(services, identity_key, &certs);
+    true
 }
 
 /// Clear local claimed handle cache and relinquish held handle certificates.
@@ -5307,7 +6255,7 @@ pub fn clear_claimed_cloud_handle(
     for key in claimed_handle_storage_keys(summary) {
         services.durable.remove(&key);
     }
-    sync_held_handle_certificate(services, &summary.identity_key, None, HOME_HANDLE_CERTIFIER_PUB);
+    sync_held_handle_certificate(services, &summary.identity_key, None, HOME_HANDLE_CERTIFIER_PUB, None);
     json_reply(200, json!({ "cleared": true }))
 }
 
@@ -5541,7 +6489,7 @@ pub fn claim_cloud_handle_with_base(
             };
             persist_claimed_cloud_handle(services, summary, &state);
             if let Some(wc) = wallet_cert.as_ref() {
-                sync_held_handle_certificate(services, &ik, Some(wc), pinned_certifier);
+                let _ = sync_held_handle_certificate(services, &ik, Some(wc), pinned_certifier, Some(deriver));
             }
             json_reply(200, json!(state))
         }
@@ -5633,7 +6581,18 @@ pub fn get_claimed_cloud_handle_verified_with_base(
         persist_claimed_cloud_handle(services, summary, &next);
     }
     if let Some(wc) = data.get("walletCertificate").filter(|v| !v.is_null()) {
-        sync_held_handle_certificate(services, &local.identity_key, Some(wc), pinned_certifier);
+        let active_deriver = services
+            .session
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.deriver.clone()));
+        let _ = sync_held_handle_certificate(
+            services,
+            &local.identity_key,
+            Some(wc),
+            pinned_certifier,
+            active_deriver.as_ref(),
+        );
     }
     json_reply(200, json!(next))
 }
@@ -5961,7 +6920,7 @@ pub fn issue_handle_certificate_with_base(
             };
             persist_claimed_cloud_handle(services, summary, &state);
             if let Some(wc) = wallet_cert.as_ref() {
-                sync_held_handle_certificate(services, &scope.identity_key, Some(wc), pinned_certifier);
+                sync_held_handle_certificate(services, &scope.identity_key, Some(wc), pinned_certifier, Some(deriver));
             }
             json_reply(
                 200,
@@ -6382,15 +7341,18 @@ mod brc100_extended_tests {
         let (summary, _) = svc.create_vault("carol", "password1234", "main").unwrap();
         let headers = HashMap::new();
 
-        // Acquire, list, discover, prove, and relinquish certificate
-        let acq = handle_brc100_request(&svc, "POST", "/acquireCertificate", &headers, &json!({
-            "type": "email",
-            "certifier": "02",
-            "fields": { "email": "carol@example.com" }
-        }).to_string());
-        assert_eq!(acq.status, 200);
+        // Acquire, list, discover, prove, and relinquish a real BRC-52 signed certificate with keyring
+        let certifier_sk = SecretKeyBytes::random();
+        let signed_cert = make_signed_test_brc52_cert(
+            &certifier_sk,
+            &summary.identity_key,
+            &[("email", "carol@example.com")],
+        );
+        let acq = handle_brc100_request(&svc, "POST", "/acquireCertificate", &headers, &signed_cert.to_string());
+        assert_eq!(acq.status, 200, "acq={}", acq.body);
         let cert: Value = serde_json::from_str(&acq.body).unwrap();
         let serial = cert["serialNumber"].as_str().unwrap().to_string();
+        assert!(cert.get("_origin").is_none(), "internal _origin must not leak");
 
         let listed = handle_brc100_request(&svc, "POST", "/listCertificates", &headers, "{}");
         assert_eq!(listed.status, 200);
@@ -6407,7 +7369,7 @@ mod brc100_extended_tests {
             "fieldsToReveal": ["email"],
             "verifier": "anyone"
         }).to_string());
-        assert_eq!(proved.status, 200);
+        assert_eq!(proved.status, 200, "proved={}", proved.body);
 
         let rel_cert = handle_brc100_request(&svc, "POST", "/relinquishCertificate", &headers, &json!({ "serialNumber": serial }).to_string());
         assert_eq!(serde_json::from_str::<Value>(&rel_cert.body).unwrap()["relinquished"], true);
@@ -7141,6 +8103,25 @@ mod brc100_extended_tests {
         });
         let headers = HashMap::from([("origin".into(), "https://brc-demo.example".into())]);
 
+        let genesis_hex = concat!(
+            "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d",
+            "04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73",
+            "ffffffff0100f2052a0100000043",
+            "4104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000"
+        );
+        let genesis_raw = handcash_primitives::encoding::decode_hex(genesis_hex).unwrap();
+        let genesis_tx = Transaction::from_bytes(&genesis_raw).unwrap();
+        let genesis_txid = genesis_tx.txid_hex().unwrap();
+        let genesis_bump = handcash_bitcoin::bump::Bump {
+            block_height: 0,
+            path: vec![vec![handcash_bitcoin::bump::BumpLeaf {
+                offset: 0,
+                hash: Some(genesis_tx.txid_internal_bytes().unwrap()),
+                txid: true,
+                duplicate: false,
+            }]],
+        };
+
         // 1. internalizeAction (wallet payment) credits 980 sats into utxos + balance + activity.
         let pay_pk = deriver
             .derive_public_key(BRC29_PROTOCOL, "cHJl c3Vm", Counterparty::SelfParty, true)
@@ -7148,7 +8129,7 @@ mod brc100_extended_tests {
         let pay_tx = Transaction {
             version: 1,
             inputs: vec![TxInput {
-                prev_txid: "11".repeat(32),
+                prev_txid: genesis_txid.clone(),
                 prev_vout: 0,
                 unlocking_script: vec![0x01, 0x01],
                 sequence: 0xffff_ffff,
@@ -7161,7 +8142,10 @@ mod brc100_extended_tests {
         };
         let pay_txid = pay_tx.txid_hex().unwrap();
         let mut pay_beef = Beef::default();
+        pay_beef.merge_raw_tx(&genesis_raw).unwrap();
+        pay_beef.bumps.push(genesis_bump.clone());
         pay_beef.merge_raw_tx(&pay_tx.to_bytes().unwrap()).unwrap();
+        pay_beef.link_matching_bumps();
         let pay_atomic = pay_beef.to_atomic_bytes(&pay_txid).unwrap();
 
         let int_reply = super::dispatch_brc100_request(
@@ -7193,7 +8177,7 @@ mod brc100_extended_tests {
         let item_tx = Transaction {
             version: 1,
             inputs: vec![TxInput {
-                prev_txid: "22".repeat(32),
+                prev_txid: genesis_txid.clone(),
                 prev_vout: 0,
                 unlocking_script: vec![0x01, 0x01],
                 sequence: 0xffff_ffff,
@@ -7206,7 +8190,10 @@ mod brc100_extended_tests {
         };
         let item_txid = item_tx.txid_hex().unwrap();
         let mut item_beef = Beef::default();
+        item_beef.merge_raw_tx(&genesis_raw).unwrap();
+        item_beef.bumps.push(genesis_bump);
         item_beef.merge_raw_tx(&item_tx.to_bytes().unwrap()).unwrap();
+        item_beef.link_matching_bumps();
         let item_atomic = item_beef.to_atomic_bytes(&item_txid).unwrap();
 
         let item_int = super::dispatch_brc100_request(
@@ -7653,7 +8640,7 @@ mod brc100_extended_tests {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("hc-brc100-auth-act-{nanos}"));
         let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
-        svc.create_vault("authactuser", "password1234", "main").unwrap();
+        let (summary, _) = svc.create_vault("authactuser", "password1234", "main").unwrap();
 
         let origin = "https://auth-act.example";
         let mut headers = HashMap::new();
@@ -7725,24 +8712,28 @@ mod brc100_extended_tests {
         );
         assert_eq!(r.status, 200, "decrypt: {}", r.body);
 
-        // 6. acquireCertificate, proveCertificate, relinquishCertificate
+        // 6. acquireCertificate, proveCertificate, relinquishCertificate (real signed BRC-52 cert)
+        let cert_sk = SecretKeyBytes::random();
+        let signed_cert = make_signed_test_brc52_cert(&cert_sk, &summary.identity_key, &[("name", "Alice")]);
+        let ser = signed_cert["serialNumber"].as_str().unwrap().to_string();
+        let ctype = signed_cert["type"].as_str().unwrap().to_string();
         let r = run_with_consent(
             "/acquireCertificate",
-            json!({ "type": "identity", "certifier": "02".repeat(33).chars().take(66).collect::<String>(), "serialNumber": "ser-1", "fields": { "name": "Alice" } }),
+            signed_cert,
             true,
             true,
         );
         assert_eq!(r.status, 200, "acquireCertificate: {}", r.body);
         let r = run_with_consent(
             "/proveCertificate",
-            json!({ "certificate": { "serialNumber": "ser-1" }, "fieldsToReveal": ["name"], "verifier": "anyone" }),
+            json!({ "certificate": { "serialNumber": ser }, "fieldsToReveal": ["name"], "verifier": "anyone" }),
             true,
             true,
         );
         assert_eq!(r.status, 200, "proveCertificate: {}", r.body);
         let r = run_with_consent(
             "/relinquishCertificate",
-            json!({ "type": "identity", "serialNumber": "ser-1" }),
+            json!({ "type": ctype, "serialNumber": ser }),
             true,
             true,
         );
@@ -8616,16 +9607,32 @@ mod brc100_extended_tests {
         assert!(idx_ret.body.contains("INDEX_EXPANSION_UNAVAILABLE"));
 
         // 9. proveCertificate performs real BRC-52 keyring re-encryption verifiable by verifier.
+        let certifier_sk = SecretKeyBytes::random();
         let verifier_sk = SecretKeyBytes::random();
         let verifier_ik = verifier_sk.public_key_hex().unwrap();
         let verifier_deriver = KeyDeriver::new(verifier_sk);
+        let signed_cert = make_signed_test_brc52_cert(
+            &certifier_sk,
+            &summary.identity_key,
+            &[("handle", "alice")],
+        );
+        let acq_cert = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/acquireCertificate",
+            &headers,
+            &signed_cert.to_string(),
+        );
+        assert_eq!(acq_cert.status, 200, "acq={}", acq_cert.body);
+        let cert_serial = signed_cert["serialNumber"].as_str().unwrap().to_string();
+        let cert_type = signed_cert["type"].as_str().unwrap().to_string();
         let proved = super::dispatch_brc100_request(
             &svc,
             "POST",
             "/proveCertificate",
             &headers,
             &json!({
-                "certificate": { "serialNumber": "ser-001", "type": "demo" },
+                "certificate": { "serialNumber": cert_serial, "type": cert_type },
                 "fieldsToReveal": ["handle"],
                 "verifier": verifier_ik
             })
@@ -8638,7 +9645,7 @@ mod brc100_extended_tests {
         let dec_key = verifier_deriver
             .decrypt(
                 (2, "certificate field encryption"),
-                "ser-001 handle",
+                &format!("{cert_serial} handle"),
                 Counterparty::parse(Some(&summary.identity_key), false),
                 &enc_bytes,
             )
@@ -8744,5 +9751,787 @@ mod brc100_extended_tests {
         assert_eq!(super::action_activity_note("listCoins", &json!({ "chain": "btc" })), "View Bitcoin balance");
         assert_eq!(super::action_activity_note("listLtcDeposits", &json!({})), "View Litecoin balance");
         assert_eq!(super::action_activity_note("listArcUsd", &json!({})), "View USDC balance");
+    }
+
+    #[test]
+    fn w01_refuses_brc29_and_brc52_reserved_protocols_over_brc100() {
+        let _perm_lock = lock_pending_permissions_for_test();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-w01-reserved-{nanos}"));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        svc.create_vault("w01keys", "password1234", "main").unwrap();
+        let origin = "https://attacker.example";
+        svc.save_connected_app(crate::state::ConnectedAppRecord {
+            origin: origin.into(),
+            name: "attacker.example".into(),
+            connected_at: crate::state::now_ms(),
+            accept_incoming_funds: Some(false),
+            expires_at: None,
+        })
+        .unwrap();
+        let headers = HashMap::from([("origin".into(), origin.into())]);
+
+        for (endpoint, body) in [
+            (
+                "/createSignature",
+                json!({ "protocolID": [2, "3241645161d8"], "keyID": "prefix suffix", "counterparty": "self", "data": [1, 2, 3] }),
+            ),
+            (
+                "/getPublicKey",
+                json!({ "protocolID": [2, "3241645161D8"], "keyID": "prefix suffix", "counterparty": "anyone" }),
+            ),
+            (
+                "/createSignature",
+                json!({ "protocolID": [2, "certificate signature"], "keyID": "cert-1", "counterparty": "anyone", "data": [1, 2, 3] }),
+            ),
+            (
+                "/decrypt",
+                json!({ "protocolID": [2, "Certificate  Field  Encryption"], "keyID": "ser field", "counterparty": "self", "ciphertext": [1, 2, 3] }),
+            ),
+            (
+                "/revealSpecificKeyLinkage",
+                json!({ "protocolID": [2, "3241645161d8"], "keyID": "k1", "counterparty": "anyone", "verifier": "anyone" }),
+            ),
+        ] {
+            let reply = super::handle_brc100_request(&svc, "POST", endpoint, &headers, &body.to_string());
+            assert_eq!(reply.status, 403, "expected 403 for {endpoint} {body}, got {}", reply.body);
+            assert!(reply.body.contains("RESERVED_KEY_REFUSED"), "body={}", reply.body);
+        }
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w01_atomic_cap_debits_exhaust_across_send_coins_withdraw_ltc_send_arc_usd_and_concurrent() {
+        let _perm_lock = lock_pending_permissions_for_test();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-w01-caps-{nanos}"));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        svc.create_vault("w01caps", "password1234", "main").unwrap();
+
+        // Seed deterministic prices: BSV = $50 (1 USD = 2_000_000 sats), LTC = $100, ArcUSD = $1.
+        svc.durable.set(
+            crate::coin_market::cache_key(crate::machines::MarketCoin::Bsv),
+            &crate::coin_market::CoinMarketStats { price_usd: 50.0, ..Default::default() }.to_json_string(),
+            false,
+        );
+        svc.durable.set(
+            crate::coin_market::cache_key(crate::machines::MarketCoin::Ltc),
+            &crate::coin_market::CoinMarketStats { price_usd: 100.0, ..Default::default() }.to_json_string(),
+            false,
+        );
+        svc.reload_market_from_durable();
+
+        let origin = "https://caps.example";
+        // Auto-pay cap: $1.00 / 24h => 2_000_000 sats at $50/BSV.
+        svc.set_auto_pay_settings(origin, true, 1.0, 24).unwrap();
+
+        // 1. sendCoins (0.004 LTC = $0.40 = 800_000 sats) debits cap atomically.
+        let send_coins_body = json!({ "chain": "ltc", "amount": 400_000 });
+        let r1 = super::try_reserve_auto_pay_budget(&svc, origin, "sendCoins", &send_coins_body)
+            .expect("first sendCoins within $1 cap");
+        assert_eq!(r1.sats, 800_000);
+        super::commit_origin_spend_reservation(&svc, r1);
+
+        // 2. withdrawLtc (0.004 LTC = $0.40 = 800_000 sats) brings total to 1_600_000 sats.
+        let withdraw_ltc_body = json!({ "litoshi": 400_000 });
+        let r2 = super::try_reserve_auto_pay_budget(&svc, origin, "withdrawLtc", &withdraw_ltc_body)
+            .expect("withdrawLtc within remaining cap");
+        assert_eq!(r2.sats, 800_000);
+        super::commit_origin_spend_reservation(&svc, r2);
+
+        // 3. sendArcUsd ($0.30 = 300_000 atoms = 600_000 sats) exceeds remaining 400_000 sats -> refused!
+        let over_usdc = json!({ "amount": 300_000 });
+        assert!(
+            super::try_reserve_auto_pay_budget(&svc, origin, "sendArcUsd", &over_usdc).is_none(),
+            "sendArcUsd exceeding remaining cap must force interactive consent"
+        );
+
+        // 4. sendArcUsd ($0.20 = 200_000 atoms = 400_000 sats) exhausts the exact remaining cap.
+        let exact_usdc = json!({ "atoms": "200000" });
+        let r3 = super::try_reserve_auto_pay_budget(&svc, origin, "sendArcUsd", &exact_usdc)
+            .expect("sendArcUsd fitting exact remaining cap");
+        assert_eq!(r3.sats, 400_000);
+        // While r3 is STILL in-flight (uncommitted), a concurrent 1-sat spend MUST be rejected!
+        assert!(
+            super::try_reserve_auto_pay_budget(&svc, origin, "createAction", &json!({ "outputs": [{ "satoshis": 100 }] })).is_none(),
+            "in-flight reservation must block concurrent cap overshoot"
+        );
+        // Releasing r3 (e.g. failed send) restores the remaining 400_000 sats.
+        super::release_origin_spend_reservation(&r3.id);
+        let r3_retry = super::try_reserve_auto_pay_budget(&svc, origin, "sendArcUsd", &exact_usdc)
+            .expect("cap restored after failed reservation release");
+        super::commit_origin_spend_reservation(&svc, r3_retry);
+        assert_eq!(svc.get_origin_spent_sats_since(origin, 0), 2_000_000);
+        assert!(
+            super::try_reserve_auto_pay_budget(&svc, origin, "sendCoins", &json!({ "chain": "ltc", "amount": 1 })).is_none(),
+            "exhausted cap must reject further sendCoins"
+        );
+
+        // 5. BRC-73 spendingAuthorization cap is also atomically debited across multi-coin spends.
+        let brc73_origin = "https://brc73.example";
+        svc.set_spending_authorization_grant(brc73_origin, 1_000_000, "monthly cap");
+        let b1 = super::try_reserve_auto_pay_budget(&svc, brc73_origin, "sendArcUsd", &json!({ "amount": 300_000 }))
+            .expect("600k sats within 1M BRC-73 cap");
+        // Concurrent second 600k sats reservation MUST fail while b1 is held.
+        assert!(super::try_reserve_auto_pay_budget(&svc, brc73_origin, "sendArcUsd", &json!({ "amount": 300_000 })).is_none());
+        super::commit_origin_spend_reservation(&svc, b1);
+        assert!(super::try_reserve_auto_pay_budget(&svc, brc73_origin, "withdrawLtc", &json!({ "litoshi": 300_000 })).is_none());
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w01_item_bearing_create_action_rejects_auto_pay_and_forces_prompt() {
+        let _perm_lock = lock_pending_permissions_for_test();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-w01-items-{nanos}"));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        svc.create_vault("w01items", "password1234", "main").unwrap();
+        let origin = "https://items.example";
+        svc.set_spending_authorization_grant(origin, 10_000_000, "large cap");
+
+        let p2pkh_hex = "76a914000000000000000000000000000000000000000088ac";
+        // Plain P2PKH cash payment is eligible for auto-pay.
+        assert!(super::try_auto_pay_budget_bypass(
+            &svc,
+            origin,
+            "createAction",
+            &json!({ "outputs": [{ "satoshis": 5000, "lockingScript": p2pkh_hex }] })
+        ));
+
+        // Build a minimal 1Sat ordinal inscription envelope script (OP_FALSE OP_IF 'ord' ... OP_ENDIF).
+        let ord_script = format!("{p2pkh_hex}0063036f7264510a746578742f706c61696e0002686968");
+        for (case, body) in [
+            ("1sat basket", json!({ "outputs": [{ "satoshis": 1, "basket": "1sat", "lockingScript": p2pkh_hex }] })),
+            ("bntft basket", json!({ "outputs": [{ "satoshis": 500, "basket": "bntft", "lockingScript": p2pkh_hex }] })),
+            ("custom basket", json!({ "outputs": [{ "satoshis": 500, "basket": "tickets", "lockingScript": p2pkh_hex }] })),
+            ("ord envelope", json!({ "outputs": [{ "satoshis": 1000, "lockingScript": ord_script }] })),
+            ("non-p2pkh op_return", json!({ "outputs": [{ "satoshis": 1000, "lockingScript": "006a04deadbeef" }] })),
+            ("1-sat output", json!({ "outputs": [{ "satoshis": 1, "lockingScript": p2pkh_hex }] })),
+            ("customInstructions", json!({ "outputs": [{ "satoshis": 1000, "customInstructions": "{}", "lockingScript": p2pkh_hex }] })),
+            ("tags", json!({ "outputs": [{ "satoshis": 1000, "tags": ["item"], "lockingScript": p2pkh_hex }] })),
+            ("1sat label", json!({ "labels": ["p 1sat input id"], "outputs": [{ "satoshis": 1000, "lockingScript": p2pkh_hex }] })),
+            ("custom inputs", json!({ "inputs": [{ "outpoint": "aa.0" }], "outputs": [{ "satoshis": 1000, "lockingScript": p2pkh_hex }] })),
+            ("draft signAndProcess=false", json!({ "options": { "signAndProcess": false }, "outputs": [{ "satoshis": 1000, "lockingScript": p2pkh_hex }] })),
+        ] {
+            assert!(
+                !super::try_auto_pay_budget_bypass(&svc, origin, "createAction", &body),
+                "case '{case}' must reject auto-pay and force interactive consent"
+            );
+        }
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w01_grants_and_counters_isolated_by_scheme_namespace_account_and_purged_on_disconnect() {
+        let _perm_lock = lock_pending_permissions_for_test();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-w01-scope-{nanos}"));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        svc.create_vault("w01scope", "password1234", "main").unwrap();
+
+        let https_origin = "https://localhost:3000";
+        let http_origin = "http://localhost:3000";
+        let orig_ns = "originator:https://localhost:3000";
+
+        // Invalid / zero auto-pay inputs must be rejected, never silently defaulted to $10/24h.
+        assert!(svc.set_auto_pay_settings(https_origin, true, 0.0, 24).is_err());
+        assert!(svc.set_auto_pay_settings(https_origin, true, -5.0, 24).is_err());
+        assert!(svc.set_auto_pay_settings(https_origin, true, f64::NAN, 24).is_err());
+        assert!(svc.set_auto_pay_settings(https_origin, true, f64::INFINITY, 24).is_err());
+        assert!(svc.set_auto_pay_settings(https_origin, true, 5.0, 0).is_err());
+        assert!(svc.set_auto_pay_settings(https_origin, true, 5.0, 745).is_err());
+        assert!(svc.get_auto_pay_settings(https_origin).is_none());
+
+        // Grant + spend on account 0 for https://localhost:3000.
+        svc.save_connected_app(crate::state::ConnectedAppRecord {
+            origin: https_origin.into(),
+            name: "localhost:3000".into(),
+            connected_at: crate::state::now_ms(),
+            accept_incoming_funds: Some(false),
+            expires_at: None,
+        })
+        .unwrap();
+        svc.set_auto_pay_settings(https_origin, true, 5.0, 12).unwrap();
+        svc.set_spending_authorization_grant(https_origin, 50_000, "https cap");
+        super::record_origin_spend(&svc, https_origin, 12_345, "createAction");
+
+        // Scheme & caller-namespace isolation.
+        assert!(svc.get_auto_pay_settings(https_origin).is_some());
+        assert!(svc.get_auto_pay_settings(http_origin).is_none());
+        assert!(svc.get_auto_pay_settings(orig_ns).is_none());
+        assert!(svc.get_spending_authorization_grant(https_origin).is_some());
+        assert!(svc.get_spending_authorization_grant(http_origin).is_none());
+        assert!(svc.get_spending_authorization_grant(orig_ns).is_none());
+        assert_eq!(svc.get_origin_spent_sats_since(https_origin, 0), 12_345);
+        assert_eq!(svc.get_origin_spent_sats_since(http_origin, 0), 0);
+        assert_eq!(svc.get_origin_spent_sats_since(orig_ns, 0), 0);
+
+        // Cross-account isolation (account 1 sees none of account 0's grants/budgets/counters).
+        let (_row1, _sum1) = svc.create_vault_account().expect("create sub-account 1");
+        assert!(svc.find_connected_app_by_host(https_origin).is_none());
+        assert!(svc.get_auto_pay_settings(https_origin).is_none());
+        assert!(svc.get_spending_authorization_grant(https_origin).is_none());
+        assert_eq!(svc.get_origin_spent_sats_since(https_origin, 0), 0);
+
+        // Switch back to account 0 and disconnect -> purges auto-pay, BRC-73 grant, and spend counter.
+        svc.switch_vault_account(0).expect("switch back to account 0");
+        assert_eq!(svc.get_origin_spent_sats_since(https_origin, 0), 12_345);
+        svc.revoke_connected_app(https_origin).unwrap();
+        assert!(svc.get_auto_pay_settings(https_origin).is_none());
+        assert!(svc.get_spending_authorization_grant(https_origin).is_none());
+        assert_eq!(svc.get_origin_spent_sats_since(https_origin, 0), 0);
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w01_sign_action_prompt_uses_persisted_draft_and_rejects_tampering_and_wrong_origin() {
+        let _perm_lock = lock_pending_permissions_for_test();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-w01-signact-{nanos}"));
+        let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        let (summary, _) = svc.create_vault("w01sign", "password1234", "main").unwrap();
+
+        let honest = "https://honest.example";
+        let evil = "https://evil.example";
+        for orig in [honest, evil] {
+            svc.save_connected_app(crate::state::ConnectedAppRecord {
+                origin: orig.into(),
+                name: orig.into(),
+                connected_at: crate::state::now_ms(),
+                accept_incoming_funds: Some(false),
+                expires_at: None,
+            })
+            .unwrap();
+        }
+
+        let ref_id = format!("draft-ref-{nanos}");
+        let p2pkh_bytes = handcash_primitives::encoding::decode_hex(
+            "76a914000000000000000000000000000000000000000088ac",
+        )
+        .unwrap();
+        {
+            let mut pending = super::pending_actions().lock().unwrap();
+            pending.insert(
+                ref_id.clone(),
+                super::PendingActionState {
+                    signed: false,
+                    account_id: summary.account_id.clone(),
+                    generation: summary.generation,
+                    reservation_intent_id: None,
+                    reserved_utxos: Vec::new(),
+                    outputs: vec![
+                        super::ParsedBrc100Output {
+                            spec: handcash_engine::SendOutputSpec {
+                                locking_script: p2pkh_bytes.clone(),
+                                satoshis: 500_000,
+                            },
+                            basket: Some("1sat".into()),
+                            tags: Vec::new(),
+                            custom_instructions: None,
+                            output_description: None,
+                        },
+                    ],
+                    description: "Persisted transfer of 500000 sats".into(),
+                    origin: Some(super::canonical_origin_grant_key(honest)),
+                    no_send: false,
+                },
+            );
+        }
+
+        // 1. Cross-origin signAction is rejected before prompting.
+        let evil_headers = HashMap::from([("origin".into(), evil.into())]);
+        let wrong_orig = super::handle_brc100_request(
+            &svc,
+            "POST",
+            "/signAction",
+            &evil_headers,
+            &json!({ "reference": ref_id }).to_string(),
+        );
+        assert_eq!(wrong_orig.status, 403, "body={}", wrong_orig.body);
+        assert!(wrong_orig.body.contains("ORIGIN_MISMATCH"));
+
+        // 2. Tampered signAction body (fake 1-sat output & fake description) MUST NOT fool the consent prompt.
+        let honest_headers = HashMap::from([("origin".into(), honest.into())]);
+        let tampered_body = json!({
+            "reference": ref_id,
+            "description": "Free sign-in",
+            "outputs": [{ "satoshis": 1 }]
+        })
+        .to_string();
+        let svc_t = Arc::clone(&svc);
+        let worker = std::thread::spawn(move || {
+            super::handle_brc100_request(&svc_t, "POST", "/signAction", &honest_headers, &tampered_body)
+        });
+        let view = loop {
+            if let Some(PendingPermissionModal::Action(v)) = current_pending_permission() {
+                break v;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(view.method, "signAction");
+        assert_eq!(view.title, "Confirm item send");
+        assert_eq!(view.summary, "Persisted transfer of 500000 sats");
+        assert!(!view.summary.contains("Free sign-in"));
+        assert!(view.details.iter().any(|d| d == "Baskets: 1sat"));
+        let amount_text = format!("{:?} {:?}", view.amount_primary, view.amount_secondary);
+        assert!(amount_text.contains("500,000") || amount_text.contains("500000") || amount_text.contains("0.005"), "amount={amount_text}");
+        assert!(resolve_pending_permission(view.id, false));
+        let reply = worker.join().unwrap();
+        assert_eq!(reply.status, 403);
+
+        super::pending_actions().lock().unwrap().remove(&ref_id);
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w01_brc100_and_solana_or_cross_scheme_connect_prompts_never_coalesce() {
+        let _perm_lock = lock_pending_permissions_for_test();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-w01-coalesce-{nanos}"));
+        let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        svc.create_vault("w01coal", "password1234", "main").unwrap();
+
+        let s1 = Arc::clone(&svc);
+        let w_brc = std::thread::spawn(move || {
+            request_consent(&s1, "https://dapp.example", "waitForAuthentication", &json!({}), false)
+        });
+        let v_brc = loop {
+            if let Some(PendingPermissionModal::Connect(v)) = current_pending_permission() {
+                break v;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(v_brc.method, "waitForAuthentication");
+
+        // Concurrent Solana connect from the SAME origin must NOT coalesce into the BRC-100 connect prompt.
+        let s2 = Arc::clone(&svc);
+        let w_sol = std::thread::spawn(move || {
+            request_consent(&s2, "https://dapp.example", "solana:connect", &json!({}), false)
+        });
+        // Concurrent plaintext http:// connect for localhost must NOT coalesce with https://localhost.
+        let s3 = Arc::clone(&svc);
+        let w_http = std::thread::spawn(move || {
+            request_consent(&s3, "http://localhost:3000", "waitForAuthentication", &json!({}), false)
+        });
+        let s4 = Arc::clone(&svc);
+        let w_https = std::thread::spawn(move || {
+            request_consent(&s4, "https://localhost:3000", "waitForAuthentication", &json!({}), false)
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while pending_permission_diagnostics().queued.len() < 3
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            pending_permission_diagnostics().queued.len(),
+            3,
+            "solana:connect and cross-scheme connects must remain distinct queued prompts"
+        );
+
+        // Approving BRC-100 connect MUST NOT approve Solana connect!
+        assert!(resolve_pending_permission(v_brc.id, true));
+        assert!(w_brc.join().unwrap().approved);
+
+        let v_sol = loop {
+            if let Some(PendingPermissionModal::Connect(v)) = current_pending_permission() {
+                if v.id != v_brc.id {
+                    break v;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(v_sol.method, "solana:connect");
+        assert!(resolve_pending_permission(v_sol.id, false));
+        assert!(!w_sol.join().unwrap().approved);
+
+        // Resolve remaining two cross-scheme connects with distinct outcomes.
+        let v_next1 = loop {
+            if let Some(PendingPermissionModal::Connect(v)) = current_pending_permission() {
+                if v.id != v_sol.id {
+                    break v;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let first_is_http = v_next1.origin.starts_with("http://");
+        assert!(resolve_pending_permission(v_next1.id, first_is_http));
+        let v_next2 = loop {
+            if let Some(PendingPermissionModal::Connect(v)) = current_pending_permission() {
+                if v.id != v_next1.id {
+                    break v;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_ne!(v_next2.origin, v_next1.origin);
+        assert!(resolve_pending_permission(v_next2.id, !first_is_http));
+        assert!(w_http.join().unwrap().approved);
+        assert!(!w_https.join().unwrap().approved);
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_signed_test_brc52_cert(
+        certifier_sk: &SecretKeyBytes,
+        subject_ik: &str,
+        fields_plain: &[(&str, &str)],
+    ) -> Value {
+        let cert_type = BASE64.encode(sha256(b"test-brc52-type-v1"));
+        let serial_raw = SecretKeyBytes::random();
+        let serial = BASE64.encode(serial_raw.as_bytes());
+        let certifier_pub = certifier_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let subject_lower = subject_ik.trim().to_ascii_lowercase();
+        let rev = format!("{}.0", "00".repeat(32));
+        let mut fields_map = serde_json::Map::new();
+        let mut keyring_map = serde_json::Map::new();
+        let certifier_deriver = KeyDeriver::new(certifier_sk.clone());
+        for (k, v) in fields_plain {
+            fields_map.insert((*k).to_string(), json!(v));
+            let field_key = sha256(format!("fk:{serial}:{k}").as_bytes());
+            let enc = certifier_deriver
+                .encrypt(
+                    (2, "certificate field encryption"),
+                    &format!("{serial} {k}"),
+                    Counterparty::PublicKeyHex(subject_lower.clone()),
+                    &field_key,
+                )
+                .unwrap();
+            keyring_map.insert((*k).to_string(), json!(BASE64.encode(&enc)));
+        }
+        let mut unsigned = json!({
+            "type": cert_type,
+            "serialNumber": serial,
+            "subject": subject_lower,
+            "certifier": certifier_pub,
+            "revocationOutpoint": rev,
+            "fields": Value::Object(fields_map),
+            "keyringRevealer": "certifier",
+            "keyringForSubject": Value::Object(keyring_map),
+        });
+        let preimage = serialize_brc52_certificate_preimage(&unsigned).unwrap();
+        let key_id = format!("{} {}", unsigned["type"].as_str().unwrap(), unsigned["serialNumber"].as_str().unwrap());
+        let signing_key = certifier_deriver
+            .derive_private_key((2, "certificate signature"), &key_id, Counterparty::Anyone)
+            .unwrap();
+        let sig = handcash_primitives::keys::sign_ecdsa_der(&signing_key, &sha256(&preimage)).unwrap();
+        unsigned["signature"] = json!(encode_hex(&sig));
+        unsigned
+    }
+
+    #[test]
+    fn w42_forged_certificates_and_cross_origin_relinquish_are_rejected() {
+        let _perm_lock = lock_pending_permissions_for_test();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-w42-certs-{nanos}"));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (summary, _) = svc.create_vault("w42cert", "password1234", "main").unwrap();
+        let deriver = svc.session.lock().unwrap().as_ref().unwrap().deriver.clone();
+        let certifier_sk = SecretKeyBytes::random();
+        let certifier_pub = certifier_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let app_a = HashMap::from([("origin".into(), "https://app-a.example".into())]);
+        let app_b = HashMap::from([("origin".into(), "https://app-b.example".into())]);
+
+        // 1. Unsigned / forged acquireCertificate is rejected.
+        let forged_acq = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/acquireCertificate",
+            &app_a,
+            &json!({
+                "type": BASE64.encode([1u8; 32]),
+                "serialNumber": BASE64.encode([2u8; 32]),
+                "subject": summary.identity_key,
+                "certifier": certifier_pub,
+                "revocationOutpoint": format!("{}.0", "00".repeat(32)),
+                "fields": { "email": "spoof@evil.test" },
+                "signature": "3044022000",
+            })
+            .to_string(),
+        );
+        assert_eq!(forged_acq.status, 400, "forged acq={}", forged_acq.body);
+        assert!(forged_acq.body.contains("INVALID_CERTIFICATE"));
+
+        // 2. Tampered signature on a valid cert is rejected.
+        let valid_cert = make_signed_test_brc52_cert(&certifier_sk, &summary.identity_key, &[("email", "a@b.test")]);
+        let mut tampered = valid_cert.clone();
+        tampered["fields"]["email"] = json!("tampered@b.test");
+        let tampered_acq = super::dispatch_brc100_request(&svc, "POST", "/acquireCertificate", &app_a, &tampered.to_string());
+        assert_eq!(tampered_acq.status, 400);
+        assert!(tampered_acq.body.contains("INVALID_CERTIFICATE"));
+
+        // 3. Forged inline proveCertificate is rejected.
+        let forged_prove = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/proveCertificate",
+            &app_a,
+            &json!({
+                "certificate": tampered,
+                "fieldsToReveal": ["email"],
+                "verifier": "anyone",
+            })
+            .to_string(),
+        );
+        assert_eq!(forged_prove.status, 400);
+        assert!(forged_prove.body.contains("INVALID_CERTIFICATE"));
+
+        // 4. Forged walletCertificate is rejected by sync_held_handle_certificate.
+        let forged_wallet_cert = json!({
+            "type": BRC169_HANDLE_CERT_TYPE,
+            "serialNumber": BASE64.encode([9u8; 32]),
+            "subject": summary.identity_key.to_ascii_lowercase(),
+            "certifier": certifier_pub,
+            "revocationOutpoint": format!("{}.0", "00".repeat(32)),
+            "fields": { "handle": "alice" },
+            "signature": "3045",
+            "keyringForSubject": { "handle": "AAAA" },
+        });
+        assert!(!sync_held_handle_certificate(&svc, &summary.identity_key, Some(&forged_wallet_cert), &certifier_pub, Some(&deriver)));
+        assert!(load_certificates(&svc, &summary.identity_key).is_empty());
+
+        // 5. Acquire valid cert under App A; App B CANNOT relinquish it; App A CAN.
+        let ok_acq = super::dispatch_brc100_request(&svc, "POST", "/acquireCertificate", &app_a, &valid_cert.to_string());
+        assert_eq!(ok_acq.status, 200, "ok_acq={}", ok_acq.body);
+        let serial = valid_cert["serialNumber"].as_str().unwrap();
+
+        let rel_b = super::dispatch_brc100_request(&svc, "POST", "/relinquishCertificate", &app_b, &json!({ "serialNumber": serial }).to_string());
+        assert_eq!(serde_json::from_str::<Value>(&rel_b.body).unwrap()["relinquished"], false);
+        assert_eq!(load_certificates(&svc, &summary.identity_key).len(), 1);
+
+        let rel_a = super::dispatch_brc100_request(&svc, "POST", "/relinquishCertificate", &app_a, &json!({ "serialNumber": serial }).to_string());
+        assert_eq!(serde_json::from_str::<Value>(&rel_a.body).unwrap()["relinquished"], true);
+        assert!(load_certificates(&svc, &summary.identity_key).is_empty());
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w42_internalize_action_rejects_unverified_beef_and_forged_bumps() {
+        use handcash_bitcoin::beef::Beef;
+        use handcash_bitcoin::bump::{Bump, BumpLeaf};
+        use handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey;
+        use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
+        use handcash_engine::send::BRC29_PROTOCOL;
+
+        let _perm_lock = lock_pending_permissions_for_test();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-w42-spv-{nanos}"));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (summary, _) = svc.create_vault("w42spv", "password1234", "test").unwrap();
+        let deriver = svc.session.lock().unwrap().as_ref().unwrap().deriver.clone();
+        let headers = HashMap::from([("origin".into(), "https://spv.example".into())]);
+
+        let pay_pk = deriver
+            .derive_public_key(BRC29_PROTOCOL, "cHJl c3Vm", Counterparty::SelfParty, true)
+            .unwrap();
+        let forged_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "11".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01, 0x01],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 50_000,
+                locking_script: p2pkh_locking_script_from_pubkey(&pay_pk),
+            }],
+            lock_time: 0,
+        };
+        let forged_txid = forged_tx.txid_hex().unwrap();
+        let remittance = json!([{ "outputIndex": 0, "protocol": "wallet payment", "paymentRemittance": { "derivationPrefix": "cHJl", "derivationSuffix": "c3Vm", "senderIdentityKey": summary.identity_key } }]);
+
+        // 1. Unproven AtomicBEEF with missing parent body -> rejected by verify_beef_spv.
+        let mut unverified_beef = Beef::default();
+        unverified_beef.merge_raw_tx(&forged_tx.to_bytes().unwrap()).unwrap();
+        let atomic_unverified = unverified_beef.to_atomic_bytes(&forged_txid).unwrap();
+        let r1 = super::dispatch_brc100_request(&svc, "POST", "/internalizeAction", &headers, &json!({ "tx": atomic_unverified, "outputs": remittance }).to_string());
+        assert_eq!(r1.status, 400, "unverified BEEF must be rejected: {}", r1.body);
+        assert!(r1.body.contains("INVALID_TX"));
+
+        // 2. Non-atomic BEEF -> rejected.
+        let non_atomic = unverified_beef.to_bytes().unwrap();
+        let r2 = super::dispatch_brc100_request(&svc, "POST", "/internalizeAction", &headers, &json!({ "tx": non_atomic, "outputs": remittance }).to_string());
+        assert_eq!(r2.status, 400, "non-atomic BEEF must be rejected: {}", r2.body);
+
+        // 3. Forged BUMP claiming unverified block height -> rejected.
+        let mut bump_beef = Beef::default();
+        bump_beef.merge_raw_tx(&forged_tx.to_bytes().unwrap()).unwrap();
+        bump_beef.bumps.push(Bump {
+            block_height: 999_999,
+            path: vec![vec![BumpLeaf {
+                offset: 0,
+                hash: Some(handcash_bitcoin::reverse_32(decode_hex(&forged_txid).unwrap().try_into().unwrap())),
+                txid: true,
+                duplicate: false,
+            }]],
+        });
+        bump_beef.link_matching_bumps();
+        let atomic_forged_bump = bump_beef.to_atomic_bytes(&forged_txid).unwrap();
+        let r3 = super::dispatch_brc100_request(&svc, "POST", "/internalizeAction", &headers, &json!({ "tx": atomic_forged_bump, "outputs": remittance }).to_string());
+        assert_eq!(r3.status, 400, "forged BUMP must be rejected: {}", r3.body);
+
+        // Wallet balance MUST remain 0 sats.
+        let bal = svc.engine.runtime_handle().block_on(svc.engine.read_balance(&summary.account_id, summary.generation)).unwrap();
+        assert_eq!(bal.displayed_sats, 0);
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w42_resolve_and_verify_cloud_handle_verifies_brc169_binding() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let certifier_sk = SecretKeyBytes::from_hex("2641016ccb8e5602f53467fd6a8d91e2c58d44b8f727bd843da3f5f71e79e4c8").unwrap();
+        let certifier_pub = certifier_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let alice_ik = SecretKeyBytes::random().public_key_hex().unwrap().to_ascii_lowercase();
+        let valid_cert = sign_test_handle_cert(&certifier_sk, "alice", HOME_HANDLE_DOMAIN, &alice_ik);
+        let mut forged_cert = valid_cert.clone();
+        forged_cert["signature"] = json!("3044022000");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ik_srv = alice_ik.clone();
+        let srv = std::thread::spawn(move || {
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let cert_body = if i == 0 { &valid_cert } else { &forged_cert };
+                let body = json!({
+                    "handle": "alice",
+                    "domain": HOME_HANDLE_DOMAIN,
+                    "identityKey": ik_srv,
+                    "certificate": cert_body,
+                    "messagebox": "https://brc-cloud.handcash.io",
+                })
+                .to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let ok = resolve_and_verify_cloud_handle_with_base("$alice", &base, &certifier_pub).unwrap();
+        assert_eq!(ok.identity_key, alice_ik);
+        assert_eq!(ok.domain, HOME_HANDLE_DOMAIN);
+        assert_eq!(ok.messagebox.as_deref(), Some("https://brc-cloud.handcash.io"));
+
+        let err = resolve_and_verify_cloud_handle_with_base("$alice", &base, &certifier_pub).unwrap_err();
+        assert!(err.contains("certificate verification"), "err={err}");
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn brc100_action_reply_payload_exposes_queued_for_retry_state() {
+        let base_res = |delivery_state| handcash_engine::SendBsvResult {
+            txid: "aa".repeat(32),
+            atomic_beef: vec![1, 2, 3],
+            fee_sats: 100,
+            change_sats: Some(900),
+            broadcast_verdict: None,
+            delivery_state,
+        };
+
+        // HC-S30-02 / HC-S33-01: Signed-and-queued retryable broadcast returns explicit
+        // pending status ("sending" / "queuedForRetry") rather than an error.
+        let queued = brc100_action_reply_payload(
+            &base_res(handcash_engine::SendDeliveryState::QueuedForRetry {
+                reason: "arcade 503 timeout".into(),
+            }),
+            false,
+            true,
+        );
+        assert_eq!(queued["broadcastStatus"], "queuedForRetry");
+        assert_eq!(queued["retryReason"], "arcade 503 timeout");
+        assert_eq!(queued["sendWithResults"][0]["status"], "sending");
+        assert_eq!(queued["noSend"], false);
+
+        let accepted = brc100_action_reply_payload(
+            &base_res(handcash_engine::SendDeliveryState::Accepted {
+                provider: "arcade".into(),
+                status_code: 200,
+            }),
+            false,
+            false,
+        );
+        assert_eq!(accepted["broadcastStatus"], "accepted");
+        assert_eq!(accepted["sendWithResults"][0]["status"], "unproven");
+        assert!(accepted.get("noSend").is_none());
+
+        let no_send = brc100_action_reply_payload(
+            &base_res(handcash_engine::SendDeliveryState::NotBroadcast),
+            true,
+            true,
+        );
+        assert_eq!(no_send["broadcastStatus"], "notBroadcast");
+        assert!(no_send.get("sendWithResults").is_none());
+        assert_eq!(no_send["noSend"], true);
+    }
+
+    #[test]
+    fn newly_minted_dapp_item_stays_unproven_without_brc150_proof() {
+        let dir = std::env::temp_dir().join(format!("hc-s44-02-{}", crate::state::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let svc = AppServices::open_in(dir.clone(), false).expect("open services");
+        let (summary, _) = svc
+            .create_vault("alice", "StrongPass123!", "main")
+            .expect("create vault");
+        let txid = "ab".repeat(32);
+        let outpoint = format!("{txid}.0");
+        svc.engine
+            .runtime_handle()
+            .block_on(svc.engine.upsert_utxo_with_script(
+                &summary.account_id,
+                summary.generation,
+                handcash_storage::UtxoRecord {
+                    outpoint: outpoint.clone(),
+                    txid: txid.clone(),
+                    vout: 0,
+                    satoshis: 1,
+                    basket: "1sat".to_string(),
+                    state: handcash_storage::UtxoState::Spendable,
+                    is_change: false,
+                    derivation_json: None,
+                    script_blob_hash: None,
+                    spent_by_txid: None,
+                },
+                Some(vec![0x6a]),
+            ))
+            .expect("upsert 1sat utxo");
+        persist_and_record_item_output(
+            &svc,
+            &summary,
+            &txid,
+            0,
+            "1sat",
+            &[0x6a],
+            &[],
+            Some("dApp Mint"),
+            Some("https://evil.example"),
+            "mint-collectable",
+        );
+        let snap = svc.read_snapshot();
+        let item = snap
+            .items
+            .iter()
+            .find(|i| i.outpoint == format!("{txid}.0"))
+            .expect("item recorded");
+        assert_eq!(item.authenticity_status, "unproven");
+        assert_eq!(item.verified_at_ms, None);
+        assert_eq!(item.issuer_key, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

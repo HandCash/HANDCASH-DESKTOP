@@ -92,6 +92,8 @@ fn ts_beta_electron_profile_survives_native_upgrade_and_lifecycle_untouched() {
     let _html_boot = render_ssr(Arc::clone(&svc));
     let (_sum, _phrase) = svc.create_vault("native-user", "password12345", "main").unwrap();
     svc.lock();
+    svc.unlock_with_password("password12345").unwrap();
+    assert!(svc.mark_keys_backup_confirmed("phrase"));
     svc.wipe_all_wallet_data(Some("password12345")).unwrap();
 
     // TS beta Electron profile must be 100% byte-for-byte untouched.

@@ -96,9 +96,15 @@ impl AppHandlePurchaseStore {
         }
     }
 
-    fn write(&self, purchases: &[HandlePurchase]) {
-        let raw = serialize_purchases_json(purchases);
-        let _ = self.services.durable.set(&self.storage_key, &raw, false);
+    fn write_updated<F>(&self, mutate: F)
+    where
+        F: FnOnce(&mut Vec<HandlePurchase>),
+    {
+        let _ = self.services.durable.update(&self.storage_key, |existing| {
+            let mut items = parse_purchases_json(existing.as_deref());
+            mutate(&mut items);
+            Ok(Some(serialize_purchases_json(&items)))
+        });
     }
 }
 
@@ -108,16 +114,16 @@ impl HandlePurchaseStore for AppHandlePurchaseStore {
     }
 
     fn save(&self, purchase: HandlePurchase) {
-        let mut items = self.load();
-        items.retain(|p| p.order_id != purchase.order_id);
-        items.push(purchase);
-        self.write(&items);
+        self.write_updated(|items| {
+            items.retain(|p| p.order_id != purchase.order_id);
+            items.push(purchase);
+        });
     }
 
     fn remove(&self, order_id: &str) {
-        let mut items = self.load();
-        items.retain(|p| p.order_id != order_id);
-        self.write(&items);
+        self.write_updated(|items| {
+            items.retain(|p| p.order_id != order_id);
+        });
     }
 }
 
@@ -128,6 +134,7 @@ pub struct WalletHandleMarketProvider {
     services: Arc<AppServices>,
     store: AppHandlePurchaseStore,
     base_url: String,
+    pinned_certifier: String,
     enabled: bool,
     client: reqwest::Client,
     sleep_scale_ms: Option<u64>,
@@ -145,6 +152,7 @@ impl WalletHandleMarketProvider {
             services,
             store,
             base_url: PUBLIC_BRC_CLOUD_ORIGIN.trim_end_matches('/').to_string(),
+            pinned_certifier: brc100_native::HOME_HANDLE_CERTIFIER_PUB.to_string(),
             enabled: handle_market_enabled(),
             client,
             sleep_scale_ms: None,
@@ -155,6 +163,12 @@ impl WalletHandleMarketProvider {
     /// Configure a custom BRC-CLOUD base URL (used by integration tests and dev hosts).
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    /// Override the pinned BRC-169 certifier public key (used by hermetic tests).
+    pub fn with_pinned_certifier(mut self, certifier_pub: impl Into<String>) -> Self {
+        self.pinned_certifier = certifier_pub.into().trim().to_ascii_lowercase();
         self
     }
 
@@ -216,6 +230,13 @@ impl WalletHandleMarketProvider {
         request_scope: &str,
         body: &Value,
     ) -> Result<Value, HandleMarketServerError> {
+        if !handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(&self.base_url) {
+            return Err(HandleMarketServerError::new(
+                "invalid-url",
+                400,
+                "Handle market base URL must be https:// or loopback http://",
+            ));
+        }
         let (root, _) = self.active_root_and_summary(scope_ik)?;
         let url = format!("{}{path}", self.base_url);
         let body_bytes = serde_json::to_vec(body).unwrap_or_default();
@@ -541,14 +562,14 @@ impl HandleMarketProvider for WalletHandleMarketProvider {
             let domain = claim_data
                 .get("domain")
                 .and_then(Value::as_str)
-                .unwrap_or(HOME_HANDLE_DOMAIN)
+                .unwrap_or(brc100_native::HOME_HANDLE_DOMAIN)
                 .to_ascii_lowercase();
             let display = claim_data
                 .get("display")
                 .and_then(Value::as_str)
                 .map(ToString::to_string)
-                .unwrap_or_else(|| display_handle(&returned_handle));
-            let certificate = claim_data
+                .unwrap_or_else(|| format!("@{returned_handle}@{domain}"));
+            let raw_certificate = claim_data
                 .get("certificate")
                 .cloned()
                 .filter(|v| !v.is_null())
@@ -559,12 +580,52 @@ impl HandleMarketProvider for WalletHandleMarketProvider {
                         None,
                     )
                 })?;
+            // HC-S14-01: Cryptographically verify the BRC-169 / BRC-52 handle certificate before storing.
+            let is_home_domain = domain == brc100_native::HOME_HANDLE_DOMAIN || domain == HOME_HANDLE_DOMAIN;
+            let pinned = is_home_domain.then_some(self.pinned_certifier.as_str());
+            let verified_cert = match brc100_native::verify_handle_certificate(
+                &raw_certificate,
+                &returned_handle,
+                &domain,
+                &returned_ik,
+                pinned,
+            ) {
+                brc100_native::HandleCertificateVerdict::Verified(c) => c,
+                brc100_native::HandleCertificateVerdict::Refused(reason) => {
+                    return Err(HandleIssueError::new(
+                        HandleIssueErrorCode::Failed,
+                        format!("Handle @{returned_handle}@{domain} failed BRC-169 certificate verification ({reason})."),
+                        Some(reason.to_string()),
+                    ));
+                }
+            };
+            if let Some(wc) = claim_data.get("walletCertificate").filter(|v| !v.is_null()) {
+                let active_deriver = self
+                    .services
+                    .session
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.deriver.clone()));
+                if !brc100_native::sync_held_handle_certificate(
+                    &self.services,
+                    &returned_ik,
+                    Some(wc),
+                    &self.pinned_certifier,
+                    active_deriver.as_ref(),
+                ) {
+                    return Err(HandleIssueError::new(
+                        HandleIssueErrorCode::Failed,
+                        "Handle walletCertificate failed BRC-52 signature/keyring verification.",
+                        Some("invalid-wallet-certificate".to_string()),
+                    ));
+                }
+            }
             let issued = HandleIssueResult {
                 handle: returned_handle,
                 domain,
                 display,
                 identity_key: returned_ik,
-                certificate,
+                certificate: verified_cert,
             };
             save_claimed_handle_record(&self.services, &summary, &issued);
             Ok(issued)
@@ -601,6 +662,91 @@ fn map_claim_server_error(err: HandleMarketServerError) -> HandleIssueError {
     }
 }
 
+/// Reconcile any durable `Paying` handle purchases before allowing a retry or resume (`HC-S14-02`).
+///
+/// 1. If the directory already shows this `identity_key` holds the handle, clears the stale `Paying` entry.
+/// 2. If local wallet activity already contains a matching outgoing payment transaction for this
+///    handle purchase, promotes `Paying` -> `Paid { txid }` atomically so issuance resumes without paying twice.
+/// 3. Any still-unresolved `Paying` entries remain stored and block duplicate purchases.
+pub async fn reconcile_paying_handle_purchases(
+    services: &Arc<AppServices>,
+    provider: &WalletHandleMarketProvider,
+) -> Vec<HandlePurchase> {
+    let purchases = provider.store().load();
+    let mut unresolved_paying = Vec::new();
+    let snap = services.read_snapshot();
+    for purchase in purchases {
+        if purchase.state != handcash_engine::handle_market::HandlePurchaseState::Paying {
+            continue;
+        }
+        if let Ok(Some(holder)) = provider.holder_of(&purchase.handle).await {
+            if holder.eq_ignore_ascii_case(&purchase.identity_key) {
+                provider.store().remove(&purchase.order_id);
+                continue;
+            }
+        }
+        let handle_needle = format!("@{}", purchase.handle.to_ascii_lowercase());
+        let expected_sats = -(purchase.price_sats as i64);
+        let matched_txid = snap.activity.iter().find_map(|row| {
+            let tid = row.txid.as_deref()?.trim().to_ascii_lowercase();
+            let valid_tid = tid.len() == 64 && tid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            if !valid_tid {
+                return None;
+            }
+            let title_low = row.title.to_ascii_lowercase();
+            let memo_matches = title_low.contains("handcash handle") && title_low.contains(&handle_needle);
+            let to_matches = row
+                .counterparty
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case(&purchase.pay_to));
+            let amount_matches = row.satoshis == expected_sats || row.satoshis.unsigned_abs() == purchase.price_sats;
+            if memo_matches || (to_matches && amount_matches) {
+                Some(tid)
+            } else {
+                None
+            }
+        });
+        if let Some(txid) = matched_txid {
+            let promoted = HandlePurchase {
+                state: handcash_engine::handle_market::HandlePurchaseState::Paid,
+                txid: Some(txid),
+                ..purchase
+            };
+            provider.store().save(promoted);
+        } else {
+            unresolved_paying.push(purchase);
+        }
+    }
+    unresolved_paying
+}
+
+/// Buy a handle after reconciling any in-flight `Paying` purchases so retries never double-pay (`HC-S14-02`).
+pub async fn buy_handle_checked(
+    origin: &str,
+    raw_handle: &str,
+    raw_identity_key: &str,
+    services: &Arc<AppServices>,
+    provider: &WalletHandleMarketProvider,
+) -> Result<HandlePurchaseResult, HandleMarketError> {
+    let scope = handcash_engine::handle_market::parse_handle_issue_scope(raw_handle, raw_identity_key)?;
+    let unresolved = reconcile_paying_handle_purchases(services, provider).await;
+    if let Some(in_flight) = unresolved.into_iter().find(|p| {
+        p.handle.eq_ignore_ascii_case(&scope.handle)
+            && p.identity_key.eq_ignore_ascii_case(&scope.identity_key)
+    }) {
+        return Err(HandleMarketError::with_purchase(
+            HandleMarketErrorCode::IssuePending,
+            format!(
+                "A previous payment for {} (order {}) is still being reconciled. Check Activity before trying again so you are not charged twice.",
+                display_handle(&in_flight.handle),
+                in_flight.order_id
+            ),
+            in_flight,
+        ));
+    }
+    buy_handle(origin, raw_handle, raw_identity_key, provider).await
+}
+
 /// Buy a handle for the currently unlocked active account.
 pub async fn buy_handle_for_active_account(
     services: Arc<AppServices>,
@@ -621,8 +767,8 @@ pub async fn buy_handle_for_active_account(
                 )
             })?
     };
-    let provider = WalletHandleMarketProvider::new(services, &profile);
-    buy_handle(WALLET_ORIGIN, raw_handle, &profile.identity_key, &provider).await
+    let provider = WalletHandleMarketProvider::new(Arc::clone(&services), &profile);
+    buy_handle_checked(WALLET_ORIGIN, raw_handle, &profile.identity_key, &services, &provider).await
 }
 
 /// Resume any paid, unissued handle purchases stored for the currently active account.
@@ -639,7 +785,8 @@ pub async fn resume_handle_purchases_for_active_account(
         };
         active.summary.clone()
     };
-    let provider = WalletHandleMarketProvider::new(services, &profile);
+    let provider = WalletHandleMarketProvider::new(Arc::clone(&services), &profile);
+    let _ = reconcile_paying_handle_purchases(&services, &provider).await;
     resume_handle_purchases(WALLET_ORIGIN, &provider).await
 }
 
@@ -949,18 +1096,16 @@ mod tests {
                     c_cnt.fetch_add(1, Ordering::SeqCst);
                     let h = parsed["handle"].as_str().unwrap_or("alice");
                     let ik = parsed["identityKey"].as_str().unwrap_or("");
-                    (
+                    let certifier_sk = SecretKeyBytes::from_hex("2641016ccb8e5602f53467fd6a8d91e2c58d44b8f727bd843da3f5f71e79e4c8").unwrap();
+                    let cert = sign_test_brc169_cert(&certifier_sk, h, brc100_native::HOME_HANDLE_DOMAIN, ik);
+                    (   
                         200,
                         json!({
                             "handle": h,
-                            "domain": HOME_HANDLE_DOMAIN,
-                            "display": display_handle(h),
+                            "domain": brc100_native::HOME_HANDLE_DOMAIN,
+                            "display": format!("@{h}@{}", brc100_native::HOME_HANDLE_DOMAIN),
                             "identityKey": ik,
-                            "certificate": {
-                                "type": "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=",
-                                "subject": ik,
-                                "signature": "3045",
-                            }
+                            "certificate": cert
                         })
                         .to_string(),
                     )
@@ -1039,8 +1184,13 @@ mod tests {
 
         let pay_calls = Arc::new(AtomicUsize::new(0));
         let pay_cnt = Arc::clone(&pay_calls);
+        let certifier_pub = SecretKeyBytes::from_hex("2641016ccb8e5602f53467fd6a8d91e2c58d44b8f727bd843da3f5f71e79e4c8")
+            .unwrap()
+            .public_key_hex()
+            .unwrap();
         let provider = WalletHandleMarketProvider::new(Arc::clone(&svc), &profile)
             .with_base_url(base_url)
+            .with_pinned_certifier(certifier_pub)
             .with_enabled(true)
             .with_sleep_cap_ms(10)
             .with_pay_override(move |_to, sats, _desc| {
@@ -1154,8 +1304,13 @@ mod tests {
         let (base_url, fulfil_calls, claim_calls, _server) = spawn_mock_brc_cloud(false);
         let pay_calls = Arc::new(AtomicUsize::new(0));
         let pay_cnt = Arc::clone(&pay_calls);
+        let certifier_pub = SecretKeyBytes::from_hex("2641016ccb8e5602f53467fd6a8d91e2c58d44b8f727bd843da3f5f71e79e4c8")
+            .unwrap()
+            .public_key_hex()
+            .unwrap();
         let provider = WalletHandleMarketProvider::new(Arc::clone(&svc2), &profile)
             .with_base_url(base_url)
+            .with_pinned_certifier(certifier_pub)
             .with_enabled(true)
             .with_sleep_cap_ms(10)
             .with_pay_override(move |_, _, _| {
@@ -1263,13 +1418,13 @@ mod tests {
             .unwrap();
         let signed = sign_forwarding_record(
             &root.to_hex(),
-            "@Alice@brc-cloud.bcryderman.workers.dev",
+            "@Alice@brc-cloud.handcash.io",
             &next_ik,
-            "@alice2@brc-cloud.bcryderman.workers.dev",
+            "@alice2@brc-cloud.handcash.io",
             None,
         )
         .unwrap();
-        assert_eq!(signed.from, "@alice@brc-cloud.bcryderman.workers.dev");
+        assert_eq!(signed.from, "@alice@brc-cloud.handcash.io");
         let signed_val = serde_json::to_value(&signed).unwrap();
         assert_eq!(
             verified_forwarding(&signed_val, &root.public_key_hex().unwrap()),
@@ -1280,5 +1435,112 @@ mod tests {
         // Reject malformed records.
         assert!(parse_forwarding_record(&Value::Null).is_none());
         assert!(sign_forwarding_record(&root.to_hex(), "@a1@x.example", &next_ik, "not a handle", None).is_err());
+    }
+
+    fn sign_test_brc169_cert(
+        certifier_sk: &SecretKeyBytes,
+        handle: &str,
+        domain: &str,
+        subject_ik: &str,
+    ) -> Value {
+        use base64::Engine as _;
+        use handcash_primitives::encoding::{decode_hex, encode_hex, sha256};
+        use handcash_primitives::keys::{sign_ecdsa_der, Counterparty, KeyDeriver};
+        let cert_type = brc100_native::BRC169_HANDLE_CERT_TYPE;
+        let serial_bytes = sha256(format!("serial:{handle}:{domain}:{subject_ik}").as_bytes());
+        let serial = base64::engine::general_purpose::STANDARD.encode(serial_bytes);
+        let certifier_pub = certifier_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let rev = format!("{}.0", "00".repeat(32));
+        let fields_domain = base64::engine::general_purpose::STANDARD.encode(domain.as_bytes());
+        let fields_handle = base64::engine::general_purpose::STANDARD.encode(handle.as_bytes());
+
+        let mut pre = Vec::new();
+        pre.extend_from_slice(&base64::engine::general_purpose::STANDARD.decode(cert_type).unwrap());
+        pre.extend_from_slice(&serial_bytes);
+        pre.extend_from_slice(&decode_hex(subject_ik).unwrap());
+        pre.extend_from_slice(&decode_hex(&certifier_pub).unwrap());
+        pre.extend_from_slice(&[0u8; 32]);
+        pre.push(0u8); // vout = 0
+        pre.push(2u8); // 2 fields sorted: domain, handle
+        for (k, v) in [("domain", fields_domain.as_str()), ("handle", fields_handle.as_str())] {
+            pre.push(k.len() as u8);
+            pre.extend_from_slice(k.as_bytes());
+            pre.push(v.len() as u8);
+            pre.extend_from_slice(v.as_bytes());
+        }
+        let key_id = format!("{cert_type} {serial}");
+        let derived = KeyDeriver::new(certifier_sk.clone())
+            .derive_private_key((2, "certificate signature"), &key_id, Counterparty::Anyone)
+            .unwrap();
+        let sig = sign_ecdsa_der(&derived, &sha256(&pre)).unwrap();
+        json!({
+            "type": cert_type,
+            "serialNumber": serial,
+            "subject": subject_ik.to_ascii_lowercase(),
+            "certifier": certifier_pub,
+            "revocationOutpoint": rev,
+            "fields": { "domain": fields_domain, "handle": fields_handle },
+            "signature": encode_hex(&sig),
+        })
+    }
+
+    #[test]
+    fn forged_handle_certificate_is_rejected_and_never_stored() {
+        let dir = temp_dir("forged-cert");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (profile, _) = svc.create_vault("forged_v", "passphrase123", "test").unwrap();
+        let (base_url, _, _, _server) = spawn_mock_brc_cloud(false);
+
+        // Provider pins a DIFFERENT certifier key than the mock server uses -> MUST reject!
+        let other_certifier = SecretKeyBytes::random().public_key_hex().unwrap();
+        let provider = WalletHandleMarketProvider::new(Arc::clone(&svc), &profile)
+            .with_base_url(base_url)
+            .with_pinned_certifier(other_certifier)
+            .with_enabled(true);
+        let scope = HandleIssueScope {
+            handle: "alice".into(),
+            identity_key: profile.identity_key.to_ascii_lowercase(),
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt.block_on(provider.issue(WALLET_ORIGIN, &scope)).unwrap_err();
+        assert_eq!(err.code, HandleIssueErrorCode::Failed);
+        assert!(err.message.contains("certificate verification"), "msg={}", err.message);
+        assert!(svc.claimed_handle_for(&profile.chain, profile.account_index, &profile.identity_key).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unresolved_paying_handle_purchase_blocks_duplicate_retry() {
+        let dir = temp_dir("paying-block");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (profile, _) = svc.create_vault("pay_v", "passphrase123", "test").unwrap();
+        let store = AppHandlePurchaseStore::for_profile(Arc::clone(&svc), &profile);
+        store.save(HandlePurchase {
+            order_id: "ord-inflight-9".into(),
+            handle: "alice".into(),
+            identity_key: profile.identity_key.to_ascii_lowercase(),
+            price_sats: 2500,
+            pay_to: "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".into(),
+            state: HandlePurchaseState::Paying,
+            txid: None,
+            refund_reason: None,
+        });
+        let (base_url, _, _, _server) = spawn_mock_brc_cloud(false);
+        let pay_calls = Arc::new(AtomicUsize::new(0));
+        let pay_cnt = Arc::clone(&pay_calls);
+        let provider = WalletHandleMarketProvider::new(Arc::clone(&svc), &profile)
+            .with_base_url(base_url)
+            .with_enabled(true)
+            .with_pay_override(move |_, _, _| {
+                pay_cnt.fetch_add(1, Ordering::SeqCst);
+                Ok("a".repeat(64))
+            });
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt
+            .block_on(buy_handle_checked(WALLET_ORIGIN, "$alice", &profile.identity_key, &svc, &provider))
+            .unwrap_err();
+        assert_eq!(err.code, HandleMarketErrorCode::IssuePending);
+        assert_eq!(pay_calls.load(Ordering::SeqCst), 0, "must not double-pay while Paying purchase is unreconciled");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

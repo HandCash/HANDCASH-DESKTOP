@@ -44,6 +44,9 @@ export type ReservedKeyRefusal =
  * accepts or offers an asset the app never had.
  */
 const WALLET_ASSET_PROTOCOLS = new Set([
+  '3241645161d8',
+  'certificate signature',
+  'certificate field encryption',
   'bnt holder',
   'bnt issuer',
   'bnt fee',
@@ -57,7 +60,10 @@ const WALLET_ASSET_PROTOCOLS = new Set([
   'bch coin payment',
   'btc coin payment',
   'doge coin payment',
+  'arc usd',
   'swap order',
+  'swap settle',
+  'swap secret',
 ])
 
 /**

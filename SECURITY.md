@@ -33,3 +33,9 @@ To help us triage and fix the issue quickly, please include:
 
 - Only test against your own wallets, keys, and local instances.
 - Never include live seed phrases, private keys, or unencrypted vault files in a report.
+
+## Security Contributors & Acknowledgements
+
+We gratefully acknowledge security researchers and contributors who help strengthen HandCash Desktop:
+
+- **[BMX-Casey94](https://github.com/BMX-Casey94)** — Honourable mention and sincere thanks for her comprehensive independent Rust security audit ([`HC-Rust-Audit`](https://github.com/BMX-Casey94/HC-Rust-Audit)), whose findings directly guided hardening across the native Rust workspace.

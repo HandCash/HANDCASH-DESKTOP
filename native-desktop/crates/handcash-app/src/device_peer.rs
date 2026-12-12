@@ -185,6 +185,69 @@ pub fn export_local_identity_bundle(services: &AppServices, summary: &SessionSum
     export_local_identity_bundle_with_limit(services, summary, MAX_LAN_BUNDLE_BYTES)
 }
 
+/// Constant-time authenticated comparison-code verification for device pairing (`HC-S31-04`, `HC-S43-02`).
+pub fn verify_pairing_comparison_code(
+    secret_hex: &str,
+    approver_key: &str,
+    nonce: &str,
+    code: &str,
+    presented_proof_hex: &str,
+) -> bool {
+    handcash_machines::pairing_code::verify_pairing_confirm_proof(
+        secret_hex,
+        approver_key,
+        nonce,
+        code,
+        presented_proof_hex,
+    )
+}
+
+/// Validate a LAN/peer device URL using strict `url::Url` + `IpAddr` rules.
+/// Rejects userinfo (`user@host`), non-http(s) schemes, and plaintext `http://` to public hosts.
+pub fn is_allowed_device_peer_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => !host.is_empty(),
+        "http" => {
+            if handcash_shell::bridge_protocol::is_loopback_origin_host(host) {
+                return true;
+            }
+            let unbracketed = host.trim_matches(|c| c == '[' || c == ']');
+            if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+                match ip {
+                    std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+                    std::net::IpAddr::V6(v6) => {
+                        v6.is_loopback()
+                            || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+                            || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+                    }
+                }
+            } else {
+                let low = unbracketed.to_ascii_lowercase();
+                low.ends_with(".local")
+                    && !low.starts_with('.')
+                    && !low.contains("..")
+                    && low
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Non-secret presentation metadata for one vault account (never includes sealedKey).
 fn read_account_presentation(
     services: &AppServices,
@@ -540,48 +603,22 @@ pub fn merge_remote_identity_bundle(
             if cert_sub.as_deref() != Some(ik.as_str()) || cert_iss.as_deref() != Some(ik.as_str()) {
                 continue;
             }
-            let has_keyring = cert
-                .get("keyring")
-                .and_then(Value::as_object)
-                .is_some_and(|m| !m.is_empty());
-            let (final_name, final_desc, final_issued, final_record) = if has_keyring {
-                let imgs: Vec<Value> = record.get("image").cloned().into_iter().collect();
-                let Some(verified) = verify_and_decrypt_profile_certificate(&ik, cert, &imgs)
-                else {
-                    continue;
-                };
-                let mut rec_obj = serde_json::Map::new();
-                rec_obj.insert("certificate".into(), verified.certificate);
-                if let Some(img) = verified.image {
-                    rec_obj.insert("image".into(), img);
-                }
-                (
-                    verified.name,
-                    verified.description,
-                    verified.issued_at,
-                    Value::Object(rec_obj),
-                )
-            } else {
-                let Some(name) = item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && s.len() <= 64)
-                else {
-                    continue;
-                };
-                let issued_at = item
-                    .get("issuedAt")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let description = item
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                (name.to_string(), description, issued_at, record.clone())
+            // HC-S15-05 / HC-S16-01: Never accept unverified self-profile certificates without cryptographic verification.
+            let imgs: Vec<Value> = record.get("image").cloned().into_iter().collect();
+            let Some(verified) = verify_and_decrypt_profile_certificate(&ik, cert, &imgs) else {
+                continue;
             };
+            let mut rec_obj = serde_json::Map::new();
+            rec_obj.insert("certificate".into(), verified.certificate);
+            if let Some(img) = verified.image {
+                rec_obj.insert("image".into(), img);
+            }
+            let (final_name, final_desc, final_issued, final_record) = (
+                verified.name,
+                verified.description,
+                verified.issued_at,
+                Value::Object(rec_obj),
+            );
             let entry_key = format!("handcash.identityProfiles.v1:{chain}:{ik}");
             let existing_issued = services
                 .durable
@@ -1355,7 +1392,7 @@ pub async fn send_direct_release_request(
                 return None;
             }
             let url = w.get("peerBaseUrl").and_then(Value::as_str)?.trim();
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
+            if !is_allowed_device_peer_url(url) {
                 return None;
             }
             let clean = url.trim_end_matches('/').to_string();
@@ -1538,7 +1575,7 @@ async fn sync_identities_inner(
                 return None;
             }
             let url = w.get("peerBaseUrl").and_then(Value::as_str)?.trim();
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
+            if !is_allowed_device_peer_url(url) {
                 return None;
             }
             let clean = url.trim_end_matches('/').to_string();
@@ -1796,8 +1833,8 @@ mod tests {
             .save_public_identity_profile(&sum_a0, &sum_a0.identity_key, "Primary Wallet", "Selected on A", None)
             .unwrap();
 
-        // Device B is on Account 1 (different selected account than Device A!).
-        let sum_b1 = svc_b.switch_vault_account(1).unwrap();
+        // Device B creates and selects Account 1 (different selected account than Device A!).
+        let (_acc_b1, sum_b1) = svc_b.create_vault_account().unwrap();
         assert_eq!(sum_b1.identity_key, acc_a1.identity_key);
         assert!(svc_b.account_profile_for(&sum_b1.chain, 0, &sum_a0.identity_key).is_none());
         assert!(svc_b.account_profile_for(&sum_b1.chain, 1, &sum_a1.identity_key).is_none());
@@ -1893,5 +1930,57 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn device_peer_url_validation_pairing_proof_and_forged_profile_rejection() {
+        assert!(is_allowed_device_peer_url("https://peer.handcash.io:3340"));
+        assert!(is_allowed_device_peer_url("http://127.0.0.1:3340"));
+        assert!(is_allowed_device_peer_url("http://192.168.1.42:3340"));
+        assert!(is_allowed_device_peer_url("http://macbook.local:3340"));
+        for bad in [
+            "http://evil.example:3340",
+            "http://127.0.0.1.evil.tld:3340",
+            "http://localhost@evil.example:3340",
+            "https://user:pass@peer.handcash.io:3340",
+            "javascript:alert(1)",
+        ] {
+            assert!(!is_allowed_device_peer_url(bad), "must reject {bad}");
+        }
+
+        // Authenticated comparison-code verification.
+        let secret = "33".repeat(32);
+        let approver = SecretKeyBytes::random().public_key_hex().unwrap().to_ascii_lowercase();
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let proof = handcash_machines::pairing_code::compute_pairing_confirm_proof(&secret, &approver, nonce, "778899").unwrap();
+        assert!(verify_pairing_comparison_code(&secret, &approver, nonce, "778899", &proof));
+        assert!(!verify_pairing_comparison_code(&secret, &approver, nonce, "778898", &proof));
+
+        // Unverified profile certificate without valid BRC-52 signature/keyring MUST be rejected.
+        let dir = std::env::temp_dir().join(format!("hc-peer-forged-prof-{}-{}", std::process::id(), now_ms()));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (sum, _) = svc.create_vault("prof", "Pass1234!", "test").unwrap();
+        let fake_ik = SecretKeyBytes::random().public_key_hex().unwrap().to_ascii_lowercase();
+        let forged_bundle = json!({
+            "v": 1,
+            "chain": sum.chain,
+            "identityKey": sum.identity_key,
+            "profiles": [{
+                "identityKey": fake_ik,
+                "name": "Spoofed User",
+                "description": "Unsigned",
+                "issuedAt": "2026-01-01T00:00:00.000Z",
+                "record": {
+                    "certificate": {
+                        "subject": fake_ik,
+                        "certifier": fake_ik,
+                        "signature": "",
+                    }
+                }
+            }]
+        });
+        let stats = merge_remote_identity_bundle(&svc, &sum.chain, &forged_bundle);
+        assert_eq!(stats.profiles_added, 0, "forged unsigned profile must not be merged");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

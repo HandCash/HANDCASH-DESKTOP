@@ -331,7 +331,7 @@ fn apps_focused_tile_panel_and_app_details_are_visible_across_viewports() {
             .create_vault("alice", "TestPass123!", "main")
             .expect("create vault");
         for (i, (origin, name)) in [
-            ("https://brc-cloud.bcryderman.workers.dev", "BRC Cloud Conformance"),
+            ("https://brc-cloud.handcash.io", "BRC Cloud Conformance"),
             ("https://market.handcash.io", "HandCash Market"),
             ("https://app3.example.com", "App Three"),
             ("https://app4.example.com", "App Four"),

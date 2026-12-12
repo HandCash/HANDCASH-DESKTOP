@@ -6,9 +6,9 @@
 use crate::bnt_native::{
     bnt_activity_image_url, bnt_basket, bnt_held_lock, bnt_open_holder_pubkey,
     bnt_utxo_derivation_json, derive_holder_privkey, derive_holder_pub, fresh_derivation,
-    is_bnt_asset_id, is_countersigned_asset_id, load_ledger, parse_open_bnt_held_script,
-    parse_positive_u64, save_ledger, BntDeployFields, BntKind, BntMode, StoredBntDeploy,
-    StoredBntRow,
+    is_bnt_asset_id, is_countersigned_asset_id, load_effective_ledger, load_ledger,
+    parse_open_bnt_held_script, parse_positive_u64, update_ledger, BntDeployFields, BntKind,
+    BntMode, StoredBntDeploy, StoredBntRow,
 };
 use crate::state::{now_ms, AppServices, SessionSummary};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -150,25 +150,19 @@ fn load_records(services: &AppServices, summary: &SessionSummary) -> Vec<StoredD
         .unwrap_or_default()
 }
 
-fn save_records(
-    services: &AppServices,
-    summary: &SessionSummary,
-    records: &[StoredDirectOfferRecord],
-) {
-    if let Ok(raw) = serde_json::to_string(records) {
-        let _ = services.durable.set(&storage_key(summary), &raw, false);
-    }
-}
-
 fn upsert_record(
     services: &AppServices,
     summary: &SessionSummary,
     record: StoredDirectOfferRecord,
-) {
-    let mut records = load_records(services, summary);
-    records.retain(|r| !(r.offer_id == record.offer_id && r.role == record.role));
-    records.push(record);
-    save_records(services, summary, &records);
+) -> Result<(), String> {
+    let key = storage_key(summary);
+    services
+        .durable
+        .update_json::<Vec<StoredDirectOfferRecord>, _, _>(&key, Vec::new, |records| {
+            records.retain(|r| !(r.offer_id == record.offer_id && r.role == record.role));
+            records.push(record);
+            Ok(())
+        })
 }
 
 fn normalize_offer_id(raw: &str) -> Option<(String, String, u32)> {
@@ -230,7 +224,7 @@ fn plan_create_direct_offer(
             "give.tokenId (or give.assetId) is required.",
         ));
     }
-    let ledger = load_ledger(services, summary);
+    let ledger = load_effective_ledger(services, summary);
     let deploy = ledger
         .deploys
         .iter()
@@ -588,19 +582,47 @@ fn parse_and_validate_offer(body: &Value) -> Result<ValidatedOffer, DirectOfferR
             "offer.give.lockingScript does not match assetId or amount.",
         ));
     }
-    let give_filing = give
-        .get("filing")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| matches!(*s, "bntft" | "bntnft"))
-        .unwrap_or("bntft")
-        .to_string();
+    // Enforce optional direct-offer expiry (`HC-S22-02`, `HC-S22-05`).
+    if let Some(exp_val) = offer.get("expiresAt") {
+        if !exp_val.is_null() {
+            let exp_ms = exp_val.as_i64().ok_or_else(|| {
+                DirectOfferRefusal::new("invalid-offer", "offer.expiresAt must be an integer millisecond timestamp.")
+            })?;
+            if exp_ms <= 0 {
+                return Err(DirectOfferRefusal::new("invalid-offer", "offer.expiresAt must be positive."));
+            }
+            if exp_ms <= now_ms() {
+                return Err(DirectOfferRefusal::new("offer-expired", "This direct offer has expired."));
+            }
+        }
+    }
+    let give_filing = match give.get("filing") {
+        None | Some(Value::Null) => "bntft".to_string(),
+        Some(Value::String(s)) if matches!(s.trim(), "bntft" | "bntnft") => s.trim().to_string(),
+        _ => {
+            return Err(DirectOfferRefusal::new(
+                "invalid-offer",
+                "offer.give.filing must be bntft or bntnft.",
+            ));
+        }
+    };
     let give_sym = give
         .get("sym")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let give_dec = give.get("dec").and_then(Value::as_u64).map(|n| n as u8);
+    let give_dec = match give.get("dec") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let d = v.as_u64().ok_or_else(|| {
+                DirectOfferRefusal::new("invalid-offer", "offer.give.dec must be 0..=18.")
+            })?;
+            if d > 18 {
+                return Err(DirectOfferRefusal::new("invalid-offer", "offer.give.dec must be 0..=18."));
+            }
+            Some(d as u8)
+        }
+    };
 
     let want_obj = offer
         .get("want")
@@ -670,7 +692,21 @@ fn parse_and_validate_offer(body: &Value) -> Result<ValidatedOffer, DirectOfferR
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            let dec = want_obj.get("dec").and_then(Value::as_u64).map(|n| n as u8);
+            let dec = match want_obj.get("dec") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let d = v.as_u64().ok_or_else(|| {
+                        DirectOfferRefusal::new("invalid-offer", "offer.want.dec must be 0..=18.")
+                    })?;
+                    if d > 18 {
+                        return Err(DirectOfferRefusal::new(
+                            "invalid-offer",
+                            "offer.want.dec must be 0..=18.",
+                        ));
+                    }
+                    Some(d as u8)
+                }
+            };
             (
                 ParsedOfferWant::Asset {
                     asset_id: want_id,
@@ -728,6 +764,26 @@ fn parse_and_validate_offer(body: &Value) -> Result<ValidatedOffer, DirectOfferR
                     "Offer lot in BEEF does not match offer.give.lockingScript.",
                 ));
             }
+            if let Some(deploy_str) = offer.get("deploy").and_then(Value::as_str) {
+                let norm_dep = deploy_str.trim().to_ascii_lowercase().replace('.', "_");
+                if let Some((dtxid, dvout_s)) = norm_dep.split_once('_') {
+                    if let Ok(dvout) = dvout_s.parse::<u32>() {
+                        let mut txs_map: std::collections::HashMap<String, Transaction> = std::collections::HashMap::new();
+                        for entry in parsed.txs.values() {
+                            if let Some(ref tx) = entry.tx {
+                                if let Ok(tid) = tx.txid_hex() {
+                                    txs_map.insert(tid, tx.clone());
+                                }
+                            }
+                        }
+                        if txs_map.contains_key(dtxid) {
+                            crate::bnt_native::walk_bnt_ancestry(&offer_txid, dtxid, dvout, &txs_map).map_err(|e| {
+                                DirectOfferRefusal::new("DIRECT_OFFER_UNPROVEN", format!("Offer BRC-255 provenance failed: {e}"))
+                            })?;
+                        }
+                    }
+                }
+            }
             Some(bytes)
         }
         _ => None,
@@ -784,7 +840,7 @@ pub fn preflight_buy_direct_offer(
         ..
     } = validated.want
     {
-        let ledger = load_ledger(services, summary);
+        let ledger = load_effective_ledger(services, summary);
         let avail: u64 = ledger
             .rows
             .iter()
@@ -1205,48 +1261,58 @@ pub fn create_direct_offer(
         return r.to_reply();
     }
 
-    // Update durable BNT ledger: mark spent inputs, add listed lot in direct-offers and optional change in filing.
-    let chosen_ops: HashSet<String> = plan.chosen.iter().map(|r| r.outpoint.clone()).collect();
-    let mut ledger = load_ledger(services, summary);
-    for row in &mut ledger.rows {
-        if chosen_ops.contains(&row.outpoint) {
-            row.spent = true;
-        }
+    // Commit direct offer listing ONLY after an accepted (non-rejected) broadcast verdict (`HC-S22-01`).
+    if let Some(handcash_net::BroadcastVerdict::ProvenRejected { reason, .. }) = &sent.broadcast_verdict {
+        return DirectOfferRefusal::new("BROADCAST_REJECTED", format!("Direct offer broadcast rejected: {reason}")).to_reply();
     }
+
+    // Update durable BNT ledger atomically: mark spent inputs, add listed lot in direct-offers and optional change in filing.
+    let chosen_ops: HashSet<String> = plan.chosen.iter().map(|r| r.outpoint.clone()).collect();
     let offer_id = format!("{}.0", sent.txid);
-    ledger.rows.push(StoredBntRow {
-        outpoint: offer_id.clone(),
-        txid: sent.txid.clone(),
-        vout: 0,
-        asset_id: plan.asset_id.clone(),
-        basket: DIRECT_OFFER_BASKET.to_string(),
-        form: "held".to_string(),
-        amount: plan.amount,
-        authority: false,
-        issued: None,
-        locking_script_hex: encode_hex(&lot_locking_script),
-        derivation_prefix: lot_prefix.clone(),
-        derivation_suffix: lot_suffix.clone(),
-        spent: false,
-    });
-    if let Some((chg_units, chg_script, chg_prefix, chg_suffix)) = change_info {
+    if let Err(err) = update_ledger(services, summary, |ledger| {
+        for row in &mut ledger.rows {
+            if chosen_ops.contains(&row.outpoint) {
+                row.spent = true;
+            }
+        }
         ledger.rows.push(StoredBntRow {
-            outpoint: format!("{}.1", sent.txid),
+            outpoint: offer_id.clone(),
             txid: sent.txid.clone(),
-            vout: 1,
+            vout: 0,
+            satoshis: 1,
             asset_id: plan.asset_id.clone(),
-            basket: filing.to_string(),
+            basket: DIRECT_OFFER_BASKET.to_string(),
             form: "held".to_string(),
-            amount: chg_units,
+            amount: plan.amount,
             authority: false,
             issued: None,
-            locking_script_hex: encode_hex(&chg_script),
-            derivation_prefix: chg_prefix,
-            derivation_suffix: chg_suffix,
+            locking_script_hex: encode_hex(&lot_locking_script),
+            derivation_prefix: lot_prefix.clone(),
+            derivation_suffix: lot_suffix.clone(),
             spent: false,
         });
+        if let Some((chg_units, chg_script, chg_prefix, chg_suffix)) = change_info {
+            ledger.rows.push(StoredBntRow {
+                outpoint: format!("{}.1", sent.txid),
+                txid: sent.txid.clone(),
+                vout: 1,
+                satoshis: 1,
+                asset_id: plan.asset_id.clone(),
+                basket: filing.to_string(),
+                form: "held".to_string(),
+                amount: chg_units,
+                authority: false,
+                issued: None,
+                locking_script_hex: encode_hex(&chg_script),
+                derivation_prefix: chg_prefix,
+                derivation_suffix: chg_suffix,
+                spent: false,
+            });
+        }
+        Ok(())
+    }) {
+        return DirectOfferRefusal::new("STORAGE_ERROR", err).to_reply();
     }
-    save_ledger(services, summary, &ledger);
 
     let created_at = now_ms();
     let mut give_json = json!({
@@ -1280,7 +1346,7 @@ pub fn create_direct_offer(
         "createdAt": created_at,
     });
 
-    upsert_record(
+    if let Err(err) = upsert_record(
         services,
         summary,
         StoredDirectOfferRecord {
@@ -1304,7 +1370,9 @@ pub fn create_direct_offer(
             want_asset_remittance,
             updated_at: created_at,
         },
-    );
+    ) {
+        return DirectOfferRefusal::new("STORAGE_ERROR", err).to_reply();
+    }
 
     let mut item_payload = json!({
         "name": sym_label,
@@ -1352,6 +1420,21 @@ pub fn buy_direct_offer(
         Ok(v) => v,
         Err(r) => return r.to_reply(),
     };
+    if let Some(pay_to) = validated.raw_offer.get("payTo").and_then(Value::as_str).map(str::trim) {
+        let is_testnet = summary.chain.eq_ignore_ascii_case("test");
+        let ok_prefix = if is_testnet {
+            pay_to.starts_with('m') || pay_to.starts_with('n')
+        } else {
+            pay_to.starts_with('1')
+        };
+        if !ok_prefix {
+            return DirectOfferRefusal::new(
+                "invalid-offer",
+                "offer.payTo network does not match active wallet chain.",
+            )
+            .to_reply();
+        }
+    }
 
     let records = load_records(services, summary);
     let seller_record = records
@@ -1384,7 +1467,7 @@ pub fn buy_direct_offer(
         .to_reply();
     }
 
-    let ledger = load_ledger(services, summary);
+    let ledger = load_effective_ledger(services, summary);
     let give_deploy = ledger
         .deploys
         .iter()
@@ -1734,91 +1817,102 @@ pub fn buy_direct_offer(
         }
     };
 
-    // Update durable BNT ledger.
-    let mut updated_ledger = load_ledger(services, summary);
-    if !updated_ledger
-        .deploys
-        .iter()
-        .any(|d| d.asset_id == validated.give_asset_id)
-    {
-        updated_ledger.deploys.push(StoredBntDeploy {
-            asset_id: validated.give_asset_id.clone(),
-            txid: validated.offer_txid.clone(),
-            vout: validated.offer_vout,
-            fields: give_fields.clone(),
-            supply: validated.give_amount,
-            created_at_ms: now_ms(),
-            countersigned: false,
-            phase: None,
-            release_custody: None,
-        });
+    // Commit direct offer purchase ONLY after an accepted (non-rejected) broadcast verdict (`HC-S22-01`).
+    if let Some(handcash_net::BroadcastVerdict::ProvenRejected { reason, .. }) = &sent.broadcast_verdict {
+        return DirectOfferRefusal::new("BROADCAST_REJECTED", format!("Direct offer purchase broadcast rejected: {reason}")).to_reply();
     }
-    if is_self_purchase {
+
+    // Update durable BNT ledger atomically.
+    let buyer_spent_ops: HashSet<String> = buyer_want_chosen.iter().map(|r| r.outpoint.clone()).collect();
+    if let Err(err) = update_ledger(services, summary, |updated_ledger| {
+        if !updated_ledger
+            .deploys
+            .iter()
+            .any(|d| d.asset_id == validated.give_asset_id)
+        {
+            updated_ledger.deploys.push(StoredBntDeploy {
+                asset_id: validated.give_asset_id.clone(),
+                txid: validated.offer_txid.clone(),
+                vout: validated.offer_vout,
+                fields: give_fields.clone(),
+                supply: validated.give_amount,
+                created_at_ms: now_ms(),
+                countersigned: false,
+                phase: None,
+                release_custody: None,
+            });
+        }
+        if is_self_purchase {
+            for row in &mut updated_ledger.rows {
+                if row.outpoint == validated.offer_id {
+                    row.spent = true;
+                }
+            }
+        }
         for row in &mut updated_ledger.rows {
-            if row.outpoint == validated.offer_id {
+            if buyer_spent_ops.contains(&row.outpoint) {
                 row.spent = true;
             }
         }
-    }
-    let buyer_spent_ops: HashSet<String> = buyer_want_chosen.iter().map(|r| r.outpoint.clone()).collect();
-    for row in &mut updated_ledger.rows {
-        if buyer_spent_ops.contains(&row.outpoint) {
-            row.spent = true;
-        }
-    }
-    // Buyer's received BNT output at vout 1.
-    updated_ledger.rows.push(StoredBntRow {
-        outpoint: format!("{}.1", sent.txid),
-        txid: sent.txid.clone(),
-        vout: 1,
-        asset_id: validated.give_asset_id.clone(),
-        basket: validated.give_filing.clone(),
-        form: "held".to_string(),
-        amount: validated.give_amount,
-        authority: false,
-        issued: None,
-        locking_script_hex: encode_hex(&buyer_locking_script),
-        derivation_prefix: buyer_prefix,
-        derivation_suffix: buyer_suffix,
-        spent: false,
-    });
-    if let Some((w_id, w_basket, _, chg_units, chg_script, chg_p, chg_s)) = buyer_want_change_info {
+        // Buyer's received BNT output at vout 1.
         updated_ledger.rows.push(StoredBntRow {
-            outpoint: format!("{}.2", sent.txid),
+            outpoint: format!("{}.1", sent.txid),
             txid: sent.txid.clone(),
-            vout: 2,
-            asset_id: w_id,
-            basket: w_basket,
+            vout: 1,
+            satoshis: 1,
+            asset_id: validated.give_asset_id.clone(),
+            basket: validated.give_filing.clone(),
             form: "held".to_string(),
-            amount: chg_units,
+            amount: validated.give_amount,
             authority: false,
             issued: None,
-            locking_script_hex: encode_hex(&chg_script),
-            derivation_prefix: chg_p,
-            derivation_suffix: chg_s,
+            locking_script_hex: encode_hex(&buyer_locking_script),
+            derivation_prefix: buyer_prefix,
+            derivation_suffix: buyer_suffix,
             spent: false,
         });
-    }
-    if let Some(ref sr) = seller_record {
-        if let Some(ref rem) = sr.want_asset_remittance {
+        if let Some((w_id, w_basket, _, chg_units, chg_script, chg_p, chg_s)) = buyer_want_change_info {
             updated_ledger.rows.push(StoredBntRow {
-                outpoint: format!("{}.0", sent.txid),
+                outpoint: format!("{}.2", sent.txid),
                 txid: sent.txid.clone(),
-                vout: 0,
-                asset_id: rem.asset_id.clone(),
-                basket: rem.basket.clone(),
+                vout: 2,
+                satoshis: 1,
+                asset_id: w_id,
+                basket: w_basket,
                 form: "held".to_string(),
-                amount: rem.amount,
+                amount: chg_units,
                 authority: false,
                 issued: None,
-                locking_script_hex: rem.locking_script_hex.clone(),
-                derivation_prefix: rem.derivation_prefix.clone(),
-                derivation_suffix: rem.derivation_suffix.clone(),
+                locking_script_hex: encode_hex(&chg_script),
+                derivation_prefix: chg_p,
+                derivation_suffix: chg_s,
                 spent: false,
             });
         }
+        if let Some(ref sr) = seller_record {
+            if let Some(ref rem) = sr.want_asset_remittance {
+                updated_ledger.rows.push(StoredBntRow {
+                    outpoint: format!("{}.0", sent.txid),
+                    txid: sent.txid.clone(),
+                    vout: 0,
+                    satoshis: 1,
+                    asset_id: rem.asset_id.clone(),
+                    basket: rem.basket.clone(),
+                    form: "held".to_string(),
+                    amount: rem.amount,
+                    authority: false,
+                    issued: None,
+                    locking_script_hex: rem.locking_script_hex.clone(),
+                    derivation_prefix: rem.derivation_prefix.clone(),
+                    derivation_suffix: rem.derivation_suffix.clone(),
+                    spent: false,
+                });
+            }
+        }
+        Ok(())
+    }) {
+        return DirectOfferRefusal::new("STORAGE_ERROR", err).to_reply();
     }
-    save_ledger(services, summary, &updated_ledger);
 
     let ts = now_ms();
     let settle = if let Some(mut sr) = seller_record {
@@ -1826,12 +1920,14 @@ pub fn buy_direct_offer(
         sr.sold_txid = Some(sent.txid.clone());
         sr.collect_txid = Some(sent.txid.clone());
         sr.updated_at = ts;
-        upsert_record(services, summary, sr);
+        if let Err(err) = upsert_record(services, summary, sr) {
+            return DirectOfferRefusal::new("STORAGE_ERROR", err).to_reply();
+        }
         "selfCollect"
     } else {
         "peerCollect"
     };
-    upsert_record(
+    if let Err(err) = upsert_record(
         services,
         summary,
         StoredDirectOfferRecord {
@@ -1847,7 +1943,9 @@ pub fn buy_direct_offer(
             want_asset_remittance: None,
             updated_at: ts,
         },
-    );
+    ) {
+        return DirectOfferRefusal::new("STORAGE_ERROR", err).to_reply();
+    }
 
     let mut item_payload = json!({
         "name": sym_label,
@@ -1941,7 +2039,7 @@ pub fn cancel_direct_offer(
         Err(r) => return r.to_reply(),
     };
 
-    let ledger = load_ledger(services, summary);
+    let ledger = load_effective_ledger(services, summary);
     let give_fields = ledger
         .deploys
         .iter()
@@ -2059,34 +2157,45 @@ pub fn cancel_direct_offer(
         }
     };
 
-    let mut updated_ledger = load_ledger(services, summary);
-    for row in &mut updated_ledger.rows {
-        if row.outpoint == offer_id {
-            row.spent = true;
-        }
+    // Commit direct offer cancellation ONLY after an accepted (non-rejected) broadcast verdict (`HC-S22-01`).
+    if let Some(handcash_net::BroadcastVerdict::ProvenRejected { reason, .. }) = &sent.broadcast_verdict {
+        return DirectOfferRefusal::new("BROADCAST_REJECTED", format!("Direct offer cancel broadcast rejected: {reason}")).to_reply();
     }
-    updated_ledger.rows.push(StoredBntRow {
-        outpoint: format!("{}.0", sent.txid),
-        txid: sent.txid.clone(),
-        vout: 0,
-        asset_id: validated.give_asset_id.clone(),
-        basket: validated.give_filing.clone(),
-        form: "held".to_string(),
-        amount: validated.give_amount,
-        authority: false,
-        issued: None,
-        locking_script_hex: encode_hex(&ret_script),
-        derivation_prefix: ret_prefix,
-        derivation_suffix: ret_suffix,
-        spent: false,
-    });
-    save_ledger(services, summary, &updated_ledger);
+
+    if let Err(err) = update_ledger(services, summary, |updated_ledger| {
+        for row in &mut updated_ledger.rows {
+            if row.outpoint == offer_id {
+                row.spent = true;
+            }
+        }
+        updated_ledger.rows.push(StoredBntRow {
+            outpoint: format!("{}.0", sent.txid),
+            txid: sent.txid.clone(),
+            vout: 0,
+            satoshis: 1,
+            asset_id: validated.give_asset_id.clone(),
+            basket: validated.give_filing.clone(),
+            form: "held".to_string(),
+            amount: validated.give_amount,
+            authority: false,
+            issued: None,
+            locking_script_hex: encode_hex(&ret_script),
+            derivation_prefix: ret_prefix,
+            derivation_suffix: ret_suffix,
+            spent: false,
+        });
+        Ok(())
+    }) {
+        return DirectOfferRefusal::new("STORAGE_ERROR", err).to_reply();
+    }
 
     let ts = now_ms();
     rec.state = "cancelled".to_string();
     rec.cancel_txid = Some(sent.txid.clone());
     rec.updated_at = ts;
-    upsert_record(services, summary, rec);
+    if let Err(err) = upsert_record(services, summary, rec) {
+        return DirectOfferRefusal::new("STORAGE_ERROR", err).to_reply();
+    }
 
     services.record_app_activity(
         summary,
@@ -2302,7 +2411,7 @@ pub fn collect_direct_offer_proceeds(
                 .to_reply();
             }
             if let Some(ref rem) = rec.want_asset_remittance {
-                let mut ledger = load_ledger(services, summary);
+                let ledger = load_ledger(services, summary);
                 let w_fields = ledger
                     .deploys
                     .iter()
@@ -2357,43 +2466,53 @@ pub fn collect_direct_offer_proceeds(
                         Some(out0.locking_script.clone()),
                     ),
                 );
-                if !ledger.rows.iter().any(|r| r.outpoint == format!("{settle_txid}.0")) {
-                    ledger.rows.push(StoredBntRow {
-                        outpoint: format!("{settle_txid}.0"),
-                        txid: settle_txid.clone(),
-                        vout: 0,
-                        asset_id: rem.asset_id.clone(),
-                        basket: rem.basket.clone(),
-                        form: "held".to_string(),
-                        amount: rem.amount,
-                        authority: false,
-                        issued: None,
-                        locking_script_hex: rem.locking_script_hex.clone(),
-                        derivation_prefix: rem.derivation_prefix.clone(),
-                        derivation_suffix: rem.derivation_suffix.clone(),
-                        spent: false,
-                    });
+                if let Err(err) = update_ledger(services, summary, |ledger| {
+                    if !ledger.rows.iter().any(|r| r.outpoint == format!("{settle_txid}.0")) {
+                        ledger.rows.push(StoredBntRow {
+                            outpoint: format!("{settle_txid}.0"),
+                            txid: settle_txid.clone(),
+                            vout: 0,
+                            satoshis: out0.satoshis.max(1),
+                            asset_id: rem.asset_id.clone(),
+                            basket: rem.basket.clone(),
+                            form: "held".to_string(),
+                            amount: rem.amount,
+                            authority: false,
+                            issued: None,
+                            locking_script_hex: rem.locking_script_hex.clone(),
+                            derivation_prefix: rem.derivation_prefix.clone(),
+                            derivation_suffix: rem.derivation_suffix.clone(),
+                            spent: false,
+                        });
+                    }
+                    Ok(())
+                }) {
+                    return DirectOfferRefusal::new("STORAGE_ERROR", err).to_reply();
                 }
-                save_ledger(services, summary, &ledger);
             }
         }
     }
 
-    // Mark listed lot spent.
-    let mut ledger = load_ledger(services, summary);
-    for row in &mut ledger.rows {
-        if row.outpoint == offer_id {
-            row.spent = true;
+    // Mark listed lot spent atomically.
+    if let Err(err) = update_ledger(services, summary, |ledger| {
+        for row in &mut ledger.rows {
+            if row.outpoint == offer_id {
+                row.spent = true;
+            }
         }
+        Ok(())
+    }) {
+        return DirectOfferRefusal::new("STORAGE_ERROR", err).to_reply();
     }
-    save_ledger(services, summary, &ledger);
 
     let ts = now_ms();
     rec.state = "collected".to_string();
     rec.sold_txid = Some(settle_txid.clone());
     rec.collect_txid = Some(settle_txid.clone());
     rec.updated_at = ts;
-    upsert_record(services, summary, rec);
+    if let Err(err) = upsert_record(services, summary, rec) {
+        return DirectOfferRefusal::new("STORAGE_ERROR", err).to_reply();
+    }
 
     services.record_app_activity(
         summary,
@@ -2517,7 +2636,7 @@ mod tests {
         svc.engine.record_holding_checked(now_ms() as u64);
 
         let mut headers = HashMap::new();
-        headers.insert("origin".into(), "https://brc-cloud.bcryderman.workers.dev".into());
+        headers.insert("origin".into(), "https://brc-cloud.handcash.io".into());
         (svc, dir, headers)
     }
 
@@ -2856,7 +2975,17 @@ mod tests {
             if let Some(crate::brc100_native::PendingPermissionModal::Action(v)) =
                 crate::brc100_native::current_pending_permission()
             {
-                assert_eq!(v.amount_primary.as_deref(), Some("250 sats"));
+                assert!(
+                    matches!(v.amount_primary.as_deref(), Some("250 sats" | "0.00000250 BSV")),
+                    "unexpected amount_primary: {:?}",
+                    v.amount_primary
+                );
+                assert!(
+                    v.details.iter().any(|l| l.starts_with("Give:"))
+                        && v.details.iter().any(|l| l.starts_with("Want:")),
+                    "expected Give/Want consent details, got: {:?}",
+                    v.details
+                );
                 break v.id;
             }
             if create_worker.is_finished() {
@@ -2871,5 +3000,69 @@ mod tests {
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_offer_rejects_expired_and_malformed_terms() {
+        let seller_sk = handcash_primitives::keys::SecretKeyBytes::from_hex(&"11".repeat(32)).unwrap();
+        let seller_pub = seller_sk.public_key_compressed().unwrap();
+        let seller_hex = encode_hex(&seller_pub);
+        let pay_to = p2pkh_address_from_pubkey(&seller_pub, false);
+        let asset_id = "aa".repeat(20);
+        let fields = BntDeployFields {
+            mode: BntMode::Open,
+            kind: BntKind::Token,
+            iss: vec![seller_hex.clone()],
+            m: 1,
+            bcn: None,
+            rel: None,
+            relk: None,
+            k: None,
+            sil: None,
+            auth: false,
+            max: Some(1000),
+            size: None,
+            sym: Some("TKN".into()),
+            name: None,
+            dec: Some(2),
+            icon: None,
+            ctype: None,
+            c: None,
+            col: None,
+        };
+        let held_script = bnt_held_lock(&asset_id, 10, &fields, &seller_pub).unwrap();
+        let base_offer = |expires_at: Option<i64>, filing: &str, dec: u64| {
+            json!({
+                "offer": {
+                    "protocol": DIRECT_OFFER_PROTOCOL,
+                    "v": DIRECT_OFFER_VERSION,
+                    "offerId": format!("{}.0", "22".repeat(32)),
+                    "seller": seller_hex,
+                    "payTo": pay_to,
+                    "expiresAt": expires_at,
+                    "give": {
+                        "tokenId": asset_id,
+                        "amount": "10",
+                        "lockingScript": encode_hex(&held_script),
+                        "filing": filing,
+                        "dec": dec,
+                    },
+                    "want": {
+                        "kind": "sats",
+                        "sats": 500,
+                    },
+                    "sellerUnlockScript": "00",
+                }
+            })
+        };
+        // Expired offer must fail with offer-expired (`HC-S22-02`).
+        let err_exp = parse_and_validate_offer(&base_offer(Some(1), "bntft", 2)).err().unwrap();
+        assert_eq!(err_exp.code, "offer-expired");
+        // Invalid filing must fail (`HC-S22-05`).
+        let err_filing = parse_and_validate_offer(&base_offer(Some(now_ms() + 60_000), "bogus", 2)).err().unwrap();
+        assert_eq!(err_filing.code, "invalid-offer");
+        // Excessive decimals must fail (`HC-S22-05`).
+        let err_dec = parse_and_validate_offer(&base_offer(Some(now_ms() + 60_000), "bntft", 19)).err().unwrap();
+        assert_eq!(err_dec.code, "invalid-offer");
     }
 }

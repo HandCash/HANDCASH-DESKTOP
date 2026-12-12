@@ -13,6 +13,10 @@ use crate::solana::{
     SOL_DECIMALS,
 };
 use crate::state::{format_fiat_value, AppServices, FxRates, SessionSummary};
+use crate::ui::chrome::{
+    use_wallet_action_dock, ActionIcon, ActionTone, DockActionSpec, DockSpec, DockTrigger,
+    WalletActionBarInline, WalletActionDock,
+};
 use crate::ui::primitives::SettingsControlRow;
 use aeon_dioxus::{use_aeon_machine, use_aeon_machine_with};
 use aeon_ui::button;
@@ -312,11 +316,12 @@ pub fn SolanaSendBody(
     fiat_code: FiatCode,
     fx_rates: FxRates,
     mut nav_child: Signal<Option<NavChild>>,
+    #[props(default)] dock_spec: Option<Signal<Option<DockSpec>>>,
+    #[props(default)] dock_trigger: Option<Signal<DockTrigger>>,
     mut toast: Signal<Option<ToastNotice>>,
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
     let send_chart = use_aeon_machine::<SolanaSendMachine>();
-    let mut fiat_mode = use_signal(|| true);
 
     // Refresh Solana balances on mount when lab is on.
     {
@@ -356,7 +361,7 @@ pub fn SolanaSendBody(
     } else {
         fx_rates.coin_fiat_rate(crate::machines::MarketCoin::Sol, fiat_code)
     };
-    let use_fiat = *fiat_mode.read();
+    let use_fiat = send_ctx.fiat_mode;
     let parsed_units: Option<u64> = if use_fiat {
         let cleaned = cur_amount
             .trim()
@@ -437,6 +442,227 @@ pub fn SolanaSendBody(
         available_units.saturating_sub(SOL_BASE_FEE_LAMPORTS)
     };
 
+    let dock = dock_spec
+        .zip(dock_trigger)
+        .map(|(spec, trigger)| WalletActionDock { spec, trigger })
+        .or_else(WalletActionDock::try_use);
+
+    let desired_dock = match send_state {
+        SolanaSendState::Editing => DockSpec {
+            aria_label: "Send actions",
+            secondary: Some(DockActionSpec::new(
+                "cancel",
+                "Cancel",
+                ActionTone::Danger,
+                ActionIcon::Close,
+            )),
+            primary: DockActionSpec::new(
+                "review",
+                "Review",
+                ActionTone::Primary,
+                ActionIcon::Check,
+            )
+            .disabled(!can_send),
+        },
+        SolanaSendState::Confirming => DockSpec {
+            aria_label: "Confirm transaction",
+            secondary: Some(DockActionSpec::new(
+                "back",
+                "Back",
+                ActionTone::Secondary,
+                ActionIcon::Back,
+            )),
+            primary: DockActionSpec::new(
+                "confirm",
+                "Confirm",
+                ActionTone::Primary,
+                ActionIcon::Check,
+            ),
+        },
+        SolanaSendState::Sending => DockSpec {
+            aria_label: "Confirm transaction",
+            secondary: Some(
+                DockActionSpec::new("back", "Back", ActionTone::Secondary, ActionIcon::Back)
+                    .disabled(true),
+            ),
+            primary: DockActionSpec::new(
+                "confirm",
+                "Sending…",
+                ActionTone::Primary,
+                ActionIcon::Check,
+            )
+            .disabled(true),
+        },
+        SolanaSendState::Failure => DockSpec {
+            aria_label: "Send failure actions",
+            secondary: Some(DockActionSpec::new(
+                "cancel",
+                "Close",
+                ActionTone::Danger,
+                ActionIcon::Close,
+            )),
+            primary: DockActionSpec::new("back", "Edit", ActionTone::Secondary, ActionIcon::Back),
+        },
+    };
+
+    let primary_amount_display = parsed_units
+        .map(|u| {
+            if use_fiat {
+                unit_fiat_rate
+                    .map(|rate| format_fiat_value((u as f64 / 10f64.powi(decimals as i32)) * rate, fiat_code))
+                    .unwrap_or_else(|| format!("{} {ticker}", format_units(u as u128, decimals)))
+            } else if spl_token.is_some() {
+                format!("{} {ticker}", format_units(u as u128, decimals))
+            } else {
+                format!("{} SOL", format_lamports(u))
+            }
+        })
+        .unwrap_or_else(|| format!("0 {ticker}"));
+
+    let dispatch_action = {
+        let svc_act = Arc::clone(&svc_send);
+        let tok_act = tok_for_send.clone();
+        let sym_act = ticker_for_send.clone();
+        move |action_id: &'static str| match action_id {
+            "cancel" => {
+                if let Some(mut d) = dock {
+                    d.clear();
+                }
+                send_chart.send(SolanaSendEvent::Reset);
+                nav_child.set(None);
+            }
+            "review" => {
+                if can_send {
+                    send_chart.send(SolanaSendEvent::Review);
+                }
+            }
+            "back" => {
+                send_chart.send(SolanaSendEvent::Back);
+            }
+            "confirm" => {
+                if send_chart.peek_snapshot().value != SolanaSendState::Confirming {
+                    return;
+                }
+                let snap_ctx = send_chart.peek_snapshot().context;
+                let Some(units) = parsed_units else {
+                    send_chart.send(SolanaSendEvent::Fail("Invalid send amount.".into()));
+                    return;
+                };
+                let to = snap_ctx.recipient.trim().to_string();
+                let svc = Arc::clone(&svc_act);
+                let tok = tok_act.clone();
+                let sym = sym_act.clone();
+                send_chart.send(SolanaSendEvent::Submit);
+                spawn(async move {
+                    let svc_bg = Arc::clone(&svc);
+                    let res = svc
+                        .engine
+                        .runtime_handle()
+                        .spawn(async move {
+                            if let Some(t) = tok {
+                                solana::send_spl_async(
+                                    svc_bg,
+                                    &to,
+                                    &t.mint,
+                                    units,
+                                    t.decimals,
+                                    &t.token_program,
+                                )
+                                .await
+                            } else {
+                                solana::send_sol_async(svc_bg, &to, units).await
+                            }
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Send task failed: {e}")));
+                    match res {
+                        Ok(sent) => {
+                            toast.set(Some(ToastNotice {
+                                title: format!("Sent {sym}"),
+                                body: Some(format!("Tx: {}", &sent.signature[..sent.signature.len().min(16)])),
+                                tone: "success",
+                            }));
+                            send_chart.send(SolanaSendEvent::Reset);
+                            if let Some(mut d) = dock {
+                                d.clear();
+                            }
+                            nav_child.set(None);
+                        }
+                        Err(e) => send_chart.send(SolanaSendEvent::Fail(e)),
+                    }
+                });
+            }
+            _ => {}
+        }
+    };
+
+    let on_dock_action = use_wallet_action_dock(dock, Some(desired_dock.clone()), dispatch_action);
+
+    if matches!(send_state, SolanaSendState::Confirming | SolanaSendState::Sending) {
+        return rsx! {
+            div {
+                class: "send-stage send-stage-confirm solana-send-form",
+                "data-aeon-scope": "solana-send",
+                "data-aeon-state": send_chart.state_attr(),
+                div { class: "send-layout send-layout-confirm",
+                    div { class: "send-amount-hero",
+                        p { class: "send-eyebrow", "You're sending" }
+                        p { class: "send-confirm-amount", "{primary_amount_display}" }
+                        if let Some(ref sec) = secondary_preview {
+                            div { class: "send-amount-note",
+                                span { class: "send-amount-secondary", "≈ {sec}" }
+                            }
+                        }
+                        p { class: "send-eta-row", "data-ready": "",
+                            span { class: "send-eta-label", "{ticker}" }
+                            strong { class: "send-eta-value", "{fee_hint}" }
+                        }
+                    }
+                    div { class: "send-side",
+                        p { class: "send-confirm-to",
+                            "to "
+                            strong { "{cur_recipient.trim()}" }
+                        }
+                        p { class: "send-confirm-note", "data-aeon-state": if is_busy { "sending" } else { "ready" },
+                            if is_busy {
+                                "Signing and broadcasting on Solana…"
+                            } else {
+                                "Ready to sign and broadcast on the Solana network."
+                            }
+                        }
+                    }
+                }
+                if dock.is_none() {
+                    WalletActionBarInline {
+                        spec: desired_dock,
+                        on_action: on_dock_action,
+                    }
+                }
+            }
+        };
+    }
+
+    if send_state == SolanaSendState::Failure {
+        let err = send_ctx.error.as_deref().unwrap_or("Couldn't send on Solana.");
+        return rsx! {
+            div {
+                class: "send-stage send-stage-failure solana-send-form",
+                "data-aeon-scope": "solana-send",
+                "data-aeon-state": send_chart.state_attr(),
+                div { class: "send-stage-body send-stage-body-center",
+                    p { class: "send-status-title", "Couldn't send" }
+                    p { class: "error send-failure-error", "{err}" }
+                }
+                if dock.is_none() {
+                    WalletActionBarInline {
+                        spec: desired_dock,
+                        on_action: on_dock_action,
+                    }
+                }
+            }
+        };
+    }
+
     rsx! {
         div {
             class: "send-form solana-send-form",
@@ -496,14 +722,14 @@ pub fn SolanaSendBody(
                             "data-active": if use_fiat { Some("") } else { None },
                             aria_pressed: use_fiat,
                             onclick: move |_| {
-                                if !*fiat_mode.peek() {
+                                if !send_chart.peek_snapshot().context.fiat_mode {
                                     if let (Some(u), Some(rate)) = (parsed_units, unit_fiat_rate) {
                                         let val = (u as f64 / 10f64.powi(decimals as i32)) * rate;
                                         let s = format!("{val:.2}");
                                         let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
                                         send_chart.send(SolanaSendEvent::EditAmount(s));
                                     }
-                                    fiat_mode.set(true);
+                                    send_chart.send(SolanaSendEvent::SetFiatMode(true));
                                 }
                             },
                             "{fiat_code.iso()}"
@@ -514,13 +740,13 @@ pub fn SolanaSendBody(
                             "data-active": if !use_fiat { Some("") } else { None },
                             aria_pressed: !use_fiat,
                             onclick: move |_| {
-                                if *fiat_mode.peek() {
+                                if send_chart.peek_snapshot().context.fiat_mode {
                                     if let Some(u) = parsed_units {
                                         send_chart.send(SolanaSendEvent::EditAmount(
                                             format_units(u as u128, decimals),
                                         ));
                                     }
-                                    fiat_mode.set(false);
+                                    send_chart.send(SolanaSendEvent::SetFiatMode(false));
                                 }
                             },
                             "{ticker}"
@@ -531,7 +757,7 @@ pub fn SolanaSendBody(
                         class: "link-btn",
                         disabled: is_busy || max_units == 0,
                         onclick: move |_| {
-                            if *fiat_mode.peek() {
+                            if send_chart.peek_snapshot().context.fiat_mode {
                                 if let Some(rate) = unit_fiat_rate {
                                     let val = (max_units as f64 / 10f64.powi(decimals as i32)) * rate;
                                     let s = format!("{val:.2}");
@@ -567,60 +793,10 @@ pub fn SolanaSendBody(
                 p { class: "field-error", "{err}" }
             }
 
-            div { class: "actions",
-                button::Root {
-                    variant: button::ButtonVariant::Solid,
-                    class: "btn btn-primary",
-                    disabled: !can_send,
-                    onclick: move |_| {
-                        let snap_ctx = send_chart.peek_snapshot().context;
-                        let Some(units) = parsed_units else {
-                            return;
-                        };
-                        let to = snap_ctx.recipient.trim().to_string();
-                        let svc = Arc::clone(&svc_send);
-                        let tok = tok_for_send.clone();
-                        let sym = ticker_for_send.clone();
-                        send_chart.send(SolanaSendEvent::Submit);
-                        spawn(async move {
-                            let svc_bg = Arc::clone(&svc);
-                            let res = svc
-                                .engine
-                                .runtime_handle()
-                                .spawn(async move {
-                                    if let Some(t) = tok {
-                                        solana::send_spl_async(
-                                            svc_bg,
-                                            &to,
-                                            &t.mint,
-                                            units,
-                                            t.decimals,
-                                            &t.token_program,
-                                        )
-                                        .await
-                                    } else {
-                                        solana::send_sol_async(svc_bg, &to, units).await
-                                    }
-                                })
-                                .await
-                                .unwrap_or_else(|e| Err(format!("Send task failed: {e}")));
-                            match res {
-                                Ok(sent) => {
-                                    toast.set(Some(ToastNotice {
-                                        title: format!("Sent {sym}"),
-                                        body: Some(format!("Tx: {}", &sent.signature[..sent.signature.len().min(16)])),
-                                        tone: "success",
-                                    }));
-                                    send_chart.send(SolanaSendEvent::Reset);
-                                    nav_child.set(None);
-                                }
-                                Err(e) => send_chart.send(SolanaSendEvent::Fail(e)),
-                            }
-                        });
-                    },
-                    button::Label {
-                        if is_busy { "Sending…" } else { "Send {ticker}" }
-                    }
+            if dock.is_none() {
+                WalletActionBarInline {
+                    spec: desired_dock,
+                    on_action: on_dock_action,
                 }
             }
         }

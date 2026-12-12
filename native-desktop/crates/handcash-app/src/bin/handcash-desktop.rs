@@ -79,6 +79,16 @@ fn load_window_icon() -> Option<dioxus::desktop::tao::window::Icon> {
     dioxus::desktop::tao::window::Icon::from_rgba(img.into_raw(), width, height).ok()
 }
 
+fn acquire_instance_lock() -> handcash_shell::durable::InstanceLock {
+    match handcash_shell::durable::InstanceLock::acquire_default() {
+        Ok(lock) => lock,
+        Err(err) => {
+            eprintln!("[startup] {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     #[cfg(target_os = "linux")]
     {
@@ -103,6 +113,7 @@ fn main() {
     }
 
     install_crash_log();
+    let instance_lock = acquire_instance_lock();
 
     let t0 = Instant::now();
     let (tx, rx) = tokio::sync::watch::channel(StartupPhase::Loading {
@@ -156,6 +167,7 @@ fn main() {
         )
         .with_context(StartupHandle { rx })
         .launch(HandCashBootstrapApp);
+    drop(instance_lock);
 }
 
 #[cfg(test)]
@@ -194,6 +206,18 @@ mod tests {
         });
         assert_eq!(val, 42);
         assert_eq!(snap.balance.displayed_sats, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_instance_lock_blocks_second_launch_until_drop() {
+        let dir = std::env::temp_dir().join(format!("hc-desktop-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = handcash_shell::durable::InstanceLock::acquire(&dir).expect("first lock");
+        assert!(handcash_shell::durable::InstanceLock::acquire(&dir).is_err());
+        drop(first);
+        let second = handcash_shell::durable::InstanceLock::acquire(&dir).expect("reacquire");
+        drop(second);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

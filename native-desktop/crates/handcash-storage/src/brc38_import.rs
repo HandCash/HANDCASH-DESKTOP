@@ -21,12 +21,50 @@ pub struct Brc38ImportStats {
     pub items: usize,
     pub blobs_written: usize,
     pub skipped_retired_proof_reqs: usize,
+    #[serde(default)]
+    pub skipped_unverified_outputs: usize,
+}
+
+/// Authentication and verification policy for BRC-38 imports (`HC-S07-01`, `HC-S31-06`).
+#[derive(Default)]
+pub struct Brc38ImportPolicy<'a> {
+    /// Expected owning account identity key (compressed 33-byte pubkey hex, lowercase).
+    /// Any document declaring a different `identityKey`, `userIdentityKey`, or
+    /// `tables.users[*].identityKey` is rejected before mutating SQLite.
+    pub expected_identity_key: Option<&'a str>,
+    /// When `true` and `expected_identity_key` is `Some(_)`, also reject documents that
+    /// omit identity binding metadata altogether.
+    pub require_identity_match: bool,
+    /// When `true`, only mark a transaction `mined` when a `provenTx` provides a non-empty
+    /// `merklePath` (and passes `verify_proven_tx` if provided); otherwise downgrade to
+    /// `signed` (`unproven`) so chain sync must verify SPV.
+    pub require_spv_for_mined: bool,
+    /// Optional SPV verifier `(txid, raw_tx_opt, merkle_path_opt, height_opt) -> bool`.
+    pub verify_proven_tx:
+        Option<&'a dyn Fn(&str, Option<&[u8]>, Option<&[u8]>, Option<i64>) -> bool>,
+    /// Optional output ownership verifier `(txid, vout, satoshis, locking_script_opt, derivation_json_opt) -> bool`.
+    /// Spendable outputs failing ownership verification are skipped.
+    pub verify_output_ownership:
+        Option<&'a dyn Fn(&str, u32, i64, Option<&[u8]>, Option<&str>) -> bool>,
 }
 
 fn decode_b64(val: Option<&Value>) -> Option<Vec<u8>> {
     let s = val?.as_str()?.trim();
     if s.is_empty() {
         return None;
+    }
+    BASE64.decode(s).ok()
+}
+
+fn decode_script_bytes(val: Option<&Value>) -> Option<Vec<u8>> {
+    let s = val?.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.len() >= 4 && s.len() % 2 == 0 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Ok(bytes) = handcash_primitives::encoding::decode_hex(s) {
+            return Some(bytes);
+        }
     }
     BASE64.decode(s).ok()
 }
@@ -151,22 +189,86 @@ struct ProvenMeta {
     merkle_root: Option<String>,
     raw_hash: Option<String>,
     bump_hash: Option<String>,
+    raw_bytes: Option<Vec<u8>>,
+    bump_bytes: Option<Vec<u8>>,
+}
+
+fn declared_document_identities(root: &Value, tables: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    for field in ["identityKey", "userIdentityKey"] {
+        if let Some(s) = root.get(field).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            let lc = s.to_ascii_lowercase();
+            if !out.contains(&lc) {
+                out.push(lc);
+            }
+        }
+    }
+    if let Some(users) = tables.get("users").and_then(Value::as_array) {
+        for user in users {
+            if let Some(s) = user.get("identityKey").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                let lc = s.to_ascii_lowercase();
+                if !out.contains(&lc) {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Import a BRC-38 JSON document into SQLite WAL tables + deduplicated cold blobs.
-/// Never overwrites `spent` UTXOs or downgrades `proven_brc150` items.
+/// Never overwrites genuinely `spent` UTXOs or downgrades `proven_brc150` items.
 pub fn import_brc38_json(
     store: &AccountStore,
     json: &str,
     now_ms: i64,
 ) -> Result<Brc38ImportStats, StorageError> {
+    import_brc38_json_authenticated(store, json, now_ms, &Brc38ImportPolicy::default())
+}
+
+/// Authenticated BRC-38 JSON importer enforcing identity binding, SPV verification for
+/// `mined` status, output ownership verification, and non-sticky `spentBy` handling
+/// (`HC-S07-01`, `HC-S07-02`, `HC-S31-06`).
+pub fn import_brc38_json_authenticated(
+    store: &AccountStore,
+    json: &str,
+    now_ms: i64,
+    policy: &Brc38ImportPolicy<'_>,
+) -> Result<Brc38ImportStats, StorageError> {
     let root: Value = serde_json::from_str(json)
         .map_err(|e| StorageError::InvalidInput(format!("invalid BRC-38 JSON: {e}")))?;
+    let Some(root_obj) = root.as_object() else {
+        return Err(StorageError::InvalidInput("BRC-38 root must be a JSON object".into()));
+    };
+    let schema = root_obj.get("schema").and_then(Value::as_str);
+    if root_obj.get("brc").and_then(Value::as_u64) != Some(38)
+        && !matches!(schema, Some("brc-38") | Some("bsv-wallet-toolbox-storage-v1"))
+    {
+        return Err(StorageError::InvalidInput(
+            "BRC-38 document missing brc=38 or recognized BRC-38 schema".into(),
+        ));
+    }
     let Some(tables) = root.get("tables").and_then(|t| t.as_object()) else {
         return Err(StorageError::InvalidInput(
             "BRC-38 document missing tables object".into(),
         ));
     };
+
+    // Enforce identity binding before touching SQLite (`HC-S07-01`).
+    if let Some(expected_raw) = policy.expected_identity_key.map(str::trim).filter(|s| !s.is_empty()) {
+        let expected = expected_raw.to_ascii_lowercase();
+        let declared = declared_document_identities(&root, tables);
+        if let Some(other) = declared.iter().find(|ik| **ik != expected) {
+            return Err(StorageError::InvalidInput(format!(
+                "BRC-38 document belongs to identity {other}, expected {expected}"
+            )));
+        }
+        if policy.require_identity_match && declared.is_empty() {
+            return Err(StorageError::InvalidInput(
+                "BRC-38 document missing authenticated identityKey".into(),
+            ));
+        }
+    }
 
     let mut stats = Brc38ImportStats::default();
 
@@ -245,8 +347,9 @@ pub fn import_brc38_json(
                     .get("merkleRoot")
                     .and_then(|v| v.as_str())
                     .map(String::from);
-                let raw_hash = decode_b64(row.get("rawTx")).map(|b| {
-                    let h = encode_hex(&sha256(&b));
+                let raw_bytes = decode_b64(row.get("rawTx"));
+                let raw_hash = raw_bytes.as_ref().map(|b| {
+                    let h = encode_hex(&sha256(b));
                     let inserted = tx
                         .execute(
                             "INSERT OR IGNORE INTO blobs (sha256, kind, byte_len, data, created_at_ms)
@@ -259,8 +362,9 @@ pub fn import_brc38_json(
                     }
                     h
                 });
-                let bump_hash = decode_b64(row.get("merklePath")).map(|b| {
-                    let h = encode_hex(&sha256(&b));
+                let bump_bytes = decode_b64(row.get("merklePath"));
+                let bump_hash = bump_bytes.as_ref().map(|b| {
+                    let h = encode_hex(&sha256(b));
                     let inserted = tx
                         .execute(
                             "INSERT OR IGNORE INTO blobs (sha256, kind, byte_len, data, created_at_ms)
@@ -280,6 +384,8 @@ pub fn import_brc38_json(
                         merkle_root,
                         raw_hash,
                         bump_hash,
+                        raw_bytes,
+                        bump_bytes,
                     },
                 );
             }
@@ -307,10 +413,30 @@ pub fn import_brc38_json(
                     .unwrap_or("unproven");
                 let proven_id = row.get("provenTxId").and_then(|v| v.as_i64());
                 let proven = proven_id.and_then(|id| proven_by_id.get(&id));
-                let status = if proven.is_some() || raw_status == "completed" {
-                    "mined"
-                } else if raw_status == "failed" {
+                let spv_verified = if policy.require_spv_for_mined {
+                    match proven {
+                        Some(p) if p.bump_bytes.as_ref().is_some_and(|b| !b.is_empty()) => {
+                            match policy.verify_proven_tx {
+                                Some(verify) => verify(
+                                    &txid,
+                                    p.raw_bytes.as_deref(),
+                                    p.bump_bytes.as_deref(),
+                                    p.height,
+                                ),
+                                None => true,
+                            }
+                        }
+                        _ => false,
+                    }
+                } else {
+                    proven.is_some() || raw_status == "completed"
+                };
+                let status = if raw_status == "failed" || raw_status == "nosend" {
                     "abandoned"
+                } else if raw_status == "unsigned" || raw_status == "unprocessed" {
+                    "draft"
+                } else if spv_verified {
+                    "mined"
                 } else {
                     "signed"
                 };
@@ -366,9 +492,9 @@ pub fn import_brc38_json(
                     }
                     h
                 });
-                let bump_hash = proven.and_then(|p| p.bump_hash.clone());
-                let height = proven.and_then(|p| p.height);
-                let merkle_root = proven.and_then(|p| p.merkle_root.clone());
+                let bump_hash = if spv_verified { proven.and_then(|p| p.bump_hash.clone()) } else { None };
+                let height = if spv_verified { proven.and_then(|p| p.height) } else { None };
+                let merkle_root = if spv_verified { proven.and_then(|p| p.merkle_root.clone()) } else { None };
 
                 tx.execute(
                     "INSERT INTO transactions (
@@ -482,14 +608,24 @@ pub fn import_brc38_json(
                     || row.get("spendable").and_then(|v| v.as_i64()) == Some(1);
                 let is_change = row.get("change").and_then(|v| v.as_bool()).unwrap_or(false)
                     || row.get("change").and_then(|v| v.as_i64()) == Some(1);
-                let spent_by_row = row.get("spentBy").and_then(|v| v.as_i64());
-                let spent_by_txid = spent_by_row.and_then(|id| txid_by_row_id.get(&id).cloned());
+                let spent_by_row = row.get("spentBy").and_then(|v| v.as_i64()).filter(|&id| id > 0);
+                let spent_by_status = spent_by_row
+                    .and_then(|id| tx_status_by_row_id.get(&id))
+                    .map(String::as_str);
+                let spent_by_resolved = spent_by_row.and_then(|id| txid_by_row_id.get(&id).cloned());
+                // Avoid sticky spentBy lockouts (`HC-S07-02`): ignore dangling spentBy references
+                // or spentBy pointing to failed/abandoned/draft transactions.
+                let valid_spent_by = match (spent_by_resolved, spent_by_status) {
+                    (Some(_), Some("abandoned" | "draft")) => None,
+                    (Some(stx), _) => Some(stx),
+                    (None, _) => None,
+                };
                 let creator_status = tx_status_by_row_id
                     .get(&tx_row_id)
                     .map(String::as_str)
                     .unwrap_or("mined");
 
-                let state = if spent_by_row.is_some() {
+                let state = if valid_spent_by.is_some() {
                     UtxoState::Spent
                 } else if spendable {
                     UtxoState::Spendable
@@ -499,8 +635,35 @@ pub fn import_brc38_json(
                     UtxoState::Spent
                 };
 
-                let script_hash = decode_b64(row.get("lockingScript")).map(|b| {
-                    let h = encode_hex(&sha256(&b));
+                let script_bytes = decode_script_bytes(row.get("lockingScript"));
+                let output_id = row.get("outputId").and_then(|v| v.as_i64()).unwrap_or(idx as i64);
+                let row_tags = tags_by_output_id
+                    .get(&output_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let derivation_json = merge_output_tags_into_derivation_json(
+                    extract_output_derivation_json(row),
+                    row_tags,
+                );
+
+                // Verify output ownership before crediting spendable UTXOs (`HC-S07-01`, `HC-S31-06`).
+                if matches!(state, UtxoState::Spendable | UtxoState::UnconfirmedChange) {
+                    if let Some(verify_own) = policy.verify_output_ownership {
+                        if !verify_own(
+                            &txid,
+                            vout,
+                            satoshis,
+                            script_bytes.as_deref(),
+                            derivation_json.as_deref(),
+                        ) {
+                            stats.skipped_unverified_outputs += 1;
+                            continue;
+                        }
+                    }
+                }
+
+                let script_hash = script_bytes.as_ref().map(|b| {
+                    let h = encode_hex(&sha256(b));
                     if tx
                         .execute(
                             "INSERT OR IGNORE INTO blobs (sha256, kind, byte_len, data, created_at_ms)
@@ -515,28 +678,36 @@ pub fn import_brc38_json(
                     h
                 });
 
-                let output_id = row.get("outputId").and_then(|v| v.as_i64()).unwrap_or(idx as i64);
-                let row_tags = tags_by_output_id
-                    .get(&output_id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let derivation_json = merge_output_tags_into_derivation_json(
-                    extract_output_derivation_json(row),
-                    row_tags,
-                );
-
                 tx.execute(
                     "INSERT INTO utxos (
                         outpoint, txid, vout, satoshis, basket, state, is_change,
                         derivation_json, script_blob_hash, spent_by_txid, created_at_ms, updated_at_ms
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                      ON CONFLICT(outpoint) DO UPDATE SET
-                        state = CASE WHEN utxos.state = 'spent' THEN 'spent' ELSE excluded.state END,
+                        state = CASE
+                            WHEN utxos.state = 'spent' AND (
+                                utxos.spent_by_txid IS NULL
+                                OR NOT EXISTS (
+                                    SELECT 1 FROM transactions t
+                                    WHERE t.txid = utxos.spent_by_txid
+                                      AND t.status IN ('abandoned', 'proven_rejected', 'draft')
+                                )
+                            ) THEN 'spent'
+                            WHEN utxos.state IN ('reserved', 'quarantined') AND excluded.state != 'spent' THEN utxos.state
+                            ELSE excluded.state
+                        END,
                         derivation_json = CASE
                             WHEN utxos.derivation_json IS NULL OR TRIM(utxos.derivation_json) = '' THEN excluded.derivation_json
                             ELSE utxos.derivation_json
                         END,
-                        spent_by_txid = COALESCE(utxos.spent_by_txid, excluded.spent_by_txid),
+                        spent_by_txid = CASE
+                            WHEN utxos.spent_by_txid IS NOT NULL AND EXISTS (
+                                SELECT 1 FROM transactions t
+                                WHERE t.txid = utxos.spent_by_txid
+                                  AND t.status IN ('abandoned', 'proven_rejected', 'draft')
+                            ) THEN excluded.spent_by_txid
+                            ELSE COALESCE(utxos.spent_by_txid, excluded.spent_by_txid)
+                        END,
                         updated_at_ms = excluded.updated_at_ms",
                     params![
                         outpoint,
@@ -548,7 +719,7 @@ pub fn import_brc38_json(
                         if is_change { 1 } else { 0 },
                         derivation_json,
                         script_hash,
-                        spent_by_txid,
+                        valid_spent_by,
                         output_id,
                         now_ms,
                     ],
@@ -813,6 +984,123 @@ mod tests {
         assert!(tags.contains(&"bnt"));
         assert!(tags.contains(&format!("bntnft:{asset_id}").as_str()));
         assert!(tags.contains(&"name:Dragon Sword"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn authenticated_import_rejects_wrong_identity_and_unverified_spv_and_ownership() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hc-brc38-auth-{nanos}.sqlite3"));
+        let store = AccountStore::open(&path, 2).unwrap();
+
+        let owner_ik = format!("02{}", "11".repeat(32));
+        let attacker_ik = format!("03{}", "22".repeat(32));
+        let txid = "ee".repeat(32);
+        let script_b64 = BASE64.encode(b"fake-script");
+
+        // 1. Document belonging to a different identity must fail closed before mutating SQLite.
+        let wrong_id_doc = serde_json::json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "identityKey": attacker_ik,
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [
+                    { "transactionId": 1, "txid": txid, "status": "completed", "isOutgoing": false, "satoshis": 50000, "description": "Spoofed" }
+                ],
+                "outputs": [
+                    { "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 50000, "basketId": 1, "spendable": true, "change": true, "lockingScript": script_b64 }
+                ]
+            }
+        });
+        let policy = Brc38ImportPolicy {
+            expected_identity_key: Some(&owner_ik),
+            require_identity_match: true,
+            require_spv_for_mined: true,
+            verify_proven_tx: None,
+            verify_output_ownership: None,
+        };
+        let err = import_brc38_json_authenticated(&store, &wrong_id_doc.to_string(), 1_000, &policy)
+            .unwrap_err();
+        assert!(err.to_string().contains("identity"));
+        assert_eq!(store.balance_summary().unwrap().spendable_sats, 0);
+
+        // 2. Document missing identityKey must be rejected when require_identity_match = true.
+        let missing_id_doc = serde_json::json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "tables": { "transactions": [], "outputs": [] }
+        });
+        assert!(import_brc38_json_authenticated(&store, &missing_id_doc.to_string(), 1_000, &policy).is_err());
+
+        // 3. Matching identity but unproven (no merklePath) + foreign output ownership:
+        //    tx must be downgraded from completed/mined to signed, and foreign output skipped.
+        let matching_unverified = serde_json::json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "identityKey": owner_ik,
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [
+                    { "transactionId": 1, "txid": txid, "status": "completed", "isOutgoing": false, "satoshis": 50000, "description": "Unproven" }
+                ],
+                "outputs": [
+                    { "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 50000, "basketId": 1, "spendable": true, "change": true, "lockingScript": script_b64 }
+                ]
+            }
+        });
+        let reject_foreign = |_txid: &str, _vout: u32, _sats: i64, _script: Option<&[u8]>, _deriv: Option<&str>| false;
+        let strict_policy = Brc38ImportPolicy {
+            expected_identity_key: Some(&owner_ik),
+            require_identity_match: true,
+            require_spv_for_mined: true,
+            verify_proven_tx: None,
+            verify_output_ownership: Some(&reject_foreign),
+        };
+        let stats = import_brc38_json_authenticated(&store, &matching_unverified.to_string(), 2_000, &strict_policy).unwrap();
+        assert_eq!(stats.skipped_unverified_outputs, 1);
+        assert_eq!(stats.utxos, 0);
+        assert_eq!(store.balance_summary().unwrap().spendable_sats, 0);
+        let page = store.read_activity_page(None, 10).unwrap();
+        assert_eq!(page.rows[0].status, "signed");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn failed_or_dangling_spent_by_does_not_cause_sticky_lockout() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hc-brc38-spentby-{nanos}.sqlite3"));
+        let store = AccountStore::open(&path, 2).unwrap();
+
+        let tx_fund = "aa".repeat(32);
+        let tx_failed = "bb".repeat(32);
+        // Output with spentBy referencing a failed tx AND another with dangling spentBy=999
+        // must remain spendable rather than permanently locked out (`HC-S07-02`).
+        let doc = serde_json::json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [
+                    { "transactionId": 1, "txid": tx_fund, "status": "completed", "isOutgoing": false, "satoshis": 30000, "description": "Fund" },
+                    { "transactionId": 2, "txid": tx_failed, "status": "failed", "isOutgoing": true, "satoshis": -10000, "description": "Failed spend" }
+                ],
+                "outputs": [
+                    { "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 15000, "basketId": 1, "spendable": true, "change": true, "spentBy": 2 },
+                    { "outputId": 2, "transactionId": 1, "vout": 1, "satoshis": 15000, "basketId": 1, "spendable": true, "change": true, "spentBy": 999 }
+                ]
+            }
+        });
+        import_brc38_json(&store, &doc.to_string(), 1_000).unwrap();
+        assert_eq!(store.balance_summary().unwrap().spendable_sats, 30_000);
 
         let _ = std::fs::remove_file(&path);
     }

@@ -496,6 +496,17 @@ pub fn handle_scan_login_request_at(
         let secret = live.payload.secret.clone();
         let login_key = live.payload.login_key.clone();
 
+        if step != "refuse" && services.has_existing_vault() {
+            live.done = true;
+            released_lease = live.peer_lease.take();
+            services.scan_login.phase_tx.send_replace(ScanLoginPhase::Error {
+                message: "A wallet already exists on this device. Wipe the existing wallet in Settings before signing in with another wallet.".into(),
+            });
+            drop(guard);
+            drop(released_lease);
+            return reply(409, json!({ "error": "vault-exists" }));
+        }
+
         if step == "hello" {
             let expected = scan_login_proof(&secret, "hello", &approver_key);
             if !expected
@@ -1221,6 +1232,40 @@ mod tests {
         assert!(!svc.brc100.is_device_peer_online());
         assert!(std::net::TcpStream::connect(("127.0.0.1", port3)).is_err());
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scan_login_blocks_overwriting_existing_vault() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-scan-login-no-overwrite-{nanos}"));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (orig, _) = svc
+            .create_vault("alice", "Strong-existing-pass-1!", "main")
+            .expect("create existing vault");
+        let (_id, payload, _) = svc
+            .scan_login
+            .start_session(vec!["http://127.0.0.1:3340".into()], "Linux PC".into());
+        let approver = SecretKeyBytes::random();
+        let approver_ik = approver.public_key_hex().unwrap().to_ascii_lowercase();
+        let hello_proof = scan_login_proof(&payload.secret, "hello", &approver_ik).unwrap();
+        let resp = handle_scan_login_request(
+            &svc,
+            "POST",
+            "/handcash-device/v1/scan-login/hello",
+            &json!({ "approverKey": approver_ik, "label": "Phone", "proof": hello_proof })
+                .to_string(),
+        );
+        assert_eq!(resp.status, 409, "existing vault must reject scan-login hello: {}", resp.body);
+        assert!(resp.body.contains("vault-exists"));
+        assert_eq!(
+            svc.load_vault_record().unwrap().identity_key,
+            orig.identity_key,
+            "existing vault must remain untouched"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

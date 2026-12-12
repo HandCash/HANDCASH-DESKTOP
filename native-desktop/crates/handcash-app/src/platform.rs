@@ -3,7 +3,35 @@
 //! (Linux, macOS, Windows, Android, iOS).
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+/// Short TTL after which copied custody secrets (recovery phrases, root keys, BRC-140 slices)
+/// are automatically cleared from the OS clipboard if unchanged (HC-S47-02).
+pub const SECRET_CLIPBOARD_TTL: Duration = Duration::from_secs(60);
+
+static SECRET_CLIPBOARD_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+static TEST_CLIPBOARD: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn set_test_clipboard(value: Option<String>) {
+    *TEST_CLIPBOARD
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = value;
+}
+
+#[cfg(test)]
+pub(crate) fn get_test_clipboard() -> Option<String> {
+    TEST_CLIPBOARD
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
 
 pub use handcash_platform::{
     app_device_label, local_device_label, short_device_label, IS_DESKTOP, IS_MOBILE, PLATFORM,
@@ -80,6 +108,17 @@ fn raise_linux_compositor_window() {
 
 /// Copy UTF-8 text to the OS clipboard.
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        let mut slot = TEST_CLIPBOARD
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            *slot = Some(text.to_string());
+            return Ok(());
+        }
+    }
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
         let mut cb =
@@ -94,8 +133,49 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     }
 }
 
+/// Copy a custody secret (recovery phrase, root key, BRC-140 slice, etc.) to the OS clipboard
+/// and automatically wipe the clipboard after [`SECRET_CLIPBOARD_TTL`] if it still holds the
+/// copied secret (checked by SHA-256 digest so the secret itself is never retained in memory)
+/// (HC-S47-02).
+pub fn copy_secret_to_clipboard(text: &str) -> Result<(), String> {
+    copy_secret_to_clipboard_with_ttl(text, SECRET_CLIPBOARD_TTL)
+}
+
+/// Variant of [`copy_secret_to_clipboard`] with an explicit auto-clear TTL.
+pub fn copy_secret_to_clipboard_with_ttl(text: &str, ttl: Duration) -> Result<(), String> {
+    copy_to_clipboard(text)?;
+    let expected_digest = handcash_primitives::encoding::sha256(text.as_bytes());
+    let gen = SECRET_CLIPBOARD_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = std::thread::Builder::new()
+        .name("hc-clip-clear".into())
+        .spawn(move || {
+            std::thread::sleep(ttl);
+            // Only clear if no newer secret copy superseded us AND the current clipboard
+            // still matches the copied secret's SHA-256 digest (never clobber unrelated text).
+            if SECRET_CLIPBOARD_GEN.load(Ordering::Acquire) != gen {
+                return;
+            }
+            if let Ok(current) = read_clipboard_text() {
+                if handcash_primitives::encoding::sha256(current.as_bytes()) == expected_digest {
+                    let _ = copy_to_clipboard("");
+                }
+            }
+        });
+    Ok(())
+}
+
 /// Read UTF-8 text from the OS clipboard.
 pub fn read_clipboard_text() -> Result<String, String> {
+    #[cfg(test)]
+    {
+        let slot = TEST_CLIPBOARD
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref val) = *slot {
+            return Ok(val.clone());
+        }
+    }
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
         let mut cb = arboard::Clipboard::new().map_err(|e| format!("Clipboard error: {e}"))?;
@@ -109,7 +189,19 @@ pub fn read_clipboard_text() -> Result<String, String> {
 }
 
 /// Open an external URL in the OS default browser.
+/// Refuses `mailto:` URLs carrying BRC-140 Shamir share material (HC-S38-03).
 pub fn open_external_url(url: &str) -> Result<(), String> {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.starts_with("mailto:")
+        && (lower.contains("brc140")
+            || lower.contains("hc-share")
+            || lower.contains("key%20slice")
+            || lower.contains("key slice"))
+    {
+        return Err(
+            "Refused to pass BRC-140 key slice material through a mailto: URL.".into(),
+        );
+    }
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
         open::that(url).map_err(|e| format!("Could not open browser: {e}"))
@@ -200,5 +292,40 @@ mod tests {
         assert!(!local_device_label().is_empty());
         assert!(!short_device_label().is_empty());
         assert!(app_device_label().starts_with("HandCash ("));
+    }
+
+    #[test]
+    fn copy_secret_auto_clears_after_ttl_and_preserves_newer_user_copy() {
+        set_test_clipboard(Some(String::new()));
+        copy_secret_to_clipboard_with_ttl("abandon ability able", Duration::from_millis(40))
+            .expect("copy secret");
+        assert_eq!(get_test_clipboard().as_deref(), Some("abandon ability able"));
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            get_test_clipboard().as_deref(),
+            Some(""),
+            "secret must auto-clear after TTL"
+        );
+
+        // If user copies something else before TTL fires, do not clobber it.
+        copy_secret_to_clipboard_with_ttl("secret-slice-1", Duration::from_millis(60))
+            .expect("copy secret 2");
+        copy_to_clipboard("ordinary-public-text").expect("overwrite clipboard");
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            get_test_clipboard().as_deref(),
+            Some("ordinary-public-text"),
+            "auto-clear must not erase unrelated user clipboard content"
+        );
+        set_test_clipboard(None);
+    }
+
+    #[test]
+    fn open_external_url_refuses_mailto_with_brc140_share() {
+        let err = open_external_url(
+            "mailto:?subject=HandCash%20key%20slice%201&body=brc140:v1:share",
+        )
+        .unwrap_err();
+        assert!(err.contains("mailto"));
     }
 }

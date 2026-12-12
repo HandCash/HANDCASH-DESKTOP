@@ -52,7 +52,13 @@ pub fn wipe_refusal_message(refusal: &WipeHistoryRefusal) -> String {
 
 pub fn assert_wipe_gate_fresh(gate: Option<&WipeHistoryGate>, now: u64) -> Result<(), &'static str> {
     match gate {
-        Some(g) if now.saturating_sub(g.checked_at) <= WIPE_GATE_TTL_MS => Ok(()),
+        Some(g)
+            if g.checked_at > 0
+                && g.checked_at <= now.saturating_add(60_000)
+                && now.saturating_sub(g.checked_at) <= WIPE_GATE_TTL_MS =>
+        {
+            Ok(())
+        }
         _ => Err("History backup must sync before this device is wiped"),
     }
 }
@@ -71,6 +77,7 @@ pub enum WipeState {
 pub struct WipeContext {
     pub password: String,
     pub unlocked: bool,
+    pub recovery_acknowledged: bool,
     pub confirm_text: String,
     pub error: Option<String>,
     pub gate: Option<WipeHistoryGate>,
@@ -81,6 +88,7 @@ pub struct WipeContext {
 pub enum WipeEvent {
     ChangePassword { password: String },
     Verified { password: Option<String> },
+    AcknowledgeRecovery { acknowledged: bool },
     ChangeConfirm { confirm_text: String },
     Submit,
     Synced { gate: WipeHistoryGate },
@@ -159,19 +167,31 @@ impl HandCashChart for WipeMachine {
                 ctx.error = None;
                 WipeState::Idle
             }
+            (
+                WipeState::Idle | WipeState::Failure,
+                WipeEvent::AcknowledgeRecovery { acknowledged },
+            ) => {
+                ctx.recovery_acknowledged = acknowledged;
+                ctx.error = None;
+                WipeState::Idle
+            }
             (WipeState::Idle | WipeState::Failure, WipeEvent::ChangeConfirm { confirm_text }) => {
                 ctx.confirm_text = confirm_text;
                 ctx.error = None;
                 WipeState::Idle
             }
             (WipeState::Idle, WipeEvent::Submit)
-                if ctx.unlocked && ctx.confirm_text.trim().eq_ignore_ascii_case("DELETE") =>
+                if ctx.unlocked
+                    && ctx.recovery_acknowledged
+                    && ctx.confirm_text.trim().eq_ignore_ascii_case("DELETE") =>
             {
                 ctx.gate = None;
                 ctx.error = None;
                 WipeState::Syncing
             }
-            (WipeState::Syncing, WipeEvent::Synced { gate }) => {
+            (WipeState::Syncing, WipeEvent::Synced { gate })
+                if gate.checked_at > 0 && gate.kind != WipeHistoryGateKind::Overridden =>
+            {
                 ctx.gate = Some(gate);
                 WipeState::Wiping
             }
@@ -181,7 +201,7 @@ impl HandCashChart for WipeMachine {
                 WipeState::Blocked
             }
             (WipeState::Blocked, WipeEvent::Override { gate })
-                if gate.kind == WipeHistoryGateKind::Overridden =>
+                if gate.kind == WipeHistoryGateKind::Overridden && gate.checked_at > 0 =>
             {
                 ctx.gate = Some(gate);
                 ctx.error = None;
@@ -218,6 +238,7 @@ mod tests {
     fn blocked() -> EffectActor<WipeMachine> {
         let mut actor = EffectActor::<WipeMachine>::default();
         actor.send(WipeEvent::Verified { password: None });
+        actor.send(WipeEvent::AcknowledgeRecovery { acknowledged: true });
         actor.send(WipeEvent::ChangeConfirm {
             confirm_text: "delete".into(),
         });
@@ -229,6 +250,93 @@ mod tests {
             },
         });
         actor
+    }
+
+    #[test]
+    fn submit_requires_recovery_acknowledgement() {
+        let mut actor = EffectActor::<WipeMachine>::default();
+        actor.send(WipeEvent::Verified { password: None });
+        actor.send(WipeEvent::ChangeConfirm {
+            confirm_text: "DELETE".into(),
+        });
+        actor.send(WipeEvent::Submit);
+        assert_eq!(actor.state_attr(), "idle");
+
+        actor.send(WipeEvent::AcknowledgeRecovery { acknowledged: true });
+        actor.send(WipeEvent::Submit);
+        assert_eq!(actor.state_attr(), "syncing");
+    }
+
+    #[test]
+    fn synced_and_override_reject_zero_timestamp_gates() {
+        let mut actor = EffectActor::<WipeMachine>::default();
+        actor.send(WipeEvent::Verified { password: None });
+        actor.send(WipeEvent::AcknowledgeRecovery { acknowledged: true });
+        actor.send(WipeEvent::ChangeConfirm {
+            confirm_text: "DELETE".into(),
+        });
+        actor.send(WipeEvent::Submit);
+        actor.send(WipeEvent::Synced {
+            gate: WipeHistoryGate {
+                kind: WipeHistoryGateKind::Synced,
+                checked_at: 0,
+            },
+        });
+        assert_eq!(actor.state_attr(), "syncing");
+        actor.send(WipeEvent::Synced {
+            gate: WipeHistoryGate {
+                kind: WipeHistoryGateKind::Synced,
+                checked_at: 1_700_000_000_000,
+            },
+        });
+        assert_eq!(actor.state_attr(), "wiping");
+
+        let mut b = blocked();
+        b.send(WipeEvent::Override {
+            gate: WipeHistoryGate {
+                kind: WipeHistoryGateKind::Overridden,
+                checked_at: 0,
+            },
+        });
+        assert_eq!(b.state_attr(), "blocked");
+    }
+
+    #[test]
+    fn assert_wipe_gate_fresh_rejects_zero_stale_and_future_timestamps() {
+        let now = 1_700_000_200_000u64;
+        assert!(assert_wipe_gate_fresh(None, now).is_err());
+        assert!(assert_wipe_gate_fresh(
+            Some(&WipeHistoryGate {
+                kind: WipeHistoryGateKind::Synced,
+                checked_at: 0,
+            }),
+            now
+        )
+        .is_err());
+        assert!(assert_wipe_gate_fresh(
+            Some(&WipeHistoryGate {
+                kind: WipeHistoryGateKind::Synced,
+                checked_at: now - WIPE_GATE_TTL_MS - 1,
+            }),
+            now
+        )
+        .is_err());
+        assert!(assert_wipe_gate_fresh(
+            Some(&WipeHistoryGate {
+                kind: WipeHistoryGateKind::Synced,
+                checked_at: now + 120_000,
+            }),
+            now
+        )
+        .is_err());
+        assert!(assert_wipe_gate_fresh(
+            Some(&WipeHistoryGate {
+                kind: WipeHistoryGateKind::Synced,
+                checked_at: now - 5_000,
+            }),
+            now
+        )
+        .is_ok());
     }
 
     #[test]

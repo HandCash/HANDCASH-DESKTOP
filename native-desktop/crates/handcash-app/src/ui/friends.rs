@@ -198,6 +198,32 @@ pub fn FriendsPanel(
     }
 }
 
+/// True when `key` is a valid 66-hex compressed secp256k1 identity public key.
+pub fn is_verified_friend_identity_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    k.len() == 66
+        && (k.starts_with("02") || k.starts_with("03"))
+        && k.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Add a friend after verifying any `$handle` contact against a cryptographically signed
+/// BRC-169 handle certificate (`HC-S43-01`, `HC-S31-05`).
+pub fn add_verified_friend(
+    services: &AppServices,
+    recipient: &str,
+    custom_label: Option<&str>,
+) -> Result<FriendRecord, String> {
+    let trimmed = recipient.trim();
+    if trimmed.starts_with('$') || trimmed.starts_with('@') {
+        if services.is_network_disabled() {
+            return Err("Enable network access to verify this $handle's BRC-169 identity certificate.".into());
+        }
+        let verified = crate::brc100_native::resolve_and_verify_cloud_handle(services, trimmed)?;
+        return services.add_friend(&verified.identity_key, Some(&verified.display));
+    }
+    services.add_friend(trimmed, custom_label)
+}
+
 /// 1:1 port of `src/components/AddFriendPanel.tsx` with CTAs baked into the WalletNav action bar.
 #[component]
 pub fn AddFriendPanel(
@@ -255,7 +281,7 @@ pub fn AddFriendPanel(
                     err_text.set(None);
                     let rec_val = recipient.read().clone();
                     let lbl_val = label.read().clone();
-                    match svc_add.add_friend(&rec_val, Some(&lbl_val)) {
+                    match add_verified_friend(&svc_add, &rec_val, Some(&lbl_val)) {
                         Ok(added) => {
                             toast.set(Some(ToastNotice {
                                 title: "Friend added".into(),
@@ -291,7 +317,7 @@ pub fn AddFriendPanel(
         err_text.set(None);
         let rec_val = recipient.read().clone();
         let lbl_val = label.read().clone();
-        match svc_form.add_friend(&rec_val, Some(lbl_val.as_str())) {
+        match add_verified_friend(&svc_form, &rec_val, Some(lbl_val.as_str())) {
             Ok(added) => {
                 toast.set(Some(ToastNotice {
                     title: "Friend added".into(),
@@ -511,6 +537,11 @@ pub fn FriendDetailsPanel(
                     h3 { id: "friend-overview-name", "{friend.label}" }
                     if handle_fixed {
                         p { class: "history-when", "Handle contact" }
+                    }
+                    if !is_verified_friend_identity_key(&friend.identity_key) {
+                        p { class: "error", role: "alert",
+                            "Unverified contact key — remove and re-add using a verified $handle or 66-hex wallet key."
+                        }
                     }
                 }
             }

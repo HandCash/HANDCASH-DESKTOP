@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 /// Canonical BRC-CLOUD origin (`PUBLIC_BRC_CLOUD_ORIGIN` in `walletConfig.ts`).
-pub const PUBLIC_BRC_CLOUD_ORIGIN: &str = "https://brc-cloud.bcryderman.workers.dev";
+pub const PUBLIC_BRC_CLOUD_ORIGIN: &str = "https://brc-cloud.handcash.io";
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(5_000);
 
@@ -441,5 +441,12 @@ mod tests {
             handcash_chain_probe_from(0, false, 3, None),
             (ProbeStatus::Down, "Down".into())
         );
+    }
+
+    #[test]
+    fn brc_cloud_origin_uses_pinned_handcash_domain() {
+        assert_eq!(PUBLIC_BRC_CLOUD_ORIGIN, "https://brc-cloud.handcash.io");
+        assert!(!PUBLIC_BRC_CLOUD_ORIGIN.contains("workers.dev"));
+        assert!(!PUBLIC_BRC_CLOUD_ORIGIN.contains("bcryderman"));
     }
 }

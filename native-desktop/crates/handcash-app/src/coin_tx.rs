@@ -1224,6 +1224,47 @@ pub struct CoinUtxo {
 
 /// Build and sign a standard multi-coin transaction spending the wallet's own derived UTXOs
 /// (P2WPKH for LTC/BTC, BIP-143 FORKID P2PKH for BCH, legacy P2PKH for DOGE).
+/// Verify an explorer-reported UTXO against its raw serialized parent transaction (`HC-S26-01`).
+/// Confirms local txid match, output index bounds, exact satoshi/koinu value, and locking script.
+pub fn verify_utxo_against_raw_prev_tx(
+    utxo: &CoinUtxo,
+    expected_script: &[u8],
+    raw_prev_tx_hex: &str,
+) -> Result<CoinUtxo, String> {
+    let prev_tx = CoinTx::from_hex(raw_prev_tx_hex)
+        .map_err(|e| format!("DOGE_PREV_TX_INVALID: {e}"))?;
+    let actual_txid = prev_tx.txid()?;
+    if !actual_txid.eq_ignore_ascii_case(utxo.txid.trim()) {
+        return Err(format!(
+            "DOGE_PREV_TX_MISMATCH: expected parent txid {}, got {}",
+            utxo.txid, actual_txid
+        ));
+    }
+    let out = prev_tx
+        .outputs
+        .get(utxo.vout as usize)
+        .ok_or_else(|| format!("DOGE_PREV_TX_VOUT_OOB: {}:{} out of range", actual_txid, utxo.vout))?;
+    if out.value != utxo.value {
+        return Err(format!(
+            "DOGE_PREV_TX_VALUE_MISMATCH: explorer reported {} but raw prev tx has {}",
+            utxo.value, out.value
+        ));
+    }
+    if out.script_pub_key != expected_script {
+        return Err(format!(
+            "DOGE_PREV_TX_SCRIPT_MISMATCH: {}:{} locking script does not belong to wallet",
+            actual_txid, utxo.vout
+        ));
+    }
+    Ok(CoinUtxo {
+        txid: actual_txid,
+        vout: utxo.vout,
+        value: out.value,
+        confirmed: utxo.confirmed,
+        block_height: utxo.block_height,
+    })
+}
+
 pub fn build_and_sign_coin_tx(
     coin: MarketCoin,
     root: &SecretKeyBytes,
@@ -1779,7 +1820,36 @@ impl CoinChainClient {
         Err(last_err)
     }
 
+    /// Verify UTXO amounts and locking scripts against fetched raw parent transactions.
+    /// Mandatory for DOGE legacy SIGHASH_ALL where the sighash does not commit to input value (`HC-S26-01`).
+    pub async fn verify_utxos_from_prev_txs(
+        &self,
+        coin: MarketCoin,
+        expected_script: &[u8],
+        utxos: &[CoinUtxo],
+    ) -> Result<Vec<CoinUtxo>, String> {
+        if coin != MarketCoin::Doge {
+            return Ok(utxos.to_vec());
+        }
+        let mut verified = Vec::with_capacity(utxos.len());
+        for u in utxos {
+            let raw_hex = self
+                .tx_hex(coin, &u.txid)
+                .await?
+                .ok_or_else(|| {
+                    format!(
+                        "DOGE_PREV_TX_MISSING: refused to sign legacy sighash input {}:{} without raw parent transaction.",
+                        u.txid, u.vout
+                    )
+                })?;
+            verified.push(verify_utxo_against_raw_prev_tx(u, expected_script, &raw_hex)?);
+        }
+        Ok(verified)
+    }
+
     pub async fn broadcast(&self, coin: MarketCoin, raw_hex: &str) -> Result<String, String> {
+        // Always compute canonical txid locally from raw transaction bytes (`HC-S26-02`).
+        let local_txid = CoinTx::from_hex(raw_hex)?.txid()?;
         let mut last_err = format!("no explorer configured for {}", coin.code());
         for base in self.esplora_bases(coin) {
             let url = format!("{base}/tx");
@@ -1792,11 +1862,11 @@ impl CoinChainClient {
                 .await
             {
                 Ok(res) if res.status().is_success() => {
-                    let txid = res.text().await.map_err(|e| e.to_string())?.trim().to_ascii_lowercase();
-                    if txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return Ok(txid);
+                    let remote = res.text().await.map_err(|e| e.to_string())?.trim().to_ascii_lowercase();
+                    if remote.len() == 64 && remote.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Ok(local_txid);
                     }
-                    last_err = format!("explorer returned invalid broadcast txid: {txid}");
+                    last_err = format!("explorer returned invalid broadcast txid: {remote}");
                 }
                 Ok(res) => {
                     let code = res.status().as_u16();
@@ -1807,10 +1877,10 @@ impl CoinChainClient {
             }
         }
         if let Ok(v) = self.electrum_failover(coin, "blockchain.transaction.broadcast", serde_json::json!([raw_hex])).await {
-            if let Some(txid) = v.as_str() {
-                let txid = txid.trim().to_ascii_lowercase();
-                if txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Ok(txid);
+            if let Some(remote) = v.as_str() {
+                let remote = remote.trim().to_ascii_lowercase();
+                if remote.len() == 64 && remote.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Ok(local_txid);
                 }
             }
         }
@@ -2330,5 +2400,139 @@ mod tests {
             assert!(utxos[0].confirmed);
         });
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn doge_prev_tx_verification_rejects_mismatched_amount_or_txid_and_local_txid_is_canonical() {
+        let root = SecretKeyBytes::from_hex(&"44".repeat(32)).unwrap();
+        let doge_addr = derive_native_coin_address(&root, MarketCoin::Doge, false).unwrap();
+        let doge_spk = address_to_coin_locking_script(MarketCoin::Doge, &doge_addr).unwrap();
+
+        let prev_tx = CoinTx {
+            version: 1,
+            inputs: vec![CoinTxInput {
+                txid: "00".repeat(32),
+                vout: 0,
+                script_sig: vec![0x51],
+                sequence: 0xffff_ffff,
+                witness: Vec::new(),
+            }],
+            outputs: vec![CoinTxOutput {
+                value: 10_000_000_000,
+                script_pub_key: doge_spk.clone(),
+            }],
+            locktime: 0,
+        };
+        let (raw_hex, actual_txid) = prev_tx.serialize_for_chain(MarketCoin::Doge).unwrap();
+
+        // Exact match succeeds (`HC-S26-01`).
+        let ok_utxo = CoinUtxo {
+            txid: actual_txid.clone(),
+            vout: 0,
+            value: 10_000_000_000,
+            confirmed: true,
+            block_height: Some(100),
+        };
+        let verified = verify_utxo_against_raw_prev_tx(&ok_utxo, &doge_spk, &raw_hex).unwrap();
+        assert_eq!(verified.txid, actual_txid);
+        assert_eq!(verified.value, 10_000_000_000);
+
+        // Explorer lying about DOGE UTXO amount (fee-drain attack) MUST fail (`HC-S26-01`).
+        let lying_amount = CoinUtxo { value: 100_000_000, ..ok_utxo.clone() };
+        let err_amt = verify_utxo_against_raw_prev_tx(&lying_amount, &doge_spk, &raw_hex).unwrap_err();
+        assert!(err_amt.contains("DOGE_PREV_TX_VALUE_MISMATCH"));
+
+        // Explorer returning mismatched parent txid MUST fail (`HC-S26-01`).
+        let wrong_txid = CoinUtxo { txid: "ff".repeat(32), ..ok_utxo.clone() };
+        let err_tx = verify_utxo_against_raw_prev_tx(&wrong_txid, &doge_spk, &raw_hex).unwrap_err();
+        assert!(err_tx.contains("DOGE_PREV_TX_MISMATCH"));
+
+        // Explorer returning mismatched script MUST fail.
+        let err_sc = verify_utxo_against_raw_prev_tx(&ok_utxo, &[0x51], &raw_hex).unwrap_err();
+        assert!(err_sc.contains("DOGE_PREV_TX_SCRIPT_MISMATCH"));
+
+        // Broadcast MUST return locally computed txid even if explorer responds with a spoofed txid (`HC-S26-02`).
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let spoofed = "de".repeat(32);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                spoofed.len(),
+                spoofed
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+        let client = CoinChainClient::with_base_url(format!("http://{addr}")).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let returned = rt.block_on(client.broadcast(MarketCoin::Doge, &raw_hex)).unwrap();
+        assert_eq!(returned, actual_txid);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn v1_bsv_refund_cosign_roundtrip_and_tamper_rejection() {
+        let secret = [0x33u8; 32];
+        let hash = sha256(&secret);
+        let claim_key = SecretKeyBytes::from_hex(&"11".repeat(32)).unwrap();
+        let refund_key = SecretKeyBytes::from_hex(&"22".repeat(32)).unwrap();
+        let claim_pub = claim_key.public_key_compressed().unwrap();
+        let refund_pub = refund_key.public_key_compressed().unwrap();
+        let locktime = 1_750_000_500u32;
+        let terms = HtlcTerms {
+            hash,
+            claim_pub,
+            refund_pub,
+            locktime,
+            cosign_pub: Some(claim_pub),
+        };
+        let script = htlc_script(MarketCoin::Bsv, &terms).unwrap();
+        let coin = HtlcCoin {
+            txid: "ab".repeat(32),
+            vout: 0,
+            amount: 50_000,
+            script: script.clone(),
+        };
+        let to_script = p2pkh_script(&hash160(&refund_pub));
+        let val = bsv_refund_value(coin.amount);
+        assert!(val > 0 && val < coin.amount);
+
+        let cosig_hex = cosign_bsv_refund(&coin, &to_script, val, locktime, &claim_key).unwrap();
+        assert!(bsv_cosign_valid(&coin, &to_script, val, locktime, &claim_pub, &cosig_hex));
+        // Tampering value, locktime, script, or txid must invalidate cosig (`HC-S23-04`).
+        assert!(!bsv_cosign_valid(&coin, &to_script, val - 1, locktime, &claim_pub, &cosig_hex));
+        assert!(!bsv_cosign_valid(&coin, &to_script, val, locktime + 1, &claim_pub, &cosig_hex));
+        assert!(!bsv_cosign_valid(&coin, &[0x51], val, locktime, &claim_pub, &cosig_hex));
+        let other_coin = HtlcCoin { txid: "cd".repeat(32), ..coin.clone() };
+        assert!(!bsv_cosign_valid(&other_coin, &to_script, val, locktime, &claim_pub, &cosig_hex));
+
+        // Build full signed v1 BSV refund tx and verify both signatures & scriptSig order [cosig, sig, OP_0].
+        let cosig = decode_hex(&cosig_hex).unwrap();
+        let signed = sign_htlc_spend(
+            MarketCoin::Bsv,
+            &[coin.clone()],
+            &to_script,
+            &refund_key,
+            &HtlcSpendPath::Refund {
+                locktime,
+                cosigs: Some(vec![cosig.clone()]),
+            },
+            Some(val),
+            BSV_FEE_PER_BYTE,
+        )
+        .unwrap();
+        assert_eq!(signed.tx.locktime, locktime);
+        assert_eq!(signed.tx.outputs[0].value, val);
+        let pushes = script_pushes(&signed.tx.inputs[0].script_sig);
+        assert_eq!(pushes.len(), 2);
+        assert_eq!(pushes[0], cosig.as_slice());
+        assert_eq!(signed.tx.inputs[0].script_sig.last().copied(), Some(0x00)); // OP_0 selects OP_ELSE refund branch
+        assert!(htlc_signature_valid(MarketCoin::Bsv, &signed.tx, 0, &script, coin.amount, &claim_pub, pushes[0]));
+        assert!(htlc_signature_valid(MarketCoin::Bsv, &signed.tx, 0, &script, coin.amount, &refund_pub, pushes[1]));
     }
 }

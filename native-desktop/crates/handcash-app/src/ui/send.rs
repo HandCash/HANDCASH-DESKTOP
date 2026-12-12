@@ -131,13 +131,24 @@ pub fn SendPanel(
         (start_coin, SendUnit::Fiat, 0u64, 0u64, dock_trigger.peek().seq)
     });
     let initial_rec = initial_recipient.unwrap_or_default();
+    let initial_chain = services
+        .current_session_summary()
+        .map(|s| s.chain)
+        .unwrap_or_else(|| "main".to_string());
     use_hook(|| {
         if !initial_rec.is_empty() {
             send_chart.send(SendEvent::Edit(SendEdit {
                 to: Some(initial_rec.clone()),
                 ..Default::default()
             }));
-            if classify_recipient(&initial_rec).is_some() {
+            let initial_ok = match classify_recipient(&initial_rec) {
+                Some(RecipientKind::P2pkhAddress(addr)) => {
+                    crate::state::validate_bsv_p2pkh_for_chain(&addr, &initial_chain).is_ok()
+                }
+                Some(_) => true,
+                None => false,
+            };
+            if initial_ok {
                 send_chart.send(SendEvent::Next);
             }
         }
@@ -155,8 +166,17 @@ pub fn SendPanel(
     let state_attr = send_chart.state_attr();
     let raw_recipient = current_ctx.to.clone();
 
+    let active_chain = services
+        .current_session_summary()
+        .map(|s| s.chain)
+        .unwrap_or_else(|| "main".to_string());
     let parsed_bsv_recipient = if is_bsv {
         classify_recipient(&raw_recipient)
+    } else {
+        None
+    };
+    let bsv_network_error = if let Some(RecipientKind::P2pkhAddress(ref addr)) = parsed_bsv_recipient {
+        crate::state::validate_bsv_p2pkh_for_chain(addr, &active_chain).err()
     } else {
         None
     };
@@ -166,14 +186,16 @@ pub fn SendPanel(
         Err(String::new())
     };
     let recipient_valid = if is_bsv {
-        parsed_bsv_recipient.is_some()
+        parsed_bsv_recipient.is_some() && bsv_network_error.is_none()
     } else {
         validated_other_addr.is_ok()
     };
     let recipient_non_empty = !raw_recipient.trim().is_empty();
     let recipient_invalid = recipient_non_empty && !recipient_valid;
     let recipient_error_msg = if is_bsv {
-        "Not a valid BSV address, peerpay: URI, $handle, or wallet key.".to_string()
+        bsv_network_error.unwrap_or_else(|| {
+            "Not a valid BSV address, peerpay: URI, $handle, or wallet key.".to_string()
+        })
     } else {
         validated_other_addr
             .as_ref()
@@ -183,8 +205,16 @@ pub fn SendPanel(
     };
 
     let raw_amount = current_ctx.amount.clone();
-    let fiat_rate_available = fx_rates.coin_fiat_rate(coin, fiat_code).is_some();
-    let parsed_units = parse_amount_to_units(&raw_amount, coin, current_unit, fiat_code, &fx_rates);
+    let fx_fresh_for_send = fx_rates.is_fresh_for_send(crate::state::now_ms());
+    let fiat_rate_available = fx_fresh_for_send && fx_rates.coin_fiat_rate(coin, fiat_code).is_some();
+    let _fiat_rate_stale = current_unit == SendUnit::Fiat
+        && fx_rates.coin_fiat_rate(coin, fiat_code).is_some()
+        && !fx_fresh_for_send;
+    let parsed_units = if current_unit == SendUnit::Fiat && !fx_fresh_for_send {
+        None
+    } else {
+        parse_amount_to_units(&raw_amount, coin, current_unit, fiat_code, &fx_rates)
+    };
     let held_units = if is_bsv {
         snap.balance.spendable_sats
     } else {
@@ -292,6 +322,12 @@ pub fn SendPanel(
         picker_options.extend(crate::solana::network_options(&services, session_summary.as_ref()));
     }
 
+    let active_solana_asset = if accepted_coins == AcceptedCoins::All && solana_enabled {
+        solana_asset.read().clone()
+    } else {
+        None
+    };
+
     let desired_dock = match current_state {
         SendState::Editing(SendEditingState::Destination) => DockSpec {
             aria_label: "Send actions",
@@ -328,10 +364,10 @@ pub fn SendPanel(
         SendState::Confirming => DockSpec {
             aria_label: "Confirm transaction",
             secondary: Some(DockActionSpec::new(
-                "cancel",
-                "Cancel",
-                ActionTone::Danger,
-                ActionIcon::Close,
+                "back",
+                "Back",
+                ActionTone::Secondary,
+                ActionIcon::Back,
             )),
             primary: DockActionSpec::new(
                 "confirm",
@@ -342,12 +378,10 @@ pub fn SendPanel(
         },
         SendState::Handoff => DockSpec {
             aria_label: "Confirm transaction",
-            secondary: Some(DockActionSpec::new(
-                "cancel",
-                "Cancel",
-                ActionTone::Danger,
-                ActionIcon::Close,
-            )),
+            secondary: Some(
+                DockActionSpec::new("back", "Back", ActionTone::Secondary, ActionIcon::Back)
+                    .disabled(true),
+            ),
             primary: DockActionSpec::new(
                 "confirm",
                 "Sending…",
@@ -367,7 +401,7 @@ pub fn SendPanel(
             primary: DockActionSpec::new("edit", "Edit", ActionTone::Secondary, ActionIcon::Back),
         },
     };
-    if *dock_spec.read() != Some(desired_dock.clone()) {
+    if active_solana_asset.is_none() && *dock_spec.peek() != Some(desired_dock.clone()) {
         dock_spec.set(Some(desired_dock));
     }
 
@@ -380,6 +414,9 @@ pub fn SendPanel(
                 return;
             }
             ui_draft.write().4 = trig.seq;
+            if solana_asset.peek().is_some() {
+                return;
+            }
             let cur_coin = ui_draft.peek().0;
             match trig.action_id {
                 "cancel" => {
@@ -388,8 +425,18 @@ pub fn SendPanel(
                 }
                 "continue" => {
                     let rec = send_chart.peek_snapshot().context.to;
+                    let chain = svc_review
+                        .current_session_summary()
+                        .map(|s| s.chain)
+                        .unwrap_or_else(|| "main".to_string());
                     let ok = if cur_coin == MarketCoin::Bsv {
-                        classify_recipient(&rec).is_some()
+                        match classify_recipient(&rec) {
+                            Some(RecipientKind::P2pkhAddress(addr)) => {
+                                crate::state::validate_bsv_p2pkh_for_chain(&addr, &chain).is_ok()
+                            }
+                            Some(_) => true,
+                            None => false,
+                        }
                     } else {
                         validate_coin_address(cur_coin, &rec).is_ok()
                     };
@@ -401,6 +448,13 @@ pub fn SendPanel(
                 "review" => {
                     let ctx = send_chart.peek_snapshot().context;
                     let cur_u = ui_draft.peek().1;
+                    if cur_u == SendUnit::Fiat && !fx_review.is_fresh_for_send(crate::state::now_ms()) {
+                        send_chart.send(SendEvent::Review);
+                        send_chart.send(SendEvent::Fail {
+                            error: "Exchange rate is stale. Refresh rates or switch to coin units before sending.".into(),
+                        });
+                        return;
+                    }
                     let units_opt = parse_amount_to_units(&ctx.amount, cur_coin, cur_u, fiat_code, &fx_review);
                     let Some(units) = units_opt else {
                         return;
@@ -452,6 +506,12 @@ pub fn SendPanel(
                 "confirm" => {
                     let ctx = send_chart.peek_snapshot().context;
                     let cur_u = ui_draft.peek().1;
+                    if cur_u == SendUnit::Fiat && !fx_review.is_fresh_for_send(crate::state::now_ms()) {
+                        send_chart.send(SendEvent::Fail {
+                            error: "Exchange rate is stale. Refresh rates or switch to coin units before sending.".into(),
+                        });
+                        return;
+                    }
                     let units_opt = parse_amount_to_units(&ctx.amount, cur_coin, cur_u, fiat_code, &fx_review);
                     let Some(units) = units_opt else {
                         send_chart.send(SendEvent::Fail {
@@ -514,15 +574,7 @@ pub fn SendPanel(
         });
     }
 
-    let active_solana_asset = if accepted_coins == AcceptedCoins::All && solana_enabled {
-        solana_asset.read().clone()
-    } else {
-        None
-    };
     if let Some(asset_id) = active_solana_asset {
-        if dock_spec.peek().is_some() {
-            dock_spec.set(None);
-        }
         return rsx! {
             div {
                 class: "nav-child-panel send-panel",
@@ -550,6 +602,8 @@ pub fn SendPanel(
                         fiat_code,
                         fx_rates,
                         nav_child,
+                        dock_spec: Some(dock_spec),
+                        dock_trigger: Some(dock_trigger),
                         toast,
                     }
                 }
@@ -606,6 +660,11 @@ pub fn SendPanel(
                                                 to: Some(e.value()),
                                                 ..Default::default()
                                             })),
+                                            onkeydown: move |e: KeyboardEvent| {
+                                                if e.key() == Key::Enter && recipient_valid {
+                                                    send_chart.send(SendEvent::Next);
+                                                }
+                                            },
                                         }
                                     }
                                     if recipient_invalid {

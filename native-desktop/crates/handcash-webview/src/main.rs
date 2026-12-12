@@ -72,6 +72,8 @@ struct PageIpcMessage {
     continuity_key: Option<String>,
     #[serde(default)]
     method: Option<String>,
+    #[serde(default)]
+    ipc_nonce: Option<String>,
 }
 
 fn emit_event(ev: &HelperEvent) {
@@ -82,36 +84,184 @@ fn emit_event(ev: &HelperEvent) {
     }
 }
 
-fn is_allowed_web_url(raw: &str) -> bool {
+fn is_loopback_domain(domain: &str) -> bool {
+    let d = domain.trim().to_ascii_lowercase();
+    let d = d.strip_suffix('.').unwrap_or(&d);
+    if d == "localhost" {
+        return true;
+    }
+    let Some(prefix) = d.strip_suffix(".localhost") else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let raw = host.trim();
+    if raw.is_empty() || raw.contains('@') || raw.contains('/') || raw.as_bytes().contains(&92) {
+        return false;
+    }
+    let unbracketed = if raw.starts_with('[') && raw.ends_with(']') && raw.len() >= 2 {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+    if is_loopback_domain(unbracketed) {
+        return true;
+    }
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn parse_allowed_web_url(raw: &str) -> Option<reqwest::Url> {
     let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("https://")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://[::1]")
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let url = reqwest::Url::parse(trimmed).ok()?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    match url.scheme() {
+        "https" => Some(url),
+        "http" if is_loopback_host(host) => Some(url),
+        _ => None,
+    }
+}
+
+fn is_allowed_web_url(raw: &str) -> bool {
+    parse_allowed_web_url(raw).is_some()
+}
+
+fn is_allowed_bridge_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some_and(is_loopback_host)
 }
 
 fn extract_origin(url: &str) -> Option<String> {
-    let trimmed = url.trim();
-    let (scheme, rest) = trimmed.split_once("://")?;
-    let scheme_lower = scheme.to_ascii_lowercase();
-    if scheme_lower != "https" && scheme_lower != "http" {
-        return None;
-    }
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.is_empty() {
-        return None;
-    }
-    Some(format!("{scheme_lower}://{authority}"))
+    let parsed = parse_allowed_web_url(url)?;
+    let serialized = parsed.origin().ascii_serialization();
+    (serialized != "null").then_some(serialized)
 }
 
-fn build_init_script(solana_enabled: bool) -> String {
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn generate_ipc_nonce() -> String {
+    let mut buf = [0u8; 32];
+    let mut filled = false;
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            filled = f.read_exact(&mut buf).is_ok();
+        }
+    }
+    if !filled {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id() as u64;
+        for chunk in buf.chunks_mut(8) {
+            let mut h = RandomState::new().build_hasher();
+            h.write_u128(now);
+            h.write_u64(pid);
+            chunk.copy_from_slice(&h.finish().to_le_bytes());
+        }
+    }
+    let mut hex = String::with_capacity(64);
+    for b in buf {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Authorize a WebView IPC message strictly for the top-level main frame (`HC-S37-01`).
+///
+/// Enforces BOTH:
+/// 1. The private main-frame `ipc_nonce` capability (blocks subframes on Linux/Android where
+///    `wry`'s `req.uri()` reflects the main frame, and blocks uninjected frames).
+/// 2. Exact origin match between the IPC request URI (`req.uri()`) and the verified top-level
+///    page URL (blocks cross-origin iframes on macOS/Windows).
+fn authorize_top_frame_ipc(
+    req_uri: &str,
+    top_level_url: &str,
+    expected_nonce: &str,
+    msg_nonce: Option<&str>,
+) -> Result<String, &'static str> {
+    if expected_nonce.is_empty() {
+        return Err("IPC channel not initialized");
+    }
+    let Some(given_nonce) = msg_nonce else {
+        return Err("Subframe or unauthorized IPC rejected");
+    };
+    if !ct_eq_str(expected_nonce, given_nonce) {
+        return Err("Subframe or unauthorized IPC rejected");
+    }
+    let Some(top_origin) = extract_origin(top_level_url) else {
+        return Err("Invalid top-level page origin");
+    };
+    let Some(req_origin) = extract_origin(req_uri) else {
+        return Err("Invalid IPC frame origin");
+    };
+    if req_origin != top_origin {
+        return Err("Cross-origin subframe IPC rejected");
+    }
+    Ok(top_origin)
+}
+
+fn build_init_script(solana_enabled: bool, ipc_nonce: &str) -> String {
     let solana_flag = if solana_enabled { "true" } else { "false" };
+    let ipc_nonce_js = serde_json::to_string(ipc_nonce).unwrap_or_else(|_| "\"\"".into());
     format!(
         r#"(function() {{
+  // HC-S37-01: Never inject wallet providers or IPC bridge into subframes.
+  try {{
+    if (window !== window.top || window.self !== window.top) return;
+  }} catch (_) {{
+    return;
+  }}
   if (window.__handcashEmbeddedBridgeInstalled) return;
   window.__handcashEmbeddedBridgeInstalled = true;
 
+  const ipcNonce = {ipc_nonce_js};
   const pending = new Map();
   let seq = 0;
 
@@ -135,10 +285,19 @@ fn build_init_script(solana_enabled: bool) -> String {
 
   function callHost(kind, extra) {{
     return new Promise((resolve, reject) => {{
+      try {{
+        if (window !== window.top || window.self !== window.top) {{
+          reject(new Error('Wallet bridge is restricted to the top-level frame'));
+          return;
+        }}
+      }} catch (_) {{
+        reject(new Error('Wallet bridge is restricted to the top-level frame'));
+        return;
+      }}
       const id = 'hc-' + (++seq) + '-' + Date.now();
       pending.set(id, {{ resolve, reject }});
       try {{
-        window.ipc.postMessage(JSON.stringify(Object.assign({{ kind, id }}, extra)));
+        window.ipc.postMessage(JSON.stringify(Object.assign({{ kind, id, ipc_nonce: ipcNonce }}, extra)));
       }} catch (err) {{
         pending.delete(id);
         reject(err);
@@ -530,6 +689,12 @@ fn main() {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "http://127.0.0.1:3321".into());
+    if !is_allowed_bridge_url(&bridge_url) {
+        emit_event(&HelperEvent::Error {
+            message: "Embedded webview bridge URL must be a loopback address.".into(),
+        });
+        std::process::exit(2);
+    }
     let bridge_token = std::env::var("HANDCASH_WEBVIEW_TOKEN").unwrap_or_default();
     let solana_enabled = std::env::var("HANDCASH_WEBVIEW_SOLANA_ENABLED")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -576,11 +741,13 @@ fn main() {
     let ipc_bridge_url = bridge_url.clone();
     let ipc_token = bridge_token.clone();
 
-    let init_script = build_init_script(solana_enabled);
+    let ipc_nonce = generate_ipc_nonce();
+    let ipc_nonce_expected = ipc_nonce.clone();
+    let init_script = build_init_script(solana_enabled, &ipc_nonce);
 
     let webview = WebViewBuilder::new()
         .with_url(&initial_url)
-        .with_initialization_script(&init_script)
+        .with_initialization_script_for_main_only(&init_script, true)
         .with_navigation_handler(move |url| {
             if !is_allowed_web_url(&url) {
                 return false;
@@ -618,6 +785,7 @@ fn main() {
             true
         })
         .with_ipc_handler(move |req| {
+            let req_uri = req.uri().to_string();
             let raw = req.body().to_string();
             let Ok(msg) = serde_json::from_str::<PageIpcMessage>(&raw) else {
                 return;
@@ -626,14 +794,17 @@ fn main() {
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_default();
-            let Some(origin) = extract_origin(&page_url) else {
-                let script = format!(
-                    "window.__handcashIpcResolve({}, false, {});",
-                    serde_json::to_string(&msg.id).unwrap_or_else(|_| "\"\"".into()),
-                    json!({ "description": "Invalid page origin" }),
-                );
-                let _ = ipc_proxy.send_event(UserEvent::EvalScript(script));
-                return;
+            let origin = match authorize_top_frame_ipc(
+                &req_uri,
+                &page_url,
+                &ipc_nonce_expected,
+                msg.ipc_nonce.as_deref(),
+            ) {
+                Ok(origin) => origin,
+                Err(_) => {
+                    // Silently drop unauthorized/subframe IPC without calling into the page or bridge.
+                    return;
+                }
             };
             let bridge_url = ipc_bridge_url.clone();
             let bindings_bg = Arc::clone(&ipc_bindings_ref);
@@ -835,13 +1006,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn url_and_origin_validation_blocks_unsafe_schemes() {
+    fn url_and_origin_validation_blocks_unsafe_schemes_and_bypass_tricks() {
         assert!(is_allowed_web_url("https://market.handcash.io/items"));
         assert!(is_allowed_web_url("http://localhost:5173"));
         assert!(is_allowed_web_url("http://127.0.0.1:8080/test"));
-        assert!(!is_allowed_web_url("http://example.com"));
-        assert!(!is_allowed_web_url("javascript:alert(1)"));
-        assert!(!is_allowed_web_url("file:///etc/passwd"));
+        assert!(is_allowed_web_url("http://[::1]:8080/test"));
+        for bad in [
+            "http://example.com",
+            "http://127.0.0.1.evil.tld/",
+            "http://localhost.evil.tld/",
+            "http://localhost@evil.example/",
+            "https://localhost@evil.example/",
+            "https://user:pass@market.handcash.io/",
+            "http://127.0.0.1@evil.example/",
+            "http://[::1]@evil.example/",
+            "http://0.0.0.0:3321/",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,hi",
+        ] {
+            assert!(!is_allowed_web_url(bad), "must reject {bad}");
+            assert!(extract_origin(bad).is_none(), "must not extract origin for {bad}");
+        }
         assert_eq!(
             extract_origin("https://market.handcash.io/items?q=1").as_deref(),
             Some("https://market.handcash.io")
@@ -850,11 +1036,18 @@ mod tests {
             extract_origin("http://localhost:5173/app").as_deref(),
             Some("http://localhost:5173")
         );
+        assert!(is_allowed_bridge_url("http://127.0.0.1:3321"));
+        assert!(is_allowed_bridge_url("http://[::1]:3321"));
+        assert!(!is_allowed_bridge_url("https://evil.example"));
+        assert!(!is_allowed_bridge_url("http://127.0.0.1.evil.tld:3321"));
     }
 
     #[test]
-    fn init_script_gates_solana_wallet_standard_on_lab_flag() {
-        let brc_only = build_init_script(false);
+    fn init_script_gates_solana_wallet_standard_and_top_frame_only() {
+        let nonce = "deadbeef";
+        let brc_only = build_init_script(false, nonce);
+        assert!(brc_only.contains("window !== window.top"));
+        assert!(!brc_only.contains("window.ipcNonce"));
         assert!(brc_only.contains("window.CWI"));
         assert!(brc_only.contains("brc185:request-provider"));
         assert!(brc_only.contains("brc185:announce-provider"));
@@ -867,11 +1060,29 @@ mod tests {
         assert!(brc_only.contains("solanaLabEnabled: false"));
         assert!(brc_only.contains("if (false)"));
 
-        let with_solana = build_init_script(true);
+        let with_solana = build_init_script(true, nonce);
         assert!(with_solana.contains("solanaLabEnabled: true"));
         assert!(with_solana.contains("wallet-standard:register-wallet"));
         assert!(with_solana.contains("solana:signTransaction"));
         assert!(with_solana.contains("solana:signAndSendTransaction"));
+    }
+
+    #[test]
+    fn subframe_and_unauthenticated_ipc_are_denied() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let top = "https://market.handcash.io/items";
+        assert_eq!(
+            authorize_top_frame_ipc(top, top, nonce, Some(nonce)).as_deref(),
+            Ok("https://market.handcash.io")
+        );
+        // Cross-origin iframe sending IPC (macOS/Windows req.uri() is iframe URL)
+        assert!(authorize_top_frame_ipc("https://evil-ad.example/frame", top, nonce, Some(nonce)).is_err());
+        // Same-origin or Linux iframe calling window.ipc.postMessage without private main-frame nonce
+        assert!(authorize_top_frame_ipc(top, top, nonce, None).is_err());
+        assert!(authorize_top_frame_ipc(top, top, nonce, Some("wrong-nonce")).is_err());
+        // Unsafe scheme / bypass URL in req_uri or top_level_url
+        assert!(authorize_top_frame_ipc("http://127.0.0.1.evil.tld/", top, nonce, Some(nonce)).is_err());
+        assert!(authorize_top_frame_ipc("http://localhost@evil.example/", "http://localhost@evil.example/", nonce, Some(nonce)).is_err());
     }
 
     #[test]

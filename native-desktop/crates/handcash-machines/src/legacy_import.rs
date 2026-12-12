@@ -327,7 +327,7 @@ impl HandCashChart for LegacyImportMachine {
                 ctx.error = None;
                 S::Source(Sub::Browsing)
             }
-            (S::Source(Sub::Viewing), E::Review) => {
+            (S::Source(Sub::Viewing), E::Review) if ctx.source_id.is_some() => {
                 ctx.error = None;
                 S::Source(Sub::Reviewing)
             }
@@ -381,7 +381,7 @@ impl HandCashChart for LegacyImportMachine {
                 S::Source(Sub::Viewing)
             }
             (S::Source(Sub::Browsing), E::Back) => S::Source(Sub::Viewing),
-            (S::Source(Sub::Reviewing), E::Confirm) => {
+            (S::Source(Sub::Reviewing), E::Confirm) if ctx.source_id.is_some() => {
                 ctx.begin_work();
                 S::Source(Sub::Sweeping)
             }
@@ -411,7 +411,9 @@ impl HandCashChart for LegacyImportMachine {
                 ctx.address_walk_available = address_walk_available;
                 S::Source(Sub::Viewing)
             }
-            (S::Source(Sub::ConfirmingRemove), E::Confirm) => S::Source(Sub::Removing),
+            (S::Source(Sub::ConfirmingRemove), E::Confirm) if ctx.source_id.is_some() => {
+                S::Source(Sub::Removing)
+            }
             (S::Source(Sub::ConfirmingRemove), E::Back) => S::Source(Sub::Viewing),
             (S::Source(Sub::Removing), E::Removed) => {
                 ctx.leave_source();

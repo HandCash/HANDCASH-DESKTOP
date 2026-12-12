@@ -325,8 +325,10 @@ pub enum NavChild {
     BntAssetDetails(String),
     SendCollectable(String),
     SendCollectables(Vec<String>),
+    SendBnt(String),
     BurnAsset(String),
     BurnCollectables(Vec<String>),
+    BurnBnt(String),
     AddFriend,
     FriendDetails(String),
     Messages(Option<String>),
@@ -365,8 +367,8 @@ impl NavChild {
             Self::PaymentDetails(_) => "Transaction",
             Self::CollectableDetails(_) => "Item",
             Self::BntAssetDetails(_) => "Asset",
-            Self::SendCollectable(_) | Self::SendCollectables(_) => "Send",
-            Self::BurnAsset(_) | Self::BurnCollectables(_) => "Burn",
+            Self::SendCollectable(_) | Self::SendCollectables(_) | Self::SendBnt(_) => "Send",
+            Self::BurnAsset(_) | Self::BurnCollectables(_) | Self::BurnBnt(_) => "Burn",
             Self::AddFriend => "Add friend",
             Self::FriendDetails(_) => "Friend",
             Self::Messages(_) => "Messages",
@@ -396,8 +398,10 @@ impl NavChild {
             Self::BntAssetDetails(_) => "bnt-asset",
             Self::SendCollectable(_) => "send-collectable",
             Self::SendCollectables(_) => "send-collectables",
+            Self::SendBnt(_) => "send-bnt",
             Self::BurnAsset(_) => "burn-collectable",
             Self::BurnCollectables(_) => "burn-collectables",
+            Self::BurnBnt(_) => "burn-bnt",
             Self::AddFriend => "add-friend",
             Self::FriendDetails(_) => "friend",
             Self::Messages(_) => "messages",
@@ -428,8 +432,10 @@ impl NavChild {
             | Self::BntAssetDetails(_)
             | Self::SendCollectable(_)
             | Self::SendCollectables(_)
+            | Self::SendBnt(_)
             | Self::BurnAsset(_)
-            | Self::BurnCollectables(_) => NavSection::Collectables,
+            | Self::BurnCollectables(_)
+            | Self::BurnBnt(_) => NavSection::Collectables,
             Self::AddFriend | Self::FriendDetails(_) | Self::Messages(_) => NavSection::Friends,
             Self::AppDetails(_)
             | Self::AppLaunch { .. }

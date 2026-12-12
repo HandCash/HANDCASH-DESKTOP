@@ -17,7 +17,7 @@ use crate::state::{
     FxRates, SessionSummary, WalletSnapshot,
 };
 use crate::theme::AppearancePreference;
-use crate::ui::chrome::{DockSpec, DockTrigger, WalletActionBarFooter, WalletActionBarNav};
+use crate::ui::chrome::{WalletActionBarFooter, WalletActionBarNav};
 use crate::ui::{
     activity, apps, chrome, collectables, collectables_extra, friends, panels, permissions,
     primitives, send, side,
@@ -126,8 +126,11 @@ pub fn Dashboard(
     let mut open_menu = use_signal(|| Option::<&'static str>::None);
     use_context_provider(|| chrome::OpenMenuSignal(open_menu));
     let mut active_coin = use_signal(MarketCoin::default);
-    let mut dock_spec = use_signal(|| Option::<DockSpec>::None);
-    let dock_trigger = use_signal(DockTrigger::default);
+    let action_dock = use_hook(chrome::WalletActionDock::new);
+    let mut dock_spec = action_dock.spec;
+    let dock_trigger = action_dock.trigger;
+    use_context_provider(|| action_dock);
+    let last_dock_child = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Option::<NavChild>::None)));
     let collection_view = use_signal(|| services.load_collection_view());
     let mut activity_filters_open = use_signal(|| false);
     let mut activity_filters = use_signal(PaymentFilters::default);
@@ -141,6 +144,42 @@ pub fn Dashboard(
     let last_display_account =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(profile.account_id.clone())));
     let taking_viewed = use_hook(|| Arc::new(AtomicBool::new(false)));
+    let auto_lock_tracker = use_hook(|| {
+        Arc::new(std::sync::Mutex::new(crate::state::AutoLockTracker::new(
+            crate::state::now_ms() as u64,
+        )))
+    });
+    let svc_autolock = Arc::clone(&services);
+    let tracker_autolock = Arc::clone(&auto_lock_tracker);
+    let mut nav_child_autolock = nav_child;
+    use_hook(move || {
+        let rt = svc_autolock.engine.runtime_handle().clone();
+        spawn(async move {
+            loop {
+                if rt
+                    .spawn(async { tokio::time::sleep(std::time::Duration::from_secs(15)).await })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if svc_autolock.current_session_summary().is_none() {
+                    break;
+                }
+                let now = crate::state::now_ms() as u64;
+                let should_lock = tracker_autolock
+                    .lock()
+                    .ok()
+                    .is_some_and(|t| t.should_lock(now, true, svc_autolock.should_auto_unlock()));
+                if should_lock {
+                    svc_autolock.lock();
+                    nav_child_autolock.set(None);
+                    app_machine.send(AppEvent::Lock);
+                    break;
+                }
+            }
+        });
+    });
 
     let snap = snapshot.read().clone();
     let viewed_index = account_chart.context().viewed_account_index;
@@ -212,20 +251,38 @@ pub fn Dashboard(
         mounted_sections.set(mounted_mask);
     }
 
+    // Clear docked CTAs whenever the active child panel changes so stale actions never bleed across flows.
+    if *last_dock_child.borrow() != active_child {
+        *last_dock_child.borrow_mut() = active_child.clone();
+        if dock_spec.peek().is_some() {
+            dock_spec.set(None);
+        }
+    }
+
     // Clear docked CTAs whenever no child panel is active (or a non-docked child is open).
     let child_supports_dock = matches!(
         active_child,
         Some(
             NavChild::Send(_)
+                | NavChild::Swap
+                | NavChild::SwapOffers
+                | NavChild::SwapDetail(_)
                 | NavChild::CollectableDetails(_)
                 | NavChild::BntAssetDetails(_)
                 | NavChild::SendCollectable(_)
                 | NavChild::SendCollectables(_)
+                | NavChild::SendBnt(_)
                 | NavChild::BurnAsset(_)
                 | NavChild::BurnCollectables(_)
+                | NavChild::BurnBnt(_)
                 | NavChild::AddFriend
                 | NavChild::FriendDetails(_)
                 | NavChild::AppDetails(_)
+                | NavChild::AppLaunch { .. }
+                | NavChild::Setting(
+                    crate::machines::SettingSubpage::Import
+                        | crate::machines::SettingSubpage::WipeWallet
+                )
         )
     );
     // Collect's root selection dock (Cancel · Burn · Send) while 1Sat or BNT items/tokens are selected.
@@ -335,11 +392,48 @@ pub fn Dashboard(
     let tv_send = Arc::clone(&taking_viewed);
     let tv_swap = Arc::clone(&taking_viewed);
 
+    let tracker_click = Arc::clone(&auto_lock_tracker);
+    let tracker_key = Arc::clone(&auto_lock_tracker);
+    let tracker_blur = Arc::clone(&auto_lock_tracker);
+    let tracker_focus = Arc::clone(&auto_lock_tracker);
+    let svc_focus_lock = Arc::clone(&services);
+    let mut nav_child_focus_lock = nav_child;
+
     rsx! {
         section {
             class: "dashboard",
             "data-aeon-scope": "dashboard",
             "data-aeon-state": "ready",
+            tabindex: "-1",
+            onpointerdown: move |_| {
+                if let Ok(mut t) = tracker_click.lock() {
+                    t.record_activity(crate::state::now_ms() as u64);
+                }
+            },
+            onkeydown: move |_| {
+                if let Ok(mut t) = tracker_key.lock() {
+                    t.record_activity(crate::state::now_ms() as u64);
+                }
+            },
+            onblur: move |_| {
+                if let Ok(mut t) = tracker_blur.lock() {
+                    t.set_visible(false, crate::state::now_ms() as u64);
+                }
+            },
+            onfocus: move |_| {
+                let now = crate::state::now_ms() as u64;
+                let expired = tracker_focus
+                    .lock()
+                    .ok()
+                    .is_some_and(|t| t.should_lock(now, svc_focus_lock.current_session_summary().is_some(), svc_focus_lock.should_auto_unlock()));
+                if expired {
+                    svc_focus_lock.lock();
+                    nav_child_focus_lock.set(None);
+                    app_machine.send(AppEvent::Lock);
+                } else if let Ok(mut t) = tracker_focus.lock() {
+                    t.set_visible(true, now);
+                }
+            },
             onclick: move |_| {
                 if open_menu.peek().is_some() {
                     open_menu.set(None);
@@ -954,6 +1048,20 @@ pub fn Dashboard(
                                                     }
                                                 }
                                             },
+                                            NavChild::SendBnt(asset_id) => rsx! {
+                                                if !is_viewing {
+                                                    collectables_extra::SendBntPanel {
+                                                        key: "{asset_id}",
+                                                        asset_id,
+                                                        chain: display_profile.chain.clone(),
+                                                        snap: display_snap.clone(),
+                                                        nav_child,
+                                                        dock_spec,
+                                                        dock_trigger,
+                                                        toast,
+                                                    }
+                                                }
+                                            },
                                             NavChild::BurnAsset(outpoint) => rsx! {
                                                 if !is_viewing {
                                                     collectables::BurnAssetPanel {
@@ -982,6 +1090,20 @@ pub fn Dashboard(
                                                             dock_trigger,
                                                             toast,
                                                         }
+                                                    }
+                                                }
+                                            },
+                                            NavChild::BurnBnt(asset_id) => rsx! {
+                                                if !is_viewing {
+                                                    collectables_extra::BurnBntPanel {
+                                                        key: "{asset_id}",
+                                                        asset_id,
+                                                        chain: display_profile.chain.clone(),
+                                                        snap: display_snap.clone(),
+                                                        nav_child,
+                                                        dock_spec,
+                                                        dock_trigger,
+                                                        toast,
                                                     }
                                                 }
                                             },

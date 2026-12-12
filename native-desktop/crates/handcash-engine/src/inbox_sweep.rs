@@ -428,6 +428,28 @@ impl WalletEngine {
             (Arc::clone(&active.store), Arc::clone(&active.holding))
         };
 
+        let expected_account = account_id.to_string();
+        let fence = || -> Result<(), EngineError> {
+            let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard.as_ref().ok_or(EngineError::NoActiveAccount)?;
+            if active.account_id != expected_account {
+                return Err(EngineError::WrongAccount);
+            }
+            if active.generation != generation {
+                return Err(EngineError::StaleGeneration {
+                    expected: active.generation,
+                    got: generation,
+                });
+            }
+            let freshness = active.holding.lock().unwrap_or_else(|e| e.into_inner());
+            if freshness.needs_check() {
+                return Err(EngineError::InvalidParam(
+                    "holding freshness requires re-check before sweep".into(),
+                ));
+            }
+            Ok(())
+        };
+
         run_inbox_sweep_with_context(
             account_id,
             generation,
@@ -442,6 +464,7 @@ impl WalletEngine {
             policy,
             sat_per_kb,
             broadcast,
+            &fence,
         )
         .await
     }
@@ -449,8 +472,13 @@ impl WalletEngine {
 
 /// Shared inbox sweep executor used by both `WalletEngine::run_inbox_sweep_pass`
 /// and the unified Lane 3 background runtime.
+///
+/// Enforces `check_fence` (account/generation/cancellation/holding) before every
+/// reserve, sign, commit, and broadcast step (`HC-S13-03`) and serializes the
+/// critical spend/sign/commit/broadcast section through `WorkScheduler::run_spend`
+/// (`HC-S12-06`, `HC-S13-05`).
 #[allow(clippy::too_many_arguments)]
-pub async fn run_inbox_sweep_with_context(
+pub async fn run_inbox_sweep_with_context<F>(
     account_id: &str,
     generation: u64,
     store: &Arc<AccountStore>,
@@ -464,7 +492,12 @@ pub async fn run_inbox_sweep_with_context(
     policy: &BillPolicy,
     sat_per_kb: u64,
     broadcast: bool,
-) -> Result<SweepPassSummary, EngineError> {
+    check_fence: &F,
+) -> Result<SweepPassSummary, EngineError>
+where
+    F: Fn() -> Result<(), EngineError> + Sync,
+{
+        check_fence()?;
 
         let ts = now_ms();
         let released_expired = store.release_expired_reservations(ts).unwrap_or(0);
@@ -523,6 +556,7 @@ pub async fn run_inbox_sweep_with_context(
         let broadcaster = base_broadcaster.with_testnet(is_testnet);
 
         for (sweep_idx, planned) in plan.sweeps.into_iter().enumerate() {
+            check_fence()?;
             if scheduler.is_spend_active() {
                 break;
             }
@@ -558,185 +592,211 @@ pub async fn run_inbox_sweep_with_context(
                 Ok(h) => h,
                 Err(_) => continue,
             };
-            let verified = {
-                let freshness = holding.lock().unwrap_or_else(|e| e.into_inner());
-                match hydrated.verify_holding(&freshness) {
-                    Ok(v) => v,
-                    Err(e) => return Err(map_spend_err(e)),
-                }
-            };
-
-            let mut beef = Beef::default();
-            let mut merge_ok = true;
-            for (kind, bytes) in verified.sources().values() {
-                let res = match kind {
-                    TxSourceKind::Beef => Beef::from_bytes(bytes).map(|p| beef.merge_beef(p)),
-                    TxSourceKind::RawTx => beef.merge_raw_tx(bytes).map(|_| ()),
-                };
-                if res.is_err() {
-                    merge_ok = false;
-                    break;
-                }
-            }
-            if !merge_ok {
-                continue;
+            // Re-check account/generation/cancellation fence after network hydration (`HC-S13-03`).
+            check_fence()?;
+            if scheduler.is_spend_active() {
+                drop(hydrated);
+                break;
             }
 
-            // Verify every input's unproven ancestry (no rejected/invalidated ancestors and
-            // valid unproven P2PKH signatures) BEFORE allocating vault bills or signing.
-            let mut ancestry_ok = true;
-            for utxo in &planned.inputs {
-                let tid_norm = utxo.txid.trim().to_ascii_lowercase();
-                if let Err(verr) =
-                    validate_beef_unproven_txs(&store, &beef, std::slice::from_ref(&tid_norm))
-                {
-                    let _ = store.quarantine_invalid_cached_tx(&tid_norm, &verr.to_string(), sweep_ts);
-                    ancestry_ok = false;
-                }
-            }
-            if !ancestry_ok {
-                continue;
-            }
+            // Serialize the sign -> commit -> broadcast critical section on Lane 0 (`HC-S12-06`, `HC-S13-05`).
+            let step_outcome: Result<Option<(String, usize, usize, u64)>, EngineError> = scheduler
+                .run_spend(|| async {
+                    check_fence()?;
+                    let verified = {
+                        let freshness = holding.lock().unwrap_or_else(|e| e.into_inner());
+                        match hydrated.verify_holding(&freshness) {
+                            Ok(v) => v,
+                            Err(e) => return Err(map_spend_err(e)),
+                        }
+                    };
 
-            // Verify every input key matches its locking script before allocating vault bills.
-            let mut keys_ok = true;
-            for utxo in &planned.inputs {
-                let Some(parent) = beef.find_tx(&utxo.txid) else {
-                    keys_ok = false;
-                    break;
-                };
-                let Some(prev_out) = parent.outputs.get(utxo.vout as usize) else {
-                    keys_ok = false;
-                    break;
-                };
-                let Ok(privkey) = derive_utxo_signing_key_with_bill_root(deriver, Some(bill_root), utxo) else {
-                    keys_ok = false;
-                    break;
-                };
-                let Ok(pubkey) = privkey.public_key_compressed() else {
-                    keys_ok = false;
-                    break;
-                };
-                let expected_lock = p2pkh_locking_script_from_pubkey(&pubkey);
-                if !handcash_bitcoin::recover::script_pays_lock(&prev_out.locking_script, &expected_lock) {
-                    keys_ok = false;
-                    break;
-                }
-            }
-            if !keys_ok {
-                continue;
-            }
+                    let mut beef = Beef::default();
+                    let mut merge_ok = true;
+                    for (kind, bytes) in verified.sources().values() {
+                        let res = match kind {
+                            TxSourceKind::Beef => Beef::from_bytes(bytes).map(|p| beef.merge_beef(p)),
+                            TxSourceKind::RawTx => beef.merge_raw_tx(bytes).map(|_| ()),
+                        };
+                        if res.is_err() {
+                            merge_ok = false;
+                            break;
+                        }
+                    }
+                    if !merge_ok {
+                        return Ok(None);
+                    }
 
-            // Allocate fresh UNUSED R_unexposed / vault_bills outputs and shuffle with CSPRNG.
-            let amounts = planned.decomposition.all_outputs();
-            let mut paired_outputs: Vec<(TxOutput, NewOutputSpec)> = Vec::with_capacity(amounts.len());
-            for (i, sats) in amounts.into_iter().enumerate() {
-                let (tx_out, spec, _key_rec) = build_brc265_bill_output(
-                    bill_root,
-                    &store,
-                    BillRole::VaultBills,
-                    i as u32,
-                    sats,
-                    true,
-                    sweep_ts,
-                )?;
-                paired_outputs.push((tx_out, spec));
-            }
-            shuffle_with_csprng(&mut paired_outputs);
+                    // Verify every input's unproven ancestry (no rejected/invalidated ancestors and
+                    // valid unproven P2PKH signatures) BEFORE allocating vault bills or signing.
+                    let mut ancestry_ok = true;
+                    for utxo in &planned.inputs {
+                        let tid_norm = utxo.txid.trim().to_ascii_lowercase();
+                        if let Err(verr) =
+                            validate_beef_unproven_txs(&store, &beef, std::slice::from_ref(&tid_norm))
+                        {
+                            let _ = store.quarantine_invalid_cached_tx(&tid_norm, &verr.to_string(), sweep_ts);
+                            ancestry_ok = false;
+                        }
+                    }
+                    if !ancestry_ok {
+                        return Ok(None);
+                    }
 
-            let mut tx_outputs: Vec<TxOutput> = Vec::with_capacity(paired_outputs.len());
-            let mut new_outputs: Vec<NewOutputSpec> = Vec::with_capacity(paired_outputs.len());
-            for (vout, (tx_out, mut spec)) in paired_outputs.into_iter().enumerate() {
-                spec.vout = vout as u32;
-                tx_outputs.push(tx_out);
-                new_outputs.push(spec);
-            }
+                    // Verify every input key matches its locking script before allocating vault bills.
+                    let mut keys_ok = true;
+                    for utxo in &planned.inputs {
+                        let Some(parent) = beef.find_tx(&utxo.txid) else {
+                            keys_ok = false;
+                            break;
+                        };
+                        let Some(prev_out) = parent.outputs.get(utxo.vout as usize) else {
+                            keys_ok = false;
+                            break;
+                        };
+                        let Ok(privkey) = derive_utxo_signing_key_with_bill_root(deriver, Some(bill_root), utxo) else {
+                            keys_ok = false;
+                            break;
+                        };
+                        let Ok(pubkey) = privkey.public_key_compressed() else {
+                            keys_ok = false;
+                            break;
+                        };
+                        let expected_lock = p2pkh_locking_script_from_pubkey(&pubkey);
+                        if !handcash_bitcoin::recover::script_pays_lock(&prev_out.locking_script, &expected_lock) {
+                            keys_ok = false;
+                            break;
+                        }
+                    }
+                    if !keys_ok {
+                        return Ok(None);
+                    }
 
-            let tx_inputs: Vec<TxInput> = planned
-                .inputs
-                .iter()
-                .map(|u| TxInput {
-                    prev_txid: u.txid.clone(),
-                    prev_vout: u.vout,
-                    unlocking_script: Vec::new(),
-                    sequence: 0xffff_ffff,
+                    // Enforce fence immediately before bill allocation & signing (`HC-S13-03`).
+                    check_fence()?;
+
+                    // Allocate fresh UNUSED R_unexposed / vault_bills outputs and shuffle with CSPRNG.
+                    let amounts = planned.decomposition.all_outputs();
+                    let mut paired_outputs: Vec<(TxOutput, NewOutputSpec)> = Vec::with_capacity(amounts.len());
+                    for (i, sats) in amounts.into_iter().enumerate() {
+                        let (tx_out, spec, _key_rec) = build_brc265_bill_output(
+                            bill_root,
+                            &store,
+                            BillRole::VaultBills,
+                            i as u32,
+                            sats,
+                            true,
+                            sweep_ts,
+                        )?;
+                        paired_outputs.push((tx_out, spec));
+                    }
+                    shuffle_with_csprng(&mut paired_outputs);
+
+                    let mut tx_outputs: Vec<TxOutput> = Vec::with_capacity(paired_outputs.len());
+                    let mut new_outputs: Vec<NewOutputSpec> = Vec::with_capacity(paired_outputs.len());
+                    for (vout, (tx_out, mut spec)) in paired_outputs.into_iter().enumerate() {
+                        spec.vout = vout as u32;
+                        tx_outputs.push(tx_out);
+                        new_outputs.push(spec);
+                    }
+
+                    let tx_inputs: Vec<TxInput> = planned
+                        .inputs
+                        .iter()
+                        .map(|u| TxInput {
+                            prev_txid: u.txid.clone(),
+                            prev_vout: u.vout,
+                            unlocking_script: Vec::new(),
+                            sequence: 0xffff_ffff,
+                        })
+                        .collect();
+                    let mut tx = Transaction {
+                        version: 1,
+                        inputs: tx_inputs,
+                        outputs: tx_outputs,
+                        lock_time: 0,
+                    };
+
+                    // Sign every input with RFC 6979 deterministic ECDSA and self-verify.
+                    for (idx, utxo) in planned.inputs.iter().enumerate() {
+                        check_fence()?;
+                        let parent = beef.find_tx(&utxo.txid).ok_or_else(|| {
+                            EngineError::InvalidParam(format!("Hydrated parent tx {} missing from BEEF", utxo.txid))
+                        })?;
+                        let prev_out = parent.outputs.get(utxo.vout as usize).ok_or_else(|| {
+                            EngineError::InvalidParam(format!("Parent output {}:{} out of range", utxo.txid, utxo.vout))
+                        })?;
+                        let privkey = derive_utxo_signing_key_with_bill_root(deriver, Some(bill_root), utxo)?;
+                        sign_p2pkh_input(
+                            &mut tx,
+                            idx,
+                            &privkey,
+                            &prev_out.locking_script,
+                            prev_out.satoshis,
+                            SIGHASH_ALL_FORKID,
+                        )
+                        .map_err(|e| EngineError::InvalidParam(format!("sweep sign_p2pkh_input failed: {e}")))?;
+                        let valid = verify_p2pkh_input(&tx, idx, &prev_out.locking_script, prev_out.satoshis)
+                            .map_err(|e| EngineError::InvalidParam(format!("sweep verify_p2pkh_input failed: {e}")))?;
+                        if !valid {
+                            return Err(EngineError::InvalidParam(format!(
+                                "Sweep input {idx} failed local signature verification"
+                            )));
+                        }
+                    }
+
+                    let raw_tx = tx
+                        .to_bytes()
+                        .map_err(|e| EngineError::InvalidParam(format!("sweep tx serialization failed: {e}")))?;
+                    let txid = beef
+                        .merge_raw_tx(&raw_tx)
+                        .map_err(|e| EngineError::InvalidParam(format!("sweep BEEF merge failed: {e}")))?;
+                    let atomic_beef = beef
+                        .to_atomic_bytes(&txid)
+                        .map_err(|e| EngineError::InvalidParam(format!("sweep AtomicBEEF build failed: {e}")))?;
+
+                    // Enforce fence immediately before point-of-no-return SQLite commit (`HC-S13-03`).
+                    check_fence()?;
+
+                    let description = match planned.kind {
+                        SweepKind::InboxVaultSweep => "Vault sweep to denominated bills".to_string(),
+                        SweepKind::ExposedKeyIsolatedSweep => "Isolated sweep of exposed key".to_string(),
+                    };
+                    let bill_count = new_outputs.len();
+                    let signed = verified
+                        .commit_signed(
+                            txid.clone(),
+                            description,
+                            "sweep".to_string(),
+                            -(planned.estimated_fee_sats as i64),
+                            planned.estimated_fee_sats,
+                            None,
+                            None,
+                            new_outputs,
+                            raw_tx,
+                            atomic_beef.clone(),
+                            sweep_ts,
+                        )
+                        .map_err(map_spend_err)?;
+
+                    // Enforce fence immediately before network broadcast (`HC-S13-03`).
+                    if broadcast {
+                        check_fence()?;
+                        let verdict = broadcaster.post_beef(&atomic_beef).await;
+                        let drain_ts = now_ms();
+                        crate::send::apply_immediate_broadcast_verdict(&store, &signed.txid, &verdict, drain_ts);
+                    }
+
+                    Ok(Some((txid, planned.inputs.len(), bill_count, planned.estimated_fee_sats)))
                 })
-                .collect();
-            let mut tx = Transaction {
-                version: 1,
-                inputs: tx_inputs,
-                outputs: tx_outputs,
-                lock_time: 0,
-            };
+                .await;
 
-            // Sign every input with RFC 6979 deterministic ECDSA and self-verify.
-            for (idx, utxo) in planned.inputs.iter().enumerate() {
-                let parent = beef.find_tx(&utxo.txid).ok_or_else(|| {
-                    EngineError::InvalidParam(format!("Hydrated parent tx {} missing from BEEF", utxo.txid))
-                })?;
-                let prev_out = parent.outputs.get(utxo.vout as usize).ok_or_else(|| {
-                    EngineError::InvalidParam(format!("Parent output {}:{} out of range", utxo.txid, utxo.vout))
-                })?;
-                let privkey = derive_utxo_signing_key_with_bill_root(deriver, Some(bill_root), utxo)?;
-                sign_p2pkh_input(
-                    &mut tx,
-                    idx,
-                    &privkey,
-                    &prev_out.locking_script,
-                    prev_out.satoshis,
-                    SIGHASH_ALL_FORKID,
-                )
-                .map_err(|e| EngineError::InvalidParam(format!("sweep sign_p2pkh_input failed: {e}")))?;
-                let valid = verify_p2pkh_input(&tx, idx, &prev_out.locking_script, prev_out.satoshis)
-                    .map_err(|e| EngineError::InvalidParam(format!("sweep verify_p2pkh_input failed: {e}")))?;
-                if !valid {
-                    return Err(EngineError::InvalidParam(format!(
-                        "Sweep input {idx} failed local signature verification"
-                    )));
-                }
+            if let Some((txid, input_count, bill_count, fee_sats)) = step_outcome? {
+                summary.swept_txids.push(txid);
+                summary.swept_input_count += input_count;
+                summary.created_bill_count += bill_count;
+                summary.total_fee_sats = summary.total_fee_sats.saturating_add(fee_sats);
             }
-
-            let raw_tx = tx
-                .to_bytes()
-                .map_err(|e| EngineError::InvalidParam(format!("sweep tx serialization failed: {e}")))?;
-            let txid = beef
-                .merge_raw_tx(&raw_tx)
-                .map_err(|e| EngineError::InvalidParam(format!("sweep BEEF merge failed: {e}")))?;
-            let atomic_beef = beef
-                .to_atomic_bytes(&txid)
-                .map_err(|e| EngineError::InvalidParam(format!("sweep AtomicBEEF build failed: {e}")))?;
-
-            let description = match planned.kind {
-                SweepKind::InboxVaultSweep => "Vault sweep to denominated bills".to_string(),
-                SweepKind::ExposedKeyIsolatedSweep => "Isolated sweep of exposed key".to_string(),
-            };
-            let bill_count = new_outputs.len();
-            let signed = verified
-                .commit_signed(
-                    txid.clone(),
-                    description,
-                    "sweep".to_string(),
-                    -(planned.estimated_fee_sats as i64),
-                    planned.estimated_fee_sats,
-                    None,
-                    None,
-                    new_outputs,
-                    raw_tx,
-                    atomic_beef.clone(),
-                    sweep_ts,
-                )
-                .map_err(map_spend_err)?;
-
-            if broadcast {
-                let verdict = broadcaster.post_beef(&atomic_beef).await;
-                let drain_ts = now_ms();
-                crate::send::apply_immediate_broadcast_verdict(&store, &signed.txid, &verdict, drain_ts);
-            }
-
-            summary.swept_txids.push(txid);
-            summary.swept_input_count += planned.inputs.len();
-            summary.created_bill_count += bill_count;
-            summary.total_fee_sats = summary.total_fee_sats.saturating_add(planned.estimated_fee_sats);
         }
 
         if released_expired > 0
@@ -757,4 +817,90 @@ pub async fn run_inbox_sweep_with_context(
         }
 
         Ok(summary)
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+    use crate::layers::FreshnessGap;
+    use handcash_primitives::keys::SecretKeyBytes;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn inbox_sweep_aborts_cleanly_when_cancellation_fence_trips() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hc-sweep-fence-{nanos}.sqlite3"));
+        let store = Arc::new(AccountStore::open(&path, 1).unwrap());
+        let holding = Arc::new(Mutex::new(HoldingFreshness::default()));
+        holding.lock().unwrap().mark_checked(1_000);
+        let scheduler = WorkScheduler::new();
+        let fetcher = ChainFetcher::new(true).unwrap();
+        let broadcaster = Broadcaster::new(fetcher.client().clone(), fetcher.limiter().clone(), true);
+        let projector = ViewProjector::default();
+        let deriver = KeyDeriver::new(SecretKeyBytes::random());
+        let bill_root = UnexposedBillRoot::from_account_key_fallback(deriver.root_key(), 0).unwrap();
+        let policy = BillPolicy::default();
+
+        // 1. Pre-cancelled fence must fail closed immediately.
+        let cancelled = AtomicBool::new(true);
+        let fence = || -> Result<(), EngineError> {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(EngineError::InvalidParam("sweep cancelled".into()));
+            }
+            Ok(())
+        };
+        let err = run_inbox_sweep_with_context(
+            "main:acct-test",
+            1,
+            &store,
+            &holding,
+            &scheduler,
+            &fetcher,
+            &broadcaster,
+            &projector,
+            &deriver,
+            &bill_root,
+            &policy,
+            DEFAULT_SAT_PER_KB,
+            false,
+            &fence,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+
+        // 2. Holding freshness gap (displaced/lock) must also trip the fence.
+        holding.lock().unwrap().record_gap(FreshnessGap::Lock);
+        let holding_check = Arc::clone(&holding);
+        let gap_fence = move || -> Result<(), EngineError> {
+            if holding_check.lock().unwrap().needs_check() {
+                return Err(EngineError::InvalidParam("holding gap".into()));
+            }
+            Ok(())
+        };
+        let err2 = run_inbox_sweep_with_context(
+            "main:acct-test",
+            1,
+            &store,
+            &holding,
+            &scheduler,
+            &fetcher,
+            &broadcaster,
+            &projector,
+            &deriver,
+            &bill_root,
+            &policy,
+            DEFAULT_SAT_PER_KB,
+            false,
+            &gap_fence,
+        )
+        .await
+        .unwrap_err();
+        assert!(err2.to_string().contains("holding gap"));
+
+        let _ = std::fs::remove_file(&path);
+    }
 }

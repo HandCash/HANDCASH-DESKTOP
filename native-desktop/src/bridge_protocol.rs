@@ -331,13 +331,95 @@ pub fn bridge_error_reply(message: &str, path: &str) -> BridgeReply {
     }
 }
 
-pub fn is_loopback_origin_host(host: &str) -> bool {
-    let h = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
-    if h == "localhost" || h.ends_with(".localhost") || h == "::1" {
+pub fn is_loopback_domain(domain: &str) -> bool {
+    let d = domain.trim().to_ascii_lowercase();
+    let d = d.strip_suffix('.').unwrap_or(&d);
+    if d == "localhost" {
         return true;
     }
-    let parts: Vec<u8> = h.split('.').filter_map(|p| p.parse::<u8>().ok()).collect();
-    parts.len() == 4 && parts[0] == 127
+    let Some(prefix) = d.strip_suffix(".localhost") else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+pub fn is_loopback_origin_host(host: &str) -> bool {
+    let raw = host.trim();
+    if raw.is_empty() || raw.contains('@') || raw.contains('/') || raw.as_bytes().contains(&92) {
+        return false;
+    }
+    let unbracketed = if raw.starts_with('[') && raw.ends_with(']') && raw.len() >= 2 {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+    if is_loopback_domain(unbracketed) {
+        return true;
+    }
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_loopback_parsed_url(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(is_loopback_origin_host)
+}
+
+/// Strict `url::Url` + `IpAddr::is_loopback()` parser allowing only `https://` or loopback `http://`.
+/// Rejects userinfo (`user@host`), non-loopback plaintext `http://`, and host-prefix bypasses
+/// such as `http://127.0.0.1.evil.tld` or `http://localhost@evil.com` (`HC-S10-01`, `HC-S20-03`).
+pub fn parse_strict_https_or_loopback_url(raw: &str) -> Option<reqwest::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let url = reqwest::Url::parse(trimmed).ok()?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    match url.scheme() {
+        "https" => Some(url),
+        "http" if is_loopback_parsed_url(&url) => Some(url),
+        _ => None,
+    }
+}
+
+pub fn is_allowed_https_or_loopback_url(raw: &str) -> bool {
+    parse_strict_https_or_loopback_url(raw).is_some()
+}
+
+/// Strict loopback-only `http://` or `https://` URL validator (no userinfo, loopback host only).
+pub fn is_strict_loopback_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    matches!(url.scheme(), "http" | "https") && is_loopback_parsed_url(&url)
+}
+
+/// Extract a canonical serialized web origin (`scheme://host[:port]`) from a strictly validated URL.
+pub fn extract_strict_web_origin(raw: &str) -> Option<String> {
+    let url = parse_strict_https_or_loopback_url(raw)?;
+    let serialized = url.origin().ascii_serialization();
+    (serialized != "null").then_some(serialized)
 }
 
 pub fn validate_bridge_origin(raw: &str) -> Option<String> {
@@ -346,6 +428,7 @@ pub fn validate_bridge_origin(raw: &str) -> Option<String> {
         || trimmed != raw
         || trimmed.eq_ignore_ascii_case("null")
         || trimmed.ends_with('/')
+        || trimmed.bytes().any(|b| b.is_ascii_control())
     {
         return None;
     }
@@ -364,7 +447,7 @@ pub fn validate_bridge_origin(raw: &str) -> Option<String> {
             let serialized = url.origin().ascii_serialization();
             (serialized != "null" && serialized == trimmed).then_some(serialized)
         }
-        "http" if is_loopback_origin_host(host) => {
+        "http" if is_loopback_parsed_url(&url) => {
             let serialized = url.origin().ascii_serialization();
             (serialized != "null" && serialized == trimmed).then_some(serialized)
         }
@@ -569,5 +652,61 @@ mod tests {
         assert!(!device_peer_origin_allowed(Some("https://evil.example")));
         assert!(device_peer_cors_headers(Some("https://evil.example")).is_empty());
         assert!(!device_peer_cors_headers(Some("http://localhost:5173")).is_empty());
+    }
+
+    #[test]
+    fn strict_url_and_loopback_validation_fuzz_table() {
+        for allowed in [
+            "https://handcash.io",
+            "https://brc-cloud.handcash.io/v1/messagebox",
+            "https://market.handcash.io:8443/items?q=1",
+            "http://localhost",
+            "http://localhost:5173/app",
+            "http://sub.localhost:3000/",
+            "http://127.0.0.1:3321",
+            "http://127.0.0.2:8080/api",
+            "http://[::1]:3321/health",
+        ] {
+            assert!(is_allowed_https_or_loopback_url(allowed), "expected allowed: {allowed}");
+            assert!(extract_strict_web_origin(allowed).is_some(), "expected origin for: {allowed}");
+        }
+
+        for rejected in [
+            "",
+            "http://evil.com",
+            "http://127.0.0.1.evil.tld",
+            "http://127.0.0.1.evil.tld:3321/api",
+            "http://localhost.evil.tld",
+            "http://localhost.evil.tld:5173",
+            "http://localhost@evil.com",
+            "http://127.0.0.1@evil.com",
+            "http://[::1]@evil.com",
+            "https://localhost@evil.com",
+            "https://user:pass@handcash.io",
+            "http://user:pass@127.0.0.1:3321",
+            "http://0.0.0.0:3321",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::ffff:127.0.0.1]:3321",
+            "http://-bad.localhost:3000",
+            "http://..localhost:3000",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "ws://localhost:3321",
+            "http://localhost\r\n@evil.com",
+        ] {
+            assert!(!is_allowed_https_or_loopback_url(rejected), "must reject URL: {rejected}");
+            assert!(extract_strict_web_origin(rejected).is_none(), "must not extract origin: {rejected}");
+            assert!(validate_bridge_origin(rejected).is_none(), "must reject bridge origin: {rejected}");
+        }
+
+        assert!(is_strict_loopback_http_url("http://127.0.0.1:3321"));
+        assert!(is_strict_loopback_http_url("https://localhost:3321"));
+        assert!(is_strict_loopback_http_url("http://[::1]:3321"));
+        assert!(!is_strict_loopback_http_url("https://handcash.io"));
+        assert!(!is_strict_loopback_http_url("http://127.0.0.1.evil.tld:3321"));
+        assert!(!is_strict_loopback_http_url("http://127.0.0.1@evil.com:3321"));
+        assert_eq!(validate_bridge_origin("http://127.0.0.1:3321").as_deref(), Some("http://127.0.0.1:3321"));
+        assert_eq!(validate_bridge_origin("https://market.handcash.io").as_deref(), Some("https://market.handcash.io"));
     }
 }

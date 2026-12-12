@@ -154,11 +154,11 @@ pub fn is_embedded_webview_available() -> bool {
 }
 
 pub fn is_allowed_embedded_url(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
-    lower.starts_with("https://")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://[::1]")
+    handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(raw)
+}
+
+pub fn is_allowed_bridge_url(raw: &str) -> bool {
+    handcash_shell::bridge_protocol::is_strict_loopback_http_url(raw)
 }
 
 impl EmbeddedWebviewManager {
@@ -202,6 +202,10 @@ impl EmbeddedWebviewManager {
         if !is_allowed_embedded_url(trimmed_url) {
             return Err("Only https:// or localhost URLs may be opened in-app.".into());
         }
+        let trimmed_bridge = bridge_url.trim();
+        if !is_allowed_bridge_url(trimmed_bridge) {
+            return Err("Embedded webview bridge URL must be a loopback address.".into());
+        }
 
         // Reuse an existing active session for this origin if it is still running
         // with the same Solana Lab state.
@@ -234,7 +238,7 @@ impl EmbeddedWebviewManager {
         let mut child = Command::new(&helper)
             .env("HANDCASH_WEBVIEW_URL", trimmed_url)
             .env("HANDCASH_WEBVIEW_TITLE", title)
-            .env("HANDCASH_WEBVIEW_BRIDGE_URL", bridge_url)
+            .env("HANDCASH_WEBVIEW_BRIDGE_URL", trimmed_bridge)
             .env("HANDCASH_WEBVIEW_TOKEN", &self.bridge_token)
             .env(
                 "HANDCASH_WEBVIEW_SOLANA_ENABLED",
@@ -315,6 +319,11 @@ impl EmbeddedWebviewManager {
     }
 
     pub fn send_command(&self, origin: &str, cmd: WebviewCommand) -> Result<(), String> {
+        if let WebviewCommand::Navigate { ref url } = cmd {
+            if !is_allowed_embedded_url(url) {
+                return Err("Only https:// or localhost URLs may be opened in-app.".into());
+            }
+        }
         let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let Some(sess) = guard.get_mut(origin) else {
             return Err("No active in-app webview for this tab.".into());
@@ -426,9 +435,27 @@ mod tests {
         assert!(is_allowed_embedded_url("https://market.handcash.io"));
         assert!(is_allowed_embedded_url("http://localhost:5173"));
         assert!(is_allowed_embedded_url("http://127.0.0.1:3000"));
-        assert!(!is_allowed_embedded_url("http://evil.example"));
-        assert!(!is_allowed_embedded_url("javascript:alert(1)"));
-        assert!(!is_allowed_embedded_url("file:///etc/passwd"));
+        assert!(is_allowed_embedded_url("http://[::1]:3000/app"));
+        for rejected in [
+            "http://evil.example",
+            "http://127.0.0.1.evil.tld/",
+            "http://localhost.evil.tld/",
+            "http://localhost@evil.example/",
+            "https://localhost@evil.example/",
+            "https://user:pass@market.handcash.io/",
+            "http://[::1]@evil.example/",
+            "http://0.0.0.0:3321/",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+        ] {
+            assert!(!is_allowed_embedded_url(rejected), "must reject {rejected}");
+        }
+        assert!(is_allowed_bridge_url("http://127.0.0.1:3321"));
+        assert!(is_allowed_bridge_url("http://localhost:3321"));
+        assert!(is_allowed_bridge_url("http://[::1]:3321"));
+        assert!(!is_allowed_bridge_url("https://evil.example"));
+        assert!(!is_allowed_bridge_url("http://127.0.0.1.evil.tld:3321"));
+        assert!(!is_allowed_bridge_url("http://127.0.0.1@evil.example:3321"));
     }
 
     #[test]

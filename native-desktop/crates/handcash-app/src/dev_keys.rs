@@ -23,7 +23,8 @@ use handcash_machines::server_wallet_recover::{
 use handcash_machines::EffectActor;
 use handcash_primitives::encoding::{decode_hex, encode_hex, sha256};
 use handcash_primitives::keys::{
-    anyone_private_key, decrypt_brc2, encrypt_brc2, Counterparty, KeyDeriver, SecretKeyBytes,
+    anyone_private_key, decrypt_brc2, encrypt_brc2, parse_public_key_hex, Counterparty, KeyDeriver,
+    SecretKeyBytes,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -55,7 +56,7 @@ pub fn dev_server_cert_type() -> String {
 /// HandCash's own Toolbox storage server for new keys.
 pub fn default_dev_wallet_storage_url(chain: &str) -> String {
     let suffix = if chain == "main" { "" } else { "-test" };
-    format!("https://handcash-wallet-storage{suffix}.bcryderman.workers.dev")
+    format!("https://wallet-storage{suffix}.handcash.io")
 }
 
 /// Where a v1 or v2 server wallet that saved no storage URL was opened.
@@ -1060,6 +1061,238 @@ fn split_url_parts(url: &str) -> Result<(String, String, String), String> {
     ))
 }
 
+/// Build exact BRC-104 `SimplifiedFetchTransport` general response payload for verification.
+pub fn serialize_brc104_response(
+    request_id: &[u8; 32],
+    status: u16,
+    signed_headers: &[(&str, &str)],
+    body: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + body.len());
+    out.extend_from_slice(request_id);
+    write_brc104_varint(&mut out, status as i64);
+    let mut sorted: Vec<(&str, &str)> = signed_headers.to_vec();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    write_brc104_varint(&mut out, sorted.len() as i64);
+    for (k, v) in sorted {
+        write_brc104_varint(&mut out, k.len() as i64);
+        out.extend_from_slice(k.as_bytes());
+        write_brc104_varint(&mut out, v.len() as i64);
+        out.extend_from_slice(v.as_bytes());
+    }
+    if body.is_empty() {
+        write_brc104_varint(&mut out, -1);
+    } else {
+        write_brc104_varint(&mut out, body.len() as i64);
+        out.extend_from_slice(body);
+    }
+    out
+}
+
+fn extract_brc103_signature_der(
+    init_resp: &Value,
+    header_sig_hex: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let body_sig = match init_resp.get("signature") {
+        Some(Value::Array(arr)) if !arr.is_empty() && arr.len() <= 1024 => {
+            let mut bytes = Vec::with_capacity(arr.len());
+            for v in arr {
+                let b = v
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| "Storage auth response signature contains invalid byte".to_string())?;
+                bytes.push(b);
+            }
+            Some(bytes)
+        }
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            let decoded = decode_hex(s.trim())
+                .map_err(|_| "Storage auth response signature is not valid hex".to_string())?;
+            if decoded.is_empty() || decoded.len() > 1024 {
+                return Err("Storage auth response signature has invalid length".into());
+            }
+            Some(decoded)
+        }
+        Some(_) => return Err("Storage auth response signature is malformed".into()),
+        None => None,
+    };
+    let hdr_sig = match header_sig_hex.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let decoded = decode_hex(s)
+                .map_err(|_| "Storage auth header signature is not valid hex".to_string())?;
+            if decoded.is_empty() || decoded.len() > 1024 {
+                return Err("Storage auth header signature has invalid length".into());
+            }
+            Some(decoded)
+        }
+        None => None,
+    };
+    match (body_sig, hdr_sig) {
+        (Some(b), Some(h)) => {
+            if b != h {
+                return Err("Storage auth body and header signatures disagree".into());
+            }
+            Ok(b)
+        }
+        (Some(b), None) => Ok(b),
+        (None, Some(h)) => Ok(h),
+        (None, None) => Err("Storage auth response missing signature".into()),
+    }
+}
+
+/// Verify a BRC-103 `initialResponse` server handshake (`HC-S27-01`).
+pub fn verify_brc103_initial_response(
+    deriver: &KeyDeriver,
+    client_session_nonce: &str,
+    init_resp: &Value,
+    header_sig_hex: Option<&str>,
+) -> Result<(String, String), String> {
+    let msg_type = init_resp
+        .get("messageType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if msg_type != "initialResponse" {
+        return Err(format!("Storage auth response unexpected messageType: {msg_type}"));
+    }
+    if let Some(version) = init_resp.get("version").and_then(Value::as_str) {
+        if version != AUTH_VERSION {
+            return Err(format!("Unsupported storage auth version: {version}"));
+        }
+    }
+    let peer_identity_key = init_resp
+        .get("identityKey")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 66 && (s.starts_with("02") || s.starts_with("03")))
+        .ok_or_else(|| "Storage auth response missing valid identityKey".to_string())?;
+    parse_public_key_hex(&peer_identity_key)
+        .map_err(|_| "Storage auth response identityKey is not a valid secp256k1 point".to_string())?;
+
+    let your_nonce = init_resp
+        .get("yourNonce")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Storage auth response missing yourNonce".to_string())?;
+    if your_nonce != client_session_nonce {
+        return Err("Storage auth response yourNonce does not match session nonce".into());
+    }
+
+    let peer_nonce = init_resp
+        .get("initialNonce")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Storage auth response missing initialNonce".to_string())?;
+
+    let client_nonce_bytes = base64::engine::general_purpose::STANDARD
+        .decode(client_session_nonce)
+        .map_err(|_| "Invalid client session nonce encoding".to_string())?;
+    let peer_nonce_bytes = base64::engine::general_purpose::STANDARD
+        .decode(peer_nonce)
+        .map_err(|_| "Storage auth response initialNonce is not valid base64".to_string())?;
+    if peer_nonce_bytes.len() < 16 || peer_nonce_bytes.len() > 64 {
+        return Err("Storage auth response initialNonce length out of bounds".into());
+    }
+
+    let sig_der = extract_brc103_signature_der(init_resp, header_sig_hex)?;
+    let mut data_to_verify = Vec::with_capacity(client_nonce_bytes.len() + peer_nonce_bytes.len());
+    data_to_verify.extend_from_slice(&client_nonce_bytes);
+    data_to_verify.extend_from_slice(&peer_nonce_bytes);
+
+    let key_id = format!("{client_session_nonce} {peer_nonce}");
+    let valid = deriver
+        .verify_signature(
+            (2, "auth message signature"),
+            &key_id,
+            Counterparty::PublicKeyHex(peer_identity_key.clone()),
+            false,
+            Some(&data_to_verify),
+            None,
+            &sig_der,
+        )
+        .map_err(|e| format!("Storage auth handshake signature verification error: {e}"))?;
+    if !valid {
+        return Err("Storage auth handshake signature invalid".into());
+    }
+
+    Ok((peer_identity_key, peer_nonce.to_string()))
+}
+
+/// Verify a BRC-103/104 authenticated server HTTP response signature (`HC-S27-01`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_brc104_response(
+    deriver: &KeyDeriver,
+    expected_peer_identity_key: &str,
+    client_session_nonce: &str,
+    expected_request_id: &[u8; 32],
+    expected_request_id_b64: &str,
+    status: u16,
+    response_headers: &[(String, String)],
+    body: &[u8],
+) -> Result<(), String> {
+    let header = |name: &str| -> Option<&str> {
+        response_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+    };
+    let resp_identity = header("x-bsv-auth-identity-key")
+        .ok_or_else(|| "Storage RPC response missing x-bsv-auth-identity-key".to_string())?;
+    if !resp_identity.eq_ignore_ascii_case(expected_peer_identity_key) {
+        return Err("Storage RPC response identity key does not match authenticated server".into());
+    }
+    let resp_nonce = header("x-bsv-auth-nonce")
+        .ok_or_else(|| "Storage RPC response missing x-bsv-auth-nonce".to_string())?;
+    let resp_your_nonce = header("x-bsv-auth-your-nonce")
+        .ok_or_else(|| "Storage RPC response missing x-bsv-auth-your-nonce".to_string())?;
+    if resp_your_nonce != client_session_nonce {
+        return Err("Storage RPC response yourNonce does not match session nonce".into());
+    }
+    let resp_req_id = header("x-bsv-auth-request-id")
+        .ok_or_else(|| "Storage RPC response missing x-bsv-auth-request-id".to_string())?;
+    if resp_req_id != expected_request_id_b64 {
+        return Err("Storage RPC response request ID mismatch".into());
+    }
+    let sig_hex = header("x-bsv-auth-signature")
+        .ok_or_else(|| "Storage RPC response missing x-bsv-auth-signature".to_string())?;
+    let sig_der = decode_hex(sig_hex)
+        .map_err(|_| "Storage RPC response signature is not valid hex".to_string())?;
+    if sig_der.is_empty() || sig_der.len() > 1024 {
+        return Err("Storage RPC response signature has invalid length".into());
+    }
+
+    let mut signed_hdrs: Vec<(String, String)> = response_headers
+        .iter()
+        .filter_map(|(k, v)| {
+            let lower = k.to_ascii_lowercase();
+            let include = (lower.starts_with("x-bsv-") && !lower.starts_with("x-bsv-auth"))
+                || lower == "authorization";
+            include.then(|| (lower, v.clone()))
+        })
+        .collect();
+    signed_hdrs.sort_by(|a, b| a.0.cmp(&b.0));
+    let signed_refs: Vec<(&str, &str)> = signed_hdrs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let payload = serialize_brc104_response(expected_request_id, status, &signed_refs, body);
+    let key_id = format!("{resp_nonce} {client_session_nonce}");
+    let valid = deriver
+        .verify_signature(
+            (2, "auth message signature"),
+            &key_id,
+            Counterparty::PublicKeyHex(expected_peer_identity_key.to_string()),
+            false,
+            Some(&payload),
+            None,
+            &sig_der,
+        )
+        .map_err(|e| format!("Storage RPC response signature verification error: {e}"))?;
+    if !valid {
+        return Err("Storage RPC response signature invalid".into());
+    }
+    Ok(())
+}
+
 struct ToolboxStorageClient {
     http: reqwest::Client,
     endpoint_url: String,
@@ -1067,6 +1300,7 @@ struct ToolboxStorageClient {
     search: String,
     deriver: KeyDeriver,
     identity_key: String,
+    session_nonce: String,
     peer_identity_key: String,
     peer_nonce: String,
     next_id: u64,
@@ -1110,22 +1344,21 @@ impl ToolboxStorageClient {
                 resp.status().as_u16()
             ));
         }
+        let header_sig_hex = resp
+            .headers()
+            .get("x-bsv-auth-signature")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
         let init_resp: Value = resp
             .json()
             .await
             .map_err(|e| format!("Invalid storage auth response: {e}"))?;
-        let peer_identity_key = init_resp
-            .get("identityKey")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Storage auth response missing identityKey".to_string())?;
-        let peer_nonce = init_resp
-            .get("initialNonce")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Storage auth response missing initialNonce".to_string())?
-            .to_string();
+        let (peer_identity_key, peer_nonce) = verify_brc103_initial_response(
+            &deriver,
+            &session_nonce,
+            &init_resp,
+            header_sig_hex.as_deref(),
+        )?;
 
         let mut client = Self {
             http,
@@ -1134,6 +1367,7 @@ impl ToolboxStorageClient {
             search,
             deriver,
             identity_key,
+            session_nonce,
             peer_identity_key,
             peer_nonce,
             next_id: 1,
@@ -1197,14 +1431,30 @@ impl ToolboxStorageClient {
             .await
             .map_err(|e| format!("Storage RPC {method} failed: {e}"))?;
         let status = resp.status();
-        let text = resp
-            .text()
+        let response_headers: Vec<(String, String)> = resp
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str().to_string(), s.to_string())))
+            .collect();
+        let resp_bytes = resp
+            .bytes()
             .await
             .map_err(|e| format!("Storage RPC {method} body error: {e}"))?;
         if !status.is_success() {
+            let text = String::from_utf8_lossy(&resp_bytes);
             return Err(format!("Storage RPC {method} HTTP {}: {text}", status.as_u16()));
         }
-        let parsed: Value = serde_json::from_str(&text)
+        verify_brc104_response(
+            &self.deriver,
+            &self.peer_identity_key,
+            &self.session_nonce,
+            &request_id,
+            &request_id_b64,
+            status.as_u16(),
+            &response_headers,
+            &resp_bytes,
+        )?;
+        let parsed: Value = serde_json::from_slice(&resp_bytes)
             .map_err(|e| format!("Storage RPC {method} invalid JSON: {e}"))?;
         if let Some(err) = parsed.get("error") {
             let msg = err
@@ -2055,12 +2305,12 @@ mod tests {
             Some("Old Staging Key")
         );
 
-        // Generate a new key: allocates n=4, uses handcash-wallet-storage, issues BRC-52 cert
+        // Generate a new key: allocates n=4, uses pinned wallet-storage.handcash.io, issues BRC-52 cert
         let n = generate_dev_key(&svc).unwrap();
         assert_eq!(n, 4);
         let env = export_dev_key_config(&svc, 4).unwrap();
         assert!(env.contains("SERVER_PRIVATE_KEY="));
-        assert!(env.contains("WALLET_STORAGE_URL=https://handcash-wallet-storage.bcryderman.workers.dev"));
+        assert!(env.contains("WALLET_STORAGE_URL=https://wallet-storage.handcash.io"));
         assert!(env.contains("BSV_NETWORK=main"));
         assert!(env.contains("SERVER_CERTIFICATE="));
 
@@ -2124,5 +2374,320 @@ mod tests {
             fee_shortfall("Insufficient funds (42 more satoshis are needed, for a total of 500)"),
             Some(42)
         );
+    }
+
+    #[test]
+    fn default_dev_wallet_storage_urls_use_pinned_handcash_domain() {
+        assert_eq!(default_dev_wallet_storage_url("main"), "https://wallet-storage.handcash.io");
+        assert_eq!(default_dev_wallet_storage_url("test"), "https://wallet-storage-test.handcash.io");
+        assert!(!default_dev_wallet_storage_url("main").contains("workers.dev"));
+        assert!(!default_dev_wallet_storage_url("test").contains("workers.dev"));
+    }
+
+    #[test]
+    fn brc103_initial_response_verifies_valid_and_rejects_forged_handshakes() {
+        let client_sk = SecretKeyBytes::from_hex(&"11".repeat(32)).unwrap();
+        let server_sk = SecretKeyBytes::from_hex(&"33".repeat(32)).unwrap();
+        let rogue_sk = SecretKeyBytes::from_hex(&"44".repeat(32)).unwrap();
+        let client_ik = client_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let server_ik = server_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let client_deriver = KeyDeriver::new(client_sk);
+        let server_deriver = KeyDeriver::new(server_sk);
+        let rogue_deriver = KeyDeriver::new(rogue_sk);
+
+        let client_nonce = base64::engine::general_purpose::STANDARD.encode([0x1au8; 32]);
+        let server_nonce = base64::engine::general_purpose::STANDARD.encode([0x2bu8; 32]);
+        let mut preimage = Vec::new();
+        preimage.extend_from_slice(&[0x1au8; 32]);
+        preimage.extend_from_slice(&[0x2bu8; 32]);
+        let key_id = format!("{client_nonce} {server_nonce}");
+        let valid_sig = server_deriver
+            .create_signature(
+                (2, "auth message signature"),
+                &key_id,
+                Counterparty::PublicKeyHex(client_ik.clone()),
+                Some(&preimage),
+                None,
+            )
+            .unwrap();
+
+        // 1. Valid BRC-103 initialResponse (JSON byte-array signature) succeeds.
+        let valid_resp = json!({
+            "version": AUTH_VERSION,
+            "messageType": "initialResponse",
+            "identityKey": server_ik,
+            "initialNonce": server_nonce,
+            "yourNonce": client_nonce,
+            "signature": valid_sig.iter().map(|&b| b as u64).collect::<Vec<_>>(),
+        });
+        let (ik, pn) = verify_brc103_initial_response(&client_deriver, &client_nonce, &valid_resp, None).unwrap();
+        assert_eq!(ik, server_ik);
+        assert_eq!(pn, server_nonce);
+
+        // 2. Missing signature rejected.
+        let missing_sig = json!({
+            "version": AUTH_VERSION,
+            "messageType": "initialResponse",
+            "identityKey": server_ik,
+            "initialNonce": server_nonce,
+            "yourNonce": client_nonce,
+        });
+        assert!(verify_brc103_initial_response(&client_deriver, &client_nonce, &missing_sig, None).is_err());
+
+        // 3. Forged signature (signed by rogue key claiming server_ik) rejected.
+        let rogue_sig = rogue_deriver
+            .create_signature(
+                (2, "auth message signature"),
+                &key_id,
+                Counterparty::PublicKeyHex(client_ik),
+                Some(&preimage),
+                None,
+            )
+            .unwrap();
+        let forged_resp = json!({
+            "version": AUTH_VERSION,
+            "messageType": "initialResponse",
+            "identityKey": server_ik,
+            "initialNonce": server_nonce,
+            "yourNonce": client_nonce,
+            "signature": encode_hex(&rogue_sig),
+        });
+        assert!(verify_brc103_initial_response(&client_deriver, &client_nonce, &forged_resp, None).is_err());
+
+        // 4. Flipped byte in valid signature rejected.
+        let mut flipped = valid_sig.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        let tampered_resp = json!({
+            "version": AUTH_VERSION,
+            "messageType": "initialResponse",
+            "identityKey": server_ik,
+            "initialNonce": server_nonce,
+            "yourNonce": client_nonce,
+            "signature": encode_hex(&flipped),
+        });
+        assert!(verify_brc103_initial_response(&client_deriver, &client_nonce, &tampered_resp, None).is_err());
+
+        // 5. Echoed yourNonce mismatch rejected.
+        let wrong_nonce = base64::engine::general_purpose::STANDARD.encode([0x99u8; 32]);
+        assert!(verify_brc103_initial_response(&client_deriver, &wrong_nonce, &valid_resp, None).is_err());
+    }
+
+    #[test]
+    fn brc104_response_verifies_valid_and_rejects_forged_or_tampered_responses() {
+        let client_sk = SecretKeyBytes::from_hex(&"55".repeat(32)).unwrap();
+        let server_sk = SecretKeyBytes::from_hex(&"66".repeat(32)).unwrap();
+        let client_ik = client_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let server_ik = server_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let client_deriver = KeyDeriver::new(client_sk);
+        let server_deriver = KeyDeriver::new(server_sk);
+
+        let client_session_nonce = base64::engine::general_purpose::STANDARD.encode([0x11u8; 32]);
+        let server_msg_nonce = base64::engine::general_purpose::STANDARD.encode([0x22u8; 32]);
+        let request_id = [0x33u8; 32];
+        let request_id_b64 = base64::engine::general_purpose::STANDARD.encode(request_id);
+        let body = br#"{"jsonrpc":"2.0","result":{"ok":true},"id":1}"#;
+
+        let payload = serialize_brc104_response(&request_id, 200, &[], body);
+        let sig = server_deriver
+            .create_signature(
+                (2, "auth message signature"),
+                &format!("{server_msg_nonce} {client_session_nonce}"),
+                Counterparty::PublicKeyHex(client_ik),
+                Some(&payload),
+                None,
+            )
+            .unwrap();
+        let headers = vec![
+            ("x-bsv-auth-version".into(), AUTH_VERSION.into()),
+            ("x-bsv-auth-identity-key".into(), server_ik.clone()),
+            ("x-bsv-auth-nonce".into(), server_msg_nonce),
+            ("x-bsv-auth-your-nonce".into(), client_session_nonce.clone()),
+            ("x-bsv-auth-request-id".into(), request_id_b64.clone()),
+            ("x-bsv-auth-signature".into(), encode_hex(&sig)),
+        ];
+        assert!(verify_brc104_response(
+            &client_deriver,
+            &server_ik,
+            &client_session_nonce,
+            &request_id,
+            &request_id_b64,
+            200,
+            &headers,
+            body,
+        )
+        .is_ok());
+
+        // Tampered response body rejected.
+        assert!(verify_brc104_response(
+            &client_deriver,
+            &server_ik,
+            &client_session_nonce,
+            &request_id,
+            &request_id_b64,
+            200,
+            &headers,
+            br#"{"jsonrpc":"2.0","result":{"ok":false},"id":1}"#
+        )
+        .is_err());
+
+        // Missing auth headers rejected.
+        assert!(verify_brc104_response(
+            &client_deriver,
+            &server_ik,
+            &client_session_nonce,
+            &request_id,
+            &request_id_b64,
+            200,
+            &[],
+            body,
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn toolbox_storage_client_rejects_forged_server_handshake_over_http() {
+        use std::io::Read as _;
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let fake_server_sk = SecretKeyBytes::from_hex(&"77".repeat(32)).unwrap();
+        let fake_server_ik = fake_server_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let server_handle = std::thread::spawn(move || {
+            if let Ok(mut req) = server.recv() {
+                let mut body = String::new();
+                let _ = req.as_reader().read_to_string(&mut body);
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                let client_nonce = parsed["initialNonce"].as_str().unwrap_or("");
+                let server_nonce = base64::engine::general_purpose::STANDARD.encode([0xabu8; 32]);
+                let forged = json!({
+                    "version": AUTH_VERSION,
+                    "messageType": "initialResponse",
+                    "identityKey": fake_server_ik,
+                    "initialNonce": server_nonce,
+                    "yourNonce": client_nonce,
+                    "signature": "3045022100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0220bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                })
+                .to_string();
+                let resp = tiny_http::Response::from_string(forged).with_header(
+                    tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap(),
+                );
+                let _ = req.respond(resp);
+            }
+        });
+
+        let client_sk = SecretKeyBytes::from_hex(&"88".repeat(32)).unwrap();
+        let url = format!("http://{addr}/");
+        let err = ToolboxStorageClient::connect(client_sk, &url)
+            .await
+            .err()
+            .expect("forged BRC-103 server handshake must be rejected");
+        assert!(err.contains("signature"), "{err}");
+        let _ = server_handle.join();
+    }
+
+    #[tokio::test]
+    async fn toolbox_storage_client_accepts_valid_brc103_and_rejects_forged_rpc_response() {
+        use std::io::Read as _;
+        let run_case = |tamper_rpc_sig: bool| async move {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let addr = server.server_addr().to_ip().unwrap();
+            let server_sk = SecretKeyBytes::from_hex(&"91".repeat(32)).unwrap();
+            let server_ik = server_sk.public_key_hex().unwrap().to_ascii_lowercase();
+            let server_deriver = KeyDeriver::new(server_sk);
+            let handle = std::thread::spawn(move || {
+                let server_nonce_bytes = [0x42u8; 32];
+                let server_nonce =
+                    base64::engine::general_purpose::STANDARD.encode(server_nonce_bytes);
+                let mut client_nonce = String::new();
+                let mut client_ik = String::new();
+                let expected_reqs = if tamper_rpc_sig { 2 } else { 3 };
+                for _ in 0..expected_reqs {
+                    let Ok(mut req) = server.recv() else { break };
+                    let path = req.url().to_string();
+                    let mut body = String::new();
+                    let _ = req.as_reader().read_to_string(&mut body);
+                    if path == "/.well-known/auth" {
+                        let parsed: Value = serde_json::from_str(&body).unwrap();
+                        client_nonce = parsed["initialNonce"].as_str().unwrap().to_string();
+                        client_ik = parsed["identityKey"].as_str().unwrap().to_string();
+                        let c_bytes = base64::engine::general_purpose::STANDARD
+                            .decode(&client_nonce)
+                            .unwrap();
+                        let mut preimage = Vec::new();
+                        preimage.extend_from_slice(&c_bytes);
+                        preimage.extend_from_slice(&server_nonce_bytes);
+                        let sig = server_deriver
+                            .create_signature(
+                                (2, "auth message signature"),
+                                &format!("{client_nonce} {server_nonce}"),
+                                Counterparty::PublicKeyHex(client_ik.clone()),
+                                Some(&preimage),
+                                None,
+                            )
+                            .unwrap();
+                        let reply = json!({
+                            "version": AUTH_VERSION,
+                            "messageType": "initialResponse",
+                            "identityKey": server_ik,
+                            "initialNonce": server_nonce,
+                            "yourNonce": client_nonce,
+                            "signature": sig.iter().map(|&b| b as u64).collect::<Vec<_>>(),
+                        })
+                        .to_string();
+                        let resp = tiny_http::Response::from_string(reply).with_header(
+                            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                                .unwrap(),
+                        );
+                        let _ = req.respond(resp);
+                    } else {
+                        let req_id_b64 = req
+                            .headers()
+                            .iter()
+                            .find(|h| h.field.equiv("x-bsv-auth-request-id"))
+                            .unwrap()
+                            .value
+                            .as_str()
+                            .to_string();
+                        let req_id_vec = base64::engine::general_purpose::STANDARD
+                            .decode(&req_id_b64)
+                            .unwrap();
+                        let req_id: [u8; 32] = req_id_vec.try_into().unwrap();
+                        let rpc_body = r#"{"jsonrpc":"2.0","result":{"ok":true},"id":1}"#;
+                        let msg_nonce = base64::engine::general_purpose::STANDARD.encode([0x55u8; 32]);
+                        let payload = serialize_brc104_response(&req_id, 200, &[], rpc_body.as_bytes());
+                        let mut sig = server_deriver
+                            .create_signature(
+                                (2, "auth message signature"),
+                                &format!("{msg_nonce} {client_nonce}"),
+                                Counterparty::PublicKeyHex(client_ik.clone()),
+                                Some(&payload),
+                                None,
+                            )
+                            .unwrap();
+                        if tamper_rpc_sig {
+                            let last = sig.len() - 1;
+                            sig[last] ^= 0xff;
+                        }
+                        let resp = tiny_http::Response::from_string(rpc_body)
+                            .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap())
+                            .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-version"[..], AUTH_VERSION.as_bytes()).unwrap())
+                            .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-identity-key"[..], server_ik.as_bytes()).unwrap())
+                            .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-nonce"[..], msg_nonce.as_bytes()).unwrap())
+                            .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-your-nonce"[..], client_nonce.as_bytes()).unwrap())
+                            .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-request-id"[..], req_id_b64.as_bytes()).unwrap())
+                            .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-signature"[..], encode_hex(&sig).as_bytes()).unwrap());
+                        let _ = req.respond(resp);
+                    }
+                }
+            });
+            let client_sk = SecretKeyBytes::from_hex(&"92".repeat(32)).unwrap();
+            let res = ToolboxStorageClient::connect(client_sk, &format!("http://{addr}/")).await;
+            let _ = handle.join();
+            res
+        };
+
+        assert!(run_case(false).await.is_ok(), "valid BRC-103/104 server must succeed");
+        let err = run_case(true).await.err().expect("tampered BRC-104 RPC response must fail");
+        assert!(err.contains("signature"), "{err}");
     }
 }

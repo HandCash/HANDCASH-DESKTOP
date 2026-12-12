@@ -55,8 +55,18 @@ impl Bump {
             for _ in 0..n_leaves {
                 let offset = r.read_varint()?;
                 let flags = r.read_u8()?;
+                if (flags & !(FLAG_DUPLICATE | FLAG_TXID)) != 0 {
+                    return Err(BitcoinError::InvalidBump(format!(
+                        "unknown BUMP leaf flags 0x{flags:02x}"
+                    )));
+                }
                 let duplicate = (flags & FLAG_DUPLICATE) != 0;
                 let txid = (flags & FLAG_TXID) != 0;
+                if duplicate && txid {
+                    return Err(BitcoinError::InvalidBump(
+                        "BUMP leaf cannot be both duplicate and txid".into(),
+                    ));
+                }
                 let hash = if duplicate {
                     None
                 } else {
@@ -111,16 +121,24 @@ impl Bump {
         txid_be.copy_from_slice(&decoded);
         let txid_le = reverse_32(txid_be);
 
-        let level0 = self
-            .path
-            .first()
-            .ok_or_else(|| BitcoinError::InvalidBump("empty path".into()))?;
-        let start_leaf = level0
+        if self.path.is_empty() || self.path.len() > 64 {
+            return Err(BitcoinError::InvalidBump(format!(
+                "invalid BUMP tree height {}",
+                self.path.len()
+            )));
+        }
+        let level0 = &self.path[0];
+        let mut matching_leaves = level0
             .iter()
-            .find(|l| l.hash == Some(txid_le))
-            .ok_or_else(|| {
-                BitcoinError::SpvFailed(format!("txid {txid_hex} not found at BUMP level 0"))
-            })?;
+            .filter(|l| !l.duplicate && l.hash == Some(txid_le));
+        let start_leaf = matching_leaves.next().ok_or_else(|| {
+            BitcoinError::SpvFailed(format!("txid {txid_hex} not found at BUMP level 0"))
+        })?;
+        if matching_leaves.next().is_some() {
+            return Err(BitcoinError::InvalidBump(
+                "duplicate txid leaf at BUMP level 0".into(),
+            ));
+        }
 
         // Special case: single-tx coinbase block (tree_height == 1 and offset == 0).
         if self.path.len() == 1 && level0.len() == 1 && start_leaf.offset == 0 {
@@ -130,10 +148,15 @@ impl Bump {
         let mut working_offset = start_leaf.offset;
         let mut working_hash = txid_le;
 
-        for level in &self.path {
+        for (depth, level) in self.path.iter().enumerate() {
             let mut by_offset: HashMap<u64, &BumpLeaf> = HashMap::with_capacity(level.len());
             for leaf in level {
-                by_offset.insert(leaf.offset, leaf);
+                if by_offset.insert(leaf.offset, leaf).is_some() {
+                    return Err(BitcoinError::InvalidBump(format!(
+                        "duplicate offset {} at BUMP level {depth}",
+                        leaf.offset
+                    )));
+                }
             }
             let sibling_offset = working_offset ^ 1;
             let sibling = by_offset.get(&sibling_offset).ok_or_else(|| {
@@ -142,6 +165,12 @@ impl Bump {
                 ))
             })?;
             let sibling_hash = if sibling.duplicate {
+                // Only an odd (right-hand) sibling may duplicate its left neighbor in Bitcoin Merkle trees.
+                if (sibling_offset & 1) == 0 {
+                    return Err(BitcoinError::InvalidBump(format!(
+                        "duplicate flag on even sibling offset {sibling_offset} at level {depth}"
+                    )));
+                }
                 working_hash
             } else {
                 sibling.hash.ok_or_else(|| {
@@ -158,6 +187,12 @@ impl Bump {
             }
             working_hash = double_sha256(&pair);
             working_offset >>= 1;
+        }
+
+        if working_offset != 0 {
+            return Err(BitcoinError::SpvFailed(format!(
+                "BUMP path terminated at non-root offset {working_offset}"
+            )));
         }
 
         Ok(encode_hex(&reverse_32(working_hash)))
@@ -251,5 +286,45 @@ mod tests {
             parsed.compute_merkle_root(&tx2_display).unwrap(),
             expected_root
         );
+    }
+
+    #[test]
+    fn rejects_spoofed_bumps_duplicate_offsets_even_duplicate_and_non_root_termination() {
+        let tx0 = [0x11u8; 32];
+        let tx0_hex = encode_hex(&reverse_32(tx0));
+
+        // 1. Non-root termination: offset 4 with tree height 1 terminates at offset 2 != 0.
+        let short_bump = Bump {
+            block_height: 850_000,
+            path: vec![vec![
+                BumpLeaf { offset: 4, hash: Some(tx0), txid: true, duplicate: false },
+                BumpLeaf { offset: 5, hash: Some([0x22; 32]), txid: false, duplicate: false },
+            ]],
+        };
+        let err = short_bump.compute_merkle_root(&tx0_hex).unwrap_err();
+        assert!(err.to_string().contains("non-root"), "unexpected: {err}");
+
+        // 2. Duplicate flag on even (left) sibling offset 0 is invalid in Bitcoin Merkle trees.
+        let even_dup_bump = Bump {
+            block_height: 850_000,
+            path: vec![vec![
+                BumpLeaf { offset: 0, hash: None, txid: false, duplicate: true },
+                BumpLeaf { offset: 1, hash: Some(tx0), txid: true, duplicate: false },
+            ]],
+        };
+        let err = even_dup_bump.compute_merkle_root(&tx0_hex).unwrap_err();
+        assert!(err.to_string().contains("even sibling"), "unexpected: {err}");
+
+        // 3. Duplicate offsets in the same BUMP level must be rejected.
+        let dup_offset_bump = Bump {
+            block_height: 850_000,
+            path: vec![vec![
+                BumpLeaf { offset: 0, hash: Some(tx0), txid: true, duplicate: false },
+                BumpLeaf { offset: 1, hash: Some([0x22; 32]), txid: false, duplicate: false },
+                BumpLeaf { offset: 1, hash: Some([0x33; 32]), txid: false, duplicate: false },
+            ]],
+        };
+        let err = dup_offset_bump.compute_merkle_root(&tx0_hex).unwrap_err();
+        assert!(err.to_string().contains("duplicate offset"), "unexpected: {err}");
     }
 }

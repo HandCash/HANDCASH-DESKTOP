@@ -209,7 +209,7 @@ pub struct LegScript {
     pub amount: u128,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PresignRefundReq {
     pub vout: u32,
@@ -767,9 +767,7 @@ pub fn next_settle_step(terms: &SwapTerms, f: &SettleFacts) -> SettleStep {
             outcome: SettleOutcome::Unsent,
         };
     }
-    if f.own.started && !f.own.funded {
-        return SettleStep::Fund;
-    }
+    // Enforce decline and funding deadlines regardless of `f.own.started` (`HC-S23-06`).
     if f.declined && !f.own.funded {
         return SettleStep::Done {
             outcome: SettleOutcome::Declined,
@@ -972,6 +970,8 @@ pub struct OwnLeg {
     pub presign_asked_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub funding: Option<FundingRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_raw_tx: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub funding_started_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1011,6 +1011,10 @@ pub struct PeerLeg {
     pub claim_template: Option<StoredClaimTemplate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tower: Option<TowerState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cosigned_txid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cosigned_refunds: Option<Vec<PresignRefundReq>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1095,69 +1099,94 @@ pub fn read_settle_state(services: &AppServices) -> SettleState {
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
+/// Atomically read-modify-write the active account's `SettleState` via `DurableStore::update_json` (`HC-S23-05`).
+fn update_settle_state<F, R>(services: &AppServices, f: F) -> Result<R, String>
+where
+    F: FnOnce(&mut SettleState) -> Result<R, String>,
+{
+    let summary = services
+        .current_session_summary()
+        .ok_or_else(|| "Wallet locked".to_string())?;
+    let key = settle_storage_key(&summary);
+    let out = services
+        .durable
+        .update_json::<SettleState, _, _>(&key, SettleState::default, f)?;
+    services.bump_patch();
+    Ok(out)
+}
+
 pub fn write_settle_state(services: &AppServices, state: &SettleState) -> Result<(), String> {
     let summary = services
         .current_session_summary()
         .ok_or_else(|| "Wallet locked".to_string())?;
     let key = settle_storage_key(&summary);
     let json = serde_json::to_string(state).map_err(|e| e.to_string())?;
-    if services.durable.get(&key).as_deref() == Some(json.as_str()) {
-        return Ok(());
-    }
-    services.durable.set(&key, &json, true);
+    services.durable.try_set(&key, &json, false)?;
     services.bump_patch();
     Ok(())
 }
 
 pub fn put_swap(services: &AppServices, record: SettleRecord) -> Result<(), String> {
-    let mut state = read_settle_state(services);
-    state.swaps.insert(record.terms.swap_id.clone(), record);
-    write_settle_state(services, &state)
+    update_settle_state(services, |state| {
+        state.swaps.insert(record.terms.swap_id.clone(), record);
+        Ok(())
+    })
 }
 
 pub fn update_swap<F>(services: &AppServices, swap_id: &str, edit: F) -> Option<SettleRecord>
 where
     F: FnOnce(&mut SettleRecord) -> bool,
 {
-    let mut state = read_settle_state(services);
-    let cur = state.swaps.get_mut(swap_id)?;
-    if !edit(cur) {
-        return Some(cur.clone());
+    let summary = services.current_session_summary()?;
+    let key = settle_storage_key(&summary);
+    let res = services
+        .durable
+        .update_json::<SettleState, _, _>(&key, SettleState::default, |state| {
+            let Some(cur) = state.swaps.get_mut(swap_id) else {
+                return Ok((None, false));
+            };
+            if !edit(cur) {
+                return Ok((Some(cur.clone()), false));
+            }
+            cur.updated_at = now_ms();
+            Ok((Some(cur.clone()), true))
+        })
+        .ok()?;
+    if res.1 {
+        services.bump_patch();
     }
-    cur.updated_at = now_ms();
-    let updated = cur.clone();
-    let _ = write_settle_state(services, &state);
-    Some(updated)
+    res.0
 }
 
 pub fn remember_published_offer(
     services: &AppServices,
     offer: SignedSwapOffer,
 ) -> Result<(), String> {
-    let mut state = read_settle_state(services);
-    state.offers.insert(
-        offer.offer.nonce.clone(),
-        PublishedOffer {
-            offer,
-            state: "open".into(),
-            swap_id: None,
-            cancelled_at: None,
-            filled_reported: None,
-        },
-    );
-    write_settle_state(services, &state)
+    update_settle_state(services, |state| {
+        state.offers.insert(
+            offer.offer.nonce.clone(),
+            PublishedOffer {
+                offer,
+                state: "open".into(),
+                swap_id: None,
+                cancelled_at: None,
+                filled_reported: None,
+            },
+        );
+        Ok(())
+    })
 }
 
 pub fn mark_offer_cancelled(services: &AppServices, nonce: &str) -> Result<(), String> {
-    let mut state = read_settle_state(services);
-    if let Some(held) = state.offers.get_mut(nonce) {
-        held.state = "cancelled".into();
-        if held.cancelled_at.is_none() {
-            held.cancelled_at = Some(now_ms());
+    update_settle_state(services, |state| {
+        if let Some(held) = state.offers.get_mut(nonce) {
+            held.state = "cancelled".into();
+            if held.cancelled_at.is_none() {
+                held.cancelled_at = Some(now_ms());
+            }
         }
-        write_settle_state(services, &state)?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub fn own_taken_of(services: &AppServices) -> HashMap<String, u128> {
@@ -1494,9 +1523,10 @@ pub async fn take_swap_offer(
     )
     .await
     {
-        let mut st = read_settle_state(services);
-        st.swaps.remove(&terms.swap_id);
-        let _ = write_settle_state(services, &st);
+        let _ = update_settle_state(services, |st| {
+            st.swaps.remove(&terms.swap_id);
+            Ok(())
+        });
         return Err(err);
     }
     // Kick off immediate settlement pass (taker v2 locks immediately).
@@ -1596,27 +1626,23 @@ fn coin_client(endpoints: &SettleEndpoints) -> Result<CoinChainClient, String> {
     }
 }
 
-async fn bsv_prove_lock(
-    services: &AppServices,
+/// Pure anchored SPV verifier for BSV HTLC lock proofs (`HC-S23-01`).
+///
+/// Enforces output script + satoshi match AND full cryptographic [`handcash_bitcoin::verify_beef_spv`]
+/// verification against `header_chain`. Never trusts unverified BUMPs or raw BEEF claims.
+fn verify_bsv_lock_beef_with_chain<H: handcash_bitcoin::header::HeaderChainView + ?Sized>(
     txid: &str,
     vout: u32,
     lock: &LegScript,
-    beef_b64: Option<&str>,
-    endpoints: &SettleEndpoints,
+    raw_beef: &[u8],
+    header_chain: &H,
 ) -> LockSighting {
-    let Some(b64) = beef_b64 else {
-        return LockSighting::Unchecked;
-    };
-    let Ok(raw) = BASE64.decode(b64) else {
-        return LockSighting::Refused {
-            reason: "malformed: invalid base64 BEEF".into(),
-        };
-    };
-    let Ok(beef) = Beef::from_bytes(&raw) else {
+    let Ok(mut beef) = Beef::from_bytes(raw_beef) else {
         return LockSighting::Refused {
             reason: "malformed: invalid BEEF".into(),
         };
     };
+    beef.link_matching_bumps();
     let Some(tx) = beef.find_tx(txid) else {
         return LockSighting::Refused {
             reason: "malformed: txid missing from BEEF".into(),
@@ -1637,37 +1663,98 @@ async fn bsv_prove_lock(
             reason: format!("under-backed: {} vs {}", out.satoshis, lock.amount),
         };
     }
-    if beef.has_matching_bump(txid) {
-        return LockSighting::Buried { block_time: None };
-    }
-    // Check chain confirmation via WhatsOnChain / custom BSV endpoint.
-    let net = services
-        .current_session_summary()
-        .map(|s| if s.chain == "test" { "test" } else { "main" })
-        .unwrap_or("main");
-    let base = endpoints
-        .bsv_woc_base
-        .clone()
-        .unwrap_or_else(|| format!("https://api.whatsonchain.com/v1/bsv/{net}"));
-    if let Ok(client) = http_client() {
-        let url = format!("{base}/tx/hash/{txid}");
-        if let Ok(res) = client.get(&url).send().await {
-            if res.status().is_success() {
-                if let Ok(body) = res.json::<Value>().await {
-                    let confs = body
-                        .get("confirmations")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    if confs >= 1 {
-                        let bt = body.get("blocktime").and_then(Value::as_u64);
-                        return LockSighting::Buried { block_time: bt };
-                    }
-                    return LockSighting::Unconfirmed;
-                }
+    match handcash_bitcoin::verify_beef_spv(&beef, Some(txid), header_chain) {
+        Ok(verified) => {
+            if let Some(height) = verified.mined_block_height {
+                let block_time = header_chain
+                    .verified_header(height)
+                    .map(|h| h.time as u64);
+                LockSighting::Buried { block_time }
+            } else {
+                LockSighting::Unconfirmed
             }
         }
+        Err(e) => LockSighting::Refused {
+            reason: format!("spv: {e}"),
+        },
     }
-    LockSighting::Unconfirmed
+}
+
+async fn bsv_prove_lock(
+    services: &AppServices,
+    txid: &str,
+    vout: u32,
+    lock: &LegScript,
+    beef_b64: Option<&str>,
+    _endpoints: &SettleEndpoints,
+) -> LockSighting {
+    let Some(b64) = beef_b64 else {
+        return LockSighting::Unchecked;
+    };
+    let Ok(raw) = BASE64.decode(b64) else {
+        return LockSighting::Refused {
+            reason: "malformed: invalid base64 BEEF".into(),
+        };
+    };
+    let Ok(mut beef) = Beef::from_bytes(&raw) else {
+        return LockSighting::Refused {
+            reason: "malformed: invalid BEEF".into(),
+        };
+    };
+    beef.link_matching_bumps();
+    let Some(tx) = beef.find_tx(txid) else {
+        return LockSighting::Refused {
+            reason: "malformed: txid missing from BEEF".into(),
+        };
+    };
+    let Some(out) = tx.outputs.get(vout as usize) else {
+        return LockSighting::Refused {
+            reason: "wrong-script: missing vout".into(),
+        };
+    };
+    if out.locking_script != lock.script_pub_key {
+        return LockSighting::Refused {
+            reason: "wrong-script: output does not match agreed HTLC".into(),
+        };
+    }
+    if (out.satoshis as u128) != lock.amount {
+        return LockSighting::Refused {
+            reason: format!("under-backed: {} vs {}", out.satoshis, lock.amount),
+        };
+    }
+    // HC-S23-01: Never trust unverified BUMPs or unauthenticated REST confirmation counts.
+    // Every BSV HTLC lock proof must pass full anchored W1.1 verify_beef_spv verification.
+    let allow_upgrade = !services.is_network_disabled();
+    match services
+        .engine
+        .verify_beef_spv_for_active(raw.clone(), txid, allow_upgrade)
+        .await
+    {
+        Ok((verified, block_time)) => {
+            if verified.mined_block_height.is_some() {
+                LockSighting::Buried { block_time }
+            } else {
+                LockSighting::Unconfirmed
+            }
+        }
+        Err(handcash_engine::EngineError::NoActiveAccount) => {
+            let net = services
+                .current_session_summary()
+                .map(|s| {
+                    if s.chain == "test" {
+                        handcash_bitcoin::header::Network::Testnet
+                    } else {
+                        handcash_bitcoin::header::Network::Mainnet
+                    }
+                })
+                .unwrap_or(handcash_bitcoin::header::Network::Mainnet);
+            let chain = handcash_bitcoin::header::HeaderChain::for_network(net);
+            verify_bsv_lock_beef_with_chain(txid, vout, lock, &raw, &chain)
+        }
+        Err(e) => LockSighting::Refused {
+            reason: format!("spv: {e}"),
+        },
+    }
 }
 
 async fn prove_lock(
@@ -1951,107 +2038,215 @@ async fn fund_own_leg(
     let (main_out, fee_out) = leg_outputs(&agreed, leg_id)?;
 
     let (funding, beef_b64) = if leg.chain == MarketCoin::Bsv {
-        let mut outputs = vec![SendOutputSpec {
-            locking_script: main_out.script_pub_key.clone(),
-            satoshis: main_out.amount as u64,
-        }];
-        if let Some(ref f) = fee_out {
-            outputs.push(SendOutputSpec {
-                locking_script: f.script_pub_key.clone(),
-                satoshis: f.amount as u64,
+        let prep = if let Some(existing) = r.own.prepared.clone() {
+            existing
+        } else if r.terms.v == 1 {
+            return Err("v1 BSV lock missing prepared presigned transaction".into());
+        } else {
+            let mut outputs = vec![SendOutputSpec {
+                locking_script: main_out.script_pub_key.clone(),
+                satoshis: main_out.amount as u64,
+            }];
+            if let Some(ref f) = fee_out {
+                outputs.push(SendOutputSpec {
+                    locking_script: f.script_pub_key.clone(),
+                    satoshis: f.amount as u64,
+                });
+            }
+            // Build nosend first so funding outpoint + custody journal are persisted BEFORE broadcast (`HC-S23-03`).
+            let res = services
+                .create_brc100_action_with_outputs_async(
+                    outputs,
+                    Vec::new(),
+                    format!("Swap lock {}", &r.terms.swap_id[..8]),
+                    None,
+                    false,
+                    false,
+                    true,
+                )
+                .await?;
+            let created = PreparedBsvLock {
+                txid: res.txid,
+                beef: BASE64.encode(&res.atomic_beef),
+            };
+            update_swap(services, &r.terms.swap_id, |x| {
+                x.own.prepared = Some(created.clone());
+                true
             });
+            created
+        };
+        let main_refund_rec = r.own.refunds.as_ref().and_then(|v| v.first().cloned());
+        let fee_refund_rec = r.own.refunds.as_ref().and_then(|v| v.get(1).cloned());
+        if r.terms.v == 1 {
+            let expected_count = if fee_out.is_some() { 2 } else { 1 };
+            let all_cosigned = r
+                .own
+                .refunds
+                .as_ref()
+                .is_some_and(|v| v.len() == expected_count && v.iter().all(|rf| rf.cosig.is_some()));
+            if !all_cosigned {
+                return Err("v1 BSV lock cannot broadcast until all refund co-signatures are verified".into());
+            }
         }
-        update_swap(services, &r.terms.swap_id, |x| {
-            x.own.funding_started_at = Some(now_ms());
-            true
-        });
-        let res = services
-            .create_brc100_action_with_outputs_async(
-                outputs,
-                Vec::new(),
-                format!("Swap lock {}", &r.terms.swap_id[..8]),
-                None,
-                true,
-                false,
-                true,
-            )
-            .await?;
-        let beef_str = BASE64.encode(&res.atomic_beef);
         let f_ref = FundingRef {
-            txid: res.txid.clone(),
+            txid: prep.txid.clone(),
             main: 0,
             fee: fee_out.as_ref().map(|_| 1),
             beef: None,
         };
-        update_swap(services, &r.terms.swap_id, |x| {
-            x.own.prepared = Some(PreparedBsvLock {
-                txid: res.txid.clone(),
-                beef: beef_str.clone(),
-            });
-            x.own.funding = Some(f_ref.clone());
-            true
-        });
-        (f_ref, Some(beef_str))
-    } else if leg.chain == MarketCoin::ArcUsd {
-        let (_, arc_addr_opt) = htlc_output(MarketCoin::ArcUsd, &main_out.script_pub_key)?;
-        let arc_addr = arc_addr_opt
-            .ok_or_else(|| "Arc USDC HTLC output did not yield a valid 0x address".to_string())?;
-        update_swap(services, &r.terms.swap_id, |x| {
-            x.own.funding_started_at = Some(now_ms());
-            true
-        });
-        let paid = crate::arc_usd::send_arc_usd_async(
+        // Persist custody journal & funding outpoint BEFORE broadcasting (`HC-S23-03`, `HC-S23-04`).
+        journal_swap_lock(
             services,
-            &arc_addr,
+            summary,
+            &agreed,
+            r.role,
+            "own",
+            &f_ref.txid,
+            f_ref.main,
             main_out.amount,
             None,
-            None,
-        )
-        .await?;
-        let f_ref = FundingRef {
-            txid: paid.txid,
-            main: 0,
-            fee: None,
-            beef: None,
-        };
-        update_swap(services, &r.terms.swap_id, |x| {
-            x.own.funding = Some(f_ref.clone());
-            true
-        });
-        (f_ref, None)
-    } else {
-        let client = coin_client(endpoints)?;
-        let own_addr = derive_native_coin_address(root, leg.chain, false)?;
-        let utxos = client.address_utxos(leg.chain, &own_addr).await?;
-        let fee_rate = client.fee_rate(leg.chain).await;
-        let mut outs = vec![(main_out.script_pub_key.clone(), main_out.amount as u64)];
-        if let Some(ref f) = fee_out {
-            outs.push((f.script_pub_key.clone(), f.amount as u64));
+            main_refund_rec,
+        );
+        if let (Some(ref fo), Some(fv)) = (&fee_out, f_ref.fee) {
+            journal_swap_lock(
+                services,
+                summary,
+                &agreed,
+                r.role,
+                "fee",
+                &f_ref.txid,
+                fv,
+                fo.amount,
+                None,
+                fee_refund_rec,
+            );
         }
         update_swap(services, &r.terms.swap_id, |x| {
+            x.own.funding = Some(f_ref.clone());
             x.own.funding_started_at = Some(now_ms());
             true
         });
-        let (_tx, raw_hex, _txid, _fee) =
-            build_and_sign_coin_tx(leg.chain, root, &utxos, &outs, fee_rate)?;
-        let txid = client.broadcast(leg.chain, &raw_hex).await?;
-        let f_ref = FundingRef {
-            txid,
-            main: 0,
-            fee: fee_out.as_ref().map(|_| 1),
-            beef: None,
+        match services
+            .engine
+            .rebroadcast_tx_now(&summary.account_id, summary.generation, &prep.txid)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            handcash_engine::RebroadcastResult::Accepted { .. }
+            | handcash_engine::RebroadcastResult::Queued { .. } => {}
+            handcash_engine::RebroadcastResult::Rejected { reason, .. }
+            | handcash_engine::RebroadcastResult::Unavailable { reason, .. } => {
+                return Err(format!("Prepared BSV swap lock failed to broadcast: {reason}"));
+            }
+        }
+        (f_ref, Some(prep.beef))
+    } else if leg.chain == MarketCoin::ArcUsd {
+        // HC-S23-02: Hard-refuse keyless Arc USDC HTLC funding until a real
+        // keyed/contract EVM HTLC escrow is built — never send real USDC to a
+        // keyless keccak-derived address.
+        return Err(
+            "ARC_USDC_HTLC_UNSUPPORTED: Direct Arc USDC HTLC funding is disabled until a smart-contract escrow is deployed; refusing to send USDC to a keyless address."
+                .to_string(),
+        );
+    } else {
+        let client = coin_client(endpoints)?;
+        let (f_ref, raw_hex) = if let (Some(existing_f), Some(existing_raw)) =
+            (r.own.funding.clone(), r.own.pending_raw_tx.clone())
+        {
+            // Crash-recovery path: rebroadcast the already-persisted signed lock tx without double-spending (`HC-S23-03`).
+            (existing_f, existing_raw)
+        } else {
+            let own_addr = derive_native_coin_address(root, leg.chain, false)?;
+            let raw_utxos = client.address_utxos(leg.chain, &own_addr).await?;
+            let unreserved =
+                crate::coin_wallet::filter_unreserved_coin_utxos(services, summary, leg.chain, raw_utxos);
+            let own_script = address_to_coin_locking_script(leg.chain, &own_addr)?;
+            // Verify DOGE raw parent transactions before legacy SIGHASH_ALL signing (`HC-S26-01`).
+            let utxos = client
+                .verify_utxos_from_prev_txs(leg.chain, &own_script, &unreserved)
+                .await?;
+            let fee_rate = client.fee_rate(leg.chain).await;
+            let mut outs = vec![(main_out.script_pub_key.clone(), main_out.amount as u64)];
+            if let Some(ref f) = fee_out {
+                outs.push((f.script_pub_key.clone(), f.amount as u64));
+            }
+            let (tx, raw_hex, local_txid, fee) =
+                build_and_sign_coin_tx(leg.chain, root, &utxos, &outs, fee_rate)?;
+            let change_vout = (tx.outputs.len() > outs.len()).then(|| {
+                let idx = outs.len() as u32;
+                (idx, tx.outputs[idx as usize].value)
+            });
+            let total_locked: u64 = outs.iter().map(|(_, v)| *v).sum();
+            // Atomically reserve non-BSV UTXOs BEFORE broadcast (`HC-S23-08`).
+            crate::coin_wallet::reserve_coin_utxos_pre_broadcast(
+                services,
+                summary,
+                leg.chain,
+                &tx,
+                &local_txid,
+                &raw_hex,
+                main_out.address.as_deref().unwrap_or("swap-htlc"),
+                total_locked,
+                fee,
+                change_vout,
+                Some(format!("swap-lock:{}", r.terms.swap_id)),
+            )?;
+            // Always record locally computed txid and persist BEFORE broadcast (`HC-S23-03`, `HC-S26-02`).
+            let f_ref = FundingRef {
+                txid: local_txid,
+                main: 0,
+                fee: fee_out.as_ref().map(|_| 1),
+                beef: None,
+            };
+            journal_swap_lock(
+                services,
+                summary,
+                &agreed,
+                r.role,
+                "own",
+                &f_ref.txid,
+                f_ref.main,
+                main_out.amount,
+                None,
+                None,
+            );
+            if let (Some(ref fo), Some(fv)) = (&fee_out, f_ref.fee) {
+                journal_swap_lock(
+                    services,
+                    summary,
+                    &agreed,
+                    r.role,
+                    "fee",
+                    &f_ref.txid,
+                    fv,
+                    fo.amount,
+                    None,
+                    None,
+                );
+            }
+            update_swap(services, &r.terms.swap_id, |x| {
+                x.own.funding = Some(f_ref.clone());
+                x.own.pending_raw_tx = Some(raw_hex.clone());
+                x.own.funding_started_at = Some(now_ms());
+                true
+            });
+            (f_ref, raw_hex)
         };
+        let _ = client.broadcast(leg.chain, &raw_hex).await?;
+        crate::coin_wallet::mark_coin_payment_status(
+            services,
+            summary,
+            leg.chain,
+            &f_ref.txid,
+            "sent",
+            None,
+        );
         update_swap(services, &r.terms.swap_id, |x| {
-            x.own.funding = Some(f_ref.clone());
+            x.own.pending_raw_tx = None;
             true
         });
         (f_ref, None)
     };
-
-    journal_swap_lock(services, summary, &agreed, r.role, "own", &funding.txid, funding.main, main_out.amount, None);
-    if let (Some(ref fo), Some(fv)) = (&fee_out, funding.fee) {
-        journal_swap_lock(services, summary, &agreed, r.role, "fee", &funding.txid, fv, fo.amount, None);
-    }
     let _ = announce_funded(services, root, r, &funding, beef_b64.as_deref(), endpoints).await;
     let _ = summary;
     Ok(())
@@ -2129,6 +2324,8 @@ struct SwapCustodyEntry {
     spent: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     claim_template: Option<StoredClaimTemplate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refund: Option<BsvRefundRecord>,
 }
 
 fn custody_journal_key(summary: &SessionSummary) -> String {
@@ -2151,56 +2348,55 @@ fn journal_swap_lock(
     vout: u32,
     amount: u128,
     claim_template: Option<StoredClaimTemplate>,
+    refund: Option<BsvRefundRecord>,
 ) {
     let key = custody_journal_key(summary);
-    let mut entries: Vec<SwapCustodyEntry> = services
-        .durable
-        .get(&key)
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
     let outpoint = format!("{txid}.{vout}");
-    if let Some(existing) = entries.iter_mut().find(|e| e.outpoint == outpoint) {
-        if claim_template.is_some() {
-            existing.claim_template = claim_template;
-        }
-    } else {
-        entries.push(SwapCustodyEntry {
-            outpoint,
-            swap_id: agreed.terms.swap_id.clone(),
-            role,
-            side: side.into(),
-            amount: amount.to_string(),
-            terms: agreed.terms.clone(),
-            maker_pub: agreed.maker_pub.clone(),
-            spent: false,
-            claim_template,
-        });
-    }
-    if let Ok(json) = serde_json::to_string(&entries) {
-        services.durable.set(&key, &json, true);
-    }
+    let _ = services.durable.update_json::<Vec<SwapCustodyEntry>, _, _>(
+        &key,
+        Vec::new,
+        |entries| {
+            if let Some(existing) = entries.iter_mut().find(|e| e.outpoint == outpoint) {
+                if claim_template.is_some() {
+                    existing.claim_template = claim_template;
+                }
+                if refund.is_some() {
+                    existing.refund = refund;
+                }
+            } else {
+                entries.push(SwapCustodyEntry {
+                    outpoint,
+                    swap_id: agreed.terms.swap_id.clone(),
+                    role,
+                    side: side.into(),
+                    amount: amount.to_string(),
+                    terms: agreed.terms.clone(),
+                    maker_pub: agreed.maker_pub.clone(),
+                    spent: false,
+                    claim_template,
+                    refund,
+                });
+            }
+            Ok(())
+        },
+    );
 }
 
 fn mark_custody_lock_spent(services: &AppServices, summary: &SessionSummary, txid: &str, vout: u32) {
     let key = custody_journal_key(summary);
-    let mut entries: Vec<SwapCustodyEntry> = services
-        .durable
-        .get(&key)
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
     let outpoint = format!("{txid}.{vout}");
-    let mut changed = false;
-    for e in &mut entries {
-        if e.outpoint == outpoint && !e.spent {
-            e.spent = true;
-            changed = true;
-        }
-    }
-    if changed {
-        if let Ok(json) = serde_json::to_string(&entries) {
-            services.durable.set(&key, &json, true);
-        }
-    }
+    let _ = services.durable.update_json::<Vec<SwapCustodyEntry>, _, _>(
+        &key,
+        Vec::new,
+        |entries| {
+            for e in entries.iter_mut() {
+                if e.outpoint == outpoint && !e.spent {
+                    e.spent = true;
+                }
+            }
+            Ok(())
+        },
+    );
 }
 
 /// Rebuild any missing swap records from the durable swap custody journal (`replaySwapCustody`).
@@ -2217,79 +2413,92 @@ pub fn replay_swap_custody(services: &AppServices) -> usize {
     if entries.is_empty() {
         return 0;
     }
-    let mut state = read_settle_state(services);
-    let kept: HashSet<String> = state.swaps.keys().cloned().collect();
-    let mut rebuilt = 0usize;
     let now = now_ms();
-    for e in entries {
-        if e.spent || kept.contains(&e.swap_id) {
-            continue;
-        }
-        let Some((txid, vout_s)) = e.outpoint.split_once('.') else {
-            continue;
-        };
-        let Ok(vout) = vout_s.parse::<u32>() else {
-            continue;
-        };
-        let counterparty = match e.role {
-            SwapRole::Taker => e.terms.offer.offer.maker.to_ascii_lowercase(),
-            SwapRole::Maker => e.terms.taker.to_ascii_lowercase(),
-        };
-        let rec = state.swaps.entry(e.swap_id.clone()).or_insert_with(|| {
-            rebuilt += 1;
-            SettleRecord {
-                v: 1,
-                role: e.role,
-                counterparty,
-                terms: e.terms.clone(),
-                maker_pub: Some(e.maker_pub.clone()),
-                accepted: true,
-                declined: None,
-                secret: None,
-                own: OwnLeg::default(),
-                peer: PeerLeg::default(),
-                phase: Some("locked".into()),
-                waiting: None,
-                outcome: None,
-                fee_reported_at: None,
-                last_error: None,
-                created_at: now,
-                updated_at: now,
+    update_settle_state(services, |state| {
+        let kept: HashSet<String> = state.swaps.keys().cloned().collect();
+        let mut rebuilt = 0usize;
+        for e in entries {
+            if e.spent || kept.contains(&e.swap_id) {
+                continue;
             }
-        });
-        match e.side.as_str() {
-            "own" => {
-                let cur_fee = rec.own.funding.as_ref().and_then(|f| f.fee);
-                rec.own.funding = Some(FundingRef {
-                    txid: txid.to_string(),
-                    main: vout,
-                    fee: cur_fee,
-                    beef: None,
-                });
-            }
-            "fee" => {
-                if let Some(ref mut f) = rec.own.funding {
-                    f.fee = Some(vout);
+            let Some((txid, vout_s)) = e.outpoint.split_once('.') else {
+                continue;
+            };
+            let Ok(vout) = vout_s.parse::<u32>() else {
+                continue;
+            };
+            let counterparty = match e.role {
+                SwapRole::Taker => e.terms.offer.offer.maker.to_ascii_lowercase(),
+                SwapRole::Maker => e.terms.taker.to_ascii_lowercase(),
+            };
+            let rec = state.swaps.entry(e.swap_id.clone()).or_insert_with(|| {
+                rebuilt += 1;
+                SettleRecord {
+                    v: 1,
+                    role: e.role,
+                    counterparty,
+                    terms: e.terms.clone(),
+                    maker_pub: Some(e.maker_pub.clone()),
+                    accepted: true,
+                    declined: None,
+                    secret: None,
+                    own: OwnLeg::default(),
+                    peer: PeerLeg::default(),
+                    phase: Some("locked".into()),
+                    waiting: None,
+                    outcome: None,
+                    fee_reported_at: None,
+                    last_error: None,
+                    created_at: now,
+                    updated_at: now,
                 }
-            }
-            "peer" => {
-                rec.peer.funding = Some(FundingRef {
-                    txid: txid.to_string(),
-                    main: vout,
-                    fee: None,
-                    beef: None,
-                });
-                if let Some(tpl) = e.claim_template {
-                    rec.peer.claim_template = Some(tpl);
+            });
+            match e.side.as_str() {
+                "own" => {
+                    let cur_fee = rec.own.funding.as_ref().and_then(|f| f.fee);
+                    rec.own.funding = Some(FundingRef {
+                        txid: txid.to_string(),
+                        main: vout,
+                        fee: cur_fee,
+                        beef: None,
+                    });
+                    if let Some(rf) = e.refund {
+                        let list = rec.own.refunds.get_or_insert_with(Vec::new);
+                        if !list.iter().any(|x| x.vout == rf.vout) {
+                            list.push(rf);
+                            list.sort_by_key(|x| x.vout);
+                        }
+                    }
                 }
+                "fee" => {
+                    if let Some(ref mut f) = rec.own.funding {
+                        f.fee = Some(vout);
+                    }
+                    if let Some(rf) = e.refund {
+                        let list = rec.own.refunds.get_or_insert_with(Vec::new);
+                        if !list.iter().any(|x| x.vout == rf.vout) {
+                            list.push(rf);
+                            list.sort_by_key(|x| x.vout);
+                        }
+                    }
+                }
+                "peer" => {
+                    rec.peer.funding = Some(FundingRef {
+                        txid: txid.to_string(),
+                        main: vout,
+                        fee: None,
+                        beef: None,
+                    });
+                    if let Some(tpl) = e.claim_template {
+                        rec.peer.claim_template = Some(tpl);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    if rebuilt > 0 {
-        let _ = write_settle_state(services, &state);
-    }
-    rebuilt
+        Ok(rebuilt)
+    })
+    .unwrap_or(0)
 }
 
 async fn arm_claim_tower(
@@ -2343,10 +2552,15 @@ async fn arm_claim_tower(
         } else {
             let own_addr = derive_native_coin_address(root, peer_leg.chain, false)?;
             let sc = address_to_coin_locking_script(peer_leg.chain, &own_addr)?;
-            let fr = coin_client(endpoints)
-                .ok()
-                .map(|_| 2.0)
-                .unwrap_or(2.0);
+            let fr = match coin_client(endpoints) {
+                Ok(c) => c.fee_rate(peer_leg.chain).await,
+                Err(_) => match peer_leg.chain {
+                    MarketCoin::Doge => 1_000.0,
+                    MarketCoin::Btc => 5.0,
+                    MarketCoin::Bch => 1.0,
+                    _ => 2.0,
+                },
+            };
             (sc, None, fr)
         };
         let tpl = presign_claim(peer_leg.chain, &coin_utxo, &to_script, &key, fee_rate)?;
@@ -2366,6 +2580,7 @@ async fn arm_claim_tower(
             peer_funding.main,
             peer_main.amount,
             Some(stored.clone()),
+            None,
         );
         update_swap(services, &r.terms.swap_id, |x| {
             x.peer.claim_template = Some(stored.clone());
@@ -2704,42 +2919,124 @@ async fn execute_refund(
 
     let label = if fee_only { "fee refund" } else { "refund" };
     if leg.chain == MarketCoin::Bsv {
-        let (to_script, rem) = derive_bsv_self_output(summary, root)?;
-        let signed = sign_htlc_spend(
-            MarketCoin::Bsv,
-            &coins,
-            &to_script,
-            &key,
-            &HtlcSpendPath::Refund {
-                locktime: leg.locktime,
-                cosigs: None,
-            },
-            None,
-            BSV_FEE_PER_BYTE,
-        )?;
-        update_swap(services, &r.terms.swap_id, |x| {
-            let tref = TxHexRef {
-                txid: signed.txid.clone(),
-                hex: signed.hex.clone(),
-            };
-            if fee_only {
-                x.own.fee_refund = Some(tref);
-            } else {
-                x.own.refund = Some(tref);
+        let source_beef = r
+            .own
+            .prepared
+            .as_ref()
+            .map(|p| p.beef.as_str())
+            .or(funding.beef.as_deref());
+        if r.terms.v == 1 {
+            let presigned = r
+                .own
+                .refunds
+                .as_ref()
+                .ok_or_else(|| "v1 BSV refund missing presigned cosignatures".to_string())?;
+            for coin in &coins {
+                let rf = presigned
+                    .iter()
+                    .find(|p| p.vout == coin.vout)
+                    .ok_or_else(|| format!("v1 BSV refund missing cosig record for vout {}", coin.vout))?;
+                let cosig_hex = rf
+                    .cosig
+                    .as_deref()
+                    .ok_or_else(|| format!("v1 BSV refund cosig not received for vout {}", coin.vout))?;
+                let cosig = decode_hex(cosig_hex).map_err(|e| e.to_string())?;
+                let to_script = decode_hex(&rf.to).map_err(|e| e.to_string())?;
+                let fixed_val = rf
+                    .value
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid presigned refund value: {e}"))?;
+                // Re-verify counterparty co-signature binding against actual funded outpoint (`HC-S23-04`).
+                let cosign_pub_hex = if r.role == SwapRole::Taker {
+                    &agreed.maker_pub
+                } else {
+                    &agreed.terms.taker_pub
+                };
+                let cp33: [u8; 33] = decode_hex(cosign_pub_hex)
+                    .map_err(|e| e.to_string())?
+                    .try_into()
+                    .map_err(|_| "invalid v1 cosigner pubkey length".to_string())?;
+                if !bsv_cosign_valid(coin, &to_script, fixed_val, leg.locktime, &cp33, cosig_hex) {
+                    return Err(format!(
+                        "v1 BSV refund co-signature does not verify for funded outpoint {}:{}",
+                        coin.txid, coin.vout
+                    ));
+                }
+                let signed = sign_htlc_spend(
+                    MarketCoin::Bsv,
+                    std::slice::from_ref(coin),
+                    &to_script,
+                    &key,
+                    &HtlcSpendPath::Refund {
+                        locktime: leg.locktime,
+                        cosigs: Some(vec![cosig]),
+                    },
+                    Some(fixed_val),
+                    BSV_FEE_PER_BYTE,
+                )?;
+                let is_fee_vout = funding.fee == Some(coin.vout);
+                update_swap(services, &r.terms.swap_id, |x| {
+                    let tref = TxHexRef {
+                        txid: signed.txid.clone(),
+                        hex: signed.hex.clone(),
+                    };
+                    if is_fee_vout {
+                        x.own.fee_refund = Some(tref);
+                    } else {
+                        x.own.refund = Some(tref);
+                    }
+                    true
+                });
+                commit_bsv_htlc_spend(
+                    services,
+                    summary,
+                    root,
+                    &signed.txid,
+                    &signed.hex,
+                    source_beef,
+                    &rf.remittance,
+                    if is_fee_vout { "fee refund" } else { "refund" },
+                )
+                .await?;
             }
-            true
-        });
-        commit_bsv_htlc_spend(
-            services,
-            summary,
-            root,
-            &signed.txid,
-            &signed.hex,
-            r.own.prepared.as_ref().map(|p| p.beef.as_str()),
-            &rem,
-            label,
-        )
-        .await?;
+        } else {
+            let (to_script, rem) = derive_bsv_self_output(summary, root)?;
+            let signed = sign_htlc_spend(
+                MarketCoin::Bsv,
+                &coins,
+                &to_script,
+                &key,
+                &HtlcSpendPath::Refund {
+                    locktime: leg.locktime,
+                    cosigs: None,
+                },
+                None,
+                BSV_FEE_PER_BYTE,
+            )?;
+            update_swap(services, &r.terms.swap_id, |x| {
+                let tref = TxHexRef {
+                    txid: signed.txid.clone(),
+                    hex: signed.hex.clone(),
+                };
+                if fee_only {
+                    x.own.fee_refund = Some(tref);
+                } else {
+                    x.own.refund = Some(tref);
+                }
+                true
+            });
+            commit_bsv_htlc_spend(
+                services,
+                summary,
+                root,
+                &signed.txid,
+                &signed.hex,
+                source_beef,
+                &rem,
+                label,
+            )
+            .await?;
+        }
     } else {
         let client = coin_client(endpoints)?;
         let own_addr = derive_native_coin_address(root, leg.chain, false)?;
@@ -2833,7 +3130,7 @@ async fn intake_take(
         .await;
         return;
     }
-    let mut state = read_settle_state(services);
+    let state = read_settle_state(services);
     if state.swaps.contains_key(&swap_id) {
         return;
     }
@@ -2901,16 +3198,25 @@ async fn intake_take(
         created_at: now,
         updated_at: now,
     };
-    state.swaps.insert(swap_id.clone(), rec);
-    if used_up {
-        if let Some(held) = state.offers.get_mut(&terms.offer.offer.nonce) {
-            if held.state == "open" {
-                held.state = "taken".into();
-                held.swap_id = Some(swap_id.clone());
+    let inserted = update_settle_state(services, |st| {
+        if st.swaps.contains_key(&swap_id) {
+            return Ok(false);
+        }
+        st.swaps.insert(swap_id.clone(), rec);
+        if used_up {
+            if let Some(held) = st.offers.get_mut(&terms.offer.offer.nonce) {
+                if held.state == "open" {
+                    held.state = "taken".into();
+                    held.swap_id = Some(swap_id.clone());
+                }
             }
         }
+        Ok(true)
+    })
+    .unwrap_or(false);
+    if !inserted {
+        return;
     }
-    let _ = write_settle_state(services, &state);
     let _ = send_settle_message(
         services,
         root,
@@ -2937,11 +3243,12 @@ async fn intake_take(
                     .await
                     .is_ok()
                 {
-                    let mut st = read_settle_state(services);
-                    if let Some(h) = st.offers.get_mut(&pub_off.offer.offer.nonce) {
-                        h.filled_reported = Some(filled.to_string());
-                        let _ = write_settle_state(services, &st);
-                    }
+                    let _ = update_settle_state(services, |st| {
+                        if let Some(h) = st.offers.get_mut(&pub_off.offer.offer.nonce) {
+                            h.filled_reported = Some(filled.to_string());
+                        }
+                        Ok(())
+                    });
                 }
             }
         }
@@ -3035,22 +3342,42 @@ async fn intake_message(
             if let Some(f) = fee_out {
                 locks.push(f);
             }
-            if refunds.len() != locks.len() {
+            if r.declined.is_some() || r.outcome.is_some() || refunds.len() != locks.len() {
                 return;
+            }
+            let norm_txid = txid.trim().to_ascii_lowercase();
+            if norm_txid.len() != 64 || !norm_txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return;
+            }
+            // Bind co-signing strictly to the first (txid, refunds) tuple per swap (`HC-S23-04`).
+            if let Some(ref prev_txid) = r.peer.cosigned_txid {
+                if prev_txid != &norm_txid || r.peer.cosigned_refunds.as_ref() != Some(&refunds) {
+                    return;
+                }
             }
             let Ok(key) = swap_settle_key(root, &agreed.terms.swap_id) else {
                 return;
             };
             let mut cosigs = Vec::with_capacity(locks.len());
-            for (req, lock) in refunds.iter().zip(locks.iter()) {
+            for (idx, (req, lock)) in refunds.iter().zip(locks.iter()).enumerate() {
+                if req.vout != idx as u32 {
+                    return;
+                }
                 let Ok(to_bytes) = decode_hex(&req.to) else {
                     return;
                 };
+                if to_bytes.is_empty() || to_bytes.len() > 100 {
+                    return;
+                }
                 let Ok(val) = req.value.parse::<u64>() else {
                     return;
                 };
+                let expected_val = bsv_refund_value(lock.amount as u64);
+                if expected_val == 0 || val != expected_val || val >= lock.amount as u64 {
+                    return;
+                }
                 let coin = HtlcCoin {
-                    txid: txid.clone(),
+                    txid: norm_txid.clone(),
                     vout: req.vout,
                     amount: lock.amount as u64,
                     script: lock.script.clone(),
@@ -3061,6 +3388,15 @@ async fn intake_message(
                 };
                 cosigs.push(cs);
             }
+            update_swap(services, &swap_id, |x| {
+                if x.peer.cosigned_txid.is_none() {
+                    x.peer.cosigned_txid = Some(norm_txid.clone());
+                    x.peer.cosigned_refunds = Some(refunds.clone());
+                    true
+                } else {
+                    false
+                }
+            });
             let _ = send_settle_message(
                 services,
                 root,
@@ -3657,16 +3993,33 @@ async fn advance_one_swap(
                     .await
                 {
                     Ok(created) => {
-                        let mut refunds = Vec::new();
+                        let mut refunds = Vec::with_capacity(locks.len());
                         for (vout, lock) in locks.iter().enumerate() {
-                            if let Ok((to_sc, rem)) = derive_bsv_self_output(summary, root) {
-                                refunds.push(BsvRefundRecord {
-                                    vout: vout as u32,
-                                    to: encode_hex(&to_sc),
-                                    value: bsv_refund_value(lock.amount as u64).to_string(),
-                                    remittance: rem,
-                                    cosig: None,
+                            let refund_val = bsv_refund_value(lock.amount as u64);
+                            if refund_val == 0 {
+                                update_swap(services, &swap_id, |x| {
+                                    x.last_error = Some("v1 BSV lock amount too small for presigned refund fee".into());
+                                    true
                                 });
+                                return;
+                            }
+                            match derive_bsv_self_output(summary, root) {
+                                Ok((to_sc, rem)) => {
+                                    refunds.push(BsvRefundRecord {
+                                        vout: vout as u32,
+                                        to: encode_hex(&to_sc),
+                                        value: refund_val.to_string(),
+                                        remittance: rem,
+                                        cosig: None,
+                                    });
+                                }
+                                Err(e) => {
+                                    update_swap(services, &swap_id, |x| {
+                                        x.last_error = Some(e.clone());
+                                        true
+                                    });
+                                    return;
+                                }
                             }
                         }
                         let prep = PreparedBsvLock {
@@ -4271,5 +4624,455 @@ mod tests {
                 outcome: SettleOutcome::Swapped
             }
         );
+    }
+
+    #[test]
+    fn refuses_keyless_arc_usdc_htlc_funding_hc_s23_02() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-swap-arc-htlc-refusal-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (summary, _wrap) = svc
+            .restore_vault_root_key_onboard("arc-swap-test", &"33".repeat(32), "main")
+            .unwrap();
+        let taker_root = svc.active_root_secret().unwrap();
+        let taker_ik = taker_root.public_key_hex().unwrap();
+
+        let maker_root = SecretKeyBytes::from_hex(&"44".repeat(32)).unwrap();
+        let maker_ik = maker_root.public_key_hex().unwrap();
+        let now = 1_750_000_000_000i64;
+
+        let offer = sign_swap_offer(
+            SwapOffer {
+                v: 1,
+                maker: maker_ik.clone(),
+                give: "bsv".into(),
+                get: "arc-usd".into(),
+                price: OfferPrice {
+                    give: "10000000".into(),
+                    get: "5000000".into(),
+                },
+                min_get: "1000000".into(),
+                max_get: "10000000".into(),
+                created_at: now - 10_000,
+                expires_at: now + 3_600_000,
+                nonce: "cd".repeat(32),
+                messagebox: None,
+            },
+            &maker_root,
+        )
+        .unwrap();
+
+        let terms = propose_terms(&offer, 5_000_000, &taker_ik, &taker_root, now, None).unwrap();
+        let record = SettleRecord {
+            v: 2,
+            role: SwapRole::Taker,
+            counterparty: maker_ik,
+            terms: terms.clone(),
+            maker_pub: terms.maker_pub.clone(),
+            accepted: true,
+            declined: None,
+            secret: None,
+            own: OwnLeg::default(),
+            peer: PeerLeg::default(),
+            phase: None,
+            waiting: None,
+            outcome: None,
+            fee_reported_at: None,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let rt = svc.engine.runtime_handle();
+        let res = rt.block_on(fund_own_leg(
+            &svc,
+            &summary,
+            &taker_root,
+            &record,
+            &SettleEndpoints::default(),
+        ));
+        let err = res.expect_err("Arc USDC keyless HTLC funding must be refused");
+        assert!(
+            err.contains("ARC_USDC_HTLC_UNSUPPORTED") && err.contains("keyless"),
+            "unexpected error: {err}"
+        );
+        let stored = read_settle_state(&svc);
+        assert!(!stored.swaps.contains_key(&terms.swap_id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bsv_prove_lock_rejects_forged_bumps_missing_ancestry_and_fake_pow() {
+        use handcash_bitcoin::bump::{Bump, BumpLeaf};
+        use handcash_bitcoin::header::{BlockHeader, HeaderChain, HeaderChainView, Network};
+        use handcash_bitcoin::signer::{sign_p2pkh_input, SIGHASH_ALL_FORKID};
+        use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
+
+        struct MapHeaderChain(HashMap<u64, BlockHeader>);
+        impl HeaderChainView for MapHeaderChain {
+            fn verified_header(&self, height: u64) -> Option<BlockHeader> {
+                self.0.get(&height).cloned()
+            }
+        }
+
+        let make_single_bump = |txid_hex: &str, height: u64| -> Bump {
+            let raw = decode_hex(txid_hex).unwrap();
+            let mut le = [0u8; 32];
+            for i in 0..32 {
+                le[i] = raw[31 - i];
+            }
+            Bump {
+                block_height: height,
+                path: vec![vec![BumpLeaf {
+                    offset: 0,
+                    hash: Some(le),
+                    txid: true,
+                    duplicate: false,
+                }]],
+            }
+        };
+
+        let funder_key = SecretKeyBytes::from_hex(&"19".repeat(32)).unwrap();
+        let funder_pub = funder_key.public_key_compressed().unwrap();
+        let funder_lock = p2pkh_locking_script_from_pubkey(&funder_pub);
+
+        let htlc_lock_script = vec![0x51, 0x52, 0x53, 0x87];
+        let lock = LegScript {
+            script: htlc_lock_script.clone(),
+            script_pub_key: htlc_lock_script.clone(),
+            address: None,
+            amount: 100_000,
+        };
+
+        let parent_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "01".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01, 0x01],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 150_000,
+                locking_script: funder_lock.clone(),
+            }],
+            lock_time: 0,
+        };
+        let parent_raw = parent_tx.to_bytes().unwrap();
+        let parent_txid = parent_tx.txid_hex().unwrap();
+
+        let mut lock_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: parent_txid.clone(),
+                prev_vout: 0,
+                unlocking_script: Vec::new(),
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 100_000,
+                locking_script: htlc_lock_script,
+            }],
+            lock_time: 0,
+        };
+        sign_p2pkh_input(
+            &mut lock_tx,
+            0,
+            &funder_key,
+            &funder_lock,
+            150_000,
+            SIGHASH_ALL_FORKID,
+        )
+        .unwrap();
+        let lock_raw = lock_tx.to_bytes().unwrap();
+        let lock_txid = lock_tx.txid_hex().unwrap();
+
+        // 1. Forged BUMP claiming height 0 (mainnet genesis) MUST be Refused, NEVER Buried.
+        let mut forged_beef = Beef::default();
+        forged_beef.merge_raw_tx(&lock_raw).unwrap();
+        forged_beef.bumps.push(make_single_bump(&lock_txid, 0));
+        forged_beef.link_matching_bumps();
+        assert!(forged_beef.has_matching_bump(&lock_txid));
+        let forged_bytes = forged_beef.to_atomic_bytes(&lock_txid).unwrap();
+        let mainnet_chain = HeaderChain::for_network(Network::Mainnet);
+        let forged_sighting =
+            verify_bsv_lock_beef_with_chain(&lock_txid, 0, &lock, &forged_bytes, &mainnet_chain);
+        assert!(
+            matches!(forged_sighting, LockSighting::Refused { ref reason } if reason.starts_with("spv:")),
+            "HC-S23-01: forged BUMP must be Refused by SPV, got {forged_sighting:?}"
+        );
+
+        // 2. Unconfirmed HTLC lock tx missing its parent body MUST be Refused.
+        let mut orphan_beef = Beef::default();
+        orphan_beef.merge_raw_tx(&lock_raw).unwrap();
+        let orphan_bytes = orphan_beef.to_atomic_bytes(&lock_txid).unwrap();
+        let orphan_sighting =
+            verify_bsv_lock_beef_with_chain(&lock_txid, 0, &lock, &orphan_bytes, &mainnet_chain);
+        assert!(
+            matches!(orphan_sighting, LockSighting::Refused { ref reason } if reason.starts_with("spv:")),
+            "HC-S23-01: missing parent ancestry must be Refused, got {orphan_sighting:?}"
+        );
+
+        // 3. AtomicBEEF whose atomic_txid points to parent instead of lock_tx MUST be Refused.
+        let mut wrong_subj_beef = Beef::default();
+        wrong_subj_beef.merge_raw_tx(&parent_raw).unwrap();
+        wrong_subj_beef.merge_raw_tx(&lock_raw).unwrap();
+        let mut parent_le = decode_hex(&parent_txid).unwrap();
+        parent_le.reverse();
+        let mut wrong_subj_bytes = Vec::new();
+        wrong_subj_bytes.extend_from_slice(&handcash_bitcoin::beef::ATOMIC_BEEF_PREFIX);
+        wrong_subj_bytes.extend_from_slice(&parent_le);
+        wrong_subj_bytes.extend_from_slice(&wrong_subj_beef.to_bytes().unwrap());
+        let wrong_subj_sighting = verify_bsv_lock_beef_with_chain(
+            &lock_txid,
+            0,
+            &lock,
+            &wrong_subj_bytes,
+            &mainnet_chain,
+        );
+        assert!(
+            matches!(wrong_subj_sighting, LockSighting::Refused { ref reason } if reason.starts_with("spv:")),
+            "HC-S23-01: mismatched AtomicBEEF subject must be Refused, got {wrong_subj_sighting:?}"
+        );
+
+        // 4. Forged header exceeding BSV_POW_LIMIT (0x207fffff) MUST be Refused.
+        let mut bad_pow_hdr = BlockHeader {
+            height: 850_000,
+            hash: String::new(),
+            version: 1,
+            previous_hash: "00".repeat(32),
+            merkle_root: lock_txid.clone(),
+            time: 1_700_000_000,
+            bits: 0x207fffff,
+            nonce: 0,
+        };
+        bad_pow_hdr.hash = bad_pow_hdr.computed_hash().unwrap();
+        let mut bad_map = HashMap::new();
+        bad_map.insert(850_000u64, bad_pow_hdr);
+        let mut fake_pow_beef = Beef::default();
+        fake_pow_beef.merge_raw_tx(&lock_raw).unwrap();
+        fake_pow_beef.bumps.push(make_single_bump(&lock_txid, 850_000));
+        fake_pow_beef.link_matching_bumps();
+        let fake_pow_bytes = fake_pow_beef.to_atomic_bytes(&lock_txid).unwrap();
+        let fake_pow_sighting = verify_bsv_lock_beef_with_chain(
+            &lock_txid,
+            0,
+            &lock,
+            &fake_pow_bytes,
+            &MapHeaderChain(bad_map),
+        );
+        assert!(
+            matches!(fake_pow_sighting, LockSighting::Refused { ref reason } if reason.starts_with("spv:")),
+            "HC-S23-01: forged >BSV_POW_LIMIT header must be Refused, got {fake_pow_sighting:?}"
+        );
+
+        // 5. Async bsv_prove_lock with real AppServices MUST refuse forged BUMP.
+        let dir = std::env::temp_dir().join(format!(
+            "hc-bsv-prove-lock-spv-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let rt = svc.engine.runtime_handle();
+        let b64_forged = BASE64.encode(&forged_bytes);
+        let live_sighting = rt.block_on(bsv_prove_lock(
+            &svc,
+            &lock_txid,
+            0,
+            &lock,
+            Some(&b64_forged),
+            &SettleEndpoints::default(),
+        ));
+        assert!(
+            matches!(live_sighting, LockSighting::Refused { ref reason } if reason.starts_with("spv:")),
+            "HC-S23-01: async bsv_prove_lock must refuse forged BUMP, got {live_sighting:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn own_started_never_bypasses_taker_or_maker_funding_deadlines_and_v1_journal_replays() {
+        let taker_root = SecretKeyBytes::from_hex(&"11".repeat(32)).unwrap();
+        let maker_root = SecretKeyBytes::from_hex(&"22".repeat(32)).unwrap();
+        let maker_ik = maker_root.public_key_hex().unwrap();
+        let taker_ik = taker_root.public_key_hex().unwrap();
+        let now = 1_750_000_000_000i64;
+        let offer = crate::swap_service::sign_swap_offer(
+            crate::swap_service::SwapOffer {
+                v: 1,
+                maker: maker_ik.clone(),
+                give: "ltc".into(),
+                get: "bsv".into(),
+                price: crate::swap_service::OfferPrice {
+                    give: "500000".into(),
+                    get: "100000".into(),
+                },
+                min_get: "100000".into(),
+                max_get: "100000".into(),
+                created_at: now - 10_000,
+                expires_at: now + 3_600_000,
+                nonce: "11".repeat(32),
+                messagebox: None,
+            },
+            &maker_root,
+        )
+        .unwrap();
+        let mut terms = propose_terms(&offer, 100_000, &taker_ik, &taker_root, now, None).unwrap();
+        terms.v = 1;
+        let maker_pub = swap_settle_pub(&maker_root, &terms.swap_id).unwrap();
+
+        // 1. Taker past TAKER_FUND_WITHIN_S with own.started = true MUST expire, never Fund (`HC-S23-06`).
+        let late_taker_facts = SettleFacts {
+            role: SwapRole::Taker,
+            own_on_bsv: true,
+            accepted: true,
+            declined: false,
+            secret_known: true,
+            own: LegFacts {
+                funded: false,
+                started: true,
+                presigned: true,
+                ..LegFacts::default()
+            },
+            peer: LegFacts::default(),
+            peer_chain_time: None,
+            now_ms: now + (TAKER_FUND_WITHIN_S + 60) * 1000,
+        };
+        assert_eq!(
+            next_settle_step(&terms, &late_taker_facts),
+            SettleStep::Done { outcome: SettleOutcome::Expired }
+        );
+
+        // 2. Maker past fund_by with own.started = true MUST expire, never Fund (`HC-S23-06`).
+        let late_maker_facts = SettleFacts {
+            role: SwapRole::Maker,
+            own_on_bsv: false,
+            accepted: true,
+            declined: false,
+            secret_known: false,
+            own: LegFacts {
+                funded: false,
+                started: true,
+                ..LegFacts::default()
+            },
+            peer: LegFacts {
+                funded: true,
+                buried: true,
+                ..LegFacts::default()
+            },
+            peer_chain_time: None,
+            now_ms: terms.t2 * 1000,
+        };
+        assert_eq!(
+            next_settle_step(&terms, &late_maker_facts),
+            SettleStep::Done { outcome: SettleOutcome::Expired }
+        );
+
+        // 3. Custody journal persists v1 BSV refund cosig pre-broadcast and replay_swap_custody restores it (`HC-S23-03`, `HC-S23-04`).
+        let dir = std::env::temp_dir().join(format!(
+            "hc-swap-w41-replay-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (phrase, _) = handcash_primitives::keys::generate_mnemonic_24().unwrap();
+        let sum = svc
+            .restore_vault(
+                "swapper",
+                &phrase,
+                "",
+                "Pass1234!",
+                "main",
+                handcash_primitives::keys::MnemonicScheme::Brc157,
+            )
+            .unwrap();
+        let agreed = agreed_terms(&terms, Some(&maker_pub)).unwrap();
+        let txid = "cc".repeat(32);
+        let rf = BsvRefundRecord {
+            vout: 0,
+            to: "76a914".to_string() + &"00".repeat(20) + "88ac",
+            value: bsv_refund_value(100_000).to_string(),
+            remittance: SelfRemittance {
+                derivation_prefix: "p1".into(),
+                derivation_suffix: "s1".into(),
+                sender_identity_key: maker_ik,
+            },
+            cosig: Some("30440220".into()),
+        };
+        journal_swap_lock(&svc, &sum, &agreed, SwapRole::Taker, "own", &txid, 0, 100_000, None, Some(rf.clone()));
+        assert_eq!(replay_swap_custody(&svc), 1);
+        let replayed = read_settle_state(&svc).swaps.get(&terms.swap_id).cloned().unwrap();
+        assert_eq!(replayed.own.funding.as_ref().unwrap().txid, txid);
+        assert_eq!(replayed.own.refunds.as_ref().unwrap(), &vec![rf]);
+
+        // 4. Non-BSV UTXO reservation blocks concurrent double-spend (`HC-S23-08`).
+        let ltc_tx = crate::coin_tx::CoinTx {
+            version: 2,
+            inputs: vec![crate::coin_tx::CoinTxInput {
+                txid: "dd".repeat(32),
+                vout: 0,
+                script_sig: Vec::new(),
+                sequence: 0xffff_fffe,
+                witness: Vec::new(),
+            }],
+            outputs: vec![crate::coin_tx::CoinTxOutput {
+                value: 50_000,
+                script_pub_key: vec![0x51],
+            }],
+            locktime: 0,
+        };
+        crate::coin_wallet::reserve_coin_utxos_pre_broadcast(
+            &svc,
+            &sum,
+            MarketCoin::Ltc,
+            &ltc_tx,
+            &"ee".repeat(32),
+            "02000000",
+            "ltc1dest",
+            50_000,
+            500,
+            None,
+            Some("swap-1".into()),
+        )
+        .unwrap();
+        let dup = crate::coin_wallet::reserve_coin_utxos_pre_broadcast(
+            &svc,
+            &sum,
+            MarketCoin::Ltc,
+            &ltc_tx,
+            &"ff".repeat(32),
+            "02000000",
+            "ltc1dest",
+            50_000,
+            500,
+            None,
+            Some("swap-2".into()),
+        );
+        assert!(dup.is_err() && dup.unwrap_err().contains("COIN_UTXO_RESERVED"));
+        let filtered = crate::coin_wallet::filter_unreserved_coin_utxos(
+            &svc,
+            &sum,
+            MarketCoin::Ltc,
+            vec![crate::coin_tx::CoinUtxo {
+                txid: "dd".repeat(32),
+                vout: 0,
+                value: 50_500,
+                confirmed: true,
+                block_height: Some(1),
+            }],
+        );
+        assert!(filtered.is_empty());
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

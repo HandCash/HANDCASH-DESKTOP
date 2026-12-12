@@ -32,6 +32,9 @@ pub const VAULT_ACCOUNT_PROTOCOL_NAME: &str = "account";
 pub const VAULT_ACCOUNT_PROTOCOL_LEVEL: u8 = 2;
 
 const WALLET_ASSET_PROTOCOLS: &[&str] = &[
+    "3241645161d8",
+    "certificate signature",
+    "certificate field encryption",
     "bnt holder",
     "bnt issuer",
     "bnt fee",
@@ -1716,6 +1719,27 @@ mod tests {
         );
         assert_eq!(
             reserved_key_refusal("createSignature", Some("bnt  holder"), None, None),
+            Some("asset-protocol")
+        );
+        // HC-S01-01 / HC-S15-03: BRC-29 payment keys and BRC-52 certifier protocols are reserved.
+        assert_eq!(
+            reserved_key_refusal("createSignature", Some("3241645161d8"), Some("self"), None),
+            Some("asset-protocol")
+        );
+        assert_eq!(
+            reserved_key_refusal("getPublicKey", Some("  3241645161D8 "), Some("anyone"), None),
+            Some("asset-protocol")
+        );
+        assert_eq!(
+            reserved_key_refusal("createSignature", Some("certificate signature"), Some("anyone"), None),
+            Some("asset-protocol")
+        );
+        assert_eq!(
+            reserved_key_refusal("decrypt", Some("Certificate  Field  Encryption"), Some("self"), None),
+            Some("asset-protocol")
+        );
+        assert_eq!(
+            reserved_key_refusal("revealSpecificKeyLinkage", Some("3241645161d8"), Some("anyone"), None),
             Some("asset-protocol")
         );
         assert_eq!(

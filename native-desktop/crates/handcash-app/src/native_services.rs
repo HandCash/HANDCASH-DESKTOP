@@ -45,21 +45,60 @@ pub struct LogUploadReceipt {
     pub lines_sent: usize,
 }
 
+fn host_is_strict_loopback(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let ip_candidate = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    ip_candidate
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Strict `url::Url` + `IpAddr::is_loopback()` validation (`HC-S40-02`).
+/// Rejects `127.0.0.1.evil.tld`, `localhost@evil`, embedded credentials,
+/// non-https schemes, and plaintext non-loopback `http://`.
+pub fn validate_https_or_loopback_url(raw: &str) -> Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL must not be empty.".into());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("URL cannot contain whitespace or control characters.".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "URL is malformed.".to_string())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL must not contain embedded credentials.".into());
+    }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "URL is missing a host.".to_string())?;
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if host_is_strict_loopback(host) => Ok(parsed),
+        _ => Err("URL must use https:// (or loopback http:// for local testing).".into()),
+    }
+}
+
+/// Validate a BRC-39 history backup base URL (`HC-S40-02`).
+pub fn validate_history_backup_url(raw: &str) -> Result<String, String> {
+    let _ = validate_https_or_loopback_url(raw)?;
+    Ok(raw.trim().trim_end_matches('/').to_string())
+}
+
 pub fn validate_log_upload_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Enter a support upload URL first.".into());
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let is_local = lower.starts_with("http://127.0.0.1:")
-        || lower.starts_with("http://localhost:")
-        || lower.starts_with("http://[::1]:");
-    if !lower.starts_with("https://") && !is_local {
-        return Err("Upload URL must use https:// (or localhost for testing).".into());
-    }
-    if trimmed.chars().any(char::is_whitespace) {
-        return Err("Upload URL cannot contain whitespace.".into());
-    }
+    validate_https_or_loopback_url(trimmed)
+        .map_err(|_| "Upload URL must use https:// (or localhost for testing).".to_string())?;
     Ok(trimmed.to_string())
 }
 
@@ -134,13 +173,8 @@ pub async fn upload_support_logs(
 
 pub fn launch_app_browser_window(url: &str) -> Result<String, String> {
     let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let ok_scheme = lower.starts_with("https://")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://127.0.0.1");
-    if !ok_scheme {
-        return Err("Only https:// or localhost URLs may be opened.".into());
-    }
+    validate_https_or_loopback_url(trimmed)
+        .map_err(|_| "Only https:// or localhost URLs may be opened.".to_string())?;
     crate::platform::open_external_url(trimmed)?;
     Ok("Opened in browser".into())
 }
@@ -179,20 +213,13 @@ const BRC39_MEDIA: &str = "application/vnd.brc39.wallet";
 
 /// Returns the configured remote BRC-39 backup base URL, or `None` when opted out (file-only mode)
 /// or when network access is disabled (`src/wallet/historyBackupPrefs.ts:resolveHistoryBackupBaseUrl`).
+/// Enforces strict `url::Url` + `IpAddr::is_loopback()` validation (`HC-S40-02`).
 pub fn resolved_history_base_url(services: &AppServices) -> Option<String> {
     if services.is_network_disabled() {
         return None;
     }
     let prefs = services.load_history_backup_prefs();
-    let candidate = prefs.effective_base_url().trim();
-    if candidate.starts_with("https://")
-        || candidate.starts_with("http://127.0.0.1")
-        || candidate.starts_with("http://localhost")
-    {
-        Some(candidate.trim_end_matches('/').to_string())
-    } else {
-        None
-    }
+    validate_history_backup_url(prefs.effective_base_url()).ok()
 }
 
 /// Canonical BRC-39 object URL (`src/wallet/historyBackupPrefs.ts:historyBackupObjectUrl`).
@@ -204,6 +231,20 @@ pub fn history_backup_object_url(base_url: &str, identity_key: &str) -> String {
     )
 }
 
+/// Reject plaintext JSON or truncated/non-WDAT payloads before BRC-39 restore (`HC-S07-01`, `HC-S41-05`).
+pub fn require_brc39_ciphertext_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("Backup payload is empty.".into());
+    }
+    let min_len = handcash_primitives::brc39::HEADER_LENGTH
+        + handcash_primitives::brc39::TAG_LENGTH
+        + 2;
+    if bytes.len() < min_len || bytes[0..4] != handcash_primitives::brc39::MAGIC {
+        return Err("Refused unauthenticated backup payload: valid encrypted BRC-39 (WDAT) file required.".into());
+    }
+    Ok(())
+}
+
 fn url_path_and_query(url: &str) -> &str {
     if let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) {
         if let Some(pos) = rest.find('/') {
@@ -211,6 +252,100 @@ fn url_path_and_query(url: &str) -> &str {
         }
     }
     "/"
+}
+
+fn url_authority_host(url: &str) -> Result<String, String> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| "Invalid request URL for HandCash-request-v1 signing".to_string())?;
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "Missing host in HandCash-request-v1 URL".to_string())?
+        .to_ascii_lowercase();
+    Ok(match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    })
+}
+
+/// Build the canonical `HandCash-request-v1` signing preimage, binding target `host` to
+/// prevent cross-host request replay (`HC-S41-01`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_identity_request_preimage(
+    scope: &str,
+    method: &str,
+    url: &str,
+    content_type: &str,
+    body_bytes: &[u8],
+    timestamp_ms: i64,
+    nonce: &str,
+    exported_at: &str,
+    spendable_sats: &str,
+    action_count: &str,
+    if_match: &str,
+) -> Result<String, String> {
+    let host_authority = url_authority_host(url)?;
+    let body_hash = encode_hex(&sha256(body_bytes));
+    let path_q = url_path_and_query(url);
+    let bound = json!([
+        ["host", host_authority],
+        ["content-type", content_type],
+        ["content-disposition", ""],
+        ["x-handcash-recipient", ""],
+        ["x-brc33-recipient", ""],
+        ["x-handcash-filename", ""],
+        ["x-brc33-filename", ""],
+        ["x-handcash-exported-at", exported_at],
+        ["x-handcash-spendable-sats", spendable_sats],
+        ["x-handcash-action-count", action_count],
+        ["if-match", if_match],
+    ]);
+    Ok(json!([
+        "HandCash-request-v1",
+        scope,
+        method.to_ascii_uppercase(),
+        path_q,
+        timestamp_ms,
+        nonce,
+        body_hash,
+        bound,
+    ])
+    .to_string())
+}
+
+/// Verify a `HandCash-request-v1` signature against a specific target URL/host (`HC-S41-01`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_identity_request_signature(
+    identity_key_hex: &str,
+    scope: &str,
+    method: &str,
+    url: &str,
+    content_type: &str,
+    body_bytes: &[u8],
+    timestamp_ms: i64,
+    nonce: &str,
+    exported_at: &str,
+    spendable_sats: &str,
+    action_count: &str,
+    if_match: &str,
+    signature_hex: &str,
+) -> bool {
+    let Ok(preimage) = build_identity_request_preimage(
+        scope,
+        method,
+        url,
+        content_type,
+        body_bytes,
+        timestamp_ms,
+        nonce,
+        exported_at,
+        spendable_sats,
+        action_count,
+        if_match,
+    ) else {
+        return false;
+    };
+    verify_compact_or_der_sig(identity_key_hex, preimage.as_bytes(), signature_hex)
 }
 
 /// Build `HandCash-request-v1` signed request headers matching `src/wallet/identityRequestAuth.ts`.
@@ -257,32 +392,20 @@ pub fn signed_identity_request_headers_with_if_match(
     if_match: &str,
 ) -> Result<Vec<(&'static str, String)>, String> {
     let ik = root.public_key_hex().map_err(|e| e.to_string())?.to_ascii_lowercase();
-    let body_hash = encode_hex(&sha256(body_bytes));
     let nonce = encode_hex(&SecretKeyBytes::random().as_bytes()[..16]);
-    let path_q = url_path_and_query(url);
-    let bound = json!([
-        ["content-type", content_type],
-        ["content-disposition", ""],
-        ["x-handcash-recipient", ""],
-        ["x-brc33-recipient", ""],
-        ["x-handcash-filename", ""],
-        ["x-brc33-filename", ""],
-        ["x-handcash-exported-at", exported_at],
-        ["x-handcash-spendable-sats", spendable_sats],
-        ["x-handcash-action-count", action_count],
-        ["if-match", if_match],
-    ]);
-    let text = json!([
-        "HandCash-request-v1",
+    let text = build_identity_request_preimage(
         scope,
-        method.to_ascii_uppercase(),
-        path_q,
+        method,
+        url,
+        content_type,
+        body_bytes,
         timestamp_ms,
-        nonce,
-        body_hash,
-        bound,
-    ])
-    .to_string();
+        &nonce,
+        exported_at,
+        spendable_sats,
+        action_count,
+        if_match,
+    )?;
     let sig = sign_ecdsa_compact(root, text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(vec![
         ("X-HandCash-Identity", ik),
@@ -341,23 +464,25 @@ fn record_history_backup_upload(
     exported_at: i64,
     spendable_sats: u64,
     action_count: u64,
-) {
-    let mut meta = read_history_backup_meta(services, chain, identity_key);
-    meta.last_uploaded_at = exported_at.max(meta.last_uploaded_at);
-    let raise_hw = match (meta.high_water_spendable_sats, meta.high_water_action_count) {
-        (None, _) => true,
-        (Some(prev_sats), Some(prev_act)) => spendable_sats >= prev_sats || action_count > prev_act,
-        (Some(prev_sats), None) => spendable_sats >= prev_sats,
-    };
-    if raise_hw {
-        meta.high_water_spendable_sats = Some(spendable_sats);
-        meta.high_water_action_count = Some(action_count);
-    }
-    if let Ok(raw) = serde_json::to_string(&meta) {
-        let _ = services
-            .durable
-            .set(&history_backup_meta_key(chain, identity_key), &raw, false);
-    }
+) -> Result<(), String> {
+    let key = history_backup_meta_key(chain, identity_key);
+    services
+        .durable
+        .update_json::<HistoryBackupMeta, _, _>(&key, HistoryBackupMeta::default, |meta| {
+            meta.last_uploaded_at = exported_at.max(meta.last_uploaded_at);
+            let raise_hw = match (meta.high_water_spendable_sats, meta.high_water_action_count) {
+                (None, _) => true,
+                (Some(prev_sats), Some(prev_act)) => {
+                    spendable_sats >= prev_sats || action_count > prev_act
+                }
+                (Some(prev_sats), None) => spendable_sats >= prev_sats,
+            };
+            if raise_hw {
+                meta.high_water_spendable_sats = Some(spendable_sats);
+                meta.high_water_action_count = Some(action_count);
+            }
+            Ok(())
+        })
 }
 
 pub async fn upload_brc39_cloud_with_base(
@@ -383,19 +508,61 @@ pub async fn upload_brc39_cloud_with_base(
             active.summary.chain.clone(),
         )
     };
-    // Never allow a displaced holder to overwrite the new holder's backup (BRC-249).
-    let actually_held = match read_local_holding(services, &master_ik, account_index) {
-        LocalHolding::Elsewhere { device_id: Some(_), .. } => false,
-        _ => held_here,
+    upload_brc39_cloud_for_account_with_base(
+        services,
+        base,
+        &root,
+        &identity_key,
+        &account_id,
+        generation,
+        &master_ik,
+        account_index,
+        &chain,
+        ciphertext_bytes,
+        held_here,
+        force_manual,
+    )
+    .await
+}
+
+/// Upload a BRC-39 backup explicitly bound to `(root, identity_key, account_id, generation, account_index)`
+/// so release flushes never accidentally read or upload whichever account is currently active (`HC-S19-02`).
+#[allow(clippy::too_many_arguments)]
+async fn upload_brc39_cloud_for_account_with_base(
+    services: &AppServices,
+    base: &str,
+    root: &SecretKeyBytes,
+    identity_key: &str,
+    account_id: &str,
+    generation: u64,
+    master_ik: &str,
+    account_index: u32,
+    chain: &str,
+    ciphertext_bytes: &[u8],
+    held_here: bool,
+    force_manual: bool,
+) -> Result<String, String> {
+    if services.is_network_disabled() {
+        return Err("Network access is disabled.".into());
+    }
+    let validated_base = validate_history_backup_url(base)?;
+    // Never allow ANY displaced or released holder (`Elsewhere { device_id: Some(_) | None }`)
+    // to overwrite the new holder's backup (`HC-S19-01`). Fail closed before any network probe.
+    let actually_held = match read_local_holding(services, master_ik, account_index) {
+        LocalHolding::Elsewhere { .. } => false,
+        LocalHolding::Here { .. } => held_here,
     };
+    if !actually_held {
+        return Err("Refused BRC-39 upload: this account is held on another device.".into());
+    }
     let bal = services
         .engine
-        .read_balance(&account_id, generation)
+        .read_balance(account_id, generation)
         .await
         .map_err(|e| e.to_string())?;
     let act = services
         .engine
-        .read_activity_page(&account_id, generation, None, 1)
+        .read_activity_page(account_id, generation, None, 1)
         .await
         .map_err(|e| e.to_string())?;
     // Handle 0-sat token/item accounts: any active output in any basket (including 0-sat BNT
@@ -405,17 +572,17 @@ pub async fn upload_brc39_cloud_with_base(
         || bal.item_count > 0
         || services
             .engine
-            .has_active_outputs(&account_id, generation)
+            .has_active_outputs(account_id, generation)
             .unwrap_or(false);
     let local_outputs = if has_any_outputs { 1 } else { 0 };
-    let meta = read_history_backup_meta(services, &chain, &identity_key);
-    let url = history_backup_object_url(base, &identity_key);
+    let meta = read_history_backup_meta(services, chain, identity_key);
+    let url = history_backup_object_url(&validated_base, identity_key);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())?;
     // Signed HEAD probe for empty-local, thin-overwrite, and conditional If-Match ETag guard.
-    let head_headers = signed_identity_request_headers(&root, "history", "HEAD", &url, "", &[], now_ms(), "", "", "")?;
+    let head_headers = signed_identity_request_headers(root, "history", "HEAD", &url, "", &[], now_ms(), "", "", "")?;
     let mut head_req = client.head(&url);
     for (k, v) in head_headers {
         head_req = head_req.header(k, v);
@@ -502,7 +669,7 @@ pub async fn upload_brc39_cloud_with_base(
     let act_str = act.total.to_string();
     let if_match_val = remote_etag.as_deref().unwrap_or("");
     let headers = signed_identity_request_headers_with_if_match(
-        &root,
+        root,
         "history",
         "PUT",
         &url,
@@ -535,7 +702,7 @@ pub async fn upload_brc39_cloud_with_base(
     if !resp.status().is_success() {
         return Err(format!("Cloud backup server returned HTTP {status}"));
     }
-    record_history_backup_upload(services, &chain, &identity_key, ts, bal.spendable_sats, act.total);
+    record_history_backup_upload(services, chain, identity_key, ts, bal.spendable_sats, act.total)?;
     Ok(format!("Uploaded {} bytes to cloud backup", ciphertext_bytes.len()))
 }
 
@@ -610,7 +777,8 @@ pub async fn merge_arrived_for_spend_with_base(
             active.summary.account_id.clone(),
         )
     };
-    let url = history_backup_object_url(base, &identity_key);
+    let validated_base = validate_history_backup_url(base)?;
+    let url = history_backup_object_url(&validated_base, &identity_key);
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(180))
@@ -637,6 +805,9 @@ pub async fn merge_arrived_for_spend_with_base(
     }
     let bytes = resp.bytes().await.map(|b| b.to_vec()).map_err(|e| {
         format!("This wallet moved here but its history download failed ({e}), so it was not spent.")
+    })?;
+    require_brc39_ciphertext_bytes(&bytes).map_err(|e| {
+        format!("This wallet moved here but its history failed authentication ({e}), so it was not spent.")
     })?;
     let msg = services
         .restore_brc39_backup_bytes_async(&bytes, None)
@@ -666,11 +837,16 @@ pub async fn recompose_wallet(services: &AppServices) -> Result<String, String> 
                 if let Ok(val) = services.brc39_archive.read_snapshot(&ik, &latest.id) {
                     if let Some(b64) = val.get("bytesBase64").and_then(serde_json::Value::as_str) {
                         if let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64) {
-                            match services.restore_brc39_backup_bytes_async(&bytes, None).await {
-                                Ok(msg) => {
-                                    services.notify_snapshot_changed();
-                                    archive_note = Some(format!("local archive ({msg})"));
-                                }
+                            match require_brc39_ciphertext_bytes(&bytes) {
+                                Ok(()) => match services.restore_brc39_backup_bytes_async(&bytes, None).await {
+                                    Ok(msg) => {
+                                        services.notify_snapshot_changed();
+                                        archive_note = Some(format!("local archive ({msg})"));
+                                    }
+                                    Err(e) => {
+                                        archive_note = Some(format!("local archive error: {e}"));
+                                    }
+                                },
                                 Err(e) => {
                                     archive_note = Some(format!("local archive error: {e}"));
                                 }
@@ -682,11 +858,14 @@ pub async fn recompose_wallet(services: &AppServices) -> Result<String, String> 
         }
     }
     let cloud_note = match download_brc39_cloud(services).await {
-        Ok(bytes) => match services.restore_brc39_backup_bytes_async(&bytes, None).await {
-            Ok(msg) => {
-                services.notify_snapshot_changed();
-                format!("cloud history ({msg})")
-            }
+        Ok(bytes) => match require_brc39_ciphertext_bytes(&bytes) {
+            Ok(()) => match services.restore_brc39_backup_bytes_async(&bytes, None).await {
+                Ok(msg) => {
+                    services.notify_snapshot_changed();
+                    format!("cloud history ({msg})")
+                }
+                Err(e) => format!("cloud history error: {e}"),
+            },
             Err(e) => format!("cloud history error: {e}"),
         },
         Err(cloud_err) => format!("local history ({cloud_err})"),
@@ -1227,6 +1406,24 @@ pub fn parse_holding_message(body: &str, identity_key: &str) -> Option<HoldingMe
     }
 }
 
+/// Verify that a `release-accept` matches our pending `nonce`, is not from our own device,
+/// and — when `holder.json` recorded a holder `device_id` — comes strictly from that recorded
+/// holder device (`HC-S32-03`).
+pub fn release_accept_matches_holder(
+    acc: &ReleaseAcceptEnvelope,
+    expected_nonce: &str,
+    own_device_id: &str,
+    recorded_holder_device: Option<&str>,
+) -> bool {
+    if acc.nonce != expected_nonce || acc.device_id == own_device_id || acc.device_id.is_empty() {
+        return false;
+    }
+    match recorded_holder_device {
+        Some(expected) => !expected.is_empty() && acc.device_id == expected,
+        None => true,
+    }
+}
+
 /// Exact parity with `src/wallet/accountRelease.ts:decideRequestAnswer`.
 pub fn decide_request_answer(
     request: &ReleaseRequestEnvelope,
@@ -1337,51 +1534,62 @@ fn set_local_holding(
     identity_key: &str,
     holding: &LocalHolding,
 ) {
-    let was_here = read_local_holding(services, master_ik, account_index).is_here();
     let store_key = format!("{}{master_ik}", crate::state::VAULT_ACCOUNTS_PREFIX);
-    let mut v = services
-        .durable
-        .get(&store_key)
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .unwrap_or_else(|| {
-            json!({
+    let update_res = services.durable.update_with(&store_key, |current| {
+        let mut v = match current {
+            Some(raw) => serde_json::from_str::<serde_json::Value>(&raw)
+                .map_err(|e| format!("corrupt vault accounts JSON for {master_ik}: {e}"))?,
+            None => json!({
                 "version": 1,
                 "masterIdentityKey": master_ik,
                 "activeIndex": 0,
                 "accounts": []
-            })
-        });
-    let mut found = false;
-    if let Some(arr) = v
-        .get_mut("accounts")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for item in arr.iter_mut() {
-            if item.get("index").and_then(serde_json::Value::as_u64) == Some(account_index as u64)
-            {
-                if let Some(obj) = item.as_object_mut() {
-                    obj.insert("holding".into(), holding.to_json());
-                    found = true;
+            }),
+        };
+        let mut was_here = true;
+        let mut found = false;
+        if let Some(arr) = v
+            .get_mut("accounts")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for item in arr.iter_mut() {
+                if item.get("index").and_then(serde_json::Value::as_u64)
+                    == Some(account_index as u64)
+                {
+                    if let Some(h) = item.get("holding") {
+                        was_here = h.get("kind").and_then(serde_json::Value::as_str)
+                            != Some("elsewhere");
+                    }
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("holding".into(), holding.to_json());
+                        found = true;
+                    }
                 }
             }
+            if !found {
+                let name = if account_index == 0 {
+                    "Primary".to_string()
+                } else {
+                    format!("Wallet {account_index}")
+                };
+                arr.push(json!({
+                    "index": account_index,
+                    "name": name,
+                    "identityKey": identity_key,
+                    "holding": holding.to_json(),
+                }));
+            }
         }
-        if !found {
-            let name = if account_index == 0 {
-                "Primary".to_string()
-            } else {
-                format!("Wallet {account_index}")
-            };
-            arr.push(json!({
-                "index": account_index,
-                "name": name,
-                "identityKey": identity_key,
-                "holding": holding.to_json(),
-            }));
+        let updated = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+        Ok((Some(updated), (found, was_here)))
+    });
+    let (found, was_here) = match update_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            services.host_log.append("warn", "account-holding", &format!("set_local_holding failed: {err}"));
+            return;
         }
-    }
-    if let Ok(updated) = serde_json::to_string(&v) {
-        let _ = services.durable.set(&store_key, &updated, false);
-    }
+    };
     if !holding.is_here() {
         if let Some(chain) = services
             .session
@@ -1413,18 +1621,19 @@ fn read_vault_takeover(services: &AppServices, master_ik: &str) -> bool {
 
 fn clear_vault_takeover_if_discovered(services: &AppServices, master_ik: &str) {
     let store_key = format!("{}{master_ik}", crate::state::VAULT_ACCOUNTS_PREFIX);
-    let Some(raw) = services.durable.get(&store_key) else { return; };
-    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw) else { return; };
-    let takeover = v.get("takeover").and_then(serde_json::Value::as_bool).unwrap_or(false);
-    let discovered = v.get("discovered").and_then(serde_json::Value::as_bool).unwrap_or(false);
-    if takeover && discovered {
-        if let Some(obj) = v.as_object_mut() {
-            obj.insert("takeover".into(), serde_json::Value::Bool(false));
-            if let Ok(updated) = serde_json::to_string(&v) {
-                let _ = services.durable.set(&store_key, &updated, false);
+    let _ = services.durable.update(&store_key, |current| {
+        let Some(raw) = current else { return Ok(None); };
+        let mut v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let takeover = v.get("takeover").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let discovered = v.get("discovered").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        if takeover && discovered {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("takeover".into(), serde_json::Value::Bool(false));
+                return serde_json::to_string(&v).map(Some).map_err(|e| e.to_string());
             }
         }
-    }
+        Ok(Some(raw))
+    });
 }
 
 fn read_vault_discovered(services: &AppServices, master_ik: &str) -> bool {
@@ -1439,12 +1648,10 @@ fn read_vault_discovered(services: &AppServices, master_ik: &str) -> bool {
 
 fn mark_vault_discovered(services: &AppServices, master_ik: &str) {
     let store_key = format!("{}{master_ik}", crate::state::VAULT_ACCOUNTS_PREFIX);
-    let mut v = services
-        .durable
-        .get(&store_key)
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .unwrap_or_else(|| {
-            json!({
+    let _ = services.durable.update(&store_key, |current| {
+        let mut v = match current {
+            Some(raw) => serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| e.to_string())?,
+            None => json!({
                 "version": 1,
                 "masterIdentityKey": master_ik,
                 "activeIndex": 0,
@@ -1453,14 +1660,13 @@ fn mark_vault_discovered(services: &AppServices, master_ik: &str) {
                     "name": "Primary",
                     "identityKey": master_ik,
                 }]
-            })
-        });
-    if let Some(obj) = v.as_object_mut() {
-        obj.insert("discovered".into(), serde_json::Value::Bool(true));
-        if let Ok(updated) = serde_json::to_string(&v) {
-            let _ = services.durable.set(&store_key, &updated, false);
+            }),
+        };
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("discovered".into(), serde_json::Value::Bool(true));
         }
-    }
+        serde_json::to_string(&v).map(Some).map_err(|e| e.to_string())
+    });
 }
 
 /// Probe whether a remote BRC-39 history backup exists for `identity_key` (`HEAD`).
@@ -1935,28 +2141,30 @@ pub async fn move_account_here_with_config(
     let result: Result<(HolderRecord, bool), String> = async {
         for restart in 0..=MAX_MOVE_RESTARTS {
             // 1. Read authoritative holder.json from backup host.
-            let asked_seq = match read_holder_record(&client, history_base, &root).await {
-                HolderRead::Unreachable(reason) => {
-                    return Err(format!(
-                        "Could not reach your backup host to move this wallet: {reason}"
-                    ));
-                }
-                HolderRead::Unsupported => {
-                    return Err(
-                        "Your backup host cannot record which device holds a wallet.".into(),
-                    );
-                }
-                HolderRead::Record { record, .. }
-                    if record.state == "released"
-                        || (record.state == "held" && record.device_id == device_id) =>
-                {
-                    let taken =
-                        take_account_record(&client, history_base, &root, &device_id, false).await?;
-                    return Ok((taken, false));
-                }
-                HolderRead::Record { record, .. } => record.seq,
-                HolderRead::Absent => 0,
-            };
+            let (asked_seq, expected_holder_device): (u64, Option<String>) =
+                match read_holder_record(&client, history_base, &root).await {
+                    HolderRead::Unreachable(reason) => {
+                        return Err(format!(
+                            "Could not reach your backup host to move this wallet: {reason}"
+                        ));
+                    }
+                    HolderRead::Unsupported => {
+                        return Err(
+                            "Your backup host cannot record which device holds a wallet.".into(),
+                        );
+                    }
+                    HolderRead::Record { record, .. }
+                        if record.state == "released"
+                            || (record.state == "held" && record.device_id == device_id) =>
+                    {
+                        let taken =
+                            take_account_record(&client, history_base, &root, &device_id, false)
+                                .await?;
+                        return Ok((taken, false));
+                    }
+                    HolderRead::Record { record, .. } => (record.seq, Some(record.device_id)),
+                    HolderRead::Absent => (0, None),
+                };
 
             // 2. Ask holder directly over connected peer link first; fall back to BRC-33
             //    account-holding box if no direct peer accepts (fail closed if box send fails).
@@ -1969,7 +2177,14 @@ pub async fn move_account_here_with_config(
                 &req_env,
             )
             .await
-            .is_some();
+            .is_some_and(|acc| {
+                release_accept_matches_holder(
+                    &acc,
+                    &req_env.nonce,
+                    &device_id,
+                    expected_holder_device.as_deref(),
+                )
+            });
             if !accepted {
                 let (send_url, headers, body_bytes) =
                     build_release_request_http_request(&root, messagebox_base, &req_env, ts)?;
@@ -2007,7 +2222,12 @@ pub async fn move_account_here_with_config(
                             if let Some(HoldingMessage::ReleaseAccept(acc)) =
                                 parse_holding_message(body, &identity_key)
                             {
-                                if acc.nonce == req_env.nonce && acc.device_id != device_id {
+                                if release_accept_matches_holder(
+                                    &acc,
+                                    &req_env.nonce,
+                                    &device_id,
+                                    expected_holder_device.as_deref(),
+                                ) {
                                     if let Some(id) = message_id_from_listed(m) {
                                         acknowledge_messages(
                                             &client,
@@ -2120,9 +2340,8 @@ pub async fn move_account_here_with_config(
 
     let (taken, forced) = result?;
     let holder_key = format!("handcash.holding.v1.{account_index}");
-    if let Ok(raw) = serde_json::to_string(&taken) {
-        let _ = services.durable.set(&holder_key, &raw, false);
-    }
+    let raw = serde_json::to_string(&taken).map_err(|e| e.to_string())?;
+    services.durable.try_set(&holder_key, &raw, false)?;
     set_local_holding(
         services,
         &master_ik,
@@ -2574,18 +2793,82 @@ async fn complete_accepted_release_with_client(
     is_active: bool,
 ) {
     if is_active {
-        let bytes = match services.create_brc39_backup_bytes_async().await {
+        // Strictly verify that the active session still matches the specific released account
+        // `(index, ik)` before exporting and uploading (`HC-S19-02`) — never flush whichever
+        // account happens to be active if the user switched accounts mid-release.
+        let target_ctx = {
+            let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|active| {
+                if active.summary.account_index == index
+                    && active.summary.identity_key.eq_ignore_ascii_case(ik)
+                {
+                    Some((
+                        active.summary.account_id.clone(),
+                        active.summary.generation,
+                        active.summary.chain.clone(),
+                    ))
+                } else {
+                    None
+                }
+            })
+        };
+        let Some((acct_id, generation, chain)) = target_ctx else {
+            services.host_log.append(
+                "warn",
+                "account-holding",
+                &format!("blocking release a{index}: active account changed before flush"),
+            );
+            return;
+        };
+        let brc38_json = match services.engine.export_brc38(&acct_id, generation).await {
+            Ok(j) => j,
+            Err(err) => {
+                services.host_log.append(
+                    "warn",
+                    "account-holding",
+                    &format!("blocking release a{index}: BRC-38 export failed: {err}"),
+                );
+                return;
+            }
+        };
+        let secret = match crate::state::history_crypto_secret(&encode_hex(key.as_bytes())) {
+            Ok(s) => s,
+            Err(err) => {
+                services.host_log.append(
+                    "warn",
+                    "account-holding",
+                    &format!("blocking release a{index}: history secret derivation failed: {err}"),
+                );
+                return;
+            }
+        };
+        let bytes = match services.engine.encrypt_brc39_async(brc38_json, secret).await {
             Ok(b) => b,
             Err(err) => {
                 services.host_log.append(
                     "warn",
                     "account-holding",
-                    &format!("blocking release a{index}: BRC-39 export failed: {err}"),
+                    &format!("blocking release a{index}: BRC-39 encryption failed: {err}"),
                 );
                 return;
             }
         };
-        if let Err(err) = upload_brc39_cloud_with_base(services, history_base, &bytes, true, false).await {
+        if let Err(err) = upload_brc39_cloud_for_account_with_base(
+            services,
+            history_base,
+            key,
+            ik,
+            &acct_id,
+            generation,
+            master_ik,
+            index,
+            &chain,
+            &bytes,
+            true,
+            false,
+        )
+        .await
+        {
             services.host_log.append(
                 "warn",
                 "account-holding",
@@ -2717,35 +3000,49 @@ pub fn custody_journal_root(services: &AppServices, chain: &str, identity_key: &
     journal_entries_root(&custody_journal_entries(services, chain, identity_key))
 }
 
-/// Union `incoming` custody entries into the local grow-only custody journal.
+/// Union `incoming` custody entries into the local grow-only custody journal atomically.
 pub fn append_custody_entries(
     services: &AppServices,
     chain: &str,
     identity_key: &str,
     incoming: &[serde_json::Value],
 ) -> usize {
-    let mut entries = custody_journal_entries(services, chain, identity_key);
-    let mut seen: HashSet<String> = entries.iter().map(canonical_json_key).collect();
-    let mut added = 0usize;
-    for raw in incoming {
-        if !raw.is_object() {
-            continue;
-        }
-        let k = canonical_json_key(raw);
-        if seen.insert(k) {
-            entries.push(raw.clone());
-            added += 1;
-        }
+    if incoming.is_empty() {
+        return 0;
     }
-    if added > 0 {
-        let doc = json!({ "v": 1, "e": entries });
-        if let Ok(raw) = serde_json::to_string(&doc) {
-            let _ = services
-                .durable
-                .set(&custody_journal_key(chain, identity_key), &raw, false);
-        }
-    }
-    added
+    let key = custody_journal_key(chain, identity_key);
+    services
+        .durable
+        .update_with(&key, |current| {
+            let mut entries = match current {
+                Some(ref raw) => serde_json::from_str::<serde_json::Value>(raw)
+                    .map_err(|e| format!("corrupt custody journal: {e}"))?
+                    .get("e")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let mut seen: HashSet<String> = entries.iter().map(canonical_json_key).collect();
+            let mut added = 0usize;
+            for raw in incoming {
+                if !raw.is_object() {
+                    continue;
+                }
+                let k = canonical_json_key(raw);
+                if seen.insert(k) {
+                    entries.push(raw.clone());
+                    added += 1;
+                }
+            }
+            if added == 0 {
+                return Ok((current, 0));
+            }
+            let doc = json!({ "v": 1, "e": entries });
+            let encoded = serde_json::to_string(&doc).map_err(|e| e.to_string())?;
+            Ok((Some(encoded), added))
+        })
+        .unwrap_or(0)
 }
 
 pub fn notice_journal_entries(
@@ -2765,54 +3062,80 @@ pub fn notice_journal_root(services: &AppServices, chain: &str, identity_key: &s
     journal_entries_root(&notice_journal_entries(services, chain, identity_key))
 }
 
-/// Union `incoming` notice entries; `done` tombstones supersede and drop matching `owed` entries.
+/// Union `incoming` notice entries atomically; `done` tombstones supersede and drop matching `owed` entries.
 pub fn append_notice_entries(
     services: &AppServices,
     chain: &str,
     identity_key: &str,
     incoming: &[serde_json::Value],
 ) -> usize {
-    let existing = notice_journal_entries(services, chain, identity_key);
-    let mut by_op: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-    let mut done_ops: HashSet<String> = HashSet::new();
-    for e in existing {
-        let Some(op) = e.get("op").and_then(serde_json::Value::as_str).map(str::to_ascii_lowercase) else {
-            continue;
-        };
-        let kind = e.get("k").and_then(serde_json::Value::as_str).unwrap_or("");
-        if kind == "done" {
-            done_ops.insert(op.clone());
-            by_op.insert(op, json!({ "k": "done", "op": e["op"] }));
-        } else if kind == "owed" && !done_ops.contains(&op) {
-            by_op.insert(op, e);
-        }
+    if incoming.is_empty() {
+        return 0;
     }
-    let mut added = 0usize;
-    for raw in incoming {
-        let Some(op) = raw.get("op").and_then(serde_json::Value::as_str).map(str::to_ascii_lowercase) else {
-            continue;
-        };
-        let kind = raw.get("k").and_then(serde_json::Value::as_str).unwrap_or("");
-        if kind == "done" {
-            if done_ops.insert(op.clone()) {
-                by_op.insert(op.clone(), json!({ "k": "done", "op": op }));
-                added += 1;
+    let key = notice_journal_key(chain, identity_key);
+    services
+        .durable
+        .update_with(&key, |current| {
+            let existing = match current {
+                Some(ref raw) => serde_json::from_str::<serde_json::Value>(raw)
+                    .map_err(|e| format!("corrupt notice journal: {e}"))?
+                    .get("e")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let mut by_op: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+            let mut done_ops: HashSet<String> = HashSet::new();
+            for e in existing {
+                let Some(op) = e.get("op").and_then(serde_json::Value::as_str).map(str::to_ascii_lowercase) else {
+                    continue;
+                };
+                let kind = e.get("k").and_then(serde_json::Value::as_str).unwrap_or("");
+                if kind == "done" {
+                    done_ops.insert(op.clone());
+                    by_op.insert(op, json!({ "k": "done", "op": e["op"] }));
+                } else if kind == "owed" && !done_ops.contains(&op) {
+                    by_op.insert(op, e);
+                }
             }
-        } else if kind == "owed" && !done_ops.contains(&op) && !by_op.contains_key(&op) {
-            by_op.insert(op, raw.clone());
-            added += 1;
-        }
-    }
-    if added > 0 {
-        let entries: Vec<serde_json::Value> = by_op.into_values().collect();
-        let doc = json!({ "v": 1, "e": entries });
-        if let Ok(raw) = serde_json::to_string(&doc) {
-            let _ = services
-                .durable
-                .set(&notice_journal_key(chain, identity_key), &raw, false);
-        }
-    }
-    added
+            let mut added = 0usize;
+            for raw in incoming {
+                let Some(op) = raw.get("op").and_then(serde_json::Value::as_str).map(str::to_ascii_lowercase) else {
+                    continue;
+                };
+                let kind = raw.get("k").and_then(serde_json::Value::as_str).unwrap_or("");
+                if kind == "done" {
+                    if done_ops.insert(op.clone()) {
+                        by_op.insert(op.clone(), json!({ "k": "done", "op": op }));
+                        added += 1;
+                    }
+                } else if kind == "owed" && !done_ops.contains(&op) && !by_op.contains_key(&op) {
+                    by_op.insert(op, raw.clone());
+                    added += 1;
+                }
+            }
+            if added == 0 {
+                return Ok((current, 0));
+            }
+            let entries: Vec<serde_json::Value> = by_op.into_values().collect();
+            let doc = json!({ "v": 1, "e": entries });
+            let encoded = serde_json::to_string(&doc).map_err(|e| e.to_string())?;
+            Ok((Some(encoded), added))
+        })
+        .unwrap_or(0)
+}
+
+/// Mark an owed BRC-29 payment/item notice settled (`done`) in the notice journal (`HC-S19-04`).
+pub fn settle_journal_notice(
+    services: &AppServices,
+    chain: &str,
+    identity_key: &str,
+    txid: &str,
+    vout: u32,
+) -> bool {
+    let op = format!("{}.{vout}", txid.trim().to_ascii_lowercase());
+    append_notice_entries(services, chain, identity_key, &[json!({ "k": "done", "op": op })]) > 0
 }
 
 /// Record an owed BRC-29 payment notice (write-ahead of broadcast).
@@ -2845,7 +3168,7 @@ pub fn journal_owed_notice(
     append_notice_entries(services, chain, identity_key, &[serde_json::Value::Object(obj)]) > 0
 }
 
-/// Tombstone all journaled notices for `txids` (voided at displaced-holder handover).
+/// Tombstone all journaled notices for `txids` atomically (voided at displaced-holder handover).
 /// Returns how many journaled notices these transactions had (owed or already done).
 pub fn void_journal_notices(
     services: &AppServices,
@@ -2860,26 +3183,53 @@ pub fn void_journal_notices(
         .iter()
         .map(|t| t.trim().to_ascii_lowercase())
         .collect();
-    let entries = notice_journal_entries(services, chain, identity_key);
-    let mut matched_ops: HashSet<String> = HashSet::new();
-    let mut tombstones: Vec<serde_json::Value> = Vec::new();
-    for e in entries {
-        let Some(op) = e.get("op").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let tx_part = op.split('.').next().unwrap_or("").to_ascii_lowercase();
-        if !id_set.contains(&tx_part) {
-            continue;
-        }
-        matched_ops.insert(op.to_ascii_lowercase());
-        if e.get("k").and_then(serde_json::Value::as_str) == Some("owed") {
-            tombstones.push(json!({ "k": "done", "op": op.to_ascii_lowercase() }));
-        }
-    }
-    if !tombstones.is_empty() {
-        append_notice_entries(services, chain, identity_key, &tombstones);
-    }
-    matched_ops.len()
+    let key = notice_journal_key(chain, identity_key);
+    services
+        .durable
+        .update_with(&key, |current| {
+            let Some(ref raw) = current else {
+                return Ok((None, 0));
+            };
+            let existing = serde_json::from_str::<serde_json::Value>(raw)
+                .map_err(|e| format!("corrupt notice journal: {e}"))?
+                .get("e")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut by_op: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+            let mut done_ops: HashSet<String> = HashSet::new();
+            let mut matched_ops: HashSet<String> = HashSet::new();
+            let mut mutated = false;
+            for e in existing {
+                let Some(op_raw) = e.get("op").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let op = op_raw.to_ascii_lowercase();
+                let tx_part = op.split('.').next().unwrap_or("");
+                let kind = e.get("k").and_then(serde_json::Value::as_str).unwrap_or("");
+                let matches_tx = id_set.contains(tx_part);
+                if matches_tx {
+                    matched_ops.insert(op.clone());
+                }
+                if kind == "done" || (matches_tx && kind == "owed") {
+                    if matches_tx && kind == "owed" {
+                        mutated = true;
+                    }
+                    done_ops.insert(op.clone());
+                    by_op.insert(op.clone(), json!({ "k": "done", "op": op }));
+                } else if kind == "owed" && !done_ops.contains(&op) {
+                    by_op.insert(op, e);
+                }
+            }
+            if !mutated {
+                return Ok((current, matched_ops.len()));
+            }
+            let entries: Vec<serde_json::Value> = by_op.into_values().collect();
+            let doc = json!({ "v": 1, "e": entries });
+            let encoded = serde_json::to_string(&doc).map_err(|e| e.to_string())?;
+            Ok((Some(encoded), matched_ops.len()))
+        })
+        .unwrap_or(0)
 }
 
 pub fn notice_journal_settled(
@@ -3179,12 +3529,6 @@ fn read_pending_handovers(services: &AppServices) -> Vec<PendingHandoverRecord> 
         .unwrap_or_default()
 }
 
-fn write_pending_handovers(services: &AppServices, rows: &[PendingHandoverRecord]) {
-    if let Ok(raw) = serde_json::to_string(rows) {
-        let _ = services.durable.set(HANDOVER_PENDING_KEY, &raw, false);
-    }
-}
-
 fn enqueue_pending_handover(
     services: &AppServices,
     master_ik: &str,
@@ -3193,17 +3537,22 @@ fn enqueue_pending_handover(
     until: i64,
 ) {
     let ik = identity_key.trim().to_ascii_lowercase();
-    let mut rows = read_pending_handovers(services);
-    if rows.iter().any(|r| r.identity_key == ik) {
-        return;
-    }
-    rows.push(PendingHandoverRecord {
-        master_identity_key: master_ik.to_string(),
-        index,
-        identity_key: ik,
-        until,
-    });
-    write_pending_handovers(services, &rows);
+    let _ = services.durable.update_json::<Vec<PendingHandoverRecord>, _, _>(
+        HANDOVER_PENDING_KEY,
+        Vec::new,
+        |rows| {
+            if rows.iter().any(|r| r.identity_key == ik) {
+                return Ok(());
+            }
+            rows.push(PendingHandoverRecord {
+                master_identity_key: master_ik.to_string(),
+                index,
+                identity_key: ik,
+                until,
+            });
+            Ok(())
+        },
+    );
 }
 
 /// Format a UTC millisecond timestamp as ISO-8601 (`YYYY-MM-DDTHH:MM:SS.sssZ`)
@@ -3471,11 +3820,110 @@ pub async fn flush_pending_handovers_with_urls(
         let acct_id = format!("{chain}:{}", entry.identity_key);
         services.engine.stop_background_for_account(&acct_id);
 
-        // 1. Tombstone notices of unbroadcast txs BEFORE voiding them; if push fails, defer.
-        let unbroadcast = services
+        // 1. Export BRC-38 delta of (lastUploadedAt, until] excluding unbroadcast txs.
+        //    Fail closed BEFORE tombstoning notices or voiding txs (`HC-S19-03`).
+        let meta = read_history_backup_meta(services, &chain, &entry.identity_key);
+        let delta = match services
             .engine
-            .list_unbroadcast_txids(&acct_id)
-            .unwrap_or_default();
+            .export_brc38_delta_json(&acct_id, meta.last_uploaded_at, entry.until)
+        {
+            Ok(d) => d,
+            Err(err) => {
+                services.host_log.append(
+                    "warn",
+                    "account-holding",
+                    &format!("handover a{} deferred (delta export failed): {err}", entry.index),
+                );
+                continue;
+            }
+        };
+
+        // 2. Build, chunk, serialize, and seal ALL handover parts BEFORE touching notices
+        //    or voiding transactions (`HC-S19-03`).
+        let handover_id = format!(
+            "{}-{}",
+            &entry.identity_key[..entry.identity_key.len().min(16)],
+            entry.until
+        );
+        let mut parts_to_send: Vec<HandoverPart> = Vec::new();
+        if let Some(delta_json) = delta {
+            let Some(parts) = split_handover_parts(
+                &delta_json,
+                &entry.identity_key,
+                &device_id,
+                &handover_id,
+                None,
+            ) else {
+                services.host_log.append(
+                    "warn",
+                    "account-holding",
+                    &format!("handover a{} deferred (delta exceeded max parts); not voiding", entry.index),
+                );
+                continue;
+            };
+            parts_to_send.extend(parts);
+        }
+        let custody = custody_journal_entries(services, &chain, &entry.identity_key);
+        if !custody.is_empty() {
+            let Ok(custody_json) = serde_json::to_string(&custody) else {
+                services.host_log.append(
+                    "warn",
+                    "account-holding",
+                    &format!("handover a{} deferred (custody serialize failed); not voiding", entry.index),
+                );
+                continue;
+            };
+            let custody_id = format!("{handover_id}-custody");
+            let Some(parts) = split_handover_parts(
+                &custody_json,
+                &entry.identity_key,
+                &device_id,
+                &custody_id,
+                Some("custody"),
+            ) else {
+                services.host_log.append(
+                    "warn",
+                    "account-holding",
+                    &format!("handover a{} deferred (custody exceeded max parts); not voiding", entry.index),
+                );
+                continue;
+            };
+            parts_to_send.extend(parts);
+        }
+        let mut sealed_parts: Vec<String> = Vec::with_capacity(parts_to_send.len());
+        let mut seal_ok = true;
+        for part in &parts_to_send {
+            let Ok(plain) = serde_json::to_string(part) else {
+                seal_ok = false;
+                break;
+            };
+            let Ok(sealed) = seal_handover_to_self(key, &entry.identity_key, &plain) else {
+                seal_ok = false;
+                break;
+            };
+            sealed_parts.push(sealed);
+        }
+        if !seal_ok {
+            services.host_log.append(
+                "warn",
+                "account-holding",
+                &format!("handover a{} deferred (part sealing failed); not voiding", entry.index),
+            );
+            continue;
+        }
+
+        // 3. Tombstone notices of unbroadcast txs BEFORE voiding them; if push fails, defer.
+        let unbroadcast = match services.engine.list_unbroadcast_txids(&acct_id) {
+            Ok(list) => list,
+            Err(err) => {
+                services.host_log.append(
+                    "warn",
+                    "account-holding",
+                    &format!("handover a{} deferred (list unbroadcast failed): {err}", entry.index),
+                );
+                continue;
+            }
+        };
         let settled = void_journal_notices(services, &chain, &entry.identity_key, &unbroadcast);
         if settled > 0 {
             if let Err(err) = sync_notice_journal_with_base(
@@ -3496,71 +3944,28 @@ pub async fn flush_pending_handovers_with_urls(
             }
         }
 
-        // 2. Export BRC-38 delta of (lastUploadedAt, until] excluding unbroadcast txs.
-        let meta = read_history_backup_meta(services, &chain, &entry.identity_key);
-        let delta = services
-            .engine
-            .export_brc38_delta_json(&acct_id, meta.last_uploaded_at, entry.until)
-            .ok()
-            .flatten();
-
-        // 3. Void unbroadcast txs locally so this install never broadcasts them.
-        let voided = services
-            .engine
-            .void_unbroadcast_transactions(&acct_id, now_ms())
-            .unwrap_or_default();
-
-        // 4. Build sealed handover parts (delta + custody journal entries).
-        let handover_id = format!(
-            "{}-{}",
-            &entry.identity_key[..entry.identity_key.len().min(16)],
-            entry.until
-        );
-        let mut parts_to_send: Vec<HandoverPart> = Vec::new();
-        if let Some(delta_json) = delta {
-            if let Some(parts) = split_handover_parts(
-                &delta_json,
-                &entry.identity_key,
-                &device_id,
-                &handover_id,
-                None,
-            ) {
-                parts_to_send.extend(parts);
+        // 4. Void unbroadcast txs locally so this install never broadcasts them.
+        let voided = match services.engine.void_unbroadcast_transactions(&acct_id, now_ms()) {
+            Ok(v) => v,
+            Err(err) => {
+                services.host_log.append(
+                    "warn",
+                    "account-holding",
+                    &format!("handover a{} deferred (void unbroadcast failed): {err}", entry.index),
+                );
+                continue;
             }
-        }
-        let custody = custody_journal_entries(services, &chain, &entry.identity_key);
-        if !custody.is_empty() {
-            if let Ok(custody_json) = serde_json::to_string(&custody) {
-                let custody_id = format!("{handover_id}-custody");
-                if let Some(parts) = split_handover_parts(
-                    &custody_json,
-                    &entry.identity_key,
-                    &device_id,
-                    &custody_id,
-                    Some("custody"),
-                ) {
-                    parts_to_send.extend(parts);
-                }
-            }
-        }
+        };
 
         let mut all_sent = true;
-        for part in &parts_to_send {
-            let Ok(plain) = serde_json::to_string(part) else {
-                all_sent = false;
-                break;
-            };
-            let Ok(sealed) = seal_handover_to_self(key, &entry.identity_key, &plain) else {
-                all_sent = false;
-                break;
-            };
+        for sealed in &sealed_parts {
             if !send_message(
                 &client,
                 messagebox_base,
                 key,
                 &entry.identity_key,
                 ACCOUNT_HOLDING_BOX,
-                &sealed,
+                sealed,
             )
             .await
             {
@@ -3569,11 +3974,15 @@ pub async fn flush_pending_handovers_with_urls(
             }
         }
         if all_sent {
-            let remaining: Vec<PendingHandoverRecord> = read_pending_handovers(services)
-                .into_iter()
-                .filter(|r| r.identity_key != entry.identity_key)
-                .collect();
-            write_pending_handovers(services, &remaining);
+            let done_ik = entry.identity_key.clone();
+            let _ = services.durable.update_json::<Vec<PendingHandoverRecord>, _, _>(
+                HANDOVER_PENDING_KEY,
+                Vec::new,
+                |rows| {
+                    rows.retain(|r| r.identity_key != done_ik);
+                    Ok(())
+                },
+            );
             services.host_log.append(
                 "info",
                 "account-holding",
@@ -3665,12 +4074,27 @@ async fn receive_handovers_for_account(
                 Err(e) => Err(format!("invalid custody handover json: {e}")),
             }
         } else if is_active {
-            services
-                .engine
-                .import_brc38(&active_account_id, active_generation, assembled)
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+            // Bind handover BRC-38 document to owning identity `ik` (`HC-S07-01`).
+            let identity_mismatch = serde_json::from_str::<serde_json::Value>(&assembled)
+                .ok()
+                .and_then(|v| {
+                    let top = v
+                        .get("identityKey")
+                        .or_else(|| v.get("userIdentityKey"))
+                        .and_then(serde_json::Value::as_str);
+                    top.filter(|decl| !decl.trim().is_empty() && !decl.trim().eq_ignore_ascii_case(ik))
+                        .map(ToString::to_string)
+                });
+            if let Some(other) = identity_mismatch {
+                Err(format!("handover BRC-38 identityKey mismatch: {other} != {ik}"))
+            } else {
+                services
+                    .engine
+                    .import_brc38(&active_account_id, active_generation, assembled)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
         } else {
             // Leave in box until this account is active so we can merge safely.
             continue;
@@ -3835,10 +4259,10 @@ mod tests {
             crate::health::PUBLIC_BRC_CLOUD_ORIGIN
         );
         let ik = "02abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
-        let url = history_backup_object_url("https://brc-cloud.bcryderman.workers.dev/", ik);
+        let url = history_backup_object_url("https://brc-cloud.handcash.io/", ik);
         assert_eq!(
             url,
-            format!("https://brc-cloud.bcryderman.workers.dev/v1/wallets/{ik}/wallet.brc39")
+            format!("https://brc-cloud.handcash.io/v1/wallets/{ik}/wallet.brc39")
         );
         assert_eq!(url_path_and_query(&url), format!("/v1/wallets/{ik}/wallet.brc39"));
         let sk = SecretKeyBytes::random();
@@ -3901,7 +4325,7 @@ mod tests {
         assert_eq!(env_json["seq"], 3);
         assert_eq!(env_json["at"], ts);
 
-        let base = "https://brc-cloud.bcryderman.workers.dev/v1/messagebox";
+        let base = "https://brc-cloud.handcash.io/v1/messagebox";
         let (url, headers, body_bytes) =
             build_release_request_http_request(&sk, base, &env, ts).unwrap();
         assert_eq!(url, format!("{base}/sendMessage"));
@@ -4109,7 +4533,7 @@ mod tests {
             let _sum_b = svc_b
                 .restore_vault("alice", phrase, "", "Pass1234!", "main", handcash_primitives::keys::MnemonicScheme::Brc157)
                 .unwrap();
-            let _ = svc_b.switch_vault_account(1).unwrap();
+            let _ = svc_b.create_vault_account().unwrap();
             // Mark account 0 as held elsewhere on Device B.
             set_local_holding(
                 &svc_b,
@@ -4133,7 +4557,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
             });
-            let moved = move_account_here_with_config(&svc_b, 0, &history_base, &mbox_base, 2_000, 20_000, 25).await;
+            let moved = move_account_here_with_config(&svc_b, 0, &history_base, &mbox_base, 2_000, 90_000, 25).await;
             holder_task.abort();
             assert!(moved.is_ok(), "cooperative move failed: {moved:?}");
             // Device A released (seq 2), Device B took (seq 3).
@@ -4671,6 +5095,223 @@ mod tests {
             server.abort();
             let _ = std::fs::remove_dir_all(&dir_a);
             let _ = std::fs::remove_dir_all(&dir_b);
+        });
+    }
+
+    #[test]
+    fn rejects_history_backup_url_bypasses_and_plaintext_non_loopback() {
+        // Must reject host-prefix tricks, userinfo tricks, non-loopback http, and non-http schemes (`HC-S40-02`).
+        for bad in [
+            "http://127.0.0.1.evil.tld/v1",
+            "http://localhost.evil.tld/v1",
+            "http://localhost@evil.tld/v1",
+            "http://127.0.0.1@evil.tld/v1",
+            "https://user:pass@brc-cloud.handcash.io",
+            "http://brc-cloud.handcash.io",
+            "http://example.com/v1",
+            "http://0.0.0.0:8080/v1",
+            "http://169.254.169.254/latest",
+            "http://[::]:8080/v1",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "",
+        ] {
+            assert!(
+                validate_history_backup_url(bad).is_err(),
+                "expected history backup URL to be rejected: {bad}"
+            );
+            assert!(
+                validate_log_upload_url(bad).is_err(),
+                "expected log upload URL to be rejected: {bad}"
+            );
+        }
+
+        // Valid HTTPS and strict loopback HTTP URLs must pass.
+        for good in [
+            "https://brc-cloud.handcash.io",
+            "https://brc-cloud.handcash.io/",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "http://localhost:8080",
+        ] {
+            assert!(
+                validate_history_backup_url(good).is_ok(),
+                "expected valid URL to pass: {good}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_cross_host_handcash_request_v1_replay() {
+        let sk = SecretKeyBytes::random();
+        let ik = sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let ts = 1_700_000_000_000i64;
+        let url_a = format!("https://evil.example/v1/wallets/{ik}/wallet.brc39");
+        let url_b = format!("https://brc-cloud.handcash.io/v1/wallets/{ik}/wallet.brc39");
+        let body = b"payload";
+
+        let headers = signed_identity_request_headers(
+            &sk,
+            "history",
+            "PUT",
+            &url_a,
+            BRC39_MEDIA,
+            body,
+            ts,
+            "1700000000000",
+            "1000",
+            "2",
+        )
+        .unwrap();
+        let nonce = &headers[2].1;
+        let sig = &headers[3].1;
+
+        // Signature verifies against the exact target host it was signed for...
+        assert!(verify_identity_request_signature(
+            &ik,
+            "history",
+            "PUT",
+            &url_a,
+            BRC39_MEDIA,
+            body,
+            ts,
+            nonce,
+            "1700000000000",
+            "1000",
+            "2",
+            "",
+            sig,
+        ));
+        // ...and MUST fail verification when replayed to a different host (`HC-S41-01`).
+        assert!(!verify_identity_request_signature(
+            &ik,
+            "history",
+            "PUT",
+            &url_b,
+            BRC39_MEDIA,
+            body,
+            ts,
+            nonce,
+            "1700000000000",
+            "1000",
+            "2",
+            "",
+            sig,
+        ));
+    }
+
+    #[test]
+    fn rejects_plaintext_json_and_non_wdat_backup_payloads() {
+        let plain = br#"{"brc":38,"schema":"brc-38","tables":{"outputs":[],"transactions":[]}}"#;
+        assert!(require_brc39_ciphertext_bytes(plain).is_err());
+        assert!(require_brc39_ciphertext_bytes(b"").is_err());
+        assert!(require_brc39_ciphertext_bytes(b"WDATshort").is_err());
+
+        let mut wdat = vec![0u8; 96];
+        wdat[0..4].copy_from_slice(&handcash_primitives::brc39::MAGIC);
+        assert!(require_brc39_ciphertext_bytes(&wdat).is_ok());
+    }
+
+    #[test]
+    fn refuses_brc39_upload_when_local_holding_is_released_without_device_id() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("hc-released-upload-{}", now_ms()));
+            let svc = AppServices::open_in(dir.clone(), true).unwrap();
+            let (sum, _) = svc.create_vault("alice", "Pass1234!", "test").unwrap();
+            let master_ik = {
+                let g = svc.session.lock().unwrap();
+                g.as_ref().unwrap().vault.record.identity_key.clone()
+            };
+            // Transition local holding to released (`Elsewhere { seq: 2, device_id: None }`).
+            set_local_holding(
+                &svc,
+                &master_ik,
+                sum.account_index,
+                &sum.identity_key,
+                &LocalHolding::Elsewhere { seq: 2, device_id: None },
+            );
+            // Must refuse upload BEFORE any network call (`HC-S19-01`).
+            let err = upload_brc39_cloud_with_base(
+                &svc,
+                "http://127.0.0.1:9",
+                b"payload",
+                true,
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.contains("held on another device"),
+                "expected displaced-holder refusal for released holding, got: {err}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn release_accept_binding_rejects_non_holder_devices() {
+        let sk = SecretKeyBytes::random();
+        let nonce = "aa".repeat(16);
+        let acc_holder = build_signed_release_accept(&sk, "dev-holder", &nonce, 1_700_000_000_000).unwrap();
+        let acc_rogue = build_signed_release_accept(&sk, "dev-rogue", &nonce, 1_700_000_000_000).unwrap();
+        let acc_self = build_signed_release_accept(&sk, "dev-mover", &nonce, 1_700_000_000_000).unwrap();
+
+        assert!(release_accept_matches_holder(&acc_holder, &nonce, "dev-mover", Some("dev-holder")));
+        assert!(!release_accept_matches_holder(&acc_rogue, &nonce, "dev-mover", Some("dev-holder")));
+        assert!(!release_accept_matches_holder(&acc_self, &nonce, "dev-mover", Some("dev-holder")));
+        assert!(!release_accept_matches_holder(&acc_holder, &"bb".repeat(16), "dev-mover", Some("dev-holder")));
+    }
+
+    #[test]
+    fn handover_fails_closed_without_voiding_when_chunking_exceeds_limit() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("hc-handover-failclosed-{}", now_ms()));
+            let svc = AppServices::open_in(dir.clone(), true).unwrap();
+            let (sum, _) = svc.create_vault("alice", "Pass1234!", "test").unwrap();
+            let master_ik = {
+                let g = svc.session.lock().unwrap();
+                g.as_ref().unwrap().vault.record.identity_key.clone()
+            };
+            let unb_txid = "99".repeat(32);
+            let brc38 = json!({
+                "brc": 38,
+                "tables": {
+                    "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                    "transactions": [{ "transactionId": 1, "txid": unb_txid, "status": "unproven", "isOutgoing": true, "satoshis": -1000, "description": "Pending" }],
+                    "outputs": []
+                }
+            });
+            svc.engine.import_brc38(&sum.account_id, sum.generation, brc38.to_string()).await.unwrap();
+            assert!(journal_owed_notice(&svc, "test", &sum.identity_key, &unb_txid, 0, 1000, "02aa", "p", "s", Some("AQID")));
+            assert!(!notice_journal_settled(&svc, "test", &sum.identity_key, &unb_txid, 0));
+
+            // Oversize custody journal entry (> HANDOVER_PART_CHARS * HANDOVER_MAX_PARTS chars) triggers chunking failure.
+            let huge = "x".repeat(HANDOVER_PART_CHARS * HANDOVER_MAX_PARTS + 1024);
+            append_custody_entries(&svc, "test", &sum.identity_key, &[json!({ "blob": huge })]);
+
+            // Displace account -> enqueues pending handover.
+            set_local_holding(
+                &svc,
+                &master_ik,
+                0,
+                &sum.identity_key,
+                &LocalHolding::Elsewhere { seq: 5, device_id: Some("dev-other".into()) },
+            );
+            assert!(!read_pending_handovers(&svc).is_empty());
+
+            // Flush must fail closed: do NOT tombstone owed notice, do NOT void unbroadcast tx, keep pending handover (`HC-S19-03`).
+            flush_pending_handovers_with_urls(&svc, "http://127.0.0.1:9", "http://127.0.0.1:9").await;
+            assert!(!read_pending_handovers(&svc).is_empty(), "pending handover must remain queued");
+            assert!(!notice_journal_settled(&svc, "test", &sum.identity_key, &unb_txid, 0), "owed notice must not be tombstoned on chunking failure");
+            assert_eq!(svc.engine.list_unbroadcast_txids(&sum.account_id).unwrap(), vec![unb_txid.clone()], "unbroadcast tx must not be voided on chunking failure");
+
+            // Also verify `settle_journal_notice` marks owed notice settled atomically (`HC-S19-04`).
+            assert!(settle_journal_notice(&svc, "test", &sum.identity_key, &unb_txid, 0));
+            assert!(notice_journal_settled(&svc, "test", &sum.identity_key, &unb_txid, 0));
+
+            let _ = std::fs::remove_dir_all(&dir);
         });
     }
 }

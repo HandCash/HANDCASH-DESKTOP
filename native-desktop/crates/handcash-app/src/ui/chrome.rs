@@ -6,8 +6,9 @@
 //! - `src/components/AppToastHost.tsx`
 
 use crate::icons::{
-    AddIcon, BackIcon, CheckIcon, CloseIcon, CopyIcon, DownloadIcon, EditIcon, ExpandMoreIcon,
-    FiatFlagIcon, FireIcon, PersonAddIcon, SendIcon, TickerCoinMark,
+    AddIcon, AppsIcon, BackIcon, CheckIcon, CloseIcon, CopyIcon, DownloadIcon, EditIcon,
+    ExpandMoreIcon, FiatFlagIcon, FireIcon, LaunchIcon, PersonAddIcon, SendIcon, SwapIcon,
+    TickerCoinMark,
 };
 use crate::machines::{
     session_to_wallet_profile, FiatCode, MarketCoin, NavChild, NavSection, ToastNotice,
@@ -40,6 +41,9 @@ pub enum ActionIcon {
     PersonAdd,
     Download,
     Copy,
+    Launch,
+    Apps,
+    Swap,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +167,91 @@ pub struct DockTrigger {
     pub action_id: &'static str,
 }
 
+/// Canonical WalletNav Action Bar channel provided by `Dashboard` via Dioxus context.
+/// Every wallet activity and approval flow registers its declarative `DockSpec` here so
+/// desktop titlebar pills and compact/mobile bottom action bars stay 100% consistent.
+#[derive(Clone, Copy)]
+pub struct WalletActionDock {
+    pub spec: Signal<Option<DockSpec>>,
+    pub trigger: Signal<DockTrigger>,
+}
+
+impl WalletActionDock {
+    pub fn new() -> Self {
+        Self {
+            spec: Signal::new(None),
+            trigger: Signal::new(DockTrigger::default()),
+        }
+    }
+
+    pub fn try_use() -> Option<Self> {
+        try_use_context::<Self>()
+    }
+
+    pub fn set(&mut self, desired: Option<DockSpec>) {
+        if *self.spec.peek() != desired {
+            self.spec.set(desired);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        if self.spec.peek().is_some() {
+            self.spec.set(None);
+        }
+    }
+}
+
+/// Bind a panel's declarative `DockSpec` to the active `WalletActionDock` and dispatch
+/// clicks to `on_action` (always invoking the latest closure with zero `use_signal` calls).
+/// Returns a `Copy` `EventHandler<&'static str>` invoking the exact same handler for inline fallbacks.
+pub fn use_wallet_action_dock(
+    dock: Option<WalletActionDock>,
+    desired: Option<DockSpec>,
+    on_action: impl FnMut(&'static str) + 'static,
+) -> EventHandler<&'static str> {
+    let last_seq = use_hook(|| {
+        std::rc::Rc::new(std::cell::Cell::new(
+            dock.map(|d| d.trigger.peek().seq).unwrap_or_default(),
+        ))
+    });
+    if let Some(mut d) = dock {
+        d.set(desired);
+    }
+    let handler_slot = use_hook(|| {
+        std::rc::Rc::new(std::cell::RefCell::new(
+            None::<Box<dyn FnMut(&'static str)>>
+        ))
+    });
+    *handler_slot.borrow_mut() = Some(Box::new(on_action));
+    let slot_eff = handler_slot.clone();
+    use_effect(move || {
+        let Some(d) = dock else {
+            return;
+        };
+        let trig = *d.trigger.read();
+        if trig.seq == last_seq.get() {
+            return;
+        }
+        last_seq.set(trig.seq);
+        let cb_opt = slot_eff.borrow_mut().take();
+        if let Some(mut cb) = cb_opt {
+            cb(trig.action_id);
+            if slot_eff.borrow().is_none() {
+                *slot_eff.borrow_mut() = Some(cb);
+            }
+        }
+    });
+    EventHandler::new(move |action_id: &'static str| {
+        let cb_opt = handler_slot.borrow_mut().take();
+        if let Some(mut cb) = cb_opt {
+            cb(action_id);
+            if handler_slot.borrow().is_none() {
+                *handler_slot.borrow_mut() = Some(cb);
+            }
+        }
+    })
+}
+
 /// Shared signal tracking which dashboard dropdown menu is currently open
 /// (e.g. `Some("account")`, `Some("fiat")`, `Some("settings-fiat")`).
 /// Provided by `Dashboard` so nested dropdowns close on outside click and
@@ -180,12 +269,19 @@ fn render_action_icon(icon: ActionIcon) -> Element {
         ActionIcon::PersonAdd => rsx! { PersonAddIcon { size: 17 } },
         ActionIcon::Download => rsx! { DownloadIcon { size: 17 } },
         ActionIcon::Copy => rsx! { CopyIcon { size: 16 } },
+        ActionIcon::Launch => rsx! { LaunchIcon { size: 17 } },
+        ActionIcon::Apps => rsx! { AppsIcon { size: 17 } },
+        ActionIcon::Swap => rsx! { SwapIcon { size: 17 } },
     }
 }
 
 /// 1:1 port of `src/components/WalletActionBar.tsx` (`<footer class="wallet-action-bar wallet-action-bar--nav">`).
 #[component]
-pub fn WalletActionBarFooter(spec: DockSpec, mut trigger: Signal<DockTrigger>) -> Element {
+pub fn WalletActionBarFooter(
+    spec: DockSpec,
+    #[props(into, default)] trigger: Option<Signal<DockTrigger>>,
+    #[props(default)] on_action: Option<EventHandler<&'static str>>,
+) -> Element {
     let mut hovered_idx = use_signal(|| Option::<usize>::None);
     let actions = spec.actions();
 
@@ -252,13 +348,17 @@ pub fn WalletActionBarFooter(spec: DockSpec, mut trigger: Signal<DockTrigger>) -
                                 aria_label: "{action.label}",
                                 onmouseenter: move |_| hovered_idx.set(Some(idx)),
                                 onclick: move |_| {
-                                    let next_seq = trigger.read().seq.wrapping_add(1);
-                                    trigger.set(DockTrigger {
-                                        seq: next_seq,
-                                        action_id: aid,
-                                    });
-                                },
-                                span { class: "wallet-nav-tab-icon",
+                                    if let Some(mut trig) = trigger {
+                                        let next_seq = trig.peek().seq.wrapping_add(1);
+                                        trig.set(DockTrigger {
+                                            seq: next_seq,
+                                            action_id: aid,
+                                        });
+                                    }
+                                    if let Some(cb) = on_action {
+                                        cb.call(aid);
+                                    }
+                                },                                span { class: "wallet-nav-tab-icon",
                                     {render_action_icon(action.icon)}
                                 }
                                 span { class: "wallet-nav-tab-label", "{action.label}" }
@@ -284,6 +384,51 @@ pub fn WalletActionBarNav(spec: DockSpec, trigger: Signal<DockTrigger>) -> Eleme
             aria_label: "{aria}",
             "data-permission": "",
             WalletActionBarFooter { spec, trigger }
+        }
+    }
+}
+
+/// 1:1 port of `src/components/WalletActionBar.tsx` (`placement="inline"`),
+/// used when a `WalletRequestTemplate` or approval flow renders outside `WalletNav`
+/// (e.g. Desktop side-column permission prompts, locked-wallet modals, or isolated tests).
+#[component]
+pub fn WalletActionBarInline(
+    spec: DockSpec,
+    #[props(default)] class: Option<String>,
+    on_action: EventHandler<&'static str>,
+) -> Element {
+    let actions = spec.actions();
+    let extra = class.unwrap_or_default();
+    let cls = format!("wallet-action-bar wallet-action-bar--inline {extra}");
+    rsx! {
+        footer {
+            class: "{cls.trim()}",
+            role: "group",
+            aria_label: "{spec.aria_label}",
+            for (idx, action) in actions.into_iter().enumerate() {
+                {
+                    let btn_class = match action.tone {
+                        ActionTone::Primary => "btn btn-primary",
+                        ActionTone::Danger => "btn btn-ghost btn-danger",
+                        ActionTone::Secondary => "btn btn-ghost",
+                    };
+                    let aid = action.id;
+                    let title_text = action.title.as_deref().unwrap_or(&action.label);
+                    rsx! {
+                        button {
+                            key: "{action.id}-{idx}",
+                            r#type: "button",
+                            class: "{btn_class}",
+                            disabled: action.disabled,
+                            title: "{title_text}",
+                            aria_label: "{action.label}",
+                            onclick: move |_| on_action.call(aid),
+                            {render_action_icon(action.icon)}
+                            span { "{action.label}" }
+                        }
+                    }
+                }
+            }
         }
     }
 }

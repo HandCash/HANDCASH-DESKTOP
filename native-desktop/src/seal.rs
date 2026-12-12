@@ -14,6 +14,15 @@ pub const SEALED_PREFIX: &str = "sealed:native:v1:";
 const SERVICE: &str = "io.handcash.desktop.thin-shell";
 const ACCOUNT: &str = "vault-aes-key-v1";
 
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Test-only thread-local override so unit tests never touch the real OS keyring or race each other.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
@@ -50,8 +59,9 @@ pub fn is_sealed(value: &str) -> bool {
 }
 
 pub fn seal(plain: &str) -> Result<String, String> {
-    let key = load_or_create_key()?;
+    let mut key = load_or_create_key()?;
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+    zeroize_bytes(&mut key);
     let mut nonce_bytes = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from_slice(&nonce_bytes);
@@ -69,9 +79,10 @@ pub fn unseal(value: &str) -> Result<String, String> {
         return Ok(value.to_string());
     }
     // Never create or overwrite the OS keyring entry while attempting to unseal an existing vault.
-    let key = load_existing_key()?
+    let mut key = load_existing_key()?
         .ok_or_else(|| "Wallet vault seal key is missing from OS keychain.".to_string())?;
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+    zeroize_bytes(&mut key);
     let raw = B64
         .decode(&value.as_bytes()[SEALED_PREFIX.len()..])
         .map_err(|e| format!("bad sealed blob: {e}"))?;

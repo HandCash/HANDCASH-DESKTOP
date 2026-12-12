@@ -549,8 +549,76 @@ pub fn launch_google_oauth_recovery() -> Result<GoogleOAuthHandle, String> {
 // Native Screenshot Capture to OS Clipboard
 // ---------------------------------------------------------------------------
 
+/// RAII guard for private screenshot temp file & directory (`HC-S40-03`).
+/// Overwrites the file with zeros before unlinking and removes the private `0700` directory.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+struct PrivateScreenshotTemp {
+    dir: std::path::PathBuf,
+    file: std::path::PathBuf,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+impl PrivateScreenshotTemp {
+    fn create() -> Result<Self, String> {
+        let nonce_key = SecretKeyBytes::random();
+        let hex = &nonce_key.to_hex()[..32];
+        let dir = std::env::temp_dir().join(format!("handcash-shot-{hex}"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|e| format!("Could not create private screenshot dir: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(&dir)
+                .map_err(|e| format!("Could not create private screenshot dir: {e}"))?;
+        }
+        let file = dir.join("capture.png");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&file);
+        }
+        Ok(Self { dir, file })
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+impl Drop for PrivateScreenshotTemp {
+    fn drop(&mut self) {
+        if let Ok(meta) = std::fs::metadata(&self.file) {
+            let len = meta.len().min(64 * 1024 * 1024) as usize;
+            if len > 0 {
+                if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&self.file) {
+                    let zeros = vec![0u8; len.min(65536)];
+                    let mut rem = len;
+                    while rem > 0 {
+                        let chunk = rem.min(zeros.len());
+                        if f.write_all(&zeros[..chunk]).is_err() {
+                            break;
+                        }
+                        rem -= chunk;
+                    }
+                    let _ = f.flush();
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&self.file);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
 /// Capture a desktop screenshot as PNG, decode to RGBA8, copy directly to the OS clipboard,
 /// and surface the `ScreenshotToast` badge.
+/// Avoids world-readable `/tmp` leaks (`HC-S40-03`): uses in-memory stdout (`grim -`) when
+/// available and otherwise a `0700`/`0600` CSPRNG-named temp file scrubbed on Drop.
 pub fn capture_screenshot_to_clipboard() -> Result<usize, String> {
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
@@ -558,11 +626,24 @@ pub fn capture_screenshot_to_clipboard() -> Result<usize, String> {
     }
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
-        let tmp = std::env::temp_dir().join(format!(
-            "handcash-shot-{}.png",
-            crate::state::now_ms()
-        ));
-        let tmp_str = tmp.to_string_lossy().to_string();
+        // Prefer zero-disk stdout capture on Linux Wayland (`grim -`).
+        #[cfg(target_os = "linux")]
+        if let Ok(out) = Command::new("grim").arg("-").output() {
+            if out.status.success() && !out.stdout.is_empty() {
+                let mut bytes = out.stdout;
+                let len = bytes.len();
+                let res = copy_png_bytes_to_clipboard(&bytes);
+                bytes.fill(0);
+                res?;
+                crate::p2p_chat_calls::set_screenshot_toast(Some(
+                    env!("CARGO_PKG_VERSION").to_string(),
+                ));
+                return Ok(len);
+            }
+        }
+
+        let temp = PrivateScreenshotTemp::create()?;
+        let tmp_str = temp.file.to_string_lossy().to_string();
         let captured = if cfg!(target_os = "macos") {
             Command::new("screencapture")
                 .args(["-x", &tmp_str])
@@ -580,29 +661,29 @@ pub fn capture_screenshot_to_clipboard() -> Result<usize, String> {
                 .map(|s| s.success())
                 .unwrap_or(false)
         } else {
-            Command::new("grim")
-                .arg(&tmp_str)
+            Command::new("scrot")
+                .args(["-o", &tmp_str])
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false)
-                || Command::new("scrot")
-                    .arg(&tmp_str)
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false)
         };
-        let bytes = std::fs::read(&tmp).map_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
+        let mut bytes = std::fs::read(&temp.file).map_err(|_| {
             if captured {
                 "Screenshot tool ran but produced no PNG output.".to_string()
             } else {
                 "No screenshot tool available (install grim or scrot on Linux).".to_string()
             }
         })?;
-        let _ = std::fs::remove_file(&tmp);
-        copy_png_bytes_to_clipboard(&bytes)?;
+        drop(temp);
+        if bytes.is_empty() {
+            return Err("Screenshot tool produced empty PNG output.".to_string());
+        }
+        let len = bytes.len();
+        let res = copy_png_bytes_to_clipboard(&bytes);
+        bytes.fill(0);
+        res?;
         crate::p2p_chat_calls::set_screenshot_toast(Some(env!("CARGO_PKG_VERSION").to_string()));
-        Ok(bytes.len())
+        Ok(len)
     }
 }
 

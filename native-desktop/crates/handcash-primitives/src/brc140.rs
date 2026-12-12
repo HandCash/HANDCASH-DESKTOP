@@ -68,6 +68,7 @@ pub enum Brc140RecoveryFailure {
     MixedWallets,
     MixedSets,
     InvalidFormat,
+    IdentityMismatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,6 +343,25 @@ fn combinations(n: usize, k: usize) -> Vec<Vec<usize>> {
             }
         }
     }
+}
+
+/// Recover the root private key from BRC-140 slices and optionally verify that it matches
+/// a user-confirmed `expected_identity_key` (`HC-S02-01`).
+pub fn recover_root_key_from_brc140_shares_verified(
+    input: &[String],
+    expected_identity_key: Option<&str>,
+) -> Result<Brc140RecoveredKey, Brc140RecoveryError> {
+    let recovered = recover_root_key_from_brc140_shares(input)?;
+    if let Some(expected) = expected_identity_key {
+        let want = expected.trim();
+        if want.is_empty() || !recovered.identity_key.eq_ignore_ascii_case(want) {
+            return Err(Brc140RecoveryError::new(
+                Brc140RecoveryFailure::IdentityMismatch,
+                "Recovered wallet identity does not match the confirmed identity key.",
+            ));
+        }
+    }
+    Ok(recovered)
 }
 
 /// Recover the root private key from any number of BRC-140 slices.

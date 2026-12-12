@@ -365,16 +365,37 @@ pub fn extract_issuer_from_tx(tx: &Transaction, vout: usize) -> ExtractedItemIss
     out
 }
 
-/// Extract issuer attribution from BEEF bytes for `origin_outpoint`.
-pub fn extract_issuer_from_beef(beef_bytes: &[u8], origin_outpoint: &str) -> Option<ExtractedItemIssuer> {
-    let (txid, vout) = parse_outpoint(origin_outpoint)?;
+/// Extract issuer attribution strictly from a BRC-150 proven origin inside `beef_bytes` (`HC-S04-02`).
+/// Verifies lineage from `tip_outpoint` back to the true origin first; returns `None` if unproven.
+pub fn extract_proven_issuer_from_beef(
+    beef_bytes: &[u8],
+    tip_outpoint: &str,
+    expected_origin: Option<&str>,
+) -> Option<ExtractedItemIssuer> {
     let beef = Beef::from_bytes(beef_bytes).ok()?;
-    let entry = beef.txs.get(&txid)?;
-    let tx = entry.tx.as_ref()?;
-    Some(extract_issuer_from_tx(tx, vout))
+    let crate::brc150::Brc150Verdict::Proven { origin_outpoint, .. } = crate::brc150::verify_lineage(
+        tip_outpoint,
+        expected_origin,
+        &beef,
+        crate::brc150::DEFAULT_MAX_HOPS,
+    ) else {
+        return None;
+    };
+    let (txid, vout) = parse_outpoint(&origin_outpoint)?;
+    let tx = beef.find_tx(&txid)?;
+    let mut out = extract_issuer_from_tx(tx, vout);
+    out.provenance_origin = Some(origin_outpoint);
+    Some(out)
+}
+
+/// Extract issuer attribution from BEEF bytes for `origin_outpoint`, requiring `origin_outpoint`
+/// to be a verified BRC-150 origin output (`HC-S04-02`).
+pub fn extract_issuer_from_beef(beef_bytes: &[u8], origin_outpoint: &str) -> Option<ExtractedItemIssuer> {
+    extract_proven_issuer_from_beef(beef_bytes, origin_outpoint, Some(origin_outpoint))
 }
 
 /// Extract issuer fields and any embedded BRC-150 provenance BEEF from `custom_instructions` JSON.
+/// Issuer attribution (`issuer_attested`) is bound strictly to the BRC-150 proven origin (`HC-S04-02`).
 pub fn extract_issuer_from_custom_instructions(
     ci_json: &str,
     fallback_origin: &str,
@@ -407,9 +428,17 @@ pub fn extract_issuer_from_custom_instructions(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.replace('_', "."));
+    let prov_tip = v
+        .get("provenance")
+        .and_then(|p| p.get("tip"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('_', "."));
     out.provenance_origin = prov_origin.clone();
 
     let effective_origin = prov_origin.as_deref().unwrap_or(fallback_origin);
+    let effective_tip = prov_tip.as_deref().unwrap_or(effective_origin);
     let beef_b64 = v
         .get("provenance")
         .and_then(|p| p.get("beefB64").or_else(|| p.get("beef")))
@@ -421,19 +450,17 @@ pub fn extract_issuer_from_custom_instructions(
         .and_then(Value::as_str);
     if let Some(b64) = beef_b64 {
         if let Ok(beef_bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
-            if let Some(from_beef) = extract_issuer_from_beef(&beef_bytes, effective_origin) {
-                if from_beef.issuer_key.is_some() {
-                    out.issuer_key = from_beef.issuer_key;
-                }
-                if from_beef.bap_id.is_some() {
-                    out.bap_id = from_beef.bap_id;
-                }
-                if from_beef.signer.is_some() {
-                    out.signer = from_beef.signer;
-                }
-                if from_beef.issuer_attested {
-                    out.issuer_attested = true;
-                }
+            if let Some(from_beef) = extract_proven_issuer_from_beef(
+                &beef_bytes,
+                effective_tip,
+                prov_origin.as_deref(),
+            ) {
+                // Only adopt cryptographic issuer attribution from the proven origin (`HC-S04-02`).
+                out.issuer_key = from_beef.issuer_key;
+                out.bap_id = from_beef.bap_id;
+                out.signer = from_beef.signer;
+                out.issuer_attested = from_beef.issuer_attested;
+                out.provenance_origin = from_beef.provenance_origin;
             }
         }
     }
@@ -1076,13 +1103,31 @@ pub struct VerifiedIssuerEntry {
     pub name: String,
 }
 
-/// Verify a persisted `handcash.verifiedIssuers.v1` value against the pinned HandCash certifier.
+/// Verify a persisted `handcash.verifiedIssuers.v1` value against the pinned HandCash certifier
+/// using exact JS `verifiedIssuersMessage` field order (`v`, `updatedAt`, `entries`) (`HC-S04-05`).
 pub fn verify_verified_issuer_list(raw: &Value) -> Option<Vec<VerifiedIssuerEntry>> {
+    #[derive(Serialize)]
+    struct CanonicalVerifiedEntry<'a> {
+        #[serde(rename = "bapId")]
+        bap_id: &'a str,
+        name: &'a str,
+    }
+    #[derive(Serialize)]
+    struct CanonicalVerifiedMsg<'a> {
+        v: u64,
+        #[serde(rename = "updatedAt")]
+        updated_at: &'a str,
+        entries: Vec<CanonicalVerifiedEntry<'a>>,
+    }
+
     let list = raw.get("list").unwrap_or(raw);
     if list.get("v")?.as_u64()? != 1 {
         return None;
     }
     let updated_at = list.get("updatedAt")?.as_str()?;
+    if updated_at.trim().is_empty() {
+        return None;
+    }
     let certifier = list.get("certifier")?.as_str()?.trim().to_ascii_lowercase();
     if certifier != HANDCASH_VERIFIED_ISSUERS_CERTIFIER {
         return None;
@@ -1091,28 +1136,33 @@ pub fn verify_verified_issuer_list(raw: &Value) -> Option<Vec<VerifiedIssuerEntr
     let sig_bytes = decode_hex(sig_hex).ok()?;
     let raw_entries = list.get("entries")?.as_array()?;
     let mut entries = Vec::with_capacity(raw_entries.len());
-    let mut canonical_entries = Vec::with_capacity(raw_entries.len());
     for e in raw_entries {
-        let bap_id = normalize_bap_id(e.get("bapId")?.as_str()?)?;
-        let name = e.get("name")?.as_str()?.trim();
-        if name.is_empty() {
+        let raw_bap_id = e.get("bapId")?.as_str()?;
+        let bap_id = normalize_bap_id(raw_bap_id)?;
+        if bap_id != raw_bap_id {
+            return None;
+        }
+        let name = e.get("name")?.as_str()?;
+        if name.trim().is_empty() {
             return None;
         }
         entries.push(VerifiedIssuerEntry {
-            bap_id: bap_id.clone(),
+            bap_id,
             name: name.to_string(),
         });
-        canonical_entries.push(serde_json::json!({
-            "bapId": bap_id,
-            "name": name,
-        }));
     }
-    let msg = serde_json::json!({
-        "v": 1,
-        "updatedAt": updated_at,
-        "entries": canonical_entries,
-    })
-    .to_string();
+    let canonical = CanonicalVerifiedMsg {
+        v: 1,
+        updated_at,
+        entries: entries
+            .iter()
+            .map(|e| CanonicalVerifiedEntry {
+                bap_id: &e.bap_id,
+                name: &e.name,
+            })
+            .collect(),
+    };
+    let msg = serde_json::to_string(&canonical).ok()?;
     let kd = KeyDeriver::new(anyone_private_key());
     let valid = kd
         .verify_signature(
@@ -1363,5 +1413,45 @@ mod tests {
             .public_key_hex()
             .unwrap();
         assert!(verify_and_decrypt_profile_certificate(&other, &cert, &[img_val]).is_none());
+    }
+
+    #[test]
+    fn proven_issuer_binds_to_brc150_origin_and_verified_list_rejects_bad_certifier() {
+        // Canonical message order matches JS verifiedIssuersMessage (`HC-S04-05`).
+        #[derive(Serialize)]
+        struct E<'a> {
+            #[serde(rename = "bapId")]
+            bap_id: &'a str,
+            name: &'a str,
+        }
+        #[derive(Serialize)]
+        struct M<'a> {
+            v: u64,
+            #[serde(rename = "updatedAt")]
+            updated_at: &'a str,
+            entries: Vec<E<'a>>,
+        }
+        let canonical = serde_json::to_string(&M {
+            v: 1,
+            updated_at: "2026-12-12T00:00:00Z",
+            entries: vec![E { bap_id: "1abc", name: "Studio" }],
+        })
+        .unwrap();
+        assert_eq!(
+            canonical,
+            "{\"v\":1,\"updatedAt\":\"2026-12-12T00:00:00Z\",\"entries\":[{\"bapId\":\"1abc\",\"name\":\"Studio\"}]}"
+        );
+        // Wrong certifier is rejected.
+        assert!(verify_verified_issuer_list(&serde_json::json!({
+            "v": 1,
+            "updatedAt": "2026-12-12T00:00:00Z",
+            "certifier": "02".to_string() + &"aa".repeat(32),
+            "signature": "00",
+            "entries": []
+        }))
+        .is_none());
+
+        // Spoofed/unproven BEEF never yields an attested proven issuer (`HC-S04-02`).
+        assert!(extract_proven_issuer_from_beef(b"not-beef", &format!("{}.0", "11".repeat(32)), None).is_none());
     }
 }

@@ -6,12 +6,14 @@ use directories::ProjectDirs;
 use rand::RngCore;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::collections::HashMap;
+use std::fs::{self, TryLockError};
 #[allow(unused_imports)]
-use std::io::Read;
+use std::io::{self, Read, Seek, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -26,11 +28,105 @@ const HASHED_PREFIX: &str = "h-";
 const KEY_SIDECAR: &str = ".key";
 const TMP_SUFFIX: &str = ".tmp";
 const MAX_PLAIN_NAME: usize = 200;
+const INSTANCE_LOCK_FILE: &str = ".handcash.instance.lock";
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static HISTORY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide OS advisory file lock on a HandCash wallet data directory (HC-S47-01).
+///
+/// Prevents a second desktop instance from opening the same wallet data directory
+/// concurrently (which would corrupt local stores or silently shift the BRC-100 bridge port).
+/// Released automatically on drop or process exit.
+pub struct InstanceLock {
+    file: fs::File,
+    path: PathBuf,
+}
+
+impl InstanceLock {
+    /// Acquire the exclusive single-instance lock for the default wallet data directory.
+    pub fn acquire_default() -> Result<Self, String> {
+        Self::acquire(crate::paths::user_data_dir())
+    }
+
+    /// Acquire an exclusive non-blocking OS advisory lock inside `data_dir`.
+    /// Fails cleanly with a user-facing error if another instance already holds the lock.
+    pub fn acquire(data_dir: impl AsRef<Path>) -> Result<Self, String> {
+        let dir = data_dir.as_ref();
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("could not create wallet data directory {}: {e}", dir.display()))?;
+        #[cfg(unix)]
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+
+        let lock_path = dir.join(INSTANCE_LOCK_FILE);
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&lock_path)
+            .map_err(|e| format!("could not open instance lock {}: {e}", lock_path.display()))?;
+        #[cfg(unix)]
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+
+        match file.try_lock() {
+            Ok(()) => {
+                // Record holder PID only after acquiring the lock so a failing second
+                // instance never clobbers the live holder's metadata.
+                let _ = file.set_len(0);
+                let _ = file.seek(io::SeekFrom::Start(0));
+                let _ = writeln!(file, "pid={}", std::process::id());
+                let _ = file.flush();
+                Ok(Self {
+                    file,
+                    path: lock_path,
+                })
+            }
+            Err(TryLockError::WouldBlock) => {
+                let holder = fs::read_to_string(&lock_path).ok().and_then(|s| {
+                    s.lines()
+                        .find_map(|l| l.trim().strip_prefix("pid="))
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(ToString::to_string)
+                });
+                let detail = match holder {
+                    Some(pid) => format!(" (pid {pid})"),
+                    None => String::new(),
+                };
+                Err(format!(
+                    "Another HandCash instance is already running for data directory {}{detail}. Close the existing instance before launching a second one.",
+                    dir.display()
+                ))
+            }
+            Err(TryLockError::Error(e)) => Err(format!(
+                "could not acquire instance lock {}: {e}",
+                lock_path.display()
+            )),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // Unlock explicitly before closing; keep the lock file inode on disk to avoid
+        // the classic Unix unlink-while-locked race between concurrent launchers.
+        let _ = self.file.unlock();
+    }
+}
 
 pub struct DurableStore {
     dir: PathBuf,
     cache: Mutex<DurableCache>,
     vault_open_error: Mutex<Option<String>>,
+    key_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl DurableStore {
@@ -61,7 +157,16 @@ impl DurableStore {
             dir,
             cache: Mutex::new(DurableCache::default()),
             vault_open_error: Mutex::new(None),
+            key_locks: Mutex::new(HashMap::new()),
         }))
+    }
+
+    fn key_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut map = self.key_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(key.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
     }
 
     pub fn vault_open_error(&self) -> Option<String> {
@@ -69,7 +174,7 @@ impl DurableStore {
             return Some(err);
         }
         if self.has_vault_file() {
-            let _ = self.get(VAULT_KEY);
+            let _ = self.try_get(VAULT_KEY);
         }
         self.vault_open_error.lock().ok()?.clone()
     }
@@ -78,16 +183,33 @@ impl DurableStore {
         seal::is_available()
     }
 
+    /// Fallible get under the per-key mutex. Distinguishes missing keys (`Ok(None)`)
+    /// from I/O, unseal, or vault-parse failures (`Err(...)`).
+    pub fn try_get(&self, key: &str) -> Result<Option<String>, String> {
+        if key.is_empty() {
+            return Err("durable store key must not be empty".into());
+        }
+        let lock = self.key_lock(key);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.try_get_unlocked(key)
+    }
+
     pub fn get(&self, key: &str) -> Option<String> {
         if key.is_empty() {
             return None;
         }
+        self.try_get(key).ok().flatten()
+    }
+
+    fn try_get_unlocked(&self, key: &str) -> Result<Option<String>, String> {
         if let Ok(cache) = self.cache.lock() {
             if let Some(held) = cache.get(key) {
-                return held.clone();
+                return Ok(held.clone());
             }
         }
-        let raw = self.read_file(key)?;
+        let Some(raw) = self.read_file_result(key)? else {
+            return Ok(None);
+        };
         match self.open_if_vault(key, &raw) {
             Ok(plain) => {
                 if key == VAULT_KEY {
@@ -98,62 +220,83 @@ impl DurableStore {
                 if let Ok(mut cache) = self.cache.lock() {
                     cache.insert(key.to_string(), Some(plain.clone()));
                 }
-                Some(plain)
+                Ok(Some(plain))
             }
             Err(msg) => {
                 if key == VAULT_KEY {
                     if let Ok(mut e) = self.vault_open_error.lock() {
-                        *e = Some(msg);
+                        *e = Some(msg.clone());
                     }
                 }
-                if let Ok(mut cache) = self.cache.lock() {
-                    cache.insert(key.to_string(), None);
-                }
-                None
+                Err(msg)
             }
         }
     }
 
-    pub fn set(&self, key: &str, value: &str, allow_vault_identity_replace: bool) -> bool {
+    /// Fallible atomic write under the per-key mutex, propagating all guard, sealing,
+    /// temp-file, fsync, and atomic-rename errors (HC-S10-04).
+    pub fn try_set(
+        &self,
+        key: &str,
+        value: &str,
+        allow_vault_identity_replace: bool,
+    ) -> Result<(), String> {
         if key.is_empty() {
-            return false;
+            return Err("durable store key must not be empty".into());
         }
+        let lock = self.key_lock(key);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.try_set_unlocked(key, value, allow_vault_identity_replace)
+    }
+
+    pub fn set(&self, key: &str, value: &str, allow_vault_identity_replace: bool) -> bool {
+        match self.try_set(key, value, allow_vault_identity_replace) {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("[DurableStore] set({key}) failed: {err}");
+                false
+            }
+        }
+    }
+
+    fn try_set_unlocked(
+        &self,
+        key: &str,
+        value: &str,
+        allow_vault_identity_replace: bool,
+    ) -> Result<(), String> {
         if value.is_empty() {
             // Never allow an empty write to silently delete the vault file.
             if key == VAULT_KEY {
-                return false;
+                return Err("refusing to delete vault with empty write".into());
             }
-            return self.remove(key);
+            return self.try_remove_unlocked(key);
         }
         let mut existing_vault_was_sealed = false;
         if key == VAULT_KEY {
-            if let Some(existing_raw) = self.read_file(key) {
+            if let Some(existing_raw) = self.read_file_result(key)? {
                 existing_vault_was_sealed = seal::is_sealed(&existing_raw);
-                match self.get(key) {
-                    Some(previous) => {
+                match self.try_get_unlocked(key) {
+                    Ok(Some(previous)) => {
                         if previous != value {
                             if !vault_replace_allowed(
                                 &previous,
                                 value,
                                 allow_vault_identity_replace,
                             ) {
-                                return false;
+                                return Err("blocked vault identity overwrite".into());
                             }
-                            if !self.archive_vault(&previous, existing_vault_was_sealed) {
-                                return false;
-                            }
+                            self.archive_vault(&previous, existing_vault_was_sealed)?;
                         }
                     }
-                    None => {
+                    Ok(None) | Err(_) => {
                         // Existing vault file on disk could not be unsealed or parsed.
                         // Fail closed unless explicit recovery replacement was requested.
                         if !allow_vault_identity_replace {
                             eprintln!("[DurableStore] refused to overwrite unreadable existing vault");
-                            return false;
+                            return Err("refused to overwrite unreadable existing vault".into());
                         }
-                        if !self.archive_vault(&existing_raw, existing_vault_was_sealed) {
-                            return false;
-                        }
+                        self.archive_vault(&existing_raw, existing_vault_was_sealed)?;
                     }
                 }
             }
@@ -161,7 +304,7 @@ impl DurableStore {
             if let Ok(cache) = self.cache.lock() {
                 if let Some(Some(existing)) = cache.get(key) {
                     if existing == value {
-                        return true;
+                        return Ok(());
                     }
                 }
             }
@@ -169,15 +312,14 @@ impl DurableStore {
         // Fail closed for openSecret.v1 (never persist passwordless unlock secret unsealed)
         // and never downgrade an already-sealed vault to plaintext on keyring errors.
         let require_sealed = key == OPEN_UNLOCK_SECRET_KEY || existing_vault_was_sealed;
-        let to_store = match self.seal_if_vault(key, value, require_sealed) {
-            Ok(s) => s,
-            Err(err) => {
+        let to_store = self
+            .seal_if_vault(key, value, require_sealed)
+            .map_err(|err| {
                 eprintln!("[DurableStore] refused unsealed write for {key}: {err}");
-                return false;
-            }
-        };
-        let ok = self.put(key, &to_store, Some(value));
-        if ok && key == VAULT_KEY {
+                err
+            })?;
+        self.put_unlocked(key, &to_store, Some(value))?;
+        if key == VAULT_KEY {
             if let Ok(mut e) = self.vault_open_error.lock() {
                 *e = None;
             }
@@ -186,23 +328,106 @@ impl DurableStore {
             } else {
                 "unsealed"
             };
-            let _ = self.put(VAULT_SEAL_STATUS_KEY, status, Some(status));
+            self.put_locked(VAULT_SEAL_STATUS_KEY, status, Some(status))?;
         }
-        ok
+        Ok(())
+    }
+
+    /// Fallible removal under the per-key mutex, propagating I/O errors (other than NotFound).
+    pub fn try_remove(&self, key: &str) -> Result<(), String> {
+        if key.is_empty() {
+            return Err("durable store key must not be empty".into());
+        }
+        let lock = self.key_lock(key);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.try_remove_unlocked(key)
     }
 
     pub fn remove(&self, key: &str) -> bool {
-        if key.is_empty() {
-            return false;
-        }
+        self.try_remove(key).is_ok()
+    }
+
+    fn try_remove_unlocked(&self, key: &str) -> Result<(), String> {
         let url = self.file_path(key);
         let side = self.sidecar_path(key);
-        let _ = fs::remove_file(url);
-        let _ = fs::remove_file(side);
+        remove_if_exists(&url)?;
+        remove_if_exists(&side)?;
+        sync_dir(&self.dir)?;
         if let Ok(mut cache) = self.cache.lock() {
             cache.insert(key.to_string(), None);
         }
-        true
+        Ok(())
+    }
+
+    /// Atomically read-modify-write `key` under its per-key mutex (HC-S10-04).
+    ///
+    /// Reads the latest value, invokes `f` with `Option<String>`, and atomically writes
+    /// `Some(next)` (or removes the key on `None`) before releasing the lock. All read,
+    /// closure, fsync, and rename errors are propagated.
+    pub fn update<F>(&self, key: &str, f: F) -> Result<Option<String>, String>
+    where
+        F: FnOnce(Option<String>) -> Result<Option<String>, String>,
+    {
+        self.update_with(key, |cur| {
+            let next = f(cur)?;
+            Ok((next.clone(), next))
+        })
+    }
+
+    /// Atomically read-modify-write `key` under its per-key mutex, returning a caller-defined `R`.
+    pub fn update_with<F, R>(&self, key: &str, f: F) -> Result<R, String>
+    where
+        F: FnOnce(Option<String>) -> Result<(Option<String>, R), String>,
+    {
+        if key.is_empty() {
+            return Err("durable store key must not be empty".into());
+        }
+        let lock = self.key_lock(key);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.try_get_unlocked(key)?;
+        let (next, result) = f(current.clone())?;
+        match next {
+            Some(val) => {
+                if current.as_deref() != Some(val.as_str()) {
+                    self.try_set_unlocked(key, &val, false)?;
+                }
+            }
+            None => {
+                if key == VAULT_KEY {
+                    return Err("refusing to delete vault via update".into());
+                }
+                if current.is_some() {
+                    self.try_remove_unlocked(key)?;
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Atomically read, JSON-deserialize, mutate, serialize, and persist `key` under its
+    /// per-key mutex. Fails closed on corrupt JSON (never silently resets to default) and
+    /// propagates all I/O, parse, closure, and fsync/rename errors.
+    pub fn update_json<T, F, R>(
+        &self,
+        key: &str,
+        default_fn: impl FnOnce() -> T,
+        f: F,
+    ) -> Result<R, String>
+    where
+        T: serde::de::DeserializeOwned + serde::Serialize,
+        F: FnOnce(&mut T) -> Result<R, String>,
+    {
+        self.update_with(key, |current| {
+            let mut value: T = match current {
+                Some(raw) => serde_json::from_str(&raw)
+                    .map_err(|e| format!("parse durable JSON key {key}: {e}"))?,
+                None => default_fn(),
+            };
+            let result = f(&mut value)?;
+            let encoded = serde_json::to_string(&value)
+                .map_err(|e| format!("serialize durable JSON key {key}: {e}"))?;
+            Ok((Some(encoded), result))
+        })
     }
 
     pub fn keys(&self) -> Vec<String> {
@@ -261,24 +486,17 @@ impl DurableStore {
         }
     }
 
-    fn archive_vault(&self, previous: &str, require_sealed: bool) -> bool {
-        let Ok(sealed) = self.seal_if_vault(VAULT_BACKUP_KEY, previous, require_sealed) else {
-            return false;
-        };
-        if !self.put(VAULT_BACKUP_KEY, &sealed, Some(previous)) {
-            return false;
-        }
+    fn archive_vault(&self, previous: &str, require_sealed: bool) -> Result<(), String> {
+        let sealed = self.seal_if_vault(VAULT_BACKUP_KEY, previous, require_sealed)?;
+        self.put_locked(VAULT_BACKUP_KEY, &sealed, Some(previous))?;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let history_key = format!("{VAULT_HISTORY_PREFIX}{stamp}");
-        let Ok(history_sealed) = self.seal_if_vault(&history_key, previous, require_sealed) else {
-            return false;
-        };
-        if !self.put(&history_key, &history_sealed, Some(previous)) {
-            return false;
-        }
+        let seq = HISTORY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let history_key = format!("{VAULT_HISTORY_PREFIX}{stamp}.{seq}");
+        let history_sealed = self.seal_if_vault(&history_key, previous, require_sealed)?;
+        self.put_locked(&history_key, &history_sealed, Some(previous))?;
         let mut history: Vec<String> = self
             .keys()
             .into_iter()
@@ -287,9 +505,9 @@ impl DurableStore {
         history.sort();
         while history.len() > MAX_VAULT_HISTORY {
             let oldest = history.remove(0);
-            let _ = self.remove(&oldest);
+            let _ = self.try_remove(&oldest);
         }
-        true
+        Ok(())
     }
 
     fn has_legacy_unsealed_vault(&self) -> bool {
@@ -338,28 +556,31 @@ impl DurableStore {
         }
     }
 
-    fn put(&self, key: &str, stored: &str, cache_plain: Option<&str>) -> bool {
+    fn put_locked(&self, key: &str, stored: &str, cache_plain: Option<&str>) -> Result<(), String> {
+        let lock = self.key_lock(key);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.put_unlocked(key, stored, cache_plain)
+    }
+
+    fn put_unlocked(
+        &self,
+        key: &str,
+        stored: &str,
+        cache_plain: Option<&str>,
+    ) -> Result<(), String> {
         let path = self.file_path(key);
-        let tmp = PathBuf::from(format!("{}{TMP_SUFFIX}", path.display()));
-        if fs::write(&tmp, stored).is_err() {
-            return false;
-        }
-        #[cfg(unix)]
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&tmp);
-            return false;
-        }
-        // Vault keys get a full read-back check; non-vault caches already have atomic rename.
-        if key.starts_with(VAULT_PREFIX) {
-            match fs::read_to_string(&path) {
-                Ok(got) if got == stored => {}
-                _ => return false,
-            }
-        }
         if key.len() > MAX_PLAIN_NAME || !is_plain_name(key) {
             let side = self.sidecar_path(key);
-            let _ = fs::write(side, key);
+            write_file_atomic(&side, key.as_bytes())?;
+        }
+        write_file_atomic(&path, stored.as_bytes())?;
+        // Vault keys get a full read-back check; non-vault keys already have fsync + atomic rename.
+        if key.starts_with(VAULT_PREFIX) {
+            let got = fs::read_to_string(&path)
+                .map_err(|e| format!("read-back verify {}: {e}", path.display()))?;
+            if got != stored {
+                return Err(format!("read-back verification mismatch for {key}"));
+            }
         }
         if let Ok(mut cache) = self.cache.lock() {
             cache.insert(
@@ -367,11 +588,20 @@ impl DurableStore {
                 cache_plain.map(|s| s.to_string()).filter(|s| !s.is_empty()),
             );
         }
-        true
+        Ok(())
     }
 
     fn read_file(&self, key: &str) -> Option<String> {
-        fs::read_to_string(self.file_path(key)).ok()
+        self.read_file_result(key).ok().flatten()
+    }
+
+    fn read_file_result(&self, key: &str) -> Result<Option<String>, String> {
+        let path = self.file_path(key);
+        match fs::read_to_string(&path) {
+            Ok(contents) => Ok(Some(contents)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("read durable file {}: {e}", path.display())),
+        }
     }
 
     fn file_path(&self, key: &str) -> PathBuf {
@@ -387,6 +617,78 @@ impl DurableStore {
 
     fn sidecar_path(&self, key: &str) -> PathBuf {
         PathBuf::from(format!("{}{KEY_SIDECAR}", self.file_path(key).display()))
+    }
+}
+
+fn write_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = PathBuf::from(format!("{}.{pid}.{seq}{TMP_SUFFIX}", path.display()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> io::Result<()> {
+        let mut file = opts.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        file.write_all(content)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write temp file {}: {err}", tmp.display()));
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "atomic rename {} -> {}: {err}",
+            tmp.display(),
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove {}: {e}", path.display())),
+    }
+}
+
+fn sync_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let file = fs::File::open(dir)
+            .map_err(|e| format!("open dir {} for fsync: {e}", dir.display()))?;
+        match file.sync_all() {
+            Ok(()) => Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(format!("fsync dir {}: {e}", dir.display())),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
     }
 }
 
@@ -542,13 +844,22 @@ fn handle_op(store: &DurableStore, body: &str) -> String {
     let op = msg.get("op").and_then(|v| v.as_str()).unwrap_or("");
     let key = msg.get("key").and_then(|v| v.as_str()).unwrap_or("");
     match op {
-        "get" => json!({"value": store.get(key)}).to_string(),
+        "get" => match store.try_get(key) {
+            Ok(value) => json!({"value": value}).to_string(),
+            Err(err) => json!({"value": null, "error": err}).to_string(),
+        },
         "set" => {
             let value = msg.get("value").and_then(|v| v.as_str()).unwrap_or("");
             let allow = msg.get("allow").and_then(|v| v.as_bool()).unwrap_or(false);
-            json!({"ok": store.set(key, value, allow)}).to_string()
+            match store.try_set(key, value, allow) {
+                Ok(()) => json!({"ok": true}).to_string(),
+                Err(err) => json!({"ok": false, "error": err}).to_string(),
+            }
         }
-        "remove" => json!({"ok": store.remove(key)}).to_string(),
+        "remove" => match store.try_remove(key) {
+            Ok(()) => json!({"ok": true}).to_string(),
+            Err(err) => json!({"ok": false, "error": err}).to_string(),
+        },
         "keys" => json!({"keys": store.keys()}).to_string(),
         _ => json!({"error": "unknown op"}).to_string(),
     }
@@ -866,5 +1177,149 @@ mod tests {
             );
         });
         let _ = fs::remove_dir_all(&dir_sealed);
+    }
+
+    #[test]
+    fn instance_lock_refuses_second_instance_and_releases_on_drop() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-instance-lock-{stamp}"));
+        let lock1 = InstanceLock::acquire(&dir).expect("first instance acquires lock");
+        assert!(lock1.path().exists());
+
+        let err = InstanceLock::acquire(&dir)
+            .err()
+            .expect("second instance must be refused while lock is held");
+        assert!(
+            err.contains("already running"),
+            "expected clear single-instance error, got: {err}"
+        );
+        assert!(
+            err.contains(&std::process::id().to_string()),
+            "expected holder PID in error message, got: {err}"
+        );
+
+        drop(lock1);
+
+        let lock2 = InstanceLock::acquire(&dir)
+            .expect("lock must be cleanly re-acquirable after first instance drops");
+        drop(lock2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_update_and_update_json_preserve_every_increment() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-durable-contention-{stamp}"));
+        let store = DurableStore::open(dir.clone()).expect("open");
+
+        let threads = 8usize;
+        let iters = 25usize;
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let store = Arc::clone(&store);
+            handles.push(thread::spawn(move || {
+                for i in 0..iters {
+                    store
+                        .update("counter.raw", |cur| {
+                            let n: usize = match cur {
+                                Some(s) => s.parse().map_err(|e| format!("bad int: {e}"))?,
+                                None => 0,
+                            };
+                            Ok(Some((n + 1).to_string()))
+                        })
+                        .expect("raw update");
+                    store
+                        .update_json(
+                            "counter.json",
+                            || json!({"count": 0u64, "items": []}),
+                            |state| {
+                                let next = state["count"].as_u64().unwrap_or(0) + 1;
+                                state["count"] = json!(next);
+                                state["items"].as_array_mut().unwrap().push(json!(format!("{t}:{i}")));
+                                Ok(next)
+                            },
+                        )
+                        .expect("json update");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread");
+        }
+
+        let expected = threads * iters;
+        assert_eq!(
+            store.try_get("counter.raw").unwrap().as_deref(),
+            Some(expected.to_string().as_str())
+        );
+        let json_val: Value =
+            serde_json::from_str(&store.try_get("counter.json").unwrap().unwrap()).unwrap();
+        assert_eq!(json_val["count"].as_u64(), Some(expected as u64));
+        assert_eq!(json_val["items"].as_array().unwrap().len(), expected);
+
+        // No orphaned temporary files may remain in the store directory.
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(TMP_SUFFIX))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "leftover tmp files: {leftover_tmps:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_and_try_ops_propagate_parse_closure_and_io_errors() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-durable-errors-{stamp}"));
+        let store = DurableStore::open(dir.clone()).expect("open");
+
+        // Empty key must return Err instead of silently returning false/None.
+        assert!(store.try_get("").is_err());
+        assert!(store.try_set("", "v", false).is_err());
+        assert!(store.try_remove("").is_err());
+        assert!(store.update("", |_| Ok(Some("v".into()))).is_err());
+
+        // Corrupt JSON on disk must fail closed in update_json and leave disk untouched.
+        fs::write(dir.join("corrupt.json"), "{not valid json").unwrap();
+        let parse_err = store
+            .update_json("corrupt.json", || json!({}), |_| Ok(()))
+            .expect_err("corrupt JSON must propagate parse error");
+        assert!(parse_err.contains("parse durable JSON"), "unexpected err: {parse_err}");
+        assert_eq!(
+            fs::read_to_string(dir.join("corrupt.json")).unwrap(),
+            "{not valid json"
+        );
+
+        // Closure error must leave existing value unchanged.
+        store.try_set("keep.key", "v1", false).unwrap();
+        let closure_err = store
+            .update("keep.key", |_| Err("abort-rmw".into()))
+            .expect_err("closure error must propagate");
+        assert_eq!(closure_err, "abort-rmw");
+        assert_eq!(store.try_get("keep.key").unwrap().as_deref(), Some("v1"));
+
+        // Deterministic I/O failure: a directory at the key path prevents read and atomic rename.
+        fs::create_dir_all(dir.join("blocked.key")).unwrap();
+        assert!(store.try_get("blocked.key").is_err());
+        assert!(store.try_set("blocked.key", "val", false).is_err());
+        assert!(store.update("blocked.key", |_| Ok(Some("val".into()))).is_err());
+
+        // Hashed key sidecar writes atomically and round-trips through keys().
+        let hashed_key = "weird/key with spaces";
+        store.try_set(hashed_key, "ok", false).unwrap();
+        assert_eq!(store.try_get(hashed_key).unwrap().as_deref(), Some("ok"));
+        assert!(store.keys().iter().any(|k| k == hashed_key));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

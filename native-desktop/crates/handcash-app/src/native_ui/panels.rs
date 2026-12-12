@@ -16,8 +16,9 @@ use crate::native_ui::{project_text_overflow, ActionRegistry, InputField, TreeAc
 use crate::p2p_chat_calls::parse_chat_command;
 use crate::state::{format_bsv, AppServices, LabFeature, APP_VERSION};
 use crate::swap_service::{
-    decimal_to_units, fill_offer, parse_swap_asset, swap_fee, units_to_decimal, RankedSwapRoute,
-    SignedSwapOffer, MAKER_FUND_WITHIN_S, MAKER_LOCK_S, TAKER_LOCK_S,
+    decimal_to_units, fee_leg_of, fill_offer, fills_in_parts, offer_room, parse_swap_asset,
+    swap_fee, taker_totals, units_to_decimal, RankedSwapRoute, SignedSwapOffer, SwapLegId,
+    MAKER_FUND_WITHIN_S, MAKER_LOCK_S, TAKER_LOCK_S,
 };
 use crate::swap_settle::{find_swap_view, list_recent_swap_views};
 use std::collections::HashMap;
@@ -32,6 +33,9 @@ pub struct SwapDraft {
     pub amount: String,
     pub status: Option<String>,
     pub quoting: bool,
+    pub quote_gen: u64,
+    pub quoted_at_ms: Option<i64>,
+    pub quoted_request: Option<(MarketCoin, MarketCoin, u128)>,
     pub ranked_routes: Vec<RankedSwapRoute>,
     pub picked: usize,
     pub reviewing: bool,
@@ -43,6 +47,7 @@ pub struct SwapDraft {
     pub live_offers: Vec<SignedSwapOffer>,
     pub offers_filled: HashMap<String, u128>,
     pub reviewing_offer_nonce: Option<String>,
+    pub take_offer_amount: String,
     pub taking_offer: bool,
     pub cancelling_offer: bool,
 }
@@ -55,6 +60,9 @@ impl Default for SwapDraft {
             amount: String::new(),
             status: None,
             quoting: false,
+            quote_gen: 0,
+            quoted_at_ms: None,
+            quoted_request: None,
             ranked_routes: Vec::new(),
             picked: 0,
             reviewing: false,
@@ -66,6 +74,7 @@ impl Default for SwapDraft {
             live_offers: Vec::new(),
             offers_filled: HashMap::new(),
             reviewing_offer_nonce: None,
+            take_offer_amount: String::new(),
             taking_offer: false,
             cancelling_offer: false,
         }
@@ -75,6 +84,9 @@ impl Default for SwapDraft {
 impl SwapDraft {
     pub fn clear_quote(&mut self) {
         self.quoting = false;
+        self.quote_gen = self.quote_gen.wrapping_add(1);
+        self.quoted_at_ms = None;
+        self.quoted_request = None;
         self.ranked_routes.clear();
         self.picked = 0;
         self.reviewing = false;
@@ -154,6 +166,7 @@ pub struct SettingsSubState {
     pub recover_tx_input: String,
     pub recover_status: Option<String>,
     pub wipe_confirm_input: String,
+    pub wipe_recovery_acknowledged: bool,
     pub wipe_status: Option<String>,
 }
 
@@ -794,16 +807,52 @@ pub fn project_swap_panel(
         .finish();
     actions.on_input(amt_id, InputField::SwapAmount);
 
-    if let Some(units) = decimal_to_units(draft.from, &draft.amount) {
-        let fee = swap_fee(draft.from, draft.to, units, units);
-        let fee_str = fee
-            .map(|f| format!("{} {}", units_to_decimal(draft.from, f.amount), draft.from.sym()))
-            .unwrap_or_else(|| "0".to_string());
+    if let Some(picked) = draft.ranked_routes.get(draft.picked) {
+        let fee_note = match picked {
+            RankedSwapRoute::Direct { fee, .. } => {
+                if *fee == 0 {
+                    "Direct fee: 0 (below floor)".to_string()
+                } else {
+                    let fee_coin = if fee_leg_of(draft.to, draft.from) == SwapLegId::Taker {
+                        draft.from
+                    } else {
+                        draft.to
+                    };
+                    format!(
+                        "Direct fee: {} {}",
+                        units_to_decimal(fee_coin, *fee),
+                        fee_coin.code()
+                    )
+                }
+            }
+            RankedSwapRoute::Exolix { .. } => "Exolix fixed rate (0 HandCash fee)".to_string(),
+        };
         builder
             .p(panel)
             .inline_style("margin:0;font-size:12px;opacity:0.8;")
             .text(format!(
-                "Pair: {} -> {} · Est. direct fee: {fee_str}",
+                "Pair: {} -> {} · {fee_note}",
+                draft.from.sym(),
+                draft.to.sym()
+            ));
+    } else if let Some(units) = decimal_to_units(draft.from, &draft.amount).filter(|&u| u > 0) {
+        let fee_note = if fee_leg_of(draft.to, draft.from) == SwapLegId::Taker {
+            match swap_fee(draft.to, draft.from, units, 0) {
+                Some(f) => format!(
+                    "Est. direct fee: {} {}",
+                    units_to_decimal(draft.from, f.amount),
+                    draft.from.code()
+                ),
+                None => "Est. direct fee: 0 (below floor)".to_string(),
+            }
+        } else {
+            "Direct fee: 0.5% on payout leg (0 on Exolix)".to_string()
+        };
+        builder
+            .p(panel)
+            .inline_style("margin:0;font-size:12px;opacity:0.8;")
+            .text(format!(
+                "Pair: {} -> {} · {fee_note}",
                 draft.from.sym(),
                 draft.to.sym()
             ));
@@ -990,19 +1039,69 @@ pub fn project_swap_offers(
             let from_c = parse_swap_asset(&offer.offer.get).unwrap_or(MarketCoin::Bsv);
             let to_c = parse_swap_asset(&offer.offer.give).unwrap_or(MarketCoin::Ltc);
             let filled = draft.offers_filled.get(nonce).copied().unwrap_or(0);
-            let max_g = offer.offer.max_get.parse::<u128>().unwrap_or(0);
-            let pay = max_g.saturating_sub(filled);
-            let recv = fill_offer(&offer.offer, pay, filled).unwrap_or(0);
+            let (min_g, room) = offer_room(&offer.offer, filled).unwrap_or((0, 0));
+            let partial = fills_in_parts(&offer.offer);
+            let lock = if partial {
+                decimal_to_units(from_c, draft.take_offer_amount.trim()).unwrap_or(room)
+            } else {
+                room
+            };
+            let gross = fill_offer(&offer.offer, lock, filled);
+            let fee = gross.and_then(|g| swap_fee(to_c, from_c, lock, g));
+            let (pays, net_recv, fee_amt) = gross
+                .map(|g| taker_totals(lock, g, fee))
+                .unwrap_or((lock, 0, 0));
             builder
                 .p(panel)
                 .inline_style("margin:4px 0;font-size:14px;font-weight:600;")
-                .text(format!(
-                    "Take offer: {} {} -> {} {}",
-                    units_to_decimal(from_c, pay),
-                    from_c.code(),
-                    units_to_decimal(to_c, recv),
-                    to_c.code()
-                ));
+                .text(if gross.is_some() {
+                    format!(
+                        "Take offer: {} {} -> {} {}",
+                        units_to_decimal(from_c, pays),
+                        from_c.code(),
+                        units_to_decimal(to_c, net_recv),
+                        to_c.code()
+                    )
+                } else {
+                    format!(
+                        "Enter an amount between {} and {} {}",
+                        units_to_decimal(from_c, min_g),
+                        units_to_decimal(from_c, room),
+                        from_c.code()
+                    )
+                });
+            if partial {
+                builder
+                    .p(panel)
+                    .inline_style("margin:0;font-size:12px;opacity:0.8;")
+                    .text(format!(
+                        "Partial fill allowed ({} to {} {})",
+                        units_to_decimal(from_c, min_g),
+                        units_to_decimal(from_c, room),
+                        from_c.code()
+                    ));
+                let take_amt_id = builder
+                    .input(panel)
+                    .class("field-input")
+                    .attr("type", "text")
+                    .attr("placeholder", format!("Amount ({})", from_c.code()))
+                    .attr("aria-label", "Offer take amount")
+                    .input_value(draft.take_offer_amount.clone())
+                    .listener("input")
+                    .finish();
+                actions.on_input(take_amt_id, InputField::SwapTakeAmount);
+            }
+            if fee_amt > 0 {
+                let fee_coin = if fee_leg_of(to_c, from_c) == SwapLegId::Taker { from_c } else { to_c };
+                builder
+                    .p(panel)
+                    .inline_style("margin:0;font-size:12px;opacity:0.8;")
+                    .text(format!(
+                        "Success-only direct fee: {} {}",
+                        units_to_decimal(fee_coin, fee_amt),
+                        fee_coin.code()
+                    ));
+            }
             builder
                 .p(panel)
                 .inline_style("margin:0;font-size:12px;opacity:0.8;")
@@ -1847,6 +1946,18 @@ pub fn project_setting_subpage(
                 Err(err) => format!("History gate warning: {err}"),
             };
             builder.p(panel).text(gate_msg);
+            let ack_label = if vm.settings_sub.wipe_recovery_acknowledged {
+                "[x] I have saved my recovery phrase or key slices"
+            } else {
+                "[ ] I have saved my recovery phrase or key slices"
+            };
+            let ack_btn = builder
+                .button(panel)
+                .class("btn btn-ghost")
+                .clickable()
+                .text(ack_label)
+                .finish();
+            actions.on_click(ack_btn, TreeAction::ToggleWipeRecoveryAck);
             let in_id = builder
                 .input(panel)
                 .class("field-input")

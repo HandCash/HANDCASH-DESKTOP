@@ -39,6 +39,20 @@ impl Default for WorkScheduler {
     }
 }
 
+struct SpendWaitGuard<'a> {
+    spend_waiting: &'a AtomicUsize,
+    spend_tx: &'a watch::Sender<bool>,
+}
+
+impl Drop for SpendWaitGuard<'_> {
+    fn drop(&mut self) {
+        let remaining = self.spend_waiting.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+        if remaining == 0 {
+            let _ = self.spend_tx.send(false);
+        }
+    }
+}
+
 impl WorkScheduler {
     pub fn new() -> Self {
         let (tx, rx) = watch::channel(false);
@@ -55,6 +69,7 @@ impl WorkScheduler {
     }
 
     /// Lane 0: Execute a spend exclusively while signaling background lanes to pause.
+    /// Cancel- and panic-safe: dropping the returned future always clears the spend flag.
     pub async fn run_spend<F, Fut, T>(&self, f: F) -> T
     where
         F: FnOnce() -> Fut,
@@ -62,13 +77,12 @@ impl WorkScheduler {
     {
         self.spend_waiting.fetch_add(1, Ordering::AcqRel);
         let _ = self.spend_tx.send(true);
+        let _wait_guard = SpendWaitGuard {
+            spend_waiting: &self.spend_waiting,
+            spend_tx: &self.spend_tx,
+        };
         let _guard = self.spend_lock.lock().await;
-        let out = f().await;
-        let remaining = self.spend_waiting.fetch_sub(1, Ordering::AcqRel) - 1;
-        if remaining == 0 {
-            let _ = self.spend_tx.send(false);
-        }
-        out
+        f().await
     }
 
     /// Lane 1: Execute an interactive WAL read immediately with zero contention.
@@ -164,5 +178,25 @@ mod tests {
         spend_task.await.unwrap();
         maint_task.await.unwrap();
         assert!(!maint_ran_during_spend.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn cancelled_run_spend_releases_spend_flag_for_background_lanes() {
+        let sched = WorkScheduler::new();
+        let s = sched.clone();
+        let handle = tokio::spawn(async move {
+            s.run_spend(|| async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            })
+            .await;
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(sched.is_spend_active());
+        handle.abort();
+        let _ = handle.await;
+        assert!(!sched.is_spend_active());
+        // Lane 2 must immediately proceed without deadlocking.
+        let ran = sched.run_chain_sync(|| async { true }).await;
+        assert!(ran);
     }
 }

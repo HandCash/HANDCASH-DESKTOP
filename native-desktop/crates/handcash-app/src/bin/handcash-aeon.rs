@@ -35,8 +35,19 @@ fn install_crash_log() {
     }));
 }
 
+fn acquire_instance_lock() -> handcash_shell::durable::InstanceLock {
+    match handcash_shell::durable::InstanceLock::acquire_default() {
+        Ok(lock) => lock,
+        Err(err) => {
+            eprintln!("[startup] {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     install_crash_log();
+    let instance_lock = acquire_instance_lock();
     handcash_app::theme::register_bundled_fonts();
     let t0 = Instant::now();
     let (tx, rx) = tokio::sync::watch::channel(StartupPhase::Loading {
@@ -93,5 +104,21 @@ fn main() {
         let dom = VirtualDom::new(HandCashBootstrapApp);
         dom.provide_root_context(StartupHandle { rx });
         aeon_native::run_virtual_dom(dom, config);
+    }
+    drop(instance_lock);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn single_instance_lock_blocks_second_launch_until_drop() {
+        let dir = std::env::temp_dir().join(format!("hc-aeon-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = handcash_shell::durable::InstanceLock::acquire(&dir).expect("first lock");
+        assert!(handcash_shell::durable::InstanceLock::acquire(&dir).is_err());
+        drop(first);
+        let second = handcash_shell::durable::InstanceLock::acquire(&dir).expect("reacquire");
+        drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

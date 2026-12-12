@@ -13,6 +13,7 @@ use crate::embedded_webview::{
 use crate::icons::{BackIcon, CloseIcon, LaunchIcon, LockIcon, RefreshIcon, SearchIcon};
 use crate::state::AppServices;
 use crate::ui::apps::AppAvatar;
+use crate::ui::chrome::{ActionIcon, ActionTone, DockActionSpec, DockSpec};
 use crate::ui::permissions::{WalletRequestActions, WalletRequestTemplate};
 use crate::ui::primitives::{DeferredImage, SearchField, TopBarPopover};
 use aeon_dioxus::{use_aeon_machine, use_aeon_machine_with};
@@ -96,6 +97,40 @@ pub fn AppLaunchPanel(
         primary_label: "Open in browser".to_string(),
         primary_disabled: !can_open,
     };
+    let cancel_action = DockActionSpec::new("cancel", "Cancel", ActionTone::Danger, ActionIcon::Close);
+    let browser_action = DockActionSpec::new(
+        "primary",
+        "Open in browser",
+        ActionTone::Primary,
+        ActionIcon::Launch,
+    )
+    .short_label("Browser")
+    .disabled(!can_open);
+    let dock_spec_override = if in_app_available && on_open_in_app.is_some() {
+        DockSpec::three(
+            "Launch app",
+            DockActionSpec::new("tertiary", "Cancel", ActionTone::Danger, ActionIcon::Close),
+            DockActionSpec::new(
+                "secondary",
+                "Open in-app",
+                ActionTone::Secondary,
+                ActionIcon::Apps,
+            )
+            .short_label("In-app")
+            .disabled(!can_open),
+            browser_action,
+        )
+    } else {
+        DockSpec {
+            aria_label: "Launch app",
+            secondary: Some(DockActionSpec {
+                id: "secondary",
+                ..cancel_action
+            }),
+            primary: browser_action,
+        }
+    };
+    let has_in_app_btn = in_app_available && on_open_in_app.is_some();
     let note = if in_app_available {
         "Opens in your system browser by default. Use in-app only when you want the session inside HandCash. Same wallet permissions either way."
     } else {
@@ -106,9 +141,19 @@ pub fn AppLaunchPanel(
             scope: "app-launch".to_string(),
             state: Some(if in_app_available { "ready" } else { "external-only" }.to_string()),
             actions,
-            placement: "inline".to_string(),
+            placement: "nav".to_string(),
             class: Some("nav-child-panel app-launch-panel".to_string()),
-            on_secondary: on_cancel,
+            dock_spec_override: Some(dock_spec_override),
+            on_tertiary: if has_in_app_btn { on_cancel } else { None },
+            on_secondary: if has_in_app_btn {
+                Some(EventHandler::new(move |_| {
+                    if let (Some(cb), Some(u)) = (on_open_in_app, url_in_app.clone()) {
+                        cb.call(u);
+                    }
+                }))
+            } else {
+                on_cancel
+            },
             on_primary: Some(EventHandler::new(move |_| {
                 if let (Some(cb), Some(u)) = (on_open_external, url_open.clone()) {
                     cb.call(u);
@@ -123,22 +168,6 @@ pub fn AppLaunchPanel(
                 }
             }
             p { class: "permission-note", "{note}" }
-            if in_app_available && can_open {
-                if let Some(cb_in_app) = on_open_in_app {
-                    div { class: "actions",
-                        button::Root {
-                            variant: button::ButtonVariant::Ghost,
-                            class: "btn btn-ghost",
-                            onclick: move |_| {
-                                if let Some(u) = url_in_app.clone() {
-                                    cb_in_app.call(u);
-                                }
-                            },
-                            button::Label { "Open in-app" }
-                        }
-                    }
-                }
-            }
         }
     }
 }

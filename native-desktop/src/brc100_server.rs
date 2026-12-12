@@ -23,13 +23,15 @@ use crate::http_wire::{
 };
 use crate::spend_ledger::{spend_request_key, SpendBegin, SpendLedger};
 use crate::tls_cert;
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,13 +39,83 @@ use std::time::{Duration, Instant};
 pub const BRC100_HTTP_PORT: u16 = 3321;
 pub const BRC100_HTTPS_PORT: u16 = 2121;
 pub const DEVICE_PEER_PORT: u16 = 3340;
+pub const DEFAULT_MAX_CONCURRENT_BRC100_CONNECTIONS: usize = 64;
+pub const DEFAULT_MAX_CONCURRENT_DEVICE_PEER_CONNECTIONS: usize = 16;
 
 const MAX_BRC100_BODY_BYTES: usize = 50 * 1024 * 1024;
 const MAX_DEVICE_PEER_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_KEEP_ALIVE_REQUESTS: usize = 256;
 const RENDERER_READY_WAIT: Duration = Duration::from_secs(8);
+const DEFAULT_MAX_PROMPT_WAIT: Duration = Duration::from_secs(180);
 const DEVICE_PEER_TIMEOUT: Duration = Duration::from_secs(30);
 const DEVICE_PEER_SCAN_LOGIN_TIMEOUT: Duration = Duration::from_secs(100);
+
+const SECP256K1_GENERATOR_PUBLIC_KEY_EVEN: &str =
+    "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+const SECP256K1_GENERATOR_PUBLIC_KEY_ODD: &str =
+    "0379be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+struct ConnectionPermit {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ConnectionPermit {
+    fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        counter: Arc::clone(counter),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn generate_ephemeral_manifest_public_key() -> String {
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("OS CSPRNG for manifest key");
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("valid Ed25519 PKCS8");
+    hex::encode(kp.public_key().as_ref())
+}
+
+fn validate_manifest_public_key(raw: &str) -> Result<String, String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized == SECP256K1_GENERATOR_PUBLIC_KEY_EVEN
+        || normalized == SECP256K1_GENERATOR_PUBLIC_KEY_ODD
+    {
+        return Err("Manifest identity key must not be the secp256k1 generator point".into());
+    }
+    let is_secp256k1_compressed = normalized.len() == 66
+        && (normalized.starts_with("02") || normalized.starts_with("03"))
+        && normalized.bytes().all(|b| b.is_ascii_hexdigit());
+    let is_ed25519_hex =
+        normalized.len() == 64 && normalized.bytes().all(|b| b.is_ascii_hexdigit());
+    if !is_secp256k1_compressed && !is_ed25519_hex {
+        return Err("Manifest identity key must be 33-byte compressed secp256k1 or 32-byte Ed25519 hex".into());
+    }
+    if normalized.bytes().all(|b| b == b'0') {
+        return Err("Manifest identity key must not be zero".into());
+    }
+    Ok(normalized)
+}
 
 type PushFn = Arc<dyn Fn(&str, Value) + Send + Sync>;
 type DirectHandlerFn = Arc<dyn Fn(&str, &str, &HashMap<String, String>, &str) -> BridgeReply + Send + Sync>;
@@ -142,11 +214,19 @@ pub struct Brc100Bridge {
     pending_brc100: Mutex<HashMap<u64, PendingBrc100>>,
     pending_peer: Mutex<HashMap<u64, mpsc::Sender<Result<BridgeReply, String>>>>,
     spend_ledger: SpendLedger,
+    manifest_public_key: Mutex<String>,
+    active_brc100_conns: Arc<AtomicUsize>,
+    max_brc100_conns: AtomicUsize,
+    active_peer_conns: Arc<AtomicUsize>,
+    max_peer_conns: AtomicUsize,
+    max_prompt_wait: Mutex<Duration>,
+    request_deadline_override: Mutex<Option<Duration>>,
 }
 
 impl Brc100Bridge {
     pub fn new(user_data_dir: PathBuf, log: Arc<HostLog>) -> Arc<Self> {
         let brc185 = Brc185State::open(user_data_dir.clone());
+        let manifest_key = generate_ephemeral_manifest_public_key();
         Arc::new(Self {
             user_data_dir,
             log,
@@ -170,7 +250,78 @@ impl Brc100Bridge {
             pending_brc100: Mutex::new(HashMap::new()),
             pending_peer: Mutex::new(HashMap::new()),
             spend_ledger: SpendLedger::default(),
+            manifest_public_key: Mutex::new(manifest_key),
+            active_brc100_conns: Arc::new(AtomicUsize::new(0)),
+            max_brc100_conns: AtomicUsize::new(DEFAULT_MAX_CONCURRENT_BRC100_CONNECTIONS),
+            active_peer_conns: Arc::new(AtomicUsize::new(0)),
+            max_peer_conns: AtomicUsize::new(DEFAULT_MAX_CONCURRENT_DEVICE_PEER_CONNECTIONS),
+            max_prompt_wait: Mutex::new(DEFAULT_MAX_PROMPT_WAIT),
+            request_deadline_override: Mutex::new(None),
         })
+    }
+
+    /// Configure the identity public key advertised in `/manifest.json` (`HC-S10-03`).
+    /// Rejects the hardcoded secp256k1 generator point and malformed/zero keys.
+    /// Passing `None` rotates to a fresh ephemeral Ed25519 identity key.
+    pub fn set_manifest_public_key(&self, public_key: Option<&str>) -> Result<(), String> {
+        let next = match public_key {
+            Some(raw) => validate_manifest_public_key(raw)?,
+            None => generate_ephemeral_manifest_public_key(),
+        };
+        *self.manifest_public_key.lock().unwrap() = next;
+        Ok(())
+    }
+
+    /// Current non-generator identity public key advertised in `/manifest.json`.
+    pub fn manifest_public_key(&self) -> String {
+        let key = self.manifest_public_key.lock().unwrap().clone();
+        if validate_manifest_public_key(&key).is_ok() {
+            key
+        } else {
+            let fresh = generate_ephemeral_manifest_public_key();
+            *self.manifest_public_key.lock().unwrap() = fresh.clone();
+            fresh
+        }
+    }
+
+    fn manifest_json_body(&self) -> String {
+        let key = self.manifest_public_key();
+        let mut doc: Value =
+            serde_json::from_str(&manifest_json()).unwrap_or_else(|_| json!({}));
+        if let Some(trust) = doc
+            .get_mut("babbage")
+            .and_then(|b| b.get_mut("trust"))
+            .and_then(Value::as_object_mut)
+        {
+            trust.insert("publicKey".to_string(), Value::String(key));
+        }
+        doc.to_string()
+    }
+
+    /// Configure active connection concurrency limits for BRC-100 and device-peer listeners.
+    pub fn set_max_concurrent_connections(&self, brc100_max: usize, device_peer_max: usize) {
+        self.max_brc100_conns
+            .store(brc100_max.max(1), Ordering::Release);
+        self.max_peer_conns
+            .store(device_peer_max.max(1), Ordering::Release);
+    }
+
+    /// Configure the upper bound for extending request deadlines while a permission prompt is open.
+    pub fn set_max_prompt_wait(&self, wait: Duration) {
+        *self.max_prompt_wait.lock().unwrap() = wait;
+    }
+
+    pub fn active_brc100_connections(&self) -> usize {
+        self.active_brc100_conns.load(Ordering::Acquire)
+    }
+
+    pub fn active_device_peer_connections(&self) -> usize {
+        self.active_peer_conns.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn set_request_deadline_override(&self, deadline: Option<Duration>) {
+        *self.request_deadline_override.lock().unwrap() = deadline;
     }
 
     pub fn set_push_handler<F>(&self, f: F)
@@ -723,14 +874,40 @@ impl Brc100Bridge {
         let handle = thread::spawn(move || {
             while run_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => {
+                    Ok((mut stream, _)) => {
                         if !run_flag.load(Ordering::Relaxed) {
                             break;
                         }
+                        let limit = this.max_brc100_conns.load(Ordering::Acquire);
+                        let Some(permit) = ConnectionPermit::try_acquire(&this.active_brc100_conns, limit) else {
+                            this.log.append(
+                                "warn",
+                                "brc100",
+                                &format!("BRC-100 connection concurrency cap ({limit}) reached — rejecting connection"),
+                            );
+                            if tls.is_none() {
+                                let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+                                let cors = bridge_cors_headers();
+                                let body = with_wallet_failure(
+                                    503,
+                                    r#"{"status":"error","code":"BRIDGE_OVERLOADED","description":"Too many concurrent bridge connections"}"#,
+                                    "",
+                                );
+                                let _ = write_http_response(
+                                    &mut stream,
+                                    503,
+                                    "application/json",
+                                    &cors,
+                                    body.as_bytes(),
+                                );
+                            }
+                            continue;
+                        };
                         let bridge = Arc::clone(&this);
                         let tls_cfg = tls.clone();
                         let conn_run = Arc::clone(&run_flag);
                         thread::spawn(move || {
+                            let _permit = permit;
                             let _ = stream.set_nodelay(true);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
@@ -773,8 +950,26 @@ impl Brc100Bridge {
                         if !run_flag.load(Ordering::Relaxed) {
                             break;
                         }
+                        let limit = this.max_peer_conns.load(Ordering::Acquire);
+                        let Some(permit) = ConnectionPermit::try_acquire(&this.active_peer_conns, limit) else {
+                            this.log.append(
+                                "warn",
+                                "device-peer",
+                                &format!("Device-peer connection concurrency cap ({limit}) reached — rejecting connection"),
+                            );
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+                            let _ = write_http_response(
+                                &mut stream,
+                                503,
+                                "application/json",
+                                &[],
+                                br#"{"status":"error","code":"DEVICE_PEER_OVERLOADED","description":"Too many concurrent device-peer connections"}"#,
+                            );
+                            continue;
+                        };
                         let bridge = Arc::clone(&this);
                         thread::spawn(move || {
+                            let _permit = permit;
                             let _ = stream.set_nodelay(true);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
@@ -914,7 +1109,7 @@ impl Brc100Bridge {
                                     keep_alive,
                                 )
                             } else if req.method == "GET" && req.path == "/manifest.json" {
-                                let body = manifest_json();
+                                let body = self.manifest_json_body();
                                 write_http_response_with_connection(
                                     reader.get_mut(),
                                     200,
@@ -1488,33 +1683,73 @@ impl Brc100Bridge {
             }),
         );
 
-        let deadline = Duration::from_millis(bridge_deadline_ms(&req.path));
+        let base_deadline = self
+            .request_deadline_override
+            .lock()
+            .unwrap()
+            .unwrap_or_else(|| Duration::from_millis(bridge_deadline_ms(&req.path)));
+        let max_prompt_wait = *self.max_prompt_wait.lock().unwrap();
+        let started = Instant::now();
+        let max_total_deadline = base_deadline.saturating_add(max_prompt_wait);
         let mut held_for_prompt = false;
         let outcome = loop {
-            match rx.recv_timeout(deadline) {
+            let elapsed = started.elapsed();
+            let prompt_currently_open = self.prompt_open.load(Ordering::Relaxed);
+            let effective_limit = if prompt_currently_open {
+                max_total_deadline
+            } else {
+                base_deadline
+            };
+            let Some(remaining) = effective_limit.checked_sub(elapsed) else {
+                self.pending_brc100.lock().unwrap().remove(&request_id);
+                self.spend_ledger.orphan(request_id);
+                let reason = if held_for_prompt {
+                    "WALLET_BRIDGE_PROMPT_TIMEOUT"
+                } else {
+                    "WALLET_BRIDGE_TIMEOUT"
+                };
+                self.emit(
+                    "http-request-cancelled",
+                    json!({ "request_id": request_id, "reason": reason }),
+                );
+                break Err(bridge_deadline_message(&req.method, &req.path));
+            };
+            let slice = remaining.min(Duration::from_millis(250));
+            match rx.recv_timeout(slice) {
                 Ok(res) => break res,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if self.prompt_open.load(Ordering::Relaxed) {
-                        if !held_for_prompt {
-                            held_for_prompt = true;
-                            self.log.append(
-                                "info",
-                                "brc100",
-                                &format!(
-                                    "[HTTP] request_id={request_id} {} deadline held — a permission prompt is open",
-                                    req.path
-                                ),
-                            );
+                    let now_elapsed = started.elapsed();
+                    if now_elapsed >= base_deadline {
+                        if self.prompt_open.load(Ordering::Relaxed) {
+                            if !held_for_prompt {
+                                held_for_prompt = true;
+                                self.log.append(
+                                    "info",
+                                    "brc100",
+                                    &format!(
+                                        "[HTTP] request_id={request_id} {} deadline extended (max {}s) — a permission prompt is open",
+                                        req.path,
+                                        max_prompt_wait.as_secs()
+                                    ),
+                                );
+                            }
+                            if now_elapsed < max_total_deadline {
+                                continue;
+                            }
                         }
-                        continue;
+                        self.pending_brc100.lock().unwrap().remove(&request_id);
+                        self.spend_ledger.orphan(request_id);
+                        let reason = if held_for_prompt {
+                            "WALLET_BRIDGE_PROMPT_TIMEOUT"
+                        } else {
+                            "WALLET_BRIDGE_TIMEOUT"
+                        };
+                        self.emit(
+                            "http-request-cancelled",
+                            json!({ "request_id": request_id, "reason": reason }),
+                        );
+                        break Err(bridge_deadline_message(&req.method, &req.path));
                     }
-                    self.pending_brc100.lock().unwrap().remove(&request_id);
-                    self.spend_ledger.orphan(request_id);
-                    self.emit(
-                        "http-request-cancelled",
-                        json!({ "request_id": request_id, "reason": "WALLET_BRIDGE_TIMEOUT" }),
-                    );
-                    break Err(bridge_deadline_message(&req.method, &req.path));
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     self.pending_brc100.lock().unwrap().remove(&request_id);
@@ -2399,6 +2634,147 @@ mod tests {
         );
         assert!(health.contains("200 OK"), "{health}");
         assert!(!health.contains("Access-Control-Allow-Origin: *"), "{health}");
+
+        bridge.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn manifest_json_never_returns_generator_point_and_rejects_generator_config() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-manifest-{stamp}"));
+        let log = HostLog::open(dir.join("logs"));
+        let bridge = Brc100Bridge::new(dir.clone(), log);
+        bridge.start_with_ports(0, 0, 0, false);
+        let status = bridge.status_snapshot();
+        let http_addr = status["httpUrl"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("http://");
+
+        // Default ephemeral key must never be the secp256k1 generator point.
+        let resp = raw_http_request(
+            http_addr,
+            &format!("GET /manifest.json HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(resp.contains("200 OK"), "{resp}");
+        let (_, body) = resp.split_once("\r\n\r\n").unwrap();
+        let doc: Value = serde_json::from_str(body).unwrap();
+        let pk = doc["babbage"]["trust"]["publicKey"].as_str().unwrap();
+        assert_ne!(pk, SECP256K1_GENERATOR_PUBLIC_KEY_EVEN);
+        assert_ne!(pk, SECP256K1_GENERATOR_PUBLIC_KEY_ODD);
+        assert_eq!(pk, bridge.manifest_public_key());
+
+        // Configuring the generator point or all-zero key must be rejected.
+        assert!(bridge.set_manifest_public_key(Some(SECP256K1_GENERATOR_PUBLIC_KEY_EVEN)).is_err());
+        assert!(bridge.set_manifest_public_key(Some(SECP256K1_GENERATOR_PUBLIC_KEY_ODD)).is_err());
+        assert!(bridge.set_manifest_public_key(Some(&"00".repeat(32))).is_err());
+        assert!(bridge.set_manifest_public_key(Some("not-a-key")).is_err());
+
+        // Configuring a valid non-generator compressed secp256k1 identity key updates /manifest.json.
+        let custom = "0365ee5b1907426b54e10ef9e4474c26f12329e67bdc63657ec61e9ed9c230b43d";
+        bridge.set_manifest_public_key(Some(custom)).unwrap();
+        let resp2 = raw_http_request(
+            http_addr,
+            &format!("GET /manifest.json HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\n\r\n"),
+        );
+        let (_, body2) = resp2.split_once("\r\n\r\n").unwrap();
+        let doc2: Value = serde_json::from_str(body2).unwrap();
+        assert_eq!(doc2["babbage"]["trust"]["publicKey"].as_str(), Some(custom));
+
+        bridge.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn brc100_listener_enforces_connection_concurrency_cap() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-cap-{stamp}"));
+        let log = HostLog::open(dir.join("logs"));
+        let bridge = Brc100Bridge::new(dir.clone(), log);
+        bridge.set_max_concurrent_connections(2, 1);
+        bridge.set_direct_handler(|_m, _p, _h, _b| BridgeReply {
+            status: 200,
+            body: json!({ "ok": true }).to_string(),
+        });
+        bridge.start_with_ports(0, 0, 0, false);
+        let status = bridge.status_snapshot();
+        let http_addr = status["httpUrl"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("http://");
+
+        // Hold 2 idle TCP connections open to saturate the cap of 2.
+        let held1 = TcpStream::connect(http_addr).unwrap();
+        let held2 = TcpStream::connect(http_addr).unwrap();
+        let wait_start = Instant::now();
+        while bridge.active_brc100_connections() < 2 && wait_start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(bridge.active_brc100_connections(), 2);
+
+        // A 3rd concurrent connection must be rejected immediately with 503 BRIDGE_OVERLOADED.
+        let overflow = raw_http_request(
+            http_addr,
+            &format!("GET /health HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(overflow.contains("503 Service Unavailable"), "{overflow}");
+        assert!(overflow.contains("BRIDGE_OVERLOADED"), "{overflow}");
+
+        // Releasing one slot allows subsequent requests to succeed.
+        drop(held1);
+        let release_wait = Instant::now();
+        while bridge.active_brc100_connections() >= 2 && release_wait.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let ok = raw_http_request(
+            http_addr,
+            &format!("GET /health HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(ok.contains("200 OK"), "{ok}");
+
+        drop(held2);
+        bridge.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn brc100_prompt_timeout_is_bounded_even_when_prompt_stays_open() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-prompt-to-{stamp}"));
+        let log = HostLog::open(dir.join("logs"));
+        let bridge = Brc100Bridge::new(dir.clone(), log);
+        let cancelled = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cancelled_capture = Arc::clone(&cancelled);
+        bridge.set_push_handler(move |channel, payload| {
+            if channel == "http-request-cancelled" {
+                if let Some(reason) = payload.get("reason").and_then(Value::as_str) {
+                    cancelled_capture.lock().unwrap().push(reason.to_string());
+                }
+            }
+        });
+        bridge.set_request_deadline_override(Some(Duration::from_millis(80)));
+        bridge.set_max_prompt_wait(Duration::from_millis(150));
+        bridge.set_prompt_open(true);
+        bridge.start_with_ports(0, 0, 0, false);
+        bridge.mark_renderer_ready();
+        let status = bridge.status_snapshot();
+        let http_addr = status["httpUrl"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("http://");
+
+        let started = Instant::now();
+        let res = raw_http_request(
+            http_addr,
+            &format!("POST /getVersion HTTP/1.1\r\nHost: {http_addr}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"),
+        );
+        let elapsed = started.elapsed();
+        assert!(res.contains("503 Service Unavailable") || res.contains("504") || res.contains("WALLET_BRIDGE_TIMEOUT"), "{res}");
+        assert!(res.contains("WALLET_BRIDGE_TIMEOUT"), "{res}");
+        assert!(elapsed >= Duration::from_millis(180), "prompt extension should have applied: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "stalled prompt must not wedge bridge: {elapsed:?}");
+        assert_eq!(*cancelled.lock().unwrap(), vec!["WALLET_BRIDGE_PROMPT_TIMEOUT".to_string()]);
 
         bridge.stop();
         let _ = std::fs::remove_dir_all(dir);

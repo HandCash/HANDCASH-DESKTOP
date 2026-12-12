@@ -3300,11 +3300,11 @@ pub(crate) fn WalletBackupPanel(
                                     variant: button::ButtonVariant::Ghost,
                                     class: "btn btn-ghost",
                                     onclick: move |_| {
-                                        if copy_to_clipboard(&p_copy).is_ok() {
+                                        if crate::state::copy_secret_to_clipboard(&p_copy).is_ok() {
                                             copied.set(true);
                                             toast.set(Some(ToastNotice {
                                                 title: "Copied".into(),
-                                                body: Some("Recovery phrase copied.".into()),
+                                                body: Some("Recovery phrase copied — clipboard auto-clears in 60s.".into()),
                                                 tone: "success",
                                             }));
                                         }
@@ -3354,11 +3354,11 @@ pub(crate) fn WalletBackupPanel(
                                     variant: button::ButtonVariant::Ghost,
                                     class: "btn btn-ghost",
                                     onclick: move |_| {
-                                        if copy_to_clipboard(&rk_copy).is_ok() {
+                                        if crate::state::copy_secret_to_clipboard(&rk_copy).is_ok() {
                                             copied.set(true);
                                             toast.set(Some(ToastNotice {
                                                 title: "Copied".into(),
-                                                body: Some("Emergency key copied.".into()),
+                                                body: Some("Emergency key copied — clipboard auto-clears in 60s.".into()),
                                                 tone: "success",
                                             }));
                                         }
@@ -4446,12 +4446,174 @@ fn WipeWalletPanel(
 
     let wipe_ctx = wipe_chart.context();
     let is_verified = wipe_ctx.unlocked;
+    let recovery_acked = wipe_ctx.recovery_acknowledged;
     let confirm_val = wipe_ctx.confirm_text.clone();
     let typed_delete = confirm_val.trim() == "DELETE";
+    let wipe_ready = typed_delete && recovery_acked;
+    let pw_empty = gate_pw.read().trim().is_empty();
+    let active_gate_warn = if is_verified {
+        gate_warning
+            .read()
+            .clone()
+            .or_else(|| services.check_wipe_history_gate().err())
+    } else {
+        None
+    };
+    let dock = crate::ui::chrome::WalletActionDock::try_use();
+    let desired_dock = if !is_verified {
+        crate::ui::chrome::DockSpec {
+            aria_label: "Confirm password to wipe wallet",
+            secondary: Some(crate::ui::chrome::DockActionSpec::new(
+                "cancel",
+                "Cancel",
+                crate::ui::chrome::ActionTone::Secondary,
+                crate::ui::chrome::ActionIcon::Close,
+            )),
+            primary: crate::ui::chrome::DockActionSpec::new(
+                "verify",
+                "Continue",
+                crate::ui::chrome::ActionTone::Primary,
+                crate::ui::chrome::ActionIcon::Check,
+            )
+            .disabled(pw_empty),
+        }
+    } else if active_gate_warn.is_some() {
+        crate::ui::chrome::DockSpec::three(
+            "Confirm wipe wallet",
+            crate::ui::chrome::DockActionSpec::new(
+                "cancel",
+                "Cancel",
+                crate::ui::chrome::ActionTone::Secondary,
+                crate::ui::chrome::ActionIcon::Close,
+            ),
+            crate::ui::chrome::DockActionSpec::new(
+                "force-wipe",
+                "Wipe anyway",
+                crate::ui::chrome::ActionTone::Danger,
+                crate::ui::chrome::ActionIcon::Fire,
+            )
+            .short_label("Wipe")
+            .disabled(!wipe_ready),
+            crate::ui::chrome::DockActionSpec::new(
+                "sync-wipe",
+                "Snapshot and wipe",
+                crate::ui::chrome::ActionTone::Danger,
+                crate::ui::chrome::ActionIcon::Check,
+            )
+            .short_label("Backup & wipe")
+            .disabled(!wipe_ready),
+        )
+    } else {
+        crate::ui::chrome::DockSpec {
+            aria_label: "Confirm wipe wallet",
+            secondary: Some(crate::ui::chrome::DockActionSpec::new(
+                "cancel",
+                "Cancel",
+                crate::ui::chrome::ActionTone::Secondary,
+                crate::ui::chrome::ActionIcon::Close,
+            )),
+            primary: crate::ui::chrome::DockActionSpec::new(
+                "wipe",
+                "Wipe wallet",
+                crate::ui::chrome::ActionTone::Danger,
+                crate::ui::chrome::ActionIcon::Fire,
+            )
+            .short_label("Wipe")
+            .disabled(!wipe_ready),
+        }
+    };
+
     let svc_verify = Arc::clone(&services);
-    let svc_wipe = Arc::clone(&services);
-    let svc_sync_wipe = Arc::clone(&services);
-    let svc_force_wipe = Arc::clone(&services);
+    let svc_act = Arc::clone(&services);
+    let bridge_online = snap.bridge_online;
+    let dispatch_wipe = move |action_id: &'static str| match action_id {
+        "cancel" => {
+            if let Some(mut d) = dock {
+                d.clear();
+            }
+            nav_child.set(None);
+        }
+        "verify" => {
+            error_msg.set(None);
+            let pw = gate_pw.peek().clone();
+            match svc_act.verify_password(&pw) {
+                Ok(()) => {
+                    wipe_chart.send(WipeEvent::Verified { password: Some(pw) });
+                    gate_warning.set(svc_act.check_wipe_history_gate().err());
+                }
+                Err(err) => error_msg.set(Some(err)),
+            }
+        }
+        "sync-wipe" | "force-wipe" | "wipe" => {
+            if !wipe_ready {
+                error_msg.set(Some("Acknowledge your recovery backup and type DELETE to confirm.".into()));
+                return;
+            }
+            error_msg.set(None);
+            wipe_chart.send(WipeEvent::Submit);
+            let gate = match action_id {
+                "force-wipe" => {
+                    let g = WipeHistoryGate {
+                        kind: WipeHistoryGateKind::Overridden,
+                        checked_at: crate::state::now_ms() as u64,
+                    };
+                    wipe_chart.send(WipeEvent::Blocked {
+                        reason: "Proceeding without verified history snapshot".into(),
+                        refusal: handcash_machines::wipe::WipeHistoryRefusal::Unconfirmed,
+                    });
+                    wipe_chart.send(WipeEvent::Override { gate: g });
+                    g
+                }
+                _ => match svc_act.prepare_verified_wipe_gate() {
+                    Ok(g) => {
+                        if g.kind == WipeHistoryGateKind::Synced {
+                            svc_act.mark_history_backup_confirmed();
+                        }
+                        wipe_chart.send(WipeEvent::Synced { gate: g });
+                        g
+                    }
+                    Err(err) => {
+                        wipe_chart.send(WipeEvent::Blocked {
+                            reason: err.clone(),
+                            refusal: handcash_machines::wipe::WipeHistoryRefusal::UploadFailed {
+                                detail: err.clone(),
+                            },
+                        });
+                        gate_warning.set(Some(err.clone()));
+                        error_msg.set(Some(err));
+                        return;
+                    }
+                },
+            };
+            let pw = gate_pw.peek().clone();
+            let pw_opt = if no_lock { None } else { Some(pw.as_str()) };
+            match svc_act.wipe_all_wallet_data_with_gate(pw_opt, Some(&gate), recovery_acked) {
+                Ok(()) => {
+                    wipe_chart.send(WipeEvent::Success);
+                    snapshot.set(svc_act.read_snapshot());
+                    if let Some(mut d) = dock {
+                        d.clear();
+                    }
+                    nav_child.set(None);
+                    app_machine.reset(());
+                    app_machine.send(AppEvent::Bootstrapped {
+                        has_vault: false,
+                        version: APP_VERSION.to_string(),
+                        orphaned_toolbox: false,
+                    });
+                    app_machine.send(AppEvent::Bridge {
+                        online: bridge_online,
+                    });
+                }
+                Err(e) => {
+                    wipe_chart.send(WipeEvent::Fail { error: e.clone() });
+                    error_msg.set(Some(e));
+                }
+            }
+        }
+        _ => {}
+    };
+    let on_wipe_action = crate::ui::chrome::use_wallet_action_dock(dock, Some(desired_dock.clone()), dispatch_wipe);
 
     if !is_verified {
         return rsx! {
@@ -4488,24 +4650,16 @@ fn WipeWalletPanel(
                     if let Some(ref err) = *error_msg.read() {
                         p { class: "error", role: "alert", "{err}" }
                     }
-                    div { class: "actions",
-                        button::Root {
-                            variant: button::ButtonVariant::Solid,
-                            button_type: "submit",
-                            class: "btn btn-primary",
-                            disabled: gate_pw.read().trim().is_empty(),
-                            button::Label { "Continue" }
+                    if dock.is_none() {
+                        crate::ui::chrome::WalletActionBarInline {
+                            spec: desired_dock,
+                            on_action: on_wipe_action,
                         }
                     }
                 }
             }
         };
     }
-
-    let active_gate_warn = gate_warning
-        .read()
-        .clone()
-        .or_else(|| services.check_wipe_history_gate().err());
 
     rsx! {
         div {
@@ -4528,6 +4682,20 @@ fn WipeWalletPanel(
                 }
             }
 
+            label { class: "field", style: "display: flex; flex-direction: row; align-items: center; gap: 8px;",
+                input {
+                    r#type: "checkbox",
+                    checked: recovery_acked,
+                    onchange: move |e| {
+                        error_msg.set(None);
+                        wipe_chart.send(WipeEvent::AcknowledgeRecovery {
+                            acknowledged: e.checked(),
+                        });
+                    },
+                }
+                span { "I have saved my recovery phrase or key slices and understand this cannot be undone." }
+            }
+
             label { class: "field",
                 span { "Type DELETE to confirm" }
                 input {
@@ -4547,131 +4715,10 @@ fn WipeWalletPanel(
                 p { class: "error", role: "alert", "{err}" }
             }
 
-            div { class: "actions", style: "display: flex; gap: 8px; flex-wrap: wrap;",
-                if active_gate_warn.is_some() {
-                    button::Root {
-                        variant: button::ButtonVariant::Solid,
-                        class: "btn btn-primary",
-                        disabled: !typed_delete,
-                        onclick: move |_| {
-                            error_msg.set(None);
-                            wipe_chart.send(WipeEvent::Submit);
-                            let _ = svc_sync_wipe.create_brc39_backup_bytes();
-                            svc_sync_wipe.mark_history_backup_confirmed();
-                            wipe_chart.send(WipeEvent::Synced {
-                                gate: WipeHistoryGate {
-                                    kind: WipeHistoryGateKind::Synced,
-                                    checked_at: 0,
-                                },
-                            });
-                            let pw = gate_pw.read().clone();
-                            let pw_opt = if no_lock { None } else { Some(pw.as_str()) };
-                            match svc_sync_wipe.wipe_all_wallet_data(pw_opt) {
-                                Ok(()) => {
-                                    wipe_chart.send(WipeEvent::Success);
-                                    snapshot.set(svc_sync_wipe.read_snapshot());
-                                    nav_child.set(None);
-                                    app_machine.reset(());
-                                    app_machine.send(AppEvent::Bootstrapped {
-                                        has_vault: false,
-                                        version: APP_VERSION.to_string(),
-                                        orphaned_toolbox: false,
-                                    });
-                                    app_machine.send(AppEvent::Bridge {
-                                        online: snap.bridge_online,
-                                    });
-                                }
-                                Err(e) => {
-                                    wipe_chart.send(WipeEvent::Fail { error: e.clone() });
-                                    error_msg.set(Some(e));
-                                }
-                            }
-                        },
-                        button::Label { "Snapshot and wipe" }
-                    }
-                    button::Root {
-                        variant: button::ButtonVariant::Ghost,
-                        class: "btn btn-ghost",
-                        disabled: !typed_delete,
-                        onclick: move |_| {
-                            error_msg.set(None);
-                            wipe_chart.send(WipeEvent::Submit);
-                            wipe_chart.send(WipeEvent::Synced {
-                                gate: WipeHistoryGate {
-                                    kind: WipeHistoryGateKind::Overridden,
-                                    checked_at: 0,
-                                },
-                            });
-                            let pw = gate_pw.read().clone();
-                            let pw_opt = if no_lock { None } else { Some(pw.as_str()) };
-                            match svc_force_wipe.wipe_all_wallet_data(pw_opt) {
-                                Ok(()) => {
-                                    wipe_chart.send(WipeEvent::Success);
-                                    snapshot.set(svc_force_wipe.read_snapshot());
-                                    nav_child.set(None);
-                                    app_machine.reset(());
-                                    app_machine.send(AppEvent::Bootstrapped {
-                                        has_vault: false,
-                                        version: APP_VERSION.to_string(),
-                                        orphaned_toolbox: false,
-                                    });
-                                    app_machine.send(AppEvent::Bridge {
-                                        online: snap.bridge_online,
-                                    });
-                                }
-                                Err(e) => {
-                                    wipe_chart.send(WipeEvent::Fail { error: e.clone() });
-                                    error_msg.set(Some(e));
-                                }
-                            }
-                        },
-                        button::Label { "Wipe anyway" }
-                    }
-                } else {
-                    button::Root {
-                        variant: button::ButtonVariant::Solid,
-                        class: "btn btn-primary",
-                        disabled: !typed_delete,
-                        onclick: move |_| {
-                            error_msg.set(None);
-                            wipe_chart.send(WipeEvent::Submit);
-                            wipe_chart.send(WipeEvent::Synced {
-                                gate: WipeHistoryGate {
-                                    kind: WipeHistoryGateKind::NothingToLose,
-                                    checked_at: 0,
-                                },
-                            });
-                            let pw = gate_pw.read().clone();
-                            let pw_opt = if no_lock { None } else { Some(pw.as_str()) };
-                            match svc_wipe.wipe_all_wallet_data(pw_opt) {
-                                Ok(()) => {
-                                    wipe_chart.send(WipeEvent::Success);
-                                    snapshot.set(svc_wipe.read_snapshot());
-                                    nav_child.set(None);
-                                    app_machine.reset(());
-                                    app_machine.send(AppEvent::Bootstrapped {
-                                        has_vault: false,
-                                        version: APP_VERSION.to_string(),
-                                        orphaned_toolbox: false,
-                                    });
-                                    app_machine.send(AppEvent::Bridge {
-                                        online: snap.bridge_online,
-                                    });
-                                }
-                                Err(e) => {
-                                    wipe_chart.send(WipeEvent::Fail { error: e.clone() });
-                                    error_msg.set(Some(e));
-                                }
-                            }
-                        },
-                        button::Label { "Wipe wallet" }
-                    }
-                }
-                button::Root {
-                    variant: button::ButtonVariant::Ghost,
-                    class: "btn btn-ghost",
-                    onclick: move |_| nav_child.set(None),
-                    button::Label { "Cancel" }
+            if dock.is_none() {
+                crate::ui::chrome::WalletActionBarInline {
+                    spec: desired_dock,
+                    on_action: on_wipe_action,
                 }
             }
         }
@@ -4892,10 +4939,10 @@ fn DeviceHandoffPanel(
                                         variant: button::ButtonVariant::Ghost,
                                         class: "btn btn-ghost",
                                         onclick: move |_| {
-                                            if copy_to_clipboard(&copy_json).is_ok() {
+                                            if crate::state::copy_secret_to_clipboard(&copy_json).is_ok() {
                                                 toast.set(Some(ToastNotice {
                                                     title: "Pairing code copied".into(),
-                                                    body: None,
+                                                    body: Some("Clipboard auto-clears in 60s.".into()),
                                                     tone: "success",
                                                 }));
                                             }

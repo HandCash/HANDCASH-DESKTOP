@@ -2,7 +2,8 @@
 //! BRC-62 / BRC-95 / BRC-96 BEEF & AtomicBEEF parser, merger, and SPV verifier.
 
 use crate::bump::Bump;
-use crate::header::BlockHeader;
+use crate::header::{BlockHeader, FnHeaderChain, HeaderChainView};
+use crate::signer::verify_p2pkh_input;
 use crate::tx::Transaction;
 use crate::{reverse_32, BitcoinError, Reader};
 use handcash_primitives::encoding::encode_hex;
@@ -152,6 +153,10 @@ impl Beef {
             }
         }
 
+        if r.remaining() > 0 {
+            return Err(BitcoinError::TrailingBytes(r.remaining()));
+        }
+
         Ok(Self {
             atomic_txid,
             bumps,
@@ -298,8 +303,11 @@ impl Beef {
         Ok(out)
     }
 
-    /// Returns true iff `txid` has a `bump_index` pointing to a BUMP in `self.bumps`
-    /// whose level-0 path actually contains `txid` (matches `@bsv/sdk` `#hasMatchingBump`).
+    /// Structural helper ONLY (NOT SPV verification!): returns true iff `txid` has a
+    /// `bump_index` pointing to a structurally computable BUMP in `self.bumps` containing `txid`.
+    ///
+    /// Security callers MUST NEVER treat `has_matching_bump` as proof of confirmation —
+    /// always call [`verify_beef_spv`] against a verified [`HeaderChainView`].
     pub fn has_matching_bump(&self, txid: &str) -> bool {
         let key = txid.trim().to_ascii_lowercase();
         let Some(entry) = self.txs.get(&key) else {
@@ -311,13 +319,7 @@ impl Beef {
         let Some(bump) = self.bumps.get(idx) else {
             return false;
         };
-        let Ok(raw) = txid_raw(&key) else {
-            return false;
-        };
-        let target_le = reverse_32(raw);
-        bump.path
-            .first()
-            .is_some_and(|level0| level0.iter().any(|leaf| leaf.hash == Some(target_le)))
+        bump.compute_merkle_root(&key).is_ok()
     }
 
     /// Insert BRC-96 txid-only stubs (`format = 2`) for any input txids referenced by
@@ -789,65 +791,247 @@ impl Beef {
         self.bumps.get(idx)
     }
 
-    /// Recursively SPV-verify `subject_txid` against PoW-verified block headers.
-    /// A transaction is valid iff:
-    /// - It carries a BUMP verified against a self-proving block header at `bump.block_height`, OR
-    /// - Every one of its inputs has its parent transaction present in `self` and recursively valid
-    ///   (and unconfirmed txs satisfy BRC-67 finality).
+    /// Recursively SPV-verify `subject_txid` against PoW-verified block headers via the
+    /// unified [`verify_beef_spv`] gate.
     pub fn verify_spv<F>(&self, subject_txid: &str, get_header: &F) -> Result<(), BitcoinError>
     where
         F: Fn(u64) -> Option<BlockHeader>,
     {
-        let mut visited = HashSet::new();
-        self.verify_tx_recursive(&subject_txid.trim().to_ascii_lowercase(), get_header, &mut visited)
+        verify_beef_spv(self, Some(subject_txid), &FnHeaderChain(get_header)).map(|_| ())
+    }
+}
+
+/// Verified outcome returned by [`verify_beef_spv`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedBeef {
+    pub subject_txid: String,
+    pub mined_block_height: Option<u64>,
+    pub mined_merkle_root: Option<String>,
+    pub verified_tx_count: usize,
+    pub verified_bump_count: usize,
+}
+
+fn is_standard_p2pkh_script(script: &[u8]) -> bool {
+    script.len() == 25
+        && script[0] == 0x76
+        && script[1] == 0xa9
+        && script[2] == 0x14
+        && script[23] == 0x88
+        && script[24] == 0xac
+}
+
+fn normalize_txid(raw: &str) -> Result<String, BitcoinError> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(BitcoinError::InvalidHex(format!("invalid txid: {raw}")));
+    }
+    Ok(norm)
+}
+
+/// Unified cryptographic SPV verification gate for BEEF / AtomicBEEF payloads.
+///
+/// Enforces:
+/// 1. Strict subject binding: if `beef.atomic_txid` is present, `subject_txid` (if given)
+///    must match it; if `beef.atomic_txid` is absent, an explicit `subject_txid` is mandatory
+///    (never falls back to `HashMap` iteration order).
+/// 2. Complete ancestry: every reachable transaction must carry its full `Transaction` body
+///    (no missing parents, no `txid_only` stubs, no cycles, and computed txid matches map key).
+/// 3. Full BUMP Merkle-root recomputation against verified best-chain headers supplied by
+///    `header_chain` (checking `BSV_POW_LIMIT`, timestamp bounds, and block height).
+/// 4. Unproven transaction validation: BRC-67 finality, non-empty inputs/outputs, no duplicate
+///    inputs, in-bounds `prev_vout`, overflow-safe value conservation (`sum(in) >= sum(out)`),
+///    and standard P2PKH signature verification with mandatory BIP-143 `SIGHASH_FORKID`.
+pub fn verify_beef_spv<H: HeaderChainView + ?Sized>(
+    beef: &Beef,
+    subject_txid: Option<&str>,
+    header_chain: &H,
+) -> Result<VerifiedBeef, BitcoinError> {
+    if beef.txs.is_empty() {
+        return Err(BitcoinError::SpvFailed("empty BEEF".into()));
     }
 
-    fn verify_tx_recursive<F>(
-        &self,
-        txid: &str,
-        get_header: &F,
-        visited: &mut HashSet<String>,
-    ) -> Result<(), BitcoinError>
-    where
-        F: Fn(u64) -> Option<BlockHeader>,
-    {
-        if !visited.insert(txid.to_string()) {
-            return Ok(());
+    let subject = match (beef.atomic_txid.as_deref(), subject_txid) {
+        (Some(atomic), Some(explicit)) => {
+            let a = normalize_txid(atomic)?;
+            let e = normalize_txid(explicit)?;
+            if a != e {
+                return Err(BitcoinError::SpvFailed(format!(
+                    "AtomicBEEF subject {a} does not match expected subject {e}"
+                )));
+            }
+            a
         }
-        let entry = self
-            .txs
-            .get(txid)
-            .ok_or_else(|| BitcoinError::SpvFailed(format!("missing tx {txid} in BEEF")))?;
-        if let Some(bump_idx) = entry.bump_index {
-            let bump = self
-                .bumps
-                .get(bump_idx)
-                .ok_or_else(|| BitcoinError::InvalidBump("bump_index out of range".into()))?;
-            let header = get_header(bump.block_height).ok_or_else(|| {
-                BitcoinError::SpvFailed(format!("missing header for height {}", bump.block_height))
-            })?;
-            bump.verify_against_header(txid, &header)?;
-            return Ok(());
+        (Some(atomic), None) => normalize_txid(atomic)?,
+        (None, Some(explicit)) => normalize_txid(explicit)?,
+        (None, None) => {
+            return Err(BitcoinError::SpvFailed(
+                "non-atomic BEEF requires an explicit subject txid".into(),
+            ));
         }
-        let tx = entry
-            .tx
-            .as_ref()
-            .ok_or_else(|| BitcoinError::SpvFailed(format!("txid-only stub {txid} has no proof")))?;
-        if !tx.is_final() {
-            return Err(BitcoinError::SpvFailed(format!(
-                "unconfirmed tx {txid} is not final (BRC-67)"
-            )));
-        }
-        if tx.inputs.is_empty() {
-            return Err(BitcoinError::SpvFailed(format!(
-                "unproven tx {txid} has no inputs"
-            )));
-        }
-        for inp in &tx.inputs {
-            self.verify_tx_recursive(&inp.prev_txid, get_header, visited)?;
-        }
-        Ok(())
+    };
+
+    let mut visiting: HashSet<String> = HashSet::new();
+    let mut verified: HashSet<String> = HashSet::new();
+    let mut verified_bumps: HashSet<usize> = HashSet::new();
+    let mut subject_mined: Option<(u64, String)> = None;
+
+    verify_tx_spv_dfs(
+        beef,
+        &subject,
+        &subject,
+        header_chain,
+        &mut visiting,
+        &mut verified,
+        &mut verified_bumps,
+        &mut subject_mined,
+    )?;
+
+    Ok(VerifiedBeef {
+        subject_txid: subject,
+        mined_block_height: subject_mined.as_ref().map(|(h, _)| *h),
+        mined_merkle_root: subject_mined.map(|(_, mr)| mr),
+        verified_tx_count: verified.len(),
+        verified_bump_count: verified_bumps.len(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_tx_spv_dfs<H: HeaderChainView + ?Sized>(
+    beef: &Beef,
+    txid: &str,
+    subject_txid: &str,
+    header_chain: &H,
+    visiting: &mut HashSet<String>,
+    verified: &mut HashSet<String>,
+    verified_bumps: &mut HashSet<usize>,
+    subject_mined: &mut Option<(u64, String)>,
+) -> Result<(), BitcoinError> {
+    if verified.contains(txid) {
+        return Ok(());
     }
+    if !visiting.insert(txid.to_string()) {
+        return Err(BitcoinError::SpvFailed(format!(
+            "cycle detected in BEEF ancestry at {txid}"
+        )));
+    }
+
+    let entry = beef
+        .txs
+        .get(txid)
+        .ok_or_else(|| BitcoinError::SpvFailed(format!("missing tx {txid} in BEEF")))?;
+    if entry.is_txid_only {
+        return Err(BitcoinError::SpvFailed(format!(
+            "txid-only stub {txid} is not allowed in SPV verification"
+        )));
+    }
+    let tx = entry.tx.as_ref().ok_or_else(|| {
+        BitcoinError::SpvFailed(format!("missing transaction body for {txid} in BEEF"))
+    })?;
+    let computed = tx.txid_hex()?;
+    if !computed.eq_ignore_ascii_case(txid) {
+        return Err(BitcoinError::SpvFailed(format!(
+            "tx body hash {computed} does not match BEEF key {txid}"
+        )));
+    }
+
+    if let Some(bump_idx) = entry.bump_index {
+        let bump = beef
+            .bumps
+            .get(bump_idx)
+            .ok_or_else(|| BitcoinError::InvalidBump("bump_index out of range".into()))?;
+        let header = header_chain.verified_header(bump.block_height).ok_or_else(|| {
+            BitcoinError::SpvFailed(format!(
+                "missing verified header for block height {}",
+                bump.block_height
+            ))
+        })?;
+        let merkle_root = bump.verify_against_header(txid, &header)?;
+        verified_bumps.insert(bump_idx);
+        if txid == subject_txid {
+            *subject_mined = Some((header.height, merkle_root));
+        }
+        visiting.remove(txid);
+        verified.insert(txid.to_string());
+        return Ok(());
+    }
+
+    // Unproven transaction: enforce finality, complete parent bodies, value conservation, and P2PKH sigs.
+    if !tx.is_final() {
+        return Err(BitcoinError::SpvFailed(format!(
+            "unconfirmed tx {txid} is not final (BRC-67)"
+        )));
+    }
+    if tx.inputs.is_empty() {
+        return Err(BitcoinError::SpvFailed(format!(
+            "unproven tx {txid} has no inputs"
+        )));
+    }
+    if tx.outputs.is_empty() {
+        return Err(BitcoinError::SpvFailed(format!(
+            "unproven tx {txid} has no outputs"
+        )));
+    }
+
+    let mut seen_inputs: HashSet<(String, u32)> = HashSet::with_capacity(tx.inputs.len());
+    let mut total_in: u64 = 0;
+    for (vin, inp) in tx.inputs.iter().enumerate() {
+        let prev_id = normalize_txid(&inp.prev_txid)?;
+        if !seen_inputs.insert((prev_id.clone(), inp.prev_vout)) {
+            return Err(BitcoinError::SpvFailed(format!(
+                "duplicate input {}:{} at vin {vin} in {txid}",
+                prev_id, inp.prev_vout
+            )));
+        }
+        verify_tx_spv_dfs(
+            beef,
+            &prev_id,
+            subject_txid,
+            header_chain,
+            visiting,
+            verified,
+            verified_bumps,
+            subject_mined,
+        )?;
+        let parent = beef.find_tx(&prev_id).ok_or_else(|| {
+            BitcoinError::SpvFailed(format!(
+                "missing parent body {prev_id} for input {vin} of {txid}"
+            ))
+        })?;
+        let prev_out = parent.outputs.get(inp.prev_vout as usize).ok_or_else(|| {
+            BitcoinError::SpvFailed(format!(
+                "input {vin} references out-of-range vout {} on {prev_id}",
+                inp.prev_vout
+            ))
+        })?;
+        total_in = total_in.checked_add(prev_out.satoshis).ok_or_else(|| {
+            BitcoinError::SpvFailed(format!("input satoshis overflow in {txid}"))
+        })?;
+        if is_standard_p2pkh_script(&prev_out.locking_script) {
+            let ok = verify_p2pkh_input(tx, vin, &prev_out.locking_script, prev_out.satoshis)?;
+            if !ok {
+                return Err(BitcoinError::SpvFailed(format!(
+                    "input {vin} of {txid} failed P2PKH signature verification"
+                )));
+            }
+        }
+    }
+
+    let mut total_out: u64 = 0;
+    for out in &tx.outputs {
+        total_out = total_out.checked_add(out.satoshis).ok_or_else(|| {
+            BitcoinError::SpvFailed(format!("output satoshis overflow in {txid}"))
+        })?;
+    }
+    if total_out > total_in {
+        return Err(BitcoinError::SpvFailed(format!(
+            "tx {txid} outputs ({total_out} sats) exceed inputs ({total_in} sats)"
+        )));
+    }
+
+    visiting.remove(txid);
+    verified.insert(txid.to_string());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1336,5 +1520,169 @@ mod tests {
         let (frontier2, missing2) = beef.closure_frontier_and_missing(&[tip_id]);
         assert!(frontier2.is_empty());
         assert!(missing2.is_empty());
+    }
+
+    /// Canonical 204-byte Bitcoin mainnet genesis coinbase transaction (txid == genesis merkle root).
+    fn mainnet_genesis_coinbase_tx() -> Transaction {
+        let hex_tx = concat!(
+            "01000000",
+            "01",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "ffffffff",
+            "4d",
+            "04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73",
+            "ffffffff",
+            "01",
+            "00f2052a01000000",
+            "43",
+            "4104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac",
+            "00000000"
+        );
+        let bytes = handcash_primitives::encoding::decode_hex(hex_tx).unwrap();
+        Transaction::from_bytes(&bytes).unwrap()
+    }
+
+    #[test]
+    fn verify_beef_spv_enforces_subject_binding_complete_ancestry_bumps_and_sighash() {
+        use crate::header::{genesis_header, HeaderChain, Network};
+        use crate::signer::{
+            p2pkh_locking_script_from_pubkey, sign_p2pkh_input, SIGHASH_ALL, SIGHASH_ALL_FORKID,
+        };
+        use handcash_primitives::keys::SecretKeyBytes;
+
+        let chain = HeaderChain::for_network(Network::Mainnet);
+        let genesis = genesis_header(Network::Mainnet);
+        let coinbase = mainnet_genesis_coinbase_tx();
+        let coinbase_txid = coinbase.txid_hex().unwrap();
+        assert_eq!(coinbase_txid, genesis.merkle_root);
+
+        let key = SecretKeyBytes::from_bytes([0x11; 32]).unwrap();
+        let wrong_key = SecretKeyBytes::from_bytes([0x22; 32]).unwrap();
+        let p2pkh_lock = p2pkh_locking_script_from_pubkey(&key.public_key_compressed().unwrap());
+
+        // Child tx spending genesis coinbase (P2PK -> P2PKH 50_000 sats).
+        let child = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: coinbase_txid.clone(),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 50_000,
+                locking_script: p2pkh_lock.clone(),
+            }],
+            lock_time: 0,
+        };
+        let child_txid = child.txid_hex().unwrap();
+
+        // Grandchild tx spending child.0 (standard P2PKH) with valid BSV SIGHASH_ALL_FORKID.
+        let mut grandchild = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: child_txid.clone(),
+                prev_vout: 0,
+                unlocking_script: Vec::new(),
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 49_500,
+                locking_script: p2pkh_lock.clone(),
+            }],
+            lock_time: 0,
+        };
+        sign_p2pkh_input(&mut grandchild, 0, &key, &p2pkh_lock, 50_000, SIGHASH_ALL_FORKID).unwrap();
+        let gc_txid = grandchild.txid_hex().unwrap();
+
+        // Build valid AtomicBEEF covering genesis coinbase (BUMP @ 0) -> child -> grandchild.
+        let mut beef = Beef::default();
+        beef.merge_raw_tx(&coinbase.to_bytes().unwrap()).unwrap();
+        beef.bumps.push(make_bump_for(&coinbase, 0));
+        beef.merge_raw_tx(&child.to_bytes().unwrap()).unwrap();
+        beef.merge_raw_tx(&grandchild.to_bytes().unwrap()).unwrap();
+        beef.link_matching_bumps();
+        let atomic_bytes = beef.to_atomic_bytes(&gc_txid).unwrap();
+        let atomic = Beef::from_bytes(&atomic_bytes).unwrap();
+
+        // 1. Valid AtomicBEEF passes unified verify_beef_spv.
+        let verified = verify_beef_spv(&atomic, None, &chain).unwrap();
+        assert_eq!(verified.subject_txid, gc_txid);
+        assert_eq!(verified.verified_tx_count, 3);
+        assert_eq!(verified.verified_bump_count, 1);
+        assert_eq!(verified.mined_block_height, None);
+
+        // 2. Mined genesis subject reports mined_block_height = Some(0).
+        let coinbase_verified = verify_beef_spv(&beef, Some(&coinbase_txid), &chain).unwrap();
+        assert_eq!(coinbase_verified.mined_block_height, Some(0));
+        assert_eq!(coinbase_verified.mined_merkle_root.as_deref(), Some(genesis.merkle_root.as_str()));
+
+        // 3. Non-atomic / multi-tx BEEF with subject_txid = None MUST be rejected (never HashMap order).
+        assert!(verify_beef_spv(&beef, None, &chain).is_err());
+
+        // 4. AtomicBEEF subject mismatch MUST be rejected.
+        assert!(verify_beef_spv(&atomic, Some(&child_txid), &chain).is_err());
+
+        // 5. Missing ancestry body / txid_only stub MUST be rejected.
+        let mut missing_parent = atomic.clone();
+        missing_parent.txs.remove(&child_txid);
+        assert!(verify_beef_spv(&missing_parent, None, &chain).is_err());
+        let mut stub_parent = atomic.clone();
+        stub_parent.txs.get_mut(&child_txid).unwrap().tx = None;
+        stub_parent.txs.get_mut(&child_txid).unwrap().is_txid_only = true;
+        assert!(verify_beef_spv(&stub_parent, None, &chain).is_err());
+
+        // 6. Spoofed BUMP (claiming forged height or wrong merkle root) MUST be rejected.
+        let mut spoofed_bump = atomic.clone();
+        spoofed_bump.bumps[0].block_height = 123_456;
+        assert!(verify_beef_spv(&spoofed_bump, None, &chain).is_err());
+
+        let mut wrong_root_bump = Beef::default();
+        wrong_root_bump.merge_raw_tx(&child.to_bytes().unwrap()).unwrap();
+        wrong_root_bump.bumps.push(make_bump_for(&child, 0));
+        wrong_root_bump.link_matching_bumps();
+        assert!(verify_beef_spv(&wrong_root_bump, Some(&child_txid), &chain).is_err());
+
+        // 7. Invalid P2PKH signature (wrong key) and stripped SIGHASH_FORKID MUST be rejected.
+        let mut bad_sig_gc = grandchild.clone();
+        sign_p2pkh_input(&mut bad_sig_gc, 0, &wrong_key, &p2pkh_lock, 50_000, SIGHASH_ALL_FORKID).unwrap();
+        let bad_sig_id = bad_sig_gc.txid_hex().unwrap();
+        let mut bad_sig_beef = beef.clone();
+        bad_sig_beef.merge_raw_tx(&bad_sig_gc.to_bytes().unwrap()).unwrap();
+        assert!(verify_beef_spv(&bad_sig_beef, Some(&bad_sig_id), &chain).is_err());
+
+        let mut no_forkid_gc = grandchild.clone();
+        let sig_len = no_forkid_gc.inputs[0].unlocking_script[0] as usize;
+        no_forkid_gc.inputs[0].unlocking_script[sig_len] = SIGHASH_ALL as u8;
+        let no_forkid_id = no_forkid_gc.txid_hex().unwrap();
+        let mut no_forkid_beef = beef.clone();
+        no_forkid_beef.merge_raw_tx(&no_forkid_gc.to_bytes().unwrap()).unwrap();
+        assert!(verify_beef_spv(&no_forkid_beef, Some(&no_forkid_id), &chain).is_err());
+
+        // 8. Output inflation (outputs > inputs) MUST be rejected.
+        let mut inflated = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: child_txid.clone(),
+                prev_vout: 0,
+                unlocking_script: Vec::new(),
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 60_000,
+                locking_script: p2pkh_lock.clone(),
+            }],
+            lock_time: 0,
+        };
+        sign_p2pkh_input(&mut inflated, 0, &key, &p2pkh_lock, 50_000, SIGHASH_ALL_FORKID).unwrap();
+        let inflated_id = inflated.txid_hex().unwrap();
+        let mut inflated_beef = beef.clone();
+        inflated_beef.merge_raw_tx(&inflated.to_bytes().unwrap()).unwrap();
+        assert!(verify_beef_spv(&inflated_beef, Some(&inflated_id), &chain).is_err());
+
+        // 9. Trailing bytes in Beef::from_bytes MUST be rejected.
+        let mut with_trailing = atomic_bytes;
+        with_trailing.push(0x00);
+        assert!(matches!(Beef::from_bytes(&with_trailing), Err(BitcoinError::TrailingBytes(1))));
     }
 }

@@ -187,6 +187,12 @@ async fn complete_create_onboarding_is_reachable() {
                 dioxus::html::Code::Unidentified, Some(&material), false);
             let submit = find_class(&restored, "auth-submit");
             click(&mut restored, submit, height);
+            // HC-S02-01: BRC-140 slice recovery previews the recovered identity and requires a second confirm click.
+            if tab == 1 {
+                let _ = find_part(&restored, "brc140-identity-confirm");
+                let confirm_submit = find_class(&restored, "auth-submit");
+                click(&mut restored, confirm_submit, height);
+            }
             assert_step(&restored, "history-recovery");
             assert!(recovered.current_root_key_hex().as_deref() == Some(root.as_str()),
                 "recovery must preserve wallet identity");

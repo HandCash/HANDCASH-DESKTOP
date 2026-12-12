@@ -10,10 +10,51 @@ use crate::toolbox_db::ToolboxDb;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+fn iso8601_utc_from_ms(ms: i64) -> String {
+    let clamped = ms.max(0) as u64;
+    let secs = clamped / 1000;
+    let millis = clamped % 1000;
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hour = sod / 3600;
+    let min = (sod % 3600) / 60;
+    let sec = sod % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
+}
 
 /// Export the current state of `AccountStore` as a valid BRC-38 JSON string (no null values).
 pub fn export_brc38_json(store: &AccountStore, exported_at_ms: i64) -> Result<String, StorageError> {
+    export_brc38_json_inner(store, None, exported_at_ms)
+}
+
+/// Export the current state of `AccountStore` bound to `identity_key` (`HC-S07-01`, `HC-S07-04`).
+pub fn export_brc38_json_for_identity(
+    store: &AccountStore,
+    identity_key: &str,
+    exported_at_ms: i64,
+) -> Result<String, StorageError> {
+    let clean = identity_key.trim().to_ascii_lowercase();
+    let ik = (!clean.is_empty()).then_some(clean.as_str());
+    export_brc38_json_inner(store, ik, exported_at_ms)
+}
+
+fn export_brc38_json_inner(
+    store: &AccountStore,
+    identity_key: Option<&str>,
+    exported_at_ms: i64,
+) -> Result<String, StorageError> {
     store.with_writer(|conn| {
         let mut basket_id_by_name: HashMap<String, i64> = HashMap::new();
         let mut output_baskets: Vec<Value> = Vec::new();
@@ -88,6 +129,7 @@ pub fn export_brc38_json(store: &AccountStore, exported_at_ms: i64) -> Result<St
         let mut proven_txs = Vec::new();
         let mut transactions = Vec::new();
         let mut tx_row_id_by_txid: HashMap<String, i64> = HashMap::new();
+        let mut non_spending_txids: HashSet<String> = HashSet::new();
         let mut next_proven_id = 1i64;
 
         for (
@@ -109,18 +151,24 @@ pub fn export_brc38_json(store: &AccountStore, exported_at_ms: i64) -> Result<St
         {
             let tx_row_id = (idx + 1) as i64;
             tx_row_id_by_txid.insert(txid.clone(), tx_row_id);
+            if matches!(status.as_str(), "abandoned" | "proven_rejected" | "draft") {
+                non_spending_txids.insert(txid.clone());
+            }
             let raw_b64 = load_blob_b64(raw_hash);
             let beef_b64 = load_blob_b64(beef_hash);
             let bump_b64 = load_blob_b64(bump_hash);
+            let created_iso = iso8601_utc_from_ms(created_at_ms);
 
             let mut proven_id_opt = None;
-            if status == "mined" || block_height.is_some() || bump_b64.is_some() {
+            if status == "mined" || bump_b64.is_some() || (block_height.is_some() && merkle_root.is_some()) {
                 let pid = next_proven_id;
                 next_proven_id += 1;
                 proven_id_opt = Some(pid);
                 let mut p_obj = Map::new();
                 p_obj.insert("provenTxId".into(), Value::from(pid));
                 p_obj.insert("txid".into(), Value::from(txid.clone()));
+                p_obj.insert("created_at".into(), Value::from(created_iso.clone()));
+                p_obj.insert("updated_at".into(), Value::from(created_iso.clone()));
                 if let Some(h) = block_height {
                     p_obj.insert("height".into(), Value::from(h));
                 }
@@ -139,6 +187,7 @@ pub fn export_brc38_json(store: &AccountStore, exported_at_ms: i64) -> Result<St
             let brc38_status = match status.as_str() {
                 "mined" => "completed",
                 "abandoned" | "proven_rejected" => "failed",
+                "draft" => "unsigned",
                 _ => "unproven",
             };
             let mut t_obj = Map::new();
@@ -148,7 +197,8 @@ pub fn export_brc38_json(store: &AccountStore, exported_at_ms: i64) -> Result<St
             t_obj.insert("isOutgoing".into(), Value::from(is_outgoing != 0));
             t_obj.insert("satoshis".into(), Value::from(satoshis));
             t_obj.insert("description".into(), Value::from(description));
-            t_obj.insert("created_at".into(), Value::from(created_at_ms.to_string()));
+            t_obj.insert("created_at".into(), Value::from(created_iso.clone()));
+            t_obj.insert("updated_at".into(), Value::from(created_iso));
             if let Some(pid) = proven_id_opt {
                 t_obj.insert("provenTxId".into(), Value::from(pid));
             }
@@ -195,6 +245,25 @@ pub fn export_brc38_json(store: &AccountStore, exported_at_ms: i64) -> Result<St
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
+        let mut tag_id_by_name: HashMap<String, i64> = HashMap::new();
+        let mut output_tags: Vec<Value> = Vec::new();
+        let mut output_tag_map: Vec<Value> = Vec::new();
+        let mut next_tag_id = 1i64;
+        let mut ensure_tag = |tag: &str| -> i64 {
+            if let Some(&id) = tag_id_by_name.get(tag) {
+                return id;
+            }
+            let id = next_tag_id;
+            next_tag_id += 1;
+            tag_id_by_name.insert(tag.to_string(), id);
+            output_tags.push(json!({
+                "outputTagId": id,
+                "tag": tag,
+                "isDeleted": false,
+            }));
+            id
+        };
+
         let mut outputs = Vec::with_capacity(utxo_rows.len());
         for (
             idx,
@@ -212,13 +281,11 @@ pub fn export_brc38_json(store: &AccountStore, exported_at_ms: i64) -> Result<St
             ),
         ) in utxo_rows.into_iter().enumerate()
         {
-            let output_id = if created_at_ms > 0 {
-                created_at_ms
-            } else {
-                (idx + 1) as i64
-            };
+            // Monotonic unique outputId (`HC-S07-04`).
+            let output_id = (idx + 1) as i64;
             let basket_id = ensure_basket(&basket);
             let spendable = state == "spendable" || state == "reserved";
+            let out_iso = iso8601_utc_from_ms(created_at_ms);
             let mut o_obj = Map::new();
             o_obj.insert("outputId".into(), Value::from(output_id));
             o_obj.insert("txid".into(), Value::from(txid.clone()));
@@ -230,6 +297,8 @@ pub fn export_brc38_json(store: &AccountStore, exported_at_ms: i64) -> Result<St
             o_obj.insert("basketId".into(), Value::from(basket_id));
             o_obj.insert("spendable".into(), Value::from(spendable));
             o_obj.insert("change".into(), Value::from(is_change != 0));
+            o_obj.insert("created_at".into(), Value::from(out_iso.clone()));
+            o_obj.insert("updated_at".into(), Value::from(out_iso));
             if let Some(dj) = derivation_json.filter(|s| !s.is_empty()) {
                 if let Ok(parsed) = serde_json::from_str::<Value>(&dj) {
                     if let Some(dp) = parsed
@@ -253,33 +322,72 @@ pub fn export_brc38_json(store: &AccountStore, exported_at_ms: i64) -> Result<St
                     {
                         o_obj.insert("senderIdentityKey".into(), Value::from(sik));
                     }
+                    if let Some(tags) = parsed.get("tags").and_then(Value::as_array) {
+                        for t in tags.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                            let tag_id = ensure_tag(t);
+                            output_tag_map.push(json!({
+                                "outputId": output_id,
+                                "outputTagId": tag_id,
+                                "isDeleted": false,
+                            }));
+                        }
+                    }
                 }
                 o_obj.insert("customInstructions".into(), Value::from(dj));
             }
             if let Some(sb) = load_blob_b64(script_hash) {
                 o_obj.insert("lockingScript".into(), Value::from(sb));
             }
+            // Never export sticky spentBy pointing to abandoned/failed/draft txs (`HC-S07-02`).
             if let Some(spent_txid) = spent_by_txid {
-                if let Some(&spent_row_id) = tx_row_id_by_txid.get(&spent_txid) {
-                    o_obj.insert("spentBy".into(), Value::from(spent_row_id));
+                if !non_spending_txids.contains(&spent_txid) {
+                    if let Some(&spent_row_id) = tx_row_id_by_txid.get(&spent_txid) {
+                        o_obj.insert("spentBy".into(), Value::from(spent_row_id));
+                    }
                 }
             }
             outputs.push(Value::Object(o_obj));
         }
 
-        let doc = json!({
-            "brc": 38,
-            "schema": "brc-38",
-            "exportedAt": exported_at_ms,
-            "tables": {
+        let exported_iso = iso8601_utc_from_ms(exported_at_ms);
+        let users: Vec<Value> = match identity_key {
+            Some(ik) => vec![json!({
+                "userId": 1,
+                "identityKey": ik,
+                "created_at": exported_iso,
+                "updated_at": exported_iso,
+            })],
+            None => Vec::new(),
+        };
+        let mut doc = Map::new();
+        doc.insert("brc".into(), Value::from(38));
+        doc.insert("schema".into(), Value::from("brc-38"));
+        doc.insert("exportedAt".into(), Value::from(exported_at_ms));
+        if let Some(ik) = identity_key {
+            doc.insert("identityKey".into(), Value::from(ik));
+        }
+        doc.insert(
+            "tables".into(),
+            json!({
+                "users": users,
                 "outputBaskets": output_baskets,
+                "outputTags": output_tags,
+                "outputTagMap": output_tag_map,
+                "txLabels": [],
+                "txLabelMap": [],
                 "provenTxs": proven_txs,
                 "provenTxReqs": [],
                 "transactions": transactions,
                 "outputs": outputs,
-            }
-        });
-        Ok(doc.to_string())
+                "certificates": [],
+                "certificateFields": [],
+                "commissions": [],
+                "monitorEvents": [],
+                "syncStates": [],
+                "settings": [],
+            }),
+        );
+        Ok(Value::Object(doc).to_string())
     })
 }
 
@@ -486,6 +594,25 @@ pub fn export_brc38_delta_json(
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
+        let mut tag_id_by_name: HashMap<String, i64> = HashMap::new();
+        let mut output_tags: Vec<Value> = Vec::new();
+        let mut output_tag_map: Vec<Value> = Vec::new();
+        let mut next_tag_id = 1i64;
+        let mut ensure_tag = |tag: &str| -> i64 {
+            if let Some(&id) = tag_id_by_name.get(tag) {
+                return id;
+            }
+            let id = next_tag_id;
+            next_tag_id += 1;
+            tag_id_by_name.insert(tag.to_string(), id);
+            output_tags.push(json!({
+                "outputTagId": id,
+                "tag": tag,
+                "isDeleted": false,
+            }));
+            id
+        };
+
         let mut outputs = Vec::new();
         for (
             idx,
@@ -506,13 +633,10 @@ pub fn export_brc38_delta_json(
             if excluded_txids.contains(&txid) {
                 continue;
             }
-            let output_id = if created_at_ms > 0 {
-                created_at_ms
-            } else {
-                (idx + 1) as i64
-            };
+            let output_id = (idx + 1) as i64;
             let basket_id = ensure_basket(&basket);
             let spendable = state == "spendable" || state == "reserved";
+            let out_iso = iso8601_utc_from_ms(created_at_ms);
             let mut o_obj = Map::new();
             o_obj.insert("outputId".into(), Value::from(output_id));
             o_obj.insert("txid".into(), Value::from(txid.clone()));
@@ -524,6 +648,8 @@ pub fn export_brc38_delta_json(
             o_obj.insert("basketId".into(), Value::from(basket_id));
             o_obj.insert("spendable".into(), Value::from(spendable));
             o_obj.insert("change".into(), Value::from(is_change != 0));
+            o_obj.insert("created_at".into(), Value::from(out_iso.clone()));
+            o_obj.insert("updated_at".into(), Value::from(out_iso));
             if let Some(dj) = derivation_json.filter(|s| !s.is_empty()) {
                 if let Ok(parsed) = serde_json::from_str::<Value>(&dj) {
                     if let Some(dp) = parsed
@@ -546,6 +672,16 @@ pub fn export_brc38_delta_json(
                         .filter(|s| !s.is_empty())
                     {
                         o_obj.insert("senderIdentityKey".into(), Value::from(sik));
+                    }
+                    if let Some(tags) = parsed.get("tags").and_then(Value::as_array) {
+                        for t in tags.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                            let tag_id = ensure_tag(t);
+                            output_tag_map.push(json!({
+                                "outputId": output_id,
+                                "outputTagId": tag_id,
+                                "isDeleted": false,
+                            }));
+                        }
                     }
                 }
                 o_obj.insert("customInstructions".into(), Value::from(dj));
@@ -572,11 +708,22 @@ pub fn export_brc38_delta_json(
             "schema": "brc-38",
             "exportedAt": until_ms,
             "tables": {
+                "users": [],
                 "outputBaskets": output_baskets,
+                "outputTags": output_tags,
+                "outputTagMap": output_tag_map,
+                "txLabels": [],
+                "txLabelMap": [],
                 "provenTxs": proven_txs,
                 "provenTxReqs": [],
                 "transactions": transactions,
                 "outputs": outputs,
+                "certificates": [],
+                "certificateFields": [],
+                "commissions": [],
+                "monitorEvents": [],
+                "syncStates": [],
+                "settings": [],
             }
         });
         Ok(Some(doc.to_string()))
@@ -822,5 +969,49 @@ mod tests {
 
         let _ = std::fs::remove_file(&p1);
         let _ = std::fs::remove_file(&p2);
+    }
+
+    #[test]
+    fn export_brc38_conforms_with_unique_output_ids_iso_timestamps_tags_and_identity() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hc-brc38-conform-{nanos}.sqlite3"));
+        let store = AccountStore::open(&path, 1).unwrap();
+        let ik = format!("02{}", "ab".repeat(32));
+        let txid = "dd".repeat(32);
+        let seed = json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "tables": {
+                "outputBaskets": [
+                    { "basketId": 1, "name": "default" },
+                    { "basketId": 2, "name": "bntft" }
+                ],
+                "outputTags": [{ "outputTagId": 1, "tag": "bnt", "isDeleted": false }],
+                "outputTagMap": [{ "outputId": 2, "outputTagId": 1, "isDeleted": false }],
+                "transactions": [
+                    { "transactionId": 1, "txid": txid, "status": "completed", "isOutgoing": false, "satoshis": 2000, "description": "Multi" }
+                ],
+                "outputs": [
+                    { "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 1000, "basketId": 1, "spendable": true, "change": true },
+                    { "outputId": 2, "transactionId": 1, "vout": 1, "satoshis": 1000, "basketId": 2, "spendable": true, "change": false }
+                ]
+            }
+        });
+        import_brc38_json(&store, &seed.to_string(), 1_700_000_000_000).unwrap();
+        let exported = export_brc38_json_for_identity(&store, &ik, 1_700_000_005_000).unwrap();
+        let doc = validate_brc38_json(&exported).unwrap();
+        assert_eq!(doc["identityKey"].as_str(), Some(ik.as_str()));
+        assert_eq!(doc["tables"]["users"][0]["identityKey"].as_str(), Some(ik.as_str()));
+        let outs = doc["tables"]["outputs"].as_array().unwrap();
+        assert_eq!(outs.len(), 2);
+        assert_ne!(outs[0]["outputId"], outs[1]["outputId"]);
+        assert!(doc["tables"]["transactions"][0]["created_at"].as_str().unwrap().ends_with('Z'));
+        assert_eq!(doc["tables"]["outputTags"][0]["tag"].as_str(), Some("bnt"));
+        assert_eq!(doc["tables"]["outputTagMap"].as_array().unwrap().len(), 1);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

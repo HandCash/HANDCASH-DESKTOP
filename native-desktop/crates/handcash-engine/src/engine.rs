@@ -5,7 +5,7 @@
 //! coalesced view projection.
 
 use crate::background::{
-    header_to_row, ingest_receive_address_utxos_with_context, load_or_fetch_verified_header,
+    ingest_receive_address_utxos_with_context, load_or_fetch_verified_header,
     run_brc150_pass, run_lane2_sync_pass, spawn_background_runtime, verify_brc150_with_hydration,
     verify_brc150_with_hydration_and_beef, AddressIngestSummary, BackgroundContext,
     BackgroundHandle, BackgroundStats, Lane2SyncSummary,
@@ -1027,12 +1027,29 @@ impl WalletEngine {
                 let (compact_bytes, is_proven) =
                     match handcash_bitcoin::beef::Beef::from_bytes(&tx_bytes) {
                         Ok(mut beef) => {
+                            beef.link_matching_bumps();
                             crate::spend_pipeline::upgrade_beef_from_local_store(
                                 &store,
                                 &mut beef,
                                 std::slice::from_ref(&txid),
                             );
-                            let proven = beef.has_matching_bump(&txid);
+                            let proven = crate::spend_pipeline::verify_beef_spv_in_store(
+                                &store,
+                                &beef,
+                                Some(&txid),
+                                handcash_bitcoin::Network::Mainnet,
+                                HashMap::new(),
+                            )
+                            .or_else(|_| {
+                                crate::spend_pipeline::verify_beef_spv_in_store(
+                                    &store,
+                                    &beef,
+                                    Some(&txid),
+                                    handcash_bitcoin::Network::Testnet,
+                                    HashMap::new(),
+                                )
+                            })
+                            .is_ok_and(|v| v.mined_block_height.is_some());
                             let compact = beef
                                 .to_atomic_bytes(&txid)
                                 .unwrap_or_else(|_| tx_bytes.clone());
@@ -1073,48 +1090,209 @@ impl WalletEngine {
             .map_err(EngineError::Storage)
     }
 
-    /// Validate an incoming AtomicBEEF/BEEF payload before crediting any outputs as spendable.
-    /// Rejects malformed BEEF, transactions descending from rejected/invalidated ancestors,
-    /// and unproven transactions whose P2PKH signatures or value conservation fail locally.
+    /// Validate an incoming AtomicBEEF payload through the unified `verify_beef_spv` gate
+    /// before crediting any outputs as spendable (`HC-S03-01`, `HC-S12-02`, `HC-S12-04`).
+    ///
+    /// Enforces strict AtomicBEEF subject binding (never `HashMap` iteration order),
+    /// complete ancestry (no missing bodies or `txid_only` stubs), full BUMP Merkle-root
+    /// verification against verified headers, BIP-143 `SIGHASH_FORKID` P2PKH verification,
+    /// value conservation, and rejected-ancestor checks.
     pub fn validate_incoming_beef(
         &self,
         account_id: &str,
         generation: u64,
         beef_bytes: &[u8],
     ) -> Result<String, EngineError> {
-        let store = self.fenced_store(account_id, generation)?;
+        let ctx = self.fenced_context(account_id, generation)?;
         let mut beef = handcash_bitcoin::beef::Beef::from_bytes(beef_bytes)
             .map_err(|e| EngineError::InvalidParam(format!("Invalid BEEF: {e}")))?;
         beef.link_matching_bumps();
-        let txid = beef
-            .atomic_txid
-            .clone()
-            .or_else(|| beef.txs.keys().next().cloned())
-            .ok_or_else(|| EngineError::InvalidParam("BEEF contains no transaction".into()))?;
+        let txid = beef.atomic_txid.clone().ok_or_else(|| {
+            EngineError::InvalidParam(
+                "Non-atomic BEEF rejected: AtomicBEEF subject txid is required".into(),
+            )
+        })?;
         crate::spend_pipeline::upgrade_beef_from_local_store(
-            &store,
+            &ctx.store,
             &mut beef,
             std::slice::from_ref(&txid),
         );
-        crate::spend_pipeline::validate_beef_unproven_txs(
-            &store,
+        let network = ctx.headers.network();
+        let local_chain = crate::spend_pipeline::StoreHeaderChain::new(&ctx.store, network);
+        let mut missing_heights: Vec<u64> = Vec::new();
+        for bump in &beef.bumps {
+            if !missing_heights.contains(&bump.block_height)
+                && handcash_bitcoin::HeaderChainView::verified_header(
+                    &local_chain,
+                    bump.block_height,
+                )
+                .is_none()
+            {
+                missing_heights.push(bump.block_height);
+            }
+        }
+        let mut fetched_headers = HashMap::new();
+        if !missing_heights.is_empty() {
+            let ctx_clone = ctx.clone();
+            fetched_headers = self.block_on(async move {
+                let mut map = HashMap::new();
+                for h in missing_heights {
+                    if let Some(hdr) = load_or_fetch_verified_header(&ctx_clone, h).await {
+                        map.insert(h, hdr);
+                    }
+                }
+                map
+            });
+        }
+        let verified = crate::spend_pipeline::verify_beef_spv_in_store(
+            &ctx.store,
             &beef,
-            std::slice::from_ref(&txid),
+            Some(&txid),
+            network,
+            fetched_headers,
         )
         .map_err(|e| EngineError::InvalidParam(e.to_string()))?;
-        Ok(txid)
+        Ok(verified.subject_txid)
     }
 
-    /// Validate an incoming raw transaction before crediting any outputs as spendable.
+    /// Validate an incoming raw transaction before crediting any outputs as spendable (`HC-S12-03`).
+    ///
+    /// Requires complete parent verification (hydrating missing parents locally or from network),
+    /// full unified `verify_beef_spv` verification (including strict BIP-143 `SIGHASH_FORKID`
+    /// P2PKH signatures and value conservation), AND verified confirmation or accepted broadcast
+    /// before crediting.
     pub fn validate_incoming_raw_tx(
         &self,
         account_id: &str,
         generation: u64,
         raw_bytes: &[u8],
     ) -> Result<String, EngineError> {
-        let store = self.fenced_store(account_id, generation)?;
-        crate::spend_pipeline::validate_raw_tx_against_store(&store, raw_bytes)
-            .map_err(|e| EngineError::InvalidParam(e.to_string()))
+        let ctx = self.fenced_context(account_id, generation)?;
+        let tx = handcash_bitcoin::tx::Transaction::from_bytes(raw_bytes)
+            .map_err(|e| EngineError::InvalidParam(format!("Invalid raw transaction: {e}")))?;
+        let txid = tx
+            .txid_hex()
+            .map_err(|e| EngineError::InvalidParam(format!("txid calculation failed: {e}")))?;
+        let mut beef = handcash_bitcoin::beef::Beef::default();
+        beef.merge_raw_tx(raw_bytes)
+            .map_err(|e| EngineError::InvalidParam(format!("Invalid raw transaction: {e}")))?;
+        crate::spend_pipeline::upgrade_beef_from_local_store(
+            &ctx.store,
+            &mut beef,
+            std::slice::from_ref(&txid),
+        );
+
+        // Hydrate any missing parent transactions before SPV verification.
+        let (_unproven, missing_parents) =
+            beef.closure_unproven_and_missing(std::slice::from_ref(&txid));
+        if !missing_parents.is_empty() {
+            let ctx_clone = ctx.clone();
+            let (fetched, _still_missing) = self
+                .block_on(async move { ctx_clone.fetcher.fetch_batch(&missing_parents, true).await });
+            let ts = now_ms();
+            for (pid, src) in fetched {
+                let kind_label = match src.kind {
+                    TxSourceKind::Beef => "beef",
+                    TxSourceKind::RawTx => "raw_tx",
+                };
+                let _ = ctx.store.upsert_tx_blob(&pid, kind_label, &src.bytes, ts);
+                match src.kind {
+                    TxSourceKind::Beef => {
+                        if let Ok(parsed) = Beef::from_bytes(&src.bytes) {
+                            beef.merge_beef(parsed);
+                        }
+                    }
+                    TxSourceKind::RawTx => {
+                        let _ = beef.merge_raw_tx(&src.bytes);
+                    }
+                }
+            }
+            beef.link_matching_bumps();
+            crate::spend_pipeline::upgrade_beef_from_local_store(
+                &ctx.store,
+                &mut beef,
+                std::slice::from_ref(&txid),
+            );
+        }
+
+        // Resolve verified headers for all BUMPs in the hydrated ancestry.
+        let network = ctx.headers.network();
+        let local_chain = crate::spend_pipeline::StoreHeaderChain::new(&ctx.store, network);
+        let mut missing_heights: Vec<u64> = Vec::new();
+        for bump in &beef.bumps {
+            if !missing_heights.contains(&bump.block_height)
+                && handcash_bitcoin::HeaderChainView::verified_header(
+                    &local_chain,
+                    bump.block_height,
+                )
+                .is_none()
+            {
+                missing_heights.push(bump.block_height);
+            }
+        }
+        let mut fetched_headers = HashMap::new();
+        if !missing_heights.is_empty() {
+            let ctx_clone = ctx.clone();
+            fetched_headers = self.block_on(async move {
+                let mut map = HashMap::new();
+                for h in missing_heights {
+                    if let Some(hdr) = load_or_fetch_verified_header(&ctx_clone, h).await {
+                        map.insert(h, hdr);
+                    }
+                }
+                map
+            });
+        }
+
+        let verified = crate::spend_pipeline::verify_beef_spv_in_store(
+            &ctx.store,
+            &beef,
+            Some(&txid),
+            network,
+            fetched_headers,
+        )
+        .map_err(|e| EngineError::InvalidParam(e.to_string()))?;
+
+        // Unless already mined or accepted on the network, broadcast BEFORE crediting.
+        let already_accepted = verified.mined_block_height.is_some()
+            || ctx
+                .store
+                .list_tx_statuses_and_reasons(std::slice::from_ref(&txid))
+                .ok()
+                .and_then(|m| m.get(&txid).map(|(s, _)| s.to_ascii_lowercase()))
+                .is_some_and(|s| matches!(s.as_str(), "accepted" | "seen" | "mined"));
+        if !already_accepted {
+            let atomic_bytes = beef.to_atomic_bytes(&txid).map_err(|e| {
+                EngineError::InvalidParam(format!(
+                    "Failed to build AtomicBEEF for raw tx broadcast: {e}"
+                ))
+            })?;
+            let ctx_clone = ctx.clone();
+            let (verdict, _) = self.block_on(async move {
+                ctx_clone.broadcaster.post_beef_chain(&atomic_bytes).await
+            });
+            match verdict {
+                BroadcastVerdict::Accepted { .. } => {
+                    let _ = ctx.store.update_tx_status_with_arc(
+                        &txid,
+                        "accepted",
+                        Some("STORED"),
+                        now_ms(),
+                    );
+                }
+                BroadcastVerdict::ProvenRejected { reason, .. } => {
+                    return Err(EngineError::InvalidParam(format!(
+                        "Raw transaction rejected by broadcast: {reason}"
+                    )));
+                }
+                BroadcastVerdict::Retryable { reason } => {
+                    return Err(EngineError::InvalidParam(format!(
+                        "Raw transaction could not be broadcast-verified before credit: {reason}"
+                    )));
+                }
+            }
+        }
+        Ok(txid)
     }
 
     /// Persist an incoming or newly created UTXO (optionally storing its locking script blob)
@@ -1332,7 +1510,7 @@ impl WalletEngine {
         subject_txid: Option<String>,
     ) -> Result<BeefVerifyResult, EngineError> {
         let ctx = self.fenced_context(account_id, generation)?;
-        let beef = match Beef::from_bytes(&beef_bytes) {
+        let mut beef = match Beef::from_bytes(&beef_bytes) {
             Ok(b) => b,
             Err(e) => {
                 return Ok(BeefVerifyResult {
@@ -1344,10 +1522,9 @@ impl WalletEngine {
                 });
             }
         };
+        beef.link_matching_bumps();
 
-        let subj = subject_txid
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| beef.atomic_txid.clone());
+        let explicit_subj = subject_txid.filter(|s| !s.trim().is_empty());
         let tx_count = beef.txs.len();
         let bump_count = beef.bumps.len();
 
@@ -1363,32 +1540,112 @@ impl WalletEngine {
             }
         }
 
-        let Some(ref target) = subj else {
-            return Ok(BeefVerifyResult {
-                valid: false,
-                subject_txid: None,
-                tx_count,
-                bump_count,
-                error: Some("missing subject txid".into()),
-            });
-        };
-
-        match beef.verify_spv(target, &|h| header_map.get(&h).cloned()) {
-            Ok(()) => Ok(BeefVerifyResult {
+        match crate::spend_pipeline::verify_beef_spv_in_store(
+            &ctx.store,
+            &beef,
+            explicit_subj.as_deref(),
+            ctx.headers.network(),
+            header_map,
+        ) {
+            Ok(verified) => Ok(BeefVerifyResult {
                 valid: true,
-                subject_txid: subj,
+                subject_txid: Some(verified.subject_txid),
                 tx_count,
                 bump_count,
                 error: None,
             }),
             Err(e) => Ok(BeefVerifyResult {
                 valid: false,
-                subject_txid: subj,
+                subject_txid: explicit_subj.or_else(|| beef.atomic_txid.clone()),
                 tx_count,
                 bump_count,
                 error: Some(e.to_string()),
             }),
         }
+    }
+
+    /// Cryptographically SPV-verify a BEEF/AtomicBEEF payload for `subject_txid` using the
+    /// active account's anchored header store and cross-source PoW header fetcher (`HC-S23-01`).
+    ///
+    /// When `allow_network_upgrade` is `true` and the subject is not yet mined in the supplied
+    /// BEEF, attempts to upgrade with a mined BEEF from local store or `ChainFetcher` before
+    /// running the unified [`crate::spend_pipeline::verify_beef_spv_in_store`] gate.
+    /// Returns `(verified, verified_block_time_secs)`.
+    pub async fn verify_beef_spv_for_active(
+        &self,
+        beef_bytes: Vec<u8>,
+        subject_txid: &str,
+        allow_network_upgrade: bool,
+    ) -> Result<(handcash_bitcoin::VerifiedBeef, Option<u64>), EngineError> {
+        let (account_id, generation) = {
+            let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard.as_ref().ok_or(EngineError::NoActiveAccount)?;
+            (active.account_id.clone(), active.generation)
+        };
+        let ctx = self.fenced_context(&account_id, generation)?;
+        let norm = subject_txid.trim().to_ascii_lowercase();
+        if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(EngineError::InvalidParam(format!("invalid subject txid: {subject_txid}")));
+        }
+        let mut beef = Beef::from_bytes(&beef_bytes)
+            .map_err(|e| EngineError::InvalidParam(format!("invalid BEEF: {e}")))?;
+        beef.link_matching_bumps();
+
+        if !beef.has_matching_bump(&norm) {
+            crate::spend_pipeline::upgrade_beef_from_local_store(
+                &ctx.store,
+                &mut beef,
+                std::slice::from_ref(&norm),
+            );
+            if allow_network_upgrade && !beef.has_matching_bump(&norm) {
+                let (fetched, _missing) = ctx.fetcher.fetch_batch(std::slice::from_ref(&norm), false).await;
+                if let Some(src) = fetched.get(&norm) {
+                    if src.kind == TxSourceKind::Beef {
+                        if let Ok(mut mined) = Beef::from_bytes(&src.bytes) {
+                            mined.link_matching_bumps();
+                            if mined.has_matching_bump(&norm) {
+                                beef.merge_beef(mined);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut header_map = HashMap::new();
+        for bump in &beef.bumps {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                header_map.entry(bump.block_height)
+            {
+                if let Some(h) = load_or_fetch_verified_header(&ctx, bump.block_height).await {
+                    entry.insert(h);
+                }
+            }
+        }
+
+        let network = ctx.headers.network();
+        let verified = crate::spend_pipeline::verify_beef_spv_in_store(
+            &ctx.store,
+            &beef,
+            Some(&norm),
+            network,
+            header_map.clone(),
+        )
+        .map_err(|e| EngineError::InvalidParam(e.to_string()))?;
+
+        let block_time = verified.mined_block_height.and_then(|height| {
+            header_map
+                .get(&height)
+                .map(|h| h.time as u64)
+                .or_else(|| ctx.store.get_header(height).ok().flatten().map(|h| h.time as u64))
+                .or_else(|| {
+                    handcash_bitcoin::header::checkpoints_for_network(network)
+                        .into_iter()
+                        .find(|cp| cp.height == height)
+                        .map(|cp| cp.time as u64)
+                })
+        });
+        Ok((verified, block_time))
     }
 
     /// Read exact UTXO rows by indexed outpoint (`txid.vout`) for the active account.
@@ -1598,9 +1855,8 @@ impl WalletEngine {
     ) -> Result<Option<u64>, EngineError> {
         let ctx = self.fenced_context(account_id, generation)?;
         if let Some(tip) = ctx.headers.fetch_tip_header().await {
-            let height = tip.height;
-            ctx.store.put_verified_header(&header_to_row(&tip), now_ms())?;
-            return Ok(Some(height));
+            let _ = crate::background::sync_tip_header_with_reorg_check(&ctx, &tip, now_ms()).await;
+            return Ok(ctx.store.latest_header_height()?);
         }
         Ok(ctx.store.latest_header_height()?)
     }
@@ -2153,6 +2409,7 @@ mod tests {
         let raw_b64 = BASE64.encode(tx.to_bytes().unwrap());
         let txid = tx.txid_hex().unwrap();
         let brc38 = json!({
+            "brc": 38,
             "schema": "bsv-wallet-toolbox-storage-v1",
             "tables": {
                 "outputBaskets": [{ "basketId": 1, "name": "default" }],
@@ -2200,6 +2457,7 @@ mod tests {
         let a1 = engine.activate_account("test:acct-reap").unwrap();
         let txid = "ab".repeat(32);
         let brc38 = json!({
+            "brc": 38,
             "schema": "bsv-wallet-toolbox-storage-v1",
             "tables": {
                 "outputBaskets": [{ "basketId": 1, "name": "default" }],
@@ -2311,6 +2569,89 @@ mod tests {
             .block_on(engine.read_tx_lifecycle_map("test:acct-rebroad", a1.generation, vec![child_txid.clone()]))
             .unwrap();
         assert_eq!(meta.get(&child_txid).unwrap().status, "proven_rejected");
+
+        engine.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_incoming_beef_rejects_non_atomic_spoofed_bump_and_accepts_genesis_anchored_atomic() {
+        use handcash_bitcoin::bump::{Bump, BumpLeaf};
+        use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
+        let dir = std::env::temp_dir().join(format!("hc-engine-spv-gate-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = WalletEngine::open(&dir, false).unwrap();
+        let a1 = engine.activate_account("acct-spv").unwrap();
+
+        let genesis_hex = concat!(
+            "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d",
+            "04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73",
+            "ffffffff0100f2052a0100000043",
+            "4104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000"
+        );
+        let genesis_raw = handcash_primitives::encoding::decode_hex(genesis_hex).unwrap();
+        let genesis_tx = Transaction::from_bytes(&genesis_raw).unwrap();
+        let genesis_txid = genesis_tx.txid_hex().unwrap();
+        let genesis_bump = Bump {
+            block_height: 0,
+            path: vec![vec![BumpLeaf {
+                offset: 0,
+                hash: Some(genesis_tx.txid_internal_bytes().unwrap()),
+                txid: true,
+                duplicate: false,
+            }]],
+        };
+        let child_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: genesis_txid.clone(),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 10_000,
+                locking_script: vec![0x51],
+            }],
+            lock_time: 0,
+        };
+        let child_txid = child_tx.txid_hex().unwrap();
+        let mut beef = Beef::default();
+        beef.merge_raw_tx(&genesis_raw).unwrap();
+        beef.bumps.push(genesis_bump);
+        beef.merge_raw_tx(&child_tx.to_bytes().unwrap()).unwrap();
+        beef.link_matching_bumps();
+
+        // 1. Non-atomic multi-tx BEEF MUST be rejected (never picks HashMap iteration order).
+        let plain_bytes = beef.to_bytes().unwrap();
+        assert!(engine
+            .validate_incoming_beef("acct-spv", a1.generation, &plain_bytes)
+            .is_err());
+
+        // 2. Valid AtomicBEEF anchored to genesis passes validate_incoming_beef.
+        let atomic_bytes = beef.to_atomic_bytes(&child_txid).unwrap();
+        let ok_txid = engine
+            .validate_incoming_beef("acct-spv", a1.generation, &atomic_bytes)
+            .unwrap();
+        assert_eq!(ok_txid, child_txid);
+
+        // 3. AtomicBEEF with spoofed BUMP (child claiming height 0) MUST be rejected.
+        let mut spoofed = Beef::default();
+        spoofed.merge_raw_tx(&child_tx.to_bytes().unwrap()).unwrap();
+        spoofed.bumps.push(Bump {
+            block_height: 0,
+            path: vec![vec![BumpLeaf {
+                offset: 0,
+                hash: Some(child_tx.txid_internal_bytes().unwrap()),
+                txid: true,
+                duplicate: false,
+            }]],
+        });
+        spoofed.link_matching_bumps();
+        let spoofed_atomic = spoofed.to_atomic_bytes(&child_txid).unwrap();
+        assert!(engine
+            .validate_incoming_beef("acct-spv", a1.generation, &spoofed_atomic)
+            .is_err());
 
         engine.lock();
         let _ = std::fs::remove_dir_all(&dir);

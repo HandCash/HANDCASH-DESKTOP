@@ -4,7 +4,7 @@
 //! 1:1 Rust port of `src/wallet/solana/*`:
 //! - Pure-Rust RFC 8032 Ed25519 + `is_on_ed25519_curve` (zero Open BSV dependency)
 //! - Canonical Base58 encoding and Solana address validation
-//! - Per-account Ed25519 key derivation from `rootKeyHex` via BRC-42 `[2, "solana"]` / `"1"`
+//! - Per-account Ed25519 key derivation from the active account root via SLIP-0010 `m/44'/501'/0'/0'` (zero BRC-2), with read-only legacy recovery detection
 //! - Solana Program Derived Address (PDA) & Associated Token Account (ATA) derivation
 //! - Legacy transaction compilation & signing (SOL transfer, SPL TransferChecked, ATA CreateIdempotent)
 //! - Offline SPL token metadata registry & decimal formatting
@@ -16,7 +16,7 @@ use handcash_primitives::standard_hd::derive_solana_ed25519_seed_from_account_ro
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256, Sha512};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 /// RFC 2104 HMAC-SHA512 using `sha2::Sha512` (no extra crate dependency).
@@ -57,6 +57,16 @@ pub const SYSTEM_PROGRAM_ID: &str = "11111111111111111111111111111111";
 pub const TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 pub const TOKEN_2022_PROGRAM_ID: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 pub const ASSOCIATED_TOKEN_PROGRAM_ID: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+pub const COMPUTE_BUDGET_PROGRAM_ID: &str = "ComputeBudget111111111111111111111111111111";
+pub const MEMO_PROGRAM_ID: &str = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+pub const MEMO_V1_PROGRAM_ID: &str = "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo";
+
+/// Official Solana off-chain message signing domain prefix (`HC-S25-02`).
+/// The leading `0xff` byte can never collide with a valid Solana legacy (< 0x80)
+/// or versioned v0 (`0x80`) transaction message header.
+pub const SOLANA_OFFCHAIN_SIGNING_DOMAIN: &[u8] = b"\xffsolana offchain";
+pub const SOLANA_OFFCHAIN_HEADER_VERSION: u8 = 0;
+pub const SOLANA_OFFCHAIN_MAX_MESSAGE_LEN: usize = 65_535;
 
 pub const DEFAULT_SOLANA_RPC_URL: &str = "https://api.mainnet-beta.solana.com";
 pub const SOLANA_RPC_URL_STORAGE_KEY: &str = "handcash.solana.rpcUrl.v1";
@@ -1094,6 +1104,920 @@ pub fn build_spl_transfer_tx(
 }
 
 // ---------------------------------------------------------------------------
+// Off-chain message domain separation (`HC-S25-02`)
+// ---------------------------------------------------------------------------
+
+/// Encode a Solana off-chain message with the explicit `\xffsolana offchain`
+/// domain-separation header so arbitrary serialized transaction bytes can never
+/// be signed as a valid Solana transaction signature (`HC-S25-02`).
+pub fn encode_solana_offchain_message(message: &[u8]) -> Result<Vec<u8>, String> {
+    if message.is_empty() {
+        return Err("Solana off-chain message must not be empty.".into());
+    }
+    if message.len() > SOLANA_OFFCHAIN_MAX_MESSAGE_LEN {
+        return Err(format!(
+            "Solana off-chain message exceeds maximum length of {SOLANA_OFFCHAIN_MAX_MESSAGE_LEN} bytes."
+        ));
+    }
+    let format_byte: u8 = if message.len() <= 1232
+        && message.iter().all(|&b| (0x20..=0x7e).contains(&b))
+    {
+        0 // Restricted ASCII
+    } else if std::str::from_utf8(message).is_ok() {
+        if message.len() <= 1232 { 1 } else { 2 } // UTF-8
+    } else {
+        3 // Domain-separated opaque payload
+    };
+    let mut out = Vec::with_capacity(SOLANA_OFFCHAIN_SIGNING_DOMAIN.len() + 4 + message.len());
+    out.extend_from_slice(SOLANA_OFFCHAIN_SIGNING_DOMAIN);
+    out.push(SOLANA_OFFCHAIN_HEADER_VERSION);
+    out.push(format_byte);
+    out.extend_from_slice(&(message.len() as u16).to_le_bytes());
+    out.extend_from_slice(message);
+    Ok(out)
+}
+
+/// Sign an off-chain Solana message with explicit domain separation (`HC-S25-02`).
+/// Returns `(signed_message_bytes, signature)` where `signed_message_bytes` is the
+/// domain-separated envelope that was actually signed.
+pub fn sign_solana_offchain_message(
+    message: &[u8],
+    kp: &SolanaKeypair,
+) -> Result<(Vec<u8>, [u8; 64]), String> {
+    let signed_message = encode_solana_offchain_message(message)?;
+    let signature = ed25519_sign(&signed_message, &kp.seed);
+    Ok((signed_message, signature))
+}
+
+/// Verify a domain-separated Solana off-chain message signature.
+pub fn verify_solana_offchain_message(
+    signed_message: &[u8],
+    signature: &[u8; 64],
+    public_key: &[u8; 32],
+) -> bool {
+    signed_message.starts_with(SOLANA_OFFCHAIN_SIGNING_DOMAIN)
+        && ed25519_verify(signature, signed_message, public_key)
+}
+
+// ---------------------------------------------------------------------------
+// Solana wire transaction decoder & blind-sign guard (`HC-S25-01`)
+// ---------------------------------------------------------------------------
+
+pub fn read_compact_u16(bytes: &[u8], offset: &mut usize) -> Result<usize, String> {
+    let mut val: usize = 0;
+    let mut shift: u32 = 0;
+    for i in 0..3 {
+        let b = *bytes
+            .get(*offset)
+            .ok_or_else(|| "Truncated Solana compact-u16.".to_string())?;
+        *offset += 1;
+        val |= ((b & 0x7f) as usize) << shift;
+        if (b & 0x80) == 0 {
+            if i > 0 && b == 0 {
+                return Err("Non-canonical Solana compact-u16.".into());
+            }
+            if val > u16::MAX as usize {
+                return Err("Solana compact-u16 overflow.".into());
+            }
+            return Ok(val);
+        }
+        shift += 7;
+    }
+    Err("Invalid Solana compact-u16.".into())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum DecodedSolanaInstruction {
+    SystemTransfer {
+        from: String,
+        to: String,
+        lamports: u64,
+    },
+    SystemCreateAccount {
+        from: String,
+        new_account: String,
+        lamports: u64,
+        space: u64,
+        owner: String,
+    },
+    SystemAssign {
+        account: String,
+        owner: String,
+    },
+    SystemTransferWithSeed {
+        from: String,
+        to: String,
+        lamports: u64,
+    },
+    SplTransfer {
+        program_id: String,
+        source: String,
+        destination: String,
+        authority: String,
+        amount: u64,
+        mint: Option<String>,
+        decimals: Option<u8>,
+        symbol: Option<String>,
+    },
+    SplApprove {
+        program_id: String,
+        source: String,
+        delegate: String,
+        owner: String,
+        amount: u64,
+        mint: Option<String>,
+        decimals: Option<u8>,
+        symbol: Option<String>,
+    },
+    SplRevoke {
+        program_id: String,
+        source: String,
+        owner: String,
+    },
+    SplSetAuthority {
+        program_id: String,
+        account: String,
+        current_authority: String,
+        authority_type: u8,
+    },
+    SplCloseAccount {
+        program_id: String,
+        account: String,
+        destination: String,
+        owner: String,
+    },
+    SplBurn {
+        program_id: String,
+        account: String,
+        mint: String,
+        authority: String,
+        amount: u64,
+        decimals: Option<u8>,
+    },
+    CreateAssociatedTokenAccount {
+        payer: String,
+        ata: String,
+        owner: String,
+        mint: String,
+        token_program: String,
+        idempotent: bool,
+    },
+    ComputeBudget {
+        action: String,
+        value: u64,
+    },
+    Memo {
+        text: String,
+    },
+    Unknown {
+        program_id: String,
+        account_count: usize,
+        data_len: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SolanaSplDelta {
+    pub program_id: String,
+    pub mint: Option<String>,
+    pub symbol: Option<String>,
+    pub decimals: Option<u8>,
+    pub source: String,
+    pub destination: String,
+    pub amount: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedSolanaTransaction {
+    pub is_versioned_v0: bool,
+    pub signature_count: usize,
+    pub sigs_start: usize,
+    pub message_offset: usize,
+    pub num_required_signatures: usize,
+    pub fee_payer: String,
+    pub required_signers: Vec<String>,
+    pub account_keys: Vec<String>,
+    pub recent_blockhash: String,
+    pub instructions: Vec<DecodedSolanaInstruction>,
+    pub recipients: Vec<String>,
+    pub sol_deltas: BTreeMap<String, i128>,
+    pub spl_deltas: Vec<SolanaSplDelta>,
+    pub estimated_fee_lamports: u64,
+    pub address_table_lookup_count: usize,
+    pub has_undecodable_instructions: bool,
+    pub high_risk_warnings: Vec<String>,
+}
+
+fn short_sol_addr(addr: &str) -> String {
+    if addr.len() <= 12 {
+        addr.to_string()
+    } else {
+        format!("{}…{}", &addr[..6], &addr[addr.len() - 4..])
+    }
+}
+
+fn push_unique_recipient(recipients: &mut Vec<String>, addr: &str) {
+    if !recipients.iter().any(|r| r == addr) {
+        recipients.push(addr.to_string());
+    }
+}
+
+impl DecodedSolanaTransaction {
+    /// Net SOL lamport delta for `wallet_address` across decoded instructions, including
+    /// estimated base transaction fee when `wallet_address` is the fee payer.
+    pub fn wallet_sol_delta(&self, wallet_address: &str) -> i128 {
+        let mut delta = *self.sol_deltas.get(wallet_address).unwrap_or(&0);
+        if self.fee_payer == wallet_address {
+            delta -= self.estimated_fee_lamports as i128;
+        }
+        delta
+    }
+
+    /// Fail closed on any transaction whose recipients, programs, or balance deltas
+    /// cannot be fully decoded offline (`HC-S25-01`).
+    pub fn refuse_if_blind_sign(&self) -> Result<(), String> {
+        if self.address_table_lookup_count > 0 {
+            return Err(
+                "BLIND_SIGN_REFUSED: Versioned Solana transaction uses unresolved Address Lookup Tables; refusing blind signature."
+                    .into(),
+            );
+        }
+        if self.has_undecodable_instructions {
+            return Err(
+                "BLIND_SIGN_REFUSED: Solana transaction contains undecodable or unknown program instructions; refusing blind signature."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Human-readable consent summary derived solely from decoded transaction bytes.
+    pub fn consent_summary(&self, wallet_address: &str) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let payer_label = if self.fee_payer == wallet_address {
+            format!("this wallet ({})", short_sol_addr(&self.fee_payer))
+        } else {
+            short_sol_addr(&self.fee_payer)
+        };
+        parts.push(format!(
+            "Fee payer: {payer_label} (est. fee {} SOL)",
+            format_lamports(self.estimated_fee_lamports)
+        ));
+
+        let net_sol = self.wallet_sol_delta(wallet_address);
+        if net_sol < 0 {
+            parts.push(format!("Wallet SOL delta: -{} SOL", format_lamports((-net_sol) as u64)));
+        } else if net_sol > 0 {
+            parts.push(format!("Wallet SOL delta: +{} SOL", format_lamports(net_sol as u64)));
+        }
+
+        for ix in &self.instructions {
+            match ix {
+                DecodedSolanaInstruction::SystemTransfer { to, lamports, .. }
+                | DecodedSolanaInstruction::SystemTransferWithSeed { to, lamports, .. } => {
+                    parts.push(format!(
+                        "Send {} SOL -> {}",
+                        format_lamports(*lamports),
+                        to
+                    ));
+                }
+                DecodedSolanaInstruction::SystemCreateAccount { new_account, lamports, .. } => {
+                    parts.push(format!(
+                        "Create account {} ({} SOL)",
+                        new_account,
+                        format_lamports(*lamports)
+                    ));
+                }
+                DecodedSolanaInstruction::SystemAssign { account, owner } => {
+                    parts.push(format!("Assign account {} to program {}", short_sol_addr(account), short_sol_addr(owner)));
+                }
+                DecodedSolanaInstruction::SplTransfer { destination, amount, mint, decimals, symbol, .. } => {
+                    let amt_str = match decimals {
+                        Some(d) => format_units(*amount as u128, *d as u32),
+                        None => format!("{amount} raw units"),
+                    };
+                    let tok = symbol
+                        .clone()
+                        .or_else(|| mint.as_deref().map(short_mint_label))
+                        .unwrap_or_else(|| "SPL".to_string());
+                    parts.push(format!("Send {amt_str} {tok} -> {destination}"));
+                }
+                DecodedSolanaInstruction::SplApprove { delegate, amount, decimals, symbol, .. } => {
+                    let amt_str = match decimals {
+                        Some(d) => format_units(*amount as u128, *d as u32),
+                        None => format!("{amount} raw units"),
+                    };
+                    let tok = symbol.as_deref().unwrap_or("SPL");
+                    parts.push(format!("Approve delegate {delegate} for {amt_str} {tok}"));
+                }
+                DecodedSolanaInstruction::SplRevoke { source, .. } => {
+                    parts.push(format!("Revoke token delegate on {}", short_sol_addr(source)));
+                }
+                DecodedSolanaInstruction::SplSetAuthority { account, authority_type, .. } => {
+                    parts.push(format!("Change SPL authority (type {authority_type}) on {}", short_sol_addr(account)));
+                }
+                DecodedSolanaInstruction::SplCloseAccount { account, destination, .. } => {
+                    parts.push(format!("Close token account {} -> {}", short_sol_addr(account), destination));
+                }
+                DecodedSolanaInstruction::SplBurn { amount, decimals, mint, .. } => {
+                    let amt_str = match decimals {
+                        Some(d) => format_units(*amount as u128, *d as u32),
+                        None => format!("{amount} raw units"),
+                    };
+                    parts.push(format!("Burn {amt_str} of {}", short_mint_label(mint)));
+                }
+                DecodedSolanaInstruction::CreateAssociatedTokenAccount { owner, mint, .. } => {
+                    let tok = KNOWN_SPL_TOKENS
+                        .iter()
+                        .find(|t| t.mint == mint)
+                        .map(|t| t.symbol.to_string())
+                        .unwrap_or_else(|| short_mint_label(mint));
+                    parts.push(format!("Create {tok} token account for {owner}"));
+                }
+                DecodedSolanaInstruction::ComputeBudget { action, value } => {
+                    parts.push(format!("ComputeBudget {action}={value}"));
+                }
+                DecodedSolanaInstruction::Memo { text } => {
+                    let preview: String = text.chars().take(64).collect();
+                    parts.push(format!("Memo: {preview}"));
+                }
+                DecodedSolanaInstruction::Unknown { program_id, .. } => {
+                    parts.push(format!("Unknown program {program_id}"));
+                }
+            }
+        }
+
+        for warn in &self.high_risk_warnings {
+            parts.push(format!("WARNING: {warn}"));
+        }
+
+        parts.join(" · ")
+    }
+
+    pub fn to_consent_json(&self, wallet_address: &str) -> Value {
+        json!({
+            "version": if self.is_versioned_v0 { "v0" } else { "legacy" },
+            "feePayer": self.fee_payer,
+            "requiredSigners": self.required_signers,
+            "recentBlockhash": self.recent_blockhash,
+            "recipients": self.recipients,
+            "estimatedFeeLamports": self.estimated_fee_lamports,
+            "walletSolDeltaLamports": self.wallet_sol_delta(wallet_address).to_string(),
+            "solDeltas": self.sol_deltas.iter().map(|(k, v)| (k.clone(), v.to_string())).collect::<BTreeMap<_, _>>(),
+            "splDeltas": self.spl_deltas,
+            "instructions": self.instructions,
+            "warnings": self.high_risk_warnings,
+        })
+    }
+}
+
+/// Strictly decode a serialized Solana legacy or versioned v0 transaction into
+/// validated instructions, recipients, fee payer, and SOL/SPL balance deltas (`HC-S25-01`).
+pub fn decode_solana_transaction(tx_bytes: &[u8]) -> Result<DecodedSolanaTransaction, String> {
+    if tx_bytes.len() < 68 {
+        return Err("Solana transaction is too short.".into());
+    }
+    let mut off = 0usize;
+    let sig_count = read_compact_u16(tx_bytes, &mut off)?;
+    if sig_count == 0 || sig_count > 64 {
+        return Err("Invalid Solana signature count.".into());
+    }
+    let sigs_start = off;
+    let message_offset = sigs_start
+        .checked_add(sig_count * 64)
+        .ok_or_else(|| "Solana signature section overflow.".to_string())?;
+    if message_offset >= tx_bytes.len() {
+        return Err("Truncated Solana transaction signatures.".into());
+    }
+    let message = &tx_bytes[message_offset..];
+    let mut msg_off = 0usize;
+    let first = *message
+        .first()
+        .ok_or_else(|| "Empty Solana transaction message.".to_string())?;
+    let is_versioned_v0 = if (first & 0x80) != 0 {
+        if first == 0xff {
+            return Err("BLIND_SIGN_REFUSED: Off-chain message payload is not a valid Solana transaction.".into());
+        }
+        let version = first & 0x7f;
+        if version != 0 {
+            return Err(format!("Unsupported Solana transaction version v{version}."));
+        }
+        msg_off += 1;
+        true
+    } else {
+        false
+    };
+    if message.len() < msg_off + 3 {
+        return Err("Truncated Solana message header.".into());
+    }
+    let num_required_signatures = message[msg_off] as usize;
+    let num_readonly_signed = message[msg_off + 1] as usize;
+    let num_readonly_unsigned = message[msg_off + 2] as usize;
+    msg_off += 3;
+    if num_required_signatures == 0 || num_required_signatures != sig_count {
+        return Err("Mismatched Solana signature header.".into());
+    }
+    if num_readonly_signed >= num_required_signatures {
+        return Err("Invalid Solana message header: fee payer cannot be readonly.".into());
+    }
+    let key_count = read_compact_u16(message, &mut msg_off)?;
+    if key_count < num_required_signatures {
+        return Err("Solana message has fewer account keys than required signers.".into());
+    }
+    if key_count > 256 {
+        return Err("Solana message exceeds maximum static account keys.".into());
+    }
+    if num_readonly_unsigned > key_count - num_required_signatures {
+        return Err("Invalid Solana message header: readonly unsigned accounts exceed unsigned keys.".into());
+    }
+    let keys_end = msg_off
+        .checked_add(key_count * 32)
+        .ok_or_else(|| "Solana account keys overflow.".to_string())?;
+    if keys_end > message.len() {
+        return Err("Truncated Solana account keys.".into());
+    }
+    let mut account_keys = Vec::with_capacity(key_count);
+    for i in 0..key_count {
+        let start = msg_off + i * 32;
+        account_keys.push(encode_base58(&message[start..start + 32]));
+    }
+    msg_off = keys_end;
+
+    // Recent blockhash (32 bytes)
+    let bh_end = msg_off
+        .checked_add(32)
+        .ok_or_else(|| "Solana blockhash offset overflow.".to_string())?;
+    if bh_end > message.len() {
+        return Err("Truncated Solana recent blockhash.".into());
+    }
+    let recent_blockhash = encode_base58(&message[msg_off..bh_end]);
+    msg_off = bh_end;
+
+    // Compiled instructions
+    let ix_count = read_compact_u16(message, &mut msg_off)?;
+    if ix_count > 64 {
+        return Err("Solana transaction exceeds maximum instruction count.".into());
+    }
+    let mut raw_instructions: Vec<(usize, Vec<usize>, Vec<u8>)> = Vec::with_capacity(ix_count);
+    for _ in 0..ix_count {
+        let program_idx = *message
+            .get(msg_off)
+            .ok_or_else(|| "Truncated Solana instruction program_id_index.".to_string())?
+            as usize;
+        msg_off += 1;
+        let acct_len = read_compact_u16(message, &mut msg_off)?;
+        let acct_end = msg_off
+            .checked_add(acct_len)
+            .ok_or_else(|| "Solana instruction accounts overflow.".to_string())?;
+        if acct_end > message.len() {
+            return Err("Truncated Solana instruction account indices.".into());
+        }
+        let accts: Vec<usize> = message[msg_off..acct_end]
+            .iter()
+            .map(|&b| b as usize)
+            .collect();
+        msg_off = acct_end;
+        let data_len = read_compact_u16(message, &mut msg_off)?;
+        let data_end = msg_off
+            .checked_add(data_len)
+            .ok_or_else(|| "Solana instruction data overflow.".to_string())?;
+        if data_end > message.len() {
+            return Err("Truncated Solana instruction data.".into());
+        }
+        let data = message[msg_off..data_end].to_vec();
+        msg_off = data_end;
+        raw_instructions.push((program_idx, accts, data));
+    }
+
+    // Versioned v0 Address Table Lookups
+    let mut address_table_lookup_count = 0usize;
+    let mut alt_extra_keys = 0usize;
+    if is_versioned_v0 {
+        address_table_lookup_count = read_compact_u16(message, &mut msg_off)?;
+        for _ in 0..address_table_lookup_count {
+            let table_end = msg_off
+                .checked_add(32)
+                .ok_or_else(|| "Solana ALT pubkey overflow.".to_string())?;
+            if table_end > message.len() {
+                return Err("Truncated Solana address table lookup pubkey.".into());
+            }
+            msg_off = table_end;
+            let w_len = read_compact_u16(message, &mut msg_off)?;
+            let w_end = msg_off
+                .checked_add(w_len)
+                .ok_or_else(|| "Solana ALT writable indices overflow.".to_string())?;
+            if w_end > message.len() {
+                return Err("Truncated Solana ALT writable indices.".into());
+            }
+            msg_off = w_end;
+            let r_len = read_compact_u16(message, &mut msg_off)?;
+            let r_end = msg_off
+                .checked_add(r_len)
+                .ok_or_else(|| "Solana ALT readonly indices overflow.".to_string())?;
+            if r_end > message.len() {
+                return Err("Truncated Solana ALT readonly indices.".into());
+            }
+            msg_off = r_end;
+            alt_extra_keys = alt_extra_keys.saturating_add(w_len).saturating_add(r_len);
+        }
+    }
+
+    if msg_off != message.len() {
+        return Err("Malformed Solana transaction: unexpected trailing bytes.".into());
+    }
+
+    let total_keys = key_count.saturating_add(alt_extra_keys);
+    let resolve_key = |idx: usize| -> Result<String, String> {
+        if idx < key_count {
+            Ok(account_keys[idx].clone())
+        } else if idx < total_keys {
+            Ok(format!("alt#{idx}"))
+        } else {
+            Err(format!("Malformed Solana instruction: account index {idx} out of bounds."))
+        }
+    };
+
+    let mut instructions = Vec::with_capacity(raw_instructions.len());
+    let mut recipients = Vec::new();
+    let mut sol_deltas: BTreeMap<String, i128> = BTreeMap::new();
+    let mut spl_deltas = Vec::new();
+    let mut has_undecodable_instructions = false;
+    let mut high_risk_warnings = Vec::new();
+
+    for (program_idx, accts, data) in raw_instructions {
+        if program_idx >= key_count {
+            return Err(format!("Malformed Solana instruction: program_id index {program_idx} out of bounds."));
+        }
+        let program_id = account_keys[program_idx].as_str();
+        let mut resolved = Vec::with_capacity(accts.len());
+        for idx in accts {
+            resolved.push(resolve_key(idx)?);
+        }
+
+        match program_id {
+            SYSTEM_PROGRAM_ID => {
+                if data.len() < 4 {
+                    return Err("Malformed System Program instruction: truncated discriminant.".into());
+                }
+                let disc = u32::from_le_bytes(data[0..4].try_into().unwrap());
+                match disc {
+                    0 => {
+                        if data.len() != 52 || resolved.len() < 2 {
+                            return Err("Malformed System::CreateAccount instruction.".into());
+                        }
+                        let lamports = u64::from_le_bytes(data[4..12].try_into().unwrap());
+                        let space = u64::from_le_bytes(data[12..20].try_into().unwrap());
+                        let owner = encode_base58(&data[20..52]);
+                        let from = resolved[0].clone();
+                        let new_account = resolved[1].clone();
+                        *sol_deltas.entry(from.clone()).or_insert(0) -= lamports as i128;
+                        *sol_deltas.entry(new_account.clone()).or_insert(0) += lamports as i128;
+                        push_unique_recipient(&mut recipients, &new_account);
+                        instructions.push(DecodedSolanaInstruction::SystemCreateAccount {
+                            from,
+                            new_account,
+                            lamports,
+                            space,
+                            owner,
+                        });
+                    }
+                    1 => {
+                        if data.len() != 36 || resolved.is_empty() {
+                            return Err("Malformed System::Assign instruction.".into());
+                        }
+                        let owner = encode_base58(&data[4..36]);
+                        let account = resolved[0].clone();
+                        high_risk_warnings.push(format!("Reassigns owner of {} to {}", short_sol_addr(&account), short_sol_addr(&owner)));
+                        instructions.push(DecodedSolanaInstruction::SystemAssign { account, owner });
+                    }
+                    2 => {
+                        if data.len() != 12 || resolved.len() < 2 {
+                            return Err("Malformed System::Transfer instruction.".into());
+                        }
+                        let lamports = u64::from_le_bytes(data[4..12].try_into().unwrap());
+                        let from = resolved[0].clone();
+                        let to = resolved[1].clone();
+                        *sol_deltas.entry(from.clone()).or_insert(0) -= lamports as i128;
+                        *sol_deltas.entry(to.clone()).or_insert(0) += lamports as i128;
+                        push_unique_recipient(&mut recipients, &to);
+                        instructions.push(DecodedSolanaInstruction::SystemTransfer { from, to, lamports });
+                    }
+                    11 => {
+                        if data.len() < 52 || resolved.len() < 3 {
+                            return Err("Malformed System::TransferWithSeed instruction.".into());
+                        }
+                        let lamports = u64::from_le_bytes(data[4..12].try_into().unwrap());
+                        let seed_len = u64::from_le_bytes(data[12..20].try_into().unwrap()) as usize;
+                        if data.len() != 52usize.saturating_add(seed_len) {
+                            return Err("Malformed System::TransferWithSeed seed length.".into());
+                        }
+                        let from = resolved[0].clone();
+                        let to = resolved[2].clone();
+                        *sol_deltas.entry(from.clone()).or_insert(0) -= lamports as i128;
+                        *sol_deltas.entry(to.clone()).or_insert(0) += lamports as i128;
+                        push_unique_recipient(&mut recipients, &to);
+                        instructions.push(DecodedSolanaInstruction::SystemTransferWithSeed { from, to, lamports });
+                    }
+                    _ => {
+                        has_undecodable_instructions = true;
+                        instructions.push(DecodedSolanaInstruction::Unknown {
+                            program_id: program_id.to_string(),
+                            account_count: resolved.len(),
+                            data_len: data.len(),
+                        });
+                    }
+                }
+            }
+            TOKEN_PROGRAM_ID | TOKEN_2022_PROGRAM_ID => {
+                let Some(&tag) = data.first() else {
+                    return Err("Malformed SPL Token instruction: empty data.".into());
+                };
+                match tag {
+                    3 => {
+                        if data.len() != 9 || resolved.len() < 3 {
+                            return Err("Malformed SPL Token::Transfer instruction.".into());
+                        }
+                        let amount = u64::from_le_bytes(data[1..9].try_into().unwrap());
+                        let source = resolved[0].clone();
+                        let destination = resolved[1].clone();
+                        let authority = resolved[2].clone();
+                        push_unique_recipient(&mut recipients, &destination);
+                        spl_deltas.push(SolanaSplDelta {
+                            program_id: program_id.to_string(),
+                            mint: None,
+                            symbol: None,
+                            decimals: None,
+                            source: source.clone(),
+                            destination: destination.clone(),
+                            amount,
+                        });
+                        instructions.push(DecodedSolanaInstruction::SplTransfer {
+                            program_id: program_id.to_string(),
+                            source,
+                            destination,
+                            authority,
+                            amount,
+                            mint: None,
+                            decimals: None,
+                            symbol: None,
+                        });
+                    }
+                    4 => {
+                        if data.len() != 9 || resolved.len() < 3 {
+                            return Err("Malformed SPL Token::Approve instruction.".into());
+                        }
+                        let amount = u64::from_le_bytes(data[1..9].try_into().unwrap());
+                        let source = resolved[0].clone();
+                        let delegate = resolved[1].clone();
+                        let owner = resolved[2].clone();
+                        push_unique_recipient(&mut recipients, &delegate);
+                        high_risk_warnings.push(format!("Grants SPL delegate spending authority to {}", short_sol_addr(&delegate)));
+                        instructions.push(DecodedSolanaInstruction::SplApprove {
+                            program_id: program_id.to_string(),
+                            source,
+                            delegate,
+                            owner,
+                            amount,
+                            mint: None,
+                            decimals: None,
+                            symbol: None,
+                        });
+                    }
+                    5 => {
+                        if data.len() != 1 || resolved.len() < 2 {
+                            return Err("Malformed SPL Token::Revoke instruction.".into());
+                        }
+                        instructions.push(DecodedSolanaInstruction::SplRevoke {
+                            program_id: program_id.to_string(),
+                            source: resolved[0].clone(),
+                            owner: resolved[1].clone(),
+                        });
+                    }
+                    6 => {
+                        if data.len() < 3 || resolved.len() < 2 {
+                            return Err("Malformed SPL Token::SetAuthority instruction.".into());
+                        }
+                        let authority_type = data[1];
+                        let account = resolved[0].clone();
+                        let current_authority = resolved[1].clone();
+                        high_risk_warnings.push(format!("Changes SPL token authority (type {authority_type}) on {}", short_sol_addr(&account)));
+                        instructions.push(DecodedSolanaInstruction::SplSetAuthority {
+                            program_id: program_id.to_string(),
+                            account,
+                            current_authority,
+                            authority_type,
+                        });
+                    }
+                    8 => {
+                        if data.len() != 9 || resolved.len() < 3 {
+                            return Err("Malformed SPL Token::Burn instruction.".into());
+                        }
+                        let amount = u64::from_le_bytes(data[1..9].try_into().unwrap());
+                        instructions.push(DecodedSolanaInstruction::SplBurn {
+                            program_id: program_id.to_string(),
+                            account: resolved[0].clone(),
+                            mint: resolved[1].clone(),
+                            authority: resolved[2].clone(),
+                            amount,
+                            decimals: None,
+                        });
+                    }
+                    9 => {
+                        if data.len() != 1 || resolved.len() < 3 {
+                            return Err("Malformed SPL Token::CloseAccount instruction.".into());
+                        }
+                        let account = resolved[0].clone();
+                        let destination = resolved[1].clone();
+                        let owner = resolved[2].clone();
+                        push_unique_recipient(&mut recipients, &destination);
+                        high_risk_warnings.push(format!("Closes SPL token account {} and sends rent to {}", short_sol_addr(&account), short_sol_addr(&destination)));
+                        instructions.push(DecodedSolanaInstruction::SplCloseAccount {
+                            program_id: program_id.to_string(),
+                            account,
+                            destination,
+                            owner,
+                        });
+                    }
+                    12 => {
+                        if data.len() != 10 || resolved.len() < 4 {
+                            return Err("Malformed SPL Token::TransferChecked instruction.".into());
+                        }
+                        let amount = u64::from_le_bytes(data[1..9].try_into().unwrap());
+                        let decimals = data[9];
+                        let source = resolved[0].clone();
+                        let mint = resolved[1].clone();
+                        let destination = resolved[2].clone();
+                        let authority = resolved[3].clone();
+                        let symbol = KNOWN_SPL_TOKENS
+                            .iter()
+                            .find(|t| t.mint == mint)
+                            .map(|t| t.symbol.to_string());
+                        push_unique_recipient(&mut recipients, &destination);
+                        spl_deltas.push(SolanaSplDelta {
+                            program_id: program_id.to_string(),
+                            mint: Some(mint.clone()),
+                            symbol: symbol.clone(),
+                            decimals: Some(decimals),
+                            source: source.clone(),
+                            destination: destination.clone(),
+                            amount,
+                        });
+                        instructions.push(DecodedSolanaInstruction::SplTransfer {
+                            program_id: program_id.to_string(),
+                            source,
+                            destination,
+                            authority,
+                            amount,
+                            mint: Some(mint),
+                            decimals: Some(decimals),
+                            symbol,
+                        });
+                    }
+                    13 => {
+                        if data.len() != 10 || resolved.len() < 4 {
+                            return Err("Malformed SPL Token::ApproveChecked instruction.".into());
+                        }
+                        let amount = u64::from_le_bytes(data[1..9].try_into().unwrap());
+                        let decimals = data[9];
+                        let source = resolved[0].clone();
+                        let mint = resolved[1].clone();
+                        let delegate = resolved[2].clone();
+                        let owner = resolved[3].clone();
+                        let symbol = KNOWN_SPL_TOKENS
+                            .iter()
+                            .find(|t| t.mint == mint)
+                            .map(|t| t.symbol.to_string());
+                        push_unique_recipient(&mut recipients, &delegate);
+                        high_risk_warnings.push(format!("Grants SPL delegate spending authority to {}", short_sol_addr(&delegate)));
+                        instructions.push(DecodedSolanaInstruction::SplApprove {
+                            program_id: program_id.to_string(),
+                            source,
+                            delegate,
+                            owner,
+                            amount,
+                            mint: Some(mint),
+                            decimals: Some(decimals),
+                            symbol,
+                        });
+                    }
+                    15 => {
+                        if data.len() != 10 || resolved.len() < 3 {
+                            return Err("Malformed SPL Token::BurnChecked instruction.".into());
+                        }
+                        let amount = u64::from_le_bytes(data[1..9].try_into().unwrap());
+                        let decimals = data[9];
+                        instructions.push(DecodedSolanaInstruction::SplBurn {
+                            program_id: program_id.to_string(),
+                            account: resolved[0].clone(),
+                            mint: resolved[1].clone(),
+                            authority: resolved[2].clone(),
+                            amount,
+                            decimals: Some(decimals),
+                        });
+                    }
+                    _ => {
+                        has_undecodable_instructions = true;
+                        instructions.push(DecodedSolanaInstruction::Unknown {
+                            program_id: program_id.to_string(),
+                            account_count: resolved.len(),
+                            data_len: data.len(),
+                        });
+                    }
+                }
+            }
+            ASSOCIATED_TOKEN_PROGRAM_ID => {
+                if !(data.is_empty() || data == [0] || data == [1]) || resolved.len() < 6 {
+                    return Err("Malformed Associated Token Account instruction.".into());
+                }
+                instructions.push(DecodedSolanaInstruction::CreateAssociatedTokenAccount {
+                    payer: resolved[0].clone(),
+                    ata: resolved[1].clone(),
+                    owner: resolved[2].clone(),
+                    mint: resolved[3].clone(),
+                    token_program: resolved[5].clone(),
+                    idempotent: data == [1],
+                });
+            }
+            COMPUTE_BUDGET_PROGRAM_ID => {
+                let Some(&tag) = data.first() else {
+                    return Err("Malformed ComputeBudget instruction: empty data.".into());
+                };
+                match tag {
+                    2 => {
+                        if data.len() != 5 {
+                            return Err("Malformed ComputeBudget::SetComputeUnitLimit instruction.".into());
+                        }
+                        let units = u32::from_le_bytes(data[1..5].try_into().unwrap()) as u64;
+                        instructions.push(DecodedSolanaInstruction::ComputeBudget {
+                            action: "setComputeUnitLimit".into(),
+                            value: units,
+                        });
+                    }
+                    3 => {
+                        if data.len() != 9 {
+                            return Err("Malformed ComputeBudget::SetComputeUnitPrice instruction.".into());
+                        }
+                        let micro_lamports = u64::from_le_bytes(data[1..9].try_into().unwrap());
+                        instructions.push(DecodedSolanaInstruction::ComputeBudget {
+                            action: "setComputeUnitPrice".into(),
+                            value: micro_lamports,
+                        });
+                    }
+                    _ => {
+                        has_undecodable_instructions = true;
+                        instructions.push(DecodedSolanaInstruction::Unknown {
+                            program_id: program_id.to_string(),
+                            account_count: resolved.len(),
+                            data_len: data.len(),
+                        });
+                    }
+                }
+            }
+            MEMO_PROGRAM_ID | MEMO_V1_PROGRAM_ID => {
+                let text = std::str::from_utf8(&data)
+                    .map_err(|_| "Malformed Solana Memo instruction: invalid UTF-8.".to_string())?
+                    .to_string();
+                instructions.push(DecodedSolanaInstruction::Memo { text });
+            }
+            _ => {
+                has_undecodable_instructions = true;
+                instructions.push(DecodedSolanaInstruction::Unknown {
+                    program_id: program_id.to_string(),
+                    account_count: resolved.len(),
+                    data_len: data.len(),
+                });
+            }
+        }
+    }
+
+    let fee_payer = account_keys[0].clone();
+    let required_signers = account_keys[..num_required_signatures].to_vec();
+    let estimated_fee_lamports = (sig_count as u64).saturating_mul(SOL_BASE_FEE_LAMPORTS);
+
+    Ok(DecodedSolanaTransaction {
+        is_versioned_v0,
+        signature_count: sig_count,
+        sigs_start,
+        message_offset,
+        num_required_signatures,
+        fee_payer,
+        required_signers,
+        account_keys,
+        recent_blockhash,
+        instructions,
+        recipients,
+        sol_deltas,
+        spl_deltas,
+        estimated_fee_lamports,
+        address_table_lookup_count,
+        has_undecodable_instructions,
+        high_risk_warnings,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Offline SPL token metadata registry & formatting (1:1 with tokens.ts)
 // ---------------------------------------------------------------------------
 
@@ -1211,7 +2135,11 @@ pub fn resolve_spl_token_meta(mint: &str) -> (String, String, Option<f64>, Optio
     (label.clone(), format!("Token {label}"), None, None)
 }
 
+/// Maximum token decimal places supported when formatting untrusted metadata (`HC-S44-03`).
+pub const MAX_TOKEN_DECIMALS: u32 = 18;
+
 pub fn format_units(units: u128, decimals: u32) -> String {
+    let decimals = decimals.min(MAX_TOKEN_DECIMALS);
     if decimals == 0 {
         return units.to_string();
     }
@@ -1231,6 +2159,7 @@ pub fn format_units(units: u128, decimals: u32) -> String {
 }
 
 pub fn format_units_short(units: u128, decimals: u32) -> String {
+    let decimals = decimals.min(MAX_TOKEN_DECIMALS);
     if units == 0 {
         return "0".to_string();
     }
@@ -1329,6 +2258,17 @@ impl SolanaTokenHolding {
     }
 }
 
+/// Read-only notice surfaced when funds are discovered at a legacy pre-fix Solana derivation path (`HC-S25-03`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SolanaLegacyRecoveryNotice {
+    pub kind: String,
+    pub address: String,
+    pub lamports: String,
+    pub token_count: usize,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SolanaStore {
@@ -1337,6 +2277,8 @@ pub struct SolanaStore {
     pub tokens: Vec<SolanaTokenHolding>,
     #[serde(default)]
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_recovery_notices: Vec<SolanaLegacyRecoveryNotice>,
 }
 
 impl SolanaStore {
@@ -1345,6 +2287,7 @@ impl SolanaStore {
             lamports: "0".to_string(),
             tokens: Vec::new(),
             updated_at: 0,
+            legacy_recovery_notices: Vec::new(),
         }
     }
 
@@ -1369,6 +2312,7 @@ impl SolanaStore {
             },
             tokens,
             updated_at: v.updated_at,
+            legacy_recovery_notices: v.legacy_recovery_notices,
         }
     }
 }
@@ -1739,14 +2683,106 @@ fn require_enabled(services: &crate::state::AppServices) -> Result<(), String> {
     Ok(())
 }
 
+/// Derive the active account's SLIP-0010 Solana keypair from the active account root
+/// (matching `solana_bridge.rs` and Mobile — zero BRC-2 on non-BSV coins, `HC-S25-03`).
 fn active_keypair(services: &crate::state::AppServices) -> Result<SolanaKeypair, String> {
     require_enabled(services)?;
-    let root_hex = services
-        .current_root_key_hex()
+    let root = services
+        .active_root_secret()
         .ok_or_else(|| "Wallet is locked.".to_string())?;
-    let root = SecretKeyBytes::from_hex(&root_hex)
-        .map_err(|e| format!("Invalid wallet root key: {e}"))?;
     solana_keypair_from_root(&root)
+}
+
+/// Read-only list of legacy Solana derivation addresses for the active account that
+/// differ from the current account-root SLIP-0010 address (`HC-S25-03`):
+/// - `legacy_vault_master`: previous UI bug derived from vault master (account #0) on sub-accounts
+/// - `legacy_brc42`: pre-SLIP-0010 BRC-42 read-only sweep path
+pub fn legacy_recovery_addresses(
+    services: &crate::state::AppServices,
+) -> Result<Vec<(String, String)>, String> {
+    require_enabled(services)?;
+    let summary = services
+        .current_session_summary()
+        .ok_or_else(|| "Wallet is locked.".to_string())?;
+    let active_root = services
+        .active_root_secret()
+        .ok_or_else(|| "Wallet is locked.".to_string())?;
+    let active_addr = solana_keypair_from_root(&active_root)?.address;
+    let mut out: Vec<(String, String)> = Vec::new();
+
+    if summary.account_index > 0 {
+        if let Some(vault_hex) = services.current_root_key_hex() {
+            if let Ok(vault_root) = SecretKeyBytes::from_hex(&vault_hex) {
+                if let Ok(legacy_kp) = solana_keypair_from_root(&vault_root) {
+                    if legacy_kp.address != active_addr {
+                        out.push(("legacy_vault_master".to_string(), legacy_kp.address));
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(legacy_brc42) = legacy_brc42_solana_keypair_from_root(&active_root) {
+        if legacy_brc42.address != active_addr
+            && !out.iter().any(|(_, a)| a == &legacy_brc42.address)
+        {
+            out.push(("legacy_brc42".to_string(), legacy_brc42.address));
+        }
+    }
+    Ok(out)
+}
+
+/// Read-only RPC check for funds at legacy Solana derivation paths (`HC-S25-03`).
+/// Never signs, sweeps, or modifies state — returns informational notices only.
+pub async fn check_legacy_recovery_notices_async(
+    services: &crate::state::AppServices,
+    client: &SolanaRpcClient,
+) -> Vec<SolanaLegacyRecoveryNotice> {
+    let Ok(candidates) = legacy_recovery_addresses(services) else {
+        return Vec::new();
+    };
+    let mut notices = Vec::new();
+    for (kind, address) in candidates {
+        let lamports = client.get_balance(&address).await.unwrap_or(0);
+        let tokens = client
+            .fetch_all_spl_token_accounts(&address)
+            .await
+            .map(aggregate_spl_holdings)
+            .unwrap_or_default();
+        if lamports > 0 || !tokens.is_empty() {
+            let message = match kind.as_str() {
+                "legacy_vault_master" => format!(
+                    "Legacy Solana funds detected at account #0 vault-master path ({address}): {} SOL, {} SPL token(s). Switch to Account #0 to access or move them safely.",
+                    format_lamports(lamports),
+                    tokens.len()
+                ),
+                _ => format!(
+                    "Legacy pre-migration Solana funds detected at read-only recovery path ({address}): {} SOL, {} SPL token(s).",
+                    format_lamports(lamports),
+                    tokens.len()
+                ),
+            };
+            notices.push(SolanaLegacyRecoveryNotice {
+                kind,
+                address,
+                lamports: lamports.to_string(),
+                token_count: tokens.len(),
+                message,
+            });
+        }
+    }
+    notices
+}
+
+/// Cooperative BRC-249 holding guard for Solana sign/send (`HC-S25-04`).
+/// Enforces local holding and gap-checked remote freshness without manual UI prompts.
+pub(crate) async fn enforce_solana_holding_guard_async(
+    services: &crate::state::AppServices,
+) -> Result<(), String> {
+    if let Some(refusal) = services.active_account_spend_refusal() {
+        return Err(refusal);
+    }
+    crate::native_services::ensure_holding_fresh(services).await?;
+    Ok(())
 }
 
 /// Derive the active account's Solana base58 address. Fails closed when Solana lab is off.
@@ -1828,10 +2864,12 @@ pub async fn refresh_wallet_async(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    let legacy_recovery_notices = check_legacy_recovery_notices_async(&services, &client).await;
     let store = SolanaStore {
         lamports: lamports.to_string(),
         tokens,
         updated_at: now_ms,
+        legacy_recovery_notices,
     };
     persist_store(&services, &summary, &store);
     Ok(store)
@@ -1881,6 +2919,7 @@ pub async fn send_sol_async(
     lamports: u64,
 ) -> Result<SendSolanaResult, String> {
     require_enabled(&services)?;
+    enforce_solana_holding_guard_async(&services).await?;
     if lamports == 0 {
         return Err("Amount must be greater than 0.".to_string());
     }
@@ -1924,6 +2963,7 @@ pub async fn send_spl_async(
     token_program: &str,
 ) -> Result<SendSolanaResult, String> {
     require_enabled(&services)?;
+    enforce_solana_holding_guard_async(&services).await?;
     if amount == 0 {
         return Err("Amount must be greater than 0.".to_string());
     }
@@ -2067,23 +3107,40 @@ impl handcash_machines::Statechart for SolanaRpcFormMachine {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SolanaSendState {
     Editing,
+    Confirming,
     Sending,
     Failure,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SolanaSendContext {
     pub recipient: String,
     pub amount: String,
+    pub fiat_mode: bool,
     pub spl_fee: Option<SplFeeEstimate>,
     pub error: Option<String>,
+}
+
+impl Default for SolanaSendContext {
+    fn default() -> Self {
+        Self {
+            recipient: String::new(),
+            amount: String::new(),
+            fiat_mode: true,
+            spl_fee: None,
+            error: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SolanaSendEvent {
     EditRecipient(String),
     EditAmount(String),
+    SetFiatMode(bool),
     SetSplFee(Option<SplFeeEstimate>),
+    Review,
+    Back,
     Submit,
     Fail(String),
     Reset,
@@ -2120,9 +3177,21 @@ impl handcash_machines::Statechart for SolanaSendMachine {
                 ctx.error = None;
                 handcash_machines::Snapshot::new(SolanaSendState::Editing, ctx)
             }
+            SolanaSendEvent::SetFiatMode(fiat_mode) => {
+                ctx.fiat_mode = fiat_mode;
+                handcash_machines::Snapshot::new(snapshot.value, ctx)
+            }
             SolanaSendEvent::SetSplFee(fee) => {
                 ctx.spl_fee = fee;
                 handcash_machines::Snapshot::new(snapshot.value, ctx)
+            }
+            SolanaSendEvent::Review => {
+                ctx.error = None;
+                handcash_machines::Snapshot::new(SolanaSendState::Confirming, ctx)
+            }
+            SolanaSendEvent::Back => {
+                ctx.error = None;
+                handcash_machines::Snapshot::new(SolanaSendState::Editing, ctx)
             }
             SolanaSendEvent::Submit => {
                 ctx.error = None;
@@ -2141,6 +3210,7 @@ impl handcash_machines::Statechart for SolanaSendMachine {
     fn state_value(state: &Self::State) -> handcash_machines::StateValue {
         match state {
             SolanaSendState::Editing => handcash_machines::StateValue::leaf("editing"),
+            SolanaSendState::Confirming => handcash_machines::StateValue::leaf("confirming"),
             SolanaSendState::Sending => handcash_machines::StateValue::leaf("sending"),
             SolanaSendState::Failure => handcash_machines::StateValue::leaf("failure"),
         }
@@ -2342,5 +3412,188 @@ mod tests {
         let on = visible_market_coins(true);
         assert!(on.contains(&crate::machines::MarketCoin::Sol));
         assert_eq!(on.len(), crate::machines::MarketCoin::ALL.len() + 1);
+    }
+
+    #[test]
+    fn decodes_sol_and_spl_transactions_with_recipients_and_deltas_hc_s25_01() {
+        let kp = solana_keypair_from_root(&SecretKeyBytes::from_hex(&"11".repeat(32)).unwrap()).unwrap();
+        let dest = solana_keypair_from_root(&SecretKeyBytes::from_hex(&"22".repeat(32)).unwrap()).unwrap();
+        let blockhash = encode_base58(&[7u8; 32]);
+        let usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+
+        let sol_tx = build_sol_transfer_tx(&kp.seed, &dest.address, 250_000_000, &blockhash).unwrap();
+        let decoded_sol = decode_solana_transaction(&sol_tx.serialized).unwrap();
+        assert!(decoded_sol.refuse_if_blind_sign().is_ok());
+        assert_eq!(decoded_sol.fee_payer, kp.address);
+        assert_eq!(decoded_sol.recipients, vec![dest.address.clone()]);
+        assert_eq!(decoded_sol.sol_deltas.get(&kp.address), Some(&-250_000_000));
+        assert_eq!(decoded_sol.sol_deltas.get(&dest.address), Some(&250_000_000));
+        assert_eq!(decoded_sol.wallet_sol_delta(&kp.address), -(250_000_000 + SOL_BASE_FEE_LAMPORTS as i128));
+        let summary_sol = decoded_sol.consent_summary(&kp.address);
+        assert!(summary_sol.contains(&dest.address) && summary_sol.contains("0.25 SOL"));
+
+        let spl_tx = build_spl_transfer_tx(
+            &kp.seed,
+            &dest.address,
+            usdc_mint,
+            3_500_000,
+            6,
+            TOKEN_PROGRAM_ID,
+            true,
+            &blockhash,
+        )
+        .unwrap();
+        let decoded_spl = decode_solana_transaction(&spl_tx.tx.serialized).unwrap();
+        assert!(decoded_spl.refuse_if_blind_sign().is_ok());
+        assert_eq!(decoded_spl.fee_payer, kp.address);
+        assert_eq!(decoded_spl.instructions.len(), 2);
+        assert_eq!(decoded_spl.spl_deltas.len(), 1);
+        assert_eq!(decoded_spl.spl_deltas[0].amount, 3_500_000);
+        assert_eq!(decoded_spl.spl_deltas[0].symbol.as_deref(), Some("USDC"));
+        assert_eq!(decoded_spl.spl_deltas[0].destination, spl_tx.destination_ata);
+        let summary_spl = decoded_spl.consent_summary(&kp.address);
+        assert!(summary_spl.contains("3.5 USDC") && summary_spl.contains(&spl_tx.destination_ata));
+    }
+
+    #[test]
+    fn offchain_message_domain_separation_blocks_tx_forgery_hc_s25_02() {
+        let kp = solana_keypair_from_root(&SecretKeyBytes::from_hex(&"33".repeat(32)).unwrap()).unwrap();
+        let dest = solana_keypair_from_root(&SecretKeyBytes::from_hex(&"44".repeat(32)).unwrap()).unwrap();
+        let blockhash = encode_base58(&[9u8; 32]);
+        let tx = build_sol_transfer_tx(&kp.seed, &dest.address, 1_000_000, &blockhash).unwrap();
+
+        let (signed_msg, sig) = sign_solana_offchain_message(&tx.message, &kp).unwrap();
+        assert!(signed_msg.starts_with(SOLANA_OFFCHAIN_SIGNING_DOMAIN));
+        assert!(verify_solana_offchain_message(&signed_msg, &sig, &kp.public_key));
+        // Signature must NOT validate over raw transaction message bytes
+        assert!(!ed25519_verify(&sig, &tx.message, &kp.public_key));
+        // And wrapping signed_msg into a wire transaction must be refused by the tx decoder
+        let mut forged_wire = vec![1u8];
+        forged_wire.extend_from_slice(&sig);
+        forged_wire.extend_from_slice(&signed_msg);
+        let err = decode_solana_transaction(&forged_wire).unwrap_err();
+        assert!(err.contains("BLIND_SIGN_REFUSED"), "got: {err}");
+    }
+
+    #[test]
+    fn ui_keys_match_active_account_root_and_detect_legacy_recovery_funds_hc_s25_03() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-solana-acct-root-{}-{}",
+            std::process::id(),
+            crate::state::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let svc = crate::state::AppServices::open_in(dir.clone(), false).unwrap();
+        let (_sum0, _) = svc
+            .restore_vault_root_key_onboard("sol-acct-test", &"66".repeat(32), "main")
+            .unwrap();
+        svc.set_lab_enabled(crate::state::LabFeature::Solana, true);
+
+        let addr_acct0 = active_address(&svc).unwrap();
+        let bridge_acct0 = solana_keypair_from_root(&svc.active_root_secret().unwrap()).unwrap().address;
+        assert_eq!(addr_acct0, bridge_acct0);
+
+        // Create & switch to sub-account #1: UI address MUST match active sub-account root, NOT vault master!
+        let (_row1, sum1) = svc.create_vault_account().unwrap();
+        assert_eq!(sum1.account_index, 1);
+        let addr_acct1 = active_address(&svc).unwrap();
+        let bridge_acct1 = solana_keypair_from_root(&svc.active_root_secret().unwrap()).unwrap().address;
+        assert_eq!(addr_acct1, bridge_acct1, "UI and bridge Solana keys must match on sub-accounts");
+        assert_ne!(addr_acct1, addr_acct0, "sub-account #1 must not reuse vault master account #0 Solana key");
+
+        // Read-only legacy recovery addresses include both legacy_vault_master (acct #0) and legacy_brc42
+        let legacy_addrs = legacy_recovery_addresses(&svc).unwrap();
+        assert!(legacy_addrs.iter().any(|(k, a)| k == "legacy_vault_master" && a == &addr_acct0));
+        assert!(legacy_addrs.iter().any(|(k, _)| k == "legacy_brc42"));
+
+        // Spin up a tiny mock Solana HTTP RPC on localhost reporting 1.5 SOL at legacy_vault_master
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let legacy_funded = addr_acct0.clone();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else { break; };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("getBalance") && req.contains(&legacy_funded) {
+                    r#"{"jsonrpc":"2.0","id":1,"result":{"value":1500000000}}"#
+                } else if req.contains("getBalance") {
+                    r#"{"jsonrpc":"2.0","id":1,"result":{"value":0}}"#
+                } else {
+                    r#"{"jsonrpc":"2.0","id":1,"result":{"value":[]}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = SolanaRpcClient::new(format!("http://127.0.0.1:{port}")).unwrap();
+        let notices = svc
+            .engine
+            .runtime_handle()
+            .block_on(check_legacy_recovery_notices_async(&svc, &client));
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].kind, "legacy_vault_master");
+        assert_eq!(notices[0].address, addr_acct0);
+        assert_eq!(notices[0].lamports, "1500000000");
+        assert!(notices[0].message.contains("1.5 SOL"));
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforces_brc249_holding_guard_on_solana_send_hc_s25_04() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-solana-holding-{}-{}",
+            std::process::id(),
+            crate::state::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let svc = crate::state::AppServices::open_in(dir.clone(), false).unwrap();
+        let (summary, _) = svc
+            .restore_vault_root_key_onboard("sol-hold-test", &"77".repeat(32), "main")
+            .unwrap();
+        svc.set_lab_enabled(crate::state::LabFeature::Solana, true);
+        let key = format!("{}{}", crate::state::VAULT_ACCOUNTS_PREFIX, summary.identity_key);
+        assert!(svc.durable.set(
+            &key,
+            &json!({
+                "accounts": [{
+                    "index": summary.account_index,
+                    "identityKey": summary.identity_key,
+                    "holding": { "kind": "elsewhere", "seq": 4, "deviceId": "peer-device" }
+                }]
+            })
+            .to_string(),
+            false,
+        ));
+
+        let dest = solana_keypair_from_root(&SecretKeyBytes::from_hex(&"88".repeat(32)).unwrap()).unwrap();
+        let rt = svc.engine.runtime_handle();
+        let err_sol = rt
+            .block_on(send_sol_async(std::sync::Arc::clone(&svc), &dest.address, 10_000))
+            .unwrap_err();
+        assert!(err_sol.contains("ACCOUNT_HELD_ELSEWHERE"), "got: {err_sol}");
+
+        let err_spl = rt
+            .block_on(send_spl_async(
+                std::sync::Arc::clone(&svc),
+                &dest.address,
+                "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                1_000,
+                6,
+                TOKEN_PROGRAM_ID,
+            ))
+            .unwrap_err();
+        assert!(err_spl.contains("ACCOUNT_HELD_ELSEWHERE"), "got: {err_spl}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

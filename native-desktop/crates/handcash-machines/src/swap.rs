@@ -262,7 +262,13 @@ impl HandCashChart for SwapMachine {
                 });
                 SwapState::Quoted
             }
-            (SwapState::Reviewing, SwapEvent::Confirm) => {
+            (SwapState::Reviewing, SwapEvent::Confirm)
+                if ctx.route().is_some()
+                    && ctx
+                        .request
+                        .as_ref()
+                        .is_some_and(|r| r.pay > 0 && r.from != r.to) =>
+            {
                 if let Some(route) = ctx.route().cloned() {
                     effects.push(SwapEffect::Execute { route });
                 }
@@ -294,7 +300,11 @@ impl HandCashChart for SwapMachine {
                 }
                 SwapState::Offering
             }
-            (SwapState::Offering, SwapEvent::Publish) => {
+            (SwapState::Offering, SwapEvent::Publish)
+                if ctx.draft.as_ref().is_some_and(|d| {
+                    d.pay > 0 && d.want > 0 && d.min_want > 0 && d.min_want <= d.want && d.give != d.get
+                }) =>
+            {
                 if let Some(draft) = ctx.draft.clone() {
                     effects.push(SwapEffect::Publish { draft });
                 }
@@ -317,7 +327,14 @@ impl HandCashChart for SwapMachine {
                 });
                 SwapState::Offering
             }
-            (SwapState::Published, SwapEvent::Reset)
+            (SwapState::Editing, SwapEvent::Reset)
+            | (SwapState::Quoting, SwapEvent::Reset)
+            | (SwapState::Quoted, SwapEvent::Reset)
+            | (SwapState::Reviewing, SwapEvent::Reset)
+            | (SwapState::Stale, SwapEvent::Reset)
+            | (SwapState::Refused, SwapEvent::Reset)
+            | (SwapState::Offering, SwapEvent::Reset)
+            | (SwapState::Published, SwapEvent::Reset)
             | (SwapState::Done, SwapEvent::Reset)
             | (SwapState::Failed, SwapEvent::Reset) => {
                 ctx = SwapContext::default();
@@ -559,5 +576,43 @@ mod tests {
                 nonce: "n1".to_string()
             })
         );
+    }
+
+    #[test]
+    fn reset_disarms_live_quotes_and_confirm_requires_valid_reviewing_quote() {
+        let mut actor = EffectActor::<SwapMachine>::default();
+        actor.send(SwapEvent::Quote { request: req() });
+        actor.send(SwapEvent::QuoteDone {
+            result: SwapQuoteResult::Ok { quote: two_routes() },
+        });
+        assert_eq!(*actor.state(), SwapState::Quoted);
+        // Editing pair/amount disarms live quote immediately (`HC-S39-01`).
+        actor.send(SwapEvent::Reset);
+        assert_eq!(*actor.state(), SwapState::Editing);
+        assert!(actor.context().quote.is_none());
+        // Confirm outside Reviewing is a no-op with no Execute effect (`HC-S34-04`).
+        let fx = actor.send(SwapEvent::Confirm);
+        assert!(fx.is_empty());
+        assert_eq!(*actor.state(), SwapState::Editing);
+
+        // Reviewing -> QuoteExpired -> Stale refuses Confirm (`HC-S34-03`, `HC-S34-04`).
+        actor.send(SwapEvent::Quote { request: req() });
+        let fx_q = actor.send(SwapEvent::QuoteDone {
+            result: SwapQuoteResult::Ok { quote: two_routes() },
+        });
+        assert!(fx_q.contains(&SwapEffect::ScheduleQuoteTtl { delay_ms: SWAP_QUOTE_TTL_MS }));
+        actor.send(SwapEvent::Review);
+        assert_eq!(*actor.state(), SwapState::Reviewing);
+        actor.send(SwapEvent::QuoteExpired);
+        assert_eq!(*actor.state(), SwapState::Stale);
+        let fx_stale = actor.send(SwapEvent::Confirm);
+        assert!(fx_stale.is_empty());
+        assert_eq!(*actor.state(), SwapState::Stale);
+
+        // Corrupted Reviewing snapshot without route/request refuses Confirm (`HC-S34-04`).
+        let bad_snap = Snapshot::new(SwapState::Reviewing, SwapContext::default());
+        let (next, bad_fx) = SwapMachine::step(&bad_snap, SwapEvent::Confirm);
+        assert_eq!(next.value, SwapState::Reviewing);
+        assert!(bad_fx.is_empty());
     }
 }

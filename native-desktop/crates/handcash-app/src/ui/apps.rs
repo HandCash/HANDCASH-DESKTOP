@@ -11,7 +11,7 @@ use crate::icons::{AppsIcon, CodeIcon, CopyIcon, FileIcon, KeyIcon, LaunchIcon, 
 use crate::machines::{CollectionView, NavChild, ToastNotice};
 use crate::state::{
     copy_to_clipboard, format_relative_time, load_builtin_chart_apps, note_title, now_ms,
-    open_external_url, truncate_mid, AppServices, ConnectedAppRecord, WalletSnapshot,
+    truncate_mid, AppServices, ConnectedAppRecord, WalletSnapshot,
 };
 use crate::ui::chrome::{ActionIcon, ActionTone, DockActionSpec, DockSpec, DockTrigger};
 use crate::ui::collectables::CollectionViewToggle;
@@ -618,13 +618,12 @@ pub fn AppDetailsPanel(
                     })),
                 },
                 "open-app" => {
-                    if let Err(e) = open_external_url(&orig_act) {
-                        toast.set(Some(ToastNotice {
-                            title: "Couldn’t open app".into(),
-                            body: Some(e),
-                            tone: "error",
-                        }));
-                    }
+                    dock_spec.set(None);
+                    nav_child.set(Some(NavChild::AppLaunch {
+                        origin: orig_act.clone(),
+                        name: title_act.clone(),
+                        url: orig_act.clone(),
+                    }));
                 }
                 _ => {}
             }
@@ -635,6 +634,7 @@ pub fn AppDetailsPanel(
     let incoming_allowed = app.accept_incoming_funds.unwrap_or(false);
     let _incoming_origin = app.origin.clone();
     let _svc_incoming = Arc::clone(&services);
+    let has_dock = crate::ui::chrome::WalletActionDock::try_use().is_some();
     let launch_label = format!("Launch {title}");
     let launch_origin = app.origin.clone();
     let revoke_origin = app.origin.clone();
@@ -730,43 +730,45 @@ pub fn AppDetailsPanel(
                 }
             }
 
-            div { class: "actions app-details-actions wallet-action-bar",
-                if has_home {
-                    button::Root {
-                        variant: button::ButtonVariant::Solid,
-                        class: "btn btn-primary btn-icon connected-app-icon-action",
-                        aria_label: launch_label.clone(),
-                        title: launch_label,
-                        onclick: move |_| {
-                            nav_child.set(Some(NavChild::AppLaunch {
-                                origin: launch_origin.clone(),
-                                name: title.clone(),
-                                url: launch_origin.clone(),
-                            }));
-                        },
-                        LaunchIcon { size: 17 }
-                    }
-                }
-                button::Root {
-                    variant: button::ButtonVariant::Ghost,
-                    class: "btn btn-ghost",
-                    onclick: move |_| match svc_revoke.revoke_connected_app(&revoke_origin) {
-                        Ok(()) => {
-                            toast.set(Some(ToastNotice {
-                                title: "Disconnected".into(),
-                                body: Some(revoke_title.clone()),
-                                tone: "success",
-                            }));
-                            dock_spec.set(None);
-                            nav_child.set(None);
+            if !has_dock {
+                div { class: "actions app-details-actions wallet-action-bar",
+                    if has_home {
+                        button::Root {
+                            variant: button::ButtonVariant::Solid,
+                            class: "btn btn-primary btn-icon connected-app-icon-action",
+                            aria_label: launch_label.clone(),
+                            title: launch_label,
+                            onclick: move |_| {
+                                nav_child.set(Some(NavChild::AppLaunch {
+                                    origin: launch_origin.clone(),
+                                    name: title.clone(),
+                                    url: launch_origin.clone(),
+                                }));
+                            },
+                            LaunchIcon { size: 17 }
                         }
-                        Err(e) => toast.set(Some(ToastNotice {
-                            title: "Disconnect failed".into(),
-                            body: Some(e),
-                            tone: "error",
-                        })),
-                    },
-                    button::Label { "Disconnect" }
+                    }
+                    button::Root {
+                        variant: button::ButtonVariant::Ghost,
+                        class: "btn btn-ghost",
+                        onclick: move |_| match svc_revoke.revoke_connected_app(&revoke_origin) {
+                            Ok(()) => {
+                                toast.set(Some(ToastNotice {
+                                    title: "Disconnected".into(),
+                                    body: Some(revoke_title.clone()),
+                                    tone: "success".into(),
+                                }));
+                                dock_spec.set(None);
+                                nav_child.set(None);
+                            }
+                            Err(e) => toast.set(Some(ToastNotice {
+                                title: "Disconnect failed".into(),
+                                body: Some(e),
+                                tone: "error".into(),
+                            })),
+                        },
+                        button::Label { "Disconnect" }
+                    }
                 }
             }
         }

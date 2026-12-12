@@ -22,8 +22,8 @@ pub mod send;
 pub mod spend_pipeline;
 
 pub use background::{
-    detect_reorg_orphans_for_header, AddressIngestSummary, BackgroundHandle, BackgroundStats,
-    Lane2SyncSummary,
+    apply_verified_reorg_branch, detect_reorg_orphans_for_header, AddressIngestSummary,
+    BackgroundHandle, BackgroundStats, Lane2SyncSummary,
 };
 pub use bills::{
     brc100_output_hygiene_tags, classify_utxo_hygiene, decompose_into_bills, extract_p2pkh_hash,
@@ -53,11 +53,12 @@ pub use scheduler::{Lane, WorkScheduler};
 pub use send::{
     BurnCollectablesRequest, CancelMarketListingRequest, CoinSelection, CustomInputAuth,
     CustomTxInput, ExecuteCustomInputsTxRequest, PurchaseMarketListingRequest,
-    PurchaseTokenMarketListingRequest, SendBsvRequest, SendBsvResult, SendOutputSpec,
-    TransferCollectablesRequest,
+    PurchaseTokenMarketListingRequest, SendBsvRequest, SendBsvResult, SendDeliveryState,
+    SendOutputSpec, TransferCollectablesRequest,
 };
+pub use handcash_bitcoin::{verify_beef_spv, VerifiedBeef};
 pub use spend_pipeline::{
     is_confirmed_double_spend_rejection, validate_beef_unproven_txs, validate_raw_tx_against_store,
-    BeefValidationError, DraftPlan, HydratedPlan, SignedTx, SpendInput, SpendPipelineError,
-    VerifiedPlan,
+    verify_beef_spv_in_store, BeefValidationError, DraftPlan, HydratedPlan, SignedTx, SpendInput,
+    SpendPipelineError, StoreHeaderChain, VerifiedPlan,
 };

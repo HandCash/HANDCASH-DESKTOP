@@ -21,7 +21,10 @@ use handcash_bitcoin::brc150::{
     required_lineage_txids, verify_lineage, Brc150Verdict, DEFAULT_MAX_HOPS,
 };
 use handcash_bitcoin::bump::Bump;
-use handcash_bitcoin::header::BlockHeader;
+use handcash_bitcoin::header::{
+    checkpoints_for_network, current_unix_secs, verify_checkpoint_consistency, BlockHeader,
+    HeaderChain, Network, BSV_MAX_REORG, BSV_POW_LIMIT_BE,
+};
 use handcash_net::{ArcadeTxQueryStatus, BroadcastVerdict, Broadcaster, ChainFetcher, HeaderFetcher, TxSourceKind};
 use handcash_primitives::keys::{KeyDeriver, UnexposedBillRoot};
 use handcash_storage::{AccountStore, BlockHeaderRow};
@@ -189,6 +192,35 @@ pub fn spawn_background_runtime(
                         .clone();
                     if let Some((deriver, bill_root)) = keys {
                         let policy = BillPolicy::default();
+                        let cancel_check = cancel_rx.clone();
+                        let running_check = Arc::clone(&running);
+                        let keys_check = Arc::clone(&ctx.active_keys);
+                        let holding_check = Arc::clone(&ctx.holding);
+                        let sweep_fence = move || -> Result<(), crate::engine::EngineError> {
+                            if *cancel_check.borrow() || !running_check.load(Ordering::Acquire) {
+                                return Err(crate::engine::EngineError::InvalidParam(
+                                    "background inbox sweep cancelled".into(),
+                                ));
+                            }
+                            if keys_check
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_none()
+                            {
+                                return Err(crate::engine::EngineError::NoActiveAccount);
+                            }
+                            if holding_check
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .needs_check()
+                            {
+                                return Err(crate::engine::EngineError::InvalidParam(
+                                    "holding freshness requires re-check before background sweep"
+                                        .into(),
+                                ));
+                            }
+                            Ok(())
+                        };
                         let _ = run_inbox_sweep_with_context(
                             &ctx.account_id,
                             ctx.generation,
@@ -203,6 +235,7 @@ pub fn spawn_background_runtime(
                             &policy,
                             DEFAULT_SAT_PER_KB,
                             true,
+                            &sweep_fence,
                         )
                         .await;
                     }
@@ -242,15 +275,23 @@ pub struct Lane2SyncSummary {
     pub address_sats_ingested: u64,
 }
 
-/// Compare a newly verified header at `verified_header.height` against locally mined
-/// transactions recorded at that height. If a mined transaction's stored merkle root
-/// no longer matches the heavier chain's header, transition it to `reorg_orphaned`
-/// and re-queue its original signed BEEF and proof request.
+/// Compare a newly verified best-chain header at `verified_header.height` against locally mined
+/// transactions recorded at that height. Refuses to orphan unless `verified_header` passes PoW
+/// and is already committed as the best-chain header in `store` (`HC-S13-01`).
 pub fn detect_reorg_orphans_for_header(
     store: &AccountStore,
     verified_header: &BlockHeader,
     now_ms: i64,
 ) -> usize {
+    if !verified_header.self_proving() {
+        return 0;
+    }
+    let Ok(Some(stored)) = store.get_header(verified_header.height) else {
+        return 0;
+    };
+    if !stored.hash.eq_ignore_ascii_case(&verified_header.hash) {
+        return 0;
+    }
     let Ok(mined) = store.list_mined_txs_from_height(verified_header.height) else {
         return 0;
     };
@@ -269,6 +310,179 @@ pub fn detect_reorg_orphans_for_header(
         }
     }
     orphaned
+}
+
+/// Verify a candidate reorg branch forking from an already-stored anchor at `fork_height`
+/// using cumulative PoW (`HeaderChain::submit_branch`), atomically replace stored headers
+/// above `fork_height`, and orphan any mined transactions whose block was replaced (`HC-S13-01`).
+///
+/// Rejects unanchored branches, forged low-difficulty headers, branches below checkpoints,
+/// reorgs deeper than `BSV_MAX_REORG`, and equal-or-lesser chainwork branches.
+pub fn apply_verified_reorg_branch(
+    store: &AccountStore,
+    network: Network,
+    fork_height: u64,
+    candidate_branch: &[BlockHeader],
+    now_ms: i64,
+) -> Result<usize, String> {
+    apply_verified_reorg_branch_with_limit(
+        store,
+        network,
+        fork_height,
+        candidate_branch,
+        BSV_POW_LIMIT_BE,
+        current_unix_secs(),
+        now_ms,
+    )
+}
+
+pub(crate) fn apply_verified_reorg_branch_with_limit(
+    store: &AccountStore,
+    network: Network,
+    fork_height: u64,
+    candidate_branch: &[BlockHeader],
+    pow_limit_be: [u8; 32],
+    now_secs: Option<u64>,
+    now_ms: i64,
+) -> Result<usize, String> {
+    if candidate_branch.is_empty() {
+        return Err("empty candidate reorg branch".into());
+    }
+    if pow_limit_be == BSV_POW_LIMIT_BE {
+        for cp in checkpoints_for_network(network) {
+            if fork_height < cp.height
+                && store
+                    .latest_header_height()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|tip| tip >= cp.height)
+            {
+                return Err(format!(
+                    "refusing reorg below hardcoded checkpoint at height {}",
+                    cp.height
+                ));
+            }
+        }
+    }
+    let anchor_row = store
+        .get_header(fork_height)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("unanchored reorg: missing stored header at height {fork_height}"))?;
+    let anchor_hdr = row_to_header(&anchor_row);
+    let mut chain = HeaderChain::with_checkpoint_and_network(anchor_hdr, network, pow_limit_be)
+        .map_err(|e| e.to_string())?;
+
+    let current_tip = store
+        .latest_header_height()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(fork_height);
+    if current_tip.saturating_sub(fork_height) > BSV_MAX_REORG {
+        return Err(format!(
+            "reorg depth {} exceeds maximum {}",
+            current_tip.saturating_sub(fork_height),
+            BSV_MAX_REORG
+        ));
+    }
+    if current_tip > fork_height {
+        let existing = store
+            .list_headers_range(fork_height + 1, current_tip)
+            .map_err(|e| e.to_string())?;
+        for row in existing {
+            let h = row_to_header(&row);
+            // Replay contiguous stored best-chain headers to compute incumbent cumulative chainwork.
+            if h.height == chain.tip().height + 1 {
+                chain
+                    .append_header(h, None)
+                    .map_err(|e| format!("stored chain invalid at height {}: {e}", row.height))?;
+            } else {
+                return Err(format!(
+                    "non-contiguous stored headers between {fork_height} and {current_tip}; refusing reorg"
+                ));
+            }
+        }
+    }
+
+    chain
+        .submit_branch(candidate_branch, now_secs)
+        .map_err(|e| e.to_string())?;
+
+    let rows: Vec<BlockHeaderRow> = candidate_branch.iter().map(header_to_row).collect();
+    store
+        .replace_headers_for_reorg(fork_height, &rows, now_ms)
+        .map_err(|e| e.to_string())?;
+
+    let mut orphaned = 0usize;
+    for hdr in candidate_branch {
+        // Re-check stored header via mark_tx_orphaned for each replaced height.
+        if let Ok(mined) = store.list_mined_txs_from_height(hdr.height) {
+            for (txid, height, stored_mr) in mined {
+                if height != hdr.height || stored_mr.trim().is_empty() {
+                    continue;
+                }
+                if !stored_mr.eq_ignore_ascii_case(&hdr.merkle_root) {
+                    if store
+                        .mark_tx_orphaned(&txid, "Block replaced by a heavier chain", now_ms)
+                        .unwrap_or(false)
+                    {
+                        orphaned += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(orphaned)
+}
+
+/// Persist a cross-source verified tip header into `ctx.store`, triggering an anchored
+/// cumulative-chainwork reorg check only if it conflicts with already-stored headers.
+pub(crate) async fn sync_tip_header_with_reorg_check(
+    ctx: &BackgroundContext,
+    tip: &BlockHeader,
+    now_ms: i64,
+) -> u64 {
+    if !tip.self_proving() {
+        return 0;
+    }
+    let row = header_to_row(tip);
+    match ctx.store.put_verified_header(&row, now_ms) {
+        Ok(()) => detect_reorg_orphans_for_header(&ctx.store, tip, now_ms) as u64,
+        Err(handcash_storage::StorageError::Conflict(_))
+        | Err(handcash_storage::StorageError::InvalidInput(_)) => {
+            // Potential fork/reorg: walk back up to 12 blocks via cross-source verified headers
+            // to find a stored common ancestor, then verify cumulative chainwork.
+            let mut rev_branch = vec![tip.clone()];
+            let mut cur = tip.clone();
+            let max_walk = BSV_MAX_REORG.min(12);
+            for _ in 0..max_walk {
+                let Some(parent_h) = cur.height.checked_sub(1) else {
+                    return 0;
+                };
+                if let Ok(Some(stored_parent)) = ctx.store.get_header(parent_h) {
+                    if stored_parent.hash.eq_ignore_ascii_case(&cur.previous_hash) {
+                        rev_branch.reverse();
+                        return apply_verified_reorg_branch(
+                            &ctx.store,
+                            ctx.headers.network(),
+                            parent_h,
+                            &rev_branch,
+                            now_ms,
+                        )
+                        .unwrap_or(0) as u64;
+                    }
+                }
+                let Some(parent_hdr) = ctx.headers.fetch_header_at_height(parent_h).await else {
+                    return 0;
+                };
+                if !cur.previous_hash.eq_ignore_ascii_case(&parent_hdr.hash) {
+                    return 0;
+                }
+                rev_branch.push(parent_hdr.clone());
+                cur = parent_hdr;
+            }
+            0
+        }
+        Err(_) => 0,
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,27 +527,10 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
     let now = now_ms();
     let expired_reservations_released = ctx.store.release_expired_reservations(now).unwrap_or(0);
 
-    // 1. Sync PoW-verified chain tip header and check recent mined blocks for reorg orphans.
+    // 1. Sync cross-source verified chain tip header and evaluate anchored cumulative-work reorgs.
     if let Some(tip) = ctx.headers.fetch_tip_header().await {
-        let row = header_to_row(&tip);
-        let _ = ctx.store.put_verified_header(&row, now);
-        out.txs_orphaned += detect_reorg_orphans_for_header(&ctx.store, &tip, now) as u64;
-        let reorg_floor = tip.height.saturating_sub(6);
-        if let Ok(recent_mined) = ctx.store.list_mined_txs_from_height(reorg_floor) {
-            let mut checked_heights = HashSet::new();
-            checked_heights.insert(tip.height);
-            for (_txid, height, stored_mr) in recent_mined {
-                if stored_mr.trim().is_empty() || !checked_heights.insert(height) {
-                    continue;
-                }
-                if let Some(chain_hdr) = ctx.headers.fetch_header_at_height(height).await {
-                    let _ = ctx.store.put_verified_header(&header_to_row(&chain_hdr), now_ms());
-                    out.txs_orphaned +=
-                        detect_reorg_orphans_for_header(&ctx.store, &chain_hdr, now_ms()) as u64;
-                }
-            }
-        }
-        out.tip_height = Some(tip.height);
+        out.txs_orphaned += sync_tip_header_with_reorg_check(ctx, &tip, now).await;
+        out.tip_height = ctx.store.latest_header_height().ok().flatten().or(Some(tip.height));
     }
 
     if ctx.scheduler.is_spend_active() {
@@ -653,6 +850,11 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
 /// Verify and persist one discovered receive-address funding output (`satoshis > 1`)
 /// from its fetched BEEF or raw transaction bytes. Fails closed if the output does not
 /// exist, does not match `expected_script`, or does not match `expected_satoshis`.
+///
+/// Security (`HC-S13-04`): NEVER trusts indexer-asserted `_indexer_confirmed` to mark a
+/// transaction `mined`. Only a BEEF whose BUMP passes unified `verify_beef_spv` against a
+/// verified best-chain header marks the transaction `mined`; all other inputs are recorded
+/// as `unconfirmed` and queued for BUMP proof settlement.
 /// Returns `Ok(true)` when newly persisted, `Ok(false)` when already known in SQLite.
 pub fn ingest_discovered_address_output(
     store: &AccountStore,
@@ -661,7 +863,7 @@ pub fn ingest_discovered_address_output(
     txid: &str,
     vout: u32,
     expected_satoshis: u64,
-    confirmed: bool,
+    _indexer_confirmed: bool,
     source_kind: TxSourceKind,
     source_bytes: &[u8],
     now_ms: i64,
@@ -679,17 +881,46 @@ pub fn ingest_discovered_address_output(
         return Ok(false);
     }
 
-    let tx = match source_kind {
-        TxSourceKind::Beef => {
-            let beef = Beef::from_bytes(source_bytes)
-                .map_err(|e| format!("invalid BEEF for {txid_low}: {e}"))?;
-            beef.find_tx(&txid_low)
-                .cloned()
-                .ok_or_else(|| format!("tx {txid_low} missing from BEEF"))?
-        }
-        TxSourceKind::RawTx => handcash_bitcoin::tx::Transaction::from_bytes(source_bytes)
-            .map_err(|e| format!("invalid raw tx for {txid_low}: {e}"))?,
+    let network = if address.trim().starts_with(['m', 'n', '2']) {
+        Network::Testnet
+    } else {
+        Network::Mainnet
     };
+
+    let (tx, verified_mined): (handcash_bitcoin::tx::Transaction, Option<(u64, String, Vec<u8>)>) =
+        match source_kind {
+            TxSourceKind::Beef => {
+                let mut beef = Beef::from_bytes(source_bytes)
+                    .map_err(|e| format!("invalid BEEF for {txid_low}: {e}"))?;
+                beef.link_matching_bumps();
+                let verified = crate::spend_pipeline::verify_beef_spv_in_store(
+                    store,
+                    &beef,
+                    Some(&txid_low),
+                    network,
+                    std::collections::HashMap::new(),
+                )
+                .map_err(|e| format!("BEEF SPV verification failed for {txid_low}: {e}"))?;
+                let tx = beef
+                    .find_tx(&txid_low)
+                    .cloned()
+                    .ok_or_else(|| format!("tx {txid_low} missing from BEEF"))?;
+                let mined = verified
+                    .mined_block_height
+                    .zip(verified.mined_merkle_root)
+                    .and_then(|(h, mr)| {
+                        beef.find_bump(&txid_low)
+                            .map(|b| (h, mr, b.to_bytes()))
+                    });
+                (tx, mined)
+            }
+            TxSourceKind::RawTx => {
+                let tx = handcash_bitcoin::tx::Transaction::from_bytes(source_bytes)
+                    .map_err(|e| format!("invalid raw tx for {txid_low}: {e}"))?;
+                // Raw tx has no verified BUMP — never credit as mined (`HC-S13-04`).
+                (tx, None)
+            }
+        };
     let actual_txid = tx.txid_hex().map_err(|e| format!("txid calc failed: {e}"))?;
     if !actual_txid.eq_ignore_ascii_case(&txid_low) {
         return Err(format!("fetched txid mismatch: expected {txid_low}, got {actual_txid}"));
@@ -753,9 +984,14 @@ pub fn ingest_discovered_address_output(
         tx_out.satoshis,
         &title,
         Some(address),
-        confirmed,
+        verified_mined.is_some(),
         now_ms,
     );
+    if let Some((height, merkle_root, bump_bytes)) = verified_mined {
+        let _ = store.mark_tx_mined(&txid_low, height, &merkle_root, &bump_bytes, now_ms);
+    } else {
+        let _ = store.enqueue_proof_request(&txid_low, now_ms);
+    }
     Ok(true)
 }
 
@@ -817,6 +1053,15 @@ pub async fn ingest_receive_address_utxos_with_context(
         let Ok(src) = fetcher.fetch_tx_source(&row.txid, true).await else {
             continue;
         };
+        // Pre-fetch verified headers for any BUMPs in the fetched BEEF so SPV verification
+        // can cryptographically confirm mined status without trusting indexer height assertions.
+        if src.kind == TxSourceKind::Beef {
+            if let Ok(parsed) = Beef::from_bytes(&src.bytes) {
+                for bump in &parsed.bumps {
+                    let _ = load_or_fetch_verified_header(ctx, bump.block_height).await;
+                }
+            }
+        }
         if let Ok(true) = ingest_discovered_address_output(
             &ctx.store,
             addr,
@@ -824,7 +1069,7 @@ pub async fn ingest_receive_address_utxos_with_context(
             &row.txid,
             row.vout,
             row.satoshis,
-            row.height.is_some_and(|h| h > 0),
+            false,
             src.kind,
             &src.bytes,
             now,
@@ -1156,17 +1401,33 @@ async fn settle_proof_request(ctx: &BackgroundContext, txid: &str) -> bool {
     if src.kind != TxSourceKind::Beef {
         return false;
     }
-    let Ok(beef) = Beef::from_bytes(&src.bytes) else {
+    let Ok(mut beef) = Beef::from_bytes(&src.bytes) else {
+        return false;
+    };
+    beef.link_matching_bumps();
+    let mut header_map = std::collections::HashMap::new();
+    for bump in &beef.bumps {
+        if let std::collections::hash_map::Entry::Vacant(e) = header_map.entry(bump.block_height) {
+            if let Some(h) = load_or_fetch_verified_header(ctx, bump.block_height).await {
+                e.insert(h);
+            }
+        }
+    }
+    let Ok(verified) = crate::spend_pipeline::verify_beef_spv_in_store(
+        &ctx.store,
+        &beef,
+        Some(txid),
+        ctx.headers.network(),
+        header_map,
+    ) else {
+        return false;
+    };
+    let (Some(mined_height), Some(merkle_root)) =
+        (verified.mined_block_height, verified.mined_merkle_root)
+    else {
         return false;
     };
     let Some(bump) = beef.find_bump(txid) else {
-        return false;
-    };
-    let header = match load_or_fetch_verified_header(ctx, bump.block_height).await {
-        Some(h) => h,
-        None => return false,
-    };
-    let Ok(merkle_root) = bump.verify_against_header(txid, &header) else {
         return false;
     };
     let bump_bytes = bump.to_bytes();
@@ -1176,7 +1437,7 @@ async fn settle_proof_request(ctx: &BackgroundContext, txid: &str) -> bool {
         .unwrap_or_else(|_| src.bytes.clone());
     let _ = ctx.store.upsert_tx_blob(txid, "beef", &compact_beef, now);
     ctx.store
-        .mark_tx_mined(txid, header.height, &merkle_root, &bump_bytes, now)
+        .mark_tx_mined(txid, mined_height, &merkle_root, &bump_bytes, now)
         .is_ok()
 }
 
@@ -1184,16 +1445,31 @@ pub async fn load_or_fetch_verified_header(
     ctx: &BackgroundContext,
     height: u64,
 ) -> Option<BlockHeader> {
+    let network = ctx.headers.network();
+    for cp in checkpoints_for_network(network) {
+        if cp.height == height {
+            return Some(cp);
+        }
+    }
     if let Ok(Some(row)) = ctx.store.get_header(height) {
         let h = row_to_header(&row);
-        if h.self_proving() {
+        if h.self_proving() && verify_checkpoint_consistency(&h, network).is_ok() {
             return Some(h);
         }
     }
     let fetched = ctx.headers.fetch_header_at_height(height).await?;
-    let _ = ctx
+    if !fetched.self_proving() || verify_checkpoint_consistency(&fetched, network).is_err() {
+        return None;
+    }
+    // Refuse to persist or trust a header that conflicts with an already-stored header
+    // or breaks previous_hash linkage (`HC-S13-01`).
+    if ctx
         .store
-        .put_verified_header(&header_to_row(&fetched), now_ms());
+        .put_verified_header(&header_to_row(&fetched), now_ms())
+        .is_err()
+    {
+        return None;
+    }
     Some(fetched)
 }
 
@@ -2081,6 +2357,11 @@ mod tests {
         assert_eq!(act.rows.len(), 1);
         assert_eq!(act.rows[0].direction, "in");
         assert_eq!(act.rows[0].satoshis, 12_345);
+        // Security (HC-S13-04): raw tx with indexer-asserted confirmed=true MUST remain unconfirmed
+        // until a verified BUMP is settled.
+        assert_eq!(act.rows[0].status, "unconfirmed");
+        let due_proofs = store.list_due_proof_requests(10_000, 10).unwrap();
+        assert!(due_proofs.iter().any(|p| p.txid == txid));
 
         // 2. Duplicate scan is a no-op.
         assert_eq!(
@@ -2277,6 +2558,121 @@ mod tests {
         let rec3 = recover_legacy_self_peerpay_utxos(&store, &deriver, None, anchor_ts + 8_000, 5_000);
         assert_eq!(rec3.imported, 0);
         assert_eq!(store.balance_summary().unwrap().displayed_sats, 5_000);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_unanchored_header_overwrites_forged_reorgs_and_spoofed_address_scan_bumps() {
+        use handcash_bitcoin::header::target_from_bits;
+        use handcash_primitives::encoding::{double_sha256, encode_hex};
+
+        fn mine_hdr(height: u64, prev: &str, mr: &str, time: u32, bits: u32) -> BlockHeader {
+            let target = target_from_bits(bits).unwrap();
+            let mut h = BlockHeader {
+                height,
+                hash: String::new(),
+                version: 1,
+                previous_hash: prev.to_string(),
+                merkle_root: mr.to_string(),
+                time,
+                bits,
+                nonce: 0,
+            };
+            for nonce in 0..u32::MAX {
+                h.nonce = nonce;
+                let b = h.serialize_80().unwrap();
+                let mut hash_be = double_sha256(&b);
+                hash_be.reverse();
+                if hash_be <= target {
+                    h.hash = encode_hex(&hash_be);
+                    return h;
+                }
+            }
+            panic!("failed to mine");
+        }
+
+        let tmp = std::env::temp_dir().join(format!("hc-reorg-guard-test-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = AccountStore::open(&tmp.join("w.sqlite3"), 2).unwrap();
+        let base_t = 1_700_000_000u32;
+        let test_limit = [0xffu8; 32];
+
+        let h100 = mine_hdr(100, &"00".repeat(32), &"11".repeat(32), base_t, 0x207f_ffff);
+        let h101 = mine_hdr(101, &h100.hash, &"22".repeat(32), base_t + 600, 0x207f_ffff);
+        store.put_verified_header(&header_to_row(&h100), 1_000).unwrap();
+        store.put_verified_header(&header_to_row(&h101), 1_000).unwrap();
+
+        // 1. Unanchored overwrite at height 101 MUST be refused (no INSERT OR REPLACE).
+        let alt_101 = mine_hdr(101, &h100.hash, &"33".repeat(32), base_t + 601, 0x207f_ffff);
+        assert!(store.put_verified_header(&header_to_row(&alt_101), 2_000).is_err());
+        assert_eq!(store.get_header(101).unwrap().unwrap().hash, h101.hash);
+
+        // 2. Broken previous_hash link at height 102 MUST be refused.
+        let unlinked_102 = mine_hdr(102, &"ff".repeat(32), &"44".repeat(32), base_t + 1200, 0x207f_ffff);
+        assert!(store.put_verified_header(&header_to_row(&unlinked_102), 2_000).is_err());
+
+        // 3. Equal-work competing branch (1 block at 101) MUST be rejected by apply_verified_reorg_branch.
+        assert!(apply_verified_reorg_branch_with_limit(
+            &store,
+            Network::Mainnet,
+            100,
+            std::slice::from_ref(&alt_101),
+            test_limit,
+            Some(base_t as u64 + 3600),
+            2_000,
+        )
+        .is_err());
+
+        // 4. Strictly heavier contiguous anchored branch (101' + 102') succeeds atomically.
+        let alt_102 = mine_hdr(102, &alt_101.hash, &"55".repeat(32), base_t + 1200, 0x207f_ffff);
+        apply_verified_reorg_branch_with_limit(
+            &store,
+            Network::Mainnet,
+            100,
+            &[alt_101.clone(), alt_102.clone()],
+            test_limit,
+            Some(base_t as u64 + 3600),
+            3_000,
+        )
+        .unwrap();
+        assert_eq!(store.get_header(101).unwrap().unwrap().hash, alt_101.hash);
+        assert_eq!(store.get_header(102).unwrap().unwrap().hash, alt_102.hash);
+
+        // 5. Spoofed BEEF BUMP on address-scan ingest MUST fail closed (HC-S13-04).
+        let sk = handcash_primitives::keys::SecretKeyBytes::from_bytes([0x42u8; 32]).unwrap();
+        let addr = sk.p2pkh_address(false).unwrap();
+        let expected_script = handcash_bitcoin::signer::address_to_locking_script(&addr).unwrap();
+        let forged_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "aa".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 99_999,
+                locking_script: expected_script.clone(),
+            }],
+            lock_time: 0,
+        };
+        let forged_txid = forged_tx.txid_hex().unwrap();
+        let forged_beef = make_single_tx_beef(&forged_tx, 0); // Spoofs height 0 (genesis)!
+        assert!(ingest_discovered_address_output(
+            &store,
+            &addr,
+            &expected_script,
+            &forged_txid,
+            0,
+            99_999,
+            true,
+            TxSourceKind::Beef,
+            &forged_beef,
+            4_000,
+        )
+        .is_err());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

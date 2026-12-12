@@ -58,6 +58,31 @@ pub fn push_script_data(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
+/// Enforce strict BSV BIP-143 sighash flags (`HC-S03-04`):
+/// - `SIGHASH_FORKID` (`0x40`) is mandatory.
+/// - Base scope (`sighash_type & 0x1f`) must be `SIGHASH_ALL` (1), `SIGHASH_NONE` (2), or `SIGHASH_SINGLE` (3).
+/// - Undefined flag bits (`0x20`) and non-zero upper fork-id bits (`>= 0x100`) are rejected.
+pub fn validate_bsv_sighash_type(sighash_type: u32) -> Result<(), BitcoinError> {
+    if (sighash_type & SIGHASH_FORKID) == 0 {
+        return Err(BitcoinError::SpvFailed(format!(
+            "sighash type 0x{sighash_type:02x} is missing mandatory SIGHASH_FORKID"
+        )));
+    }
+    let base_scope = sighash_type & 0x1f;
+    if !matches!(base_scope, SIGHASH_ALL | SIGHASH_NONE | SIGHASH_SINGLE) {
+        return Err(BitcoinError::SpvFailed(format!(
+            "sighash type 0x{sighash_type:02x} has invalid base scope 0x{base_scope:02x}"
+        )));
+    }
+    let allowed_mask = 0x03 | SIGHASH_FORKID | SIGHASH_ANYONECANPAY;
+    if (sighash_type & !allowed_mask) != 0 {
+        return Err(BitcoinError::SpvFailed(format!(
+            "sighash type 0x{sighash_type:02x} contains undefined or non-BSV flag bits"
+        )));
+    }
+    Ok(())
+}
+
 /// Build the BIP-143 signature preimage (BSV `SIGHASH_FORKID`) for `input_index`.
 pub fn bip143_preimage(
     tx: &Transaction,
@@ -66,6 +91,7 @@ pub fn bip143_preimage(
     prev_satoshis: u64,
     sighash_type: u32,
 ) -> Result<Vec<u8>, BitcoinError> {
+    validate_bsv_sighash_type(sighash_type)?;
     let input = tx
         .inputs
         .get(input_index)
@@ -198,17 +224,16 @@ pub fn verify_p2pkh_input(
         return Ok(false);
     }
     let sig_len = unlocking[0] as usize;
-    if unlocking.len() < 1 + sig_len + 1 {
+    // Standard minimal pushdata for DER ECDSA signature (8..=72 bytes) + 1 sighash byte.
+    if !(9..=73).contains(&sig_len) || unlocking.len() < 1 + sig_len + 1 {
         return Ok(false);
     }
     let sig_full = &unlocking[1..1 + sig_len];
-    if sig_full.len() < 8 {
-        return Ok(false);
-    }
     let sighash_type = sig_full[sig_full.len() - 1] as u32;
+    validate_bsv_sighash_type(sighash_type)?;
     let der = &sig_full[..sig_full.len() - 1];
     let pk_len = unlocking[1 + sig_len] as usize;
-    if unlocking.len() != 1 + sig_len + 1 + pk_len {
+    if (pk_len != 33 && pk_len != 65) || unlocking.len() != 1 + sig_len + 1 + pk_len {
         return Ok(false);
     }
     let pk = &unlocking[2 + sig_len..];
@@ -407,5 +432,51 @@ mod tests {
         // but `hash160(wrong_pk)` does not match `prev_script`.
         sign_p2pkh_input(&mut tx, 0, &wrong, &prev_script, 5_000, SIGHASH_ALL_FORKID).unwrap();
         assert!(!verify_p2pkh_input(&tx, 0, &prev_script, 5_000).unwrap());
+    }
+
+    #[test]
+    fn enforces_mandatory_sighash_forkid_and_rejects_invalid_sighash_flags() {
+        let root = SecretKeyBytes::from_hex(&"11".repeat(32)).unwrap();
+        let prev_script = address_to_locking_script(&root.p2pkh_address(false).unwrap()).unwrap();
+        let tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "aa".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 4_000,
+                locking_script: prev_script.clone(),
+            }],
+            lock_time: 0,
+        };
+
+        // All 6 valid BSV SIGHASH_FORKID combinations succeed.
+        for valid in [
+            SIGHASH_ALL | SIGHASH_FORKID,
+            SIGHASH_NONE | SIGHASH_FORKID,
+            SIGHASH_SINGLE | SIGHASH_FORKID,
+            SIGHASH_ALL | SIGHASH_FORKID | SIGHASH_ANYONECANPAY,
+            SIGHASH_NONE | SIGHASH_FORKID | SIGHASH_ANYONECANPAY,
+            SIGHASH_SINGLE | SIGHASH_FORKID | SIGHASH_ANYONECANPAY,
+        ] {
+            assert!(validate_bsv_sighash_type(valid).is_ok(), "expected 0x{valid:x} valid");
+            assert!(bip143_sighash(&tx, 0, &prev_script, 5_000, valid).is_ok());
+        }
+
+        // Missing FORKID, invalid base scope (0 or 4), reserved bit (0x20), or non-zero upper fork id MUST fail.
+        for invalid in [0x00, 0x01, 0x02, 0x03, 0x40, 0x44, 0x61, 0x81, 0xc0, 0xc4, 0x141, 0xff] {
+            assert!(validate_bsv_sighash_type(invalid).is_err(), "expected 0x{invalid:x} rejected");
+            assert!(bip143_sighash(&tx, 0, &prev_script, 5_000, invalid).is_err());
+        }
+
+        // Tampering the sighash byte on a signed input from 0x41 -> 0x01 (stripping FORKID) MUST fail verify.
+        let mut signed = tx.clone();
+        sign_p2pkh_input(&mut signed, 0, &root, &prev_script, 5_000, SIGHASH_ALL_FORKID).unwrap();
+        let sig_len = signed.inputs[0].unlocking_script[0] as usize;
+        signed.inputs[0].unlocking_script[sig_len] = SIGHASH_ALL as u8;
+        assert!(verify_p2pkh_input(&signed, 0, &prev_script, 5_000).is_err());
     }
 }

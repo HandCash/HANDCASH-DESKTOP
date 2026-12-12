@@ -158,7 +158,7 @@ pub enum AccountMoveEvent {
     SendDirectError,
     SendBoxDone { nonce: String },
     SendBoxError(String),
-    Accepted,
+    Accepted { device_id: String },
     Record(RecordView),
     AnswerWindowElapsed,
     ReleaseWindowElapsed,
@@ -172,7 +172,7 @@ pub enum AccountMoveEffect {
     DialLink { device: String },
     SendDirect { seq: u64, device: String },
     SendBox { seq: u64 },
-    WatchAccept { nonce: String },
+    WatchAccept { nonce: String, device: Option<String> },
     WatchRecord,
     StartAnswerTimer { ms: u64 },
     StartReleaseTimer { ms: u64 },
@@ -196,6 +196,7 @@ impl AccountMoveMachine {
             AccountMoveState::AwaitingAccept => vec![
                 AccountMoveEffect::WatchAccept {
                     nonce: ctx.nonce.clone().unwrap_or_default(),
+                    device: ctx.device.clone(),
                 },
                 AccountMoveEffect::WatchRecord,
                 AccountMoveEffect::StartAnswerTimer {
@@ -316,8 +317,17 @@ impl HandCashChart for AccountMoveMachine {
                 ctx.detail = Some(err);
                 AccountMoveState::Failed
             }
-            (AccountMoveState::AwaitingAccept, AccountMoveEvent::Accepted) => {
-                AccountMoveState::AwaitingRelease
+            (AccountMoveState::AwaitingAccept, AccountMoveEvent::Accepted { device_id }) => {
+                // Bind release-accept to the recorded holder device_id (HC-S32-03).
+                let authorized = match ctx.device.as_deref() {
+                    Some(expected) => !expected.is_empty() && expected == device_id,
+                    None => !device_id.is_empty(),
+                };
+                if authorized {
+                    AccountMoveState::AwaitingRelease
+                } else {
+                    return (snapshot.clone(), Vec::new());
+                }
             }
             (AccountMoveState::AwaitingAccept, AccountMoveEvent::AnswerWindowElapsed) => {
                 AccountMoveState::Forcing
@@ -436,7 +446,16 @@ mod tests {
             nonce: "n-1".into(),
         });
         assert_eq!(actor.state_attr(), "awaitingAccept");
-        actor.send(AccountMoveEvent::Accepted);
+        // Release-accept from a non-holder device must be ignored (HC-S32-03).
+        let ignored = actor.send(AccountMoveEvent::Accepted {
+            device_id: "dev-rogue".into(),
+        });
+        assert!(ignored.is_empty());
+        assert_eq!(actor.state_attr(), "awaitingAccept");
+        // Release-accept from the recorded holder device advances to awaitingRelease.
+        actor.send(AccountMoveEvent::Accepted {
+            device_id: "dev-b".into(),
+        });
         assert_eq!(actor.state_attr(), "awaitingRelease");
         actor.send(AccountMoveEvent::Record(RecordView::Released { seq: 6 }));
         assert_eq!(actor.state_attr(), "taking");

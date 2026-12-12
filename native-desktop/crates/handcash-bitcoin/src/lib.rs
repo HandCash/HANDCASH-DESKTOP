@@ -14,6 +14,16 @@ pub mod recover;
 pub mod signer;
 pub mod tx;
 
+pub use beef::{verify_beef_spv, Beef, VerifiedBeef};
+pub use header::{
+    checkpoints_for_network, current_unix_secs, genesis_header, header_work, mainnet_checkpoint,
+    target_from_bits, testnet_checkpoint, verify_checkpoint_consistency, BlockHeader, ChainWork,
+    FnHeaderChain, HeaderChain, HeaderChainView, Network, BSV_GENESIS_TIME_MAINNET,
+    BSV_GENESIS_TIME_TESTNET, BSV_MAX_BACK_LINK, BSV_MAX_FUTURE_SECS, BSV_MAX_REORG,
+    BSV_POW_LIMIT_BE,
+};
+pub use signer::validate_bsv_sighash_type;
+
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

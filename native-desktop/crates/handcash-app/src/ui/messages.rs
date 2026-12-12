@@ -247,7 +247,7 @@ pub fn ChatThreadHeader(
                 onclick: move |_| {
                     if let Some(cb) = on_call {
                         cb.call(());
-                    } else {
+                    } else if crate::ui::friends::is_verified_friend_identity_key(&call_peer_id) {
                         let _ = crate::p2p_chat_calls::start_outgoing_call(&call_peer_id, &call_peer_label);
                     }
                 },
@@ -417,18 +417,30 @@ pub fn MessageBubble(
                         }
                     }
                 } else if let Some(ref att) = msg.attachment {
-                    a {
-                        class: if mine { "chat-bubble chat-file-card is-mine" } else { "chat-bubble chat-file-card" },
-                        href: "{att.url}",
-                        span { class: "chat-file-icon", aria_hidden: true, FileIcon { size: 22 } }
-                        span { class: "chat-file-copy",
-                            strong { "{att.name}" }
-                            span {
-                                "{format_file_size(att.size_bytes)} · "
-                                if mine { "Sent file" } else { "Download file" }
+                    if handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(&att.url) {
+                        a {
+                            class: if mine { "chat-bubble chat-file-card is-mine" } else { "chat-bubble chat-file-card" },
+                            href: "{att.url}",
+                            span { class: "chat-file-icon", aria_hidden: true, FileIcon { size: 22 } }
+                            span { class: "chat-file-copy",
+                                strong { "{att.name}" }
+                                span {
+                                    "{format_file_size(att.size_bytes)} · "
+                                    if mine { "Sent file" } else { "Download file" }
+                                }
                             }
+                            time { class: "chat-bubble-time", "{when}" }
                         }
-                        time { class: "chat-bubble-time", "{when}" }
+                    } else {
+                        div {
+                            class: if mine { "chat-bubble chat-file-card is-mine" } else { "chat-bubble chat-file-card" },
+                            span { class: "chat-file-icon", aria_hidden: true, FileIcon { size: 22 } }
+                            span { class: "chat-file-copy",
+                                strong { "{att.name}" }
+                                span { "{format_file_size(att.size_bytes)} · Unverified link blocked" }
+                            }
+                            time { class: "chat-bubble-time", "{when}" }
+                        }
                     }
                 } else {
                     div {

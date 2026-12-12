@@ -31,9 +31,9 @@ pub const HASH_LENGTH: usize = 32;
 pub const SALT_LENGTH: usize = 32;
 pub const NONCE_LENGTH: usize = 32;
 
-/// Upper bounds matching `ARGON2ID_MAX_*` in wallet-engine so malicious files cannot OOM.
-pub const MAX_ITERATIONS: u32 = 32;
-pub const MAX_MEMORY_KIB: u32 = 524_288; // 512 MiB
+/// Upper bounds matching BRC-39 §11.1 and `ARGON2ID_MAX_*` in wallet-engine so malicious files cannot OOM or CPU-DoS.
+pub const MAX_ITERATIONS: u32 = 20;
+pub const MAX_MEMORY_KIB: u32 = 262_144; // 256 MiB
 pub const MAX_PARALLELISM: u32 = 16;
 
 type Aes256Gcm32 = AesGcm<Aes256, U32>;
@@ -122,19 +122,11 @@ fn reject_nulls(val: &Value, path: &str) -> Result<(), Brc39Error> {
     }
 }
 
-fn derive_key(
-    password: &str,
-    salt: &[u8],
-    params: &Brc39Params,
-) -> Result<Zeroizing<[u8; HASH_LENGTH]>, Brc39Error> {
+/// Enforce BRC-39 §11.1 Argon2id parameter ceilings before any KDF work is executed (HC-S02-02).
+pub fn validate_argon2_params(params: &Brc39Params) -> Result<(), Brc39Error> {
     if params.iterations == 0 || params.iterations > MAX_ITERATIONS {
         return Err(Brc39Error::InvalidHeader(
             "Invalid BRC-39 Argon2id iterations".into(),
-        ));
-    }
-    if params.memory_kib == 0 || params.memory_kib > MAX_MEMORY_KIB {
-        return Err(Brc39Error::InvalidHeader(
-            "Invalid BRC-39 Argon2id memoryKiB".into(),
         ));
     }
     if params.parallelism == 0 || params.parallelism > MAX_PARALLELISM {
@@ -142,6 +134,21 @@ fn derive_key(
             "Invalid BRC-39 Argon2id parallelism".into(),
         ));
     }
+    let min_memory_kib = 8u32.saturating_mul(params.parallelism);
+    if params.memory_kib < min_memory_kib || params.memory_kib > MAX_MEMORY_KIB {
+        return Err(Brc39Error::InvalidHeader(
+            "Invalid BRC-39 Argon2id memoryKiB".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn derive_key(
+    password: &str,
+    salt: &[u8],
+    params: &Brc39Params,
+) -> Result<Zeroizing<[u8; HASH_LENGTH]>, Brc39Error> {
+    validate_argon2_params(params)?;
     let normalized: Zeroizing<String> = Zeroizing::new(password.nfc().collect());
     let argon_params = Params::new(
         params.memory_kib,
@@ -226,15 +233,17 @@ pub fn decrypt_brc39(bytes: &[u8], password: &str) -> Result<String, Brc39Error>
     }
     let salt_len = bytes[9] as usize;
     let nonce_len = bytes[10] as usize;
-    if salt_len == 0 {
+    if salt_len < 8 {
         return Err(Brc39Error::InvalidHeader(
             "Invalid BRC-39 salt length".into(),
         ));
     }
-    if nonce_len == 0 {
-        return Err(Brc39Error::InvalidHeader(
-            "Invalid BRC-39 nonce length".into(),
-        ));
+    if nonce_len != NONCE_LENGTH && nonce_len != 12 {
+        return Err(Brc39Error::InvalidHeader(if nonce_len == 0 {
+            "Invalid BRC-39 nonce length".into()
+        } else {
+            format!("Unsupported BRC-39 nonce length: {nonce_len}")
+        }));
     }
     let iterations = u32::from_be_bytes([bytes[11], bytes[12], bytes[13], bytes[14]]);
     let memory_kib = u32::from_be_bytes([bytes[15], bytes[16], bytes[17], bytes[18]]);
@@ -244,6 +253,13 @@ pub fn decrypt_brc39(bytes: &[u8], password: &str) -> Result<String, Brc39Error>
             "Invalid BRC-39 Argon2id hashLength".into(),
         ));
     }
+    let kdf_params = Brc39Params {
+        iterations,
+        memory_kib,
+        parallelism,
+    };
+    // Enforce BRC-39 §11.1 ceilings BEFORE payload slicing or KDF execution (HC-S02-02).
+    validate_argon2_params(&kdf_params)?;
     let payload_start = HEADER_LENGTH + salt_len + nonce_len;
     if bytes.len() <= payload_start + TAG_LENGTH {
         return Err(Brc39Error::InvalidHeader(
@@ -255,15 +271,7 @@ pub fn decrypt_brc39(bytes: &[u8], password: &str) -> Result<String, Brc39Error>
     let nonce = &bytes[HEADER_LENGTH + salt_len..payload_start];
     let ciphertext = &bytes[payload_start..];
 
-    let key_bytes = derive_key(
-        password,
-        salt,
-        &Brc39Params {
-            iterations,
-            memory_kib,
-            parallelism,
-        },
-    )?;
+    let key_bytes = derive_key(password, salt, &kdf_params)?;
 
     let plaintext = match nonce_len {
         NONCE_LENGTH => {
@@ -367,5 +375,62 @@ mod tests {
             ),
             Err(Brc39Error::InvalidDocument(_))
         ));
+    }
+
+    #[test]
+    fn rejects_argon2id_dos_headers_before_kdf() {
+        let doc = r#"{"brc":38,"schema":"brc-38","tables":{}}"#;
+        let valid = encrypt_brc39_with_params(doc, "pw", &fast_params()).unwrap();
+
+        // Exceeding MAX_ITERATIONS (20) must fail immediately with InvalidHeader.
+        for bad_iters in [0u32, MAX_ITERATIONS + 1, 32, u32::MAX] {
+            let mut buf = valid.clone();
+            buf[11..15].copy_from_slice(&bad_iters.to_be_bytes());
+            assert!(matches!(
+                decrypt_brc39(&buf, "pw"),
+                Err(Brc39Error::InvalidHeader(_))
+            ));
+        }
+
+        // Exceeding MAX_MEMORY_KIB (262_144 KiB = 256 MiB) or < 8*p must fail immediately.
+        for bad_mem in [0u32, 7, MAX_MEMORY_KIB + 1, 524_288, u32::MAX] {
+            let mut buf = valid.clone();
+            buf[15..19].copy_from_slice(&bad_mem.to_be_bytes());
+            assert!(matches!(
+                decrypt_brc39(&buf, "pw"),
+                Err(Brc39Error::InvalidHeader(_))
+            ));
+        }
+
+        // Parallelism out of bounds or memory_kib < 8 * parallelism.
+        for bad_p in [0u8, (MAX_PARALLELISM + 1) as u8] {
+            let mut buf = valid.clone();
+            buf[19] = bad_p;
+            assert!(matches!(
+                decrypt_brc39(&buf, "pw"),
+                Err(Brc39Error::InvalidHeader(_))
+            ));
+        }
+        {
+            let mut buf = valid.clone();
+            buf[19] = 4; // parallelism = 4 requires memory_kib >= 32
+            buf[15..19].copy_from_slice(&16u32.to_be_bytes());
+            assert!(matches!(
+                decrypt_brc39(&buf, "pw"),
+                Err(Brc39Error::InvalidHeader(_))
+            ));
+        }
+
+        // Unsupported nonce_len must be rejected BEFORE KDF execution.
+        {
+            let mut buf = valid.clone();
+            buf[10] = 24;
+            buf[11..15].copy_from_slice(&MAX_ITERATIONS.to_be_bytes());
+            buf[15..19].copy_from_slice(&MAX_MEMORY_KIB.to_be_bytes());
+            let start = std::time::Instant::now();
+            let err = decrypt_brc39(&buf, "pw");
+            assert!(matches!(err, Err(Brc39Error::InvalidHeader(_))));
+            assert!(start.elapsed() < std::time::Duration::from_millis(200));
+        }
     }
 }

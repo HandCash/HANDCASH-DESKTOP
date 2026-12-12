@@ -19,11 +19,12 @@ use handcash_bitcoin::tx::{Transaction, TxOutput};
 use handcash_engine::WalletEngine;
 use handcash_primitives::brc140::{
     create_brc140_shares, extend_brc140_shares, recover_root_key_from_brc140_shares,
-    seal_brc140_issued_set, unseal_brc140_issued_set, Brc140IssuedSet, BRC140_DEFAULT_THRESHOLD,
+    recover_root_key_from_brc140_shares_verified, seal_brc140_issued_set,
+    unseal_brc140_issued_set, Brc140IssuedSet, BRC140_DEFAULT_THRESHOLD,
     BRC140_DEFAULT_TOTAL, BRC140_ISSUED_SET_KEY_PREFIX,
 };
-use handcash_primitives::encoding::{encode_hex, sha256};
-use handcash_primitives::keys::{bap_id_for_deriver, KeyDeriver, MnemonicScheme};
+use handcash_primitives::encoding::{decode_hex, encode_hex, sha256};
+use handcash_primitives::keys::{bap_id_for_deriver, verify_ecdsa_der, KeyDeriver, MnemonicScheme};
 use handcash_primitives::vault::{
     change_vault_password, create_new_vault, generate_wrap_secret, restore_vault_from_mnemonic,
     restore_vault_from_root_key, unlock_vault_with_password, UnlockedVault, VaultRecord,
@@ -187,6 +188,9 @@ pub const TOOLBOX_DB_POINTER_V1_PREFIX: &str = "handcash.toolboxDatabasePointer.
 pub const TOOLBOX_DB_POINTER_LEGACY_PREFIX: &str = "handcash.toolbox.dbPointer.";
 
 /// Cached & live BSV/fiat exchange rates plus other-coin USD prices (compatible with `fx.ts` and `bsvMarket.ts`).
+/// Maximum age (15 minutes) for FX rates used to convert fiat-denominated sends (`HC-S29-04`).
+pub const FX_SEND_MAX_AGE_MS: i64 = 15 * 60 * 1000;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FxRates {
     pub per_bsv: HashMap<String, f64>,
@@ -377,6 +381,26 @@ impl FxRates {
             return None;
         }
         Some(sats as u64)
+    }
+
+    /// Whether `fetched_at_ms` is recent enough for fiat-denominated sends (`HC-S29-04`).
+    pub fn is_fresh_for_send(&self, now_ms: i64) -> bool {
+        self.fetched_at_ms > 0 && now_ms.saturating_sub(self.fetched_at_ms) <= FX_SEND_MAX_AGE_MS
+    }
+
+    /// Convert a positive fiat amount to base units only if market rates are fresh (`HC-S29-04`).
+    pub fn fiat_to_coin_units_fresh(
+        &self,
+        coin: MarketCoin,
+        fiat_amount: f64,
+        code: FiatCode,
+        now_ms: i64,
+    ) -> Result<u64, String> {
+        if !self.is_fresh_for_send(now_ms) {
+            return Err("Exchange rate is stale. Refresh rates or switch to coin units before sending.".into());
+        }
+        self.fiat_to_coin_units(coin, fiat_amount, code)
+            .ok_or_else(|| "Invalid fiat amount or unavailable exchange rate.".into())
     }
 
     /// Convert a positive fiat amount in `code` to base units of `coin`.
@@ -580,6 +604,17 @@ pub struct ResolvedIssuerDisplay {
     pub issuer_attested: bool,
 }
 
+enum ResolvedIdentityCard {
+    Profile {
+        profile: AccountProfileView,
+        bap: Option<VerifiedBapIdentity>,
+    },
+    Bap {
+        bap: VerifiedBapIdentity,
+        presented_key: Option<String>,
+    },
+}
+
 /// Per-batch issuer display resolver that hoists `verified_issuers` and `known_identity_names`
 /// once and memoizes per-(key, bap_id, attested) lookups across a large inventory.
 pub struct IssuerDisplayContext<'a> {
@@ -626,7 +661,7 @@ impl<'a> IssuerDisplayContext<'a> {
             return res;
         }
 
-        let own_profile = self.services.peer_identity_for(self.chain, &norm_key);
+        let own_profile = self.services.identity_profile_for(self.chain, &norm_key);
         // A copied BAP stamp does not bind its signer to that profile.
         let bap_identity = norm_bap
             .as_deref()
@@ -658,64 +693,18 @@ impl<'a> IssuerDisplayContext<'a> {
         }
 
         let res = if let Some(prof) = own_profile {
-            let verified_list = self
-                .verified_list
-                .get_or_insert_with(|| self.services.verified_issuers());
-            let known_names = self
-                .known_names
-                .get_or_insert_with(|| self.services.known_identity_names(self.chain));
             let resolved_bap = bap_identity
                 .as_ref()
-                .map(|b| b.bap_id.as_str())
-                .or(norm_bap.as_deref());
-            let trust = compute_issuer_trust_state(
-                &norm_key,
-                &prof.name,
-                resolved_bap,
-                verified_list,
-                known_names,
-            );
-            ResolvedIssuerDisplay {
-                identity_key: norm_key.clone(),
-                label: prof.name,
-                state: trust,
-                profile_id: Some(resolved_bap.map(ToString::to_string).unwrap_or(norm_key)),
-                image_url: prof.image_data_url,
+                .map(|b| b.bap_id.clone())
+                .or(norm_bap);
+            self.resolve_profile_display(
+                norm_key,
+                prof,
+                resolved_bap.as_deref(),
                 issuer_attested,
-            }
+            )
         } else if let Some(bap) = bap_identity {
-            let verified_list = self
-                .verified_list
-                .get_or_insert_with(|| self.services.verified_issuers());
-            let known_names = self
-                .known_names
-                .get_or_insert_with(|| self.services.known_identity_names(self.chain));
-            let filtered_known: Vec<(String, String)> = known_names
-                .iter()
-                .filter(|(id, _)| {
-                    !id.eq_ignore_ascii_case(&norm_key)
-                        && !bap
-                            .linked_identity_keys
-                            .iter()
-                            .any(|k| k.eq_ignore_ascii_case(id))
-                })
-                .cloned()
-                .collect();
-            let trust = compute_issuer_trust_state(
-                &bap.bap_id,
-                &bap.name,
-                Some(&bap.bap_id),
-                verified_list,
-                &filtered_known,
-            );
-            ResolvedIssuerDisplay {
-                identity_key: norm_key,
-                label: bap.name,
-                state: trust,
-                profile_id: Some(bap.bap_id),
-                image_url: bap.image_data_url,
-                issuer_attested,
-            }
+            self.resolve_bap_display(norm_key, None, bap, issuer_attested)
         } else if let Some(bid) = norm_bap {
             ResolvedIssuerDisplay {
                 identity_key: norm_key,
@@ -727,6 +716,21 @@ impl<'a> IssuerDisplayContext<'a> {
                 profile_id: Some(bid),
                 image_url: None,
                 issuer_attested,
+            }
+        } else if let Some(card) = self.services.identity_card_profile_for(self.chain, &norm_key) {
+            match card {
+                ResolvedIdentityCard::Profile { profile, bap } => {
+                    let resolved_bap = bap.as_ref().map(|b| b.bap_id.as_str());
+                    self.resolve_profile_display(norm_key, profile, resolved_bap, issuer_attested)
+                }
+                ResolvedIdentityCard::Bap { bap, presented_key } => {
+                    self.resolve_bap_display(
+                        norm_key,
+                        presented_key.as_deref(),
+                        bap,
+                        issuer_attested,
+                    )
+                }
             }
         } else {
             ResolvedIssuerDisplay {
@@ -740,6 +744,89 @@ impl<'a> IssuerDisplayContext<'a> {
         };
         self.cache.insert(cache_key, res.clone());
         res
+    }
+
+    fn resolve_profile_display(
+        &mut self,
+        norm_key: String,
+        prof: AccountProfileView,
+        resolved_bap: Option<&str>,
+        issuer_attested: bool,
+    ) -> ResolvedIssuerDisplay {
+        let verified_list = self
+            .verified_list
+            .get_or_insert_with(|| self.services.verified_issuers());
+        let known_names = self
+            .known_names
+            .get_or_insert_with(|| self.services.known_identity_names(self.chain));
+        let filtered_known: Vec<(String, String)> = known_names
+            .iter()
+            .filter(|(id, _)| {
+                !id.eq_ignore_ascii_case(&norm_key) && !id.eq_ignore_ascii_case(&prof.identity_key)
+            })
+            .cloned()
+            .collect();
+        let trust = compute_issuer_trust_state(
+            &prof.identity_key,
+            &prof.name,
+            resolved_bap,
+            verified_list,
+            &filtered_known,
+        );
+        ResolvedIssuerDisplay {
+            identity_key: norm_key,
+            label: prof.name,
+            state: trust,
+            profile_id: Some(
+                resolved_bap
+                    .map(ToString::to_string)
+                    .unwrap_or(prof.identity_key),
+            ),
+            image_url: prof.image_data_url,
+            issuer_attested,
+        }
+    }
+
+    fn resolve_bap_display(
+        &mut self,
+        norm_key: String,
+        presented_key: Option<&str>,
+        bap: VerifiedBapIdentity,
+        issuer_attested: bool,
+    ) -> ResolvedIssuerDisplay {
+        let verified_list = self
+            .verified_list
+            .get_or_insert_with(|| self.services.verified_issuers());
+        let known_names = self
+            .known_names
+            .get_or_insert_with(|| self.services.known_identity_names(self.chain));
+        let filtered_known: Vec<(String, String)> = known_names
+            .iter()
+            .filter(|(id, _)| {
+                !id.eq_ignore_ascii_case(&norm_key)
+                    && presented_key.is_none_or(|pk| !id.eq_ignore_ascii_case(pk))
+                    && !bap
+                        .linked_identity_keys
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(id))
+            })
+            .cloned()
+            .collect();
+        let trust = compute_issuer_trust_state(
+            &bap.bap_id,
+            &bap.name,
+            Some(&bap.bap_id),
+            verified_list,
+            &filtered_known,
+        );
+        ResolvedIssuerDisplay {
+            identity_key: norm_key,
+            label: bap.name,
+            state: trust,
+            profile_id: Some(bap.bap_id),
+            image_url: bap.image_data_url,
+            issuer_attested,
+        }
     }
 }
 
@@ -2957,15 +3044,6 @@ impl AppServices {
         out
     }
 
-    fn save_friends(&self, friends: &[FriendRecord]) -> Result<(), String> {
-        let scoped = self.friends_storage_key();
-        let json = serde_json::to_string(friends).map_err(|e| e.to_string())?;
-        if !self.durable.set(&scoped, &json, false) {
-            return Err("Failed to save friends to durable store.".into());
-        }
-        Ok(())
-    }
-
     pub fn add_friend(
         &self,
         recipient: &str,
@@ -2998,25 +3076,27 @@ impl AppServices {
             }
         };
 
-        let mut list = self.list_friends();
-        if let Some(existing) = list.iter().find(|f| f.identity_key == identity_key) {
-            return Err(format!(
-                "Already in your friends list as {}.",
-                existing.label
-            ));
-        }
+        let scoped = self.friends_storage_key();
         let now = now_ms();
-        let rec = FriendRecord {
-            id: format!("fr-{now}-{}", list.len() + 1),
-            label: default_label,
-            identity_key,
-            created_at: now,
-            handle,
-            messagebox: None,
-        };
-        list.push(rec.clone());
-        self.save_friends(&list)?;
-        Ok(rec)
+        self.durable
+            .update_json::<Vec<FriendRecord>, _, _>(&scoped, Vec::new, |list| {
+                if let Some(existing) = list.iter().find(|f| f.identity_key == identity_key) {
+                    return Err(format!(
+                        "Already in your friends list as {}.",
+                        existing.label
+                    ));
+                }
+                let rec = FriendRecord {
+                    id: format!("fr-{now}-{}", list.len() + 1),
+                    label: default_label,
+                    identity_key,
+                    created_at: now,
+                    handle,
+                    messagebox: None,
+                };
+                list.push(rec.clone());
+                Ok(rec)
+            })
     }
 
     pub fn update_friend_label(&self, id: &str, new_label: &str) -> Result<FriendRecord, String> {
@@ -3024,41 +3104,46 @@ impl AppServices {
         if trimmed.is_empty() {
             return Err("Contact name cannot be empty.".into());
         }
-        let mut list = self.list_friends();
-        let Some(pos) = list.iter().position(|f| f.id == id) else {
-            return Err("Friend not found.".into());
-        };
-        if list[pos].handle.is_some() {
-            return Err("Handle contacts cannot be renamed.".into());
-        }
-        list[pos].label = trimmed.to_string();
-        let updated = list[pos].clone();
-        self.save_friends(&list)?;
-        Ok(updated)
+        let scoped = self.friends_storage_key();
+        self.durable
+            .update_json::<Vec<FriendRecord>, _, _>(&scoped, Vec::new, |list| {
+                let Some(pos) = list.iter().position(|f| f.id == id) else {
+                    return Err("Friend not found.".into());
+                };
+                if list[pos].handle.is_some() {
+                    return Err("Handle contacts cannot be renamed.".into());
+                }
+                list[pos].label = trimmed.to_string();
+                Ok(list[pos].clone())
+            })
     }
 
     pub fn remove_friend(&self, id: &str) -> Result<(), String> {
-        let mut list = self.list_friends();
-        let before = list.len();
-        list.retain(|f| f.id != id);
-        if list.len() == before {
-            return Err("Friend not found.".into());
-        }
-        self.save_friends(&list)
+        let scoped = self.friends_storage_key();
+        self.durable
+            .update_json::<Vec<FriendRecord>, _, _>(&scoped, Vec::new, |list| {
+                let before = list.len();
+                list.retain(|f| f.id != id);
+                if list.len() == before {
+                    return Err("Friend not found.".into());
+                }
+                Ok(())
+            })
     }
 
     fn connected_apps_storage_key(&self) -> String {
         if let Some(s) = self.current_session_summary() {
             format!(
                 "{CONNECTED_APPS_STORAGE_KEY}:{}:{}",
-                s.chain, s.identity_key
+                s.chain,
+                s.identity_key.trim().to_ascii_lowercase()
             )
         } else {
             CONNECTED_APPS_STORAGE_KEY.to_string()
         }
     }
 
-    /// Read persisted BRC-73/116 monthly spendingAuthorization grant for an origin.
+    /// Read persisted BRC-73/116 monthly spendingAuthorization grant keyed by (canonical_origin, account).
     pub fn get_spending_authorization_grant(&self, origin: &str) -> Option<(u64, String, i64)> {
         let key = if let Some(s) = self.current_session_summary() {
             format!("handcash.spendingAuthorization.v1:wallet:{}:{}:{}", s.chain, s.account_index, s.identity_key.trim().to_ascii_lowercase())
@@ -3067,62 +3152,38 @@ impl AppServices {
         };
         let raw = self.durable.get(&key)?;
         let map: serde_json::Value = serde_json::from_str(&raw).ok()?;
-        let norm = crate::brc100_native::normalize_origin_host(origin);
-        let entry = map.get(&norm)?;
+        let canon = crate::brc100_native::canonical_origin_grant_key(origin);
+        let entry = map.get(&canon)?;
         let amount = entry.get("amountSats").and_then(|v| v.as_u64()).filter(|&n| n > 0)?;
         let desc = entry.get("description").and_then(|v| v.as_str()).unwrap_or_default().to_string();
         let granted_at = entry.get("grantedAt").and_then(|v| v.as_i64()).unwrap_or(0);
         Some((amount, desc, granted_at))
     }
 
-    /// Persist a BRC-73/116 monthly spendingAuthorization grant for an origin.
+    /// Persist a BRC-73/116 monthly spendingAuthorization grant keyed by (canonical_origin, account).
     pub fn set_spending_authorization_grant(&self, origin: &str, amount_sats: u64, description: &str) {
         let Some(s) = self.current_session_summary() else { return; };
         if amount_sats == 0 { return; }
         let key = format!("handcash.spendingAuthorization.v1:wallet:{}:{}:{}", s.chain, s.account_index, s.identity_key.trim().to_ascii_lowercase());
-        let mut map: serde_json::Map<String, serde_json::Value> = self
-            .durable
-            .get(&key)
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
-        let norm = crate::brc100_native::normalize_origin_host(origin);
-        map.insert(norm, serde_json::json!({
-            "amountSats": amount_sats,
-            "description": description.trim(),
-            "grantedAt": now_ms(),
-        }));
-        if let Ok(json) = serde_json::to_string(&map) {
-            let _ = self.durable.set(&key, &json, false);
-        }
+        let canon = crate::brc100_native::canonical_origin_grant_key(origin);
+        let desc = description.trim().to_string();
+        let _ = self.durable.update_json::<serde_json::Map<String, serde_json::Value>, _, _>(
+            &key,
+            serde_json::Map::new,
+            |map| {
+                map.insert(canon, serde_json::json!({
+                    "amountSats": amount_sats,
+                    "description": desc,
+                    "grantedAt": now_ms(),
+                }));
+                Ok(())
+            },
+        );
     }
 
-    /// Sum satoshis spent by an origin in recorded app activity since `since_ms` (used for 24h UI & Auto-pay/BRC-73 caps).
+    /// Sum satoshis spent (settled + in-flight) by (canonical_origin, account) since since_ms.
     pub fn get_origin_spent_sats_since(&self, origin: &str, since_ms: i64) -> u64 {
-        let norm = crate::brc100_native::normalize_origin_host(origin);
-        if norm.is_empty() {
-            return 0;
-        }
-        let Some(summary) = self.current_session_summary() else {
-            return 0;
-        };
-        let rows = self.read_app_activity_rows(&summary);
-        let mut total: u64 = 0;
-        for row in rows {
-            let at = row.get("at").and_then(|v| v.as_i64()).unwrap_or(0);
-            if at < since_ms {
-                continue;
-            }
-            let row_origin = row.get("origin").and_then(|v| v.as_str()).unwrap_or_default();
-            if crate::brc100_native::normalize_origin_host(row_origin) != norm {
-                continue;
-            }
-            let kind = row.get("kind").and_then(|v| v.as_str()).unwrap_or_default();
-            if kind == "spent" || kind == "send" {
-                let sats = row.get("sats").and_then(|v| v.as_i64()).unwrap_or(0).unsigned_abs();
-                total = total.saturating_add(sats);
-            }
-        }
-        total
+        crate::brc100_native::get_origin_spent_sats_since(self, origin, since_ms)
     }
 
     /// Signal the UI that a local BRC-100 app requested access while the wallet is locked.
@@ -3133,25 +3194,23 @@ impl AppServices {
 
     fn auto_pay_storage_key(&self) -> String {
         if let Some(s) = self.current_session_summary() {
-            format!("{AUTO_PAY_STORAGE_KEY}:{}:{}", s.chain, s.identity_key)
+            format!("{AUTO_PAY_STORAGE_KEY}:{}:{}", s.chain, s.identity_key.trim().to_ascii_lowercase())
         } else {
             AUTO_PAY_STORAGE_KEY.to_string()
         }
     }
 
-    /// Read persisted BRC-100 auto-pay settings for an origin (1:1 with `src/wallet/autoPay.ts`).
+    /// Read persisted BRC-100 auto-pay settings keyed by (canonical_origin, account).
     pub fn get_auto_pay_settings(&self, origin: &str) -> Option<AutoPayRecord> {
         let scoped = self.auto_pay_storage_key();
-        let raw = self
-            .durable
-            .get(&scoped)
-            .or_else(|| self.durable.get(AUTO_PAY_STORAGE_KEY))?;
+        let raw = self.durable.get(&scoped)?;
         let map: std::collections::HashMap<String, AutoPayRecord> = serde_json::from_str(&raw).ok()?;
-        let norm = crate::brc100_native::normalize_origin_host(origin);
-        map.get(&norm).cloned()
+        let canon = crate::brc100_native::canonical_origin_grant_key(origin);
+        map.get(&canon).cloned()
     }
 
-    /// Persist BRC-100 auto-pay settings for an origin (1:1 with `src/wallet/autoPay.ts`).
+    /// Persist BRC-100 auto-pay settings keyed by (canonical_origin, account).
+    /// Rejects zero, negative, non-finite, or out-of-range limits when enabling auto-pay.
     pub fn set_auto_pay_settings(
         &self,
         origin: &str,
@@ -3159,28 +3218,36 @@ impl AppServices {
         max_usd: f64,
         window_hours: u32,
     ) -> Result<(), String> {
-        let scoped = self.auto_pay_storage_key();
-        let raw = self
-            .durable
-            .get(&scoped)
-            .or_else(|| self.durable.get(AUTO_PAY_STORAGE_KEY));
-        let mut map: std::collections::HashMap<String, AutoPayRecord> = raw
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        let norm = crate::brc100_native::normalize_origin_host(origin);
-        map.insert(
-            norm,
-            AutoPayRecord {
-                enabled,
-                max_usd: if max_usd.is_finite() && max_usd > 0.0 { max_usd } else { 10.0 },
-                window_hours: window_hours.clamp(1, 744),
-                updated_at: now_ms(),
-            },
-        );
-        let json = serde_json::to_string(&map).map_err(|e| e.to_string())?;
-        if !self.durable.set(&scoped, &json, false) {
-            return Err("Failed to save auto-pay settings.".into());
+        if enabled {
+            if !max_usd.is_finite() || max_usd <= 0.0 {
+                return Err("Auto-pay max USD must be a positive finite number.".into());
+            }
+            if window_hours == 0 || window_hours > 744 {
+                return Err("Auto-pay window hours must be between 1 and 744.".into());
+            }
         }
+        let scoped = self.auto_pay_storage_key();
+        let canon = crate::brc100_native::canonical_origin_grant_key(origin);
+        let safe_usd = if enabled { max_usd } else if max_usd.is_finite() && max_usd > 0.0 { max_usd } else { 0.0 };
+        let safe_hours = if enabled { window_hours } else { window_hours.min(744) };
+        self.durable
+            .update_json::<std::collections::HashMap<String, AutoPayRecord>, _, _>(
+                &scoped,
+                std::collections::HashMap::new,
+                |map| {
+                    map.insert(
+                        canon,
+                        AutoPayRecord {
+                            enabled,
+                            max_usd: safe_usd,
+                            window_hours: safe_hours,
+                            updated_at: now_ms(),
+                        },
+                    );
+                    Ok(())
+                },
+            )
+            .map_err(|_| "Failed to save auto-pay settings.".to_string())?;
         self.notify_snapshot_changed();
         Ok(())
     }
@@ -3194,10 +3261,7 @@ impl AppServices {
                 }
             }
         }
-        let raw = self
-            .durable
-            .get(&scoped)
-            .or_else(|| self.durable.get(CONNECTED_APPS_STORAGE_KEY));
+        let raw = self.durable.get(&scoped);
         let mut list: Vec<ConnectedAppRecord> = raw
             .and_then(|s| serde_json::from_str::<Vec<ConnectedAppRecord>>(&s).ok())
             .unwrap_or_default();
@@ -3248,14 +3312,14 @@ impl AppServices {
 
     pub fn save_connected_app(&self, record: ConnectedAppRecord) -> Result<(), String> {
         let scoped = self.connected_apps_storage_key();
-        let mut list = self.list_connected_apps();
         let norm = crate::brc100_native::canonical_origin_grant_key(&record.origin);
-        list.retain(|a| crate::brc100_native::canonical_origin_grant_key(&a.origin) != norm);
-        list.insert(0, record);
-        let json = serde_json::to_string(&list).map_err(|e| e.to_string())?;
-        if !self.durable.set(&scoped, &json, false) {
-            return Err("Failed to save connected apps.".into());
-        }
+        self.durable
+            .update_json::<Vec<ConnectedAppRecord>, _, _>(&scoped, Vec::new, |list| {
+                list.retain(|a| crate::brc100_native::canonical_origin_grant_key(&a.origin) != norm);
+                list.insert(0, record);
+                Ok(())
+            })
+            .map_err(|_| "Failed to save connected apps.".to_string())?;
         self.invalidate_connected_apps_cache();
         self.notify_snapshot_changed();
         Ok(())
@@ -3263,22 +3327,21 @@ impl AppServices {
 
     pub fn set_connected_app_accept_incoming(&self, origin: &str, enabled: bool) -> Result<(), String> {
         let scoped = self.connected_apps_storage_key();
-        let mut list = self.list_connected_apps();
         let norm = crate::brc100_native::canonical_origin_grant_key(origin);
-        let mut updated = false;
-        for app in list.iter_mut() {
-            if crate::brc100_native::canonical_origin_grant_key(&app.origin) == norm {
-                app.accept_incoming_funds = Some(enabled);
-                updated = true;
-            }
-        }
-        if !updated {
-            return Err("App not found.".into());
-        }
-        let json = serde_json::to_string(&list).map_err(|e| e.to_string())?;
-        if !self.durable.set(&scoped, &json, false) {
-            return Err("Failed to save connected apps.".into());
-        }
+        self.durable
+            .update_json::<Vec<ConnectedAppRecord>, _, _>(&scoped, Vec::new, |list| {
+                let mut updated = false;
+                for app in list.iter_mut() {
+                    if crate::brc100_native::canonical_origin_grant_key(&app.origin) == norm {
+                        app.accept_incoming_funds = Some(enabled);
+                        updated = true;
+                    }
+                }
+                if !updated {
+                    return Err("App not found.".into());
+                }
+                Ok(())
+            })?;
         self.invalidate_connected_apps_cache();
         self.notify_snapshot_changed();
         Ok(())
@@ -3286,18 +3349,18 @@ impl AppServices {
 
     pub fn revoke_connected_app(&self, origin: &str) -> Result<(), String> {
         let scoped = self.connected_apps_storage_key();
-        let mut list = self.list_connected_apps();
         let norm = crate::brc100_native::canonical_origin_grant_key(origin);
-        let before = list.len();
-        list.retain(|a| crate::brc100_native::canonical_origin_grant_key(&a.origin) != norm);
         crate::brc100_native::revoke_session_grant(origin);
-        if list.len() == before {
-            return Err("App not found.".into());
-        }
-        let json = serde_json::to_string(&list).map_err(|e| e.to_string())?;
-        if !self.durable.set(&scoped, &json, false) {
-            return Err("Failed to save connected apps.".into());
-        }
+        crate::brc100_native::purge_origin_spending_state(self, origin);
+        self.durable
+            .update_json::<Vec<ConnectedAppRecord>, _, _>(&scoped, Vec::new, |list| {
+                let before = list.len();
+                list.retain(|a| crate::brc100_native::canonical_origin_grant_key(&a.origin) != norm);
+                if list.len() == before {
+                    return Err("App not found.".into());
+                }
+                Ok(())
+            })?;
         self.invalidate_connected_apps_cache();
         if let Some(summary) = self.current_session_summary() {
             let name = norm.strip_prefix("www.").unwrap_or(&norm);
@@ -3388,14 +3451,21 @@ impl AppServices {
         let handle = active.vault.record.handle.clone();
         let testnet = chain != "main";
 
-        // BRC-249 guard: never open or activate a signing engine for an account held elsewhere.
+        // BRC-249 guard (HC-S30-05): fail closed on missing/corrupt vault-accounts store
+        // for non-primary accounts and never activate a signing engine for an account held elsewhere.
         let store_key = format!("{VAULT_ACCOUNTS_PREFIX}{master_ik}");
-        if let Some(raw) = self.durable.get(&store_key) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                if let Some(arr) = v.get("accounts").and_then(Value::as_array) {
-                    if let Some(item) = arr.iter().find(|a| {
-                        a.get("index").and_then(Value::as_u64) == Some(target_index as u64)
-                    }) {
+        match self.durable.try_get(&store_key) {
+            Ok(Some(raw)) => {
+                let v = serde_json::from_str::<Value>(&raw).map_err(|_| {
+                    "Vault accounts store is unreadable; refusing to switch wallets.".to_string()
+                })?;
+                let arr = v.get("accounts").and_then(Value::as_array).ok_or_else(|| {
+                    "Vault accounts store is malformed; refusing to switch wallets.".to_string()
+                })?;
+                match arr.iter().find(|a| {
+                    a.get("index").and_then(Value::as_u64) == Some(target_index as u64)
+                }) {
+                    Some(item) => {
                         let held_here = item
                             .get("holding")
                             .and_then(|h| h.get("kind"))
@@ -3409,7 +3479,24 @@ impl AppServices {
                             );
                         }
                     }
+                    None if target_index != 0 => {
+                        return Err(
+                            "Vault account entry is missing; refusing to switch wallets.".into(),
+                        );
+                    }
+                    None => {}
                 }
+            }
+            Ok(None) if target_index != 0 => {
+                return Err(
+                    "Vault accounts store is missing; refusing to switch to sub-account.".into(),
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(format!(
+                    "Could not read vault accounts store; refusing to switch wallets: {e}"
+                ));
             }
         }
 
@@ -3441,49 +3528,58 @@ impl AppServices {
         }
         crate::brc100_native::revoke_pending_handcash_imports(None);
 
-        // Persist `activeIndex` (and ensure the target account entry exists, clearing any
-        // persisted `viewedIndex`) in `handcash.vault-accounts.v1:<masterIdentityKey>`.
-        let mut store_val = self
-            .durable
-            .get(&store_key)
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .unwrap_or_else(|| {
-                serde_json::json!({
+        // Atomically persist `activeIndex` (clearing `viewedIndex`) via DurableStore::update (HC-S30-05).
+        let master_ik_for_update = master_ik.clone();
+        let active_ik_for_update = active_ik.clone();
+        self.durable.update(&store_key, |current| {
+            let mut store_val = match current {
+                Some(raw) => serde_json::from_str::<Value>(&raw)
+                    .map_err(|e| format!("corrupt vault accounts store: {e}"))?,
+                None if target_index == 0 => serde_json::json!({
                     "version": 1,
-                    "masterIdentityKey": master_ik,
-                    "activeIndex": target_index,
+                    "masterIdentityKey": master_ik_for_update,
+                    "activeIndex": 0,
                     "accounts": [{
                         "index": 0,
                         "name": "Primary",
-                        "identityKey": master_ik,
+                        "identityKey": master_ik_for_update,
+                        "holding": { "kind": "here" }
                     }]
-                })
-            });
-        if let Some(arr) = store_val.get_mut("accounts").and_then(Value::as_array_mut) {
-            if !arr
+                }),
+                None => {
+                    return Err(
+                        "Vault accounts store is missing; refusing to update active wallet.".into(),
+                    );
+                }
+            };
+            let arr = store_val
+                .get_mut("accounts")
+                .and_then(Value::as_array_mut)
+                .ok_or_else(|| "Vault accounts store missing accounts array.".to_string())?;
+            let has_target = arr
                 .iter()
-                .any(|a| a.get("index").and_then(Value::as_u64) == Some(target_index as u64))
-            {
-                let name = if target_index == 0 {
-                    "Primary".to_string()
+                .any(|a| a.get("index").and_then(Value::as_u64) == Some(target_index as u64));
+            if !has_target {
+                if target_index == 0 {
+                    arr.push(serde_json::json!({
+                        "index": 0,
+                        "name": "Primary",
+                        "identityKey": active_ik_for_update,
+                        "holding": { "kind": "here" }
+                    }));
                 } else {
-                    format!("Wallet {target_index}")
-                };
-                arr.push(serde_json::json!({
-                    "index": target_index,
-                    "name": name,
-                    "identityKey": active_ik,
-                    "holding": { "kind": "here" }
-                }));
+                    return Err(
+                        "Vault account entry is missing; refusing to update active wallet.".into(),
+                    );
+                }
             }
-        }
-        if let Some(obj) = store_val.as_object_mut() {
-            obj.insert("activeIndex".into(), Value::from(target_index));
-            obj.remove("viewedIndex");
-        }
-        if let Ok(json) = serde_json::to_string(&store_val) {
-            let _ = self.durable.set(&store_key, &json, false);
-        }
+            if let Some(obj) = store_val.as_object_mut() {
+                obj.insert("activeIndex".into(), Value::from(target_index));
+                obj.remove("viewedIndex");
+            }
+            let encoded = serde_json::to_string(&store_val).map_err(|e| e.to_string())?;
+            Ok(Some(encoded))
+        })?;
 
         let summary = SessionSummary {
             handle,
@@ -3497,9 +3593,11 @@ impl AppServices {
             has_mnemonic: active.vault.mnemonic.is_some(),
             derivation: active.summary.derivation.clone(),
         };
+        let migrated_root = deriver.root_key().clone();
         active.deriver = deriver;
         active.summary = summary.clone();
         drop(guard);
+        let _ = self.migrate_legacy_plaintext_issuer_keys(&summary, &migrated_root);
         self.brc100.set_account_context(Some(format!(
             "{}:{}:{}",
             summary.account_id, summary.account_index, summary.generation
@@ -3520,35 +3618,24 @@ impl AppServices {
     }
 
     /// Create and activate a new BRC-208 vault sub-account on this device.
+    /// Uses atomic `DurableStore::update_with` so concurrent callers cannot collide on index (HC-S30-05).
     pub fn create_vault_account(&self) -> Result<(VaultAccountRow, SessionSummary), String> {
-        let existing = self.list_vault_accounts();
-        let next_index = existing
-            .iter()
-            .map(|a| a.index)
-            .max()
-            .map(|m| m + 1)
-            .unwrap_or(1);
-        let (master_ik, new_ik) = {
+        let (master_ik, master) = {
             let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
             let active = guard
                 .as_ref()
                 .ok_or_else(|| "Unlock the vault before creating a wallet.".to_string())?;
-            let ik = active
-                .vault
-                .master
-                .account_identity_key(next_index)
-                .map_err(|e| e.to_string())?;
-            (active.vault.record.identity_key.clone(), ik)
+            (
+                active.vault.record.identity_key.clone(),
+                active.vault.master.clone(),
+            )
         };
-
-        let name = format!("Wallet {next_index}");
         let store_key = format!("{VAULT_ACCOUNTS_PREFIX}{master_ik}");
-        let mut store_val = self
-            .durable
-            .get(&store_key)
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .unwrap_or_else(|| {
-                serde_json::json!({
+        let (next_index, name, new_ik) = self.durable.update_with(&store_key, |current| {
+            let mut store_val = match current {
+                Some(raw) => serde_json::from_str::<Value>(&raw)
+                    .map_err(|e| format!("Vault accounts store is corrupt: {e}"))?,
+                None => serde_json::json!({
                     "version": 1,
                     "masterIdentityKey": master_ik,
                     "activeIndex": 0,
@@ -3556,25 +3643,33 @@ impl AppServices {
                         "index": 0,
                         "name": "Primary",
                         "identityKey": master_ik,
+                        "holding": { "kind": "here" }
                     }]
-                })
-            });
-        if let Some(arr) = store_val.get_mut("accounts").and_then(Value::as_array_mut) {
-            if !arr
+                }),
+            };
+            let arr = store_val
+                .get_mut("accounts")
+                .and_then(Value::as_array_mut)
+                .ok_or_else(|| "Vault accounts store missing accounts array.".to_string())?;
+            let next_index = arr
                 .iter()
-                .any(|a| a.get("index").and_then(Value::as_u64) == Some(next_index as u64))
-            {
-                arr.push(serde_json::json!({
-                    "index": next_index,
-                    "name": name,
-                    "identityKey": new_ik,
-                    "holding": { "kind": "here" }
-                }));
-            }
-        }
-        if let Ok(json) = serde_json::to_string(&store_val) {
-            let _ = self.durable.set(&store_key, &json, false);
-        }
+                .filter_map(|a| a.get("index").and_then(Value::as_u64))
+                .max()
+                .map(|m| (m + 1) as u32)
+                .unwrap_or(1);
+            let new_ik = master
+                .account_identity_key(next_index)
+                .map_err(|e| e.to_string())?;
+            let name = format!("Wallet {next_index}");
+            arr.push(serde_json::json!({
+                "index": next_index,
+                "name": name,
+                "identityKey": new_ik,
+                "holding": { "kind": "here" }
+            }));
+            let encoded = serde_json::to_string(&store_val).map_err(|e| e.to_string())?;
+            Ok((Some(encoded), (next_index, name, new_ik)))
+        })?;
         let summary = self.switch_vault_account(next_index)?;
         let row = VaultAccountRow {
             index: next_index,
@@ -3617,6 +3712,7 @@ impl AppServices {
 
     /// Persist or clear the currently viewed (elsewhere-held) account index across restarts
     /// without mutating `activeIndex` or activating a signing engine.
+    /// Migrated to atomic `DurableStore::update`; fails closed when the vault-accounts entry is missing (HC-S30-05).
     pub fn set_persisted_viewed_account_index(&self, target_index: Option<u32>) {
         let Some(master_ik) = self
             .session
@@ -3627,23 +3723,15 @@ impl AppServices {
             return;
         };
         let store_key = format!("{VAULT_ACCOUNTS_PREFIX}{master_ik}");
-        let mut store_val = self
-            .durable
-            .get(&store_key)
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .unwrap_or_else(|| {
-                serde_json::json!({
-                    "version": 1,
-                    "masterIdentityKey": master_ik,
-                    "activeIndex": 0,
-                    "accounts": [{
-                        "index": 0,
-                        "name": "Primary",
-                        "identityKey": master_ik,
-                    }]
-                })
-            });
-        if let Some(obj) = store_val.as_object_mut() {
+        let _ = self.durable.update(&store_key, |current| {
+            let Some(raw) = current else {
+                return Ok(None);
+            };
+            let mut store_val = serde_json::from_str::<Value>(&raw)
+                .map_err(|e| format!("corrupt vault accounts store: {e}"))?;
+            let obj = store_val
+                .as_object_mut()
+                .ok_or_else(|| "vault accounts store must be an object".to_string())?;
             match target_index {
                 Some(idx) => {
                     obj.insert("viewedIndex".into(), Value::from(idx));
@@ -3652,10 +3740,9 @@ impl AppServices {
                     obj.remove("viewedIndex");
                 }
             }
-        }
-        if let Ok(json) = serde_json::to_string(&store_val) {
-            let _ = self.durable.set(&store_key, &json, false);
-        }
+            let encoded = serde_json::to_string(&store_val).map_err(|e| e.to_string())?;
+            Ok(Some(encoded))
+        });
     }
 
     pub fn subscribe_patches(&self) -> watch::Receiver<u64> {
@@ -4351,6 +4438,7 @@ impl AppServices {
             has_mnemonic: unlocked.mnemonic.is_some(),
             derivation,
         };
+        let migrated_root = deriver.root_key().clone();
         let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(ActiveSession {
             vault: unlocked,
@@ -4358,6 +4446,7 @@ impl AppServices {
             summary: summary.clone(),
         });
         drop(guard);
+        let _ = self.migrate_legacy_plaintext_issuer_keys(&summary, &migrated_root);
         self.brc100.set_account_context(Some(format!(
             "{}:{}:{}",
             summary.account_id, summary.account_index, summary.generation
@@ -4409,6 +4498,11 @@ impl AppServices {
         Ok((summary, phrase))
     }
 
+    /// True when a vault file or vault record already exists on this device.
+    pub fn has_existing_vault(&self) -> bool {
+        self.durable.has_vault_file() || self.load_vault_record().is_some()
+    }
+
     pub fn restore_vault(
         &self,
         handle: &str,
@@ -4418,13 +4512,19 @@ impl AppServices {
         chain: &str,
         scheme: MnemonicScheme,
     ) -> Result<SessionSummary, String> {
+        if self.has_existing_vault() {
+            return Err(
+                "A wallet already exists on this device. Wipe the existing wallet in Settings before restoring another wallet."
+                    .into(),
+            );
+        }
         let unlocked =
             restore_vault_from_mnemonic(handle, mnemonic, passphrase, password, chain, scheme)
                 .map_err(|e| e.to_string())?;
         let json = serde_json::to_string(&unlocked.record).map_err(|e| e.to_string())?;
-        if !self.durable.set(VAULT_STORAGE_KEY, &json, true) {
-            return Err("Failed to save restored vault to durable store.".into());
-        }
+        self.durable
+            .try_set(VAULT_STORAGE_KEY, &json, false)
+            .map_err(|e| format!("Failed to save restored vault to durable store: {e}"))?;
         self.activate_unlocked(unlocked)
     }
 
@@ -4464,14 +4564,20 @@ impl AppServices {
         root_key_hex: &str,
         chain: &str,
     ) -> Result<(SessionSummary, String), String> {
+        if self.has_existing_vault() {
+            return Err(
+                "A wallet already exists on this device. Wipe the existing wallet in Settings before restoring another wallet."
+                    .into(),
+            );
+        }
         let wrap = generate_wrap_secret();
         let wrap_str = wrap.as_str().to_string();
         let unlocked = restore_vault_from_root_key(handle, root_key_hex, &wrap_str, chain)
             .map_err(|e| e.to_string())?;
         let json = serde_json::to_string(&unlocked.record).map_err(|e| e.to_string())?;
-        if !self.durable.set(VAULT_STORAGE_KEY, &json, true) {
-            return Err("Failed to save restored vault to durable store.".into());
-        }
+        self.durable
+            .try_set(VAULT_STORAGE_KEY, &json, false)
+            .map_err(|e| format!("Failed to save restored vault to durable store: {e}"))?;
         let sum = self.activate_unlocked(unlocked)?;
         let _ = self.mark_keys_backup_confirmed("key");
         Ok((sum, wrap_str))
@@ -4484,6 +4590,12 @@ impl AppServices {
         &self,
         transfer: &crate::scan_login::VaultTransfer,
     ) -> Result<(SessionSummary, String), String> {
+        if self.has_existing_vault() {
+            return Err(
+                "A wallet already exists on this device. Wipe the existing wallet in Settings before signing in with another wallet."
+                    .into(),
+            );
+        }
         let master = transfer.to_vault_master()?;
         let wrap = generate_wrap_secret();
         let wrap_str = wrap.as_str().to_string();
@@ -4497,9 +4609,9 @@ impl AppServices {
         .map_err(|e| e.to_string())?;
         let master_ik = record.identity_key.clone();
         let record_json = serde_json::to_string(&record).map_err(|e| e.to_string())?;
-        if !self.durable.set(VAULT_STORAGE_KEY, &record_json, true) {
-            return Err("Failed to save approved vault to durable store.".into());
-        }
+        self.durable
+            .try_set(VAULT_STORAGE_KEY, &record_json, false)
+            .map_err(|e| format!("Failed to save approved vault to durable store: {e}"))?;
 
         let mut reserved_index: u32 = 0;
         if let Some(sent) = transfer.accounts.as_ref() {
@@ -4575,9 +4687,10 @@ impl AppServices {
                             "takeover": false,
                             "discovered": false,
                         });
-                        if let Ok(raw) = serde_json::to_string(&store_doc) {
-                            let _ = self.durable.set(&store_key, &raw, false);
-                        }
+                        let raw = serde_json::to_string(&store_doc).map_err(|e| e.to_string())?;
+                        self.durable
+                            .try_set(&store_key, &raw, false)
+                            .map_err(|e| format!("Failed to save vault accounts: {e}"))?;
                     }
                 }
             }
@@ -5659,11 +5772,8 @@ impl AppServices {
                     item.mime = m.to_string();
                 }
             }
-            if rec.get("proven").and_then(Value::as_bool) == Some(true)
-                || rec.get("authenticity").and_then(Value::as_str) == Some("brc150")
-            {
-                item.authenticity_status = "brc150".into();
-            }
+            // HC-S44-02: never promote an item to proven BRC-150 from display list cache metadata.
+            // Only full cryptographic BRC-150 verification (or legacy proven pin) may mark an item proven.
             if item.issuer_key.is_none() {
                 if let Some(iss) = rec
                     .get("issuer")
@@ -5964,8 +6074,7 @@ impl AppServices {
                                 let proven_ok = if let Some(vo) = val.as_object() {
                                     match vo.get("tier").and_then(Value::as_str) {
                                         Some("brc150" | "brc156") => true,
-                                        Some("unproven") => false,
-                                        _ => true,
+                                        _ => false,
                                     }
                                 } else {
                                     val.as_bool() == Some(true)
@@ -6671,7 +6780,7 @@ impl AppServices {
                             .flatten()
                             .filter(|(k, _)| k == "beef")
                             .map(|(_, b)| b);
-                        let _ = self.engine.block_on(
+                        if self.engine.block_on(
                             crate::messagebox::deliver_brc29_payment_notice(
                                 self,
                                 &root,
@@ -6680,7 +6789,15 @@ impl AppServices {
                                 &notice,
                                 beef.as_deref(),
                             ),
-                        );
+                        ) {
+                            crate::native_services::settle_journal_notice(
+                                self,
+                                &summary.chain,
+                                &summary.identity_key,
+                                &notice.txid,
+                                notice.output_index,
+                            );
+                        }
                     }
                 }
             }
@@ -6691,6 +6808,12 @@ impl AppServices {
                     &summary.identity_key,
                     txid,
                     "void",
+                );
+                crate::native_services::void_journal_notices(
+                    self,
+                    &summary.chain,
+                    &summary.identity_key,
+                    &[txid.to_string()],
                 );
             }
             handcash_engine::RebroadcastResult::Unavailable { .. } => {}
@@ -7365,21 +7488,25 @@ impl AppServices {
         list
     }
 
-    /// Persist or update a swap record for the active account.
+    /// Persist or update a swap record for the active account atomically (`HC-S24-04`, `HC-S29-01`).
     pub fn save_swap_record(&self, record: crate::swap_service::SwapRecord) {
         let Some(key) = self.swap_records_storage_key() else {
             return;
         };
-        let mut list = self.list_swap_records();
-        if let Some(pos) = list.iter().position(|r| r.id == record.id) {
-            list[pos] = record;
-        } else {
-            list.insert(0, record);
-        }
-        list.truncate(50);
-        if let Ok(raw) = serde_json::to_string(&list) {
-            let _ = self.durable.set(&key, &raw, false);
-        }
+        let _ = self.durable.update_json::<Vec<crate::swap_service::SwapRecord>, _, _>(
+            &key,
+            Vec::new,
+            |list| {
+                list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+                if let Some(pos) = list.iter().position(|r| r.id == record.id) {
+                    list[pos] = record;
+                } else {
+                    list.insert(0, record);
+                }
+                list.truncate(50);
+                Ok(())
+            },
+        );
     }
 
     /// Validate a multi-coin send target and estimate its network fee in base units.
@@ -7540,8 +7667,7 @@ impl AppServices {
         };
         match kind {
             crate::machines::RecipientKind::P2pkhAddress(addr) => {
-                let script = address_to_locking_script(&addr)
-                    .map_err(|_| "Invalid BSV P2PKH address.".to_string())?;
+                let script = bsv_address_to_locking_script_for_chain(&addr, &summary.chain)?;
                 let self_spec = if own_root_script.as_deref() == Some(script.as_slice()) {
                     Some(handcash_storage::NewOutputSpec {
                         vout: 0,
@@ -7643,8 +7769,11 @@ impl AppServices {
         };
         match kind {
             crate::machines::RecipientKind::P2pkhAddress(addr) => {
-                let script = address_to_locking_script(&addr)
-                    .map_err(|_| "Invalid BSV P2PKH address.".to_string())?;
+                let chain = self
+                    .current_session_summary()
+                    .map(|s| s.chain)
+                    .unwrap_or_else(|| "main".to_string());
+                let script = bsv_address_to_locking_script_for_chain(&addr, &chain)?;
                 Ok((script, Some(addr)))
             }
             crate::machines::RecipientKind::PeerPay { identity_key }
@@ -7698,8 +7827,13 @@ impl AppServices {
         })?;
         match kind {
             crate::machines::RecipientKind::P2pkhAddress(addr) => {
-                address_to_locking_script(&addr)
-                    .map_err(|_| "Invalid BSV P2PKH address.".to_string())?;
+                let chain = if let Some(idx) = viewed_index {
+                    self.view_account_summary(idx).map(|s| s.chain)
+                } else {
+                    self.current_session_summary().map(|s| s.chain)
+                }
+                .unwrap_or_else(|| "main".to_string());
+                validate_bsv_p2pkh_for_chain(&addr, &chain)?;
                 Ok(())
             }
             crate::machines::RecipientKind::PeerPay { identity_key }
@@ -7866,7 +8000,21 @@ impl AppServices {
                 &summary.identity_key,
                 notice.clone(),
             );
-            let _ = crate::messagebox::deliver_brc29_payment_notice(
+            // Journal owed BRC-29 payment notice for displaced-holder handover (`HC-S19-04`).
+            let atomic_beef_b64 = base64::engine::general_purpose::STANDARD.encode(&res.atomic_beef);
+            crate::native_services::journal_owed_notice(
+                self,
+                &summary.chain,
+                &summary.identity_key,
+                &notice.txid,
+                notice.output_index,
+                notice.satoshis,
+                &notice.recipient_identity_key,
+                &notice.derivation_prefix,
+                &notice.derivation_suffix,
+                Some(&atomic_beef_b64),
+            );
+            if crate::messagebox::deliver_brc29_payment_notice(
                 self,
                 deriver.root_key(),
                 &summary.chain,
@@ -7874,7 +8022,16 @@ impl AppServices {
                 &notice,
                 Some(&res.atomic_beef),
             )
-            .await;
+            .await
+            {
+                crate::native_services::settle_journal_notice(
+                    self,
+                    &summary.chain,
+                    &summary.identity_key,
+                    &notice.txid,
+                    notice.output_index,
+                );
+            }
         }
         self.record_app_activity(
             &summary,
@@ -7994,8 +8151,7 @@ impl AppServices {
         }
         let resolved_target = match kind {
             crate::machines::RecipientKind::P2pkhAddress(addr) => {
-                let script = address_to_locking_script(&addr)
-                    .map_err(|_| "Invalid BSV P2PKH address.".to_string())?;
+                let script = bsv_address_to_locking_script_for_chain(&addr, &summary.chain)?;
                 if own_root_script.as_deref() == Some(script.as_slice()) {
                     ResolvedItemTarget::SelfBrc29(addr)
                 } else {
@@ -8090,7 +8246,8 @@ impl AppServices {
                     let name = card
                         .map(|c| c.name.clone())
                         .unwrap_or_else(|| "Collectable".into());
-                    let deriv_json = serde_json::json!({
+                    let provenance = self.build_brc150_provenance_for_spent_tip(&account_id, generation, op, Some(&origin));
+                    let mut deriv_obj = serde_json::json!({
                         "type": "brc29",
                         "protocol": "wallet payment",
                         "derivationPrefix": prefix,
@@ -8098,8 +8255,11 @@ impl AppServices {
                         "senderIdentityKey": "self",
                         "origin": origin,
                         "name": name,
-                    })
-                    .to_string();
+                    });
+                    if let Some(prov) = provenance {
+                        deriv_obj["provenance"] = prov;
+                    }
+                    let deriv_json = deriv_obj.to_string();
                     per_item_scripts.push(script.clone());
                     self_new_outputs.push(handcash_storage::NewOutputSpec {
                         vout: idx as u32,
@@ -8143,6 +8303,7 @@ impl AppServices {
                     let name = card
                         .map(|c| c.name.clone())
                         .unwrap_or_else(|| "Collectable".into());
+                    let provenance = self.build_brc150_provenance_for_spent_tip(&account_id, generation, op, Some(&origin));
                     peer_notice_outputs.push(crate::messagebox::StoredPeerItemOutput {
                         vout: idx as u32,
                         name,
@@ -8150,6 +8311,7 @@ impl AppServices {
                         derivation_prefix: prefix.clone(),
                         derivation_suffix: suffix,
                         collection_id: source_collection_ids[idx].clone(),
+                        provenance,
                     });
                 }
             }
@@ -8238,7 +8400,23 @@ impl AppServices {
                 &summary.identity_key,
                 notice.clone(),
             );
-            let _ = crate::messagebox::deliver_brc29_item_notice(
+            // Journal owed BRC-29 item transfer notices for displaced-holder handover (`HC-S19-04`).
+            let atomic_beef_b64 = base64::engine::general_purpose::STANDARD.encode(&res.atomic_beef);
+            for item_out in &notice.items {
+                crate::native_services::journal_owed_notice(
+                    self,
+                    &summary.chain,
+                    &summary.identity_key,
+                    &notice.txid,
+                    item_out.vout,
+                    1,
+                    &notice.recipient_identity_key,
+                    &item_out.derivation_prefix,
+                    &item_out.derivation_suffix,
+                    Some(&atomic_beef_b64),
+                );
+            }
+            if crate::messagebox::deliver_brc29_item_notice(
                 self,
                 deriver.root_key(),
                 &summary.chain,
@@ -8246,7 +8424,18 @@ impl AppServices {
                 &notice,
                 Some(&res.atomic_beef),
             )
-            .await;
+            .await
+            {
+                for item_out in &notice.items {
+                    crate::native_services::settle_journal_notice(
+                        self,
+                        &summary.chain,
+                        &summary.identity_key,
+                        &notice.txid,
+                        item_out.vout,
+                    );
+                }
+            }
         }
         if let Ok(bal) = self
             .engine
@@ -8262,6 +8451,53 @@ impl AppServices {
             }
             _ => Ok(res.txid),
         }
+    }
+
+    /// Build a verified BRC-150 v2 `provenance` remittance for a spent 1Sat tip outpoint (`HC-S30-03`).
+    /// Omits (returns `None`) if unproven or if `beefB64` exceeds the 400,000-char cap (never truncates).
+    pub(crate) fn build_brc150_provenance_for_spent_tip(
+        &self,
+        account_id: &str,
+        generation: u64,
+        spent_outpoint: &str,
+        expected_origin: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        const MAX_BEEF_B64_CHARS: usize = 400_000;
+        let (txid, _) = handcash_bitcoin::brc150::parse_outpoint(spent_outpoint)?;
+        let (kind, bytes) = self
+            .engine
+            .get_tx_source_bytes(account_id, generation, &txid)
+            .ok()??;
+        if kind != "beef" || bytes.is_empty() {
+            return None;
+        }
+        let beef = handcash_bitcoin::beef::Beef::from_bytes(&bytes).ok()?;
+        let handcash_bitcoin::brc150::Brc150Verdict::Proven {
+            origin_outpoint,
+            tip_outpoint,
+            path,
+            content_type,
+            ..
+        } = handcash_bitcoin::brc150::verify_lineage(
+            spent_outpoint,
+            expected_origin,
+            &beef,
+            handcash_bitcoin::brc150::DEFAULT_MAX_HOPS,
+        ) else {
+            return None;
+        };
+        let beef_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        if beef_b64.len() > MAX_BEEF_B64_CHARS {
+            return None;
+        }
+        Some(serde_json::json!({
+            "v": 2,
+            "origin": origin_outpoint,
+            "tip": tip_outpoint,
+            "path": path,
+            "beefB64": beef_b64,
+            "contentType": content_type,
+        }))
     }
 
     /// Burn one or more held 1Sat collectables through `WalletEngine::burn_collectables`
@@ -8368,7 +8604,8 @@ impl AppServices {
         mark_items_dirty: bool,
         record_default_activity: bool,
     ) -> Result<handcash_engine::SendBsvResult, String> {
-        self.create_brc100_action_with_reservation_async(
+        self.create_brc100_action_with_inputs_and_outputs_async(
+            Vec::new(),
             outputs,
             extra_new_outputs,
             description,
@@ -8385,6 +8622,34 @@ impl AppServices {
     #[allow(clippy::too_many_arguments)]
     pub async fn create_brc100_action_with_reservation_async(
         &self,
+        outputs: Vec<handcash_engine::SendOutputSpec>,
+        extra_new_outputs: Vec<handcash_storage::NewOutputSpec>,
+        description: String,
+        app_origin: Option<String>,
+        broadcast: bool,
+        mark_items_dirty: bool,
+        record_default_activity: bool,
+        existing_reservation: Option<(String, Vec<handcash_storage::UtxoRecord>)>,
+    ) -> Result<handcash_engine::SendBsvResult, String> {
+        self.create_brc100_action_with_inputs_and_outputs_async(
+            Vec::new(),
+            outputs,
+            extra_new_outputs,
+            description,
+            app_origin,
+            broadcast,
+            mark_items_dirty,
+            record_default_activity,
+            existing_reservation,
+        )
+        .await
+    }
+
+    /// Execute a BRC-100 action spend with explicit mandatory signed `extra_inputs` (`HC-S18-01`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_brc100_action_with_inputs_and_outputs_async(
+        &self,
+        extra_inputs: Vec<handcash_storage::UtxoRecord>,
         outputs: Vec<handcash_engine::SendOutputSpec>,
         extra_new_outputs: Vec<handcash_storage::NewOutputSpec>,
         description: String,
@@ -8439,7 +8704,7 @@ impl AppServices {
                     app_origin: app_origin.clone(),
                     sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
                     broadcast,
-                    extra_inputs: Vec::new(),
+                    extra_inputs,
                     extra_new_outputs,
                     tx_type: Some("action".into()),
                     mark_items_dirty,
@@ -8529,6 +8794,38 @@ impl AppServices {
         Ok(issued)
     }
 
+    /// Preview the identity key & address recovered from BRC-140 slices without mutating state (`HC-S02-01`).
+    pub fn preview_brc140_shares_recovery(
+        raw_shares_text: &str,
+    ) -> Result<handcash_primitives::brc140::Brc140RecoveredKey, String> {
+        let lines: Vec<String> = raw_shares_text
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        recover_root_key_from_brc140_shares(&lines).map_err(|e| e.message)
+    }
+
+    /// Restore a wallet from BRC-140 key slices, requiring the recovered identity key to match
+    /// the user-confirmed `expected_identity_key` (`HC-S02-01`).
+    pub fn restore_vault_brc140_shares_onboard_confirmed(
+        &self,
+        handle: &str,
+        raw_shares_text: &str,
+        chain: &str,
+        expected_identity_key: &str,
+    ) -> Result<(SessionSummary, String), String> {
+        let lines: Vec<String> = raw_shares_text
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let recovered =
+            recover_root_key_from_brc140_shares_verified(&lines, Some(expected_identity_key))
+                .map_err(|e| e.message)?;
+        self.finish_restore_brc140_onboard(handle, chain, recovered)
+    }
+
     /// Restore a wallet from BRC-140 key slices, extend the used slices back to a 3-slice set on the
     /// same polynomial, seal the restored set, and mark `"split"` backup confirmed.
     pub fn restore_vault_brc140_shares_onboard(
@@ -8544,6 +8841,15 @@ impl AppServices {
             .collect();
         let recovered =
             recover_root_key_from_brc140_shares(&lines).map_err(|e| e.message)?;
+        self.finish_restore_brc140_onboard(handle, chain, recovered)
+    }
+
+    fn finish_restore_brc140_onboard(
+        &self,
+        handle: &str,
+        chain: &str,
+        recovered: handcash_primitives::brc140::Brc140RecoveredKey,
+    ) -> Result<(SessionSummary, String), String> {
         let (sum, wrap_str) =
             self.restore_vault_root_key_onboard(handle, &recovered.root_key_hex, chain)?;
         let _ = self.mark_keys_backup_confirmed("split");
@@ -8685,9 +8991,9 @@ impl AppServices {
             .block_on(self.engine.encrypt_brc39_async(json, secret))
             .map_err(|e| e.to_string())?;
         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        let _ = self
-            .brc39_archive
-            .write_snapshot(&summary.identity_key, &b64, Some(now_ms() as u64));
+        self.brc39_archive
+            .write_snapshot(&summary.identity_key, &b64, Some(now_ms() as u64))
+            .map_err(|e| format!("Failed to persist local BRC-39 archive snapshot: {e}"))?;
         Ok(bytes)
     }
 
@@ -8740,9 +9046,9 @@ impl AppServices {
             .await
             .map_err(|e| e.to_string())?;
         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        let _ = self
-            .brc39_archive
-            .write_snapshot(&summary.identity_key, &b64, Some(now_ms() as u64));
+        self.brc39_archive
+            .write_snapshot(&summary.identity_key, &b64, Some(now_ms() as u64))
+            .map_err(|e| format!("Failed to persist local BRC-39 archive snapshot: {e}"))?;
         Ok(bytes)
     }
 
@@ -9393,30 +9699,102 @@ impl AppServices {
 
     // ── Wipe Wallet & History Gate (`src/wallet/wipeWallet.ts`, `wipeHistoryGate.ts`) ──
 
-    /// Check whether local wallet history is safely backed up before wiping.
-    /// Returns `Ok(gate_kind)` when safe to proceed, or `Err(refusal_message)` when blocked.
-    pub fn check_wipe_history_gate(&self) -> Result<&'static str, String> {
+    /// Verify that a `.brc39` backup payload decrypts cleanly with the active account's key
+    /// and parses as a valid BRC-38 JSON payload (HC-S31-03, HC-S32-01).
+    pub fn verify_brc39_backup_decryptable(&self, bytes: &[u8]) -> Result<(), String> {
+        let root_key = self
+            .active_account_root_key_hex()
+            .ok_or_else(|| "Unlock the wallet to verify history backup.".to_string())?;
+        let secret = history_crypto_secret(&root_key)?;
+        let decrypted = self
+            .engine
+            .block_on(self.engine.decrypt_brc39_async(bytes.to_vec(), secret))
+            .map_err(|e| format!("Backup snapshot failed decrypt verification: {e}"))?;
+        let parsed: Value = serde_json::from_str(&decrypted)
+            .map_err(|e| format!("Backup snapshot payload is not valid JSON: {e}"))?;
+        if parsed.get("tables").and_then(Value::as_object).is_none() {
+            return Err("Backup snapshot payload missing BRC-38 tables.".into());
+        }
+        Ok(())
+    }
+
+    /// Prepare a fresh, cryptographically verified wipe history gate (HC-S31-03, HC-S32-01).
+    /// Fails closed on any backup creation, archive persistence, or decrypt verification error.
+    pub fn prepare_verified_wipe_gate(
+        &self,
+    ) -> Result<handcash_machines::wipe::WipeHistoryGate, String> {
+        let summary = self
+            .current_session_summary()
+            .ok_or_else(|| "Unlock the wallet to sync history first.".to_string())?;
         let snap = self.read_snapshot();
         let local_empty = snap.balance.spendable_sats == 0
             && snap.balance.item_count == 0
             && snap.activity.is_empty();
         if local_empty {
-            return Ok("nothing-to-lose");
+            return Ok(handcash_machines::wipe::WipeHistoryGate {
+                kind: handcash_machines::wipe::WipeHistoryGateKind::NothingToLose,
+                checked_at: now_ms() as u64,
+            });
         }
-        // Check if on-device BRC-39 archive or confirmed history backup exists.
-        if self.is_history_backup_confirmed() || !self.list_local_brc39_archive().is_empty() {
-            return Ok("synced");
-        }
-        // Attempt an automatic on-device BRC-39 archive snapshot right now so no UTXOs are lost.
-        match self.create_brc39_backup_bytes() {
-            Ok(_) => Ok("synced"),
-            Err(e) => Err(format!("History didn’t sync: {e}")),
+        let bytes = self
+            .create_brc39_backup_bytes()
+            .map_err(|e| format!("History didn’t sync: {e}"))?;
+        self.verify_brc39_backup_decryptable(&bytes)
+            .map_err(|e| format!("History didn’t sync: {e}"))?;
+        let latest = self
+            .brc39_archive
+            .list_identity(&summary.identity_key)
+            .into_iter()
+            .next()
+            .ok_or_else(|| "History didn’t sync: local archive snapshot missing.".to_string())?;
+        let archived = self
+            .brc39_archive
+            .read_snapshot(&summary.identity_key, &latest.id)
+            .map_err(|e| format!("History didn’t sync: could not read archive snapshot: {e}"))?;
+        let archived_b64 = archived
+            .get("bytesBase64")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "History didn’t sync: archive snapshot missing payload.".to_string())?;
+        let archived_bytes = base64::engine::general_purpose::STANDARD
+            .decode(archived_b64)
+            .map_err(|e| format!("History didn’t sync: corrupt archive snapshot: {e}"))?;
+        self.verify_brc39_backup_decryptable(&archived_bytes)
+            .map_err(|e| format!("History didn’t sync: {e}"))?;
+        Ok(handcash_machines::wipe::WipeHistoryGate {
+            kind: handcash_machines::wipe::WipeHistoryGateKind::Synced,
+            checked_at: now_ms() as u64,
+        })
+    }
+
+    /// Check whether local wallet history is safely backed up before wiping.
+    /// Requires either empty local state or a freshly verified decryptable local BRC-39 snapshot (HC-S31-03, HC-S32-01).
+    pub fn check_wipe_history_gate(&self) -> Result<&'static str, String> {
+        let gate = self.prepare_verified_wipe_gate()?;
+        match gate.kind {
+            handcash_machines::wipe::WipeHistoryGateKind::NothingToLose => Ok("nothing-to-lose"),
+            _ => Ok("synced"),
         }
     }
 
-    /// Factory-reset local wallet: verifies unlock factor, locks session & engine, removes
-    /// `engine-accounts/` and `toolbox-sqlite/` (preserving `brc39-archive/`), and wipes durable keys.
-    pub fn wipe_all_wallet_data(&self, password: Option<&str>) -> Result<(), String> {
+    /// Factory-reset local wallet with explicit fresh wipe gate and recovery-phrase acknowledgement
+    /// (HC-S31-03, HC-S32-01, HC-S41-02).
+    pub fn wipe_all_wallet_data_with_gate(
+        &self,
+        password: Option<&str>,
+        gate: Option<&handcash_machines::wipe::WipeHistoryGate>,
+        recovery_acknowledged: bool,
+    ) -> Result<(), String> {
+        if !recovery_acknowledged {
+            return Err(
+                "Confirm that you have saved your recovery phrase or key slices before wiping this device."
+                    .into(),
+            );
+        }
+        let now = now_ms() as u64;
+        handcash_machines::wipe::assert_wipe_gate_fresh(gate, now)
+            .map_err(|e| e.to_string())?;
+        let gate = gate.expect("assert_wipe_gate_fresh guarantees Some");
+
         let open_secret = if self.is_no_device_lock() {
             self.open_unlock_secret()
         } else {
@@ -9433,8 +9811,17 @@ impl AppServices {
             return Err("Confirm your HandCash password before wiping this device.".into());
         }
 
-        // Write a final on-device BRC-39 archive snapshot best-effort before wiping (archive is never wiped).
-        let _ = self.create_brc39_backup_bytes();
+        if !matches!(
+            gate.kind,
+            handcash_machines::wipe::WipeHistoryGateKind::NothingToLose
+                | handcash_machines::wipe::WipeHistoryGateKind::Overridden
+        ) {
+            let bytes = self
+                .create_brc39_backup_bytes()
+                .map_err(|e| format!("Refused to wipe: backup snapshot failed ({e})"))?;
+            self.verify_brc39_backup_decryptable(&bytes)
+                .map_err(|e| format!("Refused to wipe: backup snapshot could not be verified ({e})"))?;
+        }
 
         self.lock();
         self.brc100.reset_brc185_continuity();
@@ -9444,6 +9831,14 @@ impl AppServices {
         self.host_log
             .append("info", "wipe", "wiped local wallet data (brc39-archive preserved)");
         Ok(())
+    }
+
+    /// Factory-reset local wallet: verifies unlock factor, recovery backup confirmation,
+    /// fresh verified BRC-39 backup snapshot (failing closed on error), and wipes local data.
+    pub fn wipe_all_wallet_data(&self, password: Option<&str>) -> Result<(), String> {
+        let recovery_acked = self.is_keys_backup_confirmed();
+        let gate = self.prepare_verified_wipe_gate()?;
+        self.wipe_all_wallet_data_with_gate(password, Some(&gate), recovery_acked)
     }
 
     // ── Multi-Device Roster, Device Backup & Sign-in Email (`deviceWallets.ts`, `deviceSignin`) ──
@@ -9571,21 +9966,27 @@ impl AppServices {
                 "backup-only".into()
             },
         };
-        let mut peers = self.list_peer_devices();
-        peers.retain(|p| p.device_id != device_id);
-        peers.push(row.clone());
-        if let Ok(json) = serde_json::to_string(&peers) {
-            let _ = self.durable.set(DEVICE_WALLETS_STORAGE_KEY, &json, false);
-        }
+        let _ = self.durable.update_json::<Vec<DeviceWalletRow>, _, _>(
+            DEVICE_WALLETS_STORAGE_KEY,
+            Vec::new,
+            |peers| {
+                peers.retain(|p| p.device_id != device_id);
+                peers.push(row.clone());
+                Ok(())
+            },
+        );
         Ok(row)
     }
 
     pub fn remove_peer_device(&self, device_id: &str) {
-        let mut peers = self.list_peer_devices();
-        peers.retain(|p| p.device_id != device_id);
-        if let Ok(json) = serde_json::to_string(&peers) {
-            let _ = self.durable.set(DEVICE_WALLETS_STORAGE_KEY, &json, false);
-        }
+        let _ = self.durable.update_json::<Vec<DeviceWalletRow>, _, _>(
+            DEVICE_WALLETS_STORAGE_KEY,
+            Vec::new,
+            |peers| {
+                peers.retain(|p| p.device_id != device_id);
+                Ok(())
+            },
+        );
     }
 
     // ── Identity Cards, Public Identities, Notes, Messages & Developer Keys ──
@@ -10022,18 +10423,18 @@ impl AppServices {
             .resolve(issuer_key, bap_id, issuer_attested)
     }
 
-    /// Read a contact's shared profile (`handcash.identityProfiles`, canonical TS `handcash.identityCards.v1:{chain}` links, or linked BAP).
-    pub fn peer_identity_for(
+    /// Resolve `identity_key` via `handcash.identityCards.v1:{chain}` (or legacy per-contact
+    /// cards) while preserving whether the presented identity is a `VerifiedBapIdentity` or a
+    /// key profile, so trust/shared-name checks use the canonical profile ID instead of
+    /// colliding the wallet key against its own BAP ID or presented key.
+    fn identity_card_profile_for(
         &self,
         chain: &str,
         identity_key: &str,
-    ) -> Option<AccountProfileView> {
+    ) -> Option<ResolvedIdentityCard> {
         let ik = identity_key.trim().to_ascii_lowercase();
         if ik.is_empty() {
             return None;
-        }
-        if let Some(prof) = self.identity_profile_for(chain, &ik) {
-            return Some(prof);
         }
         // Check canonical TS `handcash.identityCards.v1:{chain}` (`{ version: 1, links: { [walletKey]: { key | bapId } } }`).
         let links_key = format!("handcash.identityCards.v1:{chain}");
@@ -10046,24 +10447,21 @@ impl AppServices {
                 {
                     if let Some(presented_key) = link.get("key").and_then(Value::as_str) {
                         if let Some(prof) = self.identity_profile_for(chain, presented_key) {
-                            return Some(prof);
+                            let bap = self.linked_bap_identity_for_key(chain, presented_key);
+                            return Some(ResolvedIdentityCard::Profile { profile: prof, bap });
                         }
                         if let Some(bap) = self.linked_bap_identity_for_key(chain, presented_key) {
-                            return Some(AccountProfileView {
-                                identity_key: presented_key.to_ascii_lowercase(),
-                                name: bap.name,
-                                description: bap.description,
-                                image_data_url: bap.image_data_url,
+                            return Some(ResolvedIdentityCard::Bap {
+                                bap,
+                                presented_key: Some(presented_key.to_ascii_lowercase()),
                             });
                         }
                     }
                     if let Some(bap_id) = link.get("bapId").and_then(Value::as_str) {
                         if let Some(bap) = self.bap_identity_for(chain, bap_id) {
-                            return Some(AccountProfileView {
-                                identity_key: ik.clone(),
-                                name: bap.name,
-                                description: bap.description,
-                                image_data_url: bap.image_data_url,
+                            return Some(ResolvedIdentityCard::Bap {
+                                bap,
+                                presented_key: None,
                             });
                         }
                     }
@@ -10096,15 +10494,45 @@ impl AppServices {
                             .or_else(|| card.get("profile").and_then(|p| p.get("imageDataUrl")))
                             .and_then(Value::as_str)
                             .map(ToString::to_string);
-                        return Some(AccountProfileView {
-                            identity_key: ik,
-                            name: name.to_string(),
-                            description,
-                            image_data_url,
+                        return Some(ResolvedIdentityCard::Profile {
+                            profile: AccountProfileView {
+                                identity_key: ik,
+                                name: name.to_string(),
+                                description,
+                                image_data_url,
+                            },
+                            bap: None,
                         });
                     }
                 }
             }
+        }
+        None
+    }
+
+    /// Read a contact's shared profile (`handcash.identityProfiles`, canonical TS `handcash.identityCards.v1:{chain}` links, or linked BAP).
+    pub fn peer_identity_for(
+        &self,
+        chain: &str,
+        identity_key: &str,
+    ) -> Option<AccountProfileView> {
+        let ik = identity_key.trim().to_ascii_lowercase();
+        if ik.is_empty() {
+            return None;
+        }
+        if let Some(prof) = self.identity_profile_for(chain, &ik) {
+            return Some(prof);
+        }
+        if let Some(card) = self.identity_card_profile_for(chain, identity_key) {
+            return Some(match card {
+                ResolvedIdentityCard::Profile { profile, .. } => profile,
+                ResolvedIdentityCard::Bap { bap, presented_key } => AccountProfileView {
+                    identity_key: presented_key.unwrap_or(ik),
+                    name: bap.name,
+                    description: bap.description,
+                    image_data_url: bap.image_data_url,
+                },
+            });
         }
         if let Some(bap) = self.linked_bap_identity_for_key(chain, &ik) {
             return Some(AccountProfileView {
@@ -10266,28 +10694,26 @@ impl AppServices {
         let owner_ik = profile.identity_key.trim().to_ascii_lowercase();
         let store_key =
             Self::public_identities_store_key(&profile.chain, profile.account_index, &owner_ik);
-        let mut store = self
-            .durable
-            .get(&store_key)
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_else(|| {
-                let mut m = serde_json::Map::new();
-                m.insert("version".into(), Value::from(2));
-                m.insert("owner".into(), Value::from(owner_ik.clone()));
-                m.insert("chain".into(), Value::from(profile.chain.clone()));
-                m.insert("selected".into(), Value::from(owner_ik.clone()));
-                m.insert("identities".into(), Value::Array(Vec::new()));
-                m
-            });
-        store.insert("version".into(), Value::from(2));
-        store.insert("owner".into(), Value::from(owner_ik));
-        store.insert("chain".into(), Value::from(profile.chain.clone()));
-        f(&mut store)?;
-        let json = serde_json::to_string(&Value::Object(store)).map_err(|e| e.to_string())?;
-        if !self.durable.set(&store_key, &json, false) {
-            return Err("Could not save public identities.".into());
-        }
+        self.durable.update(&store_key, |current| {
+            let mut store = current
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_else(|| {
+                    let mut m = serde_json::Map::new();
+                    m.insert("version".into(), Value::from(2));
+                    m.insert("owner".into(), Value::from(owner_ik.clone()));
+                    m.insert("chain".into(), Value::from(profile.chain.clone()));
+                    m.insert("selected".into(), Value::from(owner_ik.clone()));
+                    m.insert("identities".into(), Value::Array(Vec::new()));
+                    m
+                });
+            store.insert("version".into(), Value::from(2));
+            store.insert("owner".into(), Value::from(owner_ik.clone()));
+            store.insert("chain".into(), Value::from(profile.chain.clone()));
+            f(&mut store)?;
+            let json = serde_json::to_string(&Value::Object(store)).map_err(|e| e.to_string())?;
+            Ok(Some(json))
+        })?;
         Ok(())
     }
 
@@ -10479,6 +10905,136 @@ impl AppServices {
         })
     }
 
+    fn issuer_key_hcx1_context(owner_ik: &str) -> Vec<u8> {
+        format!("handcash:issuer-signing-key:v1:{owner_ik}").into_bytes()
+    }
+
+    fn seal_issuer_private_key_hcx1(
+        account_root: &handcash_primitives::keys::SecretKeyBytes,
+        owner_ik: &str,
+        issuer_sk: &handcash_primitives::keys::SecretKeyBytes,
+    ) -> Result<String, String> {
+        let key_hex = zeroize::Zeroizing::new(issuer_sk.to_hex().to_string());
+        let payload = zeroize::Zeroizing::new(
+            serde_json::json!({
+                "kind": "issuer-signing-key",
+                "owner": owner_ik,
+                "privateKey": key_hex.as_str(),
+            })
+            .to_string()
+            .into_bytes(),
+        );
+        let ctx = Self::issuer_key_hcx1_context(owner_ik);
+        let sealed = handcash_primitives::x25519_seal::seal_to_self_x25519(
+            account_root,
+            &ctx,
+            &payload,
+        )
+        .map_err(|e| format!("Failed to seal imported issuer key: {e}"))?;
+        Ok(format!(
+            "hcx1:{}",
+            base64::engine::general_purpose::STANDARD.encode(sealed)
+        ))
+    }
+
+    fn unseal_issuer_private_key_hcx1(
+        account_root: &handcash_primitives::keys::SecretKeyBytes,
+        owner_ik: &str,
+        sealed_value: &str,
+    ) -> Result<handcash_primitives::keys::SecretKeyBytes, String> {
+        let b64 = sealed_value
+            .strip_prefix("hcx1:")
+            .ok_or_else(|| "Imported issuer key is not sealed with HCX1.".to_string())?;
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|_| "Malformed sealed issuer key.".to_string())?;
+        let ctx = Self::issuer_key_hcx1_context(owner_ik);
+        let pt = zeroize::Zeroizing::new(
+            handcash_primitives::x25519_seal::open_from_self_x25519(account_root, &ctx, &raw)
+                .map_err(|_| "Could not decrypt imported issuer signing key.".to_string())?,
+        );
+        let pt_str = zeroize::Zeroizing::new(
+            String::from_utf8(pt.to_vec())
+                .map_err(|_| "Corrupt sealed issuer key payload.".to_string())?,
+        );
+        let v: Value = serde_json::from_str(&pt_str)
+            .map_err(|_| "Corrupt sealed issuer key JSON.".to_string())?;
+        if v.get("kind").and_then(Value::as_str) != Some("issuer-signing-key") {
+            return Err("Invalid issuer key envelope kind.".into());
+        }
+        let rec_owner = v
+            .get("owner")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if rec_owner != owner_ik {
+            return Err("Imported issuer key belongs to a different wallet account.".into());
+        }
+        let priv_hex = zeroize::Zeroizing::new(
+            v.get("privateKey")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        );
+        handcash_primitives::keys::SecretKeyBytes::from_hex(&priv_hex)
+            .map_err(|_| "Invalid private key inside sealed issuer envelope.".to_string())
+    }
+
+    fn try_decode_legacy_plaintext_issuer_key(
+        sealed_value: &str,
+        expected_owner_ik: &str,
+    ) -> Option<handcash_primitives::keys::SecretKeyBytes> {
+        if sealed_value.starts_with("hcx1:") {
+            return None;
+        }
+        let raw = zeroize::Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(sealed_value.trim())
+                .ok()?,
+        );
+        let text = zeroize::Zeroizing::new(String::from_utf8(raw.to_vec()).ok()?);
+        let v: Value = serde_json::from_str(&text).ok()?;
+        if v.get("kind").and_then(Value::as_str) != Some("issuer-signing-key") {
+            return None;
+        }
+        let owner = v
+            .get("owner")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !owner.is_empty() && owner != expected_owner_ik {
+            return None;
+        }
+        let priv_hex = zeroize::Zeroizing::new(
+            v.get("privateKey")
+                .and_then(Value::as_str)?
+                .trim()
+                .to_string(),
+        );
+        handcash_primitives::keys::SecretKeyBytes::from_hex(&priv_hex).ok()
+    }
+
+    fn active_account_root_key_for(
+        &self,
+        profile: &SessionSummary,
+    ) -> Result<handcash_primitives::keys::SecretKeyBytes, String> {
+        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let active = guard
+            .as_ref()
+            .ok_or_else(|| "Unlock the wallet before accessing issuer signing keys.".to_string())?;
+        if !active
+            .summary
+            .identity_key
+            .eq_ignore_ascii_case(profile.identity_key.trim())
+        {
+            return Err("Active wallet account does not match the requested profile.".into());
+        }
+        Ok(active.deriver.root_key().clone())
+    }
+
+    /// Encrypt imported issuer private keys with the owning account's X25519/HKDF (`HCX1`)
+    /// envelope (zero BRC-2 V2C*P2S) and zeroize intermediate buffers (HC-S40-01).
     pub fn import_issuer_private_key(
         &self,
         profile: &SessionSummary,
@@ -10488,11 +11044,14 @@ impl AppServices {
         if trimmed.is_empty() {
             return Err("Add a 64-hex private signing key.".into());
         }
-        let clean = trimmed
-            .strip_prefix("0x")
-            .or_else(|| trimmed.strip_prefix("0X"))
-            .unwrap_or(trimmed);
-        let sk = handcash_primitives::keys::SecretKeyBytes::from_hex(clean)
+        let clean = zeroize::Zeroizing::new(
+            trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .unwrap_or(trimmed)
+                .to_ascii_lowercase(),
+        );
+        let sk = handcash_primitives::keys::SecretKeyBytes::from_hex(&clean)
             .map_err(|_| "Enter a valid 64-character hex private signing key.".to_string())?;
         let pubkey = sk
             .public_key_hex()
@@ -10502,15 +11061,8 @@ impl AppServices {
         if pubkey == owner_ik {
             return Err("That is already this wallet's primary identity key.".into());
         }
-        let sealed = base64::engine::general_purpose::STANDARD.encode(
-            serde_json::json!({
-                "kind": "issuer-signing-key",
-                "owner": owner_ik,
-                "privateKey": clean.to_ascii_lowercase(),
-            })
-            .to_string()
-            .as_bytes(),
-        );
+        let account_root = self.active_account_root_key_for(profile)?;
+        let sealed = Self::seal_issuer_private_key_hcx1(&account_root, &owner_ik, &sk)?;
         self.update_public_identities_store(profile, |store| {
             let arr = store
                 .entry("identities")
@@ -10527,6 +11079,128 @@ impl AppServices {
             Ok(())
         })?;
         Ok(pubkey)
+    }
+
+    /// Decrypt an imported issuer private key using the active owning account's X25519/HKDF key.
+    pub fn unseal_imported_issuer_private_key(
+        &self,
+        profile: &SessionSummary,
+        target_identity_key: &str,
+    ) -> Result<handcash_primitives::keys::SecretKeyBytes, String> {
+        let owner_ik = profile.identity_key.trim().to_ascii_lowercase();
+        let target_ik = target_identity_key.trim().to_ascii_lowercase();
+        let account_root = self.active_account_root_key_for(profile)?;
+        let store_key =
+            Self::public_identities_store_key(&profile.chain, profile.account_index, &owner_ik);
+        let raw = self
+            .durable
+            .get(&store_key)
+            .ok_or_else(|| "Imported issuer signing key not found.".to_string())?;
+        let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let entry = v
+            .get("identities")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter().find(|e| {
+                    e.get("identityKey")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| k.eq_ignore_ascii_case(&target_ik))
+                })
+            })
+            .ok_or_else(|| "Imported issuer signing key not found.".to_string())?;
+        let sealed = entry
+            .get("sealedKey")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Imported issuer entry has no sealed key.".to_string())?;
+        let sk = Self::unseal_issuer_private_key_hcx1(&account_root, &owner_ik, sealed)?;
+        let derived_pub = sk
+            .public_key_hex()
+            .map_err(|e| e.to_string())?
+            .to_ascii_lowercase();
+        if derived_pub != target_ik {
+            return Err("Unsealed issuer key does not match identity key.".into());
+        }
+        Ok(sk)
+    }
+
+    /// Migrate any legacy plaintext Base64 imported issuer private keys to `HCX1` on unlock (HC-S40-01).
+    pub fn migrate_legacy_plaintext_issuer_keys(
+        &self,
+        profile: &SessionSummary,
+        account_root: &handcash_primitives::keys::SecretKeyBytes,
+    ) -> usize {
+        let owner_trim = profile.identity_key.trim();
+        let owner_ik = owner_trim.to_ascii_lowercase();
+        let mut keys = vec![Self::public_identities_store_key(
+            &profile.chain,
+            profile.account_index,
+            &owner_ik,
+        )];
+        let raw_case_key = format!(
+            "handcash.publicIdentities.v1:wallet:{}:{}:{owner_trim}",
+            profile.chain, profile.account_index
+        );
+        if raw_case_key != keys[0] {
+            keys.push(raw_case_key);
+        }
+        let mut migrated = 0usize;
+        for store_key in keys {
+            let _ = self.durable.update(&store_key, |current| {
+                let Some(raw) = current else {
+                    return Ok(None);
+                };
+                let Ok(mut doc) = serde_json::from_str::<Value>(&raw) else {
+                    return Ok(Some(raw));
+                };
+                let mut dirty = false;
+                if let Some(arr) = doc.get_mut("identities").and_then(Value::as_array_mut) {
+                    for item in arr.iter_mut() {
+                        let Some(obj) = item.as_object_mut() else {
+                            continue;
+                        };
+                        if let Some(raw_pk) = obj.remove("privateKey") {
+                            dirty = true;
+                            if obj.get("sealedKey").is_none() {
+                                if let Some(hex_str) = raw_pk.as_str() {
+                                    let clean = zeroize::Zeroizing::new(hex_str.trim().to_string());
+                                    if let Ok(sk) = handcash_primitives::keys::SecretKeyBytes::from_hex(&clean) {
+                                        if let Ok(hcx1) = Self::seal_issuer_private_key_hcx1(account_root, &owner_ik, &sk) {
+                                            obj.insert("sealedKey".into(), Value::String(hcx1));
+                                            migrated += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let sealed_opt = obj
+                            .get("sealedKey")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        if let Some(sealed) = sealed_opt {
+                            if !sealed.starts_with("hcx1:") {
+                                if let Some(sk) =
+                                    Self::try_decode_legacy_plaintext_issuer_key(&sealed, &owner_ik)
+                                {
+                                    if let Ok(hcx1) =
+                                        Self::seal_issuer_private_key_hcx1(account_root, &owner_ik, &sk)
+                                    {
+                                        obj.insert("sealedKey".into(), Value::String(hcx1));
+                                        migrated += 1;
+                                        dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !dirty {
+                    return Ok(Some(raw));
+                }
+                let encoded = serde_json::to_string(&doc).map_err(|e| e.to_string())?;
+                Ok(Some(encoded))
+            });
+        }
+        migrated
     }
 
     pub fn remove_imported_public_identity(
@@ -10670,13 +11344,25 @@ impl AppServices {
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
-        let identities = raw_store
+        // HC-S31-01: Never export raw or unsealed private keys (or local sealedKey blobs)
+        // in Back up identities JSON; export public metadata only.
+        let identities: Vec<Value> = raw_store
             .get("identities")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_else(|| {
                 vec![serde_json::json!({ "identityKey": owner_ik, "signer": "wallet" })]
-            });
+            })
+            .into_iter()
+            .map(|mut entry| {
+                if let Some(obj) = entry.as_object_mut() {
+                    for secret_field in ["sealedKey", "privateKey", "rawKey", "secret", "wif"] {
+                        obj.remove(secret_field);
+                    }
+                }
+                entry
+            })
+            .collect();
         let mut packages = serde_json::Map::new();
         let mut profiles = serde_json::Map::new();
         for row in &view.rows {
@@ -10780,17 +11466,43 @@ impl AppServices {
                     // Keep existing imported custody; fill missing `published` BAP id if present.
                     let existing_is_imported =
                         merged_rows[pos].get("signer").and_then(Value::as_str) == Some("imported");
+                    let mut sanitized_row = row.clone();
+                    if let Some(obj) = sanitized_row.as_object_mut() {
+                        for secret_field in ["privateKey", "rawKey", "secret", "wif"] {
+                            obj.remove(secret_field);
+                        }
+                        if obj
+                            .get("sealedKey")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.starts_with("hcx1:"))
+                        {
+                            obj.remove("sealedKey");
+                        }
+                    }
                     if !existing_is_imported {
-                        merged_rows[pos] = row.clone();
+                        merged_rows[pos] = sanitized_row;
                     } else if merged_rows[pos].get("published").is_none() {
-                        if let Some(pub_id) = row.get("published").cloned() {
+                        if let Some(pub_id) = sanitized_row.get("published").cloned() {
                             if let Some(obj) = merged_rows[pos].as_object_mut() {
                                 obj.insert("published".into(), pub_id);
                             }
                         }
                     }
                 } else {
-                    merged_rows.push(row.clone());
+                    let mut sanitized_row = row.clone();
+                    if let Some(obj) = sanitized_row.as_object_mut() {
+                        for secret_field in ["privateKey", "rawKey", "secret", "wif"] {
+                            obj.remove(secret_field);
+                        }
+                        if obj
+                            .get("sealedKey")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.starts_with("hcx1:"))
+                        {
+                            obj.remove("sealedKey");
+                        }
+                    }
+                    merged_rows.push(sanitized_row);
                 }
             }
         }
@@ -10969,48 +11681,48 @@ impl AppServices {
 
     pub fn save_note(&self, id: Option<&str>, body: &str) -> Result<Vec<NoteEntry>, String> {
         let trimmed = body.trim();
-        let mut list = self.list_notes();
-        if trimmed.is_empty() {
-            if let Some(existing_id) = id {
-                list.retain(|n| n.id != existing_id);
-            }
-        } else {
-            let now = now_ms();
-            if let Some(existing_id) = id {
-                if let Some(pos) = list.iter().position(|n| n.id == existing_id) {
-                    list[pos].body = body.to_string();
-                    list[pos].saved_at = now;
-                } else {
-                    list.push(NoteEntry {
-                        id: existing_id.to_string(),
-                        body: body.to_string(),
-                        saved_at: now,
-                    });
-                }
-            } else {
-                list.push(NoteEntry {
-                    id: format!("note-{now}-{}", list.len() + 1),
-                    body: body.to_string(),
-                    saved_at: now,
-                });
-            }
-        }
-        list.sort_by_key(|n| std::cmp::Reverse(n.saved_at));
-        let json = serde_json::to_string(&list).map_err(|e| e.to_string())?;
         let key = self.notes_storage_key();
-        if !self.durable.set(&key, &json, false) {
-            return Err("Could not save note.".into());
-        }
-        Ok(list)
+        self.durable
+            .update_json::<Vec<NoteEntry>, _, _>(&key, Vec::new, |list| {
+                if trimmed.is_empty() {
+                    if let Some(existing_id) = id {
+                        list.retain(|n| n.id != existing_id);
+                    }
+                } else {
+                    let now = now_ms();
+                    if let Some(existing_id) = id {
+                        if let Some(pos) = list.iter().position(|n| n.id == existing_id) {
+                            list[pos].body = body.to_string();
+                            list[pos].saved_at = now;
+                        } else {
+                            list.push(NoteEntry {
+                                id: existing_id.to_string(),
+                                body: body.to_string(),
+                                saved_at: now,
+                            });
+                        }
+                    } else {
+                        list.push(NoteEntry {
+                            id: format!("note-{now}-{}", list.len() + 1),
+                            body: body.to_string(),
+                            saved_at: now,
+                        });
+                    }
+                }
+                list.sort_by_key(|n| std::cmp::Reverse(n.saved_at));
+                Ok(list.clone())
+            })
+            .map_err(|_| "Could not save note.".to_string())
     }
 
     pub fn delete_note(&self, id: &str) -> Result<Vec<NoteEntry>, String> {
-        let mut list = self.list_notes();
-        list.retain(|n| n.id != id);
-        let json = serde_json::to_string(&list).map_err(|e| e.to_string())?;
         let key = self.notes_storage_key();
-        let _ = self.durable.set(&key, &json, false);
-        Ok(list)
+        self.durable
+            .update_json::<Vec<NoteEntry>, _, _>(&key, Vec::new, |list| {
+                list.retain(|n| n.id != id);
+                list.sort_by_key(|n| std::cmp::Reverse(n.saved_at));
+                Ok(list.clone())
+            })
     }
 
     // ── Peer Messages (`handcash.messages.v1`) ──
@@ -11094,35 +11806,33 @@ impl AppServices {
             return Ok(false);
         }
         let key = self.messages_storage_key();
-        let mut all: Vec<ChatMessageEntry> = self
-            .durable
-            .get(&key)
-            .and_then(|r| serde_json::from_str(&r).ok())
-            .unwrap_or_default();
-        let msg_id = dedupe_id
-            .map(|d| format!("in-{d}"))
-            .unwrap_or_else(|| format!("in-{sent_at_ms}-{}", all.len() + 1));
-        if all.iter().any(|m| m.id == msg_id) {
-            return Ok(false);
+        let inserted = self.durable
+            .update_json::<Vec<ChatMessageEntry>, _, _>(&key, Vec::new, |all| {
+                let msg_id = dedupe_id
+                    .map(|d| format!("in-{d}"))
+                    .unwrap_or_else(|| format!("in-{sent_at_ms}-{}", all.len() + 1));
+                if all.iter().any(|m| m.id == msg_id) {
+                    return Ok(false);
+                }
+                all.push(ChatMessageEntry {
+                    id: msg_id,
+                    peer_id: peer_id.to_string(),
+                    direction: "in".into(),
+                    text: trimmed.to_string(),
+                    at: if sent_at_ms > 0 { sent_at_ms } else { now_ms() },
+                    attachment: None,
+                });
+                if all.len() > 2000 {
+                    let drain = all.len() - 2000;
+                    all.drain(..drain);
+                }
+                Ok(true)
+            })
+            .map_err(|_| "Failed to save incoming chat message.".to_string())?;
+        if inserted {
+            self.notify_snapshot_changed();
         }
-        all.push(ChatMessageEntry {
-            id: msg_id,
-            peer_id: peer_id.to_string(),
-            direction: "in".into(),
-            text: trimmed.to_string(),
-            at: if sent_at_ms > 0 { sent_at_ms } else { now_ms() },
-            attachment: None,
-        });
-        if all.len() > 2000 {
-            let drain = all.len() - 2000;
-            all.drain(..drain);
-        }
-        let json = serde_json::to_string(&all).map_err(|e| e.to_string())?;
-        if !self.durable.set(&key, &json, false) {
-            return Err("Failed to save incoming chat message.".into());
-        }
-        self.notify_snapshot_changed();
-        Ok(true)
+        Ok(inserted)
     }
 
     pub fn send_chat_message(
@@ -11152,26 +11862,21 @@ impl AppServices {
             None => None,
         };
         let key = self.messages_storage_key();
-        let mut all: Vec<ChatMessageEntry> = self
-            .durable
-            .get(&key)
-            .and_then(|r| serde_json::from_str(&r).ok())
-            .unwrap_or_default();
         let now = now_ms();
-        let entry = ChatMessageEntry {
-            id: format!("msg-{now}-{}", all.len() + 1),
-            peer_id: peer_id.to_string(),
-            direction: "out".into(),
-            text: trimmed.to_string(),
-            at: now,
-            attachment: attachment_meta,
-        };
-        all.push(entry.clone());
-        let json = serde_json::to_string(&all).map_err(|e| e.to_string())?;
-        if !self.durable.set(&key, &json, false) {
-            return Err("Failed to save message.".into());
-        }
-        Ok(entry)
+        self.durable
+            .update_json::<Vec<ChatMessageEntry>, _, _>(&key, Vec::new, |all| {
+                let entry = ChatMessageEntry {
+                    id: format!("msg-{now}-{}", all.len() + 1),
+                    peer_id: peer_id.to_string(),
+                    direction: "out".into(),
+                    text: trimmed.to_string(),
+                    at: now,
+                    attachment: attachment_meta,
+                };
+                all.push(entry.clone());
+                Ok(entry)
+            })
+            .map_err(|_| "Failed to save message.".to_string())
     }
 
     // ── Developer Keys (`src/wallet/devKeys.ts`) ──
@@ -11210,13 +11915,13 @@ impl AppServices {
             created_at: now,
             label: clean_label,
         };
-        let mut list = self.list_dev_keys();
-        list.insert(0, rec.clone());
-        let json = serde_json::to_string(&list).map_err(|e| e.to_string())?;
         let key = self.dev_keys_storage_key();
-        if !self.durable.set(&key, &json, false) {
-            return Err("Could not save developer key.".into());
-        }
+        self.durable
+            .update_json::<Vec<DevKeyRecord>, _, _>(&key, Vec::new, |list| {
+                list.insert(0, rec.clone());
+                Ok(())
+            })
+            .map_err(|_| "Could not save developer key.".to_string())?;
         let env_export = format!(
             "HANDCASH_DEV_PRIVATE_KEY={sk_hex}\nHANDCASH_DEV_PUBLIC_KEY={pub_hex}"
         );
@@ -11224,12 +11929,12 @@ impl AppServices {
     }
 
     pub fn remove_dev_key(&self, id: &str) -> Result<(), String> {
-        let mut list = self.list_dev_keys();
-        list.retain(|k| k.id != id);
-        let json = serde_json::to_string(&list).map_err(|e| e.to_string())?;
         let key = self.dev_keys_storage_key();
-        let _ = self.durable.set(&key, &json, false);
-        Ok(())
+        self.durable
+            .update_json::<Vec<DevKeyRecord>, _, _>(&key, Vec::new, |list| {
+                list.retain(|k| k.id != id);
+                Ok(())
+            })
     }
 }
 
@@ -11535,6 +12240,91 @@ fn describe_chart_effect(effect: &Value) -> (bool, String) {
     }
 }
 
+/// Canonical JSON serializer matching `src/apps/chartSignature.ts` (`HC-S36-01`).
+fn canonical_chart_json(val: &Value) -> Result<String, String> {
+    match val {
+        Value::Null => Ok("null".to_string()),
+        Value::Bool(b) => Ok(if *b { "true" } else { "false" }.to_string()),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(i.to_string())
+            } else if let Some(u) = n.as_u64() {
+                Ok(u.to_string())
+            } else {
+                Err("Charts hold integers only".to_string())
+            }
+        }
+        Value::String(s) => serde_json::to_string(s).map_err(|e| e.to_string()),
+        Value::Array(arr) => {
+            let mut out = String::from("[");
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_chart_json(item)?);
+            }
+            out.push(']');
+            Ok(out)
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            let mut out = String::from("{");
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).map_err(|e| e.to_string())?);
+                out.push(':');
+                out.push_str(&canonical_chart_json(v)?);
+            }
+            out.push('}');
+            Ok(out)
+        }
+    }
+}
+
+/// Verify a chart-app's canonical SHA-256 hash and author ECDSA secp256k1 DER signature (`HC-S36-01`).
+pub fn verify_chart_app_signature(val: &Value, pinned_hash: Option<&str>) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let Some(sig_hex) = obj.get("signature").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(author_key_hex) = obj
+        .get("author")
+        .and_then(|a| a.get("identityKey"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    if obj.get("format").and_then(Value::as_str) != Some("chart-app/1") {
+        return false;
+    }
+    let mut unsigned = obj.clone();
+    unsigned.remove("signature");
+    let Ok(canon) = canonical_chart_json(&Value::Object(unsigned)) else {
+        return false;
+    };
+    let hash_hex = encode_hex(&sha256(canon.as_bytes()));
+    if let Some(expected) = pinned_hash {
+        if !expected.eq_ignore_ascii_case(&hash_hex) {
+            return false;
+        }
+    }
+    let preimage = format!("chart-app/1
+{hash_hex}");
+    let digest = sha256(preimage.as_bytes());
+    let Ok(pub_bytes) = decode_hex(author_key_hex.trim()) else {
+        return false;
+    };
+    let Ok(sig_bytes) = decode_hex(sig_hex.trim()) else {
+        return false;
+    };
+    verify_ecdsa_der(&pub_bytes, &digest, &sig_bytes).unwrap_or(false)
+}
+
 pub fn load_builtin_chart_apps() -> Vec<BuiltinChartApp> {
     let hashes: HashMap<String, String> =
         serde_json::from_str(CHART_HASHES_JSON).unwrap_or_default();
@@ -11586,12 +12376,9 @@ pub fn load_builtin_chart_apps() -> Vec<BuiltinChartApp> {
             .and_then(Value::as_str)
             .unwrap_or("compose")
             .to_string();
-        let has_sig = val
-            .get("signature")
-            .and_then(Value::as_str)
-            .map(|s| s.len() >= 120)
-            .unwrap_or(false);
-        let verified = has_sig && hashes.contains_key(&id);
+        let verified = hashes
+            .get(&id)
+            .is_some_and(|pinned| verify_chart_app_signature(&val, Some(pinned.as_str())));
         let mut effects = Vec::new();
         if let Some(eff_obj) = val.get("effects").and_then(Value::as_object) {
             for eff in eff_obj.values() {
@@ -11619,6 +12406,100 @@ pub fn load_builtin_chart_apps() -> Vec<BuiltinChartApp> {
 
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     crate::platform::copy_to_clipboard(text)
+}
+
+/// Copy a custody secret (recovery phrase, root key, BRC-140 slice) with short-TTL auto-clear (HC-S47-02).
+pub fn copy_secret_to_clipboard(text: &str) -> Result<(), String> {
+    crate::platform::copy_secret_to_clipboard(text)
+}
+
+/// Idle auto-lock timeout matching `src/App.tsx` (`AUTO_LOCK_IDLE_MS = 15 * 60 * 1000`) (HC-S45-02).
+pub const AUTO_LOCK_IDLE_MS: u64 = 15 * 60 * 1000;
+
+/// Background/hidden grace period before auto-locking matching `src/App.tsx` (`HIDE_LOCK_GRACE_MS = 5 * 60 * 1000`) (HC-S45-02).
+pub const AUTO_LOCK_HIDE_GRACE_MS: u64 = 5 * 60 * 1000;
+
+/// Pure idle + window-visibility auto-lock tracker shared by `handcash-aeon` and `handcash-desktop` (HC-S45-02).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoLockTracker {
+    last_activity_ms: u64,
+    hidden_since_ms: Option<u64>,
+    idle_ms: u64,
+    hide_grace_ms: u64,
+}
+
+impl AutoLockTracker {
+    pub fn new(now_ms: u64) -> Self {
+        Self::with_timeouts(now_ms, AUTO_LOCK_IDLE_MS, AUTO_LOCK_HIDE_GRACE_MS)
+    }
+
+    pub fn with_timeouts(now_ms: u64, idle_ms: u64, hide_grace_ms: u64) -> Self {
+        Self {
+            last_activity_ms: now_ms,
+            hidden_since_ms: None,
+            idle_ms,
+            hide_grace_ms,
+        }
+    }
+
+    pub fn reset(&mut self, now_ms: u64) {
+        self.last_activity_ms = now_ms;
+        self.hidden_since_ms = None;
+    }
+
+    pub fn record_activity(&mut self, now_ms: u64) {
+        self.last_activity_ms = now_ms;
+    }
+
+    pub fn set_visible(&mut self, visible: bool, now_ms: u64) {
+        if visible {
+            self.hidden_since_ms = None;
+            self.last_activity_ms = now_ms;
+        } else if self.hidden_since_ms.is_none() {
+            self.hidden_since_ms = Some(now_ms);
+        }
+    }
+
+    pub fn should_lock(&self, now_ms: u64, unlocked: bool, auto_unlock_enabled: bool) -> bool {
+        if !unlocked || auto_unlock_enabled {
+            return false;
+        }
+        if now_ms.saturating_sub(self.last_activity_ms) >= self.idle_ms {
+            return true;
+        }
+        if let Some(hidden_since) = self.hidden_since_ms {
+            if now_ms.saturating_sub(hidden_since) >= self.hide_grace_ms {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Validate a BSV P2PKH address against the active network's version byte:
+/// mainnet requires `0x00` (`1...`), testnet requires `0x6f` (`m...`/`n...`) (HC-S30-01, HC-S24-03, HC-S47-03).
+pub fn validate_bsv_p2pkh_for_chain(address: &str, chain: &str) -> Result<[u8; 20], String> {
+    let (ver, h160) = handcash_primitives::keys::decode_p2pkh_address(address.trim())
+        .map_err(|_| "Invalid BSV P2PKH address.".to_string())?;
+    let is_main = chain.eq_ignore_ascii_case("main") || chain.eq_ignore_ascii_case("mainnet");
+    let expected = if is_main { 0x00u8 } else { 0x6fu8 };
+    if ver != expected {
+        return Err(if is_main {
+            "Testnet BSV address cannot be used on mainnet.".into()
+        } else {
+            "Mainnet BSV address cannot be used on testnet.".into()
+        });
+    }
+    Ok(h160)
+}
+
+/// Build a P2PKH locking script after verifying the address version byte matches `chain`.
+pub fn bsv_address_to_locking_script_for_chain(
+    address: &str,
+    chain: &str,
+) -> Result<Vec<u8>, String> {
+    let h160 = validate_bsv_p2pkh_for_chain(address, chain)?;
+    Ok(handcash_bitcoin::signer::p2pkh_locking_script(&h160))
 }
 
 pub fn render_qr_svg(data: &str) -> String {
@@ -12140,12 +13021,16 @@ mod tests {
             g.as_ref().unwrap().deriver.clone()
         };
         let peer_ik = summary.identity_key.clone();
-        // 1. P2PKH address
-        let (s1, cp1) = svc
-            .resolve_send_recipient("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", &deriver)
-            .unwrap();
+        // 1. P2PKH address (must match active testnet 0x6f version; mainnet 0x00 is rejected)
+        assert!(
+            svc.resolve_send_recipient("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", &deriver)
+                .is_err(),
+            "mainnet P2PKH must be rejected on testnet"
+        );
+        let test_addr = summary.address.clone();
+        let (s1, cp1) = svc.resolve_send_recipient(&test_addr, &deriver).unwrap();
         assert_eq!(s1.len(), 25);
-        assert_eq!(cp1.as_deref(), Some("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"));
+        assert_eq!(cp1.as_deref(), Some(test_addr.as_str()));
         // 2. PeerPay URI
         let (s2, cp2) = svc
             .resolve_send_recipient(&format!("peerpay:{peer_ik}"), &deriver)
@@ -12743,5 +13628,302 @@ mod tests {
         dedup_item_assets(&mut batch_meta);
         assert_eq!(batch_meta.batch_count, 2);
         assert_eq!(batch_meta.assets.len(), 2);
+    }
+
+    #[test]
+    fn issuer_private_key_is_hcx1_sealed_migrated_on_unlock_and_excluded_from_backup() {
+        let tmp = std::env::temp_dir().join(format!("hc-issuer-hcx1-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let svc = AppServices::open_in(tmp.clone(), false).expect("open");
+        let (summary, _) = svc
+            .create_vault("alice", "StrongPass123!", "main")
+            .expect("create vault");
+        let issuer_sk = handcash_primitives::keys::SecretKeyBytes::random();
+        let issuer_hex = issuer_sk.to_hex().to_string();
+        let imported_pk = svc
+            .import_issuer_private_key(&summary, &issuer_hex)
+            .expect("import issuer key");
+
+        // Persisted store must hold an HCX1 envelope and NEVER raw key hex or plaintext JSON.
+        let store_key = AppServices::public_identities_store_key(
+            &summary.chain,
+            summary.account_index,
+            &summary.identity_key.to_ascii_lowercase(),
+        );
+        let persisted = svc.durable.get(&store_key).expect("persisted store");
+        assert!(!persisted.contains(&issuer_hex), "raw private key must never be stored in plaintext");
+        let persisted_val: Value = serde_json::from_str(&persisted).unwrap();
+        let entry = persisted_val["identities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["identityKey"] == imported_pk)
+            .expect("imported entry");
+        let sealed_str = entry["sealedKey"].as_str().expect("sealedKey");
+        assert!(sealed_str.starts_with("hcx1:"), "expected HCX1 envelope, got {sealed_str}");
+
+        // Round-trip unseal works only with owning account root key.
+        let unsealed = svc
+            .unseal_imported_issuer_private_key(&summary, &imported_pk)
+            .expect("unseal with owner");
+        assert_eq!(unsealed.to_hex().as_str(), issuer_hex.as_str());
+        let wrong_root = handcash_primitives::keys::SecretKeyBytes::random();
+        assert!(AppServices::unseal_issuer_private_key_hcx1(
+            &wrong_root,
+            &summary.identity_key.to_ascii_lowercase(),
+            sealed_str
+        )
+        .is_err());
+
+        // HC-S31-01: Back up identities export must exclude sealedKey and any raw private key.
+        let exported = svc
+            .export_public_identities_backup_json(&summary)
+            .expect("export backup");
+        assert!(!exported.contains(&issuer_hex), "backup must never leak raw private key");
+        assert!(!exported.contains("sealedKey"), "backup must exclude sealedKey");
+        assert!(!exported.contains("privateKey"), "backup must exclude privateKey");
+
+        // Legacy plaintext Base64 record is automatically migrated to HCX1 on unlock.
+        let legacy_sk = handcash_primitives::keys::SecretKeyBytes::random();
+        let legacy_hex = legacy_sk.to_hex().to_string();
+        let legacy_pk = legacy_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let legacy_b64 = base64::engine::general_purpose::STANDARD.encode(
+            serde_json::json!({
+                "kind": "issuer-signing-key",
+                "owner": summary.identity_key.to_ascii_lowercase(),
+                "privateKey": legacy_hex,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let mut doc: Value = serde_json::from_str(&svc.durable.get(&store_key).unwrap()).unwrap();
+        doc["identities"].as_array_mut().unwrap().push(serde_json::json!({
+            "identityKey": legacy_pk,
+            "signer": "imported",
+            "sealedKey": legacy_b64,
+        }));
+        svc.durable.set(&store_key, &doc.to_string(), false);
+
+        svc.lock();
+        let unlocked_again = svc
+            .unlock_with_password("StrongPass123!")
+            .expect("re-unlock migrates legacy issuer keys");
+        let migrated_raw = svc.durable.get(&store_key).unwrap();
+        assert!(!migrated_raw.contains(&legacy_b64), "legacy plaintext base64 must be migrated");
+        assert!(!migrated_raw.contains(&legacy_hex), "legacy hex must not remain in store");
+        let unsealed_legacy = svc
+            .unseal_imported_issuer_private_key(&unlocked_again, &legacy_pk)
+            .expect("unseal migrated legacy key");
+        assert_eq!(unsealed_legacy.to_hex().as_str(), legacy_hex.as_str());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bsv_p2pkh_network_version_byte_is_enforced_across_mainnet_and_testnet() {
+        let sk = handcash_primitives::keys::SecretKeyBytes::random();
+        let main_addr = sk.p2pkh_address(false).unwrap();
+        let test_addr = sk.p2pkh_address(true).unwrap();
+        assert!(validate_bsv_p2pkh_for_chain(&main_addr, "main").is_ok());
+        assert!(validate_bsv_p2pkh_for_chain(&test_addr, "main").is_err());
+        assert!(validate_bsv_p2pkh_for_chain(&test_addr, "test").is_ok());
+        assert!(validate_bsv_p2pkh_for_chain(&main_addr, "test").is_err());
+
+        // Exolix / native BSV send on mainnet must reject testnet 0x6f deposit addresses.
+        let tmp = std::env::temp_dir().join(format!("hc-p2pkh-net-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let svc = AppServices::open_in(tmp.clone(), false).expect("open");
+        svc.create_vault("alice", "StrongPass123!", "main")
+            .expect("create mainnet vault");
+        let err = svc
+            .engine
+            .runtime_handle()
+            .block_on(svc.send_bsv_async(&test_addr, 1_000, "Exolix swap"))
+            .unwrap_err();
+        assert!(err.contains("Testnet"), "expected testnet rejection, got: {err}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wipe_fails_closed_without_recovery_ack_fresh_gate_or_decryptable_backup() {
+        let tmp = std::env::temp_dir().join(format!("hc-wipe-guard-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let svc = AppServices::open_in(tmp.clone(), false).expect("open");
+        svc.create_vault("alice", "StrongPass123!", "main")
+            .expect("create vault");
+
+        // Corrupt BRC-39 bytes must fail decrypt verification.
+        assert!(svc.verify_brc39_backup_decryptable(b"not-a-valid-brc39").is_err());
+
+        // Missing recovery acknowledgement must refuse wipe.
+        let fresh_gate = svc.prepare_verified_wipe_gate().expect("prepare gate");
+        assert!(fresh_gate.checked_at > 0);
+        let err = svc
+            .wipe_all_wallet_data_with_gate(Some("StrongPass123!"), Some(&fresh_gate), false)
+            .unwrap_err();
+        assert!(err.contains("recovery"), "unexpected error: {err}");
+        assert!(svc.has_existing_vault(), "vault must remain intact");
+
+        // Stale or zero-timestamp gate must refuse wipe.
+        let zero_gate = handcash_machines::wipe::WipeHistoryGate {
+            kind: handcash_machines::wipe::WipeHistoryGateKind::Synced,
+            checked_at: 0,
+        };
+        assert!(svc
+            .wipe_all_wallet_data_with_gate(Some("StrongPass123!"), Some(&zero_gate), true)
+            .is_err());
+        let stale_gate = handcash_machines::wipe::WipeHistoryGate {
+            kind: handcash_machines::wipe::WipeHistoryGateKind::Synced,
+            checked_at: (now_ms() as u64).saturating_sub(handcash_machines::wipe::WIPE_GATE_TTL_MS + 10_000),
+        };
+        assert!(svc
+            .wipe_all_wallet_data_with_gate(Some("StrongPass123!"), Some(&stale_gate), true)
+            .is_err());
+        assert!(svc.has_existing_vault(), "vault must remain intact after stale gate");
+
+        // Valid fresh gate + recovery ack + password wipes cleanly.
+        svc.wipe_all_wallet_data_with_gate(Some("StrongPass123!"), Some(&fresh_gate), true)
+            .expect("valid guarded wipe succeeds");
+        assert!(!svc.has_existing_vault());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn native_restore_and_scan_login_cannot_overwrite_existing_vault() {
+        let tmp = std::env::temp_dir().join(format!("hc-no-overwrite-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let svc = AppServices::open_in(tmp.clone(), false).expect("open");
+        let (orig, mnemonic) = svc
+            .create_vault("alice", "StrongPass123!", "main")
+            .expect("create vault");
+        let phrase = mnemonic.expect("mnemonic");
+
+        assert!(svc
+            .restore_vault(
+                "bob",
+                &phrase,
+                "",
+                "OtherPass123!",
+                "main",
+                MnemonicScheme::Brc157,
+            )
+            .is_err());
+        assert!(svc
+            .restore_vault_root_key_onboard(
+                "bob",
+                &handcash_primitives::keys::SecretKeyBytes::random().to_hex(),
+                "main",
+            )
+            .is_err());
+        let other_sk = handcash_primitives::keys::SecretKeyBytes::random();
+        let transfer = crate::scan_login::VaultTransfer {
+            v: 1,
+            kind: "handcash-brc250-vault".into(),
+            master: crate::scan_login::VaultTransferMaster {
+                derivation: Some("brc-42".into()),
+                key_hex: other_sk.to_hex().to_string(),
+                entropy_length: None,
+            },
+            enrollment: None,
+            accounts: None,
+            sent_at: Some(now_ms()),
+        };
+        assert!(svc.install_scan_login_vault(&transfer).is_err());
+        assert_eq!(
+            svc.load_vault_record().unwrap().identity_key,
+            orig.identity_key,
+            "existing vault must never be overwritten"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collectables_list_cache_never_promotes_unproven_items_to_brc150() {
+        let tmp = std::env::temp_dir().join(format!("hc-brc150-no-promo-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let svc = AppServices::open_in(tmp.clone(), false).expect("open");
+        let (summary, _) = svc
+            .create_vault("alice", "StrongPass123!", "main")
+            .expect("create vault");
+        let tip = format!("{}.0", "ee".repeat(32));
+        let cache_key = format!(
+            "handcash.collectables.list.v1:wallet:{}:{}:{}",
+            summary.chain,
+            summary.account_index,
+            summary.identity_key.to_ascii_lowercase()
+        );
+        svc.durable.set(
+            &cache_key,
+            &serde_json::json!([{ "outpoint": tip, "proven": true, "authenticity": "brc150", "name": "Test Item" }]).to_string(),
+            false,
+        );
+        svc.durable.set(
+            &format!("{COLLECTABLE_PROVEN_V2_KEY}:{}", summary.chain),
+            &serde_json::json!({ tip.clone(): { "tier": "indexer-guess" } }).to_string(),
+            false,
+        );
+        let mut items = vec![ItemCardRow {
+            outpoint: tip.clone(),
+            origin_outpoint: tip.clone(),
+            basket: "1sat".into(),
+            authenticity_status: "unproven".into(),
+            authenticity_reason: None,
+            verified_at_ms: None,
+            issuer_key: None,
+            name: "".into(),
+            mime: String::new(),
+            art_blob_hash: None,
+            sort_key: 1,
+        }];
+        let mut meta = HashMap::new();
+        svc.apply_collectables_list_cache(&summary, &mut items, &mut meta);
+        svc.apply_proven_collectables(&summary.chain, &mut items);
+        assert_eq!(items[0].authenticity_status, "unproven");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_lock_tracker_locks_on_idle_and_hidden_grace() {
+        let mut tracker = AutoLockTracker::new(1_000);
+        assert!(!tracker.should_lock(1_000 + AUTO_LOCK_IDLE_MS - 1, true, false));
+        assert!(tracker.should_lock(1_000 + AUTO_LOCK_IDLE_MS, true, false));
+        assert!(!tracker.should_lock(1_000 + AUTO_LOCK_IDLE_MS, true, true));
+        assert!(!tracker.should_lock(1_000 + AUTO_LOCK_IDLE_MS, false, false));
+
+        tracker.record_activity(10_000);
+        assert!(!tracker.should_lock(10_000 + AUTO_LOCK_IDLE_MS - 1, true, false));
+        tracker.set_visible(false, 20_000);
+        assert!(!tracker.should_lock(20_000 + AUTO_LOCK_HIDE_GRACE_MS - 1, true, false));
+        assert!(tracker.should_lock(20_000 + AUTO_LOCK_HIDE_GRACE_MS, true, false));
+        tracker.set_visible(true, 25_000);
+        assert!(!tracker.should_lock(25_000 + AUTO_LOCK_HIDE_GRACE_MS, true, false));
+    }
+
+    #[test]
+    fn vault_accounts_rmw_fails_closed_when_missing_or_corrupt_and_allocates_atomically() {
+        let tmp = std::env::temp_dir().join(format!("hc-vault-rmw-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let svc = AppServices::open_in(tmp.clone(), false).expect("open");
+        let (a0, _) = svc
+            .create_vault("alice", "StrongPass123!", "main")
+            .expect("create vault");
+        let store_key = format!("{VAULT_ACCOUNTS_PREFIX}{}", a0.identity_key);
+
+        // Missing vault-accounts entry must fail closed on switching to a sub-account and not fabricate on set_viewed.
+        assert!(svc.durable.get(&store_key).is_none());
+        assert!(svc.switch_vault_account(1).is_err());
+        svc.set_persisted_viewed_account_index(Some(1));
+        assert!(svc.durable.get(&store_key).is_none());
+
+        // Atomic create_vault_account creates sequential indices cleanly.
+        let (r1, s1) = svc.create_vault_account().expect("create #1");
+        let (r2, s2) = svc.create_vault_account().expect("create #2");
+        assert_eq!((r1.index, s1.account_index), (1, 1));
+        assert_eq!((r2.index, s2.account_index), (2, 2));
+
+        // Corrupt JSON must fail closed for both switch and create.
+        svc.durable.set(&store_key, "{not-json", false);
+        assert!(svc.switch_vault_account(0).is_err());
+        assert!(svc.create_vault_account().is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

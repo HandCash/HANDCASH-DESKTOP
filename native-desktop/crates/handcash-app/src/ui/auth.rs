@@ -529,6 +529,7 @@ pub fn AuthFlow(
     let handle = use_signal(String::new);
     let mut mnemonic_input = use_signal(String::new);
     let mut shares_input = use_signal(String::new);
+    let mut brc140_preview = use_signal(|| Option::<(String, String, String, usize)>::None);
     let mut root_key_input = use_signal(String::new);
     let mut restore_role = use_signal(RestoreRole::default);
     let mut offer_restore_on_lock = use_signal(|| false);
@@ -793,13 +794,13 @@ pub fn AuthFlow(
                                         variant: button::ButtonVariant::Ghost,
                                         class: "btn btn-ghost",
                                         onclick: move |_| {
-                                            if let Err(e) = crate::state::copy_to_clipboard(&phrase_for_copy) {
+                                            if let Err(e) = crate::state::copy_secret_to_clipboard(&phrase_for_copy) {
                                                 toast.set(Some(ToastNotice { title: "Copy failed".into(), body: Some(e), tone: "error" }));
                                                 return;
                                             }
                                             toast.set(Some(ToastNotice {
                                                 title: "Copied recovery phrase".into(),
-                                                body: None,
+                                                body: Some("Clipboard auto-clears in 60s.".into()),
                                                 tone: "success",
                                             }));
                                             phrase_copied.set(true);
@@ -1498,13 +1499,43 @@ pub fn AuthFlow(
                             let eff_handle = if h.is_empty() { "wallet".to_string() } else { h };
                             let raw_shares = shares_input.read().clone();
                             let c = chain.read().clone();
-                            match svc_submit.restore_vault_brc140_shares_onboard(
+                            // Require explicit user confirmation of the recovered wallet identity before restoring (`HC-S02-01`).
+                            let confirmed_ik = brc140_preview.read().as_ref().map(|p| p.0.clone());
+                            let Some(expected_ik) = confirmed_ik else {
+                                match AppServices::preview_brc140_shares_recovery(&raw_shares) {
+                                    Ok(rec) => {
+                                        brc140_preview.set(Some((
+                                            rec.identity_key,
+                                            rec.address,
+                                            rec.integrity,
+                                            rec.shares_used.len(),
+                                        )));
+                                        unlock_chart.send(UnlockEvent::Fail {
+                                            error: "Verify the recovered wallet identity below, then click Restore again to confirm.".into(),
+                                            cancelled: true,
+                                            blocked: false,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        unlock_chart.send(UnlockEvent::Fail {
+                                            error: err.clone(),
+                                            cancelled: false,
+                                            blocked: false,
+                                        });
+                                        error_msg.set(Some(err));
+                                    }
+                                }
+                                return;
+                            };
+                            match svc_submit.restore_vault_brc140_shares_onboard_confirmed(
                                 &eff_handle,
                                 &raw_shares,
                                 &c,
+                                &expected_ik,
                             ) {
                                 Ok((sum, wrap_pw)) => {
                                     shares_input.set(String::new());
+                                    brc140_preview.set(None);
                                     unlock_chart.send(UnlockEvent::Success);
                                     svc_submit.spawn_sync_identities_from_peers();
                                     svc_submit.spawn_recompose_if_empty(false);
@@ -1606,7 +1637,18 @@ pub fn AuthFlow(
                             rows: "5",
                             placeholder: "x.y.2.integrity\nx.y.2.integrity",
                             value: "{shares_input}",
-                            oninput: move |e| shares_input.set(e.value()),
+                            oninput: move |e| {
+                                shares_input.set(e.value());
+                                brc140_preview.set(None);
+                            },
+                        }
+                        if let Some((ref ik, ref addr, ref tag, matched)) = *brc140_preview.read() {
+                            div { class: "status-banner", "data-tone": "warn", "data-aeon-part": "brc140-identity-confirm",
+                                strong { "Confirm recovered wallet identity" }
+                                p { class: "field-hint mono", "Identity key: {ik}" }
+                                p { class: "field-hint mono", "Address: {addr} · integrity {tag} ({matched} slices matched)" }
+                                p { class: "field-hint", "Click Restore again if this matches your wallet." }
+                            }
                         }
                         p { class: "field-hint", "data-aeon-part": "shares-count",
                             if shares_found == 0 {
@@ -2340,11 +2382,8 @@ pub fn KeySliceList(
                             .unwrap_or("Separate account or device");
                         let share_copy = share.clone();
                         let share_save = share.clone();
-                        let share_email = share.clone();
                         let integrity_save = set.integrity.clone();
-                        let integrity_email = set.integrity.clone();
                         let issued_save = issued_label.clone();
-                        let issued_email = issued_label.clone();
                         rsx! {
                             div {
                                 key: "{share}",
@@ -2382,38 +2421,15 @@ pub fn KeySliceList(
                                                 variant: button::ButtonVariant::Solid,
                                                 class: "btn btn-primary",
                                                 onclick: move |_| {
-                                                    let subject = format!("HandCash key slice {} of {total}", index + 1);
-                                                    let body = format!(
-                                                        "HandCash key slice {}/{total}\nSuggested place: {destination}\nIntegrity: {integrity_email}\n{issued_email}\n\n{share_email}\n\nOnly slices from the same set combine.",
-                                                        index + 1
-                                                    );
-                                                    let mailto = format!(
-                                                        "mailto:?subject={}&body={}",
-                                                        subject.replace(' ', "%20"),
-                                                        body.replace('\n', "%0A").replace(' ', "%20")
-                                                    );
-                                                    let _ = crate::state::open_external_url(&mailto);
-                                                    toast.set(Some(ToastNotice {
-                                                        title: "Opened email".into(),
-                                                        body: Some(destination.into()),
-                                                        tone: "success",
-                                                    }));
-                                                },
-                                                button::Label { "Share this slice" }
-                                            }
-                                            button::Root {
-                                                variant: button::ButtonVariant::Ghost,
-                                                class: "btn btn-ghost",
-                                                onclick: move |_| {
-                                                    if crate::state::copy_to_clipboard(&share_copy).is_ok() {
+                                                    if crate::state::copy_secret_to_clipboard(&share_copy).is_ok() {
                                                         toast.set(Some(ToastNotice {
-                                                            title: "Copied".into(),
-                                                            body: Some(destination.into()),
+                                                            title: "Slice copied".into(),
+                                                            body: Some(format!("{destination} — clipboard auto-clears in 60s.")),
                                                             tone: "success",
                                                         }));
                                                     }
                                                 },
-                                                button::Label { "Copy" }
+                                                button::Label { "Copy slice" }
                                             }
                                             button::Root {
                                                 variant: button::ButtonVariant::Ghost,

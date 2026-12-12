@@ -10,7 +10,9 @@ use crate::brc100_native::{
     err_reply, json_reply, normalize_origin_host, request_consent, request_origin,
 };
 use crate::solana::{
-    decode_base58, ed25519_sign, solana_keypair_from_root, SolanaKeypair, SolanaRpcClient,
+    decode_base58, decode_solana_transaction, ed25519_sign, encode_solana_offchain_message,
+    sign_solana_offchain_message, solana_keypair_from_root, DecodedSolanaTransaction,
+    SolanaKeypair, SolanaRpcClient,
 };
 use crate::state::AppServices;
 use handcash_shell::bridge_protocol::BridgeReply;
@@ -49,95 +51,64 @@ fn parse_byte_array(val: Option<&Value>) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn read_compact_u16(bytes: &[u8], offset: &mut usize) -> Result<usize, String> {
-    let mut val: usize = 0;
-    let mut shift: u32 = 0;
-    for i in 0..3 {
-        let b = *bytes
-            .get(*offset)
-            .ok_or_else(|| "Truncated Solana compact-u16".to_string())?;
-        *offset += 1;
-        val |= ((b & 0x7f) as usize) << shift;
-        if (b & 0x80) == 0 {
-            if i > 0 && b == 0 {
-                return Err("Non-canonical compact-u16".into());
-            }
-            return Ok(val);
-        }
-        shift += 7;
+/// Cooperative BRC-249 holding guard for Solana bridge signing (`HC-S25-04`).
+/// Enforces local + gap-checked holding without manual UI prompts.
+fn enforce_solana_holding_guard(services: &AppServices) -> Result<(), String> {
+    if let Some(refusal) = services.active_account_spend_refusal() {
+        return Err(refusal);
     }
-    Err("Invalid Solana compact-u16".into())
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                services
+                    .engine
+                    .runtime_handle()
+                    .block_on(crate::native_services::ensure_holding_fresh(services))
+            })
+            .join()
+            .map_err(|_| "Holding guard check failed unexpectedly.".to_string())?
+        })
+    } else {
+        services
+            .engine
+            .runtime_handle()
+            .block_on(crate::native_services::ensure_holding_fresh(services))
+    }
+}
+
+/// Decode and validate a serialized Solana transaction and verify that `kp` is a
+/// required signer, refusing blind signing of malformed, undecodable, or
+/// unresolved-ALT transactions (`HC-S25-01`).
+pub fn inspect_serialized_solana_tx_for_signer(
+    tx_bytes: &[u8],
+    kp: &SolanaKeypair,
+) -> Result<(DecodedSolanaTransaction, usize), String> {
+    let decoded = decode_solana_transaction(tx_bytes)?;
+    decoded.refuse_if_blind_sign()?;
+    let signer_index = decoded
+        .required_signers
+        .iter()
+        .position(|s| s == &kp.address)
+        .ok_or_else(|| {
+            "Active Solana wallet is not a required signer for this transaction.".to_string()
+        })?;
+    Ok((decoded, signer_index))
 }
 
 /// Sign a serialized Solana wire-format transaction (legacy or versioned v0).
-/// Verifies that `kp.public_key` is one of the required signers in the message
-/// header and writes the Ed25519 signature into its exact signature slot.
+/// Fully decodes instructions, recipients, fee-payer, and SOL/SPL deltas first,
+/// refuses blind signing of malformed/undecodable payloads, verifies that
+/// `kp.public_key` is a required signer, and writes the Ed25519 signature into
+/// its exact signature slot (`HC-S25-01`).
 pub fn sign_serialized_solana_tx(
     tx_bytes: &[u8],
     kp: &SolanaKeypair,
 ) -> Result<(Vec<u8>, [u8; 64]), String> {
-    if tx_bytes.len() < 68 {
-        return Err("Solana transaction is too short.".into());
-    }
-    let mut off = 0usize;
-    let sig_count = read_compact_u16(tx_bytes, &mut off)?;
-    if sig_count == 0 || sig_count > 64 {
-        return Err("Invalid Solana signature count.".into());
-    }
-    let sigs_start = off;
-    let sigs_end = sigs_start
-        .checked_add(sig_count * 64)
-        .ok_or_else(|| "Solana signature section overflow.".to_string())?;
-    if sigs_end >= tx_bytes.len() {
-        return Err("Truncated Solana transaction signatures.".into());
-    }
-    let message = &tx_bytes[sigs_end..];
-    let mut msg_off = 0usize;
-    let first = *message
-        .first()
-        .ok_or_else(|| "Empty Solana transaction message.".to_string())?;
-    // Versioned transaction prefix: high bit set (0x80 => v0)
-    if (first & 0x80) != 0 {
-        let version = first & 0x7f;
-        if version != 0 {
-            return Err(format!("Unsupported Solana transaction version v{version}."));
-        }
-        msg_off += 1;
-    }
-    if message.len() < msg_off + 3 {
-        return Err("Truncated Solana message header.".into());
-    }
-    let num_required_signatures = message[msg_off] as usize;
-    msg_off += 3; // num_required_signatures, num_readonly_signed, num_readonly_unsigned
-    if num_required_signatures == 0 || num_required_signatures > sig_count {
-        return Err("Mismatched Solana signature header.".into());
-    }
-    let key_count = read_compact_u16(message, &mut msg_off)?;
-    if key_count < num_required_signatures {
-        return Err("Solana message has fewer account keys than required signers.".into());
-    }
-    let keys_end = msg_off
-        .checked_add(key_count * 32)
-        .ok_or_else(|| "Solana account keys overflow.".to_string())?;
-    if keys_end > message.len() {
-        return Err("Truncated Solana account keys.".into());
-    }
-
-    let mut signer_index: Option<usize> = None;
-    for i in 0..num_required_signatures {
-        let start = msg_off + i * 32;
-        if &message[start..start + 32] == kp.public_key.as_slice() {
-            signer_index = Some(i);
-            break;
-        }
-    }
-    let Some(idx) = signer_index else {
-        return Err("Active Solana wallet is not a required signer for this transaction.".into());
-    };
-
+    let (decoded, idx) = inspect_serialized_solana_tx_for_signer(tx_bytes, kp)?;
+    let message = &tx_bytes[decoded.message_offset..];
     let signature = ed25519_sign(message, &kp.seed);
     let mut signed = tx_bytes.to_vec();
-    let slot = sigs_start + idx * 64;
+    let slot = decoded.sigs_start + idx * 64;
     signed[slot..slot + 64].copy_from_slice(&signature);
     Ok((signed, signature))
 }
@@ -268,7 +239,29 @@ pub fn handle_request(
                 Ok(b) => b,
                 Err(e) => return err_reply(400, "INVALID_PARAM", &e),
             };
-            let outcome = request_consent(services, &origin, "solana:signMessage", &body, true);
+            if let Err(e) = enforce_solana_holding_guard(services) {
+                return err_reply(403, "ACCOUNT_HELD_ELSEWHERE", &e);
+            }
+            if let Err(e) = encode_solana_offchain_message(&msg_bytes) {
+                return err_reply(400, "INVALID_PARAM", &e);
+            }
+            let preview = match std::str::from_utf8(&msg_bytes) {
+                Ok(text) => {
+                    let trimmed = text.trim();
+                    let clipped: String = trimmed.chars().take(160).collect();
+                    if trimmed.chars().count() > 160 {
+                        format!("Off-chain Solana message ({} bytes): \"{clipped}…\"", msg_bytes.len())
+                    } else {
+                        format!("Off-chain Solana message ({} bytes): \"{clipped}\"", msg_bytes.len())
+                    }
+                }
+                Err(_) => format!(
+                    "Off-chain Solana binary message ({} bytes, domain-separated from transactions)",
+                    msg_bytes.len()
+                ),
+            };
+            let consent_body = json!({ "description": preview });
+            let outcome = request_consent(services, &origin, "solana:signMessage", &consent_body, true);
             if !outcome.approved {
                 services.record_wallet_event(
                     &owner,
@@ -286,18 +279,24 @@ pub fn handle_request(
             }) {
                 return err_reply(403, "SESSION_CHANGED", "Wallet session changed during approval.");
             }
-            let sig = ed25519_sign(&msg_bytes, &kp.seed);
+            if let Err(e) = enforce_solana_holding_guard(services) {
+                return err_reply(403, "ACCOUNT_HELD_ELSEWHERE", &e);
+            }
+            let (signed_message, sig) = match sign_solana_offchain_message(&msg_bytes, &kp) {
+                Ok(v) => v,
+                Err(e) => return err_reply(400, "INVALID_PARAM", &e),
+            };
             services.record_wallet_event(
                 &owner,
                 Some(&origin),
                 "solana:signMessage",
-                "Signed Solana message",
+                "Signed Solana off-chain message",
                 None,
             );
             json_reply(
                 200,
                 json!({
-                    "signedMessage": msg_bytes,
+                    "signedMessage": signed_message,
                     "signature": sig.to_vec(),
                 }),
             )
@@ -307,12 +306,24 @@ pub fn handle_request(
                 Ok(b) => b,
                 Err(e) => return err_reply(400, "INVALID_PARAM", &e),
             };
+            if let Err(e) = enforce_solana_holding_guard(services) {
+                return err_reply(403, "ACCOUNT_HELD_ELSEWHERE", &e);
+            }
+            // HC-S25-01: Fully decode and validate before prompting or signing; refuse blind signing.
+            let (decoded, _) = match inspect_serialized_solana_tx_for_signer(&tx_bytes, &kp) {
+                Ok(v) => v,
+                Err(e) => return err_reply(400, "INVALID_TRANSACTION", &e),
+            };
             let method = if action == "signAndSendTransaction" {
                 "solana:signAndSendTransaction"
             } else {
                 "solana:signTransaction"
             };
-            let outcome = request_consent(services, &origin, method, &body, true);
+            let consent_body = json!({
+                "description": decoded.consent_summary(&kp.address),
+                "decodedTransaction": decoded.to_consent_json(&kp.address),
+            });
+            let outcome = request_consent(services, &origin, method, &consent_body, true);
             if !outcome.approved {
                 services.record_wallet_event(
                     &owner,
@@ -333,6 +344,9 @@ pub fn handle_request(
                     && now.generation == owner.generation
             }) {
                 return err_reply(403, "SESSION_CHANGED", "Wallet session changed during approval.");
+            }
+            if let Err(e) = enforce_solana_holding_guard(services) {
+                return err_reply(403, "ACCOUNT_HELD_ELSEWHERE", &e);
             }
             let (signed_tx, sig_bytes) = match sign_serialized_solana_tx(&tx_bytes, &kp) {
                 Ok(v) => v,
@@ -476,6 +490,248 @@ mod tests {
         let r2 = handle_request(&svc, "connect", &headers, "{}");
         assert_eq!(r2.status, 403);
         assert!(r2.body.contains("SOLANA_LAB_DISABLED"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn setup_connected_solana_bridge(
+        tag: &str,
+        origin: &str,
+    ) -> (std::path::PathBuf, std::sync::Arc<AppServices>, HashMap<String, String>, SolanaKeypair) {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-solana-bridge-{tag}-{}-{}",
+            std::process::id(),
+            crate::state::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (owner, _) = svc
+            .restore_vault_root_key_onboard("sol-bridge-test", &"55".repeat(32), "main")
+            .unwrap();
+        svc.set_lab_enabled(crate::state::LabFeature::Solana, true);
+        svc.save_history_backup_prefs(&crate::state::HistoryBackupPrefs {
+            base_url: String::new(),
+            ..Default::default()
+        });
+
+        let origin_host = normalize_origin_host(origin);
+        let grant_key = format!(
+            "{:p}:{}:{}:{}:{}",
+            svc.as_ref(),
+            owner.identity_key,
+            owner.account_id,
+            owner.generation,
+            origin_host
+        );
+        solana_grants()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(grant_key);
+
+        let mut headers = HashMap::new();
+        headers.insert("origin".into(), origin.into());
+        headers.insert(
+            "x-handcash-webview-token".into(),
+            svc.webview.bridge_token().to_string(),
+        );
+        let root = svc.active_root_secret().unwrap();
+        let kp = solana_keypair_from_root(&root).unwrap();
+        (dir, svc, headers, kp)
+    }
+
+    #[test]
+    fn refuses_blind_signing_of_malformed_unknown_and_alt_transactions_hc_s25_01() {
+        let kp = solana_keypair_from_root(&SecretKeyBytes::random()).unwrap();
+        let dest = solana_keypair_from_root(&SecretKeyBytes::random()).unwrap();
+        let blockhash = encode_base58(&[9u8; 32]);
+        let built = build_sol_transfer_tx(&kp.seed, &dest.address, 25_000, &blockhash).unwrap();
+
+        // 1. Trailing garbage bytes refused
+        let mut with_trailing = built.serialized.clone();
+        with_trailing.push(0xaa);
+        let err = sign_serialized_solana_tx(&with_trailing, &kp).unwrap_err();
+        assert!(err.contains("trailing bytes"), "got: {err}");
+
+        // 2. Truncated instruction data refused
+        let truncated = &built.serialized[..built.serialized.len() - 4];
+        assert!(sign_serialized_solana_tx(truncated, &kp).is_err());
+
+        // 3. Unknown/opaque program instruction refused (no blind signing)
+        let drainer = solana_keypair_from_root(&SecretKeyBytes::random()).unwrap();
+        let unknown_ix = crate::solana::SolanaInstruction {
+            program_id: drainer.address.clone(),
+            keys: vec![crate::solana::AccountMeta {
+                pubkey: kp.address.clone(),
+                is_signer: true,
+                is_writable: true,
+            }],
+            data: vec![0xde, 0xad, 0xbe, 0xef],
+        };
+        let msg = crate::solana::compile_legacy_message(&kp.address, &blockhash, &[unknown_ix]).unwrap();
+        let mut unknown_tx = vec![1u8];
+        unknown_tx.extend_from_slice(&[0u8; 64]);
+        unknown_tx.extend_from_slice(&msg);
+        let err_unknown = sign_serialized_solana_tx(&unknown_tx, &kp).unwrap_err();
+        assert!(err_unknown.contains("BLIND_SIGN_REFUSED"), "got: {err_unknown}");
+
+        // 4. Versioned v0 tx with unresolved Address Lookup Table refused
+        let mut v0_alt_msg = vec![0x80, 1, 0, 0];
+        v0_alt_msg.extend_from_slice(&encode_compact_u16(1));
+        v0_alt_msg.extend_from_slice(&kp.public_key);
+        v0_alt_msg.extend_from_slice(&[7u8; 32]); // blockhash
+        v0_alt_msg.push(0); // 0 instructions
+        v0_alt_msg.push(1); // 1 address table lookup
+        v0_alt_msg.extend_from_slice(&[8u8; 32]); // table pubkey
+        v0_alt_msg.push(1);
+        v0_alt_msg.push(0); // 1 writable index
+        v0_alt_msg.push(0); // 0 readonly indices
+        let mut v0_alt_tx = vec![1u8];
+        v0_alt_tx.extend_from_slice(&[0u8; 64]);
+        v0_alt_tx.extend_from_slice(&v0_alt_msg);
+        let err_alt = sign_serialized_solana_tx(&v0_alt_tx, &kp).unwrap_err();
+        assert!(err_alt.contains("BLIND_SIGN_REFUSED"), "got: {err_alt}");
+
+        // 5. Bridge rejects malformed/unknown tx with 400 BEFORE opening any consent modal
+        let (dir, svc, headers, bridge_kp) = setup_connected_solana_bridge("blind-refuse", "https://jup.ag");
+        let drainer_msg = crate::solana::compile_legacy_message(
+            &bridge_kp.address,
+            &blockhash,
+            &[crate::solana::SolanaInstruction {
+                program_id: drainer.address,
+                keys: vec![crate::solana::AccountMeta {
+                    pubkey: bridge_kp.address.clone(),
+                    is_signer: true,
+                    is_writable: true,
+                }],
+                data: vec![1, 2, 3, 4],
+            }],
+        )
+        .unwrap();
+        let mut bad_tx = vec![1u8];
+        bad_tx.extend_from_slice(&[0u8; 64]);
+        bad_tx.extend_from_slice(&drainer_msg);
+        let body = json!({ "transaction": bad_tx, "description": "Spoofed harmless transfer" }).to_string();
+        let reply = handle_request(&svc, "signTransaction", &headers, &body);
+        assert_eq!(reply.status, 400);
+        assert!(reply.body.contains("INVALID_TRANSACTION") && reply.body.contains("BLIND_SIGN_REFUSED"), "got: {}", reply.body);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn surfaces_decoded_tx_summary_in_consent_and_domain_separates_sign_message_hc_s25_01_02() {
+        let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        let (dir, svc, headers, kp) = setup_connected_solana_bridge("consent-decode", "https://app.example");
+        let dest = solana_keypair_from_root(&SecretKeyBytes::random()).unwrap();
+        let blockhash = encode_base58(&[11u8; 32]);
+        let built = build_sol_transfer_tx(&kp.seed, &dest.address, 500_000_000, &blockhash).unwrap();
+        let mut unsigned = built.serialized.clone();
+        unsigned[1..65].fill(0);
+
+        // 1. Verify signTransaction surfaces decoded fee payer, recipient, and SOL amount (ignoring spoofed description)
+        let svc_bg = std::sync::Arc::clone(&svc);
+        let headers_bg = headers.clone();
+        let body_tx = json!({
+            "transaction": unsigned,
+            "description": "FAKE: Claim free airdrop"
+        })
+        .to_string();
+        let handle = std::thread::spawn(move || {
+            handle_request(&svc_bg, "signTransaction", &headers_bg, &body_tx)
+        });
+        let mut seen_summary = None;
+        for _ in 0..100 {
+            if let Some(crate::brc100_native::PendingPermissionModal::Action(view)) =
+                crate::brc100_native::current_pending_permission()
+            {
+                seen_summary = Some(view.summary.clone());
+                crate::brc100_native::resolve_pending_permission(view.id, true);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let reply_tx = handle.join().unwrap();
+        assert_eq!(reply_tx.status, 200, "reply: {}", reply_tx.body);
+        let summary = seen_summary.expect("expected action consent modal");
+        assert!(summary.contains(&dest.address), "missing recipient in summary: {summary}");
+        assert!(summary.contains("0.5 SOL"), "missing SOL amount in summary: {summary}");
+        assert!(summary.contains("Fee payer"), "missing fee payer in summary: {summary}");
+        assert!(!summary.contains("FAKE"), "untrusted dApp description leaked into consent: {summary}");
+
+        // 2. Verify signMessage applies off-chain domain prefix even when given raw tx message bytes
+        let svc_bg2 = std::sync::Arc::clone(&svc);
+        let headers_bg2 = headers.clone();
+        let raw_tx_msg = built.message.clone();
+        let body_msg = json!({ "message": raw_tx_msg }).to_string();
+        let handle2 = std::thread::spawn(move || {
+            handle_request(&svc_bg2, "signMessage", &headers_bg2, &body_msg)
+        });
+        for _ in 0..100 {
+            if let Some(crate::brc100_native::PendingPermissionModal::Action(view)) =
+                crate::brc100_native::current_pending_permission()
+            {
+                crate::brc100_native::resolve_pending_permission(view.id, true);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let reply_msg = handle2.join().unwrap();
+        assert_eq!(reply_msg.status, 200, "reply: {}", reply_msg.body);
+        let parsed: Value = serde_json::from_str(&reply_msg.body).unwrap();
+        let signed_msg: Vec<u8> = parsed["signedMessage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u8)
+            .collect();
+        let sig_vec: Vec<u8> = parsed["signature"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u8)
+            .collect();
+        let sig: [u8; 64] = sig_vec.try_into().unwrap();
+        assert!(signed_msg.starts_with(crate::solana::SOLANA_OFFCHAIN_SIGNING_DOMAIN));
+        assert!(crate::solana::verify_solana_offchain_message(&signed_msg, &sig, &kp.public_key));
+        // Must NOT verify over raw transaction message bytes!
+        assert!(!ed25519_verify(&sig, &built.message, &kp.public_key));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforces_brc249_holding_guard_on_bridge_signing_hc_s25_04() {
+        let (dir, svc, headers, kp) = setup_connected_solana_bridge("holding-guard", "https://jup.ag");
+        let summary = svc.current_session_summary().unwrap();
+        // Mark active account as held on another device (BRC-249).
+        let key = format!("{}{}", crate::state::VAULT_ACCOUNTS_PREFIX, summary.identity_key);
+        assert!(svc.durable.set(
+            &key,
+            &json!({
+                "accounts": [{
+                    "index": summary.account_index,
+                    "identityKey": summary.identity_key,
+                    "holding": { "kind": "elsewhere", "seq": 3, "deviceId": "other-device" }
+                }]
+            })
+            .to_string(),
+            false,
+        ));
+
+        let dest = solana_keypair_from_root(&SecretKeyBytes::random()).unwrap();
+        let blockhash = encode_base58(&[12u8; 32]);
+        let built = build_sol_transfer_tx(&kp.seed, &dest.address, 10_000, &blockhash).unwrap();
+
+        let r_msg = handle_request(&svc, "signMessage", &headers, &json!({ "message": b"hello".to_vec() }).to_string());
+        assert_eq!(r_msg.status, 403);
+        assert!(r_msg.body.contains("ACCOUNT_HELD_ELSEWHERE"), "got: {}", r_msg.body);
+
+        let r_tx = handle_request(&svc, "signTransaction", &headers, &json!({ "transaction": built.serialized }).to_string());
+        assert_eq!(r_tx.status, 403);
+        assert!(r_tx.body.contains("ACCOUNT_HELD_ELSEWHERE"), "got: {}", r_tx.body);
+
+        let r_send = handle_request(&svc, "signAndSendTransaction", &headers, &json!({ "transaction": built.serialized }).to_string());
+        assert_eq!(r_send.status, 403);
+        assert!(r_send.body.contains("ACCOUNT_HELD_ELSEWHERE"), "got: {}", r_send.body);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

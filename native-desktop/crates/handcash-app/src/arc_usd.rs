@@ -705,6 +705,47 @@ fn require_arc_lab(services: &AppServices) -> Result<(), String> {
     Ok(())
 }
 
+/// HC-S22-08: Bind Arc wrap/redeem network strictly to the active session network.
+pub fn assert_arc_session_network(
+    summary: &SessionSummary,
+    chain_id: u64,
+    token_address: Option<&str>,
+) -> Result<ArcNetwork, String> {
+    let requested = assert_arc_usdc_only(chain_id, token_address)?;
+    let expected = arc_network_for_summary(summary);
+    if requested != expected {
+        return Err(format!(
+            "ARC_USDC_NETWORK_MISMATCH: requested {} (chainId {}) does not match active session network {} (chainId {})",
+            requested.as_str(),
+            requested.chain_id(),
+            expected.as_str(),
+            expected.chain_id()
+        ));
+    }
+    Ok(expected)
+}
+
+fn wrap_spendable_for_network(store: &WrapStore, net: ArcNetwork) -> u128 {
+    let claimed: u128 = store
+        .claims
+        .values()
+        .filter(|c| c.network.eq_ignore_ascii_case(net.as_str()))
+        .filter_map(|c| c.atoms.parse::<u128>().ok())
+        .sum();
+    let redeemed: u128 = store
+        .redeems
+        .iter()
+        .filter(|r| r.network.eq_ignore_ascii_case(net.as_str()))
+        .filter_map(|r| r.atoms.parse::<u128>().ok())
+        .sum();
+    let network_net = claimed.saturating_sub(redeemed);
+    store
+        .spendable
+        .parse::<u128>()
+        .unwrap_or(0)
+        .min(network_net)
+}
+
 fn validate_tx_hash(raw: &str) -> Result<String, String> {
     let s = raw.trim().to_ascii_lowercase();
     if s.len() != 66 || !s.starts_with("0x") || !s[2..].bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -722,7 +763,10 @@ pub fn plan_arc_usdc_fractionalize(
     token_address: Option<&str>,
 ) -> Result<Value, String> {
     require_arc_lab(services)?;
-    let net = assert_arc_usdc_only(chain_id, token_address)?;
+    let summary = services
+        .current_session_summary()
+        .ok_or_else(|| "Unlock the wallet first.".to_string())?;
+    let net = assert_arc_session_network(&summary, chain_id, token_address)?;
     let tx_hash = validate_tx_hash(tx_hash)?;
     let atoms = parse_positive_atoms(atoms_str)?.to_string();
     Ok(json!({
@@ -746,7 +790,10 @@ pub fn plan_arc_usdc_redeem(
     to: &str,
 ) -> Result<Value, String> {
     require_arc_lab(services)?;
-    let net = assert_arc_usdc_only(chain_id, Some(ARC_USDC_ERC20))?;
+    let summary = services
+        .current_session_summary()
+        .ok_or_else(|| "Unlock the wallet first.".to_string())?;
+    let net = assert_arc_session_network(&summary, chain_id, Some(ARC_USDC_ERC20))?;
     let atoms = parse_positive_atoms(atoms_str)?.to_string();
     let to_norm = to_eip55_checksum(to)?.to_ascii_lowercase();
     Ok(json!({
@@ -762,11 +809,17 @@ pub fn list_arc_usdc_wrap_claims(services: &AppServices) -> Result<Value, String
     let summary = services
         .current_session_summary()
         .ok_or_else(|| "Unlock the wallet first.".to_string())?;
+    let net = arc_network_for_summary(&summary);
     let store = read_wrap_store(services, &summary);
-    let claims: Vec<WrapClaim> = store.claims.into_values().collect();
+    let spendable = wrap_spendable_for_network(&store, net).to_string();
+    let claims: Vec<WrapClaim> = store
+        .claims
+        .into_values()
+        .filter(|c| c.network.eq_ignore_ascii_case(net.as_str()))
+        .collect();
     Ok(json!({
         "claims": claims,
-        "spendable": store.spendable,
+        "spendable": spendable,
     }))
 }
 
@@ -775,8 +828,9 @@ pub fn get_arc_usdc_wrap_spendable(services: &AppServices) -> Result<Value, Stri
     let summary = services
         .current_session_summary()
         .ok_or_else(|| "Unlock the wallet first.".to_string())?;
+    let net = arc_network_for_summary(&summary);
     let store = read_wrap_store(services, &summary);
-    Ok(json!({ "spendable": store.spendable }))
+    Ok(json!({ "spendable": wrap_spendable_for_network(&store, net).to_string() }))
 }
 
 /// ERC-20 `Transfer(address,address,uint256)` topic0 = keccak256("Transfer(address,address,uint256)").
@@ -796,7 +850,7 @@ pub async fn execute_arc_usdc_fractionalize(
         .current_session_summary()
         .ok_or_else(|| "Unlock the wallet first.".to_string())?;
     let reserve_addr = services.derive_account_coin_address(MarketCoin::ArcUsd)?;
-    let net = assert_arc_usdc_only(chain_id, token_address)?;
+    let net = assert_arc_session_network(&summary, chain_id, token_address)?;
     let tx_hash_norm = validate_tx_hash(tx_hash)?;
     let atoms = parse_positive_atoms(atoms_str)?;
     let claim_id = format!("{}:{tx_hash_norm}:{log_index}", net.as_str());
@@ -804,12 +858,25 @@ pub async fn execute_arc_usdc_fractionalize(
     if store.claims.contains_key(&claim_id) {
         return Err(format!("ARC_WRAP_ALREADY_WRAPPED: deposit {claim_id} is already wrapped"));
     }
-    // Verify Arc receipt on-chain via JSON-RPC.
+    // Verify Arc RPC chainId and receipt on-chain via JSON-RPC.
     let client = match rpc_override {
         Some(url) => ArcRpcClient::with_url(net, url)?,
         None => ArcRpcClient::new(net)?,
     };
+    let rpc_chain_id = client.eth_chain_id().await?;
+    if rpc_chain_id != net.chain_id() {
+        return Err(format!(
+            "ARC_USDC_NETWORK_MISMATCH: RPC chainId {rpc_chain_id} does not match active session network {} ({})",
+            net.as_str(),
+            net.chain_id()
+        ));
+    }
     let receipt = client.eth_get_transaction_receipt(&tx_hash_norm).await?;
+    if let Some(status_hex) = receipt.get("status").and_then(Value::as_str) {
+        if decode_uint256_u128(status_hex)? != 1 {
+            return Err("ARC_WRAP_DEPOSIT_MISMATCH: Arc deposit transaction did not succeed".into());
+        }
+    }
     let logs = receipt
         .get("logs")
         .and_then(Value::as_array)
@@ -854,7 +921,7 @@ pub async fn execute_arc_usdc_fractionalize(
         encode_hex(&digest[..20])
     });
     let mint_txid = encode_hex(&keccak256(format!("mint:{claim_id}:{atoms}").as_bytes()));
-    let prev = store.spendable.parse::<u128>().unwrap_or(0);
+    let prev = wrap_spendable_for_network(&store, net);
     let next_spendable = prev.saturating_add(atoms).to_string();
     let claim = WrapClaim {
         id: claim_id.clone(),
@@ -893,11 +960,14 @@ pub async fn execute_arc_usdc_redeem(
     let summary = services
         .current_session_summary()
         .ok_or_else(|| "Unlock the wallet first.".to_string())?;
-    let net = assert_arc_usdc_only(chain_id, Some(ARC_USDC_ERC20))?;
+    if let Some(refusal) = services.active_account_spend_refusal() {
+        return Err(refusal);
+    }
+    let net = assert_arc_session_network(&summary, chain_id, Some(ARC_USDC_ERC20))?;
     let atoms = parse_positive_atoms(atoms_str)?;
     let to_norm = to_eip55_checksum(to)?;
     let mut store = read_wrap_store(services, &summary);
-    let prev = store.spendable.parse::<u128>().unwrap_or(0);
+    let prev = wrap_spendable_for_network(&store, net);
     if prev < atoms {
         return Err(format!("INSUFFICIENT_FUNDS: wrapped USDC spendable {prev} < {atoms}"));
     }
@@ -994,5 +1064,149 @@ mod tests {
         assert!(assert_arc_usdc_only(1, Some(ARC_USDC_ERC20)).is_err());
         assert!(assert_arc_usdc_only(ARC_MAINNET_CHAIN_ID, Some("0x1111111111111111111111111111111111111111")).is_err());
         assert_eq!(assert_arc_usdc_only(ARC_MAINNET_CHAIN_ID, Some(ARC_USDC_ERC20)).unwrap(), ArcNetwork::Mainnet);
+    }
+
+    #[test]
+    fn binds_wrap_and_redeem_network_to_active_session_hc_s22_08() {
+        let dir_main = std::env::temp_dir().join(format!(
+            "hc-arc-net-main-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir_main);
+        let svc_main = AppServices::open_in(dir_main.clone(), false).unwrap();
+        let (sum_main, _) = svc_main
+            .restore_vault_root_key_onboard("arc-main", &"11".repeat(32), "main")
+            .unwrap();
+        svc_main.set_lab_enabled(LabFeature::ArcUsdc, true);
+
+        let tx_hash = format!("0x{}", "ab".repeat(32));
+        let to_addr = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+
+        // Mainnet session accepts ARC_MAINNET_CHAIN_ID and rejects ARC_TESTNET_CHAIN_ID.
+        assert_eq!(
+            assert_arc_session_network(&sum_main, ARC_MAINNET_CHAIN_ID, Some(ARC_USDC_ERC20)).unwrap(),
+            ArcNetwork::Mainnet
+        );
+        let err_plan_wrap = plan_arc_usdc_fractionalize(
+            &svc_main,
+            ARC_TESTNET_CHAIN_ID,
+            &tx_hash,
+            0,
+            "1000000",
+            Some(ARC_USDC_ERC20),
+        )
+        .unwrap_err();
+        assert!(err_plan_wrap.contains("ARC_USDC_NETWORK_MISMATCH"), "got: {err_plan_wrap}");
+
+        let err_plan_redeem = plan_arc_usdc_redeem(&svc_main, ARC_TESTNET_CHAIN_ID, "1000000", to_addr).unwrap_err();
+        assert!(err_plan_redeem.contains("ARC_USDC_NETWORK_MISMATCH"), "got: {err_plan_redeem}");
+
+        let rt = svc_main.engine.runtime_handle();
+        let err_exec_wrap = rt
+            .block_on(execute_arc_usdc_fractionalize(
+                &svc_main,
+                ARC_TESTNET_CHAIN_ID,
+                &tx_hash,
+                0,
+                "1000000",
+                Some(ARC_USDC_ERC20),
+                None,
+            ))
+            .unwrap_err();
+        assert!(err_exec_wrap.contains("ARC_USDC_NETWORK_MISMATCH"), "got: {err_exec_wrap}");
+
+        // Seed a poisoned testnet claim inside the mainnet store: list/spendable/redeem must ignore it.
+        let mut poisoned = WrapStore::default();
+        poisoned.asset_id = Some("aa".repeat(20));
+        poisoned.spendable = "5000000".into();
+        poisoned.claims.insert(
+            format!("arc-testnet:{tx_hash}:0"),
+            WrapClaim {
+                id: format!("arc-testnet:{tx_hash}:0"),
+                network: "arc-testnet".into(),
+                atoms: "5000000".into(),
+                deposit: WrapDepositRef {
+                    tx_hash: tx_hash.clone(),
+                    log_index: 0,
+                },
+                mint_txid: "cc".repeat(32),
+                asset_id: "aa".repeat(20),
+                wrapped_at: now_ms(),
+            },
+        );
+        write_wrap_store(&svc_main, &sum_main, &poisoned);
+
+        let listed = list_arc_usdc_wrap_claims(&svc_main).unwrap();
+        assert_eq!(listed["claims"].as_array().unwrap().len(), 0);
+        assert_eq!(listed["spendable"].as_str().unwrap(), "0");
+        let spendable = get_arc_usdc_wrap_spendable(&svc_main).unwrap();
+        assert_eq!(spendable["spendable"].as_str().unwrap(), "0");
+        let err_redeem = rt
+            .block_on(execute_arc_usdc_redeem(&svc_main, ARC_MAINNET_CHAIN_ID, "1000000", to_addr, None))
+            .unwrap_err();
+        assert!(err_redeem.contains("INSUFFICIENT_FUNDS"), "got: {err_redeem}");
+
+        // Spoofed RPC returning Arc Testnet chainId (0x4cef52 = 5042002) on mainnet session must be rejected.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":"0x4cef52"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let rpc_url = format!("http://127.0.0.1:{port}");
+        let err_rpc_chain = rt
+            .block_on(execute_arc_usdc_fractionalize(
+                &svc_main,
+                ARC_MAINNET_CHAIN_ID,
+                &tx_hash,
+                0,
+                "1000000",
+                Some(ARC_USDC_ERC20),
+                Some(&rpc_url),
+            ))
+            .unwrap_err();
+        assert!(err_rpc_chain.contains("ARC_USDC_NETWORK_MISMATCH"), "got: {err_rpc_chain}");
+        let _ = server.join();
+
+        let _ = std::fs::remove_dir_all(&dir_main);
+
+        // Testnet session accepts ARC_TESTNET_CHAIN_ID and rejects ARC_MAINNET_CHAIN_ID.
+        let dir_test = std::env::temp_dir().join(format!(
+            "hc-arc-net-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir_test);
+        let svc_test = AppServices::open_in(dir_test.clone(), false).unwrap();
+        let (sum_test, _) = svc_test
+            .restore_vault_root_key_onboard("arc-test", &"22".repeat(32), "test")
+            .unwrap();
+        svc_test.set_lab_enabled(LabFeature::ArcUsdc, true);
+        assert_eq!(
+            assert_arc_session_network(&sum_test, ARC_TESTNET_CHAIN_ID, Some(ARC_USDC_ERC20)).unwrap(),
+            ArcNetwork::Testnet
+        );
+        let err_test_main = plan_arc_usdc_fractionalize(
+            &svc_test,
+            ARC_MAINNET_CHAIN_ID,
+            &tx_hash,
+            0,
+            "1000000",
+            Some(ARC_USDC_ERC20),
+        )
+        .unwrap_err();
+        assert!(err_test_main.contains("ARC_USDC_NETWORK_MISMATCH"), "got: {err_test_main}");
+        let _ = std::fs::remove_dir_all(&dir_test);
     }
 }

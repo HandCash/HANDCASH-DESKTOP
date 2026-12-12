@@ -112,6 +112,7 @@ pub enum InputField {
     BntRecipient,
     BntAmount,
     SwapAmount,
+    SwapTakeAmount,
     ChatDraft,
     ImportPrimary,
     ImportSecondary,
@@ -131,6 +132,9 @@ pub enum TreeAction {
     CancelScanLogin,
     SubmitUnlock,
     SubmitCreate,
+    CopyOnboardPhrase,
+    ConfirmOnboardBackup,
+    DeferOnboardBackup,
     SubmitRestore,
     SelectSection(NavSection),
     OpenChild(NavChild),
@@ -194,6 +198,7 @@ pub enum TreeAction {
     SetHistoryBackupCloudDefault,
     CheckRecoverTx,
     ToggleLab(LabFeature),
+    ToggleWipeRecoveryAck,
     CheckWipeReadiness,
 }
 
@@ -310,6 +315,7 @@ pub struct HandCashTreeApp {
     actions: ActionRegistry,
     wake_handle: Option<aeon_native::AeonWakeHandle>,
     patch_wake_spawned: bool,
+    auto_lock: crate::state::AutoLockTracker,
     scan_phase: ScanLoginPhase,
     swap_async_tx: std::sync::mpsc::Sender<SwapAsyncEvent>,
     swap_async_rx: std::sync::mpsc::Receiver<SwapAsyncEvent>,
@@ -317,6 +323,8 @@ pub struct HandCashTreeApp {
 
 enum SwapAsyncEvent {
     QuoteLoaded {
+        quote_gen: u64,
+        request: (MarketCoin, MarketCoin, u128),
         ranked: Vec<RankedSwapRoute>,
         refusal_detail: Option<String>,
         offer_draft: Option<handcash_machines::swap::SwapOfferDraft>,
@@ -376,6 +384,7 @@ impl HandCashTreeApp {
             actions: ActionRegistry::default(),
             wake_handle: None,
             patch_wake_spawned: false,
+            auto_lock: crate::state::AutoLockTracker::new(crate::state::now_ms() as u64),
             scan_phase: ScanLoginPhase::Idle,
             swap_async_tx: {
                 let (tx, _rx) = std::sync::mpsc::channel();
@@ -463,11 +472,58 @@ impl HandCashTreeApp {
         };
         self.patch_wake_spawned = true;
         let mut rx = svc.subscribe_patches();
+        let wake_for_patch = wake.clone();
         svc.engine.runtime_handle().spawn(async move {
             while rx.changed().await.is_ok() {
+                wake_for_patch.wake();
+            }
+        });
+        // Periodic wake for idle / background auto-lock evaluation (HC-S45-02).
+        svc.engine.runtime_handle().spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
                 wake.wake();
             }
         });
+    }
+
+    /// Lock the unlocked session immediately if the idle or hidden-window grace deadline has elapsed (HC-S45-02).
+    pub fn check_auto_lock_at(&mut self, now_ms: u64) -> bool {
+        let unlocked = self.session.is_some();
+        let auto_unlock = self
+            .services
+            .as_ref()
+            .is_some_and(|s| s.should_auto_unlock());
+        if !self.auto_lock.should_lock(now_ms, unlocked, auto_unlock) {
+            return false;
+        }
+        if let Some(ref svc) = self.services {
+            svc.lock();
+        }
+        self.settings_sub.clear_reveal();
+        self.session = None;
+        self.nav_child = None;
+        self.auth_form = AuthFormState::new(true);
+        self.app_machine
+            .send(handcash_machines::app::AppEvent::Lock);
+        self.auto_lock.reset(now_ms);
+        true
+    }
+
+    /// Update visibility/focus state for auto-lock grace tracking (HC-S45-02).
+    pub fn on_window_focus_at(&mut self, focused: bool, now_ms: u64) -> bool {
+        if focused {
+            if self.check_auto_lock_at(now_ms) {
+                return true;
+            }
+            self.auto_lock.set_visible(true, now_ms);
+            false
+        } else {
+            self.auto_lock.set_visible(false, now_ms);
+            false
+        }
     }
 
     fn sync_from_startup_rx(&mut self) -> bool {
@@ -498,6 +554,13 @@ impl HandCashTreeApp {
         let Some(ref svc) = self.services else {
             return false;
         };
+        if svc.has_existing_vault() {
+            self.auth_form.error = Some(
+                "A wallet already exists on this device. Wipe the existing wallet in Settings before signing in with another wallet."
+                    .to_string(),
+            );
+            return true;
+        }
         let lease = svc.brc100.acquire_device_peer_lease();
         let urls = lease.lan_urls();
         let (session_id, _payload, _qr) = svc.scan_login.start_session_with_lease(
@@ -589,18 +652,28 @@ impl HandCashTreeApp {
             changed = true;
             match ev {
                 SwapAsyncEvent::QuoteLoaded {
+                    quote_gen,
+                    request,
                     ranked,
                     refusal_detail,
                     offer_draft,
                 } => {
+                    // Drop stale async quote completions after pair/amount edits (`HC-S39-01`).
+                    if self.swap.quote_gen != quote_gen {
+                        continue;
+                    }
                     self.swap.quoting = false;
                     self.swap.picked = 0;
                     self.swap.ranked_routes = ranked;
                     self.swap.no_route_draft = offer_draft;
                     if self.swap.ranked_routes.is_empty() {
+                        self.swap.quoted_at_ms = None;
+                        self.swap.quoted_request = None;
                         self.swap.status = refusal_detail
                             .or_else(|| Some("No route available for this pair and amount.".into()));
                     } else {
+                        self.swap.quoted_at_ms = Some(crate::state::now_ms());
+                        self.swap.quoted_request = Some(request);
                         self.swap.status = None;
                     }
                 }
@@ -713,6 +786,10 @@ impl HandCashTreeApp {
             self.swap.status = Some("Enter a valid positive swap amount.".into());
             return;
         };
+        self.swap.quote_gen = self.swap.quote_gen.wrapping_add(1);
+        let quote_gen = self.swap.quote_gen;
+        self.swap.quoted_at_ms = None;
+        self.swap.quoted_request = None;
         self.swap.quoting = true;
         self.swap.reviewing = false;
         self.swap.ranked_routes.clear();
@@ -790,6 +867,8 @@ impl HandCashTreeApp {
                 None
             };
             let _ = tx.send(SwapAsyncEvent::QuoteLoaded {
+                quote_gen,
+                request: (from, to, pay_units),
                 ranked,
                 refusal_detail,
                 offer_draft,
@@ -804,12 +883,31 @@ impl HandCashTreeApp {
         let Some(svc) = self.services.clone() else {
             return;
         };
+        if self.swap.executing || !self.swap.reviewing {
+            return;
+        }
+        let from = self.swap.from;
+        let to = self.swap.to;
+        let pay_units = decimal_to_units(from, self.swap.amount.trim()).unwrap_or(0);
+        if pay_units == 0 || self.swap.quoted_request != Some((from, to, pay_units)) {
+            self.swap.clear_quote();
+            self.swap.status = Some("Quote invalidated by edit — fetch a fresh quote.".into());
+            return;
+        }
+        let ttl_ms = handcash_machines::swap::SWAP_QUOTE_TTL_MS as i64;
+        let is_fresh = self
+            .swap
+            .quoted_at_ms
+            .is_some_and(|t| crate::state::now_ms().saturating_sub(t) < ttl_ms);
+        if !is_fresh {
+            self.swap.clear_quote();
+            self.swap.status = Some("Quote expired — fetch a fresh quote before confirming.".into());
+            return;
+        }
         let Some(route) = self.swap.ranked_routes.get(self.swap.picked).cloned() else {
             self.swap.status = Some("No swap route selected.".into());
             return;
         };
-        let from = self.swap.from;
-        let to = self.swap.to;
         self.swap.executing = true;
         self.swap.status = Some("Executing swap…".into());
         let tx = self.swap_async_tx.clone();
@@ -916,12 +1014,23 @@ impl HandCashTreeApp {
         };
         let filled = self.swap.offers_filled.get(&nonce).copied().unwrap_or(0);
         let max_g = offer.offer.max_get.parse::<u128>().unwrap_or(0);
-        let pay = max_g.saturating_sub(filled);
+        let remaining = max_g.saturating_sub(filled);
+        let from_c = parse_swap_asset(&offer.offer.get).unwrap_or(MarketCoin::Bsv);
+        let pay = if crate::swap_service::fills_in_parts(&offer.offer) {
+            match decimal_to_units(from_c, self.swap.take_offer_amount.trim()) {
+                Some(u) if u > 0 => u,
+                _ => {
+                    self.swap.status = Some("Enter a valid amount within the offer range.".into());
+                    return;
+                }
+            }
+        } else {
+            remaining
+        };
         if fill_offer(&offer.offer, pay, filled).is_none() {
-            self.swap.status = Some("Offer is already filled.".into());
+            self.swap.status = Some("Amount is outside this offer's remaining range.".into());
             return;
         }
-        let _ = parse_swap_asset(&offer.offer.get);
         self.swap.taking_offer = true;
         self.swap.status = Some("Taking direct offer…".into());
         let tx = self.swap_async_tx.clone();
@@ -1041,10 +1150,17 @@ impl HandCashTreeApp {
                     self.auth_form.handle.trim().to_string()
                 };
                 match svc.create_vault(&handle, &self.auth_form.password, "main") {
-                    Ok((summary, _phrase)) => {
+                    Ok((summary, phrase)) => {
                         self.auth_form.password.clear();
                         self.auth_form.error = None;
                         self.snap = svc.read_snapshot();
+                        // Require onboarding recovery-phrase backup step before entering dashboard (`HC-S45-05`).
+                        if let Some(p) = phrase.filter(|s| !s.trim().is_empty()) {
+                            self.auth_form.pending_backup_phrase = Some(p);
+                            self.auth_form.pending_backup_summary = Some(summary);
+                            self.auth_form.pending_backup_copied = false;
+                            return true;
+                        }
                         self.app_machine
                             .send(handcash_machines::app::AppEvent::Unlocked {
                                 profile: session_to_wallet_profile(&summary),
@@ -1059,10 +1175,73 @@ impl HandCashTreeApp {
                     }
                 }
             }
+            TreeAction::CopyOnboardPhrase => {
+                if let Some(ref phrase) = self.auth_form.pending_backup_phrase {
+                    match crate::state::copy_secret_to_clipboard(phrase) {
+                        Ok(()) => {
+                            self.auth_form.pending_backup_copied = true;
+                            self.auth_form.error = None;
+                        }
+                        Err(err) => {
+                            self.auth_form.error = Some(err);
+                        }
+                    }
+                }
+                true
+            }
+            TreeAction::ConfirmOnboardBackup => {
+                if !self.auth_form.pending_backup_copied {
+                    self.auth_form.error = Some("Copy or save your recovery phrase first, or choose 'I'll do this later'.".into());
+                    return true;
+                }
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                let _ = svc.mark_keys_backup_confirmed("phrase");
+                self.auth_form.pending_backup_phrase = None;
+                self.auth_form.pending_backup_copied = false;
+                self.auth_form.error = None;
+                if let Some(summary) = self.auth_form.pending_backup_summary.take() {
+                    self.snap = svc.read_snapshot();
+                    self.app_machine
+                        .send(handcash_machines::app::AppEvent::Unlocked {
+                            profile: session_to_wallet_profile(&summary),
+                            balance_sats: self.snap.balance.displayed_sats,
+                        });
+                    self.session = Some(summary);
+                }
+                true
+            }
+            TreeAction::DeferOnboardBackup => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                svc.mark_keys_backup_deferred();
+                self.auth_form.pending_backup_phrase = None;
+                self.auth_form.pending_backup_copied = false;
+                self.auth_form.error = None;
+                if let Some(summary) = self.auth_form.pending_backup_summary.take() {
+                    self.snap = svc.read_snapshot();
+                    self.app_machine
+                        .send(handcash_machines::app::AppEvent::Unlocked {
+                            profile: session_to_wallet_profile(&summary),
+                            balance_sats: self.snap.balance.displayed_sats,
+                        });
+                    self.session = Some(summary);
+                }
+                true
+            }
             TreeAction::SubmitRestore => {
                 let Some(ref svc) = self.services else {
                     return false;
                 };
+                if svc.has_existing_vault() {
+                    self.auth_form.error = Some(
+                        "A wallet already exists on this device. Wipe the existing wallet in Settings before restoring another wallet."
+                            .to_string(),
+                    );
+                    return true;
+                }
                 let handle = if self.auth_form.handle.trim().is_empty() {
                     "wallet".to_string()
                 } else {
@@ -1149,10 +1328,29 @@ impl HandCashTreeApp {
             TreeAction::ReviewSend => {
                 let to = self.send_draft.recipient.trim();
                 let amt = self.send_draft.amount_sats.trim().parse::<u64>().ok();
-                self.send_draft.status = match (to.is_empty(), amt) {
-                    (true, _) => Some("Enter a recipient first.".to_string()),
-                    (false, None | Some(0)) => Some("Enter a valid satoshi amount.".to_string()),
-                    (false, Some(sats)) => Some(format!(
+                let chain = self
+                    .session
+                    .as_ref()
+                    .map(|s| s.chain.as_str())
+                    .unwrap_or("main");
+                let recipient_err = if to.is_empty() {
+                    Some("Enter a recipient first.".to_string())
+                } else {
+                    match crate::machines::classify_recipient(to) {
+                        Some(crate::machines::RecipientKind::P2pkhAddress(addr)) => {
+                            crate::state::validate_bsv_p2pkh_for_chain(&addr, chain).err()
+                        }
+                        Some(_) => None,
+                        None => Some(
+                            "Enter a valid BSV address, peerpay: URI, $handle, or wallet key."
+                                .to_string(),
+                        ),
+                    }
+                };
+                self.send_draft.status = match (recipient_err, amt) {
+                    (Some(err), _) => Some(err),
+                    (None, None | Some(0)) => Some("Enter a valid satoshi amount.".to_string()),
+                    (None, Some(sats)) => Some(format!(
                         "Ready to send {sats} sats to {to} (signing remains gated)."
                     )),
                 };
@@ -1425,12 +1623,22 @@ impl HandCashTreeApp {
                 true
             }
             TreeAction::ReviewPeerOffer(nonce) => {
+                if let Some(offer) = self.swap.live_offers.iter().find(|o| o.offer.nonce == nonce) {
+                    let from_c = parse_swap_asset(&offer.offer.get).unwrap_or(MarketCoin::Bsv);
+                    let filled = self.swap.offers_filled.get(&nonce).copied().unwrap_or(0);
+                    let max_g = offer.offer.max_get.parse::<u128>().unwrap_or(0);
+                    let rem = max_g.saturating_sub(filled);
+                    self.swap.take_offer_amount = units_to_decimal(from_c, rem);
+                } else {
+                    self.swap.take_offer_amount.clear();
+                }
                 self.swap.reviewing_offer_nonce = Some(nonce);
                 self.swap.status = None;
                 true
             }
             TreeAction::CancelPeerOfferReview => {
                 self.swap.reviewing_offer_nonce = None;
+                self.swap.take_offer_amount.clear();
                 true
             }
             TreeAction::ConfirmTakePeerOffer(nonce) => {
@@ -1641,13 +1849,24 @@ impl HandCashTreeApp {
                 }
                 false
             }
+            TreeAction::ToggleWipeRecoveryAck => {
+                self.settings_sub.wipe_recovery_acknowledged =
+                    !self.settings_sub.wipe_recovery_acknowledged;
+                self.settings_sub.wipe_status = None;
+                true
+            }
             TreeAction::CheckWipeReadiness => {
-                if self.settings_sub.wipe_confirm_input.trim() != "WIPE" {
+                if !self.settings_sub.wipe_recovery_acknowledged {
+                    self.settings_sub.wipe_status = Some(
+                        "Confirm that you have saved your recovery phrase or key slices first."
+                            .to_string(),
+                    );
+                } else if !matches!(self.settings_sub.wipe_confirm_input.trim(), "WIPE" | "DELETE") {
                     self.settings_sub.wipe_status =
                         Some("Type WIPE in uppercase to confirm.".to_string());
                 } else if let Some(ref svc) = self.services {
-                    self.settings_sub.wipe_status = match svc.check_wipe_history_gate() {
-                        Ok(msg) => Some(format!("Wipe gate passed: {msg}")),
+                    self.settings_sub.wipe_status = match svc.prepare_verified_wipe_gate() {
+                        Ok(gate) => Some(format!("Wipe gate passed ({:?}, verified decryptable backup).", gate.kind)),
                         Err(err) => Some(format!("Wipe blocked: {err}")),
                     };
                 }
@@ -1773,9 +1992,20 @@ impl AeonTreeApp for HandCashTreeApp {
     }
 
     fn on_event(&mut self, event: NativeEvent, _ctx: &mut TreeAppContext<'_>) -> EventResponse {
+        let now = crate::state::now_ms() as u64;
         match event {
+            NativeEvent::WindowFocused(focused) => {
+                if self.on_window_focus_at(focused, now) {
+                    EventResponse::rebuild()
+                } else {
+                    EventResponse::ignored()
+                }
+            }
             NativeEvent::Wake => {
-                let mut changed = self.sync_from_startup_rx();
+                let mut changed = self.check_auto_lock_at(now);
+                if self.sync_from_startup_rx() {
+                    changed = true;
+                }
                 if self.sync_scan_login_phase() {
                     changed = true;
                 }
@@ -1803,6 +2033,10 @@ impl AeonTreeApp for HandCashTreeApp {
             NativeEvent::Click {
                 target, ancestors, ..
             } => {
+                if self.check_auto_lock_at(now) {
+                    return EventResponse::rebuild();
+                }
+                self.auto_lock.record_activity(now);
                 let hit = std::iter::once(target)
                     .chain(ancestors)
                     .find_map(|id| self.actions.clicks.get(&id).cloned());
@@ -1814,6 +2048,10 @@ impl AeonTreeApp for HandCashTreeApp {
                 EventResponse::ignored()
             }
             NativeEvent::Input { target, value } => {
+                if self.check_auto_lock_at(now) {
+                    return EventResponse::rebuild();
+                }
+                self.auto_lock.record_activity(now);
                 if let Some(field) = self.actions.inputs.get(&target).copied() {
                     match field {
                         InputField::AuthHandle => self.auth_form.handle = value,
@@ -1838,9 +2076,10 @@ impl AeonTreeApp for HandCashTreeApp {
                         InputField::BntAmount => self.collectables.bnt_amount = value,
                         InputField::SwapAmount => {
                             self.swap.amount = value;
-                            self.swap.ranked_routes.clear();
-                            self.swap.reviewing = false;
-                            self.swap.no_route_draft = None;
+                            self.swap.clear_quote();
+                        }
+                        InputField::SwapTakeAmount => {
+                            self.swap.take_offer_amount = value;
                         }
                         InputField::ChatDraft => self.messages.draft = value,
                         InputField::ImportPrimary => self.legacy_import.primary = value,
@@ -1861,6 +2100,10 @@ impl AeonTreeApp for HandCashTreeApp {
                 EventResponse::ignored()
             }
             NativeEvent::Submit { target, .. } => {
+                if self.check_auto_lock_at(now) {
+                    return EventResponse::rebuild();
+                }
+                self.auto_lock.record_activity(now);
                 if let Some(action) = self.actions.submits.get(&target).cloned() {
                     if self.apply_action(action) {
                         return EventResponse::rebuild();
@@ -1869,6 +2112,10 @@ impl AeonTreeApp for HandCashTreeApp {
                 EventResponse::ignored()
             }
             NativeEvent::KeyDown { key, .. } if key == Key::Escape => {
+                if self.check_auto_lock_at(now) {
+                    return EventResponse::rebuild();
+                }
+                self.auto_lock.record_activity(now);
                 if let Some(ref modal) = self.pending_permission {
                     let id = match modal {
                         PendingPermissionModal::Connect(v) => v.id,
@@ -1884,6 +2131,16 @@ impl AeonTreeApp for HandCashTreeApp {
                     return EventResponse::rebuild().with_prevent_default();
                 }
                 EventResponse::ignored()
+            }
+            NativeEvent::PointerDown { .. }
+            | NativeEvent::KeyDown { .. }
+            | NativeEvent::Wheel { .. } => {
+                if self.check_auto_lock_at(now) {
+                    EventResponse::rebuild()
+                } else {
+                    self.auto_lock.record_activity(now);
+                    EventResponse::ignored()
+                }
             }
             _ => EventResponse::ignored(),
         }
@@ -2033,6 +2290,11 @@ mod tests {
         type_into(&mut host, pw_in, "supersecret123");
         let submit = find_button_by_text(&host, "Create wallet");
         click_node(&mut host, submit);
+
+        // HC-S45-05: onboarding recovery-phrase backup step must appear before entering dashboard.
+        assert!(tree_contains_text(&host, "Save your recovery phrase"));
+        let defer_btn = find_button_by_text(&host, "I'll do this later");
+        click_node(&mut host, defer_btn);
 
         assert!(tree_contains_text(&host, "Your activity"));
         assert!(tree_contains_text(&host, "Bitcoin SV"));
@@ -2616,6 +2878,79 @@ mod tests {
         click_node(&mut host, file_btn);
         assert_eq!(crate::native_services::resolved_history_base_url(&svc), None);
         assert!(tree_contains_text(&host, "File-only (no cloud backup)"));
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_ui_guards_restore_scan_login_p2pkh_wipe_ack_and_auto_lock() {
+        let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        crate::brc100_native::cancel_all_pending_permissions();
+        let dir = temp_dir("w03b-guards");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (_summary, phrase) = svc
+            .create_vault("alice", "StrongPass1234!", "main")
+            .unwrap();
+        let mut app = HandCashTreeApp::with_services(svc.clone());
+
+        // 1. HC-S30-04 / HC-S45-01: Existing vault blocks start_scan_login and SubmitRestore.
+        assert!(app.apply_action(TreeAction::StartScanLogin));
+        assert!(app
+            .auth_form
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("already exists")));
+        app.auth_form.mnemonic = phrase.unwrap_or_default();
+        app.auth_form.password = "OtherPass1234!".into();
+        assert!(app.apply_action(TreeAction::SubmitRestore));
+        assert!(app
+            .auth_form
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("already exists")));
+
+        // 2. HC-S30-01: ReviewSend rejects testnet 0x6f P2PKH address on mainnet wallet.
+        let test_addr = handcash_primitives::keys::SecretKeyBytes::random()
+            .p2pkh_address(true)
+            .unwrap();
+        app.send_draft.recipient = test_addr;
+        app.send_draft.amount_sats = "1000".into();
+        assert!(app.apply_action(TreeAction::ReviewSend));
+        assert!(app
+            .send_draft
+            .status
+            .as_deref()
+            .is_some_and(|s| s.contains("Testnet")));
+
+        // 3. HC-S41-02: Wipe readiness requires recovery-phrase acknowledgement.
+        app.settings_sub.wipe_confirm_input = "WIPE".into();
+        assert!(app.apply_action(TreeAction::CheckWipeReadiness));
+        assert!(app
+            .settings_sub
+            .wipe_status
+            .as_deref()
+            .is_some_and(|s| s.contains("recovery")));
+        assert!(app.apply_action(TreeAction::ToggleWipeRecoveryAck));
+        assert!(app.apply_action(TreeAction::CheckWipeReadiness));
+        assert!(app
+            .settings_sub
+            .wipe_status
+            .as_deref()
+            .is_some_and(|s| s.contains("Wipe gate passed")));
+
+        // 4. HC-S45-02: Auto-lock locks session after idle timeout and hidden-window grace.
+        let base = crate::state::now_ms() as u64;
+        app.auto_lock.reset(base);
+        assert!(!app.check_auto_lock_at(base + crate::state::AUTO_LOCK_IDLE_MS - 1));
+        assert!(app.session.is_some());
+        assert!(!app.on_window_focus_at(false, base + 1_000));
+        assert!(app.on_window_focus_at(
+            true,
+            base + 1_000 + crate::state::AUTO_LOCK_HIDE_GRACE_MS
+        ));
+        assert!(app.session.is_none());
+        assert_eq!(app.app_state(), handcash_machines::app::AppState::Locked);
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);

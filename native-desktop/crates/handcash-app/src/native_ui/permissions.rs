@@ -30,34 +30,69 @@ impl Default for PermissionDraft {
     }
 }
 
+/// True only for plain payment action modals where enabling Auto-pay is safe and meaningful.
+/// Never enabled on connect modals, signing/crypto/read/certificate/Solana prompts, `signAction`,
+/// or any item/token transfer/mint prompt.
+pub fn modal_allows_auto_pay(view: &crate::ui::permissions::PendingPromptView) -> bool {
+    if view.kind == "connect" {
+        return false;
+    }
+    if view.item_outpoint.is_some()
+        || view.item_name.is_some()
+        || view.token_id.is_some()
+        || view.preview_kind.is_some()
+    {
+        return false;
+    }
+    match view.method.as_str() {
+        "sendCoins" | "withdrawLtc" | "sendArcUsd" => true,
+        "createAction" => {
+            view.amount_primary.is_some()
+                && crate::ui::permissions::is_auto_payable_action(
+                    Some(&view.kind),
+                    &view.method,
+                    Some(&view.title),
+                )
+        }
+        _ => false,
+    }
+}
+
 impl PermissionDraft {
     pub fn sync_for_modal(
         &mut self,
         modal: &PendingPermissionModal,
         services: Option<&crate::state::AppServices>,
     ) {
-        let (id, origin) = match modal {
-            PendingPermissionModal::Connect(v) => (v.id, v.origin.as_str()),
-            PendingPermissionModal::Action(v) => (v.id, v.origin.as_str()),
+        let (id, origin, allow_auto_pay) = match modal {
+            PendingPermissionModal::Connect(v) => (v.id, v.origin.as_str(), false),
+            PendingPermissionModal::Action(v) => (v.id, v.origin.as_str(), modal_allows_auto_pay(v)),
         };
         if self.request_id == id {
+            if !allow_auto_pay {
+                self.auto_pay_enabled = false;
+            }
             return;
         }
         self.request_id = id;
-        if let Some(ap) = services
-            .and_then(|svc| svc.get_auto_pay_settings(origin))
-            .filter(|a| a.enabled)
-        {
-            self.auto_pay_enabled = true;
-            self.auto_pay_max_usd = ap.max_usd.to_string();
-            self.auto_pay_window_hours = ap.window_hours.to_string();
-        } else {
-            self.auto_pay_enabled = false;
-            self.auto_pay_max_usd = DEFAULT_AUTO_PAY_MAX_USD.to_string();
-            self.auto_pay_window_hours = DEFAULT_AUTO_PAY_WINDOW_HOURS.to_string();
+        if allow_auto_pay {
+            if let Some(ap) = services
+                .and_then(|svc| svc.get_auto_pay_settings(origin))
+                .filter(|a| a.enabled)
+            {
+                self.auto_pay_enabled = true;
+                self.auto_pay_max_usd = ap.max_usd.to_string();
+                self.auto_pay_window_hours = ap.window_hours.to_string();
+                return;
+            }
         }
+        self.auto_pay_enabled = false;
+        self.auto_pay_max_usd = DEFAULT_AUTO_PAY_MAX_USD.to_string();
+        self.auto_pay_window_hours = DEFAULT_AUTO_PAY_WINDOW_HOURS.to_string();
     }
 
+    /// Parse enabled auto-pay limits strictly: invalid, zero, negative, non-finite,
+    /// or out-of-range values return `None` instead of silently defaulting to `$10 / 24h`.
     pub fn parsed_auto_pay(&self) -> Option<(f64, u32)> {
         if !self.auto_pay_enabled {
             return None;
@@ -67,16 +102,19 @@ impl PermissionDraft {
             .trim()
             .parse::<f64>()
             .ok()
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(DEFAULT_AUTO_PAY_MAX_USD);
+            .filter(|v| v.is_finite() && *v > 0.0)?;
         let hrs = self
             .auto_pay_window_hours
             .trim()
             .parse::<u32>()
             .ok()
-            .filter(|v| *v > 0)
-            .unwrap_or(DEFAULT_AUTO_PAY_WINDOW_HOURS);
+            .filter(|v| *v >= 1 && *v <= 744)?;
         Some((max_usd, hrs))
+    }
+
+    /// True when the user enabled Auto-pay but entered invalid or zero limits.
+    pub fn auto_pay_input_invalid(&self) -> bool {
+        self.auto_pay_enabled && self.parsed_auto_pay().is_none()
     }
 }
 
@@ -238,7 +276,7 @@ pub fn project_permission_modal(
                                     );
                                 }
                             });
-                    } else {
+                    } else if modal_allows_auto_pay(view) {
                         b.div(dialog)
                             .class("auto-pay")
                             .inline_style("display:flex;flex-direction:column;gap:6px;")
@@ -283,10 +321,18 @@ pub fn project_permission_modal(
                                                 .finish();
                                             actions.on_input(hrs_id, InputField::PermAutoPayHours);
                                         });
+                                    if draft.auto_pay_input_invalid() {
+                                        b.p(ap)
+                                            .class("form-error")
+                                            .inline_style("margin:0;font-size:12px;color:#ef4444;")
+                                            .text("Enter a positive USD cap and window (1–744 hours).");
+                                    }
                                 }
                             });
                     }
 
+                    let approve_blocked =
+                        !is_connect && modal_allows_auto_pay(view) && draft.auto_pay_input_invalid();
                     b.div(dialog)
                         .class("actions")
                         .inline_style("display:flex;justify-content:flex-end;gap:8px;margin-top:4px;")
@@ -299,14 +345,160 @@ pub fn project_permission_modal(
                                 .finish();
                             actions.on_click(deny_id, TreeAction::ResolvePermission(req_id, false));
 
-                            let allow_id = b
+                            let mut allow_btn = b
                                 .button(row)
                                 .class("btn btn-primary")
-                                .clickable()
-                                .text(if is_connect { "Connect" } else { "Approve" })
-                                .finish();
-                            actions.on_click(allow_id, TreeAction::ResolvePermission(req_id, true));
+                                .text(if is_connect { "Connect" } else { "Approve" });
+                            if approve_blocked {
+                                allow_btn = allow_btn.attr("disabled", "true");
+                                allow_btn.finish();
+                            } else {
+                                let allow_id = allow_btn.clickable().finish();
+                                actions.on_click(allow_id, TreeAction::ResolvePermission(req_id, true));
+                            }
                         });
                 });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::permissions::PendingPromptView;
+    use aeon_native::AeonTree;
+
+    fn sample_action_view(method: &str, title: &str, amount_primary: Option<&str>) -> PendingPromptView {
+        PendingPromptView {
+            id: 42,
+            kind: "action".into(),
+            origin: "https://shop.example".into(),
+            app_name: "Shop".into(),
+            method: method.into(),
+            title: title.into(),
+            summary: "Test summary".into(),
+            details: vec![],
+            grant_duration: "session".into(),
+            amount_primary: amount_primary.map(ToString::to_string),
+            amount_secondary: None,
+            amount_label: None,
+            amount_note: None,
+            item_outpoint: None,
+            token_id: None,
+            item_name: None,
+            item_image_url: None,
+            preview_kind: None,
+            monthly_cap: None,
+            signing_required: true,
+        }
+    }
+
+    fn tree_has_text(tree: &AeonTree, needle: &str) -> bool {
+        tree.nodes.iter().flatten().any(|n| {
+            matches!(&n.kind, aeon_native::NodeKind::Text { content } if content.contains(needle))
+        })
+    }
+
+    #[test]
+    fn invalid_or_zero_auto_pay_inputs_are_rejected_without_defaulting() {
+        for (usd, hrs) in [
+            ("0", "24"),
+            ("-5", "24"),
+            ("NaN", "24"),
+            ("inf", "24"),
+            ("abc", "24"),
+            ("", "24"),
+            ("5", "0"),
+            ("5", "-1"),
+            ("5", "745"),
+            ("5", "abc"),
+        ] {
+            let draft = PermissionDraft {
+                request_id: 1,
+                auto_pay_enabled: true,
+                auto_pay_max_usd: usd.into(),
+                auto_pay_window_hours: hrs.into(),
+            };
+            assert_eq!(
+                draft.parsed_auto_pay(),
+                None,
+                "must reject invalid auto-pay input ({usd}, {hrs}) instead of defaulting"
+            );
+            assert!(draft.auto_pay_input_invalid());
+        }
+
+        let valid = PermissionDraft {
+            request_id: 1,
+            auto_pay_enabled: true,
+            auto_pay_max_usd: "2.5".into(),
+            auto_pay_window_hours: "12".into(),
+        };
+        assert_eq!(valid.parsed_auto_pay(), Some((2.5, 12)));
+        assert!(!valid.auto_pay_input_invalid());
+    }
+
+    #[test]
+    fn auto_pay_toggle_is_omitted_for_non_payment_prompts_and_item_actions() {
+        for (method, title, amount) in [
+            ("createSignature", "Sign data", None),
+            ("encrypt", "Encrypt data", None),
+            ("decrypt", "Decrypt data", None),
+            ("listOutputs", "View Ordinals", None),
+            ("getBalance", "View BSV balance", None),
+            ("internalizeAction", "Accept incoming funds", Some("$1.00")),
+            ("signAction", "Sign transaction", Some("$1.00")),
+            ("solana:signMessage", "Sign Solana message", None),
+            ("createAction", "Send item", Some("$0.01")),
+            ("createAction", "Create transaction", None),
+        ] {
+            let view = sample_action_view(method, title, amount);
+            assert!(!modal_allows_auto_pay(&view), "unexpected auto-pay for {method}/{title}");
+            let modal = PendingPermissionModal::Action(view);
+            let draft = PermissionDraft::default();
+            let mut tree = AeonTree::new();
+            let root = tree.root;
+            let mut actions = ActionRegistry::default();
+            {
+                let mut b = TreeBuilder::new(&mut tree);
+                project_permission_modal(&mut b, root, &modal, &draft, &mut actions);
+            }
+            assert!(
+                !tree_has_text(&tree, "Auto-pay from"),
+                "non-payment prompt {method}/{title} must not render auto-pay toggle"
+            );
+        }
+
+        // Plain payment prompts still render auto-pay toggle, and invalid input blocks Approve.
+        for (method, title, amount) in [
+            ("createAction", "Pay app", Some("$1.00")),
+            ("sendCoins", "Send LTC", Some("$1.00")),
+            ("withdrawLtc", "Withdraw Litecoin", Some("$1.00")),
+            ("sendArcUsd", "Send Arc USDC", Some("$1.00")),
+        ] {
+            let view = sample_action_view(method, title, amount);
+            assert!(modal_allows_auto_pay(&view), "expected auto-pay for {method}/{title}");
+        }
+
+        let pay_modal = PendingPermissionModal::Action(sample_action_view("createAction", "Pay app", Some("$1.00")));
+        let invalid_draft = PermissionDraft {
+            request_id: 42,
+            auto_pay_enabled: true,
+            auto_pay_max_usd: "0".into(),
+            auto_pay_window_hours: "24".into(),
+        };
+        let mut tree = AeonTree::new();
+        let root = tree.root;
+        let mut actions = ActionRegistry::default();
+        {
+            let mut b = TreeBuilder::new(&mut tree);
+            project_permission_modal(&mut b, root, &pay_modal, &invalid_draft, &mut actions);
+        }
+        assert!(tree_has_text(&tree, "Auto-pay from"));
+        assert!(tree_has_text(&tree, "Enter a positive USD cap"));
+        let approve_disabled = tree.nodes.iter().flatten().any(|n| {
+            matches!(&n.kind, aeon_native::NodeKind::Element { tag } if tag == "button")
+                && n.attr("disabled") == Some("true")
+                && !n.listeners.iter().any(|l| l == "click")
+        });
+        assert!(approve_disabled, "Approve must be disabled when auto-pay input is invalid");
+    }
 }

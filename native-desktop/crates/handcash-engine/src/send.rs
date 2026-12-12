@@ -62,23 +62,62 @@ pub(crate) fn tx_is_locally_valid_in_store(store: &AccountStore, txid: &str) -> 
     validate_beef_unproven_txs(store, &beef, std::slice::from_ref(&needle)).is_ok()
 }
 
+/// Explicit post-commit broadcast delivery outcome returned to callers (HC-S30-02, HC-S33-01).
+///
+/// Signed transactions whose initial broadcast hit a retryable outage or non-double-spend
+/// policy delay remain durably committed and queued in the outbox (`QueuedForRetry`) rather
+/// than returning a plain `Err` or releasing signed inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SendDeliveryState {
+    NotBroadcast,
+    Accepted {
+        provider: String,
+        status_code: u16,
+    },
+    QueuedForRetry {
+        reason: String,
+    },
+    Rejected {
+        reason: String,
+        conflict_txid: Option<String>,
+        confirmed_double_spend: bool,
+    },
+}
+
+impl Default for SendDeliveryState {
+    fn default() -> Self {
+        Self::NotBroadcast
+    }
+}
+
 pub(crate) fn apply_immediate_broadcast_verdict(
     store: &AccountStore,
     txid: &str,
     verdict: &BroadcastVerdict,
     drain_ts: i64,
-) {
+) -> (BroadcastVerdict, SendDeliveryState) {
     let due = store.list_due_outbox(drain_ts + 60_000, 32).unwrap_or_default();
     let matching: Vec<_> = due
         .into_iter()
         .filter(|e| e.txid.as_deref() == Some(txid))
         .collect();
     match verdict {
-        BroadcastVerdict::Accepted { .. } => {
+        BroadcastVerdict::Accepted {
+            provider,
+            status_code,
+        } => {
             for entry in matching {
                 let _ = store.mark_outbox_delivered(&entry.id, drain_ts);
             }
             let _ = store.update_tx_status_with_arc(txid, "accepted", Some("STORED"), drain_ts);
+            (
+                verdict.clone(),
+                SendDeliveryState::Accepted {
+                    provider: provider.clone(),
+                    status_code: *status_code,
+                },
+            )
         }
         BroadcastVerdict::ProvenRejected {
             reason,
@@ -87,14 +126,18 @@ pub(crate) fn apply_immediate_broadcast_verdict(
             ..
         } => {
             // Validly signed transactions are accepted as legitimate and only invalidated on
-            // confirmed double-spend; non-double-spend broadcaster rejections on a locally valid
-            // tx stay retryable so the user's change/balance is never hidden.
+            // confirmed double-spend or definite permanent consensus/script invalidity;
+            // non-double-spend policy rejections on a locally valid tx stay QueuedForRetry
+            // so the user's change/balance is never hidden and callers never see a plain Err.
             let confirmed_double_spend = is_confirmed_double_spend_rejection(
                 reason,
                 conflict_txid.as_deref(),
                 conflict_outpoints,
             );
-            if confirmed_double_spend || !tx_is_locally_valid_in_store(store, txid) {
+            let permanent_invalid = !confirmed_double_spend
+                && (handcash_net::is_definite_permanent_consensus_rejection(reason)
+                    || !tx_is_locally_valid_in_store(store, txid));
+            if confirmed_double_spend || permanent_invalid {
                 let _ = store.mark_tx_rejected_with_conflicts(
                     txid,
                     "proven_rejected",
@@ -103,7 +146,16 @@ pub(crate) fn apply_immediate_broadcast_verdict(
                     conflict_outpoints,
                     drain_ts,
                 );
+                (
+                    verdict.clone(),
+                    SendDeliveryState::Rejected {
+                        reason: reason.clone(),
+                        conflict_txid: conflict_txid.clone(),
+                        confirmed_double_spend,
+                    },
+                )
             } else {
+                let _ = store.update_tx_status_with_arc(txid, "queued", Some("PENDING_RETRY"), drain_ts);
                 for entry in matching {
                     let _ = store.bump_outbox_retry_with_error(
                         &entry.id,
@@ -112,9 +164,18 @@ pub(crate) fn apply_immediate_broadcast_verdict(
                         drain_ts,
                     );
                 }
+                (
+                    BroadcastVerdict::Retryable {
+                        reason: reason.clone(),
+                    },
+                    SendDeliveryState::QueuedForRetry {
+                        reason: reason.clone(),
+                    },
+                )
             }
         }
         BroadcastVerdict::Retryable { reason } => {
+            let _ = store.update_tx_status_with_arc(txid, "queued", Some("PENDING_RETRY"), drain_ts);
             for entry in matching {
                 let _ = store.bump_outbox_retry_with_error(
                     &entry.id,
@@ -123,6 +184,12 @@ pub(crate) fn apply_immediate_broadcast_verdict(
                     drain_ts,
                 );
             }
+            (
+                verdict.clone(),
+                SendDeliveryState::QueuedForRetry {
+                    reason: reason.clone(),
+                },
+            )
         }
     }
 }
@@ -303,6 +370,14 @@ pub struct SendBsvResult {
     pub change_sats: Option<u64>,
     pub atomic_beef: Vec<u8>,
     pub broadcast_verdict: Option<BroadcastVerdict>,
+    #[serde(default)]
+    pub delivery_state: SendDeliveryState,
+}
+
+impl SendBsvResult {
+    pub fn is_queued_for_retry(&self) -> bool {
+        matches!(self.delivery_state, SendDeliveryState::QueuedForRetry { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -774,21 +849,16 @@ pub fn derive_utxo_signing_key_with_bill_root(
             .and_then(Value::as_u64)
             .and_then(|i| u32::try_from(i).ok())
             .ok_or_else(|| EngineError::InvalidParam("brc265_bill missing valid index".into()))?;
-        let account_index = v
-            .get("accountIndex")
-            .and_then(Value::as_u64)
-            .and_then(|i| u32::try_from(i).ok())
-            .unwrap_or(0);
         if let Some(root) = bill_root {
             return root
                 .derive_bill_private_key(role, index)
                 .map_err(|e| EngineError::InvalidParam(format!("BRC-265 bill signing key derivation failed: {e}")));
         }
-        let fallback = UnexposedBillRoot::from_account_key_fallback(deriver.root_key(), account_index)
-            .map_err(|e| EngineError::InvalidParam(format!("BRC-265 fallback root failed: {e}")))?;
-        return fallback
-            .derive_bill_private_key(role, index)
-            .map_err(|e| EngineError::InvalidParam(format!("BRC-265 bill signing key derivation failed: {e}")));
+        // HC-S11-02: Never silently fabricate a fallback BRC-265 bill root from the exposed
+        // account key; fail closed if the unexposed hardened root is not initialized.
+        return Err(EngineError::InvalidParam(
+            "BRC-265 bill root is not initialized (silent account-key fallback disabled)".into(),
+        ));
     }
 
     // 1. BRC-29 derivation (`derivationPrefix` + `derivationSuffix` + optional `senderIdentityKey`/`counterparty`),
@@ -1044,12 +1114,8 @@ impl WalletEngine {
         };
         let all_candidates = store.list_spendable_funding_utxos_with_scripts()?;
         let active_bill_root = self.active_bill_root(account_id, generation);
-        let fallback_bill_root = if active_bill_root.is_none() {
-            UnexposedBillRoot::from_account_key_fallback(deriver.root_key(), 0).ok()
-        } else {
-            None
-        };
-        let bill_root_ref = active_bill_root.as_ref().or(fallback_bill_root.as_ref());
+        // HC-S11-02: Never silently derive a fallback BRC-265 bill root from the account key.
+        let bill_root_ref = active_bill_root.as_ref();
         let candidates: Vec<(UtxoRecord, Option<Vec<u8>>)> = all_candidates
             .into_iter()
             .filter(|(u, script, _)| {
@@ -1166,17 +1232,31 @@ impl WalletEngine {
         explicit_bill_root: Option<&UnexposedBillRoot>,
         existing_reservation: Option<(String, Vec<UtxoRecord>)>,
     ) -> Result<SendBsvResult, EngineError> {
-        let fallback_bill_root;
-        let bill_root: &UnexposedBillRoot = match explicit_bill_root {
-            Some(r) => r,
-            None => {
-                fallback_bill_root =
-                    UnexposedBillRoot::from_account_key_fallback(deriver.root_key(), 0).map_err(
-                        |e| EngineError::InvalidParam(format!("BRC-265 fallback root failed: {e}")),
-                    )?;
-                &fallback_bill_root
-            }
-        };
+        // Serialize all production BSV spends on Lane 0 so background lanes pause (HC-S12-06, HC-S13-05).
+        self.scheduler()
+            .run_spend(|| async {
+                self.send_bsv_with_bill_root_and_reservation_inner(
+                    req,
+                    deriver,
+                    explicit_bill_root,
+                    existing_reservation,
+                )
+                .await
+            })
+            .await
+    }
+
+    async fn send_bsv_with_bill_root_and_reservation_inner(
+        &self,
+        req: SendBsvRequest,
+        deriver: &KeyDeriver,
+        explicit_bill_root: Option<&UnexposedBillRoot>,
+        existing_reservation: Option<(String, Vec<UtxoRecord>)>,
+    ) -> Result<SendBsvResult, EngineError> {
+        // HC-S11-02: Never silently fabricate a BRC-265 UnexposedBillRoot from the account
+        // root key; use explicit_bill_root only when initialized, otherwise fail closed on
+        // brc265_bill inputs and emit standard BRC-29 change outputs.
+        let bill_root: Option<&UnexposedBillRoot> = explicit_bill_root;
         let (store, holding) = {
             let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
             let active = guard.as_ref().ok_or(EngineError::NoActiveAccount)?;
@@ -1246,7 +1326,7 @@ impl WalletEngine {
         let mut last_key_mismatch_err: Option<EngineError> = None;
         const MAX_HYDRATE_RETRIES: usize = 8;
 
-        let (selection, ts, _intent_id, verified, mut beef) = {
+        let (selection, ts, intent_id, verified, mut beef) = {
             let mut attempt = 0usize;
             let mut existing_res = existing_reservation;
             loop {
@@ -1410,7 +1490,22 @@ impl WalletEngine {
                             utxo.txid, utxo.vout
                         ))
                     })?;
-                    let privkey = derive_utxo_signing_key_with_bill_root(deriver, Some(bill_root), utxo)?;
+                    // HC-S11-05: Verify hydrated parent satoshis match cached coin-selection value.
+                    if prev_out.satoshis != utxo.satoshis {
+                        let reason = format!(
+                            "Input {} satoshis mismatch: cached {}, hydrated parent has {}",
+                            utxo.outpoint, utxo.satoshis, prev_out.satoshis
+                        );
+                        if is_existing_res || extra_outpoints.contains(&utxo.outpoint) {
+                            return Err(EngineError::InvalidParam(reason));
+                        }
+                        mismatched_funding.push(utxo.outpoint.clone());
+                        if mismatch_reason.is_none() {
+                            mismatch_reason = Some(reason);
+                        }
+                        continue;
+                    }
+                    let privkey = derive_utxo_signing_key_with_bill_root(deriver, bill_root, utxo)?;
                     let pubkey = privkey
                         .public_key_compressed()
                         .map_err(|e| EngineError::InvalidParam(format!("pubkey derivation failed: {e}")))?;
@@ -1481,7 +1576,8 @@ impl WalletEngine {
             } else {
                 req.sat_per_kb
             };
-            let should_split_change = is_standard_bsv_payment
+            let should_split_change = bill_root.is_some()
+                && is_standard_bsv_payment
                 && (change_sats >= bill_policy.single_change_split_threshold_sats
                     || (change_sats >= 20_000 && change_sats >= selection.total_out.saturating_mul(2)));
             let change_amounts: Vec<u64> = if should_split_change {
@@ -1525,16 +1621,22 @@ impl WalletEngine {
 
             for amt in change_amounts {
                 let vout = paired_outputs.len() as u32;
-                let (change_out, change_spec, _key_rec) = build_brc265_bill_output(
-                    bill_root,
-                    &store,
-                    BillRole::ChangeBills,
-                    vout,
-                    amt,
-                    true,
-                    ts,
-                )?;
-                paired_outputs.push((change_out, Some(change_spec)));
+                if let Some(root) = bill_root {
+                    let (change_out, change_spec, _key_rec) = build_brc265_bill_output(
+                        root,
+                        &store,
+                        BillRole::ChangeBills,
+                        vout,
+                        amt,
+                        true,
+                        ts,
+                    )?;
+                    paired_outputs.push((change_out, Some(change_spec)));
+                } else {
+                    let (change_out, change_spec) =
+                        build_brc29_change_output(deriver, &intent_id, vout, amt)?;
+                    paired_outputs.push((change_out, Some(change_spec)));
+                }
             }
         }
 
@@ -1584,7 +1686,7 @@ impl WalletEngine {
                     utxo.txid, utxo.vout
                 ))
             })?;
-            let privkey = derive_utxo_signing_key_with_bill_root(deriver, Some(bill_root), utxo)?;
+            let privkey = derive_utxo_signing_key_with_bill_root(deriver, bill_root, utxo)?;
             sign_p2pkh_input(
                 &mut tx,
                 idx,
@@ -1633,7 +1735,7 @@ impl WalletEngine {
         };
         let recv_counterparty = req.counterparty.clone();
         let signed = verified
-            .commit_signed(
+            .commit_signed_with_options(
                 txid.clone(),
                 req.description,
                 tx_type,
@@ -1645,6 +1747,8 @@ impl WalletEngine {
                 raw_tx,
                 atomic_beef.clone(),
                 ts,
+                req.broadcast,
+                Vec::new(),
             )
             .map_err(map_spend_err)?;
         if is_self_send {
@@ -1660,12 +1764,13 @@ impl WalletEngine {
         }
 
         // 9. Optionally drain immediately through Broadcaster::post_beef (Arcade -> Bitails).
-        let broadcast_verdict = if req.broadcast {
+        let (broadcast_verdict, delivery_state) = if req.broadcast {
             let verdict = broadcaster.post_beef(&atomic_beef).await;
-            apply_immediate_broadcast_verdict(&store, &signed.txid, &verdict, now_ms());
-            Some(verdict)
+            let (effective, delivery) =
+                apply_immediate_broadcast_verdict(&store, &signed.txid, &verdict, now_ms());
+            (Some(effective), delivery)
         } else {
-            None
+            (None, SendDeliveryState::NotBroadcast)
         };
 
         self.projector.mark_dirty(
@@ -1686,6 +1791,7 @@ impl WalletEngine {
             change_sats: actual_change_sats,
             atomic_beef,
             broadcast_verdict,
+            delivery_state,
         })
     }
 
@@ -1807,6 +1913,17 @@ impl WalletEngine {
         req: PurchaseMarketListingRequest,
         deriver: &KeyDeriver,
     ) -> Result<SendBsvResult, EngineError> {
+        // Serialize market settlement spends on Lane 0 (HC-S12-06, HC-S13-05).
+        self.scheduler()
+            .run_spend(|| async { self.purchase_market_listing_inner(req, deriver).await })
+            .await
+    }
+
+    async fn purchase_market_listing_inner(
+        &self,
+        req: PurchaseMarketListingRequest,
+        deriver: &KeyDeriver,
+    ) -> Result<SendBsvResult, EngineError> {
         let (store, holding) = {
             let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
             let active = guard.as_ref().ok_or(EngineError::NoActiveAccount)?;
@@ -1873,8 +1990,9 @@ impl WalletEngine {
                             build_brc29_change_output(deriver, &pad_tag, 0, 1)?;
                         let (pad_out_1, pad_spec_1) =
                             build_brc29_change_output(deriver, &pad_tag, 1, 1)?;
+                        let bill_root = self.active_bill_root(&req.account_id, req.generation);
                         let _ = self
-                            .send_bsv(
+                            .send_bsv_with_bill_root_and_reservation_inner(
                                 SendBsvRequest {
                                     account_id: req.account_id.clone(),
                                     generation: req.generation,
@@ -1899,6 +2017,8 @@ impl WalletEngine {
                                     mark_items_dirty: false,
                                 },
                                 deriver,
+                                bill_root.as_ref(),
+                                None,
                             )
                             .await?;
                         all_candidates = store.list_spendable_funding_utxos()?;
@@ -2043,6 +2163,16 @@ impl WalletEngine {
                     let prev_out = parent.outputs.get(utxo.vout as usize).ok_or_else(|| {
                         EngineError::InvalidParam(format!("Parent output {}:{} out of range", utxo.txid, utxo.vout))
                     })?;
+                    if prev_out.satoshis != utxo.satoshis {
+                        mismatched_funding.push(utxo.outpoint.clone());
+                        if mismatch_reason.is_none() {
+                            mismatch_reason = Some(format!(
+                                "Input {} satoshis mismatch: cached {}, hydrated parent has {}",
+                                utxo.outpoint, utxo.satoshis, prev_out.satoshis
+                            ));
+                        }
+                        continue;
+                    }
                     if let Err(reason) =
                         check_utxo_signing_key_matches_script(deriver, utxo, &prev_out.locking_script)
                     {
@@ -2189,8 +2319,12 @@ impl WalletEngine {
             .map_err(|e| EngineError::InvalidParam(format!("AtomicBEEF build failed: {e}")))?;
 
         let net_satoshis = -((req.price_sats.saturating_add(fee_sats)) as i64);
+        let extra_spent = vec![
+            format!("{}.{}", req.item_txid.trim().to_ascii_lowercase(), req.item_vout),
+            format!("{}.{}", req.offer_txid.trim().to_ascii_lowercase(), req.offer_vout),
+        ];
         let signed = verified
-            .commit_signed(
+            .commit_signed_with_options(
                 txid.clone(),
                 req.description,
                 "market-purchase".into(),
@@ -2202,15 +2336,18 @@ impl WalletEngine {
                 raw_tx,
                 atomic_beef.clone(),
                 ts,
+                req.broadcast,
+                extra_spent,
             )
             .map_err(map_spend_err)?;
 
-        let broadcast_verdict = if req.broadcast {
+        let (broadcast_verdict, delivery_state) = if req.broadcast {
             let verdict = broadcaster.post_beef(&atomic_beef).await;
-            apply_immediate_broadcast_verdict(&store, &signed.txid, &verdict, now_ms());
-            Some(verdict)
+            let (effective, delivery) =
+                apply_immediate_broadcast_verdict(&store, &signed.txid, &verdict, now_ms());
+            (Some(effective), delivery)
         } else {
-            None
+            (None, SendDeliveryState::NotBroadcast)
         };
 
         self.projector.mark_dirty(
@@ -2231,6 +2368,7 @@ impl WalletEngine {
             change_sats,
             atomic_beef,
             broadcast_verdict,
+            delivery_state,
         })
     }
 
@@ -2240,6 +2378,17 @@ impl WalletEngine {
     /// - `vin 2..`: buyer funding UTXOs covering `price_sats + network_fee`
     /// - `vout 0`: seller payout, `vout 1`: market fee, `vout 2`: buyer token lot (1 sat), `vout 3?`: change
     pub async fn purchase_token_market_listing(
+        &self,
+        req: PurchaseTokenMarketListingRequest,
+        deriver: &KeyDeriver,
+    ) -> Result<SendBsvResult, EngineError> {
+        // Serialize token market settlement spends on Lane 0 (HC-S12-06, HC-S13-05).
+        self.scheduler()
+            .run_spend(|| async { self.purchase_token_market_listing_inner(req, deriver).await })
+            .await
+    }
+
+    async fn purchase_token_market_listing_inner(
         &self,
         req: PurchaseTokenMarketListingRequest,
         deriver: &KeyDeriver,
@@ -2401,6 +2550,16 @@ impl WalletEngine {
                     let prev_out = parent.outputs.get(utxo.vout as usize).ok_or_else(|| {
                         EngineError::InvalidParam(format!("Parent output {}:{} out of range", utxo.txid, utxo.vout))
                     })?;
+                    if prev_out.satoshis != utxo.satoshis {
+                        mismatched_funding.push(utxo.outpoint.clone());
+                        if mismatch_reason.is_none() {
+                            mismatch_reason = Some(format!(
+                                "Input {} satoshis mismatch: cached {}, hydrated parent has {}",
+                                utxo.outpoint, utxo.satoshis, prev_out.satoshis
+                            ));
+                        }
+                        continue;
+                    }
                     if let Err(reason) = check_utxo_signing_key_matches_script(deriver, utxo, &prev_out.locking_script) {
                         mismatched_funding.push(utxo.outpoint.clone());
                         if mismatch_reason.is_none() {
@@ -2502,8 +2661,12 @@ impl WalletEngine {
         let atomic_beef = beef.to_atomic_bytes(&txid).map_err(|e| EngineError::InvalidParam(format!("AtomicBEEF build failed: {e}")))?;
 
         let net_satoshis = -((req.price_sats.saturating_add(fee_sats)) as i64);
+        let extra_spent = vec![
+            format!("{}.{}", req.item_txid.trim().to_ascii_lowercase(), req.item_vout),
+            format!("{}.{}", req.offer_txid.trim().to_ascii_lowercase(), req.offer_vout),
+        ];
         let signed = verified
-            .commit_signed(
+            .commit_signed_with_options(
                 txid.clone(),
                 req.description,
                 "market-purchase".into(),
@@ -2515,15 +2678,18 @@ impl WalletEngine {
                 raw_tx,
                 atomic_beef.clone(),
                 ts,
+                req.broadcast,
+                extra_spent,
             )
             .map_err(map_spend_err)?;
 
-        let broadcast_verdict = if req.broadcast {
+        let (broadcast_verdict, delivery_state) = if req.broadcast {
             let verdict = broadcaster.post_beef(&atomic_beef).await;
-            apply_immediate_broadcast_verdict(&store, &signed.txid, &verdict, now_ms());
-            Some(verdict)
+            let (effective, delivery) =
+                apply_immediate_broadcast_verdict(&store, &signed.txid, &verdict, now_ms());
+            (Some(effective), delivery)
         } else {
-            None
+            (None, SendDeliveryState::NotBroadcast)
         };
 
         self.projector.mark_dirty(
@@ -2539,12 +2705,24 @@ impl WalletEngine {
             change_sats,
             atomic_beef,
             broadcast_verdict,
+            delivery_state,
         })
     }
 
     /// Cancel a BRC-48 market listing by spending both the listed item/token (`vin 0`)
     /// and the offer token (`vin 1`) with `SIGHASH_ALL|FORKID`, returning the asset at `vout 0`.
     pub async fn cancel_market_listing(
+        &self,
+        req: CancelMarketListingRequest,
+        deriver: &KeyDeriver,
+    ) -> Result<SendBsvResult, EngineError> {
+        // Serialize market cancel spends on Lane 0 (HC-S12-06, HC-S13-05).
+        self.scheduler()
+            .run_spend(|| async { self.cancel_market_listing_inner(req, deriver).await })
+            .await
+    }
+
+    async fn cancel_market_listing_inner(
         &self,
         req: CancelMarketListingRequest,
         deriver: &KeyDeriver,
@@ -2688,6 +2866,16 @@ impl WalletEngine {
                     let prev_out = parent.outputs.get(utxo.vout as usize).ok_or_else(|| {
                         EngineError::InvalidParam(format!("Parent output {}:{} out of range", utxo.txid, utxo.vout))
                     })?;
+                    if prev_out.satoshis != utxo.satoshis {
+                        mismatched_funding.push(utxo.outpoint.clone());
+                        if mismatch_reason.is_none() {
+                            mismatch_reason = Some(format!(
+                                "Input {} satoshis mismatch: cached {}, hydrated parent has {}",
+                                utxo.outpoint, utxo.satoshis, prev_out.satoshis
+                            ));
+                        }
+                        continue;
+                    }
                     if let Err(reason) = check_utxo_signing_key_matches_script(deriver, utxo, &prev_out.locking_script) {
                         mismatched_funding.push(utxo.outpoint.clone());
                         if mismatch_reason.is_none() {
@@ -2836,8 +3024,12 @@ impl WalletEngine {
         let atomic_beef = beef.to_atomic_bytes(&txid).map_err(|e| EngineError::InvalidParam(format!("AtomicBEEF build failed: {e}")))?;
 
         let net_satoshis = -(fee_sats as i64);
+        let extra_spent = vec![
+            format!("{}.{}", req.item_txid.trim().to_ascii_lowercase(), req.item_vout),
+            format!("{}.{}", req.offer_txid.trim().to_ascii_lowercase(), req.offer_vout),
+        ];
         let signed = verified
-            .commit_signed(
+            .commit_signed_with_options(
                 txid.clone(),
                 req.description,
                 "market-cancel".into(),
@@ -2849,15 +3041,18 @@ impl WalletEngine {
                 raw_tx,
                 atomic_beef.clone(),
                 ts,
+                req.broadcast,
+                extra_spent,
             )
             .map_err(map_spend_err)?;
 
-        let broadcast_verdict = if req.broadcast {
+        let (broadcast_verdict, delivery_state) = if req.broadcast {
             let verdict = broadcaster.post_beef(&atomic_beef).await;
-            apply_immediate_broadcast_verdict(&store, &signed.txid, &verdict, now_ms());
-            Some(verdict)
+            let (effective, delivery) =
+                apply_immediate_broadcast_verdict(&store, &signed.txid, &verdict, now_ms());
+            (Some(effective), delivery)
         } else {
-            None
+            (None, SendDeliveryState::NotBroadcast)
         };
 
         self.projector.mark_dirty(
@@ -2873,6 +3068,7 @@ impl WalletEngine {
             change_sats,
             atomic_beef,
             broadcast_verdict,
+            delivery_state,
         })
     }
 
@@ -2880,6 +3076,17 @@ impl WalletEngine {
     /// custom inputs (pre-signed 0xC3 or checksig-only 0x41 BNT lots) with wallet BSV funding
     /// inputs and BRC-29 change.
     pub async fn execute_custom_inputs_tx(
+        &self,
+        req: ExecuteCustomInputsTxRequest,
+        deriver: &KeyDeriver,
+    ) -> Result<SendBsvResult, EngineError> {
+        // Serialize custom-input spends on Lane 0 (HC-S12-06, HC-S13-05).
+        self.scheduler()
+            .run_spend(|| async { self.execute_custom_inputs_tx_inner(req, deriver).await })
+            .await
+    }
+
+    async fn execute_custom_inputs_tx_inner(
         &self,
         req: ExecuteCustomInputsTxRequest,
         deriver: &KeyDeriver,
@@ -2918,8 +3125,17 @@ impl WalletEngine {
         // Assemble ancestry BEEF for every custom input (caller-provided BEEF, local store, or network).
         let mut base_beef = Beef::default();
         let mut custom_parent_txids: Vec<String> = Vec::with_capacity(req.custom_inputs.len());
+        let mut custom_outpoints: Vec<String> = Vec::with_capacity(req.custom_inputs.len());
+        let mut seen_custom_outpoints: HashSet<String> = HashSet::with_capacity(req.custom_inputs.len());
         for ci in &req.custom_inputs {
             let tid = ci.txid.trim().to_ascii_lowercase();
+            let op = format!("{tid}.{}", ci.vout);
+            if !seen_custom_outpoints.insert(op.clone()) {
+                return Err(EngineError::InvalidParam(format!(
+                    "Duplicate custom input outpoint: {op}"
+                )));
+            }
+            custom_outpoints.push(op);
             custom_parent_txids.push(tid.clone());
             if let Some(ref bytes) = ci.source_beef {
                 if let Ok(parsed) = Beef::from_bytes(bytes) {
@@ -2941,14 +3157,38 @@ impl WalletEngine {
                     }
                 }
             }
-            if base_beef.find_tx(&tid).is_none() {
-                return Err(EngineError::InvalidParam(format!(
+            let parent = base_beef.find_tx(&tid).ok_or_else(|| {
+                EngineError::InvalidParam(format!(
                     "Custom input parent transaction {tid} missing from local store and offer BEEF"
+                ))
+            })?;
+            let prev_out = parent.outputs.get(ci.vout as usize).ok_or_else(|| {
+                EngineError::InvalidParam(format!(
+                    "Custom input output {tid}:{} out of range",
+                    ci.vout
+                ))
+            })?;
+            // HC-S11-04: Validate hydrated parent satoshis against caller-supplied ci.satoshis.
+            if prev_out.satoshis != ci.satoshis {
+                return Err(EngineError::InvalidParam(format!(
+                    "Custom input {tid}:{} satoshis mismatch: claimed {}, hydrated parent has {}",
+                    ci.vout, ci.satoshis, prev_out.satoshis
                 )));
             }
         }
         base_beef.link_matching_bumps();
         upgrade_beef_from_local_store(&store, &mut base_beef, &custom_parent_txids);
+
+        // HC-S11-06: Fail closed early if any locally tracked custom input is not spendable.
+        for rec in store.get_utxos_by_outpoints(&custom_outpoints)? {
+            if !matches!(rec.state, UtxoState::Spendable | UtxoState::UnconfirmedChange) {
+                return Err(EngineError::InvalidParam(format!(
+                    "Custom input {} is not spendable (state={})",
+                    rec.outpoint,
+                    rec.state.as_str()
+                )));
+            }
+        }
 
         let custom_in_sats: u64 = req
             .custom_inputs
@@ -3109,6 +3349,16 @@ impl WalletEngine {
                     let prev_out = parent.outputs.get(utxo.vout as usize).ok_or_else(|| {
                         EngineError::InvalidParam(format!("Parent output {}:{} out of range", utxo.txid, utxo.vout))
                     })?;
+                    if prev_out.satoshis != utxo.satoshis {
+                        mismatched_funding.push(utxo.outpoint.clone());
+                        if mismatch_reason.is_none() {
+                            mismatch_reason = Some(format!(
+                                "Input {} satoshis mismatch: cached {}, hydrated parent has {}",
+                                utxo.outpoint, utxo.satoshis, prev_out.satoshis
+                            ));
+                        }
+                        continue;
+                    }
                     if let Err(reason) = check_utxo_signing_key_matches_script(deriver, utxo, &prev_out.locking_script) {
                         mismatched_funding.push(utxo.outpoint.clone());
                         if mismatch_reason.is_none() {
@@ -3320,8 +3570,10 @@ impl WalletEngine {
         let net_satoshis = req.net_satoshis_override.unwrap_or_else(|| {
             -((fixed_out_sats.saturating_sub(custom_in_sats).saturating_add(fee_sats)) as i64)
         });
+        // HC-S11-01 & HC-S11-06: Seal both funding inputs AND locally tracked custom inputs
+        // atomically in SQLite before broadcast, and never enqueue outbox on noSend.
         let signed = verified
-            .commit_signed(
+            .commit_signed_with_options(
                 txid.clone(),
                 req.description,
                 req.tx_type,
@@ -3333,21 +3585,18 @@ impl WalletEngine {
                 raw_tx,
                 atomic_beef.clone(),
                 ts,
+                req.broadcast,
+                custom_outpoints,
             )
             .map_err(map_spend_err)?;
 
-        // Mark any locally tracked custom inputs as spent in SQLite utxos.
-        for ci in &req.custom_inputs {
-            let op = format!("{}.{}", ci.txid.trim().to_ascii_lowercase(), ci.vout);
-            let _ = store.mark_outpoint_spent(&op, Some(&signed.txid), ts);
-        }
-
-        let broadcast_verdict = if req.broadcast {
+        let (broadcast_verdict, delivery_state) = if req.broadcast {
             let verdict = broadcaster.post_beef(&atomic_beef).await;
-            apply_immediate_broadcast_verdict(&store, &signed.txid, &verdict, now_ms());
-            Some(verdict)
+            let (effective, delivery) =
+                apply_immediate_broadcast_verdict(&store, &signed.txid, &verdict, now_ms());
+            (Some(effective), delivery)
         } else {
-            None
+            (None, SendDeliveryState::NotBroadcast)
         };
 
         self.projector.mark_dirty(
@@ -3363,6 +3612,7 @@ impl WalletEngine {
             change_sats,
             atomic_beef,
             broadcast_verdict,
+            delivery_state,
         })
     }
 
@@ -4579,5 +4829,421 @@ mod tests {
             "tags": ["ordinal", brc29_tag],
         }).to_string());
         check_utxo_signing_key_matches_script(&deriver, &u_tag, &ord_script).unwrap();
+    }
+
+    #[test]
+    fn nosend_send_bsv_never_enqueues_broadcast_outbox_and_reports_not_broadcast() {
+        let dir = temp_dir("nosend-send-bsv");
+        let engine = WalletEngine::open(&dir, true).unwrap();
+        let root = SecretKeyBytes::from_hex(&"2a".repeat(32)).unwrap();
+        let deriver = KeyDeriver::new(root.clone());
+        let account_id = format!("test:{}", deriver.identity_key_hex().unwrap());
+        let act = engine.activate_account(&account_id).unwrap();
+
+        let pk = root.public_key_compressed().unwrap();
+        let script = p2pkh_locking_script_from_pubkey(&pk);
+        let parent_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "01".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01, 0x01],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 50_000,
+                locking_script: script,
+            }],
+            lock_time: 0,
+        };
+        let parent_raw = parent_tx.to_bytes().unwrap();
+        let parent_txid = parent_tx.txid_hex().unwrap();
+        {
+            let guard = engine.active.lock().unwrap();
+            let rt = guard.as_ref().unwrap();
+            rt.store.upsert_tx_blob(&parent_txid, "raw_tx", &parent_raw, 1_000).unwrap();
+            rt.store.upsert_utxo(&make_utxo(&parent_txid, 0, 50_000, None), 1_000).unwrap();
+            rt.holding.lock().unwrap().mark_checked(1_000);
+        }
+
+        let dest = address_to_locking_script("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa").unwrap();
+        let res = engine
+            .runtime_handle()
+            .block_on(engine.send_bsv(
+                SendBsvRequest {
+                    account_id: account_id.clone(),
+                    generation: act.generation,
+                    outputs: vec![SendOutputSpec { locking_script: dest, satoshis: 10_000 }],
+                    description: "noSend BRC-100 action".into(),
+                    counterparty: None,
+                    app_origin: None,
+                    sat_per_kb: 100,
+                    broadcast: false,
+                    extra_inputs: Vec::new(),
+                    extra_new_outputs: Vec::new(),
+                    tx_type: Some("action".into()),
+                    mark_items_dirty: false,
+                },
+                &deriver,
+            ))
+            .unwrap();
+
+        assert_eq!(res.broadcast_verdict, None);
+        assert_eq!(res.delivery_state, SendDeliveryState::NotBroadcast);
+        let guard = engine.active.lock().unwrap();
+        let rt = guard.as_ref().unwrap();
+        assert!(
+            rt.store.list_due_outbox(9_999_999_999_999, 32).unwrap().is_empty(),
+            "HC-S11-01: noSend send_bsv must never enqueue a durable broadcast outbox entry"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brc265_bill_derivation_refuses_silent_account_key_fallback() {
+        let root = SecretKeyBytes::from_hex(&"3b".repeat(32)).unwrap();
+        let deriver = KeyDeriver::new(root);
+        let bill_utxo = make_utxo(
+            &"4c".repeat(32),
+            0,
+            10_000,
+            Some(serde_json::json!({
+                "type": "brc265_bill",
+                "role": "change_bills",
+                "index": 0,
+                "accountIndex": 1,
+            }).to_string()),
+        );
+        let err = derive_utxo_signing_key_with_bill_root(&deriver, None, &bill_utxo).unwrap_err();
+        assert!(
+            err.to_string().contains("bill root"),
+            "HC-S11-02: missing bill_root must fail closed, got: {err}"
+        );
+    }
+
+    #[test]
+    fn send_bsv_rejects_mismatched_hydrated_parent_satoshis() {
+        let dir = temp_dir("parent-sats-mismatch");
+        let engine = WalletEngine::open(&dir, true).unwrap();
+        let root = SecretKeyBytes::from_hex(&"5d".repeat(32)).unwrap();
+        let deriver = KeyDeriver::new(root.clone());
+        let account_id = format!("test:{}", deriver.identity_key_hex().unwrap());
+        let act = engine.activate_account(&account_id).unwrap();
+
+        let pk = root.public_key_compressed().unwrap();
+        let script = p2pkh_locking_script_from_pubkey(&pk);
+        // Actual parent output has 10_000 sats, but SQLite UTXO row claims 100_000 sats.
+        let parent_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "02".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01, 0x02],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 10_000,
+                locking_script: script,
+            }],
+            lock_time: 0,
+        };
+        let parent_raw = parent_tx.to_bytes().unwrap();
+        let parent_txid = parent_tx.txid_hex().unwrap();
+        {
+            let guard = engine.active.lock().unwrap();
+            let rt = guard.as_ref().unwrap();
+            rt.store.upsert_tx_blob(&parent_txid, "raw_tx", &parent_raw, 1_000).unwrap();
+            rt.store.upsert_utxo(&make_utxo(&parent_txid, 0, 100_000, None), 1_000).unwrap();
+            rt.holding.lock().unwrap().mark_checked(1_000);
+        }
+
+        let dest = address_to_locking_script("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa").unwrap();
+        let err = engine
+            .runtime_handle()
+            .block_on(engine.send_bsv(
+                SendBsvRequest {
+                    account_id: account_id.clone(),
+                    generation: act.generation,
+                    outputs: vec![SendOutputSpec { locking_script: dest, satoshis: 5_000 }],
+                    description: "Spoofed cached sats".into(),
+                    counterparty: None,
+                    app_origin: None,
+                    sat_per_kb: 100,
+                    broadcast: false,
+                    extra_inputs: Vec::new(),
+                    extra_new_outputs: Vec::new(),
+                    tx_type: Some("send".into()),
+                    mark_items_dirty: false,
+                },
+                &deriver,
+            ))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("satoshis mismatch"),
+            "HC-S11-05: expected satoshis mismatch error, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_custom_inputs_tx_validates_parent_satoshis_and_seals_custom_inputs_atomically() {
+        let dir = temp_dir("custom-inputs-seal");
+        let engine = WalletEngine::open(&dir, true).unwrap();
+        let root = SecretKeyBytes::from_hex(&"6e".repeat(32)).unwrap();
+        let deriver = KeyDeriver::new(root.clone());
+        let account_id = format!("test:{}", deriver.identity_key_hex().unwrap());
+        let act = engine.activate_account(&account_id).unwrap();
+
+        let pk = root.public_key_compressed().unwrap();
+        let script = p2pkh_locking_script_from_pubkey(&pk);
+
+        // Custom parent tx with 500 sats on vout 0 (OP_TRUE locking script).
+        let custom_parent = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "03".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 500,
+                locking_script: vec![0x51],
+            }],
+            lock_time: 0,
+        };
+        let custom_raw = custom_parent.to_bytes().unwrap();
+        let custom_txid = custom_parent.txid_hex().unwrap();
+        let custom_op = format!("{custom_txid}.0");
+
+        // Funding parent tx with 50_000 sats on vout 0.
+        let fund_parent = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "04".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01, 0x04],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 50_000,
+                locking_script: script.clone(),
+            }],
+            lock_time: 0,
+        };
+        let fund_raw = fund_parent.to_bytes().unwrap();
+        let fund_txid = fund_parent.txid_hex().unwrap();
+
+        {
+            let guard = engine.active.lock().unwrap();
+            let rt = guard.as_ref().unwrap();
+            rt.store.upsert_tx_blob(&custom_txid, "raw_tx", &custom_raw, 1_000).unwrap();
+            rt.store.upsert_tx_blob(&fund_txid, "raw_tx", &fund_raw, 1_000).unwrap();
+            rt.store
+                .upsert_utxo(
+                    &UtxoRecord {
+                        outpoint: custom_op.clone(),
+                        txid: custom_txid.clone(),
+                        vout: 0,
+                        satoshis: 500,
+                        basket: "bnt".into(),
+                        state: UtxoState::Spendable,
+                        is_change: false,
+                        derivation_json: None,
+                        script_blob_hash: None,
+                        spent_by_txid: None,
+                    },
+                    1_000,
+                )
+                .unwrap();
+            rt.store.upsert_utxo(&make_utxo(&fund_txid, 0, 50_000, None), 1_000).unwrap();
+            rt.holding.lock().unwrap().mark_checked(1_000);
+        }
+
+        // 1. HC-S11-04: Inflated custom input satoshis (5000 vs actual 500) must fail closed.
+        let mismatch = engine
+            .runtime_handle()
+            .block_on(engine.execute_custom_inputs_tx(
+                ExecuteCustomInputsTxRequest {
+                    account_id: account_id.clone(),
+                    generation: act.generation,
+                    custom_inputs: vec![CustomTxInput {
+                        txid: custom_txid.clone(),
+                        vout: 0,
+                        satoshis: 5_000,
+                        auth: CustomInputAuth::PreSigned(vec![0x51]),
+                        source_beef: Some(custom_raw.clone()),
+                    }],
+                    outputs: vec![SendOutputSpec { locking_script: script.clone(), satoshis: 1_000 }],
+                    new_outputs: Vec::new(),
+                    description: "Mismatched custom sats".into(),
+                    tx_type: "action".into(),
+                    app_origin: None,
+                    sat_per_kb: 100,
+                    broadcast: false,
+                    net_satoshis_override: None,
+                },
+                &deriver,
+            ))
+            .unwrap_err();
+        assert!(
+            mismatch.to_string().contains("satoshis mismatch"),
+            "HC-S11-04: expected custom input satoshis mismatch, got: {mismatch}"
+        );
+
+        // 2. HC-S11-06: Exact custom satoshis succeeds, seals custom input atomically, and
+        // blocks a second spend of the same custom input.
+        let ok = engine
+            .runtime_handle()
+            .block_on(engine.execute_custom_inputs_tx(
+                ExecuteCustomInputsTxRequest {
+                    account_id: account_id.clone(),
+                    generation: act.generation,
+                    custom_inputs: vec![CustomTxInput {
+                        txid: custom_txid.clone(),
+                        vout: 0,
+                        satoshis: 500,
+                        auth: CustomInputAuth::PreSigned(vec![0x51]),
+                        source_beef: Some(custom_raw.clone()),
+                    }],
+                    outputs: vec![SendOutputSpec { locking_script: script.clone(), satoshis: 1_000 }],
+                    new_outputs: Vec::new(),
+                    description: "Valid custom tx".into(),
+                    tx_type: "action".into(),
+                    app_origin: None,
+                    sat_per_kb: 100,
+                    broadcast: false,
+                    net_satoshis_override: None,
+                },
+                &deriver,
+            ))
+            .unwrap();
+        assert_eq!(ok.delivery_state, SendDeliveryState::NotBroadcast);
+        {
+            let guard = engine.active.lock().unwrap();
+            let rt = guard.as_ref().unwrap();
+            let row = rt.store.get_utxos_by_outpoints(&[custom_op.clone()]).unwrap();
+            assert_eq!(row[0].state, UtxoState::Spent);
+            assert_eq!(row[0].spent_by_txid.as_deref(), Some(ok.txid.as_str()));
+        }
+        let reuse = engine
+            .runtime_handle()
+            .block_on(engine.execute_custom_inputs_tx(
+                ExecuteCustomInputsTxRequest {
+                    account_id: account_id.clone(),
+                    generation: act.generation,
+                    custom_inputs: vec![CustomTxInput {
+                        txid: custom_txid,
+                        vout: 0,
+                        satoshis: 500,
+                        auth: CustomInputAuth::PreSigned(vec![0x51]),
+                        source_beef: Some(custom_raw),
+                    }],
+                    outputs: vec![SendOutputSpec { locking_script: script, satoshis: 1_000 }],
+                    new_outputs: Vec::new(),
+                    description: "Reuse spent custom".into(),
+                    tx_type: "action".into(),
+                    app_origin: None,
+                    sat_per_kb: 100,
+                    broadcast: false,
+                    net_satoshis_override: None,
+                },
+                &deriver,
+            ))
+            .unwrap_err();
+        assert!(reuse.to_string().contains("not spendable"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn immediate_broadcast_verdict_queues_retryable_and_restores_permanent_consensus_reject() {
+        let dir = temp_dir("verdict-retry-restore");
+        let store = AccountStore::open(dir.join("wallet.sqlite3"), 2).unwrap();
+        let p1 = "7a".repeat(32);
+        let p2 = "7b".repeat(32);
+        let op1 = format!("{p1}.0");
+        let op2 = format!("{p2}.0");
+        for (op, tid, sats) in [(&op1, &p1, 20_000u64), (&op2, &p2, 30_000u64)] {
+            store.upsert_utxo(&make_utxo(tid, 0, sats, None), 1_000).unwrap();
+            let _ = op;
+        }
+        let tx_retry = "8a".repeat(32);
+        store
+            .commit_signed_tx(&handcash_storage::CommitSignedTx {
+                intent_id: "v-retry".into(),
+                txid: tx_retry.clone(),
+                description: "Retryable send".into(),
+                kind: "send".into(),
+                net_satoshis: -10_000,
+                fee_sats: 100,
+                counterparty: None,
+                app_origin: None,
+                spent_outpoints: vec![op1.clone()],
+                new_outputs: vec![NewOutputSpec {
+                    vout: 0,
+                    satoshis: 9_900,
+                    basket: "default".into(),
+                    is_change: true,
+                    derivation_json: None,
+                    script_bytes: None,
+                }],
+                raw_tx: vec![1, 2, 3],
+                atomic_beef: vec![4, 5, 6],
+                now_ms: 2_000,
+            })
+            .unwrap();
+        let (eff, delivery) = apply_immediate_broadcast_verdict(
+            &store,
+            &tx_retry,
+            &BroadcastVerdict::Retryable {
+                reason: "arcade unreachable".into(),
+            },
+            2_500,
+        );
+        assert!(matches!(eff, BroadcastVerdict::Retryable { .. }));
+        assert!(matches!(delivery, SendDeliveryState::QueuedForRetry { .. }));
+        // Signed input stays spent on retryable outage (no reclaim of signed tx).
+        assert_eq!(store.get_utxos_by_outpoints(&[op1]).unwrap()[0].state, UtxoState::Spent);
+
+        // Definite permanent non-double-spend consensus rejection restores sealed input.
+        let tx_bad = "8b".repeat(32);
+        store
+            .commit_signed_tx(&handcash_storage::CommitSignedTx {
+                intent_id: "v-bad".into(),
+                txid: tx_bad.clone(),
+                description: "Bad script".into(),
+                kind: "send".into(),
+                net_satoshis: -10_000,
+                fee_sats: 100,
+                counterparty: None,
+                app_origin: None,
+                spent_outpoints: vec![op2.clone()],
+                new_outputs: Vec::new(),
+                raw_tx: vec![7, 8],
+                atomic_beef: vec![9, 10],
+                now_ms: 3_000,
+            })
+            .unwrap();
+        let (_eff2, delivery2) = apply_immediate_broadcast_verdict(
+            &store,
+            &tx_bad,
+            &BroadcastVerdict::ProvenRejected {
+                provider: "arcade".into(),
+                status_code: 460,
+                reason: "TX_INVALID (31): Script failed an OP_EQUALVERIFY operation".into(),
+                conflict_txid: None,
+                conflict_outpoints: Vec::new(),
+            },
+            3_500,
+        );
+        assert!(matches!(
+            delivery2,
+            SendDeliveryState::Rejected {
+                confirmed_double_spend: false,
+                ..
+            }
+        ));
+        assert_eq!(store.get_utxos_by_outpoints(&[op2]).unwrap()[0].state, UtxoState::Spendable);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

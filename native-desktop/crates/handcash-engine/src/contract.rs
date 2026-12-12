@@ -176,9 +176,10 @@ impl RequestGuard {
         if !grant.allowed_capabilities.contains(&req.capability) {
             return Err(RequestRejection::CapabilityDenied);
         }
-        if let (Some(req_amt), Some(cap)) = (req.amount_units, grant.max_amount_units) {
-            if req_amt > cap {
-                return Err(RequestRejection::AmountExceedsGrant);
+        if let Some(cap) = grant.max_amount_units {
+            match req.amount_units {
+                Some(req_amt) if req_amt <= cap => {}
+                Some(_) | None => return Err(RequestRejection::AmountExceedsGrant),
             }
         }
         if self.seen_set.contains(&req.request_id) {
@@ -322,6 +323,25 @@ mod tests {
         assert_eq!(
             guard.validate(&over_cap, &base_session(), &base_grant(), 1_000_000),
             Err(RequestRejection::AmountExceedsGrant)
+        );
+
+        // HC-S14-03: missing amount_units under a capped grant must fail closed.
+        let mut missing_amt = base_request();
+        missing_amt.amount_units = None;
+        assert_eq!(
+            guard.validate(&missing_amt, &base_session(), &base_grant(), 1_000_000),
+            Err(RequestRejection::AmountExceedsGrant)
+        );
+
+        // Uncapped grants still permit amount-less requests.
+        let mut uncapped_grant = base_grant();
+        uncapped_grant.max_amount_units = None;
+        let mut uncapped_req = base_request();
+        uncapped_req.request_id = "req-uncapped-001".into();
+        uncapped_req.amount_units = None;
+        assert_eq!(
+            guard.validate(&uncapped_req, &base_session(), &uncapped_grant, 1_000_000),
+            Ok(())
         );
 
         let mut revoked = base_grant();

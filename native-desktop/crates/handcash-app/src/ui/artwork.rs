@@ -16,13 +16,14 @@ mod loader {
     };
     const MAX_ENCODED: usize = 2 * 1024 * 1024;
     const CACHE_BYTES: usize = 64 * 1024 * 1024;
-    type CacheKey = (usize, u64, u32);
+    /// Full SHA-256 content digest + max_dim (`HC-S48-02`).
+    type CacheKey = ([u8; 32], u32);
     struct CacheState {
         entries: HashMap<CacheKey, (u64, usize, ImagePixels)>,
         total_bytes: usize,
     }
     static CACHE: OnceLock<Mutex<CacheState>> = OnceLock::new();
-    static PREWARMED_BYTES: OnceLock<Mutex<HashMap<(usize, u64), Vec<u8>>>> = OnceLock::new();
+    static PREWARMED_BYTES: OnceLock<Mutex<HashMap<[u8; 32], Vec<u8>>>> = OnceLock::new();
     static TICK: AtomicU64 = AtomicU64::new(1);
 
     fn cache() -> &'static Mutex<CacheState> {
@@ -44,27 +45,9 @@ mod loader {
         })
     }
 
-    /// O(1) UI-thread-safe cache key: hashes length plus head/middle/tail samples
-    /// instead of running SHA-256 over 200KB+ base64 data URIs on every render.
+    /// Cryptographic SHA-256 cache key over the full URI/data string (`HC-S48-02`).
     pub fn cache_key(src: &str, max_dim: u32) -> CacheKey {
-        let b = src.as_bytes();
-        let len = b.len();
-        let mut h: u64 = 0xcbf29ce484222325;
-        let mut mix = |slice: &[u8]| {
-            for &byte in slice {
-                h ^= byte as u64;
-                h = h.wrapping_mul(0x100000001b3);
-            }
-        };
-        if len <= 384 {
-            mix(b);
-        } else {
-            mix(&b[..128]);
-            let mid = len / 2;
-            mix(&b[mid - 64..mid + 64]);
-            mix(&b[len - 128..]);
-        }
-        (len, h, max_dim)
+        (handcash_primitives::encoding::sha256(src.as_bytes()), max_dim)
     }
 
     pub fn target_max_dim(width: Option<u32>, height: Option<u32>) -> u32 {
@@ -149,7 +132,7 @@ mod loader {
         let prewarmed = PREWARMED_BYTES
             .get()
             .and_then(|m| m.lock().ok())
-            .and_then(|m| m.get(&(key.0, key.1)).cloned())?;
+            .and_then(|m| m.get(&key.0).cloned())?;
         let pixels = decode_capped(&prewarmed, max_dim)?;
         if let Ok(mut state) = cache().lock() {
             let px_size = pixels.width() as usize * pixels.height() as usize * 4;
@@ -171,7 +154,7 @@ mod loader {
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
         {
-            map.entry((base_key.0, base_key.1))
+            map.entry(base_key.0)
                 .or_insert_with(|| bytes.to_vec());
         }
         for &raw_dim in max_dims {
@@ -328,11 +311,11 @@ pub fn SharedArtworkImage(
                 let Some(src) = src_opt else {
                     return (key, None);
                 };
-                if let Some(pixels) = loader::get_cached(&src, key.2) {
+                if let Some(pixels) = loader::get_cached(&src, key.1) {
                     return (key, Some(pixels));
                 }
                 let pixels = loader::runtime()
-                    .spawn(loader::load_capped_shared(src, key.2))
+                    .spawn(loader::load_capped_shared(src, key.1))
                     .await
                     .ok()
                     .flatten();
@@ -380,11 +363,11 @@ pub fn use_avatar_load_state(src: Option<String>, max_dim: u32) -> AvatarLoadSta
             let (Some(k), Some(s)) = (key, src_opt) else {
                 return (key, None);
             };
-            if let Some(pixels) = loader::get_cached(&s, k.2) {
+            if let Some(pixels) = loader::get_cached(&s, k.1) {
                 return (Some(k), Some(pixels));
             }
             let pixels = loader::runtime()
-                .spawn(loader::load_capped(s, k.2))
+                .spawn(loader::load_capped(s, k.1))
                 .await
                 .ok()
                 .flatten();
@@ -441,11 +424,11 @@ pub fn ArtworkImage(
                 let Some(src) = src_opt else {
                     return (key, None);
                 };
-                if let Some(pixels) = loader::get_cached(&src, key.2) {
+                if let Some(pixels) = loader::get_cached(&src, key.1) {
                     return (key, Some(pixels));
                 }
                 let pixels = loader::runtime()
-                    .spawn(loader::load_capped(src, key.2))
+                    .spawn(loader::load_capped(src, key.1))
                     .await
                     .ok()
                     .flatten();
@@ -506,11 +489,11 @@ pub fn DeferredArtworkImage(
                 let Some(src) = src_opt else {
                     return (key, None);
                 };
-                if let Some(pixels) = loader::get_cached(&src, key.2) {
+                if let Some(pixels) = loader::get_cached(&src, key.1) {
                     return (key, Some(pixels));
                 }
                 let pixels = loader::runtime()
-                    .spawn(loader::load_capped(src, key.2))
+                    .spawn(loader::load_capped(src, key.1))
                     .await
                     .ok()
                     .flatten();
@@ -625,5 +608,61 @@ mod tests {
             .block_on(loader::load_capped_shared(std::sync::Arc::clone(&a.0), 64))
             .unwrap();
         assert_eq!((p.width(), p.height()), (16, 16));
+    }
+
+    #[test]
+    fn w5_2_security_guards_regression() {
+        // HC-S48-02: full SHA-256 cache key distinguishes strings with identical head/mid/tail 128B.
+        let a = vec![b'A'; 600];
+        let mut b = a.clone();
+        b[150] = b'B';
+        let ka = loader::cache_key(std::str::from_utf8(&a).unwrap(), 128);
+        let kb = loader::cache_key(std::str::from_utf8(&b).unwrap(), 128);
+        assert_ne!(ka, kb, "HC-S48-02: SHA-256 artwork cache key must detect interior byte diff");
+
+        // HC-S44-03: token formatting bounds extreme decimals without panic or OOM.
+        let tok = crate::ui::collectables_extra::format_token_amount_str("1", u8::MAX);
+        assert!(tok.len() <= 32, "HC-S44-03: dec must be bounded, got len={}", tok.len());
+        assert_eq!(crate::solana::format_units(1, u32::MAX), "0.000000000000000001");
+        assert!(!crate::solana::format_units_short(1, u32::MAX).is_empty());
+
+        // HC-S36-01: builtin chart apps pass real ECDSA verification, tampered payload fails.
+        let apps = crate::state::load_builtin_chart_apps();
+        assert_eq!(apps.len(), 5);
+        assert!(apps.iter().all(|app| app.verified), "all 5 builtin charts must ECDSA-verify");
+        let mut tampered = apps[0].raw_json.clone();
+        tampered["name"] = serde_json::Value::String("Evil Chart".into());
+        assert!(!crate::state::verify_chart_app_signature(&tampered, None));
+
+        // HC-S29-04: stale FX rates are refused for fiat-denominated sends.
+        let now = 1_750_000_000_000i64;
+        let mut fx = crate::state::FxRates {
+            per_bsv: std::collections::HashMap::from([("usd".into(), 50.0)]),
+            usd_per_bsv: 50.0,
+            fetched_at_ms: now - (crate::state::FX_SEND_MAX_AGE_MS + 1_000),
+            coin_usd_prices: std::collections::HashMap::new(),
+        };
+        assert!(!fx.is_fresh_for_send(now));
+        assert!(fx.fiat_to_coin_units_fresh(crate::machines::MarketCoin::Bsv, 10.0, crate::machines::FiatCode::Usd, now).is_err());
+        fx.fetched_at_ms = now - 10_000;
+        assert!(fx.is_fresh_for_send(now));
+        assert!(fx.fiat_to_coin_units_fresh(crate::machines::MarketCoin::Bsv, 10.0, crate::machines::FiatCode::Usd, now).is_ok());
+
+        // HC-S02-01: BRC-140 verified recovery rejects mismatched expected_identity_key.
+        let root_hex = "11".repeat(32);
+        let set = handcash_primitives::brc140::create_brc140_shares(&root_hex, 2, 3).unwrap();
+        let rec = handcash_primitives::brc140::recover_root_key_from_brc140_shares(&set.shares[..2]).unwrap();
+        assert!(handcash_primitives::brc140::recover_root_key_from_brc140_shares_verified(
+            &set.shares[..2],
+            Some(&rec.identity_key),
+        ).is_ok());
+        let mismatch = handcash_primitives::brc140::recover_root_key_from_brc140_shares_verified(
+            &set.shares[..2],
+            Some(&format!("02{}", "ff".repeat(32))),
+        );
+        assert_eq!(
+            mismatch.unwrap_err().reason,
+            handcash_primitives::brc140::Brc140RecoveryFailure::IdentityMismatch
+        );
     }
 }

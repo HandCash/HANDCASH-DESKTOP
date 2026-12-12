@@ -72,7 +72,14 @@ pub fn activity_lifecycle_state(
     if is_failed(row) {
         return "failed";
     }
-    if status_low == "mined" || row_low == "mined" || row_low == "confirmed" || row_low == "complete" || row_low == "completed" {
+    if status_low == "mined"
+        || status_low == "confirmed"
+        || row_low == "mined"
+        || row_low == "confirmed"
+        || row_low == "complete"
+        || row_low == "completed"
+        || meta.and_then(|m| m.block_height).is_some()
+    {
         return "settled";
     }
     let outbox_queued = meta
@@ -94,7 +101,8 @@ pub fn activity_lifecycle_state(
     if status_low == "signed" || row_low == "signed" || (is_pending(row) && row.txid.is_some()) {
         return "signed";
     }
-    "settled"
+    // Fail closed: unknown or empty status defaults to unconfirmed/pending, never Confirmed (HC-S44-01).
+    "pending"
 }
 
 /// True when this transaction has a confirmed double-spend conflict (competing txid,
@@ -145,13 +153,14 @@ pub fn activity_status_label(
         "seen" => "Seen on network".into(),
         "sent" => "Sent".into(),
         "signed" => "Signed".into(),
-        _ => {
+        "settled" => {
             if let Some(h) = meta.and_then(|m| m.block_height) {
                 format!("Confirmed · block #{h}")
             } else {
                 "Confirmed".into()
             }
         }
+        _ => "Unconfirmed".into(),
     }
 }
 
@@ -3688,6 +3697,26 @@ mod activity_subcomponent_tests {
         assert_eq!(format_activity_when(now - 60_000, now), "1 minute ago");
         assert_eq!(format_activity_when(now - 5 * 60_000, now), "5 minutes ago");
         assert_eq!(format_activity_when(now - 3_600_000, now), "1 hour ago");
+
+        // HC-S44-01: unrecognized/empty statuses default to Unconfirmed (never Confirmed),
+        // and pending rows never default to Confirmed.
+        let unknown_row = row("payment", "in", 5000, "", "Incoming", None, None);
+        assert_eq!(activity_lifecycle_state(&unknown_row, None), "pending");
+        assert_eq!(activity_status_label(&unknown_row, None), "Unconfirmed");
+        assert_eq!(activity_row_state_label(&unknown_row, None).as_deref(), Some("Unconfirmed"));
+        let unrecognized_row = row("payment", "in", 5000, "unknown_future_state", "Incoming", None, None);
+        assert_eq!(activity_lifecycle_state(&unrecognized_row, None), "pending");
+        assert_eq!(activity_status_label(&unrecognized_row, None), "Unconfirmed");
+        let pending_row = row("payment", "out", -5000, "pending", "Outgoing", None, None);
+        assert_eq!(activity_lifecycle_state(&pending_row, None), "signed");
+        assert_eq!(activity_status_label(&pending_row, None), "Signed");
+        let mut pending_no_tx = pending_row.clone();
+        pending_no_tx.txid = None;
+        assert_eq!(activity_lifecycle_state(&pending_no_tx, None), "pending");
+        assert_eq!(activity_status_label(&pending_no_tx, None), "Unconfirmed");
+        let confirmed_row = row("payment", "in", 5000, "mined", "Mined", None, None);
+        assert_eq!(activity_lifecycle_state(&confirmed_row, None), "settled");
+        assert_eq!(activity_status_label(&confirmed_row, None), "Confirmed");
         assert_eq!(format_activity_when(now - 3 * 3_600_000, now), "3 hours ago");
         assert_eq!(format_activity_when(now - 86_400_000, now), "1 day ago");
         assert_eq!(format_activity_when(now - 5 * 86_400_000, now), "5 days ago");

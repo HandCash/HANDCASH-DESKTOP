@@ -362,11 +362,8 @@ struct JsSealedRecord {
     ct: String,
 }
 
-fn decode_js_sources_at_key(services: &AppServices, scope: &AccountScope, storage_key: &str) -> Result<Vec<serde_json::Value>, String> {
-    let Some(raw) = services.durable.get(storage_key) else {
-        return Ok(Vec::new());
-    };
-    let record: JsSealedRecord = serde_json::from_str(&raw)
+fn decode_js_sources_raw(services: &AppServices, scope: &AccountScope, raw: &str) -> Result<Vec<serde_json::Value>, String> {
+    let record: JsSealedRecord = serde_json::from_str(raw)
         .map_err(|_| "JS imported sources record is malformed.".to_string())?;
     if record.v != 1 {
         return Err("Saved imports were written by a newer version.".into());
@@ -386,6 +383,31 @@ fn decode_js_sources_at_key(services: &AppServices, scope: &AccountScope, storag
     Ok(parsed.as_array().cloned().unwrap_or_default())
 }
 
+fn encode_js_sources_raw(services: &AppServices, scope: &AccountScope, items: &[serde_json::Value]) -> Result<String, String> {
+    let key = js_import_sealing_key(services, scope)?;
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "Invalid AES-GCM key.".to_string())?;
+    let mut iv = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut iv);
+    let mut plain = serde_json::to_vec(items).map_err(|e| format!("Could not serialize JS import sources: {e}"))?;
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&iv), plain.as_slice())
+        .map_err(|_| "Could not encrypt JS import sources.".to_string())?;
+    for b in &mut plain { *b = 0; }
+    let record = JsSealedRecord {
+        v: 1,
+        iv: BASE64.encode(iv),
+        ct: BASE64.encode(ct),
+    };
+    serde_json::to_string(&record).map_err(|e| format!("Could not encode JS import record: {e}"))
+}
+
+fn decode_js_sources_at_key(services: &AppServices, scope: &AccountScope, storage_key: &str) -> Result<Vec<serde_json::Value>, String> {
+    let Some(raw) = services.durable.try_get(storage_key)? else {
+        return Ok(Vec::new());
+    };
+    decode_js_sources_raw(services, scope, &raw)
+}
+
 fn decode_js_sources_json(services: &AppServices, scope: &AccountScope) -> Result<Vec<serde_json::Value>, String> {
     let mut combined = Vec::new();
     let mut seen_ids = BTreeSet::new();
@@ -402,30 +424,13 @@ fn decode_js_sources_json(services: &AppServices, scope: &AccountScope) -> Resul
     Ok(combined)
 }
 
+#[cfg(test)]
 fn write_js_sources_at_key(services: &AppServices, scope: &AccountScope, storage_key: &str, items: &[serde_json::Value]) -> Result<(), String> {
     if items.is_empty() {
-        services.durable.remove(storage_key);
-        return Ok(());
+        return services.durable.try_remove(storage_key);
     }
-    let key = js_import_sealing_key(services, scope)?;
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "Invalid AES-GCM key.".to_string())?;
-    let mut iv = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut iv);
-    let mut plain = serde_json::to_vec(items).map_err(|e| format!("Could not serialize JS import sources: {e}"))?;
-    let ct = cipher
-        .encrypt(Nonce::from_slice(&iv), plain.as_slice())
-        .map_err(|_| "Could not encrypt JS import sources.".to_string())?;
-    for b in &mut plain { *b = 0; }
-    let record = JsSealedRecord {
-        v: 1,
-        iv: BASE64.encode(iv),
-        ct: BASE64.encode(ct),
-    };
-    let encoded = serde_json::to_string(&record).map_err(|e| format!("Could not encode JS import record: {e}"))?;
-    if !services.durable.set(storage_key, &encoded, false) {
-        return Err("Failed to persist JS import store to disk.".into());
-    }
-    Ok(())
+    let encoded = encode_js_sources_raw(services, scope, items)?;
+    services.durable.try_set(storage_key, &encoded, false)
 }
 
 #[cfg(test)]
@@ -562,11 +567,8 @@ fn convert_js_source(val: &serde_json::Value, testnet: bool) -> Option<StoredLeg
     Some(src)
 }
 
-fn load_rust_account_map_locked(services: &AppServices, scope: &AccountScope) -> Result<BTreeMap<String, StoredLegacySource>, String> {
-    let Some(raw) = services.durable.get(&scope.storage_key()) else {
-        return Ok(BTreeMap::new());
-    };
-    let env: SealedSourcesEnvelope = serde_json::from_str(&raw)
+fn decode_rust_account_map_raw(services: &AppServices, scope: &AccountScope, raw: &str) -> Result<BTreeMap<String, StoredLegacySource>, String> {
+    let env: SealedSourcesEnvelope = serde_json::from_str(raw)
         .map_err(|_| "Persisted legacy import store is malformed.".to_string())?;
     if env.v != LEGACY_IMPORT_ENVELOPE_VERSION || env.identity_key != scope.identity_key || env.chain != scope.chain {
         return Err("Legacy import store account scope mismatch.".into());
@@ -583,6 +585,28 @@ fn load_rust_account_map_locked(services: &AppServices, scope: &AccountScope) ->
     Ok(map)
 }
 
+fn encode_rust_account_map_raw(services: &AppServices, scope: &AccountScope, map: &BTreeMap<String, StoredLegacySource>) -> Result<String, String> {
+    let sealing_key = account_sealing_key(services, scope)?;
+    let persisted: Vec<PersistedSource> = map.values().map(to_persisted).collect();
+    let mut plaintext = serde_json::to_vec(&persisted).map_err(|e| format!("Could not serialize legacy import sources: {e}"))?;
+    let sealed = encrypt_brc2(&sealing_key, &plaintext).map_err(|e| format!("Could not seal legacy import sources: {e}"))?;
+    for b in &mut plaintext { *b = 0; }
+    let env = SealedSourcesEnvelope {
+        v: LEGACY_IMPORT_ENVELOPE_VERSION,
+        identity_key: scope.identity_key.clone(),
+        chain: scope.chain.clone(),
+        sealed_b64: BASE64.encode(sealed),
+    };
+    serde_json::to_string(&env).map_err(|e| format!("Could not encode legacy import envelope: {e}"))
+}
+
+fn load_rust_account_map_locked(services: &AppServices, scope: &AccountScope) -> Result<BTreeMap<String, StoredLegacySource>, String> {
+    let Some(raw) = services.durable.try_get(&scope.storage_key())? else {
+        return Ok(BTreeMap::new());
+    };
+    decode_rust_account_map_raw(services, scope, &raw)
+}
+
 fn load_account_map_locked(services: &AppServices, scope: &AccountScope) -> Result<BTreeMap<String, StoredLegacySource>, String> {
     let mut map = load_rust_account_map_locked(services, scope)?;
     let testnet = scope.chain.eq_ignore_ascii_case("test");
@@ -596,55 +620,62 @@ fn load_account_map_locked(services: &AppServices, scope: &AccountScope) -> Resu
     Ok(map)
 }
 
-fn write_account_map_locked(services: &AppServices, scope: &AccountScope, map: &BTreeMap<String, StoredLegacySource>) -> Result<(), String> {
-    let sealing_key = account_sealing_key(services, scope)?;
-    let persisted: Vec<PersistedSource> = map.values().map(to_persisted).collect();
-    let mut plaintext = serde_json::to_vec(&persisted).map_err(|e| format!("Could not serialize legacy import sources: {e}"))?;
-    let sealed = encrypt_brc2(&sealing_key, &plaintext).map_err(|e| format!("Could not seal legacy import sources: {e}"))?;
-    for b in &mut plaintext { *b = 0; }
-    let env = SealedSourcesEnvelope {
-        v: LEGACY_IMPORT_ENVELOPE_VERSION,
-        identity_key: scope.identity_key.clone(),
-        chain: scope.chain.clone(),
-        sealed_b64: BASE64.encode(sealed),
-    };
-    let encoded = serde_json::to_string(&env).map_err(|e| format!("Could not encode legacy import envelope: {e}"))?;
-    if !services.durable.set(&scope.storage_key(), &encoded, false) {
-        return Err("Failed to persist sealed legacy import store to disk.".into());
-    }
-    Ok(())
-}
-
 pub fn save_source_for_account(services: &AppServices, scope: &AccountScope, src: StoredLegacySource) -> Result<bool, String> {
     let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut map = load_rust_account_map_locked(services, scope)?;
-    let existing = map.contains_key(&src.id);
-    map.insert(src.id.clone(), src);
-    write_account_map_locked(services, scope, &map)?;
-    Ok(existing)
+    let key = scope.storage_key();
+    services.durable.update_with(&key, |current| {
+        let mut map = match current {
+            Some(raw) => decode_rust_account_map_raw(services, scope, &raw)?,
+            None => BTreeMap::new(),
+        };
+        let existing = map.contains_key(&src.id);
+        map.insert(src.id.clone(), src);
+        let encoded = encode_rust_account_map_raw(services, scope, &map)?;
+        Ok((Some(encoded), existing))
+    })
 }
 
 /// Delete a saved legacy import source from both Rust and JS durable stores for this account.
 pub fn remove_source_for_account(services: &AppServices, scope: &AccountScope, id: &str) -> Result<bool, String> {
     let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut removed = false;
-    let mut rust_map = load_rust_account_map_locked(services, scope)?;
-    if rust_map.remove(id).is_some() {
-        removed = true;
-        if rust_map.is_empty() {
-            services.durable.remove(&scope.storage_key());
-        } else {
-            write_account_map_locked(services, scope, &rust_map)?;
+    let key = scope.storage_key();
+    let mut removed = services.durable.update_with(&key, |current| {
+        let Some(raw) = current else {
+            return Ok((None, false));
+        };
+        let mut rust_map = decode_rust_account_map_raw(services, scope, &raw)?;
+        if rust_map.remove(id).is_none() {
+            return Ok((Some(raw), false));
         }
-    }
+        if rust_map.is_empty() {
+            Ok((None, true))
+        } else {
+            let encoded = encode_rust_account_map_raw(services, scope, &rust_map)?;
+            Ok((Some(encoded), true))
+        }
+    })?;
     for storage_key in scope.js_storage_candidate_keys() {
-        if let Ok(mut js_items) = decode_js_sources_at_key(services, scope, &storage_key) {
+        let js_removed = services.durable.update_with(&storage_key, |current| {
+            let Some(raw) = current else {
+                return Ok((None, false));
+            };
+            let Ok(mut js_items) = decode_js_sources_raw(services, scope, &raw) else {
+                return Ok((Some(raw), false));
+            };
             let before = js_items.len();
             js_items.retain(|v| v.get("id").and_then(|s| s.as_str()) != Some(id));
-            if js_items.len() != before {
-                removed = true;
-                write_js_sources_at_key(services, scope, &storage_key, &js_items)?;
+            if js_items.len() == before {
+                return Ok((Some(raw), false));
             }
+            if js_items.is_empty() {
+                Ok((None, true))
+            } else {
+                let encoded = encode_js_sources_raw(services, scope, &js_items)?;
+                Ok((Some(encoded), true))
+            }
+        })?;
+        if js_removed {
+            removed = true;
         }
     }
     Ok(removed)

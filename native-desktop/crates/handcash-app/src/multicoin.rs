@@ -294,8 +294,10 @@ pub fn validate_coin_address(coin: MarketCoin, raw: &str) -> Result<String, Stri
         MarketCoin::Bsv => {
             let (ver, data) = base58check_decode(trimmed)
                 .ok_or_else(|| "Not a valid BSV address.".to_string())?;
-            if (ver == 0x00 || ver == 0x6f) && data.len() == 20 {
+            if ver == 0x00 && data.len() == 20 {
                 Ok(trimmed.to_string())
+            } else if ver == 0x6f && data.len() == 20 {
+                Err("Testnet BSV address (0x6f) is not valid for mainnet transfers or swaps.".into())
             } else {
                 Err("Not a valid BSV address.".into())
             }
@@ -869,6 +871,9 @@ mod tests {
         assert!(usdc.starts_with("0x") && usdc.len() == 42);
 
         assert!(validate_coin_address(MarketCoin::Bsv, &bsv).is_ok());
+        // HC-S24-03: mainnet-only validator must reject 0x6f testnet BSV addresses (e.g. Exolix deposit)
+        let bsv_testnet = derive_native_coin_address(&root, MarketCoin::Bsv, true).unwrap();
+        assert!(validate_coin_address(MarketCoin::Bsv, &bsv_testnet).is_err());
         assert!(validate_coin_address(MarketCoin::Ltc, &ltc).is_ok());
         assert!(validate_coin_address(MarketCoin::Bch, &bch).is_ok());
         assert!(validate_coin_address(MarketCoin::Bch, bch.strip_prefix("bitcoincash:").unwrap()).is_ok());

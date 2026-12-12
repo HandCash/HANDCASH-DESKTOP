@@ -515,11 +515,11 @@ fn set_outpoint_selected(
 }
 
 /// One shelf per issuer identity (verified issuer profile -> signer -> app -> collection -> unverified key).
-/// Stores `usize` indices into `snap.items` so the grouped model can be memoized across UI renders.
+/// Keyed by stable outpoint IDs rather than positional `snap.items` indices (`HC-S42-01`).
 struct IdentityShelf {
     key: String,
-    collections: Vec<(String, String, Vec<usize>)>,
-    loose: Vec<usize>,
+    collections: Vec<(String, String, Vec<String>)>,
+    loose: Vec<String>,
     bnt_tokens: Vec<BntAssetView>,
     bnt_items: Vec<BntAssetView>,
     faces: FacepileList,
@@ -530,16 +530,16 @@ struct IdentityShelf {
     trust_state: &'static str,
     /// Hover title on the shelf name.
     title: String,
-    items: Arc<Vec<usize>>,
+    items: Arc<Vec<String>>,
     quantity_label: String,
 }
 
 /// Cached grouped inventory shared across tab switches and background computation.
 struct GroupedInventory {
     filtered_empty: bool,
-    visible_indices: Vec<usize>,
+    visible_outpoints: Vec<String>,
     shelves: Vec<IdentityShelf>,
-    ungrouped: Vec<usize>,
+    ungrouped: Vec<String>,
     ungrouped_bnt: Vec<BntAssetView>,
 }
 
@@ -741,7 +741,7 @@ fn group_by_identity(
     snap: &WalletSnapshot,
     services: &AppServices,
     chain: &str,
-) -> (Vec<IdentityShelf>, Vec<usize>, Vec<BntAssetView>) {
+) -> (Vec<IdentityShelf>, Vec<String>, Vec<BntAssetView>) {
     use handcash_engine::collectables::{self, Attribution, CompactAsset, Item};
     let mut resolved = BTreeMap::new();
     let mut issuer_ctx = services.issuer_display_context(chain);
@@ -846,10 +846,11 @@ fn group_by_identity(
         .map(|s| {
             let issuer = s.issuer;
             let r = resolved.get(&issuer.key);
-            let shelf_items: Vec<usize> = s
+            let shelf_items: Vec<String> = s
                 .items
                 .iter()
-                .filter_map(|op| by_outpoint.get(op.as_str()).copied())
+                .filter(|op| by_outpoint.contains_key(op.as_str()))
+                .cloned()
                 .collect();
             let mut bnt_tokens = Vec::new();
             let mut bnt_items = Vec::new();
@@ -864,7 +865,11 @@ fn group_by_identity(
             }
             let proven_count = shelf_items
                 .iter()
-                .filter(|&&idx| authenticity_display(&snap.items[idx].authenticity_status).1 == "brc150")
+                .filter(|op| {
+                    by_outpoint
+                        .get(op.as_str())
+                        .is_some_and(|&idx| authenticity_display(&snap.items[idx].authenticity_status).1 == "brc150")
+                })
                 .count();
             let quantity_label = handcash_engine::collectables::quantity_label(
                 shelf_items.len(),
@@ -882,7 +887,8 @@ fn group_by_identity(
                             c.label.clone(),
                             c.items
                                 .iter()
-                                .filter_map(|op| by_outpoint.get(op.as_str()).copied())
+                                .filter(|op| by_outpoint.contains_key(op.as_str()))
+                                .cloned()
                                 .collect(),
                         )
                     })
@@ -890,7 +896,8 @@ fn group_by_identity(
                 loose: s
                     .loose
                     .iter()
-                    .filter_map(|op| by_outpoint.get(op.as_str()).copied())
+                    .filter(|op| by_outpoint.contains_key(op.as_str()))
+                    .cloned()
                     .collect(),
                 bnt_tokens,
                 bnt_items,
@@ -938,7 +945,8 @@ fn group_by_identity(
     let loose = model
         .ungrouped
         .iter()
-        .filter_map(|op| by_outpoint.get(op.as_str()).copied())
+        .filter(|op| by_outpoint.contains_key(op.as_str()))
+        .cloned()
         .collect();
     let ungrouped_bnt: Vec<BntAssetView> = model
         .ungrouped_bnt
@@ -976,11 +984,15 @@ fn compute_grouped_inventory(
         (0..snap.bnt_assets.len()).collect()
     };
     let filtered_empty = filtered.is_empty() && filtered_bnt.is_empty();
+    let visible_outpoints: Vec<String> = filtered
+        .iter()
+        .filter_map(|&idx| snap.items.get(idx).map(|i| i.outpoint.clone()))
+        .collect();
     let (shelves, ungrouped, ungrouped_bnt) =
         group_by_identity(&filtered, &filtered_bnt, snap, services, chain);
     Arc::new(GroupedInventory {
         filtered_empty,
-        visible_indices: filtered,
+        visible_outpoints,
         shelves,
         ungrouped,
         ungrouped_bnt,
@@ -1342,7 +1354,7 @@ fn section_visible_count(limits: &BTreeMap<String, usize>, section_key: &str, to
 #[allow(clippy::too_many_arguments)]
 fn collect_items_list(
     section_key: &str,
-    item_indices: &[usize],
+    item_outpoints: &[String],
     snap: &WalletSnapshot,
     grid: bool,
     selected_set: &BTreeSet<String>,
@@ -1351,16 +1363,25 @@ fn collect_items_list(
     dock_spec: Option<Signal<Option<DockSpec>>>,
     mut shelf_view: Signal<(Option<String>, BTreeMap<String, usize>)>,
 ) -> Element {
-    let shown = section_visible_count(&shelf_view.read().1, section_key, item_indices.len());
-    let remaining = item_indices.len().saturating_sub(shown);
+    // Resolve grouped outpoints against the current snapshot by stable ID (`HC-S42-01`).
+    let by_outpoint: std::collections::HashMap<&str, &handcash_storage::ItemCardRow> = snap
+        .items
+        .iter()
+        .map(|it| (it.outpoint.as_str(), it))
+        .collect();
+    let resolved: Vec<&handcash_storage::ItemCardRow> = item_outpoints
+        .iter()
+        .filter_map(|op| by_outpoint.get(op.as_str()).copied())
+        .collect();
+    let shown = section_visible_count(&shelf_view.read().1, section_key, resolved.len());
+    let remaining = resolved.len().saturating_sub(shown);
     let next_limit = shown.saturating_add(ITEMS_PAGE_SIZE);
     let more_key = section_key.to_string();
     let list_el = if grid {
         rsx! {
             ul { class: "collection-grid collectables-grid",
-                for &idx in item_indices.iter().take(shown) {
-                    { let item = &snap.items[idx];
-                      collect_grid_card(
+                for item in resolved.iter().take(shown).copied() {
+                    { collect_grid_card(
                         item,
                         snap.item_art.get(&item.outpoint).cloned(),
                         selected_set.contains(&item.outpoint),
@@ -1374,9 +1395,8 @@ fn collect_items_list(
     } else {
         rsx! {
             ul { class: "connected-app-list collectables-list",
-                for &idx in item_indices.iter().take(shown) {
-                    { let item = &snap.items[idx];
-                      collect_list_row(
+                for item in resolved.iter().take(shown).copied() {
+                    { collect_list_row(
                         item,
                         snap.item_art.get(&item.outpoint).cloned(),
                         selected_set.contains(&item.outpoint),
@@ -1560,9 +1580,12 @@ pub fn InventoryPanel(
                 Some(snap.items.iter().map(|i| i.outpoint.as_str()).collect())
             } else {
                 resolved_grouped.as_ref().map(|g| {
-                    g.visible_indices
+                    let live: std::collections::HashSet<&str> =
+                        snap.items.iter().map(|i| i.outpoint.as_str()).collect();
+                    g.visible_outpoints
                         .iter()
-                        .filter_map(|&idx| snap.items.get(idx).map(|i| i.outpoint.as_str()))
+                        .filter(|op| live.contains(op.as_str()))
+                        .map(String::as_str)
                         .collect()
                 })
             };
@@ -1589,11 +1612,12 @@ pub fn InventoryPanel(
         Vec::new()
     } else if searching {
         if let Some(ref g) = resolved_grouped {
-            g.visible_indices
+            let live: std::collections::HashSet<&str> =
+                snap.items.iter().map(|i| i.outpoint.as_str()).collect();
+            g.visible_outpoints
                 .iter()
-                .filter_map(|&idx| snap.items.get(idx))
-                .filter(|item| selected_set.contains(&item.outpoint))
-                .map(|item| item.outpoint.clone())
+                .filter(|op| live.contains(op.as_str()) && selected_set.contains(op.as_str()))
+                .cloned()
                 .collect()
         } else {
             snap.items
@@ -1677,14 +1701,14 @@ pub fn InventoryPanel(
                 if !all.is_empty() {
                     nav_child.set(Some(NavChild::BurnCollectables(all)));
                 } else if let Some(first_bnt) = all_bnt.first() {
-                    nav_child.set(Some(NavChild::BntAssetDetails(first_bnt.clone())));
+                    nav_child.set(Some(NavChild::BurnBnt(first_bnt.clone())));
                 }
             }
             "send-selected" => {
                 if !all.is_empty() {
                     nav_child.set(Some(NavChild::SendCollectables(all)));
                 } else if let Some(first_bnt) = all_bnt.first() {
-                    nav_child.set(Some(NavChild::BntAssetDetails(first_bnt.clone())));
+                    nav_child.set(Some(NavChild::SendBnt(first_bnt.clone())));
                 }
             }
             _ => {}
@@ -1747,7 +1771,7 @@ pub fn InventoryPanel(
                             value: q.clone(),
                             on_value_change: move |next| query.set(next),
                             suggestions,
-                            shown: active_grouped.as_ref().map_or(snap.items.len(), |g| g.visible_indices.len()),
+                            shown: active_grouped.as_ref().map_or(snap.items.len(), |g| g.visible_outpoints.len()),
                             total: snap.items.len(),
                             menu_key: Some("collectables-search"),
                         }
@@ -1789,7 +1813,7 @@ pub fn InventoryPanel(
                                                 shelf
                                                     .items
                                                     .iter()
-                                                    .filter(|&&idx| selected_set.contains(&snap.items[idx].outpoint))
+                                                    .filter(|op| selected_set.contains(op.as_str()))
                                                     .count()
                                             };
                                             let shelf_selected_bnt = if selected_bnt_set.is_empty() {
@@ -1803,8 +1827,7 @@ pub fn InventoryPanel(
                                             let shelf_selected = shelf_selected_items + shelf_selected_bnt;
                                             let all_selected = shelf_total_selectable > 0 && shelf_selected == shelf_total_selectable;
                                             let some_selected = shelf_selected > 0 && !all_selected;
-                                            let shelf_item_indices = Arc::clone(&shelf.items);
-                                            let snap_items_arc = Arc::clone(&snap.items);
+                                            let shelf_item_outpoints = Arc::clone(&shelf.items);
                                             let toggle_key = shelf.key.clone();
                                             let faces = shelf.faces.clone();
                                             let collections = &shelf.collections;
@@ -1889,29 +1912,23 @@ pub fn InventoryPanel(
                                                         on_change: move |_on: bool| {
                                                             let mut next = selected_outpoints.peek().clone();
                                                             let mut next_bnt = selected_bnt.peek().clone();
-                                                            let all_items_now = shelf_item_indices.iter().all(|&idx| {
-                                                                snap_items_arc
-                                                                    .get(idx)
-                                                                    .is_some_and(|it| next.contains(&it.outpoint))
-                                                            });
+                                                            let all_items_now = shelf_item_outpoints
+                                                                .iter()
+                                                                .all(|op| next.contains(op));
                                                             let all_bnt_now = shelf_bnt_ids
                                                                 .iter()
                                                                 .all(|id| next_bnt.contains(id));
                                                             let all_now = shelf_total_selectable > 0 && all_items_now && all_bnt_now;
                                                             if all_now {
-                                                                for &idx in shelf_item_indices.iter() {
-                                                                    if let Some(it) = snap_items_arc.get(idx) {
-                                                                        next.remove(&it.outpoint);
-                                                                    }
+                                                                for op in shelf_item_outpoints.iter() {
+                                                                    next.remove(op);
                                                                 }
                                                                 for id in &shelf_bnt_ids {
                                                                     next_bnt.remove(id);
                                                                 }
                                                             } else {
-                                                                for &idx in shelf_item_indices.iter() {
-                                                                    if let Some(it) = snap_items_arc.get(idx) {
-                                                                        next.insert(it.outpoint.clone());
-                                                                    }
+                                                                for op in shelf_item_outpoints.iter() {
+                                                                    next.insert(op.clone());
                                                                 }
                                                                 for id in &shelf_bnt_ids {
                                                                     next_bnt.insert(id.clone());
@@ -3111,8 +3128,8 @@ pub fn BurnAssetPanel(
                     DockActionSpec::new(
                         "back",
                         "Back",
-                        ActionTone::Danger,
-                        ActionIcon::Close,
+                        ActionTone::Secondary,
+                        ActionIcon::Back,
                     )
                     .disabled(is_burning),
                 ),
@@ -3172,14 +3189,16 @@ pub fn BurnAssetPanel(
                 "review" => burn_chart.send(AssetBurnUiEvent::Review),
                 "back" => burn_chart.send(AssetBurnUiEvent::Back),
                 "confirm-burn" => {
-                    if matches!(
-                        burn_chart.peek_snapshot().value,
-                        AssetBurnUiState::Burning | AssetBurnUiState::Done
-                    ) || burn_outpoints.is_empty()
+                    // Irreversible burn requires explicit Confirming state and verified Burning transition (`HC-S33-02`).
+                    if burn_chart.peek_snapshot().value != AssetBurnUiState::Confirming
+                        || burn_outpoints.is_empty()
                     {
                         return;
                     }
                     burn_chart.send(AssetBurnUiEvent::Confirm);
+                    if burn_chart.peek_snapshot().value != AssetBurnUiState::Burning {
+                        return;
+                    }
                     let svc = Arc::clone(&svc_burn);
                     let ops = burn_outpoints.clone();
                     let count = ops.len();
@@ -3838,6 +3857,160 @@ mod burn_economics_ts_port_tests {
             ctx.resolve(&key, None, true),
             services.resolve_issuer_display("main", &key, None, true)
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn identity_card_bap_and_presented_key_do_not_false_trigger_shared_name() {
+        use base64::Engine as _;
+        use handcash_bitcoin::beef::Beef;
+        use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
+        use handcash_primitives::keys::{bap_id_for_address, sign_bsm, SecretKeyBytes};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hc-issuer-card-shared-name-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let services = AppServices::open_in(tmp.clone(), false).expect("open test services");
+
+        // Build a valid signed BAP ALIAS package for "Kindred Social" with no on-chain LINK to wallet_key.
+        let bap_sk = SecretKeyBytes::from_hex(&"22".repeat(32)).unwrap();
+        let bap_addr = bap_sk.p2pkh_address(false).unwrap();
+        let bap_id = bap_id_for_address(&bap_addr);
+        let alias_json = r#"{"name":"Kindred Social","description":"A new kind of social network."}"#;
+
+        fn push_data(script: &mut Vec<u8>, data: &[u8]) {
+            if data.len() <= 75 {
+                script.push(data.len() as u8);
+            } else if data.len() <= 255 {
+                script.push(0x4c);
+                script.push(data.len() as u8);
+            } else {
+                script.push(0x4d);
+                script.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            }
+            script.extend_from_slice(data);
+        }
+
+        let bap_prefix = b"1BAPSuaPnfGnSBM3GLV9yhxUdYe4vGbdMT";
+        let aip_prefix = b"15PciHG22SNLQJXMoSUaWVi7WSqc7hCfva";
+        let mut script = vec![0x6a]; // OP_RETURN
+        let parts: [&[u8]; 5] = [bap_prefix, b"ALIAS", bap_id.as_bytes(), alias_json.as_bytes(), b"|"];
+        let mut aip_msg = vec![0x6a];
+        for p in &parts {
+            push_data(&mut script, p);
+            aip_msg.extend_from_slice(p);
+        }
+        let sig = sign_bsm(&bap_sk, &aip_msg).unwrap();
+        push_data(&mut script, aip_prefix);
+        push_data(&mut script, b"BITCOIN_ECDSA");
+        push_data(&mut script, bap_addr.as_bytes());
+        push_data(&mut script, &sig);
+
+        let tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "aa".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![],
+                sequence: u32::MAX,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 0,
+                locking_script: script,
+            }],
+            lock_time: 0,
+        };
+        let mut beef = Beef::default();
+        beef.merge_raw_tx(&tx.to_bytes().unwrap()).unwrap();
+        let beef_b64 = base64::engine::general_purpose::STANDARD.encode(beef.to_bytes().unwrap());
+
+        let wallet_key = "03".to_string() + &"ee".repeat(32);
+        let presented_key = "02".to_string() + &"5c".repeat(32);
+        let wallet_key_2 = "03".to_string() + &"11".repeat(32);
+
+        // Persist the BAP package, one identity profile for presented_key, and identityCards links.
+        services.durable.set(
+            "handcash.issuerIdentities.v1:main",
+            &serde_json::json!({
+                "version": 1,
+                "entries": [{ "bapId": bap_id, "storedAt": 1 }]
+            })
+            .to_string(),
+            false,
+        );
+        services.durable.set(
+            &format!("handcash.issuerIdentities.v1:main:{bap_id}"),
+            &serde_json::json!({ "v": 1, "bapId": bap_id, "beefB64": beef_b64 }).to_string(),
+            false,
+        );
+        services.durable.set(
+            "handcash.identityProfiles.v1:main",
+            &serde_json::json!({
+                "version": 1,
+                "entries": [{ "identityKey": presented_key, "storedAt": 1 }]
+            })
+            .to_string(),
+            false,
+        );
+        services.durable.set(
+            &format!("handcash.identityProfiles.v1:main:{presented_key}"),
+            &serde_json::json!({ "name": "Solo Studio", "description": "" }).to_string(),
+            false,
+        );
+        services.durable.set(
+            "handcash.identityCards.v1:main",
+            &serde_json::json!({
+                "version": 1,
+                "links": {
+                    wallet_key.clone(): { "bapId": bap_id, "issuedAt": "2026-11-07T15:27:53.230Z", "receivedAt": 1 },
+                    wallet_key_2.clone(): { "key": presented_key, "issuedAt": "2026-11-07T15:27:53.230Z", "receivedAt": 1 }
+                }
+            })
+            .to_string(),
+            false,
+        );
+
+        // 1. Single BAP identity via identityCards.v1 must resolve as verified with its BAP ID (not shared-name against itself).
+        let resolved_bap = services.resolve_issuer_display("main", &wallet_key, None, true);
+        assert_eq!(resolved_bap.label, "Kindred Social");
+        assert_eq!(resolved_bap.state, "verified");
+        assert_eq!(resolved_bap.profile_id.as_deref(), Some(bap_id.as_str()));
+
+        // 2. Single presented-key identity via identityCards.v1 must also resolve as verified (not shared-name against itself).
+        let resolved_presented = services.resolve_issuer_display("main", &wallet_key_2, None, true);
+        assert_eq!(resolved_presented.label, "Solo Studio");
+        assert_eq!(resolved_presented.state, "verified");
+        assert_eq!(
+            resolved_presented.profile_id.as_deref(),
+            Some(presented_key.as_str())
+        );
+
+        // 3. Adding a genuinely distinct profile with the same name must still trigger shared-name.
+        let imposter_key = "02".to_string() + &"99".repeat(32);
+        services.durable.set(
+            "handcash.identityProfiles.v1:main",
+            &serde_json::json!({
+                "version": 1,
+                "entries": [
+                    { "identityKey": presented_key, "storedAt": 1 },
+                    { "identityKey": imposter_key, "storedAt": 2 }
+                ]
+            })
+            .to_string(),
+            false,
+        );
+        services.durable.set(
+            &format!("handcash.identityProfiles.v1:main:{imposter_key}"),
+            &serde_json::json!({ "name": "Kindred Social", "description": "" }).to_string(),
+            false,
+        );
+        let duplicate = services.resolve_issuer_display("main", &wallet_key, None, true);
+        assert_eq!(duplicate.label, "Kindred Social");
+        assert_eq!(duplicate.state, "shared-name");
+        assert_eq!(duplicate.profile_id.as_deref(), Some(bap_id.as_str()));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

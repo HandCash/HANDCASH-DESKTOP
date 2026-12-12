@@ -162,3 +162,7 @@ spend authority. Parameters and verification are documented in
 - Official HandCash Desktop product (`HandCash/HANDCASH-DESKTOP`).
 - Based on BSVA open source patterns from `bsv-blockchain/bsv-desktop` (HTTP bridge, ports, manifest).
 - Update feed URL in `package.json` → `build.publish` before shipping auto-updates.
+
+## Acknowledgements
+
+- **[BMX-Casey94](https://github.com/BMX-Casey94)** — Honourable mention and sincere thanks for her comprehensive Rust security audit ([`BMX-Casey94/HC-Rust-Audit`](https://github.com/BMX-Casey94/HC-Rust-Audit)), helping harden the HandCash Desktop Rust codebase. See [`SECURITY.md`](SECURITY.md) for security reporting and contributor acknowledgements.

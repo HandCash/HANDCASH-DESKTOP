@@ -9,6 +9,7 @@ pub enum TxStatus {
     Draft,
     Validating,
     Broadcasting,
+    QueuedForRetry,
     SeenInMempool,
     Mined,
     FailedRejected,
@@ -21,6 +22,7 @@ impl TxStatus {
             Self::Draft => "DRAFT",
             Self::Validating => "VALIDATING",
             Self::Broadcasting => "BROADCASTING",
+            Self::QueuedForRetry => "QUEUED_FOR_RETRY",
             Self::SeenInMempool => "SEEN_IN_MEMPOOL",
             Self::Mined => "MINED",
             Self::FailedRejected => "FAILED_REJECTED",
@@ -43,16 +45,26 @@ pub const fn can_transition_tx(from: TxStatus, to: TxStatus) -> bool {
             )
             | (
                 TxStatus::Broadcasting,
-                TxStatus::SeenInMempool | TxStatus::Mined | TxStatus::FailedRejected
+                TxStatus::QueuedForRetry
+                    | TxStatus::SeenInMempool
+                    | TxStatus::Mined
+                    | TxStatus::FailedRejected,
+            )
+            | (
+                TxStatus::QueuedForRetry,
+                TxStatus::Broadcasting
+                    | TxStatus::SeenInMempool
+                    | TxStatus::Mined
+                    | TxStatus::FailedRejected,
             )
             | (
                 TxStatus::SeenInMempool,
-                TxStatus::Mined | TxStatus::FailedRejected | TxStatus::ReorgOrphaned
+                TxStatus::Mined | TxStatus::FailedRejected | TxStatus::ReorgOrphaned,
             )
             | (TxStatus::Mined, TxStatus::ReorgOrphaned)
             | (
                 TxStatus::ReorgOrphaned,
-                TxStatus::SeenInMempool | TxStatus::FailedRejected
+                TxStatus::QueuedForRetry | TxStatus::SeenInMempool | TxStatus::FailedRejected,
             )
     )
 }
@@ -123,6 +135,7 @@ pub enum TxLifecycleState {
     Draft,
     Validating,
     Broadcasting,
+    QueuedForRetry,
     SeenInMempool,
     Mined,
     ReorgOrphaned,
@@ -136,6 +149,7 @@ impl TxLifecycleState {
             Self::Draft => "draft",
             Self::Validating => "validating",
             Self::Broadcasting => "broadcasting",
+            Self::QueuedForRetry => "queuedForRetry",
             Self::SeenInMempool => "seenInMempool",
             Self::Mined => "mined",
             Self::ReorgOrphaned => "reorgOrphaned",
@@ -180,6 +194,11 @@ pub enum TxLifecycleEvent {
         detail: Option<String>,
     },
     Dispatch,
+    /// Signed-and-committed broadcast hit a retryable outage or non-double-spend
+    /// policy delay and remains durably queued in the outbox (HC-S30-02, HC-S33-01).
+    QueueForRetry {
+        reason: Option<String>,
+    },
     Txid {
         txid: String,
     },
@@ -324,7 +343,50 @@ impl Statechart for TxLifecycleMachine {
                 Self::apply_mempool(&mut ctx);
                 TxLifecycleState::SeenInMempool
             }
+            (TxLifecycleState::Broadcasting, TxLifecycleEvent::QueueForRetry { reason }) => {
+                ctx.status = TxStatus::QueuedForRetry;
+                ctx.diagnostic = None;
+                ctx.error = reason;
+                TxLifecycleState::QueuedForRetry
+            }
             (TxLifecycleState::Broadcasting, TxLifecycleEvent::Reject { code, detail }) => {
+                Self::apply_fail(&mut ctx, code, detail);
+                TxLifecycleState::Failed
+            }
+            (TxLifecycleState::QueuedForRetry, TxLifecycleEvent::Txid { txid }) => {
+                ctx.txid = Some(txid.to_lowercase());
+                TxLifecycleState::QueuedForRetry
+            }
+            (TxLifecycleState::QueuedForRetry, TxLifecycleEvent::Dispatch) => {
+                ctx.status = TxStatus::Broadcasting;
+                TxLifecycleState::Broadcasting
+            }
+            (TxLifecycleState::QueuedForRetry, TxLifecycleEvent::Mempool) => {
+                Self::apply_mempool(&mut ctx);
+                TxLifecycleState::SeenInMempool
+            }
+            (TxLifecycleState::QueuedForRetry, TxLifecycleEvent::Arc { status })
+                if Self::is_arc_seen(status) =>
+            {
+                ctx.arc_status = Some(status);
+                Self::apply_mempool(&mut ctx);
+                TxLifecycleState::SeenInMempool
+            }
+            (TxLifecycleState::QueuedForRetry, TxLifecycleEvent::Arc { status })
+                if Self::is_arc_reject(status) =>
+            {
+                Self::apply_arc_reject(&mut ctx, status);
+                TxLifecycleState::Failed
+            }
+            (TxLifecycleState::QueuedForRetry, TxLifecycleEvent::BumpVerified { height }) => {
+                ctx.status = TxStatus::Mined;
+                ctx.mined_height = Some(height);
+                ctx.arc_status = Some(ArcStatus::Mined);
+                ctx.diagnostic = None;
+                ctx.error = None;
+                TxLifecycleState::Mined
+            }
+            (TxLifecycleState::QueuedForRetry, TxLifecycleEvent::Reject { code, detail }) => {
                 Self::apply_fail(&mut ctx, code, detail);
                 TxLifecycleState::Failed
             }
@@ -373,6 +435,11 @@ impl Statechart for TxLifecycleMachine {
                 Self::apply_mempool(&mut ctx);
                 TxLifecycleState::SeenInMempool
             }
+            (TxLifecycleState::ReorgOrphaned, TxLifecycleEvent::QueueForRetry { reason }) => {
+                ctx.status = TxStatus::QueuedForRetry;
+                ctx.error = reason;
+                TxLifecycleState::QueuedForRetry
+            }
             (TxLifecycleState::ReorgOrphaned, TxLifecycleEvent::Reject { code, detail }) => {
                 Self::apply_fail(&mut ctx, code, detail);
                 TxLifecycleState::Failed
@@ -394,6 +461,7 @@ impl HandCashChart for TxLifecycleMachine {
         "draft",
         "validating",
         "broadcasting",
+        "queuedForRetry",
         "seenInMempool",
         "mined",
         "reorgOrphaned",
@@ -480,5 +548,24 @@ mod tests {
         assert!(!can_transition_tx(TxStatus::Draft, TxStatus::Mined));
         assert!(!can_transition_tx(TxStatus::FailedRejected, TxStatus::Draft));
         assert!(can_transition_tx(TxStatus::Mined, TxStatus::ReorgOrphaned));
+        assert!(can_transition_tx(TxStatus::Broadcasting, TxStatus::QueuedForRetry));
+        assert!(can_transition_tx(TxStatus::QueuedForRetry, TxStatus::SeenInMempool));
+    }
+
+    #[test]
+    fn retryable_broadcast_transitions_to_queued_for_retry_then_recovers() {
+        let mut actor = EffectActor::<TxLifecycleMachine>::default();
+        actor.send(TxLifecycleEvent::Start { id: "t5".into() });
+        actor.send(TxLifecycleEvent::Validated);
+        actor.send(TxLifecycleEvent::Dispatch);
+        actor.send(TxLifecycleEvent::QueueForRetry {
+            reason: Some("SERVICE_UNAVAILABLE: node is syncing".into()),
+        });
+        assert_eq!(*actor.state(), TxLifecycleState::QueuedForRetry);
+        assert_eq!(actor.context().status, TxStatus::QueuedForRetry);
+        assert_eq!(actor.state_attr(), "queuedForRetry");
+        actor.send(TxLifecycleEvent::Mempool);
+        assert_eq!(*actor.state(), TxLifecycleState::SeenInMempool);
+        assert_eq!(actor.context().error, None);
     }
 }

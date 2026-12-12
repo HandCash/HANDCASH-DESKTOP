@@ -306,6 +306,43 @@ pub fn ImportItemBrowser(
         .collect();
     let import_outpoints: Vec<String> = filtered.iter().map(|it| it.outpoint.clone()).collect();
     let import_disabled = import_outpoints.is_empty() || on_import_items.is_none();
+    let dock = crate::ui::chrome::WalletActionDock::try_use();
+    let desired_dock = crate::ui::chrome::DockSpec {
+        aria_label: "Import items",
+        secondary: Some(crate::ui::chrome::DockActionSpec::new(
+            "back",
+            "Back",
+            crate::ui::chrome::ActionTone::Secondary,
+            crate::ui::chrome::ActionIcon::Back,
+        )),
+        primary: crate::ui::chrome::DockActionSpec::new(
+            "import",
+            "Import selected",
+            crate::ui::chrome::ActionTone::Primary,
+            crate::ui::chrome::ActionIcon::Download,
+        )
+        .short_label("Import")
+        .disabled(import_disabled),
+    };
+    let dispatch_import = {
+        let ops = import_outpoints.clone();
+        move |action_id: &'static str| match action_id {
+            "back" => on_back.call(()),
+            "import" => {
+                if !import_disabled {
+                    if let Some(cb) = on_import_items {
+                        cb.call(ops.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    };
+    let on_import_action = crate::ui::chrome::use_wallet_action_dock(
+        dock,
+        Some(desired_dock.clone()),
+        dispatch_import,
+    );
     rsx! {
         div {
             class: "nav-child-panel import-item-browser",
@@ -341,23 +378,10 @@ pub fn ImportItemBrowser(
                     }
                 }
             }
-            div { class: "actions",
-                button::Root {
-                    variant: button::ButtonVariant::Solid,
-                    class: "btn btn-primary",
-                    disabled: import_disabled,
-                    onclick: move |_| {
-                        if let Some(cb) = on_import_items {
-                            cb.call(import_outpoints.clone());
-                        }
-                    },
-                    button::Label { "Import selected" }
-                }
-                button::Root {
-                    variant: button::ButtonVariant::Ghost,
-                    class: "btn btn-ghost",
-                    onclick: move |_| on_back.call(()),
-                    button::Label { "Back" }
+            if dock.is_none() {
+                crate::ui::chrome::WalletActionBarInline {
+                    spec: desired_dock,
+                    on_action: on_import_action,
                 }
             }
         }
@@ -422,11 +446,15 @@ pub struct ImportedSourceView {
 pub fn ImportSourceView(
     source: ImportedSourceView,
     #[props(default)] busy: bool,
+    #[props(default)] reviewing_sweep: bool,
+    #[props(default)] sweep_destination: Option<String>,
     #[props(default)] confirming_remove: bool,
     #[props(default)] removing: bool,
     #[props(default)] error: Option<String>,
     #[props(default)] sweep_txid: Option<String>,
     #[props(default)] on_sweep_coins: Option<EventHandler<()>>,
+    #[props(default)] on_confirm_sweep: Option<EventHandler<()>>,
+    #[props(default)] on_cancel_sweep: Option<EventHandler<()>>,
     #[props(default)] on_rescan: Option<EventHandler<()>>,
     #[props(default)] on_remove: Option<EventHandler<()>>,
     #[props(default)] on_confirm_remove: Option<EventHandler<()>>,
@@ -438,6 +466,8 @@ pub fn ImportSourceView(
         "removing"
     } else if confirming_remove {
         "confirmingRemove"
+    } else if reviewing_sweep {
+        "reviewing"
     } else if busy {
         "scanning"
     } else {
@@ -452,6 +482,108 @@ pub fn ImportSourceView(
     } else {
         "0 sats".to_string()
     };
+    let dock = crate::ui::chrome::WalletActionDock::try_use();
+    let desired_dock = if confirming_remove || removing {
+        Some(crate::ui::chrome::DockSpec {
+            aria_label: "Confirm remove import source",
+            secondary: Some(
+                crate::ui::chrome::DockActionSpec::new(
+                    "keep",
+                    "Keep",
+                    crate::ui::chrome::ActionTone::Secondary,
+                    crate::ui::chrome::ActionIcon::Back,
+                )
+                .disabled(removing),
+            ),
+            primary: crate::ui::chrome::DockActionSpec::new(
+                "confirm-remove",
+                if removing { "Removing…" } else { "Remove" },
+                crate::ui::chrome::ActionTone::Danger,
+                crate::ui::chrome::ActionIcon::Close,
+            )
+            .disabled(removing),
+        })
+    } else if reviewing_sweep {
+        Some(crate::ui::chrome::DockSpec {
+            aria_label: "Confirm irreversible coin sweep",
+            secondary: Some(
+                crate::ui::chrome::DockActionSpec::new(
+                    "cancel-sweep",
+                    "Cancel",
+                    crate::ui::chrome::ActionTone::Secondary,
+                    crate::ui::chrome::ActionIcon::Back,
+                )
+                .disabled(busy),
+            ),
+            primary: crate::ui::chrome::DockActionSpec::new(
+                "confirm-sweep",
+                if busy { "Sweeping…" } else { "Confirm import" },
+                crate::ui::chrome::ActionTone::Primary,
+                crate::ui::chrome::ActionIcon::Check,
+            )
+            .disabled(busy),
+        })
+    } else if source.cash_sats > 0 {
+        Some(crate::ui::chrome::DockSpec {
+            aria_label: "Import source actions",
+            secondary: Some(crate::ui::chrome::DockActionSpec::new(
+                "back",
+                "Back",
+                crate::ui::chrome::ActionTone::Secondary,
+                crate::ui::chrome::ActionIcon::Back,
+            )),
+            primary: crate::ui::chrome::DockActionSpec::new(
+                "sweep-coins",
+                if busy { "Sweeping…" } else { "Import coins" },
+                crate::ui::chrome::ActionTone::Primary,
+                crate::ui::chrome::ActionIcon::Download,
+            )
+            .short_label(if busy { "Sweeping…" } else { "Import" })
+            .disabled(busy),
+        })
+    } else {
+        None
+    };
+    let dispatch_source = move |action_id: &'static str| match action_id {
+        "keep" => {
+            if !removing {
+                if let Some(cb) = on_cancel_remove {
+                    cb.call(());
+                }
+            }
+        }
+        "confirm-remove" => {
+            if !removing {
+                if let Some(cb) = on_confirm_remove {
+                    cb.call(());
+                }
+            }
+        }
+        "confirm-sweep" => {
+            if reviewing_sweep && !busy {
+                if let Some(cb) = on_confirm_sweep {
+                    cb.call(());
+                }
+            }
+        }
+        "cancel-sweep" => {
+            if !busy {
+                if let Some(cb) = on_cancel_sweep {
+                    cb.call(());
+                }
+            }
+        }
+        "sweep-coins" => {
+            if !busy {
+                if let Some(cb) = on_sweep_coins {
+                    cb.call(());
+                }
+            }
+        }
+        "back" => on_back.call(()),
+        _ => {}
+    };
+    let on_source_action = crate::ui::chrome::use_wallet_action_dock(dock, desired_dock.clone(), dispatch_source);
     rsx! {
         div {
             class: "nav-child-panel import-source-view",
@@ -474,26 +606,38 @@ pub fn ImportSourceView(
                     span { class: "wallet-detail-value", "{source.item_count}" }
                 }
             }
+            if reviewing_sweep {
+                div { class: "status-banner", "data-tone": "warn", "data-aeon-part": "sweep-confirm",
+                    strong { "Confirm sweeping {coins_display}?" }
+                    p { class: "settings-row-desc",
+                        if let Some(ref dest) = sweep_destination {
+                            "This broadcasts an irreversible on-chain sweep to {dest}."
+                        } else {
+                            "This broadcasts an irreversible on-chain sweep into your active wallet."
+                        }
+                    }
+                    if dock.is_none() {
+                        if let Some(spec) = desired_dock.clone() {
+                            crate::ui::chrome::WalletActionBarInline {
+                                spec,
+                                on_action: on_source_action,
+                            }
+                        }
+                    }
+                }
+            }
             if confirming_remove || removing {
                 div { class: "status-banner", "data-tone": "danger", "data-aeon-part": "remove-confirm",
                     strong { "Remove {source.label}?" }
                     p { class: "settings-row-desc",
                         "The keys are deleted from this device. Anything not imported stays on chain, reachable only with your own copy of these keys."
                     }
-                    div { class: "actions",
-                        button::Root {
-                            variant: button::ButtonVariant::Solid,
-                            class: "btn btn-danger",
-                            disabled: removing,
-                            onclick: move |_| { if let Some(cb) = on_confirm_remove { cb.call(()); } },
-                            button::Label { if removing { "Removing…" } else { "Remove" } }
-                        }
-                        button::Root {
-                            variant: button::ButtonVariant::Ghost,
-                            class: "btn btn-ghost",
-                            disabled: removing,
-                            onclick: move |_| { if let Some(cb) = on_cancel_remove { cb.call(()); } },
-                            button::Label { "Keep" }
+                    if dock.is_none() {
+                        if let Some(spec) = desired_dock.clone() {
+                            crate::ui::chrome::WalletActionBarInline {
+                                spec,
+                                on_action: on_source_action,
+                            }
                         }
                     }
                 }
@@ -515,9 +659,9 @@ pub fn ImportSourceView(
                     }
                 }
             }
-            if !confirming_remove && !removing {
+            if !confirming_remove && !removing && !reviewing_sweep {
                 div { class: "actions", "data-aeon-part": "actions",
-                    if source.cash_sats > 0 {
+                    if source.cash_sats > 0 && dock.is_none() {
                         button::Root {
                             variant: button::ButtonVariant::Solid,
                             class: "btn btn-primary",
@@ -778,6 +922,7 @@ pub fn ImportPanel() -> Element {
             };
         }
         let busy = matches!(sub, LegacyImportSourceState::Scanning | LegacyImportSourceState::Sweeping);
+        let reviewing_sweep = sub == LegacyImportSourceState::Reviewing;
         let confirming_remove = sub == LegacyImportSourceState::ConfirmingRemove;
         let removing = sub == LegacyImportSourceState::Removing;
         let sid_rescan = source_id.clone();
@@ -787,6 +932,8 @@ pub fn ImportPanel() -> Element {
             ImportSourceView {
                 source: src,
                 busy,
+                reviewing_sweep,
+                sweep_destination: active_dest_addr.clone(),
                 confirming_remove,
                 removing,
                 error: import_ctx.error.clone(),
@@ -821,9 +968,19 @@ pub fn ImportPanel() -> Element {
                         }
                     });
                 }},
-                on_sweep_coins: {
+                on_sweep_coins: move |_| {
+                    // Enter Reviewing confirmation step; never auto-confirm irreversible sweep (`HC-S35-03`).
+                    import_chart.send(LegacyImportEvent::Review);
+                },
+                on_cancel_sweep: move |_| import_chart.send(LegacyImportEvent::Back),
+                on_confirm_sweep: {
                     let svc_sweep = services.clone();
                     move |_| {
+                    if import_chart.peek_snapshot().value
+                        != LegacyImportState::Source(LegacyImportSourceState::Reviewing)
+                    {
+                        return;
+                    }
                     let (Some(svc), Some(dest)) = (svc_sweep.clone(), active_dest_addr.clone()) else {
                         import_chart.send(LegacyImportEvent::Fail {
                             error: "Unlock your wallet before sweeping legacy coins.".into(),
@@ -840,8 +997,12 @@ pub fn ImportPanel() -> Element {
                     };
                     let scope = crate::legacy_import::AccountScope::from_summary(&summary);
                     let sid = sid_sweep.clone();
-                    import_chart.send(LegacyImportEvent::Review);
                     import_chart.send(LegacyImportEvent::Confirm);
+                    if import_chart.peek_snapshot().value
+                        != LegacyImportState::Source(LegacyImportSourceState::Sweeping)
+                    {
+                        return;
+                    }
                     spawn(async move {
                         let res = tokio::task::spawn_blocking(move || {
                             crate::legacy_import::sweep_source_coins(&svc, &scope, &sid, &dest)
@@ -869,11 +1030,21 @@ pub fn ImportPanel() -> Element {
                 on_confirm_remove: {
                     let svc_rm = services.clone();
                     move |_| {
+                        if import_chart.peek_snapshot().value
+                            != LegacyImportState::Source(LegacyImportSourceState::ConfirmingRemove)
+                        {
+                            return;
+                        }
                         let Some(svc) = svc_rm.clone() else { return; };
                         let Some(summary) = svc.current_session_summary() else { return; };
                         let scope = crate::legacy_import::AccountScope::from_summary(&summary);
                         let sid = sid_remove.clone();
                         import_chart.send(LegacyImportEvent::Confirm);
+                        if import_chart.peek_snapshot().value
+                            != LegacyImportState::Source(LegacyImportSourceState::Removing)
+                        {
+                            return;
+                        }
                         match crate::legacy_import::remove_source_for_account(&svc, &scope, &sid) {
                             Ok(_) => {
                                 let next = *sources_rev.read() + 1;

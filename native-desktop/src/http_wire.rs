@@ -4,8 +4,12 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 
-const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_HEADER_COUNT: usize = 128;
+pub const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
+pub const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+pub const MAX_HEADER_COUNT: usize = 128;
+pub const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
+pub const MAX_CHUNK_TRAILERS: usize = 32;
 
 #[derive(Debug)]
 pub struct HttpRequest {
@@ -24,6 +28,70 @@ pub enum ParseError {
     BodyTooLarge,
 }
 
+/// Read a single `\n`-terminated line from `reader` without ever buffering more
+/// than `max_bytes` bytes (prevents unbounded allocation / OOM DoS on streams
+/// without newlines).
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    too_long_msg: &str,
+    eof_on_io_reset: bool,
+) -> Result<Option<String>, ParseError> {
+    if max_bytes == 0 {
+        return Err(ParseError::BadRequest(too_long_msg.into()));
+    }
+    let mut buf = Vec::with_capacity(max_bytes.min(256));
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e)
+                if eof_on_io_reset
+                    && buf.is_empty()
+                    && matches!(
+                        e.kind(),
+                        ErrorKind::TimedOut
+                            | ErrorKind::WouldBlock
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                            | ErrorKind::UnexpectedEof
+                    ) =>
+            {
+                return Err(ParseError::Eof);
+            }
+            Err(e) => return Err(ParseError::BadRequest(e.to_string())),
+        };
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(ParseError::BadRequest(too_long_msg.into()));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        } else {
+            let take = avail.len();
+            if buf.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(ParseError::BadRequest(too_long_msg.into()));
+            }
+            buf.extend_from_slice(avail);
+            reader.consume(take);
+        }
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| ParseError::BadRequest("invalid UTF-8 in HTTP line".into()))
+}
+
 /// Read a single HTTP/1.1 request from `stream`, enforcing `max_body_bytes`.
 pub fn read_http_request<R: Read>(
     stream: R,
@@ -39,28 +107,12 @@ pub fn read_http_request_from_reader<R: BufRead>(
     reader: &mut R,
     max_body_bytes: usize,
 ) -> Result<HttpRequest, ParseError> {
-    let mut req_line = String::new();
-    let n = match reader.read_line(&mut req_line) {
-        Ok(n) => n,
-        Err(e)
-            if matches!(
-                e.kind(),
-                ErrorKind::TimedOut
-                    | ErrorKind::WouldBlock
-                    | ErrorKind::ConnectionReset
-                    | ErrorKind::ConnectionAborted
-                    | ErrorKind::BrokenPipe
-                    | ErrorKind::UnexpectedEof
-            ) =>
-        {
-            return Err(ParseError::Eof);
-        }
-        Err(e) => return Err(ParseError::BadRequest(e.to_string())),
-    };
-    if n == 0 {
+    let Some(req_line_raw) =
+        read_line_bounded(reader, MAX_REQUEST_LINE_BYTES, "request line too large", true)?
+    else {
         return Err(ParseError::Eof);
-    }
-    let req_line = req_line.trim_end_matches(['\r', '\n']);
+    };
+    let req_line = req_line_raw.trim_end_matches(['\r', '\n']);
     let mut parts = req_line.split_whitespace();
     let method = parts
         .next()
@@ -79,22 +131,28 @@ pub fn read_http_request_from_reader<R: BufRead>(
     };
 
     let mut headers = HashMap::new();
-    let mut header_bytes = req_line.len();
+    let mut header_bytes = req_line_raw.len();
     loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| ParseError::BadRequest(e.to_string()))?;
-        if read == 0 {
-            break;
+        let remaining = MAX_HEADER_BYTES.saturating_sub(header_bytes);
+        if remaining == 0 {
+            return Err(ParseError::BadRequest("headers too large".into()));
         }
-        header_bytes += read;
-        if header_bytes > MAX_HEADER_BYTES || headers.len() >= MAX_HEADER_COUNT {
+        let line_limit = MAX_HEADER_LINE_BYTES.min(remaining);
+        let Some(line) =
+            read_line_bounded(reader, line_limit, "header line too large", false)?
+        else {
+            break;
+        };
+        header_bytes += line.len();
+        if header_bytes > MAX_HEADER_BYTES {
             return Err(ParseError::BadRequest("headers too large".into()));
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
+        }
+        if headers.len() >= MAX_HEADER_COUNT {
+            return Err(ParseError::BadRequest("too many headers".into()));
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
@@ -155,13 +213,11 @@ fn read_chunked_body<R: BufRead>(
 ) -> Result<Vec<u8>, ParseError> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        let n = reader
-            .read_line(&mut size_line)
-            .map_err(|e| ParseError::BadRequest(e.to_string()))?;
-        if n == 0 {
+        let Some(size_line) =
+            read_line_bounded(reader, MAX_CHUNK_LINE_BYTES, "chunk size line too large", false)?
+        else {
             return Err(ParseError::BadRequest("unexpected EOF in chunked body".into()));
-        }
+        };
         let hex_part = size_line
             .trim()
             .split(';')
@@ -171,9 +227,24 @@ fn read_chunked_body<R: BufRead>(
         let chunk_len = usize::from_str_radix(hex_part, 16)
             .map_err(|_| ParseError::BadRequest("invalid chunk size".into()))?;
         if chunk_len == 0 {
-            // Consume trailing headers/CRLF.
-            let mut trailer = String::new();
-            let _ = reader.read_line(&mut trailer);
+            // Consume bounded trailing headers/CRLF.
+            for trailer_idx in 0..=MAX_CHUNK_TRAILERS {
+                let Some(trailer) = read_line_bounded(
+                    reader,
+                    MAX_CHUNK_LINE_BYTES,
+                    "chunk trailer line too large",
+                    false,
+                )?
+                else {
+                    break;
+                };
+                if trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+                if trailer_idx == MAX_CHUNK_TRAILERS {
+                    return Err(ParseError::BadRequest("too many chunk trailers".into()));
+                }
+            }
             break;
         }
         if out.len().saturating_add(chunk_len) > max_body_bytes {
@@ -186,7 +257,12 @@ fn read_chunked_body<R: BufRead>(
             .map_err(|e| ParseError::BadRequest(format!("incomplete chunk: {e}")))?;
         // Consume CRLF after chunk data.
         let mut crlf = [0u8; 2];
-        let _ = reader.read_exact(&mut crlf);
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|_| ParseError::BadRequest("missing chunk terminator".into()))?;
+        if crlf != *b"\r\n" {
+            return Err(ParseError::BadRequest("invalid chunk terminator".into()));
+        }
     }
     Ok(out)
 }
@@ -250,8 +326,10 @@ fn reason_phrase(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         412 => "Precondition Failed",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "OK",
     }
 }
@@ -280,5 +358,53 @@ mod tests {
             read_http_request(Cursor::new(&big[..]), 100),
             Err(ParseError::BodyTooLarge)
         ));
+    }
+
+    #[test]
+    fn rejects_unbounded_request_line_before_oom() {
+        // Infinite stream without newline must fail immediately once MAX_REQUEST_LINE_BYTES is exceeded.
+        let err = read_http_request(std::io::repeat(b'A'), 1024).unwrap_err();
+        assert!(matches!(err, ParseError::BadRequest(ref m) if m.contains("request line too large")), "{err:?}");
+    }
+
+    #[test]
+    fn rejects_unbounded_header_line_and_header_count_before_oom() {
+        // Valid request line followed by an infinite newline-free header line.
+        let stream = Cursor::new(&b"GET /health HTTP/1.1\r\nX-Evil: "[..]).chain(std::io::repeat(b'B'));
+        let err = read_http_request(stream, 1024).unwrap_err();
+        assert!(matches!(err, ParseError::BadRequest(ref m) if m.contains("header line too large")), "{err:?}");
+
+        // Total headers exceeding MAX_HEADER_BYTES across multiple bounded lines.
+        let mut raw = b"GET /health HTTP/1.1\r\n".to_vec();
+        for i in 0..10 {
+            raw.extend_from_slice(format!("X-Pad-{i}: {}\r\n", "v".repeat(8 * 1024)).as_bytes());
+        }
+        raw.extend_from_slice(b"\r\n");
+        let err_total = read_http_request(Cursor::new(raw), 1024).unwrap_err();
+        assert!(matches!(err_total, ParseError::BadRequest(_)), "{err_total:?}");
+
+        // Too many headers.
+        let mut many = b"GET /health HTTP/1.1\r\n".to_vec();
+        for i in 0..=MAX_HEADER_COUNT {
+            many.extend_from_slice(format!("X-H-{i}: 1\r\n").as_bytes());
+        }
+        many.extend_from_slice(b"\r\n");
+        let err_many = read_http_request(Cursor::new(many), 1024).unwrap_err();
+        assert!(matches!(err_many, ParseError::BadRequest(ref m) if m.contains("too many headers")), "{err_many:?}");
+    }
+
+    #[test]
+    fn rejects_unbounded_chunk_lines_before_oom() {
+        // Infinite newline-free chunk size line.
+        let stream = Cursor::new(&b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"[..])
+            .chain(std::io::repeat(b'F'));
+        let err = read_http_request(stream, 1024).unwrap_err();
+        assert!(matches!(err, ParseError::BadRequest(ref m) if m.contains("chunk size line too large")), "{err:?}");
+
+        // Infinite newline-free chunk trailer line.
+        let stream2 = Cursor::new(&b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: "[..])
+            .chain(std::io::repeat(b'T'));
+        let err2 = read_http_request(stream2, 1024).unwrap_err();
+        assert!(matches!(err2, ParseError::BadRequest(ref m) if m.contains("chunk trailer line too large")), "{err2:?}");
     }
 }

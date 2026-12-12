@@ -9,8 +9,11 @@
 //!     -> `SignedTx` (committed atomically in SQLite; NO `.abort()` method exists)
 
 use crate::layers::HoldingFreshness;
-use handcash_bitcoin::beef::Beef;
+use handcash_bitcoin::beef::{verify_beef_spv, Beef, VerifiedBeef};
 use handcash_bitcoin::bump::Bump;
+use handcash_bitcoin::header::{
+    checkpoints_for_network, verify_checkpoint_consistency, BlockHeader, HeaderChainView, Network,
+};
 use handcash_net::{ChainFetcher, TxSourceKind};
 use handcash_storage::{AccountStore, CommitSignedTx, NewOutputSpec, StorageError, UtxoRecord};
 use serde::{Deserialize, Serialize};
@@ -294,7 +297,7 @@ fn is_standard_p2pkh_script(script: &[u8]) -> bool {
 }
 
 /// True when a network rejection verdict represents a confirmed double-spend rather than
-/// a policy/node rejection or transient error.
+/// a policy/node rejection or transient error (HC-S12-01: explicit codes/proofs only).
 pub fn is_confirmed_double_spend_rejection(
     reason: &str,
     conflict_txid: Option<&str>,
@@ -306,11 +309,7 @@ pub fn is_confirmed_double_spend_rejection(
     if has_conflict_tx || !conflict_outpoints.is_empty() {
         return true;
     }
-    let low = reason.to_ascii_lowercase();
-    low.contains("double")
-        || low.contains("already spent")
-        || low.contains("utxo_spent")
-        || low.contains("conflict")
+    handcash_net::is_explicit_double_spend_reason(reason)
 }
 
 fn status_is_rejected_ancestor(status: &str, reason: Option<&str>) -> bool {
@@ -324,13 +323,83 @@ fn status_is_rejected_ancestor(status: &str, reason: Option<&str>) -> bool {
     false
 }
 
-/// Validate every unproven transaction reachable from `root_txids` inside `beef`:
-/// 1. No tx or direct parent in the unproven closure may be `invalidated`/`proven_rejected`/`rejected`/`abandoned` in `store`.
-/// 2. Every unproven tx must have non-empty inputs/outputs and no duplicate inputs.
-/// 3. Every input whose parent output is present in `beef` must be in-bounds, and standard
-///    25-byte P2PKH inputs must pass local `verify_p2pkh_input` signature/pubkey verification.
-/// 4. When all parent outputs of an unproven tx are present in `beef`, `sum(inputs) >= sum(outputs)`.
-pub fn validate_beef_unproven_txs(
+/// Anchored header view combining hardcoded network checkpoints, optional freshly fetched
+/// cross-source verified headers, and local SQLite `block_headers` (verifying `BSV_POW_LIMIT`,
+/// timestamp bounds, checkpoint consistency, and stored `previous_hash` linkage on read).
+pub struct StoreHeaderChain<'a> {
+    store: &'a AccountStore,
+    network: Network,
+    overlay: HashMap<u64, BlockHeader>,
+}
+
+impl<'a> StoreHeaderChain<'a> {
+    pub fn new(store: &'a AccountStore, network: Network) -> Self {
+        Self {
+            store,
+            network,
+            overlay: HashMap::new(),
+        }
+    }
+
+    pub fn with_overlay(
+        store: &'a AccountStore,
+        network: Network,
+        overlay: HashMap<u64, BlockHeader>,
+    ) -> Self {
+        Self {
+            store,
+            network,
+            overlay,
+        }
+    }
+
+    fn check_header(&self, header: BlockHeader) -> Option<BlockHeader> {
+        if !header.self_proving() {
+            return None;
+        }
+        if verify_checkpoint_consistency(&header, self.network).is_err() {
+            return None;
+        }
+        // If the parent height is stored locally, enforce previous_hash linkage.
+        if header.height > 0 {
+            if let Ok(Some(parent)) = self.store.get_header(header.height - 1) {
+                if !parent.hash.eq_ignore_ascii_case(&header.previous_hash) {
+                    return None;
+                }
+            }
+        }
+        Some(header)
+    }
+}
+
+impl HeaderChainView for StoreHeaderChain<'_> {
+    fn verified_header(&self, height: u64) -> Option<BlockHeader> {
+        for cp in checkpoints_for_network(self.network) {
+            if cp.height == height {
+                return Some(cp);
+            }
+        }
+        if let Some(h) = self.overlay.get(&height) {
+            if let Some(verified) = self.check_header(h.clone()) {
+                return Some(verified);
+            }
+        }
+        let row = self.store.get_header(height).ok()??;
+        let header = BlockHeader {
+            height: row.height,
+            hash: row.hash,
+            version: row.version,
+            previous_hash: row.previous_hash,
+            merkle_root: row.merkle_root,
+            time: row.time,
+            bits: row.bits,
+            nonce: row.nonce,
+        };
+        self.check_header(header)
+    }
+}
+
+fn check_rejected_ancestors_in_store(
     store: &AccountStore,
     beef: &Beef,
     root_txids: &[String],
@@ -342,32 +411,20 @@ pub fn validate_beef_unproven_txs(
         .filter(|r| !r.is_empty())
         .collect();
     let mut status_check_ids: BTreeSet<String> = BTreeSet::new();
-    let mut unproven_txids: Vec<String> = Vec::new();
 
     while let Some(cur) = queue.pop_front() {
         if !visited.insert(cur.clone()) {
             continue;
         }
         status_check_ids.insert(cur.clone());
-        if beef.has_matching_bump(&cur) {
-            continue;
-        }
-        let Some(entry) = beef.txs.get(&cur) else {
-            continue;
-        };
-        if entry.is_txid_only {
-            continue;
-        }
-        let Some(tx) = entry.tx.as_ref() else {
-            continue;
-        };
-        unproven_txids.push(cur.clone());
-        for inp in &tx.inputs {
-            let prev = inp.prev_txid.trim().to_ascii_lowercase();
-            if !prev.is_empty() {
-                status_check_ids.insert(prev.clone());
-                if !visited.contains(&prev) {
-                    queue.push_back(prev);
+        if let Some(tx) = beef.find_tx(&cur) {
+            for inp in &tx.inputs {
+                let prev = inp.prev_txid.trim().to_ascii_lowercase();
+                if !prev.is_empty() {
+                    status_check_ids.insert(prev.clone());
+                    if !visited.contains(&prev) {
+                        queue.push_back(prev);
+                    }
                 }
             }
         }
@@ -392,11 +449,146 @@ pub fn validate_beef_unproven_txs(
             }
         }
     }
+    Ok(())
+}
+
+/// Unified engine-level SPV verification gate routing through [`handcash_bitcoin::verify_beef_spv`]
+/// plus SQLite rejected-ancestor checks.
+///
+/// Enforces AtomicBEEF subject binding (never `HashMap` iteration order), complete ancestry
+/// (zero missing bodies or `txid_only` stubs), full BUMP Merkle-root recomputation against
+/// verified best-chain headers, BRC-67 finality, value conservation, and strict BIP-143
+/// `SIGHASH_FORKID` P2PKH verification.
+pub fn verify_beef_spv_in_store(
+    store: &AccountStore,
+    beef: &Beef,
+    subject_txid: Option<&str>,
+    network: Network,
+    extra_headers: HashMap<u64, BlockHeader>,
+) -> Result<VerifiedBeef, BeefValidationError> {
+    let header_chain = StoreHeaderChain::with_overlay(store, network, extra_headers);
+    let verified = verify_beef_spv(beef, subject_txid, &header_chain).map_err(|e| {
+        BeefValidationError::InvalidTransaction {
+            txid: subject_txid
+                .map(|s| s.trim().to_ascii_lowercase())
+                .or_else(|| beef.atomic_txid.clone())
+                .unwrap_or_default(),
+            reason: e.to_string(),
+        }
+    })?;
+    check_rejected_ancestors_in_store(store, beef, std::slice::from_ref(&verified.subject_txid))?;
+    Ok(verified)
+}
+
+/// Validate unproven transactions reachable from `root_txids` inside `beef` for local pre-sign
+/// / quarantine checks:
+/// 1. No tx or direct parent in the closure may be `invalidated`/`proven_rejected`/`rejected`/`abandoned` in `store`.
+/// 2. No root or reachable entry may be a missing body or `txid_only` stub (`HC-S12-04`).
+/// 3. Any entry claiming a `bump_index` must have a structurally valid BUMP, and whenever a
+///    verified header exists in `store`/checkpoints at `bump.block_height`, must pass full
+///    `bump.verify_against_header` Merkle-root verification.
+/// 4. Every unproven tx must be BRC-67 final, have non-empty inputs/outputs, no duplicate inputs,
+///    strict BIP-143 `SIGHASH_FORKID` P2PKH verification, and `sum(inputs) >= sum(outputs)`.
+///
+/// Note: For untrusted inbound BEEF/AtomicBEEF, always use [`verify_beef_spv_in_store`], which
+/// additionally mandates verified best-chain headers for every BUMP and complete parent bodies.
+pub fn validate_beef_unproven_txs(
+    store: &AccountStore,
+    beef: &Beef,
+    root_txids: &[String],
+) -> Result<(), BeefValidationError> {
+    if root_txids.is_empty() {
+        return Err(BeefValidationError::InvalidTransaction {
+            txid: String::new(),
+            reason: "no root txids provided".into(),
+        });
+    }
+    check_rejected_ancestors_in_store(store, beef, root_txids)?;
+
+    let header_chain = StoreHeaderChain::new(store, Network::Mainnet);
+    let testnet_chain = StoreHeaderChain::new(store, Network::Testnet);
+
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<String> = root_txids
+        .iter()
+        .map(|r| r.trim().to_ascii_lowercase())
+        .filter(|r| !r.is_empty())
+        .collect();
+    let mut unproven_txids: Vec<String> = Vec::new();
+
+    while let Some(cur) = queue.pop_front() {
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        let entry = beef.txs.get(&cur).ok_or_else(|| {
+            BeefValidationError::InvalidTransaction {
+                txid: cur.clone(),
+                reason: "missing transaction body in BEEF".into(),
+            }
+        })?;
+        if entry.is_txid_only || entry.tx.is_none() {
+            return Err(BeefValidationError::InvalidTransaction {
+                txid: cur,
+                reason: "txid-only stub without transaction body is not allowed".into(),
+            });
+        }
+        let tx = entry.tx.as_ref().unwrap();
+        if let Ok(actual_id) = tx.txid_hex() {
+            if !actual_id.eq_ignore_ascii_case(&cur) {
+                return Err(BeefValidationError::InvalidTransaction {
+                    txid: cur,
+                    reason: format!("transaction body hash {actual_id} mismatches BEEF key"),
+                });
+            }
+        }
+        if let Some(bump_idx) = entry.bump_index {
+            let bump = beef.bumps.get(bump_idx).ok_or_else(|| {
+                BeefValidationError::InvalidTransaction {
+                    txid: cur.clone(),
+                    reason: format!("bump_index {bump_idx} out of range"),
+                }
+            })?;
+            bump.compute_merkle_root(&cur).map_err(|e| {
+                BeefValidationError::InvalidTransaction {
+                    txid: cur.clone(),
+                    reason: format!("invalid BUMP: {e}"),
+                }
+            })?;
+            if let Some(hdr) = header_chain
+                .verified_header(bump.block_height)
+                .or_else(|| testnet_chain.verified_header(bump.block_height))
+            {
+                bump.verify_against_header(&cur, &hdr).map_err(|e| {
+                    BeefValidationError::InvalidTransaction {
+                        txid: cur.clone(),
+                        reason: format!("BUMP failed header verification: {e}"),
+                    }
+                })?;
+            }
+            continue;
+        }
+        unproven_txids.push(cur.clone());
+        for inp in &tx.inputs {
+            let prev = inp.prev_txid.trim().to_ascii_lowercase();
+            if beef.txs.contains_key(&prev) && !visited.contains(&prev) {
+                queue.push_back(prev);
+            }
+        }
+    }
 
     for tid in unproven_txids {
-        let Some(tx) = beef.find_tx(&tid) else {
-            continue;
-        };
+        let tx = beef.find_tx(&tid).ok_or_else(|| {
+            BeefValidationError::InvalidTransaction {
+                txid: tid.clone(),
+                reason: "missing transaction body".into(),
+            }
+        })?;
+        if !tx.is_final() {
+            return Err(BeefValidationError::InvalidTransaction {
+                txid: tid,
+                reason: "unconfirmed transaction is not final (BRC-67)".into(),
+            });
+        }
         if tx.inputs.is_empty() {
             return Err(BeefValidationError::InvalidTransaction {
                 txid: tid,
@@ -420,14 +612,26 @@ pub fn validate_beef_unproven_txs(
                     reason: format!("duplicate input {}:{} at vin {vin}", prev_id, inp.prev_vout),
                 });
             }
-            if let Some(parent) = beef.find_tx(&prev_id) {
+            if let Some(parent_entry) = beef.txs.get(&prev_id) {
+                if parent_entry.is_txid_only || parent_entry.tx.is_none() {
+                    return Err(BeefValidationError::InvalidTransaction {
+                        txid: tid,
+                        reason: format!("input {vin} references txid-only parent {prev_id}"),
+                    });
+                }
+                let parent = parent_entry.tx.as_ref().unwrap();
                 let Some(prev_out) = parent.outputs.get(inp.prev_vout as usize) else {
                     return Err(BeefValidationError::InvalidTransaction {
                         txid: tid,
                         reason: format!("input {vin} references out-of-range vout {} on {}", inp.prev_vout, prev_id),
                     });
                 };
-                total_in = total_in.saturating_add(prev_out.satoshis);
+                total_in = total_in.checked_add(prev_out.satoshis).ok_or_else(|| {
+                    BeefValidationError::InvalidTransaction {
+                        txid: tid.clone(),
+                        reason: "input satoshis overflow".into(),
+                    }
+                })?;
                 if is_standard_p2pkh_script(&prev_out.locking_script) {
                     match handcash_bitcoin::signer::verify_p2pkh_input(
                         tx,
@@ -476,7 +680,12 @@ pub fn validate_beef_unproven_txs(
     Ok(())
 }
 
-/// Validate an incoming raw transaction against structural rules and local SQLite parent statuses.
+/// Validate an incoming raw transaction against local SQLite storage (`HC-S12-03`).
+///
+/// Fail-closed: requires EVERY direct parent transaction to be present locally (never skips
+/// missing parent bodies), verifies P2PKH signatures with strict `SIGHASH_FORKID`, value
+/// conservation, and rejected ancestors, AND requires either verified SPV ancestry in `store`
+/// or prior accepted/seen/mined broadcast status in `store`.
 pub fn validate_raw_tx_against_store(
     store: &AccountStore,
     raw_bytes: &[u8],
@@ -491,11 +700,59 @@ pub fn validate_raw_tx_against_store(
         txid: String::new(),
         reason: format!("txid calculation failed: {e}"),
     })?;
+    if tx.inputs.is_empty() || tx.outputs.is_empty() {
+        return Err(BeefValidationError::InvalidTransaction {
+            txid: tid,
+            reason: "raw transaction must have non-empty inputs and outputs".into(),
+        });
+    }
     let mut beef = Beef::default();
     let _ = beef.merge_raw_tx(raw_bytes);
-    // Attach any locally cached parent raw_tx/BEEF blobs so direct P2PKH inputs can be verified too.
+    // Attach locally cached parent raw_tx/BEEF/BUMP blobs so direct inputs and SPV can be verified.
     upgrade_beef_from_local_store(store, &mut beef, std::slice::from_ref(&tid));
-    validate_beef_unproven_txs(store, &beef, std::slice::from_ref(&tid))?;
+    check_rejected_ancestors_in_store(store, &beef, std::slice::from_ref(&tid))?;
+
+    // Require EVERY direct parent body to be present unless the tx itself has a verified BUMP.
+    let has_verified_spv = verify_beef_spv_in_store(
+        store,
+        &beef,
+        Some(&tid),
+        Network::Mainnet,
+        HashMap::new(),
+    )
+    .or_else(|_| {
+        verify_beef_spv_in_store(store, &beef, Some(&tid), Network::Testnet, HashMap::new())
+    })
+    .is_ok();
+
+    if !has_verified_spv {
+        // Must at minimum have all direct parent bodies locally to verify inputs & value conservation.
+        for (vin, inp) in tx.inputs.iter().enumerate() {
+            let prev_id = inp.prev_txid.trim().to_ascii_lowercase();
+            if beef.find_tx(&prev_id).is_none() {
+                return Err(BeefValidationError::InvalidTransaction {
+                    txid: tid,
+                    reason: format!(
+                        "raw transaction input {vin} missing parent body {prev_id} (cannot verify without parents)"
+                    ),
+                });
+            }
+        }
+        validate_beef_unproven_txs(store, &beef, std::slice::from_ref(&tid))?;
+        // Without full SPV proof, raw tx MUST already have confirmed broadcast/network acceptance.
+        let status_ok = store
+            .list_tx_statuses_and_reasons(std::slice::from_ref(&tid))
+            .ok()
+            .and_then(|m| m.get(&tid).map(|(s, _)| s.to_ascii_lowercase()))
+            .is_some_and(|s| matches!(s.as_str(), "accepted" | "seen" | "mined"));
+        if !status_ok {
+            return Err(BeefValidationError::InvalidTransaction {
+                txid: tid,
+                reason: "raw transaction lacks verified SPV proof and has not been accepted by broadcast".into(),
+            });
+        }
+    }
+
     Ok(tid)
 }
 
@@ -888,7 +1145,7 @@ impl VerifiedPlan {
     /// Returns `SignedTx`, which intentionally exposes NO abort/release method.
     #[allow(clippy::too_many_arguments)]
     pub fn commit_signed(
-        mut self,
+        self,
         txid: String,
         description: String,
         kind: String,
@@ -901,23 +1158,63 @@ impl VerifiedPlan {
         atomic_beef: Vec<u8>,
         now_ms: i64,
     ) -> Result<SignedTx, SpendPipelineError> {
-        let spent_outpoints: Vec<String> =
-            self.inputs.iter().map(|i| i.outpoint.clone()).collect();
-        let fact_id = self.lease.store.commit_signed_tx(&CommitSignedTx {
-            intent_id: self.intent_id.clone(),
-            txid: txid.clone(),
+        self.commit_signed_with_options(
+            txid,
             description,
             kind,
             net_satoshis,
             fee_sats,
             counterparty,
             app_origin,
-            spent_outpoints,
             new_outputs,
             raw_tx,
             atomic_beef,
             now_ms,
-        })?;
+            true,
+            Vec::new(),
+        )
+    }
+
+    /// Phase 4 with explicit broadcast-outbox control (`noSend` isolation, HC-S11-01)
+    /// and atomic custom-input sealing (`extra_spent_outpoints`, HC-S11-06).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_signed_with_options(
+        mut self,
+        txid: String,
+        description: String,
+        kind: String,
+        net_satoshis: i64,
+        fee_sats: u64,
+        counterparty: Option<String>,
+        app_origin: Option<String>,
+        new_outputs: Vec<NewOutputSpec>,
+        raw_tx: Vec<u8>,
+        atomic_beef: Vec<u8>,
+        now_ms: i64,
+        enqueue_broadcast: bool,
+        extra_spent_outpoints: Vec<String>,
+    ) -> Result<SignedTx, SpendPipelineError> {
+        let spent_outpoints: Vec<String> =
+            self.inputs.iter().map(|i| i.outpoint.clone()).collect();
+        let fact_id = self.lease.store.commit_signed_tx_with_options(
+            &CommitSignedTx {
+                intent_id: self.intent_id.clone(),
+                txid: txid.clone(),
+                description,
+                kind,
+                net_satoshis,
+                fee_sats,
+                counterparty,
+                app_origin,
+                spent_outpoints,
+                new_outputs,
+                raw_tx,
+                atomic_beef,
+                now_ms,
+            },
+            enqueue_broadcast,
+            &extra_spent_outpoints,
+        )?;
         self.lease.disarm();
         Ok(SignedTx { txid, fact_id })
     }
@@ -1445,6 +1742,166 @@ mod tests {
             Err(BeefValidationError::RejectedAncestor { ref txid, .. }) if txid == &valid_child_txid
         ));
 
+        let _ = std::fs::remove_file(store.path());
+    }
+
+    #[test]
+    fn verify_beef_spv_in_store_and_raw_tx_gate_reject_spoofed_bumps_missing_bodies_and_unbroadcast_raw() {
+        use handcash_bitcoin::header::Network;
+        use handcash_bitcoin::signer::{
+            p2pkh_locking_script_from_pubkey, sign_p2pkh_input, SIGHASH_ALL_FORKID,
+        };
+        use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
+        use handcash_primitives::keys::SecretKeyBytes;
+
+        let store = temp_store("spv-gate-adversarial");
+        let key = SecretKeyBytes::from_bytes([0x33; 32]).unwrap();
+        let lock = p2pkh_locking_script_from_pubkey(&key.public_key_compressed().unwrap());
+
+        // 1. Standalone raw tx with missing parent MUST be rejected by validate_raw_tx_against_store.
+        let orphan_raw = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "aa".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 5_000,
+                locking_script: lock.clone(),
+            }],
+            lock_time: 0,
+        };
+        let err = validate_raw_tx_against_store(&store, &orphan_raw.to_bytes().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("missing parent"), "unexpected: {err}");
+
+        // 2. Raw tx whose parent IS in store locally, validly signed, but has NEVER been broadcast
+        //    nor has SPV proof MUST still be rejected by validate_raw_tx_against_store (HC-S12-03).
+        let parent_txid = orphan_raw.txid_hex().unwrap();
+        store
+            .upsert_tx_blob(&parent_txid, "raw_tx", &orphan_raw.to_bytes().unwrap(), 1_000)
+            .unwrap();
+        let mut child = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: parent_txid.clone(),
+                prev_vout: 0,
+                unlocking_script: Vec::new(),
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 4_500,
+                locking_script: lock.clone(),
+            }],
+            lock_time: 0,
+        };
+        sign_p2pkh_input(&mut child, 0, &key, &lock, 5_000, SIGHASH_ALL_FORKID).unwrap();
+        let child_raw = child.to_bytes().unwrap();
+        let child_txid = child.txid_hex().unwrap();
+        let err = validate_raw_tx_against_store(&store, &child_raw).unwrap_err();
+        assert!(err.to_string().contains("broadcast"), "unexpected: {err}");
+
+        // 3. Spoofed BUMP claiming height 0 for a non-genesis tx MUST fail verify_beef_spv_in_store.
+        let mut spoofed = Beef::default();
+        spoofed.merge_raw_tx(&child_raw).unwrap();
+        spoofed.bumps.push(make_single_tx_bump(&child_txid, 0));
+        spoofed.link_matching_bumps();
+        assert!(verify_beef_spv_in_store(
+            &store,
+            &spoofed,
+            Some(&child_txid),
+            Network::Mainnet,
+            HashMap::new(),
+        )
+        .is_err());
+
+        // 4. txid-only stub in BEEF MUST fail both verify_beef_spv_in_store and validate_beef_unproven_txs.
+        let mut stub_beef = Beef::default();
+        stub_beef.merge_raw_tx(&child_raw).unwrap();
+        stub_beef.fill_missing_inputs_as_txid_only(&child_txid);
+        assert!(validate_beef_unproven_txs(&store, &stub_beef, std::slice::from_ref(&child_txid)).is_err());
+        assert!(verify_beef_spv_in_store(
+            &store,
+            &stub_beef,
+            Some(&child_txid),
+            Network::Mainnet,
+            HashMap::new(),
+        )
+        .is_err());
+
+        let _ = std::fs::remove_file(store.path());
+    }
+
+    #[test]
+    fn confirmed_double_spend_classifier_rejects_loose_conflict_substrings() {
+        assert!(!is_confirmed_double_spend_rejection("HTTP 409 Conflict", None, &[]));
+        assert!(!is_confirmed_double_spend_rejection("storage lock conflict", None, &[]));
+        assert!(!is_confirmed_double_spend_rejection("double check fee", None, &[]));
+        assert!(is_confirmed_double_spend_rejection(
+            "UTXO_SPENT (70): already spent",
+            None,
+            &[]
+        ));
+        assert!(is_confirmed_double_spend_rejection(
+            "txn-mempool-conflict",
+            None,
+            &[]
+        ));
+        assert!(is_confirmed_double_spend_rejection(
+            "generic reason",
+            Some(&"aa".repeat(32)),
+            &[]
+        ));
+        assert!(is_confirmed_double_spend_rejection(
+            "generic reason",
+            None,
+            &[format!("{}_0", "bb".repeat(32))]
+        ));
+    }
+
+    #[tokio::test]
+    async fn commit_signed_with_options_nosend_never_enqueues_outbox() {
+        let store = temp_store("nosend-pipeline");
+        let parent_txid = "e1".repeat(32);
+        let op = format!("{parent_txid}.0");
+        let doc = serde_json::json!({
+            "brc": 38,
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [{ "transactionId": 1, "txid": parent_txid, "status": "completed", "isOutgoing": false, "satoshis": 10000, "rawTx": "AQIDBA==" }],
+                "outputs": [{ "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 10000, "basketId": 1, "spendable": true, "change": true }]
+            }
+        });
+        handcash_storage::import_brc38_json(&store, &doc.to_string(), 1_000).unwrap();
+
+        let mut freshness = HoldingFreshness::default();
+        freshness.mark_checked(1_500);
+        let draft = DraftPlan::reserve(Arc::clone(&store), "nosend-pipe-1", std::slice::from_ref(&op), 2_000, 30_000).unwrap();
+        let hydrated = draft.hydrate(None, false, 2_000).await.unwrap();
+        let verified = hydrated.verify_holding(&freshness).unwrap();
+        let signed = verified
+            .commit_signed_with_options(
+                "e2".repeat(32),
+                "noSend tx".into(),
+                "action".into(),
+                -100,
+                100,
+                None,
+                None,
+                Vec::new(),
+                vec![9, 9],
+                vec![8, 8],
+                3_000,
+                false,
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(signed.txid, "e2".repeat(32));
+        assert!(
+            store.list_due_outbox(9_999_999, 32).unwrap().is_empty(),
+            "HC-S11-01: noSend commit must never enqueue durable broadcast outbox"
+        );
         let _ = std::fs::remove_file(store.path());
     }
 }

@@ -879,3 +879,164 @@ fn direct_p2p_htlc_refund_after_locktime_and_aeon_swap_projection() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn doge_watchtower_claim_uses_live_chain_fee_rate_and_custody_replays() {
+    use handcash_app::coin_tx::CoinTx;
+    use handcash_app::swap_settle::{
+        put_swap, read_settle_state, replay_swap_custody, serve_swap_settle_with,
+        write_settle_state, FundingRef, OwnLeg, PeerLeg, SettleEndpoints, SettleRecord, SwapRole,
+    };
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    let dir = temp_dir("doge-tower-fee");
+    let svc = AppServices::open_in(dir.clone(), false).unwrap();
+    let (maker_sum, _) = svc.create_vault("maker-doge", "passphrase123", "main").unwrap();
+    let maker_root = svc.active_root_secret().unwrap();
+    let maker_ik = maker_sum.identity_key.to_ascii_lowercase();
+
+    let taker_root = SecretKeyBytes::from_hex(&"77".repeat(32)).unwrap();
+    let taker_ik = taker_root.public_key_hex().unwrap().to_ascii_lowercase();
+
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let now_ms = now_s * 1000;
+
+    // Maker offers 50_000_000 BTC sats for 5_000_000_000 DOGE koinu (50 DOGE).
+    let offer = sign_swap_offer(
+        SwapOffer {
+            v: 1,
+            maker: maker_ik.clone(),
+            give: "btc".into(),
+            get: "doge".into(),
+            price: OfferPrice {
+                give: "50000000".into(),
+                get: "5000000000".into(),
+            },
+            min_get: "1000000000".into(),
+            max_get: "5000000000".into(),
+            created_at: now_ms - 5_000,
+            expires_at: now_ms + 3_600_000,
+            nonce: "cd".repeat(32),
+            messagebox: None,
+        },
+        &maker_root,
+    )
+    .unwrap();
+    let terms = handcash_app::swap_settle::propose_terms(
+        &offer,
+        5_000_000_000,
+        &taker_ik,
+        &taker_root,
+        now_ms,
+        None,
+    )
+    .unwrap();
+    let swap_id = terms.swap_id.clone();
+
+    let tickets: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let tickets_srv = Arc::clone(&tickets);
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let _srv = std::thread::spawn(move || {
+        for mut req in server.incoming_requests() {
+            let url = req.url().to_string();
+            let method = req.method().as_str().to_string();
+            let mut body = String::new();
+            let _ = req.as_reader().read_to_string(&mut body);
+            let (status, resp_body) = if method == "POST" && url == "/mb/listMessages" {
+                (200, json!({ "messages": [] }).to_string())
+            } else if method == "GET" && url.starts_with("/chain/tx/") && url.contains("/outspend/") {
+                (200, json!({ "spent": false }).to_string())
+            } else if method == "GET" && url == "/chain/fee-estimates" {
+                (200, json!({ "6": 1200.0 }).to_string())
+            } else if method == "POST" && url == "/tower/v1/swap-tower" {
+                let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                tickets_srv.lock().unwrap().push(v);
+                (200, json!({ "status": "ok" }).to_string())
+            } else if method == "POST" && url == "/fee/v1/swap-fees" {
+                (200, json!({ "status": "ok" }).to_string())
+            } else {
+                (404, "not found".to_string())
+            };
+            let _ = req.respond(tiny_http::Response::from_string(resp_body).with_status_code(status));
+        }
+    });
+
+    let rec = SettleRecord {
+        v: 1,
+        role: SwapRole::Maker,
+        counterparty: taker_ik,
+        terms: terms.clone(),
+        maker_pub: terms.maker_pub.clone(),
+        accepted: true,
+        declined: None,
+        secret: None,
+        own: OwnLeg {
+            funding: Some(FundingRef {
+                txid: "aa".repeat(32),
+                main: 0,
+                fee: Some(1),
+                beef: None,
+            }),
+            buried: true,
+            ..OwnLeg::default()
+        },
+        peer: PeerLeg {
+            funding: Some(FundingRef {
+                txid: "bb".repeat(32),
+                main: 0,
+                fee: None,
+                beef: None,
+            }),
+            buried: true,
+            ..PeerLeg::default()
+        },
+        phase: Some("locked".into()),
+        waiting: None,
+        outcome: None,
+        fee_reported_at: None,
+        last_error: None,
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+    put_swap(&svc, rec).unwrap();
+
+    let ep = SettleEndpoints {
+        messagebox_base: Some(format!("{base}/mb")),
+        coin_explorer_base: Some(format!("{base}/chain")),
+        tower_origins: Some(vec![format!("{base}/tower")]),
+        fee_origin: Some(format!("{base}/fee")),
+        bsv_woc_base: None,
+    };
+    svc.engine.runtime_handle().block_on(async {
+        serve_swap_settle_with(&svc, true, &ep).await;
+    });
+
+    let posted = tickets.lock().unwrap();
+    assert_eq!(posted.len(), 1, "watchtower ticket should be posted for DOGE leg");
+    let claim_hex = posted[0]["claim"]["hex"].as_str().expect("claim template hex");
+    let tx = CoinTx::from_hex(claim_hex).expect("valid presigned DOGE claim tx");
+    let fee_paid = 5_000_000_000u64 - tx.outputs[0].value;
+    // At 1200 koinu/byte across ~270+ bytes, fee must be well above 100_000 koinu (vs ~600 at hardcoded 2.0).
+    assert!(
+        fee_paid >= 150_000,
+        "DOGE watchtower claim tx must use live chain fee rate (>= 1000 koinu/B), got fee {fee_paid}"
+    );
+    drop(posted);
+
+    // Wipe SettleState and verify durable custody journal replays the swap record + claim template.
+    let mut wiped = read_settle_state(&svc);
+    wiped.swaps.clear();
+    write_settle_state(&svc, &wiped).unwrap();
+    assert!(read_settle_state(&svc).swaps.is_empty());
+    let rebuilt = replay_swap_custody(&svc);
+    assert_eq!(rebuilt, 1, "custody journal should rebuild the missing swap");
+    let restored = read_settle_state(&svc).swaps.get(&swap_id).cloned().expect("restored swap");
+    assert!(restored.peer.claim_template.is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

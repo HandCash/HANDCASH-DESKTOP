@@ -740,21 +740,42 @@ pub fn exolix_status_text(record: &SwapRecord) -> String {
         "success" => "Paid out to this wallet".into(),
         "overdue" => "Expired at Exolix".into(),
         "refunded" => "Refunded to this wallet".into(),
+        "hold" => "Held by Exolix for review".into(),
+        "failed" => "Exchange failed at Exolix".into(),
         _ => "In progress".into(),
     }
 }
 
 pub fn is_exolix_final(status: &str) -> bool {
-    matches!(status, "success" | "overdue" | "refunded")
+    matches!(status, "success" | "overdue" | "refunded" | "failed")
 }
 
+pub fn is_exolix_post_deposit(status: &str) -> bool {
+    matches!(
+        status,
+        "confirmation" | "confirmed" | "exchanging" | "sending" | "success" | "refunded" | "hold"
+    )
+}
+
+/// Follow all paid, in-flight (`paying`), and recently created/failed-broadcast Exolix swaps
+/// across every post-deposit stage until terminal (`HC-S24-02`).
 pub fn should_follow_exolix_record(r: &SwapRecord, now_ms: i64) -> bool {
-    r.via == "exolix"
-        && r.stage == "paid"
-        && (!is_exolix_final(&r.status)
-            || (r.status != "overdue"
-                && r.payout_txid.is_none()
-                && now_ms - r.updated_at < EXOLIX_PAYOUT_FOLLOW_MS))
+    if r.via != "exolix" {
+        return false;
+    }
+    let within_window = now_ms.saturating_sub(r.updated_at) < EXOLIX_PAYOUT_FOLLOW_MS;
+    let active_stage = match r.stage.as_str() {
+        "paid" | "paying" => true,
+        "created" | "pay-failed" => r.txid.is_some() || within_window,
+        _ => false,
+    };
+    if !active_stage {
+        return false;
+    }
+    if !is_exolix_final(&r.status) {
+        return true;
+    }
+    matches!(r.status.as_str(), "success" | "refunded") && r.payout_txid.is_none() && within_window
 }
 
 fn http_client() -> Result<reqwest::Client, String> {
@@ -982,11 +1003,11 @@ pub async fn create_exolix_exchange_at(
     })
 }
 
-/// Poll Exolix for one exchange's latest status and optional payout txid (`fetchExolixStatus`).
-pub async fn fetch_exolix_status(
+/// Poll Exolix for one exchange's latest status, optional payout txid, and optional deposit txid.
+pub async fn fetch_exolix_status_detail(
     id: &str,
     tx_url_base: Option<&str>,
-) -> Result<(String, Option<String>), String> {
+) -> Result<(String, Option<String>, Option<String>), String> {
     let client = http_client()?;
     let base = tx_url_base.unwrap_or(EXOLIX_TX_URL).trim_end_matches('/');
     let url = format!("{base}/{id}");
@@ -1013,6 +1034,8 @@ pub async fn fetch_exolix_status(
                     | "success"
                     | "overdue"
                     | "refunded"
+                    | "hold"
+                    | "failed"
             )
         })
         .ok_or_else(|| "Exolix returned an unknown status.".to_string())?
@@ -1023,10 +1046,53 @@ pub async fn fetch_exolix_status(
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    let deposit_txid = body
+        .get("hashIn")
+        .and_then(|h| h.get("hash"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    Ok((status, payout_txid, deposit_txid))
+}
+
+/// Poll Exolix for one exchange's latest status and optional payout txid (`fetchExolixStatus`).
+pub async fn fetch_exolix_status(
+    id: &str,
+    tx_url_base: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    let (status, payout_txid, _) = fetch_exolix_status_detail(id, tx_url_base).await?;
     Ok((status, payout_txid))
 }
 
 /// Poll Exolix for every open or payout-pending Exolix swap record (`refreshSwapRecords`).
+/// Atomically upsert a swap record for the active account using `DurableStore::update_json` (`HC-S24-04`).
+pub fn save_swap_record_atomic(
+    services: &crate::state::AppServices,
+    record: SwapRecord,
+) -> Result<(), String> {
+    let summary = services
+        .current_session_summary()
+        .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+    let key = format!(
+        "{SWAP_RECORDS_KEY_BASE}:{}:{}:{}",
+        summary.chain,
+        summary.account_index,
+        summary.identity_key.trim().to_ascii_lowercase()
+    );
+    services
+        .durable
+        .update_json::<Vec<SwapRecord>, _, _>(&key, Vec::new, |list| {
+            if let Some(pos) = list.iter().position(|r| r.id == record.id) {
+                list[pos] = record;
+            } else {
+                list.insert(0, record);
+            }
+            list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            list.truncate(50);
+            Ok(())
+        })
+}
+
 pub async fn refresh_exolix_swap_records(services: &crate::state::AppServices) -> usize {
     refresh_exolix_swap_records_at(services, None).await
 }
@@ -1041,16 +1107,30 @@ pub async fn refresh_exolix_swap_records_at(
         if !should_follow_exolix_record(&rec, now) {
             continue;
         }
-        if let Ok((status, payout_txid)) = fetch_exolix_status(&rec.id, tx_url_base).await {
+        if let Ok((status, payout_txid, deposit_txid)) =
+            fetch_exolix_status_detail(&rec.id, tx_url_base).await
+        {
             let payout_changed = payout_txid.is_some() && payout_txid != rec.payout_txid;
-            if status != rec.status || payout_changed {
+            let deposit_recovered = rec.txid.is_none() && deposit_txid.is_some();
+            let promote_paid = rec.stage != "paid" && is_exolix_post_deposit(&status);
+            if status != rec.status || payout_changed || deposit_recovered || promote_paid {
                 rec.status = status;
+                if promote_paid {
+                    rec.stage = "paid".into();
+                    rec.error = None;
+                }
                 if let Some(p) = payout_txid {
                     rec.payout_txid = Some(p);
                 }
+                if rec.txid.is_none() {
+                    if let Some(d) = deposit_txid {
+                        rec.txid = Some(d);
+                    }
+                }
                 rec.updated_at = crate::state::now_ms();
-                services.save_swap_record(rec);
-                updated += 1;
+                if save_swap_record_atomic(services, rec).is_ok() {
+                    updated += 1;
+                }
             }
         }
     }
@@ -1148,8 +1228,8 @@ pub async fn execute_exolix_swap_with(
         now,
     )
     .await?;
-    // Persist created record BEFORE sending deposit so crashes never lose track of an exchange.
-    services.save_swap_record(rec.clone());
+    // Persist created record atomically BEFORE sending deposit so crashes never lose track of an exchange.
+    save_swap_record_atomic(services, rec.clone())?;
 
     // Pay the deposit from own wallet balance.
     let pay_res: Result<String, String> = if from == MarketCoin::Bsv {
@@ -1162,18 +1242,58 @@ pub async fn execute_exolix_swap_with(
             None => crate::coin_tx::CoinChainClient::new()?,
         };
         let own_addr = crate::multicoin::derive_native_coin_address(&root, from, false)?;
-        let utxos = client.address_utxos(from, &own_addr).await?;
+        let raw_utxos = client.address_utxos(from, &own_addr).await?;
+        let unreserved = crate::coin_wallet::filter_unreserved_coin_utxos(services, &summary, from, raw_utxos);
+        let own_script = crate::coin_tx::address_to_coin_locking_script(from, &own_addr)?;
+        let utxos = client
+            .verify_utxos_from_prev_txs(from, &own_script, &unreserved)
+            .await?;
         let dest_script =
             crate::coin_tx::address_to_coin_locking_script(from, &rec.deposit_address)?;
         let fee_rate = client.fee_rate(from).await;
-        let (_tx, raw_hex, _txid, _fee) = crate::coin_tx::build_and_sign_coin_tx(
+        let (tx, raw_hex, local_txid, fee) = crate::coin_tx::build_and_sign_coin_tx(
             from,
             &root,
             &utxos,
             &[(dest_script, pay_units as u64)],
             fee_rate,
         )?;
-        client.broadcast(from, &raw_hex).await
+        let change_vout = (tx.outputs.len() > 1).then(|| (1u32, tx.outputs[1].value));
+        crate::coin_wallet::reserve_coin_utxos_pre_broadcast(
+            services,
+            &summary,
+            from,
+            &tx,
+            &local_txid,
+            &raw_hex,
+            &rec.deposit_address,
+            pay_units as u64,
+            fee,
+            change_vout,
+            Some(format!("exolix:{}", rec.id)),
+        )?;
+        // Persist paying intent + locally computed txid BEFORE broadcast (`HC-S23-03`, `HC-S26-02`).
+        rec.stage = "paying".into();
+        rec.txid = Some(local_txid.clone());
+        rec.updated_at = crate::state::now_ms();
+        save_swap_record_atomic(services, rec.clone())?;
+        match client.broadcast(from, &raw_hex).await {
+            Ok(_) => {
+                crate::coin_wallet::mark_coin_payment_status(services, &summary, from, &local_txid, "sent", None);
+                Ok(local_txid)
+            }
+            Err(err) => {
+                crate::coin_wallet::mark_coin_payment_status(
+                    services,
+                    &summary,
+                    from,
+                    &local_txid,
+                    "failed",
+                    Some(err.clone()),
+                );
+                Err(err)
+            }
+        }
     };
 
     match pay_res {
@@ -1182,7 +1302,7 @@ pub async fn execute_exolix_swap_with(
             rec.txid = Some(txid);
             rec.error = None;
             rec.updated_at = crate::state::now_ms();
-            services.save_swap_record(rec.clone());
+            save_swap_record_atomic(services, rec.clone())?;
             services.bump_patch();
             Ok(rec)
         }
@@ -1190,7 +1310,7 @@ pub async fn execute_exolix_swap_with(
             rec.stage = "pay-failed".into();
             rec.error = Some(err.clone());
             rec.updated_at = crate::state::now_ms();
-            services.save_swap_record(rec);
+            let _ = save_swap_record_atomic(services, rec);
             services.bump_patch();
             Err(err)
         }
@@ -1582,5 +1702,42 @@ mod tests {
         assert_eq!(*htlc.last().unwrap(), 0x68); // OP_ENDIF
         assert_eq!(p2wsh_locking_script(&htlc).len(), 34);
         assert_eq!(p2sh_locking_script(&htlc).len(), 23);
+    }
+
+    #[test]
+    fn exolix_poller_follows_all_post_deposit_stages_and_created_or_paying_records() {
+        let now = 1_750_000_000_000i64;
+        let mk = |stage: &str, status: &str, payout_txid: Option<&str>, updated_at: i64| SwapRecord {
+            id: "ex1".into(),
+            via: "exolix".into(),
+            from: "bsv".into(),
+            to: "ltc".into(),
+            pay: "100000".into(),
+            receive: "50000".into(),
+            deposit_address: "1addr".into(),
+            payout: "ltc1addr".into(),
+            stage: stage.into(),
+            status: status.into(),
+            txid: None,
+            payout_txid: payout_txid.map(str::to_string),
+            error: None,
+            created_at: now - 60_000,
+            updated_at,
+        };
+        // All post-deposit / active stages must be followed (`HC-S24-02`).
+        for stage in ["paid", "paying", "created", "pay-failed"] {
+            for st in ["wait", "confirmation", "confirmed", "exchanging", "sending", "hold"] {
+                assert!(
+                    should_follow_exolix_record(&mk(stage, st, None, now - 10_000), now),
+                    "expected to follow stage={stage} status={st}"
+                );
+            }
+        }
+        // Success without payout_txid still followed within window; with payout_txid stops.
+        assert!(should_follow_exolix_record(&mk("paid", "success", None, now - 10_000), now));
+        assert!(!should_follow_exolix_record(&mk("paid", "success", Some(&"aa".repeat(32)), now - 10_000), now));
+        // Terminal overdue/failed stops polling.
+        assert!(!should_follow_exolix_record(&mk("created", "overdue", None, now - 10_000), now));
+        assert!(!should_follow_exolix_record(&mk("paid", "failed", None, now - 10_000), now));
     }
 }
