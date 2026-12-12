@@ -10,6 +10,7 @@ import {
   Utils,
 } from '@bsv/sdk'
 import { BRC29_PROTOCOL, brc29KeyID } from './brc29Keys'
+import type { ProvenanceV2 } from './oneSatProvenance'
 
 /** BRC-29 derivation prefix for per-settlement marketplace fee outputs (matches BRC-CLOUD brc29.js). */
 export const MARKET_FEE_DERIVATION_PREFIX = 'market-fee'
@@ -60,6 +61,45 @@ export const MARKET_MAX_PROVENANCE_JSON_BYTES = 1_000_000
  * megabytes and would overflow the JSON budget above anyway.
  */
 export const MARKET_OVERLAY_HYDRATE_MAX_TXS = 8
+
+/** RFC-8785-style ordering for the JSON-compatible BRC-150 value shape. */
+export function deterministicJson(value: unknown): string {
+  if (value === null) return 'null'
+  if (typeof value === 'string' || typeof value === 'boolean') {
+    return JSON.stringify(value)
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new Error('Non-finite JSON number')
+    return JSON.stringify(value)
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(deterministicJson).join(',')}]`
+  }
+  if (value && typeof value === 'object') {
+    const body = value as Record<string, unknown>
+    return `{${Object.keys(body)
+      .filter((key) => body[key] !== undefined)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${deterministicJson(body[key])}`)
+      .join(',')}}`
+  }
+  throw new Error('Value is not JSON serializable')
+}
+
+/** Canonical UTF-8 JSON, SHA-256 hex digest, and byte length of a BRC-150 proof. */
+export function hashMarketProvenance(provenance: ProvenanceV2): {
+  json: string
+  hash: string
+  size: number
+} {
+  const json = deterministicJson(provenance)
+  const bytes = Utils.toArray(json, 'utf8')
+  return {
+    json,
+    hash: Utils.toHex(Hash.sha256(bytes)),
+    size: bytes.length,
+  }
+}
 
 export type MarketOfferFields = {
   magic: typeof MARKET_OFFER_MAGIC

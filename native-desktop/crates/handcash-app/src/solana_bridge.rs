@@ -143,8 +143,11 @@ pub fn handle_request(
         return err_reply(403, "INVALID_ORIGIN", "A valid caller origin is required.");
     };
     let Some(owner) = services.current_session_summary() else {
+        services.request_unlock_for_bridge();
+        crate::platform::focus_app_window_for_unlock();
         return err_reply(401, "WALLET_LOCKED", "Unlock HandCash first.");
     };
+    crate::platform::release_unlock_window_dominance();
     let body: Value = if body_str.trim().is_empty() {
         json!({})
     } else {
@@ -218,6 +221,8 @@ pub fn handle_request(
     }
 
     let Some(root) = services.active_root_secret() else {
+        services.request_unlock_for_bridge();
+        crate::platform::focus_app_window_for_unlock();
         return err_reply(401, "WALLET_LOCKED", "Unlock HandCash first.");
     };
     let kp = match solana_keypair_from_root(&root) {

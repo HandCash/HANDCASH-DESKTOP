@@ -1,7 +1,12 @@
 import type { ChainTracker } from '@bsv/sdk'
 import { storageRegistry } from '../storage/registry'
 import { durableGetItem, durableRemoveItem, durableSetItem } from './durableStorage'
-import { parseIdentityKeyPackage, profileFromPackage, type IdentityProfile } from './identityProfile'
+import {
+  parseIdentityKeyPackage,
+  profileFromPackage,
+  type IdentityProfile,
+  type VerifyIdentityProfileOptions,
+} from './identityProfile'
 import { holdIdentityProfiles, identityProfileFor, rememberIdentityProfile } from './identityProfiles'
 import {
   buildIssuerIdentityPackage,
@@ -347,10 +352,13 @@ export async function rememberIdentityKeyPackage(
   chain: Chain,
   raw: unknown,
   tracker: ChainTracker | null | undefined,
+  opts?: { resolveUhrpPhoto?: VerifyIdentityProfileOptions['resolveUhrpPhoto'] },
 ): Promise<KeptIdentityKeyPackage | null> {
   const pkg = parseIdentityKeyPackage(raw)
   if (!pkg) return null
-  const found = await profileFromPackage(pkg)
+  const found = await profileFromPackage(pkg, {
+    resolveUhrpPhoto: opts?.resolveUhrpPhoto ?? true,
+  })
   if (found) rememberIdentityProfile(chain, found)
   const bapPkg = pkg.bap ? parseIssuerIdentityPackage({ v: 1, ...pkg.bap }) : null
   const linked = bapPkg ? verifyIssuerIdentityPackage(bapPkg) : null

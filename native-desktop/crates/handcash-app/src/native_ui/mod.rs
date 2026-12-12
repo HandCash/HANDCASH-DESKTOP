@@ -1123,6 +1123,7 @@ impl HandCashTreeApp {
                 };
                 match unlock_res {
                     Ok(summary) => {
+                        crate::platform::release_unlock_window_dominance();
                         self.auth_form.password.clear();
                         self.auth_form.error = None;
                         self.snap = svc.read_snapshot();

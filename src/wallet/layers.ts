@@ -398,6 +398,8 @@ export const WALLET_LAYER_MODULES = {
     "marketSettlement.ts",
     "marketSettlementPath.ts",
     "marketOverlayProtocol.ts",
+    "marketUhrp.ts",
+    "uhrpClient.ts",
     "marketOffer/index.ts",
     "spendVerdict/index.ts",
     "chainProbe/index.ts",

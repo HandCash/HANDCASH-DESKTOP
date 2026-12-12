@@ -9,6 +9,12 @@ import {
 } from '@bsv/sdk'
 import { base64ToBytes, bytesToBase64 } from './base64Binary'
 import {
+  downloadUhrp,
+  isUhrpUrl,
+  normalizeUhrpUrl,
+  type UhrpDownloadOptions,
+} from './uhrpClient'
+import {
   IDENTITY_DESCRIPTION_MAX,
   IDENTITY_IMAGE_MAX_BYTES,
   IDENTITY_IMAGE_TYPES,
@@ -33,6 +39,9 @@ import { normalizeIssuerIdentityKey } from './issuerMetadata'
  */
 
 export const IDENTITY_PROFILE_CERT_TYPE = Utils.toBase64(Hash.sha256(Utils.toArray('BRC-248 identity profile', 'utf8')))
+export const IDENTITY_PROFILE_PHOTO_LOOKUP_TIMEOUT_MS = 4_000
+export const IDENTITY_PROFILE_PHOTO_HOST_TIMEOUT_MS = 6_000
+export const IDENTITY_PROFILE_PHOTO_TOTAL_TIMEOUT_MS = 10_000
 const NULL_OUTPOINT = `${'00'.repeat(32)}.0`
 const MAX_CERTIFICATES = 8
 const MAX_IMAGES = 2
@@ -188,18 +197,117 @@ function displayName(value: string | undefined): string | null {
   return value
 }
 
+/** Options for resolving an out-of-band BRC-248 `profilePhoto` via BRC-26 UHRP (`ls_uhrp`). */
+export type IdentityProfileUhrpOptions = Pick<
+  UhrpDownloadOptions,
+  'lookupHosts' | 'lookupTimeoutMs' | 'hostTimeoutMs' | 'totalTimeoutMs' | 'maxHosts' | 'fetchImpl' | 'nowMs' | 'signal'
+>
+
+export type VerifyIdentityProfileOptions = {
+  now?: number
+  /**
+   * When true or configured, resolve a `profilePhoto` UHRP URL from `ls_uhrp`
+   * (including BRC-CLOUD) whenever its bytes were not bundled inline in `images`.
+   * Never overrides an inline image entry that failed hash verification.
+   */
+  resolveUhrpPhoto?: boolean | IdentityProfileUhrpOptions
+}
+
+/** Sniff PNG, JPEG, or WebP magic bytes when a UHRP host serves generic binary bytes. */
+export function sniffIdentityImageContentType(bytes: Uint8Array): (typeof IDENTITY_IMAGE_TYPES)[number] | null {
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return 'image/png'
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg'
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp'
+  }
+  return null
+}
+
+function samePhotoUrl(candidateUrl: string, photoUrl: string): boolean {
+  if (candidateUrl === photoUrl) return true
+  if (isUhrpUrl(candidateUrl) && isUhrpUrl(photoUrl)) {
+    return normalizeUhrpUrl(candidateUrl) === normalizeUhrpUrl(photoUrl)
+  }
+  return false
+}
+
+/**
+ * Resolve a BRC-248 `profilePhoto` UHRP URL from BRC-26 `ls_uhrp` lookup
+ * services (including BRC-CLOUD), enforce the 64 KB size limit, allowed image
+ * type, and timeout budget, and verify bytes against their SHA-256 hash.
+ */
+export async function resolveIdentityProfilePhoto(
+  uhrpUrl: string,
+  opts?: IdentityProfileUhrpOptions,
+): Promise<PackageImage | null> {
+  if (!isUhrpUrl(uhrpUrl)) return null
+  const downloaded = await downloadUhrp(uhrpUrl, {
+    maxBytes: IDENTITY_IMAGE_MAX_BYTES,
+    lookupTimeoutMs: opts?.lookupTimeoutMs ?? IDENTITY_PROFILE_PHOTO_LOOKUP_TIMEOUT_MS,
+    hostTimeoutMs: opts?.hostTimeoutMs ?? IDENTITY_PROFILE_PHOTO_HOST_TIMEOUT_MS,
+    totalTimeoutMs: opts?.totalTimeoutMs ?? IDENTITY_PROFILE_PHOTO_TOTAL_TIMEOUT_MS,
+    maxHosts: opts?.maxHosts,
+    lookupHosts: opts?.lookupHosts,
+    fetchImpl: opts?.fetchImpl,
+    nowMs: opts?.nowMs,
+    signal: opts?.signal,
+    allowedContentTypes: IDENTITY_IMAGE_TYPES,
+    allowGenericOctetStream: true,
+  })
+  if (!downloaded.ok) return null
+  const reported = downloaded.contentType
+  const contentType =
+    reported && (IDENTITY_IMAGE_TYPES as readonly string[]).includes(reported)
+      ? reported
+      : reported === null || reported === 'application/octet-stream'
+        ? sniffIdentityImageContentType(downloaded.bytes)
+        : null
+  if (!contentType) return null
+  const entry: PackageImage = {
+    url: uhrpUrl,
+    contentType,
+    bytesB64: bytesToBase64(downloaded.bytes),
+  }
+  return packageImageBytes(entry) ? entry : null
+}
+
 /**
  * Verify a self-published profile certificate for `identityKey`: the
  * identity key certified it about itself, its signature holds, and its
  * revealed fields name a valid profile. The photo is whichever of `images`
- * the `profilePhoto` URL names; a named photo that is missing or does not
- * hash to its URL refuses the profile.
+ * the `profilePhoto` URL names (or resolved via BRC-26 UHRP when enabled and
+ * not bundled inline); a named photo that is missing or does not hash to its
+ * URL refuses the profile.
  */
 export async function verifyIdentityProfile(
   identityKey: string,
   certificate: ProfileCertificate,
   images: readonly PackageImage[],
-  opts?: { now?: number },
+  opts?: VerifyIdentityProfileOptions,
 ): Promise<{ record: IdentityProfileRecord; profile: IdentityProfile } | null> {
   const key = normalizeIssuerIdentityKey(identityKey)
   const cert = certificate
@@ -227,8 +335,18 @@ export async function verifyIdentityProfile(
   if (!name || !issuedAt || description.length > IDENTITY_DESCRIPTION_MAX || CONTROL.test(description)) return null
   if (Date.parse(issuedAt) > (opts?.now ?? Date.now()) + FUTURE_SKEW_MS) return null
   const photo = fields.profilePhoto
-  const entry = photo ? images.find((candidate) => candidate.url === photo) : undefined
-  const image = entry ? packageImageBytes(entry) : null
+  let entry = photo ? images.find((candidate) => samePhotoUrl(candidate.url, photo)) : undefined
+  let image = entry ? packageImageBytes(entry) : null
+  // Never mask an inline tampered/corrupted image by fetching from network.
+  if (entry && !image) return null
+  if (photo && !entry && opts?.resolveUhrpPhoto) {
+    const uhrpOpts = typeof opts.resolveUhrpPhoto === 'object' ? opts.resolveUhrpPhoto : undefined
+    const resolved = await resolveIdentityProfilePhoto(photo, uhrpOpts)
+    if (resolved) {
+      entry = resolved
+      image = packageImageBytes(resolved)
+    }
+  }
   if (photo && !image) return null
   return {
     record: { certificate: cert, ...(entry && image ? { image: entry } : {}) },
@@ -239,7 +357,7 @@ export async function verifyIdentityProfile(
 /** The newest valid self-published profile a package carries for its identity key. */
 export async function profileFromPackage(
   pkg: IdentityKeyPackage,
-  opts?: { now?: number },
+  opts?: VerifyIdentityProfileOptions,
 ): Promise<{ record: IdentityProfileRecord; profile: IdentityProfile } | null> {
   let best: { record: IdentityProfileRecord; profile: IdentityProfile } | null = null
   for (const certificate of pkg.certificates ?? []) {

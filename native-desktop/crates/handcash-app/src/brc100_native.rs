@@ -123,8 +123,10 @@ pub fn handle_brc100_request(
             return json_reply(200, json!({ "authenticated": false }));
         }
         services.request_unlock_for_bridge();
+        crate::platform::focus_app_window_for_unlock();
         return err_reply(401, "WALLET_LOCKED", "Unlock HandCash first.");
     };
+    crate::platform::release_unlock_window_dominance();
     let origin_grant_key = canonical_origin_grant_key(&origin);
     let session_grant_key = format!(
         "{:p}:{}:{}:{}|{}",
@@ -4488,6 +4490,11 @@ pub fn resolve_pending_permission(id: u64, approved: bool) -> bool {
         }
     }
     pump_permission_queue_locked(&mut state);
+    let still_open = state.current.is_some();
+    drop(state);
+    if !still_open {
+        crate::platform::set_prompt_window_dominant(false);
+    }
     delivered
 }
 
@@ -5134,6 +5141,7 @@ pub(crate) fn request_consent_bounded(
     };
     if became_active {
         services.brc100.set_prompt_open(true);
+        crate::platform::set_prompt_window_dominant(true);
         crate::platform::focus_app_window();
     }
     let (outcome, timed_out) = match rx.recv_timeout(timeout) {
@@ -5151,6 +5159,9 @@ pub(crate) fn request_consent_bounded(
     let _ = resolve_pending_permission(id, false);
     let still_open = current_pending_permission().is_some();
     services.brc100.set_prompt_open(still_open);
+    if !still_open {
+        crate::platform::set_prompt_window_dominant(false);
+    }
     (outcome, timed_out)
 }
 
@@ -5207,6 +5218,7 @@ pub fn request_wallet_payment_consent(
     };
     if became_active {
         services.brc100.set_prompt_open(true);
+        crate::platform::set_prompt_window_dominant(true);
         crate::platform::focus_app_window();
     }
     let approved = match rx.recv_timeout(timeout) {
@@ -5216,6 +5228,9 @@ pub fn request_wallet_payment_consent(
     let _ = resolve_pending_permission(id, false);
     let still_open = current_pending_permission().is_some();
     services.brc100.set_prompt_open(still_open);
+    if !still_open {
+        crate::platform::set_prompt_window_dominant(false);
+    }
     approved
 }
 
@@ -7327,14 +7342,21 @@ mod brc100_extended_tests {
         svc.create_vault("focususer", "password1234", "main").unwrap();
 
         let focus_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dominant_states = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
         let focus_calls_hook = Arc::clone(&focus_calls);
+        let dominant_states_hook = Arc::clone(&dominant_states);
         crate::platform::set_focus_window_hook(Some(Arc::new(move || {
             focus_calls_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })));
+        crate::platform::set_window_dominant_hook(Some(Arc::new(move |dominant| {
+            dominant_states_hook.lock().unwrap().push(dominant);
         })));
         struct HookGuard;
         impl Drop for HookGuard {
             fn drop(&mut self) {
+                crate::platform::set_prompt_window_dominant(false);
                 crate::platform::set_focus_window_hook(None);
+                crate::platform::set_window_dominant_hook(None);
             }
         }
         let _hook_guard = HookGuard;
@@ -7359,8 +7381,62 @@ mod brc100_extended_tests {
             focus_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
             "incoming BRC-100 consent prompt must call focus_app_window"
         );
+        assert_eq!(
+            dominant_states.lock().unwrap().first().copied(),
+            Some(true),
+            "incoming BRC-100 consent prompt must make HandCash the dominant window"
+        );
         assert!(resolve_pending_permission(view.id, false));
         assert!(!worker.join().unwrap().approved);
+        assert_eq!(
+            dominant_states.lock().unwrap().last().copied(),
+            Some(false),
+            "resolving the last consent prompt must release window dominance"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locked_brc100_request_pops_up_dominant_window_for_unlock() {
+        let _perm_lock = lock_pending_permissions_for_test();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-locked-focus-{nanos}"));
+        let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        svc.create_vault("lockedfocus", "password1234", "main").unwrap();
+        svc.lock();
+
+        let focus_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dominant_states = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+        let fc = Arc::clone(&focus_calls);
+        let ds = Arc::clone(&dominant_states);
+        crate::platform::release_unlock_window_dominance();
+        crate::platform::set_focus_window_hook(Some(Arc::new(move || {
+            fc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })));
+        crate::platform::set_window_dominant_hook(Some(Arc::new(move |dominant| {
+            ds.lock().unwrap().push(dominant);
+        })));
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                crate::platform::release_unlock_window_dominance();
+                crate::platform::set_focus_window_hook(None);
+                crate::platform::set_window_dominant_hook(None);
+            }
+        }
+        let _hook_guard = HookGuard;
+
+        let mut headers = HashMap::new();
+        headers.insert("origin".into(), "https://dapp.example".into());
+        let reply = super::handle_brc100_request(&svc, "POST", "/waitForAuthentication", &headers, "{}");
+        assert_eq!(reply.status, 401);
+        assert_eq!(focus_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(*dominant_states.lock().unwrap(), vec![true]);
+
+        svc.unlock_with_password("password1234").unwrap();
+        // Next unlocked bridge request or UI unlock releases unlock dominance.
+        let _ = super::handle_brc100_request(&svc, "POST", "/isAuthenticated", &headers, "{}");
+        assert_eq!(dominant_states.lock().unwrap().last().copied(), Some(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

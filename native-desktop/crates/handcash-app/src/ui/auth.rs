@@ -1368,6 +1368,7 @@ pub fn AuthFlow(
                             };
                             match unlock_res {
                                 Ok(sum) => {
+                                    crate::platform::release_unlock_window_dominance();
                                     password.set(String::new());
                                     unlock_chart.send(UnlockEvent::Success);
                                     let snap = svc_submit.read_snapshot();

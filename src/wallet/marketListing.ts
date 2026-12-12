@@ -7,7 +7,6 @@ import { storageRegistry } from '../storage/registry'
 import {
   Beef,
   BigNumber,
-  Hash,
   KeyDeriver,
   P2PKH,
   PrivateKey,
@@ -62,7 +61,9 @@ import { rememberGhostTx } from './ghostTxSuppress'
 import { scheduleHistoryBackupPush } from './deviceSync'
 import {
   deriveMarketFeeAddress,
+  deterministicJson,
   encodeMarketOffer,
+  hashMarketProvenance,
   MARKET_ITEM_VOUT,
   MARKET_MAX_PROVENANCE_JSON_BYTES,
   MARKET_OFFER_DEPOSIT_SATS,
@@ -72,6 +73,11 @@ import {
   parseMarketOffer,
   type MarketOfferFields,
 } from './marketOverlayProtocol'
+import {
+  resolveMarketListingProvenance,
+  type MarketUhrpOptions,
+} from './marketUhrp'
+import { isUhrpUrl } from './uhrpClient'
 import {
   chooseMarketCancelPath,
   chooseMarketCancelReturn,
@@ -126,6 +132,16 @@ export type MarketListingAdvert = {
   provenanceHash: string
   provenanceSize: number
   provenanceVersion: 2
+  /** Optional explicit BRC-26 UHRP URL for the BRC-150 proof (must match `provenanceHash`). */
+  provenanceUhrpUrl?: string | null
+  /** Optional direct HTTPS fallback URL for the BRC-150 proof (still SHA-256 verified). */
+  provenanceUrl?: string | null
+  /** Optional BRC-26 UHRP URL for the listing's media/art. */
+  mediaUhrpUrl?: string | null
+  /** Optional media URL (UHRP URL or direct HTTPS fallback). */
+  contentUrl?: string | null
+  /** Optional SHA-256 hex hash committing to the listing media bytes. */
+  contentHash?: string | null
   listedAt: number
   expiresAt: number | null
   nonce: string
@@ -519,29 +535,7 @@ function randomNonce(): string {
   return Utils.toHex([...bytes])
 }
 
-/** RFC-8785-style ordering for the JSON-compatible BRC-150 value shape. */
-export function deterministicJson(value: unknown): string {
-  if (value === null) return 'null'
-  if (typeof value === 'string' || typeof value === 'boolean') {
-    return JSON.stringify(value)
-  }
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) throw new Error('Non-finite JSON number')
-    return JSON.stringify(value)
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map(deterministicJson).join(',')}]`
-  }
-  if (value && typeof value === 'object') {
-    const body = value as Record<string, unknown>
-    return `{${Object.keys(body)
-      .filter((key) => body[key] !== undefined)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${deterministicJson(body[key])}`)
-      .join(',')}}`
-  }
-  throw new Error('Value is not JSON serializable')
-}
+export { deterministicJson, hashMarketProvenance }
 
 /**
  * First proof whose canonical JSON fits the overlay's budget, in order of
@@ -563,21 +557,7 @@ export function choosePublishableProvenance(
   return null
 }
 
-export function hashMarketProvenance(
-  provenance: ProvenanceV2,
-): {
-  json: string
-  hash: string
-  size: number
-} {
-  const json = deterministicJson(provenance)
-  const bytes = Utils.toArray(json, 'utf8')
-  return {
-    json,
-    hash: Utils.toHex(Hash.sha256(bytes)),
-    size: bytes.length,
-  }
-}
+
 
 /**
  * Purchase intents and settlement receipts (BRC-254 §9) are signed the way
@@ -2003,12 +1983,25 @@ async function createMarketListingAdvertExclusive(
 
 export async function verifyMarketListingProvenance(args: {
   listing: MarketListingAdvert
-  provenance: unknown
+  provenance?: unknown
+  resolveViaUhrp?: boolean | MarketUhrpOptions
 }): Promise<{ verified: boolean; reason: string | null }> {
   const advert = args.listing
   const fail = (reason: string) => ({ verified: false, reason })
   if (advert.assetType && advert.assetType !== 'ordinal') return fail('MARKET_ASSET_UNSUPPORTED')
-  const provenance = parseProvenanceV2(args.provenance)
+  let rawProvenance = args.provenance
+  if (
+    (typeof rawProvenance === 'string' && isUhrpUrl(rawProvenance)) ||
+    (rawProvenance == null && args.resolveViaUhrp)
+  ) {
+    const uhrpOpts = typeof args.resolveViaUhrp === 'object' ? args.resolveViaUhrp : undefined
+    rawProvenance = await resolveMarketListingProvenance({
+      listing: advert,
+      provenance: rawProvenance,
+      uhrp: uhrpOpts,
+    })
+  }
+  const provenance = parseProvenanceV2(rawProvenance)
   if (!provenance || advert.provenanceVersion !== 2) {
     return fail('INVALID_PROVENANCE_VERSION')
   }
@@ -2192,7 +2185,8 @@ export function marketFeePayToAddress(
 
 export async function createMarketPurchaseIntent(args: {
   listing: MarketListingAdvert
-  provenance: unknown
+  provenance?: unknown
+  uhrp?: MarketUhrpOptions
 }): Promise<MarketPurchaseIntent> {
   const active = getActiveWallet()
   if (!active) throw new MarketListingError('WALLET_LOCKED', 'Wallet locked')
@@ -2209,7 +2203,18 @@ export async function createMarketPurchaseIntent(args: {
   if (heldElsewhere) {
     throw new MarketListingError('ACCOUNT_HELD_ELSEWHERE', heldElsewhere)
   }
-  const proof = await verifyMarketListingProvenance(args)
+  const resolvedProvenance =
+    args.provenance == null || typeof args.provenance === 'string'
+      ? await resolveMarketListingProvenance({
+          listing: args.listing,
+          provenance: args.provenance,
+          uhrp: args.uhrp,
+        })
+      : args.provenance
+  const proof = await verifyMarketListingProvenance({
+    listing: args.listing,
+    provenance: resolvedProvenance,
+  })
   if (!proof.verified) {
     throw new MarketListingError(
       'ITEM_ORIGIN_UNPROVEN',
@@ -2809,7 +2814,7 @@ async function createCancelMarketListingAdvertExclusive(args: {
 
 export type PurchaseMarketListingArgs = {
   listing: MarketListingAdvert
-  provenance: unknown
+  provenance?: unknown
   /**
    * Legacy two-call clients may still supply a buyer-signed intent. New clients
    * omit it: the wallet verifies the listing, signs the intent, and settles in
@@ -2818,6 +2823,7 @@ export type PurchaseMarketListingArgs = {
   intent?: MarketPurchaseIntent
   sellerMessagebox?: string
   buyerMessagebox?: string
+  uhrp?: MarketUhrpOptions
 }
 
 export async function purchaseMarketListing(
@@ -2831,13 +2837,22 @@ export async function purchaseMarketListing(
   beef?: number[]
 }> {
   const { executeMarketPurchase } = await import('./marketSettlement')
+  const resolvedProvenance =
+    args.provenance == null || typeof args.provenance === 'string'
+      ? await resolveMarketListingProvenance({
+          listing: args.listing,
+          provenance: args.provenance,
+          uhrp: args.uhrp,
+        })
+      : args.provenance
   const intent =
     args.intent ??
     (await createMarketPurchaseIntent({
       listing: args.listing,
-      provenance: args.provenance,
+      provenance: resolvedProvenance,
+      uhrp: args.uhrp,
     }))
-  return executeMarketPurchase({ ...args, intent })
+  return executeMarketPurchase({ ...args, provenance: resolvedProvenance, intent })
 }
 
 export async function getMarketSettlementReceipt(args: {

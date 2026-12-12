@@ -1,7 +1,11 @@
 import { BSM, PrivateKey, ProtoWallet, PublicKey, Signature, Utils, type ChainTracker } from '@bsv/sdk'
 import { storageRegistry } from '../storage/registry'
 import { durableGetItem, durableSetItem } from './durableStorage'
-import { parseIdentityKeyPackage, type IdentityKeyPackage } from './identityProfile'
+import {
+  parseIdentityKeyPackage,
+  type IdentityKeyPackage,
+  type VerifyIdentityProfileOptions,
+} from './identityProfile'
 import {
   parseIssuerIdentityPackage,
   issuerSignerVerdict,
@@ -337,11 +341,14 @@ async function presentedV2(
   chain: Chain,
   card: IdentityCardV2,
   tracker: ChainTracker | null | undefined,
+  resolveUhrpPhoto?: VerifyIdentityProfileOptions['resolveUhrpPhoto'],
 ): Promise<IssuerProfile | IdentityCardRefusal> {
   const presents = card.presents!
   if (presents !== card.identityKey && !(await brc3Valid(card, presents, card.presentedSignature!)))
     return 'presented-signature'
-  const kept = await rememberIdentityKeyPackage(chain, card.package, tracker)
+  const kept = await rememberIdentityKeyPackage(chain, card.package, tracker, {
+    resolveUhrpPhoto,
+  })
   if (!kept) return 'profile'
   return identityKeyProfile(chain, presents, kept.bap) ?? 'profile'
 }
@@ -354,7 +361,12 @@ async function presentedV2(
 export async function rememberIdentityCard(
   chain: Chain,
   raw: unknown,
-  opts: { tracker: ChainTracker | null | undefined; expectedIdentityKey?: string; now?: number },
+  opts: {
+    tracker: ChainTracker | null | undefined
+    expectedIdentityKey?: string
+    now?: number
+    resolveUhrpPhoto?: VerifyIdentityProfileOptions['resolveUhrpPhoto']
+  },
 ): Promise<IdentityCardOutcome> {
   const card = parseIdentityCard(raw)
   if (!card) return { kind: 'refused', reason: 'malformed' }
@@ -374,7 +386,10 @@ export async function rememberIdentityCard(
     writeLink(chain, card.identityKey, { presents: null, issuedAt: card.issuedAt, receivedAt: now })
     return { kind: 'withdrawn', identityKey: card.identityKey }
   }
-  const verdict = card.v === 1 ? await presentedV1(chain, card, opts.tracker) : await presentedV2(chain, card, opts.tracker)
+  const verdict =
+    card.v === 1
+      ? await presentedV1(chain, card, opts.tracker)
+      : await presentedV2(chain, card, opts.tracker, opts.resolveUhrpPhoto)
   if (typeof verdict === 'string') return { kind: 'refused', reason: verdict }
   writeLink(chain, card.identityKey, { presents, issuedAt: card.issuedAt, receivedAt: now })
   return { kind: 'presented', identityKey: card.identityKey, profile: verdict }

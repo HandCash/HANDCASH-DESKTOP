@@ -41,6 +41,21 @@ pub use handcash_platform::{
 pub const TARGET_TRIPLE: &str = env!("HANDCASH_TARGET_TRIPLE");
 
 static FOCUS_WINDOW_HOOK: OnceLock<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = OnceLock::new();
+static WINDOW_DOMINANT_HOOK: OnceLock<Mutex<Option<Arc<dyn Fn(bool) + Send + Sync>>>> =
+    OnceLock::new();
+static PROMPT_DOMINANT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static UNLOCK_DOMINANT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_UNLOCK_FOCUS_MS: AtomicU64 = AtomicU64::new(0);
+static DOMINANT_GEN: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(target_os = "linux", not(test)))]
+static HYPR_PINNED_BY_US: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(all(target_os = "linux", not(test)))]
+static HYPR_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+#[cfg(all(target_os = "linux", not(test)))]
+static LAST_HYPR_RAISE_MS: AtomicU64 = AtomicU64::new(0);
+
+const UNLOCK_FOCUS_DEBOUNCE_MS: u64 = 1_500;
 
 /// Register a custom callback invoked when the wallet requests window focus
 /// (used by tests or alternate shells).
@@ -49,6 +64,81 @@ pub fn set_focus_window_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+/// Register a custom callback invoked when the wallet toggles dominant (always-on-top)
+/// window state for incoming requests (used by tests or alternate shells).
+pub fn set_window_dominant_hook(hook: Option<Arc<dyn Fn(bool) + Send + Sync>>) {
+    *WINDOW_DOMINANT_HOOK
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+fn is_window_dominant() -> bool {
+    PROMPT_DOMINANT.load(Ordering::Acquire) || UNLOCK_DOMINANT.load(Ordering::Acquire)
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn apply_window_dominance(dominant: bool) {
+    let gen = DOMINANT_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Some(hook) = WINDOW_DOMINANT_HOOK
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        hook(dominant);
+        return;
+    }
+    #[cfg(all(feature = "aeon", not(test)))]
+    if dominant {
+        let _ = aeon_native::focus_window();
+    }
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        raise_linux_compositor_window(Some(dominant), gen);
+    }
+    #[cfg(not(all(target_os = "linux", not(test))))]
+    {
+        let _ = gen;
+    }
+}
+
+/// Mark whether an incoming BRC-100 / wallet consent prompt is currently active so
+/// HandCash stays raised as the dominant top window until the user responds.
+pub fn set_prompt_window_dominant(dominant: bool) {
+    PROMPT_DOMINANT.store(dominant, Ordering::Release);
+    apply_window_dominance(is_window_dominant());
+}
+
+/// Pop HandCash up as the dominant window when a bridge request arrives while locked
+/// (debounced for concurrent startup bursts).
+pub fn focus_app_window_for_unlock() {
+    UNLOCK_DOMINANT.store(true, Ordering::Release);
+    let now = now_unix_ms();
+    let prev = LAST_UNLOCK_FOCUS_MS.load(Ordering::Acquire);
+    let should_focus = prev == 0 || now.saturating_sub(prev) >= UNLOCK_FOCUS_DEBOUNCE_MS;
+    if should_focus {
+        LAST_UNLOCK_FOCUS_MS.store(now, Ordering::Release);
+        apply_window_dominance(true);
+        focus_app_window();
+    }
+}
+
+/// Release locked-bridge window dominance after unlock (unless a consent prompt is open).
+pub fn release_unlock_window_dominance() {
+    let was_unlock_dominant = UNLOCK_DOMINANT.swap(false, Ordering::AcqRel);
+    LAST_UNLOCK_FOCUS_MS.store(0, Ordering::Release);
+    if was_unlock_dominant && !PROMPT_DOMINANT.load(Ordering::Acquire) {
+        apply_window_dominance(false);
+    }
 }
 
 /// Bring the HandCash Desktop window to the front and request user attention
@@ -69,27 +159,193 @@ pub fn focus_app_window() {
     }
     #[cfg(all(target_os = "linux", not(test)))]
     {
-        raise_linux_compositor_window();
+        let gen = DOMINANT_GEN.load(Ordering::Acquire);
+        raise_linux_compositor_window(None, gen);
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HyprClientInfo {
+    address: String,
+    workspace_id: i64,
+    floating: bool,
+    pinned: bool,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn parse_hypr_active_workspace_id(json_str: &str) -> Option<i64> {
+    let v: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    v.get("id")?.as_i64()
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn parse_hypr_client_for_pid(json_str: &str, pid: u32) -> Option<HyprClientInfo> {
+    let arr: Vec<serde_json::Value> = serde_json::from_str(json_str).ok()?;
+    let mut fallback: Option<HyprClientInfo> = None;
+    for item in arr {
+        if item.get("pid").and_then(|v| v.as_u64()) != Some(u64::from(pid)) {
+            continue;
+        }
+        let Some(address) = item.get("address").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let workspace_id = item
+            .get("workspace")
+            .and_then(|w| w.get("id"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let floating = item.get("floating").and_then(|v| v.as_bool()).unwrap_or(false);
+        let pinned = item.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+        let info = HyprClientInfo {
+            address: address.to_string(),
+            workspace_id,
+            floating,
+            pinned,
+        };
+        let is_handcash = item
+            .get("class")
+            .and_then(|v| v.as_str())
+            .is_some_and(|c| c.eq_ignore_ascii_case("handcash"));
+        if is_handcash {
+            return Some(info);
+        }
+        if fallback.is_none() {
+            fallback = Some(info);
+        }
+    }
+    fallback
+}
+
+/// Build a single atomic `hyprctl --batch` command that pulls HandCash onto the
+/// active workspace (if floating or hidden in a special workspace), focuses it,
+/// raises its z-order to the top, and pins it while dominant so nothing covers it.
+#[cfg(any(test, target_os = "linux"))]
+fn build_hyprland_raise_batch(
+    pid: u32,
+    client: Option<&HyprClientInfo>,
+    active_ws_id: Option<i64>,
+    dominant: bool,
+) -> (String, bool) {
+    let target = match client {
+        Some(c) => format!("address:{}", c.address),
+        None => format!("pid:{pid}"),
+    };
+    let mut cmds: Vec<String> = Vec::with_capacity(5);
+    if let (Some(c), Some(aws)) = (client, active_ws_id) {
+        if aws > 0 && c.workspace_id != aws && (c.floating || c.workspace_id < 0) {
+            cmds.push(format!("dispatch movetoworkspacesilent {aws},{target}"));
+        }
+    }
+    cmds.push(format!("dispatch focuswindow {target}"));
+    cmds.push(format!("dispatch alterzorder top,{target}"));
+    cmds.push("dispatch bringactivetotop".to_string());
+    let mut pinned_by_us = false;
+    if dominant && client.is_some_and(|c| c.floating && !c.pinned) {
+        cmds.push(format!("dispatch pin {target}"));
+        pinned_by_us = true;
+    }
+    (cmds.join(" ; "), pinned_by_us)
+}
+
 #[cfg(all(target_os = "linux", not(test)))]
-fn raise_linux_compositor_window() {
+fn run_hyprctl_stdout(args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("hyprctl")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn run_hyprctl_batch(batch: &str) {
+    let _ = std::process::Command::new("hyprctl")
+        .args(["--batch", batch])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn raise_linux_compositor_window(dominant: Option<bool>, gen: u64) {
     let pid = std::process::id();
     // Wayland compositors like Hyprland (Omarchy) often treat unauthenticated
-    // xdg_activation_v1 requests as urgency-only; dispatch a compositor focus
-    // request by PID on a background thread so prompts reliably pop up.
+    // xdg_activation_v1 requests as urgency-only; dispatch compositor focus,
+    // workspace pull, top z-order, and temporary pin on a background thread so
+    // incoming prompts reliably pop up as the dominant window.
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        if dominant.is_none() {
+            let now = now_unix_ms();
+            let prev = LAST_HYPR_RAISE_MS.load(Ordering::Acquire);
+            if prev != 0 && now.saturating_sub(prev) < 80 {
+                return;
+            }
+        }
         let _ = std::thread::Builder::new()
             .name("hc-focus-hypr".into())
             .spawn(move || {
-                let _ = std::process::Command::new("hyprctl")
-                    .args(["dispatch", "focuswindow", &format!("pid:{pid}")])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
+                let hypr_mutex = HYPR_LOCK.get_or_init(|| Mutex::new(()));
+                if dominant == Some(false) {
+                    let _guard = hypr_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    if HYPR_PINNED_BY_US.swap(false, Ordering::AcqRel) {
+                        if let Some(clients_json) = run_hyprctl_stdout(&["-j", "clients"]) {
+                            if let Some(client) = parse_hypr_client_for_pid(&clients_json, pid) {
+                                if client.pinned {
+                                    let batch = format!("dispatch pin address:{}", client.address);
+                                    run_hyprctl_batch(&batch);
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                let (client, want_dominant) = {
+                    let _guard = hypr_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    LAST_HYPR_RAISE_MS.store(now_unix_ms(), Ordering::Release);
+                    let active_ws = run_hyprctl_stdout(&["-j", "activeworkspace"])
+                        .and_then(|s| parse_hypr_active_workspace_id(&s));
+                    let client = run_hyprctl_stdout(&["-j", "clients"])
+                        .and_then(|s| parse_hypr_client_for_pid(&s, pid));
+                    let want_dominant = dominant.unwrap_or(false);
+                    let (batch, pinned_by_us) =
+                        build_hyprland_raise_batch(pid, client.as_ref(), active_ws, want_dominant);
+                    if pinned_by_us {
+                        HYPR_PINNED_BY_US.store(true, Ordering::Release);
+                    }
+                    run_hyprctl_batch(&batch);
+                    (client, want_dominant)
+                };
+                // Guard against late browser focus-steal right after sending an HTTP request.
+                if want_dominant {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if DOMINANT_GEN.load(Ordering::Acquire) == gen && is_window_dominant() {
+                        let _guard = hypr_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        let still_active = run_hyprctl_stdout(&["-j", "activewindow"])
+                            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                            .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
+                            == Some(u64::from(pid));
+                        if !still_active {
+                            let target = match client.as_ref() {
+                                Some(c) => format!("address:{}", c.address),
+                                None => format!("pid:{pid}"),
+                            };
+                            let re_raise = format!(
+                                "dispatch focuswindow {target} ; dispatch alterzorder top,{target} ; dispatch bringactivetotop"
+                            );
+                            run_hyprctl_batch(&re_raise);
+                        }
+                    }
+                }
             });
+        return;
+    }
+    if dominant == Some(false) {
         return;
     }
     if std::env::var_os("SWAYSOCK").is_some() {
@@ -97,7 +353,20 @@ fn raise_linux_compositor_window() {
             .name("hc-focus-sway".into())
             .spawn(move || {
                 let _ = std::process::Command::new("swaymsg")
-                    .args([&format!("[pid={pid}]"), "focus"])
+                    .args([&format!("[pid={pid}] move workspace current; [pid={pid}] focus")])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            });
+        return;
+    }
+    if std::env::var_os("DISPLAY").is_some() {
+        let _ = std::thread::Builder::new()
+            .name("hc-focus-x11".into())
+            .spawn(move || {
+                let _ = std::process::Command::new("xdotool")
+                    .args(["search", "--pid", &pid.to_string(), "windowactivate", "--sync"])
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -327,5 +596,101 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("mailto"));
+    }
+
+    #[test]
+    fn hyprland_client_parser_prefers_handcash_class_for_matching_pid() {
+        let clients = r#"[
+            {"address":"0xaaa","pid":4242,"class":"handcash-webview","workspace":{"id":2},"floating":true,"pinned":false},
+            {"address":"0xbbb","pid":4242,"class":"handcash","workspace":{"id":2},"floating":true,"pinned":false},
+            {"address":"0xccc","pid":9999,"class":"chromium","workspace":{"id":1},"floating":true,"pinned":false}
+        ]"#;
+        let parsed = parse_hypr_client_for_pid(clients, 4242).expect("handcash client");
+        assert_eq!(parsed.address, "0xbbb");
+        assert_eq!(parsed.workspace_id, 2);
+        assert!(parsed.floating);
+        assert!(!parsed.pinned);
+        assert_eq!(parse_hypr_active_workspace_id(r#"{"id":1,"name":"1"}"#), Some(1));
+    }
+
+    #[test]
+    fn hyprland_raise_batch_pulls_cross_workspace_and_pins_floating_when_dominant() {
+        let client = HyprClientInfo {
+            address: "0xbbb".into(),
+            workspace_id: 3,
+            floating: true,
+            pinned: false,
+        };
+        let (batch, pinned) = build_hyprland_raise_batch(4242, Some(&client), Some(1), true);
+        assert!(pinned);
+        assert_eq!(
+            batch,
+            "dispatch movetoworkspacesilent 1,address:0xbbb ; dispatch focuswindow address:0xbbb ; dispatch alterzorder top,address:0xbbb ; dispatch bringactivetotop ; dispatch pin address:0xbbb"
+        );
+    }
+
+    #[test]
+    fn hyprland_raise_batch_preserves_existing_pin_and_pulls_special_workspace() {
+        let already_pinned = HyprClientInfo {
+            address: "0x111".into(),
+            workspace_id: 1,
+            floating: true,
+            pinned: true,
+        };
+        let (batch1, pinned1) = build_hyprland_raise_batch(10, Some(&already_pinned), Some(1), true);
+        assert!(!pinned1, "must not toggle pin when user already pinned window");
+        assert!(!batch1.contains("dispatch pin"));
+        assert!(!batch1.contains("movetoworkspacesilent"));
+
+        let special_tiled = HyprClientInfo {
+            address: "0x222".into(),
+            workspace_id: -98,
+            floating: false,
+            pinned: false,
+        };
+        let (batch2, pinned2) = build_hyprland_raise_batch(10, Some(&special_tiled), Some(1), true);
+        assert!(!pinned2, "must not pin a tiled window");
+        assert!(batch2.contains("dispatch movetoworkspacesilent 1,address:0x222"));
+        assert!(batch2.contains("dispatch focuswindow address:0x222"));
+        assert!(batch2.contains("dispatch alterzorder top,address:0x222"));
+    }
+
+    #[test]
+    fn unlock_and_prompt_dominance_hooks_track_lifecycle() {
+        let focus_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dominant_events = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let fc = Arc::clone(&focus_calls);
+        let de = Arc::clone(&dominant_events);
+        set_focus_window_hook(Some(Arc::new(move || {
+            fc.fetch_add(1, Ordering::SeqCst);
+        })));
+        set_window_dominant_hook(Some(Arc::new(move |d| {
+            de.lock().unwrap().push(d);
+        })));
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                PROMPT_DOMINANT.store(false, Ordering::Release);
+                UNLOCK_DOMINANT.store(false, Ordering::Release);
+                LAST_UNLOCK_FOCUS_MS.store(0, Ordering::Release);
+                set_focus_window_hook(None);
+                set_window_dominant_hook(None);
+            }
+        }
+        let _guard = ResetGuard;
+
+        LAST_UNLOCK_FOCUS_MS.store(0, Ordering::Release);
+        focus_app_window_for_unlock();
+        focus_app_window_for_unlock(); // debounced burst
+        assert_eq!(focus_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*dominant_events.lock().unwrap(), vec![true]);
+
+        // Prompt opens while unlock dominant; releasing unlock must keep dominance until prompt closes.
+        set_prompt_window_dominant(true);
+        release_unlock_window_dominance();
+        assert!(is_window_dominant());
+        set_prompt_window_dominant(false);
+        assert!(!is_window_dominant());
+        assert_eq!(dominant_events.lock().unwrap().last().copied(), Some(false));
     }
 }

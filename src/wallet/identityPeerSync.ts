@@ -6,6 +6,7 @@ import {
   parseProfileCertificate,
   verifyIdentityProfile,
   type IdentityProfileRecord,
+  type VerifyIdentityProfileOptions,
 } from './identityProfile'
 import {
   identityProfileRecord,
@@ -362,7 +363,12 @@ export function exportLocalIdentityBundle(args: {
 export async function mergeRemoteIdentityBundle(
   chain: Chain,
   raw: unknown,
-  opts?: { tracker?: ChainTracker | null; allowUncheckedBapHeaders?: boolean; masterIdentityKey?: string },
+  opts?: {
+    tracker?: ChainTracker | null
+    allowUncheckedBapHeaders?: boolean
+    masterIdentityKey?: string
+    resolveUhrpPhoto?: VerifyIdentityProfileOptions['resolveUhrpPhoto']
+  },
 ): Promise<IdentityBundleMergeResult> {
   const result: IdentityBundleMergeResult = { profilesAdded: 0, bapPackagesAdded: 0, cardsAdded: 0 }
   if (!raw || typeof raw !== 'object') return result
@@ -375,7 +381,9 @@ export async function mergeRemoteIdentityBundle(
       const cert = parseProfileCertificate(entry?.record?.certificate)
       if (!ik || !cert) continue
       const images = entry?.record?.image ? [entry.record.image] : []
-      const verified = await verifyIdentityProfile(ik, cert, images)
+      const verified = await verifyIdentityProfile(ik, cert, images, {
+        resolveUhrpPhoto: opts?.resolveUhrpPhoto ?? true,
+      })
       if (!verified) continue
       if (rememberIdentityProfile(chain, verified)) {
         result.profilesAdded++

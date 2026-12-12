@@ -101,6 +101,7 @@ import {
   type MarketReceiptDeliveryPath,
 } from './marketSettlementPath'
 import { clearSoldListingFromMarket } from './marketSoldAnnounce'
+import { resolveMarketListingProvenance } from './marketUhrp'
 import {
   marketSettlementShape,
   unlocksBindSellerPayment,
@@ -318,6 +319,12 @@ export async function hydrateMarketListingForPurchase(
       settlementUnlocks:
         detail.settlementUnlocks ?? listing.settlementUnlocks ?? null,
       listingBeefB64: detail.listingBeefB64 ?? listing.listingBeefB64 ?? null,
+      provenanceUhrpUrl:
+        detail.provenanceUhrpUrl ?? listing.provenanceUhrpUrl ?? null,
+      provenanceUrl: detail.provenanceUrl ?? listing.provenanceUrl ?? null,
+      mediaUhrpUrl: detail.mediaUhrpUrl ?? listing.mediaUhrpUrl ?? null,
+      contentUrl: detail.contentUrl ?? listing.contentUrl ?? null,
+      contentHash: detail.contentHash ?? listing.contentHash ?? null,
     }
     console.info(
       '[market-buy] hydrated listing detail',
@@ -719,7 +726,14 @@ export async function executeMarketPurchase(
     if (listing.assetType && listing.assetType !== 'ordinal') {
       throw new MarketListingError('MARKET_ASSET_UNSUPPORTED', 'Only 1Sat item listings can be bought.')
     }
-    const provenance = parseProvenanceV2(args.provenance)
+    const provenance =
+      args.provenance == null || typeof args.provenance === 'string'
+        ? await resolveMarketListingProvenance({
+            listing,
+            provenance: args.provenance,
+            uhrp: args.uhrp,
+          })
+        : parseProvenanceV2(args.provenance)
     if (!provenance) throw new Error('Missing BRC-150 provenance')
     if (
       args.intent.buyer.toLowerCase() !== active.identityKey.toLowerCase() ||
