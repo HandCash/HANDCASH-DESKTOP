@@ -3136,6 +3136,45 @@ a.history-row-link:focus-visible,
   min-width: 36px !important;
   max-width: 56px !important;
 }}
+/* Rust ArtworkImage renders a direct <img> without TS's .deferred-image wrapper;
+   size Activity row thumbnails, stack faces, and app-badge avatars within their 36px/16px frames. */
+.history-icon > img,
+.history-icon > img.history-item-thumb {{
+  display: block;
+  width: 34px;
+  height: 34px;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: var(--hc-radius);
+}}
+.history-icon > img.history-asset-logo {{
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+}}
+.history-icon-stack-face {{
+  overflow: hidden;
+  border-radius: 8px;
+}}
+.history-icon-stack-face > img {{
+  display: block;
+  width: 32px;
+  height: 32px;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 8px;
+}}
+.history-app-badge [data-aeon-part="avatar"] > img {{
+  display: block;
+  width: 12px;
+  height: 12px;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+}}
 /* aeon-native does not implement CSS subgrid; lay out wallet-details cleanly at full width */
 .wallet-details {{
   display: flex;

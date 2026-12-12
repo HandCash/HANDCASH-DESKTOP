@@ -611,3 +611,90 @@ fn inspect_activity_list_layout_wide_and_compact() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn activity_row_button_images_never_overflow_icon_frame() {
+    #[component]
+    fn LargeImgActivityHarness() -> Element {
+        let ov = build_theme_override_css(&ResolvedTheme::dark_handcash());
+        let big_img = aeon_native::ImageAttr::new(
+            aeon_native::ImagePixels::rgba8(256, 256, vec![0xff; 256 * 256 * 4]).unwrap(),
+        )
+        .into_attr_value();
+        let scoped = SCOPED_SHEETS.as_str();
+        rsx! {
+            style { "{scoped}" }
+            style { "{ov}" }
+            div {
+                class: "{ROOT_CLASSES}",
+                "data-hc": "",
+                "data-platform": PLATFORM,
+                "data-aeon-theme": "handcash",
+                "data-aeon-mode": "dark",
+                style: "width: 420px; height: 420px; display: flex; flex-direction: column;",
+                ul { class: "history-list",
+                    li {
+                        button {
+                            r#type: "button",
+                            class: "history-row history-row-btn",
+                            div { class: "history-icon-wrap",
+                                span { class: "history-icon-stack",
+                                    span { class: "history-icon-stack-face",
+                                        img { width: "28", height: "28", "aeon-image": big_img.clone() }
+                                    }
+                                }
+                                div { class: "history-icon",
+                                    img { class: "history-item-thumb", width: "34", height: "34", "aeon-image": big_img.clone() }
+                                }
+                                span { class: "history-app-badge",
+                                    span { "data-aeon-part": "avatar",
+                                        img { width: "12", height: "12", "aeon-image": big_img.clone() }
+                                    }
+                                }
+                            }
+                            div { class: "history-body",
+                                strong { class: "history-title", "Pixel Fox #7" }
+                                span { class: "history-when", "2 hours ago" }
+                            }
+                            div { class: "history-amount-block",
+                                span { class: "history-amount", "1 item" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    handcash_app::theme::register_bundled_fonts();
+    let dom = VirtualDom::new(LargeImgActivityHarness);
+    let session = AeonNativeSession::from_virtual_dom(dom, 420.0, 420.0);
+
+    let mut img_count = 0usize;
+    for node in session.tree.nodes.iter().flatten() {
+        if node.tag() == Some("img") {
+            let rect = session.layout.get(node.id).expect("img layout").abs_rect;
+            assert!(
+                rect.width <= 36.5 && rect.height <= 36.5,
+                "Activity row button <img> overflowed 36px icon frame: class={:?} rect={rect:?}",
+                node.attr("class")
+            );
+            img_count += 1;
+        }
+    }
+    assert_eq!(img_count, 3, "expected 3 Activity row images (stack, thumb, app-badge)");
+
+    let btn = session
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .find(|n| n.attr("class").is_some_and(|c| c.contains("history-row-btn")))
+        .map(|n| n.id)
+        .expect("history-row-btn");
+    let btn_rect = session.layout.get(btn).unwrap().abs_rect;
+    assert!(
+        btn_rect.height <= 80.0,
+        "Activity row button expanded vertically due to oversized image: rect={btn_rect:?}"
+    );
+}
