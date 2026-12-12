@@ -291,7 +291,7 @@ describe('BRC-48 one-sat market offer', () => {
     expect(mayAbortOffer(actor.getSnapshot())).toBe(false)
   })
 
-  it('refunds the one-sat offer deposit to seller and pins market origins', () => {
+  it('refunds the one-sat offer deposit to seller and allows any non-empty market origin', () => {
     expect(calculateMarketSettlement(101)).toEqual({
       priceSats: 101,
       sellerSats: 97,
@@ -299,7 +299,10 @@ describe('BRC-48 one-sat market offer', () => {
     })
     expect(isMarketListingOrigin('brc-cloud.bcryderman.workers.dev')).toBe(true)
     expect(isMarketListingOrigin('handcash-market-v2.pages.dev')).toBe(true)
-    expect(isMarketListingOrigin('evil.workers.dev')).toBe(false)
+    expect(isMarketListingOrigin('compliance-test.example')).toBe(true)
+    expect(isMarketListingOrigin('localhost:3000')).toBe(true)
+    expect(isMarketListingOrigin('')).toBe(false)
+    expect(isMarketListingOrigin(undefined)).toBe(false)
   })
 })
 

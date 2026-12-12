@@ -115,7 +115,6 @@ import {
   createMarketPurchaseIntent,
   getMarketSettlementReceipt,
   getMarketSaleStatus,
-  isMarketListingOrigin,
   markMarketListingPublishFailed,
   markMarketListingPublished,
   MarketListingError,
@@ -1362,35 +1361,8 @@ async function handleBrc100RequestInner(
     }
   }
 
-  if (
-    [
-      'createMarketListingAdvert',
-      'createMarketPurchaseIntent',
-      'verifyMarketListingProvenance',
-      'purchaseMarketListing',
-      'getMarketSettlementReceipt',
-      'createCancelMarketListingAdvert',
-      'getMarketListingStatus',
-      'markMarketListingPublishFailed',
-      'markMarketListingPublished',
-    ].includes(method) &&
-    !isMarketListingOrigin(originator)
-  ) {
-    const normalized = normalizeOrigin(originator)
-    const isLocal = normalized === 'localhost' || normalized === '127.0.0.1'
-    return {
-      status: 403,
-      body: JSON.stringify({
-        status: 'error',
-        code: 'MARKET_ORIGIN_DENIED',
-        description:
-          'Market listing is only available to HandCash market hosts.' +
-          (isLocal && !trustsLocalHandCashHosts()
-            ? ' Enable Settings → Labs → Local HandCash hosts to test from localhost.'
-            : ''),
-      }),
-    }
-  }
+  // Market listing methods are open to any connected origin behind their
+  // existing per-action user confirmation prompts (ACTION_BRC100_METHODS).
 
   // Mint / clear stay HandCash-hosted. Read (`getClaimedCloudHandle`) is open to
   // any authenticated app — Free Radio already proved the identity key and needs
@@ -1920,9 +1892,7 @@ async function handleBrc100RequestInner(
         result = filterTokenOutputsForOrigin(originator, result, tokenViewRequest)
       } else if (isItemBasket(basket)) {
         result = filterItemOutputsForOrigin(originator, result, itemViewRequest)
-        if (isMarketListingOrigin(originator)) {
-          result = await addMarketOriginVerdictsAsync(result)
-        }
+        result = await addMarketOriginVerdictsAsync(result)
       }
     }
 

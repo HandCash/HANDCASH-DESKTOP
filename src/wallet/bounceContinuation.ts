@@ -6,8 +6,9 @@
  * back. The wallet already holds the signed deposit, so it finishes the
  * round trip itself and the page's later call is a cache hit.
  */
+import { normalizeAppHost } from './appIdentity'
 import { errorText } from './errorText'
-import { isMarketListingOrigin } from './marketListing'
+import { trustsLocalHandCashHosts } from './labs'
 import { alreadyInternalizedError } from './peerIngestHelpers'
 
 const DERIVATION_PART = /^[A-Za-z0-9+/_=-]{1,128}$/
@@ -46,9 +47,25 @@ export function bounceDepositFromCreateAction(request: unknown): BounceDeposit |
   return null
 }
 
+function isBounceOrigin(origin: string | undefined): boolean {
+  const host = normalizeAppHost(origin)
+  const bare = (host.split(':')[0] ?? host).toLowerCase()
+  if (bare === 'localhost' || bare === '127.0.0.1') return trustsLocalHandCashHosts()
+  return (
+    bare === 'handcash.io' ||
+    bare === 'www.handcash.io' ||
+    bare === 'market.handcash.io' ||
+    bare === 'preprod-market.handcash.io' ||
+    bare === 'market-v2.handcash.io' ||
+    bare === 'handcash-market-v2.pages.dev' ||
+    bare === 'brc-cloud.handcash.io' ||
+    bare === 'brc-cloud.bcryderman.workers.dev'
+  )
+}
+
 export function bounceRefundUrl(originator: string | undefined): string | null {
   const host = originator?.trim()
-  if (!host || !isMarketListingOrigin(host)) return null
+  if (!host || !isBounceOrigin(host)) return null
   const bare = (host.split(':')[0] ?? host).toLowerCase()
   const proto = bare === 'localhost' || bare === '127.0.0.1' ? 'http' : 'https'
   return `${proto}://${host}/v1/tx-bounce/refund`

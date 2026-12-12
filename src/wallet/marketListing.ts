@@ -25,7 +25,6 @@ import { durableGetItem, durableSetItem } from './durableStorage'
 import { accountLocalKey } from './accountLocalKeys'
 import { runExclusiveSpend } from './spendGuard'
 import { isAlreadySpentListingFailure } from './spendVerdict'
-import { trustsLocalHandCashHosts } from './labs'
 import {
   buildCollectableCustomInstructions,
   completeProvenanceForPublish,
@@ -415,19 +414,14 @@ export function buildMarketHeldRemittance(args: {
   }
 }
 
+/**
+ * Market listing methods are open to any connected app origin behind the
+ * per-action user confirmation prompt rather than pinned to HandCash hosts.
+ */
 export function isMarketListingOrigin(origin: string | undefined): boolean {
+  if (!origin || !origin.trim()) return false
   const host = normalizeAppHost(origin)
-  const bare = (host.split(':')[0] ?? host).toLowerCase()
-  if (bare === 'localhost' || bare === '127.0.0.1') return trustsLocalHandCashHosts()
-  return (
-    bare === 'handcash.io' ||
-    bare === 'www.handcash.io' ||
-    bare === 'market.handcash.io' ||
-    bare === 'preprod-market.handcash.io' ||
-    bare === 'market-v2.handcash.io' ||
-    bare === 'handcash-market-v2.pages.dev' ||
-    bare === 'brc-cloud.bcryderman.workers.dev'
-  )
+  return host.length > 0 && host !== 'unknown-app'
 }
 
 /** Field order is protocol and mirrors BRC-CLOUD/src/listingAdvert.js. */

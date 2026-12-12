@@ -1687,9 +1687,7 @@ fn pre_dispatch_refusal(
         | "getMarketSettlementReceipt"
         | "markMarketListingPublished"
         | "markMarketListingPublishFailed" => {
-            if let Err(reply) = crate::market_native::preflight_market_origin_only(services, origin) {
-                return Some(reply);
-            }
+            // Open to any connected origin; mutating intent signing still requires per-action consent.
         }
         "purchaseMarketListing" => {
             if let Err(reply) = crate::market_native::preflight_purchase_market_listing(services, summary, origin, body) {
@@ -8039,18 +8037,24 @@ mod brc100_extended_tests {
             expires_at: None,
         });
 
-        // 1. Non-market origin is refused with 403 MARKET_ORIGIN_DENIED before prompting.
-        let evil_headers = HashMap::from([("origin".into(), "https://evil.example".into())]);
-        let denied = super::handle_brc100_request(
+        // 1. Connected third-party origin is not refused with MARKET_ORIGIN_DENIED; it reaches listing validation.
+        let third_party_headers = HashMap::from([("origin".into(), "https://evil.example".into())]);
+        let reached = super::handle_brc100_request(
             &svc,
             "POST",
             "/purchaseMarketListing",
-            &evil_headers,
+            &third_party_headers,
             "{}",
         );
-        assert_eq!(denied.status, 403);
-        assert!(denied.body.contains("MARKET_ORIGIN_DENIED"));
-        assert!(!denied.body.contains("UNKNOWN_METHOD"));
+        assert_eq!(reached.status, 400);
+        assert!(reached.body.contains("INVALID_PARAM"));
+        assert!(!reached.body.contains("MARKET_ORIGIN_DENIED"));
+        assert!(!reached.body.contains("UNKNOWN_METHOD"));
+        // Mutating market methods remain sensitive and require per-action user confirmation.
+        assert!(super::sensitive_method("createMarketListingAdvert"));
+        assert!(super::sensitive_method("createMarketPurchaseIntent"));
+        assert!(super::sensitive_method("purchaseMarketListing"));
+        assert!(super::sensitive_method("createCancelMarketListingAdvert"));
 
         // 2. Allowed market origin passes origin check and reaches listing validation (never UNKNOWN_METHOD).
         let market_headers = HashMap::from([("origin".into(), "https://market.handcash.io".into())]);

@@ -3,7 +3,7 @@
 //! Mirrors `src/wallet/brc100Handler.ts`, `src/wallet/marketListing.ts`, and `src/wallet/marketSettlement.ts`.
 
 use crate::brc100_native::normalize_origin_host;
-use crate::state::{now_ms, AppServices, LabFeature, SessionSummary};
+use crate::state::{now_ms, AppServices, SessionSummary};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use handcash_bitcoin::beef::Beef;
@@ -303,22 +303,10 @@ fn err_reply(status: u16, code: &str, description: &str) -> BridgeReply {
 }
 
 /// 1:1 with `isMarketListingOrigin` in `src/wallet/marketListing.ts`.
-pub fn is_market_listing_origin(services: &AppServices, origin: &str) -> bool {
-    let host = normalize_origin_host(origin);
-    let bare = host.split(':').next().unwrap_or(&host).to_ascii_lowercase();
-    if bare == "localhost" || bare == "127.0.0.1" {
-        return services.lab_enabled(LabFeature::LocalHandCashHosts);
-    }
-    matches!(
-        bare.as_str(),
-        "handcash.io"
-            | "www.handcash.io"
-            | "market.handcash.io"
-            | "preprod-market.handcash.io"
-            | "market-v2.handcash.io"
-            | "handcash-market-v2.pages.dev"
-            | "brc-cloud.handcash.io"
-    )
+/// Market listing methods are open to any connected app origin behind per-action
+/// user confirmation, rather than restricted to hardcoded HandCash hosts.
+pub fn is_market_listing_origin(_services: &AppServices, origin: &str) -> bool {
+    !normalize_origin_host(origin).is_empty()
 }
 
 /// 1:1 with `calculateMarketSettlement` in `src/wallet/marketListing.ts`.
@@ -1043,18 +1031,11 @@ async fn hydrate_market_listing_for_purchase(
 
 /// Pre-consent validation for `purchaseMarketListing` (runs before user approval modal).
 pub fn preflight_purchase_market_listing(
-    services: &AppServices,
+    _services: &AppServices,
     summary: &SessionSummary,
-    origin: &str,
+    _origin: &str,
     body: &Value,
 ) -> Result<(), BridgeReply> {
-    if !is_market_listing_origin(services, origin) {
-        return Err(err_reply(
-            403,
-            "MARKET_ORIGIN_DENIED",
-            "Market listing is only available to HandCash market hosts.",
-        ));
-    }
     if summary.chain != "main" {
         return Err(err_reply(
             400,
@@ -2221,26 +2202,13 @@ fn body_beef_bytes(body: &Value, expected_txid: &str) -> Option<Vec<u8>> {
     Some(raw)
 }
 
-/// Pre-consent check for market origin only (used by read/status/intent endpoints).
-pub fn preflight_market_origin_only(services: &AppServices, origin: &str) -> Result<(), BridgeReply> {
-    if !is_market_listing_origin(services, origin) {
-        return Err(err_reply(
-            403,
-            "MARKET_ORIGIN_DENIED",
-            "Market listing is only available to HandCash market hosts.",
-        ));
-    }
-    Ok(())
-}
-
 /// Pre-consent validation for `createMarketListingAdvert`.
 pub fn preflight_create_market_listing_advert(
-    services: &AppServices,
+    _services: &AppServices,
     summary: &SessionSummary,
-    origin: &str,
+    _origin: &str,
     body: &Value,
 ) -> Result<(), BridgeReply> {
-    preflight_market_origin_only(services, origin)?;
     if summary.chain != "main" {
         return Err(err_reply(
             400,
@@ -3224,10 +3192,9 @@ fn create_token_market_listing_advert(
 pub fn preflight_create_cancel_market_listing_advert(
     services: &AppServices,
     summary: &SessionSummary,
-    origin: &str,
+    _origin: &str,
     body: &Value,
 ) -> Result<(), BridgeReply> {
-    preflight_market_origin_only(services, origin)?;
     if summary.chain != "main" {
         return Err(err_reply(
             400,
@@ -4618,7 +4585,10 @@ mod tests {
         let svc = AppServices::open_in(dir.clone(), false).unwrap();
         assert!(is_market_listing_origin(&svc, "https://brc-cloud.handcash.io"));
         assert!(is_market_listing_origin(&svc, "https://market.handcash.io"));
-        assert!(!is_market_listing_origin(&svc, "https://brc-cloud.bcryderman.workers.dev"));
+        assert!(is_market_listing_origin(&svc, "https://brc-cloud.bcryderman.workers.dev"));
+        assert!(is_market_listing_origin(&svc, "https://compliance-test.example"));
+        assert!(is_market_listing_origin(&svc, "http://localhost:3000"));
+        assert!(!is_market_listing_origin(&svc, ""));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
