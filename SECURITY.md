@@ -38,4 +38,4 @@ To help us triage and fix the issue quickly, please include:
 
 We gratefully acknowledge security researchers and contributors who help strengthen HandCash Desktop:
 
-- **[BMX-Casey94](https://github.com/BMX-Casey94)** — Honourable mention and sincere thanks for her comprehensive independent Rust security audit ([`HC-Rust-Audit`](https://github.com/BMX-Casey94/HC-Rust-Audit)), whose findings directly guided hardening across the native Rust workspace.
+- **[BMX-Casey94](https://github.com/BMX-Casey94)** — Honourable mention and sincere thanks for their comprehensive independent Rust security audit ([`HC-Rust-Audit`](https://github.com/BMX-Casey94/HC-Rust-Audit)), whose findings directly guided hardening across the native Rust workspace.

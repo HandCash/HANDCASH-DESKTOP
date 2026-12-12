@@ -142,7 +142,8 @@ vi.mock('../durableStorage', () => ({
   durableGetItem: (key: string) => durable.get(key) ?? null,
   durableSetItem: (key: string, value: string) => (durable.set(key, value), true),
 }))
-vi.mock('../appActivity', () => ({ recordAppActivity: () => {}, WALLET_ACTIVITY_ORIGIN: 'handcash' }))
+const activityLog: Array<Record<string, unknown>> = []
+vi.mock('../appActivity', () => ({ recordAppActivity: (entry: Record<string, unknown>) => activityLog.push(entry), WALLET_ACTIVITY_ORIGIN: 'handcash' }))
 vi.mock('../deviceSync', () => ({ scheduleHistoryBackupPush: () => {} }))
 vi.mock('../peerIngestHelpers', () => ({ withRestoredInternalizeStatus: (_: string, run: () => Promise<unknown>) => run() }))
 vi.mock('../signedSendLifecycle', () => ({
@@ -225,6 +226,7 @@ const boxOf = (install: Install) => boxes.get(install.identityKey) ?? []
 describe('open BNT wallet', () => {
   beforeEach(() => {
     registered.length = 0
+    activityLog.length = 0
     setLtcAnchorForTest({ check: async () => ({ kind: 'buried' }) })
   })
 
@@ -616,5 +618,44 @@ describe('open BNT wallet', () => {
     await as(gina, () => transferBntAsset({ assetId: token.assetId, recipient: frank.identityKey, amount: '40' }))
     await as(frank, () => serveBntBox({ force: true }))
     expect(await balanceOf(frank, token.assetId)).toBe('1000')
+  })
+
+  it('records both sent and received activity on self-send like payments, and only sent for peer transfers', async () => {
+    const owner = makeInstall()
+    const peer = makeInstall()
+    const token = await as(owner, () => issueBntAsset({ kind: 'token', sym: 'SELF', supply: '500', dec: 2 }))
+    activityLog.length = 0
+
+    const selfSent = await as(owner, () =>
+      transferBntAsset({ assetId: token.assetId, recipient: owner.identityKey, amount: '150' }),
+    )
+    expect(selfSent.delivered).toBe(true)
+    expect(await balanceOf(owner, token.assetId)).toBe('500')
+    expect(activityLog).toHaveLength(2)
+    expect(activityLog[0]).toMatchObject({
+      kind: 'spent',
+      method: 'send-token',
+      txid: selfSent.txid,
+      sats: 0,
+    })
+    expect(activityLog[1]).toMatchObject({
+      kind: 'earned',
+      method: 'receive-token',
+      txid: selfSent.txid,
+      sats: 0,
+      from: owner.identityKey,
+    })
+
+    // Peer transfer records only the outgoing spent row on the sender.
+    activityLog.length = 0
+    const peerSent = await as(owner, () =>
+      transferBntAsset({ assetId: token.assetId, recipient: peer.identityKey, amount: '50' }),
+    )
+    expect(activityLog).toHaveLength(1)
+    expect(activityLog[0]).toMatchObject({
+      kind: 'spent',
+      method: 'send-token',
+      txid: peerSent.txid,
+    })
   })
 })

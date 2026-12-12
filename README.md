@@ -165,4 +165,4 @@ spend authority. Parameters and verification are documented in
 
 ## Acknowledgements
 
-- **[BMX-Casey94](https://github.com/BMX-Casey94)** — Honourable mention and sincere thanks for her comprehensive Rust security audit ([`BMX-Casey94/HC-Rust-Audit`](https://github.com/BMX-Casey94/HC-Rust-Audit)), helping harden the HandCash Desktop Rust codebase. See [`SECURITY.md`](SECURITY.md) for security reporting and contributor acknowledgements.
+- **[BMX-Casey94](https://github.com/BMX-Casey94)** — Honourable mention and sincere thanks for their comprehensive Rust security audit ([`BMX-Casey94/HC-Rust-Audit`](https://github.com/BMX-Casey94/HC-Rust-Audit)), helping harden the HandCash Desktop Rust codebase. See [`SECURITY.md`](SECURITY.md) for security reporting and contributor acknowledgements.

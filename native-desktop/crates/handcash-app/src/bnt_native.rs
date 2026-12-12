@@ -4239,6 +4239,11 @@ pub fn transfer_bnt_asset(
     } else {
         "send-token"
     };
+    let receive_method = if deploy.fields.kind == BntKind::Item {
+        "receive-collectable"
+    } else {
+        "receive-token"
+    };
     let mut transfer_item_payload = json!({
         "name": deploy.fields.sym.as_deref().or(deploy.fields.name.as_deref()).unwrap_or("Token"),
         "symbol": deploy.fields.sym.as_deref(),
@@ -4252,6 +4257,11 @@ pub fn transfer_bnt_asset(
         transfer_item_payload["imageUrl"] = Value::String(icon_url.clone());
         transfer_item_payload["icon"] = Value::String(icon_url);
     }
+    let activity_at = now_ms();
+    let rejected = matches!(
+        sent.delivery_state,
+        handcash_engine::SendDeliveryState::Rejected { .. }
+    );
     services.record_app_activity(
         summary,
         json!({
@@ -4264,10 +4274,30 @@ pub fn transfer_bnt_asset(
             "status": "complete",
             "description": format!("Sent {label}"),
             "counterparty": recipient,
-            "at": now_ms(),
+            "at": activity_at,
             "item": transfer_item_payload,
         }),
     );
+    if to_self && !rejected {
+        services.record_app_activity(
+            summary,
+            json!({
+                "id": format!("bnt-receive:{}", sent.txid),
+                "kind": "earned",
+                "method": receive_method,
+                "origin": "handcash",
+                "txid": sent.txid,
+                "sats": 0,
+                "status": "complete",
+                "description": format!("Received {label}"),
+                "from": summary.identity_key,
+                "counterparty": summary.identity_key,
+                "at": activity_at.saturating_add(1),
+                "item": transfer_item_payload,
+            }),
+        );
+    }
+    services.bump_patch();
 
     BridgeReply {
         status: 200,
@@ -6822,6 +6852,11 @@ pub fn transfer_countersigned_asset(
     } else {
         "send-token"
     };
+    let receive_method = if deploy.fields.kind == BntKind::Item {
+        "receive-collectable"
+    } else {
+        "receive-token"
+    };
     let mut transfer_item_payload = json!({
         "name": deploy.fields.sym.as_deref().or(deploy.fields.name.as_deref()).unwrap_or("Token"),
         "symbol": deploy.fields.sym.as_deref(),
@@ -6835,6 +6870,11 @@ pub fn transfer_countersigned_asset(
         transfer_item_payload["imageUrl"] = Value::String(icon_url.clone());
         transfer_item_payload["icon"] = Value::String(icon_url);
     }
+    let activity_at = now_ms();
+    let rejected = matches!(
+        sent.delivery_state,
+        handcash_engine::SendDeliveryState::Rejected { .. }
+    );
     services.record_app_activity(
         summary,
         json!({
@@ -6847,10 +6887,30 @@ pub fn transfer_countersigned_asset(
             "status": "complete",
             "description": format!("Sent {label}"),
             "counterparty": recipient,
-            "at": now_ms(),
+            "at": activity_at,
             "item": transfer_item_payload,
         }),
     );
+    if to_self && !rejected {
+        services.record_app_activity(
+            summary,
+            json!({
+                "id": format!("bnt-receive:{}", sent.txid),
+                "kind": "earned",
+                "method": receive_method,
+                "origin": "handcash",
+                "txid": sent.txid,
+                "sats": 0,
+                "status": "complete",
+                "description": format!("Received {label}"),
+                "from": summary.identity_key,
+                "counterparty": summary.identity_key,
+                "at": activity_at.saturating_add(1),
+                "item": transfer_item_payload,
+            }),
+        );
+    }
+    services.bump_patch();
 
     let accepted_by = if deploy.phase.as_deref() == Some("released") {
         "released"
@@ -8396,6 +8456,194 @@ mod tests {
         );
         assert_eq!(fail_retire.status, 400);
         assert!(fail_retire.body.contains("BNT_NOT_HELD"), "body={}", fail_retire.body);
+
+        services.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_send_bnt_and_ipt_tokens_record_both_sent_and_received_activity() {
+        let (dir, services, summary, deriver) = seed_test_funding_wallet("self-send-token-act");
+        let mut patch_rx = services.subscribe_patches();
+
+        // 1. Issue open BNT token (1000 units, dec 2) and send 250 units to self.
+        let issue = issue_bnt_asset(
+            &services,
+            &summary,
+            &deriver,
+            &json!({ "kind": "token", "sym": "SELF", "supply": "1000", "dec": 2 }),
+            Some("handcash".into()),
+        );
+        assert_eq!(issue.status, 200, "issue failed: {}", issue.body);
+        let asset_id = serde_json::from_str::<Value>(&issue.body).unwrap()["assetId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let _ = patch_rx.borrow_and_update();
+
+        let self_xfer = transfer_bnt_asset(
+            &services,
+            &summary,
+            &deriver,
+            &json!({ "assetId": asset_id, "recipient": summary.identity_key, "amount": "250" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(self_xfer.status, 200, "self transfer failed: {}", self_xfer.body);
+        let self_txid = serde_json::from_str::<Value>(&self_xfer.body).unwrap()["txid"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(patch_rx.has_changed().unwrap_or(false), "self-send must bump snapshot patch");
+
+        let snap = services.read_snapshot();
+        let rows_for_tx: Vec<_> = snap
+            .activity
+            .iter()
+            .filter(|r| r.txid.as_deref() == Some(self_txid.as_str()))
+            .collect();
+        assert_eq!(
+            rows_for_tx.len(),
+            2,
+            "expected both Sent and Received activity rows for self-sent token, got: {:?}",
+            rows_for_tx
+                .iter()
+                .map(|r| (&r.activity_id, &r.direction, &r.kind, &r.title, snap.activity_meta.get(&r.activity_id).and_then(|m| m.method.as_deref())))
+                .collect::<Vec<_>>()
+        );
+        let out_row = rows_for_tx
+            .iter()
+            .find(|r| r.direction == "out")
+            .expect("missing outgoing send-token row");
+        let in_row = rows_for_tx
+            .iter()
+            .find(|r| r.direction == "in")
+            .expect("missing incoming receive-token row");
+        assert_eq!(
+            snap.activity_meta.get(&out_row.activity_id).and_then(|m| m.method.as_deref()),
+            Some("send-token")
+        );
+        assert_eq!(
+            snap.activity_meta.get(&in_row.activity_id).and_then(|m| m.method.as_deref()),
+            Some("receive-token")
+        );
+        assert_eq!(
+            crate::ui::activity::activity_row_title(out_row, snap.activity_meta.get(&out_row.activity_id)),
+            "Sent 2.5 SELF"
+        );
+        assert_eq!(
+            crate::ui::activity::activity_row_title(in_row, snap.activity_meta.get(&in_row.activity_id)),
+            "Received 2.5 SELF"
+        );
+        assert!(in_row.sort_ts_ms >= out_row.sort_ts_ms);
+        let self_asset = snap
+            .bnt_assets
+            .iter()
+            .find(|a| a.asset_id == asset_id)
+            .expect("SELF asset in snapshot");
+        assert_eq!(self_asset.balance, "1000");
+
+        // 2. Peer send must only record the outgoing row (no self-receive).
+        let peer_ik = handcash_primitives::keys::SecretKeyBytes::random()
+            .public_key_hex()
+            .unwrap();
+        let peer_xfer = transfer_bnt_asset(
+            &services,
+            &summary,
+            &deriver,
+            &json!({ "assetId": asset_id, "recipient": peer_ik, "amount": "100" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(peer_xfer.status, 200, "peer transfer failed: {}", peer_xfer.body);
+        let peer_txid = serde_json::from_str::<Value>(&peer_xfer.body).unwrap()["txid"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let snap2 = services.read_snapshot();
+        let peer_rows: Vec<_> = snap2
+            .activity
+            .iter()
+            .filter(|r| r.txid.as_deref() == Some(peer_txid.as_str()))
+            .collect();
+        assert_eq!(peer_rows.len(), 1, "peer send should only have outgoing row");
+        assert_eq!(peer_rows[0].direction, "out");
+
+        // 3. Countersigned IPT self-send also records both Sent and Received rows.
+        let ipt_issue = issue_countersigned_asset(
+            &services,
+            &summary,
+            &deriver,
+            &json!({ "kind": "token", "sym": "SIPT", "supply": "500" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(ipt_issue.status, 200, "ipt issue failed: {}", ipt_issue.body);
+        let ipt_id = serde_json::from_str::<Value>(&ipt_issue.body).unwrap()["assetId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let ipt_self = transfer_countersigned_asset(
+            &services,
+            &summary,
+            &deriver,
+            &json!({ "assetId": ipt_id, "recipient": summary.identity_key, "amount": "50" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(ipt_self.status, 200, "ipt self transfer failed: {}", ipt_self.body);
+        let ipt_txid = serde_json::from_str::<Value>(&ipt_self.body).unwrap()["txid"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let snap3 = services.read_snapshot();
+        let ipt_rows: Vec<_> = snap3
+            .activity
+            .iter()
+            .filter(|r| r.txid.as_deref() == Some(ipt_txid.as_str()))
+            .collect();
+        assert_eq!(
+            ipt_rows.len(),
+            2,
+            "expected both Sent and Received activity rows for self-sent IPT token, got: {:?}",
+            ipt_rows
+                .iter()
+                .map(|r| (&r.activity_id, &r.direction, &r.kind, &r.title))
+                .collect::<Vec<_>>()
+        );
+        assert!(ipt_rows.iter().any(|r| r.direction == "out"));
+        assert!(ipt_rows.iter().any(|r| r.direction == "in"));
+
+        // 4. Open BNT item self-send records both send-collectable and receive-collectable.
+        let item_issue = issue_bnt_asset(
+            &services,
+            &summary,
+            &deriver,
+            &json!({ "kind": "item", "name": "Compass" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(item_issue.status, 200, "item issue failed: {}", item_issue.body);
+        let item_id = serde_json::from_str::<Value>(&item_issue.body).unwrap()["assetId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let item_self = transfer_bnt_asset(
+            &services,
+            &summary,
+            &deriver,
+            &json!({ "assetId": item_id, "recipient": summary.identity_key, "amount": "1" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(item_self.status, 200, "item self transfer failed: {}", item_self.body);
+        let item_txid = serde_json::from_str::<Value>(&item_self.body).unwrap()["txid"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let snap4 = services.read_snapshot();
+        let item_rows: Vec<_> = snap4
+            .activity
+            .iter()
+            .filter(|r| r.txid.as_deref() == Some(item_txid.as_str()))
+            .collect();
+        assert_eq!(item_rows.len(), 2, "expected Sent and Received rows for self-sent BNT item");
+        assert!(item_rows.iter().any(|r| r.direction == "out" && snap4.activity_meta.get(&r.activity_id).and_then(|m| m.method.as_deref()) == Some("send-collectable")));
+        assert!(item_rows.iter().any(|r| r.direction == "in" && snap4.activity_meta.get(&r.activity_id).and_then(|m| m.method.as_deref()) == Some("receive-collectable")));
 
         services.lock();
         let _ = std::fs::remove_dir_all(&dir);

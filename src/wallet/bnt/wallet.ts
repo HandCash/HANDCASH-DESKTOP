@@ -1483,7 +1483,20 @@ export async function transferBntAsset(args: TransferArgs): Promise<TransferBntR
         delivered = await deliverEntry(active, entry)
       }
       chart.send({ type: delivered ? 'DELIVERED' : 'QUEUED' })
-      recordAppActivity({ origin: WALLET_ACTIVITY_ORIGIN, kind: 'spent', sats: 0, method: deploy.fields.kind === 'item' ? 'send-collectable' : 'send-token', note: `Sent ${label}`, txid: signed.txid, item: bntActivityItem(active, assetId, deploy.fields, amount) })
+      const activityItem = bntActivityItem(active, assetId, deploy.fields, amount)
+      recordAppActivity({ origin: WALLET_ACTIVITY_ORIGIN, kind: 'spent', sats: 0, method: deploy.fields.kind === 'item' ? 'send-collectable' : 'send-token', note: `Sent ${label}`, txid: signed.txid, item: activityItem })
+      if (toSelf) {
+        recordAppActivity({
+          origin: WALLET_ACTIVITY_ORIGIN,
+          kind: 'earned',
+          sats: 0,
+          method: deploy.fields.kind === 'item' ? 'receive-collectable' : 'receive-token',
+          note: `Received ${label}`,
+          txid: signed.txid,
+          item: activityItem,
+          from: self,
+        })
+      }
       scheduleHistoryBackupPush('bnt')
       log('transfer', startedAt)
       return { assetId, txid: signed.txid, amount: amount.toString(), recipient, delivered }

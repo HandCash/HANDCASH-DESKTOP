@@ -221,7 +221,11 @@ fn process_block(src: &str, out: &mut String) {
         i = (close + 1).min(b.len());
         if let Some(at) = prelude.strip_prefix('@') {
             let name = at.split(|c: char| !is_ident_char(c)).next().unwrap_or("");
-            out.push_str(prelude);
+            if name == "container" {
+                out.push_str(&rewrite_container_prelude(prelude));
+            } else {
+                out.push_str(prelude);
+            }
             if matches!(
                 name,
                 "media" | "supports" | "layer" | "container" | "document"
@@ -238,6 +242,36 @@ fn process_block(src: &str, out: &mut String) {
         }
         emit_style_rule(prelude, body, out);
     }
+}
+
+/// Hoists tab- and child-panel `@container` queries onto the always-mounted
+/// `.wallet-nav-stage` container so switching tabs never changes aeon-native's
+/// active `container_sizes` map (which otherwise clears `computed` and triggers
+/// a full-tree CSS + Taffy rebuild on every tab switch).
+fn rewrite_container_prelude(prelude: &str) -> String {
+    let rest = prelude
+        .strip_prefix("@container")
+        .map(str::trim_start)
+        .unwrap_or("");
+    if rest.starts_with('(') {
+        return format!("@container wallet-nav-stage {rest}");
+    }
+    for nav_name in [
+        "identity-panel",
+        "connected-apps",
+        "friends",
+        "receive",
+        "send",
+        "swap",
+        "collect-inventory",
+    ] {
+        if let Some(after) = rest.strip_prefix(nav_name) {
+            if after.starts_with(|c: char| c.is_ascii_whitespace() || c == '(') {
+                return format!("@container wallet-nav-stage {}", after.trim_start());
+            }
+        }
+    }
+    prelude.to_string()
 }
 
 fn emit_style_rule(prelude: &str, body: &str, out: &mut String) {
@@ -578,9 +612,18 @@ fn rewrite_has_clauses(sel: &str) -> Option<String> {
 
 pub fn rewrite_selector(raw_sel: &str) -> (Cond, String) {
     let normalized = normalize_selector_ws(raw_sel);
-    let Some(sel_owned) = rewrite_has_clauses(&normalized) else {
+    let Some(mut sel_owned) = rewrite_has_clauses(&normalized) else {
         return (Cond::Never, String::new());
     };
+    // Avoid dynamic sibling combinators (`:focus-visible + ...`): a single such rule sets
+    // `has_dynamic_sibling = true` in aeon-native, causing every hover on an Activity `<li>`
+    // to invalidate all following sibling rows and their descendants.
+    if sel_owned.contains(".collect-select input:focus-visible + span") {
+        sel_owned = sel_owned.replace(
+            ".collect-select input:focus-visible + span",
+            ".collect-select:focus-within > span",
+        );
+    }
     let sel = sel_owned.as_str();
     let Some(after_html) = sel.strip_prefix("html") else {
         return (Cond::Always, sel.to_string());
@@ -695,6 +738,21 @@ mod tests {
             !out.contains(":has("),
             "unrewritten :has() selector in SCOPED_SHEETS"
         );
+        // No dynamic sibling combinators (+ or ~ with :hover/:active/:focus/:placeholder-shown),
+        // which set has_dynamic_sibling=true in aeon-native and cause O(N) Activity hover invalidation.
+        for line in out.lines() {
+            let t = line.trim();
+            if t.starts_with('@') || t.ends_with(';') || t == "}" {
+                continue;
+            }
+            let is_dyn = [":hover", ":active", ":focus", ":placeholder-shown"]
+                .iter()
+                .any(|p| t.contains(p));
+            if is_dyn && (t.contains('+') || t.contains('~')) {
+                panic!("slow dynamic sibling selector in SCOPED_SHEETS: {t}");
+            }
+        }
+        assert!(out.contains("@container wallet-nav-stage (min-width: 560px)"));
         for line in out.lines() {
             let t = line.trim_start();
             assert!(

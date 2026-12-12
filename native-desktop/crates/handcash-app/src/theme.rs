@@ -941,6 +941,8 @@ html, body {{
   width: 100%;
   max-width: 100%;
   overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }}
 [data-aeon-scope="text-overflow"] [data-aeon-part="track"] {{
   display: inline-flex;
@@ -2494,7 +2496,7 @@ textarea,
 .collect-select input:indeterminate + span::after {{
   content: none;
 }}
-.collect-select input:focus-visible + span {{
+.collect-select:focus-within > span {{
   outline: 2px solid color-mix(in srgb, var(--hc-accent) 50%, transparent);
   outline-offset: 2px;
 }}
@@ -3176,6 +3178,44 @@ a.history-row-link:focus-visible,
   border-radius: 50%;
 }}
 /* aeon-native does not implement cqw/cqh container length units; bound deferred & fungible images to their frame. */
+/* Hoist tab/child container queries onto always-mounted .wallet-nav-stage and disable
+   per-tab / per-thumbnail container-type so tab switches and Activity scrolling never
+   mutate aeon-native's container_sizes map (avoiding full-tree CSS rebuilds). */
+.wallet-nav-stage {{
+  container-type: inline-size;
+  container-name: wallet-nav-stage;
+}}
+[data-aeon-scope="connected-apps"],
+.nav-section-body[data-aeon-scope="friends"],
+.identity-nav,
+.app-details-inline,
+.receive-panel,
+.send-panel,
+[data-aeon-scope="swap"],
+[data-aeon-scope="swap-offers"],
+.collectable-media > .deferred-image,
+.history-icon > .deferred-image,
+.history-icon-stack-face > .deferred-image,
+.collect-facepile-face > .deferred-image,
+.fungible-avatar > .deferred-image,
+.fungible-avatar[data-has-img] {{
+  container-type: normal;
+  container-name: none;
+}}
+/* Keep pointer hit-testing on the interactive button itself instead of firing redundant
+   hover transitions (and full relayout/repaint cycles) across decorative child spans. */
+button.history-row-btn *,
+.wallet-nav-tab *,
+button.friend-row-main *,
+button.collection-grid-main *,
+.wallet-actions [data-aeon-scope="button"] * {{
+  pointer-events: none;
+}}
+/* Clip Activity rows at their outer li bounds (padding 8px 12px > 4px badge overhang)
+   so aeon-native culls off-screen rows in O(1) while scrolling. */
+.history-list > li[data-aeon-scope="activity-row"] {{
+  overflow: hidden;
+}}
 .fungible-avatar > .deferred-image {{
   overflow: hidden;
 }}

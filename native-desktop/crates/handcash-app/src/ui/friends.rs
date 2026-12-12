@@ -16,7 +16,32 @@ use crate::ui::primitives::{PeerAvatar, ProfileFingerprint};
 use crate::ui::EmptyState;
 use aeon_ui::button;
 use dioxus::prelude::*;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::watch;
+
+static FRIENDS_REV_TX: OnceLock<watch::Sender<u64>> = OnceLock::new();
+
+fn friends_rev_tx() -> &'static watch::Sender<u64> {
+    FRIENDS_REV_TX.get_or_init(|| watch::channel(0u64).0)
+}
+
+/// Current monotonic friends-list revision (bumped on add/rename/remove/identity-sync).
+pub fn current_friends_rev() -> u64 {
+    *friends_rev_tx().borrow()
+}
+
+/// Subscribe to live friends-list updates for keep-alive panels.
+pub fn subscribe_friends_rev() -> watch::Receiver<u64> {
+    friends_rev_tx().subscribe()
+}
+
+/// Notify all mounted Friends / FriendDetails / Messages panels and wallet snapshots.
+pub fn notify_friends_changed(services: &AppServices) {
+    let tx = friends_rev_tx();
+    let next = tx.borrow().wrapping_add(1);
+    let _ = tx.send(next);
+    services.bump_patch();
+}
 
 /// 1:1 port of `src/components/FriendsPanel.tsx`.
 #[component]
@@ -25,10 +50,38 @@ pub fn FriendsPanel(
     view: Signal<CollectionView>,
     mut nav_child: Signal<Option<NavChild>>,
     #[props(default)] query_ext: Option<Signal<String>>,
+    #[props(default)] account_id: Option<String>,
+    #[props(default)] friends_rev: u64,
+    #[props(default = true)] is_visible: bool,
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
     let local_query = use_signal(String::new);
     let mut query = query_ext.unwrap_or(local_query);
+    let mut live_rev = use_signal(current_friends_rev);
+    {
+        let svc_sub = Arc::clone(&services);
+        use_future(move || {
+            let svc = Arc::clone(&svc_sub);
+            async move {
+                let mut fr_rx = subscribe_friends_rev();
+                let mut patch_rx = svc.subscribe_patches();
+                loop {
+                    tokio::select! {
+                        res = fr_rx.changed() => {
+                            if res.is_err() { break; }
+                            live_rev.set(*fr_rx.borrow());
+                        }
+                        res = patch_rx.changed() => {
+                            if res.is_err() { break; }
+                            let _ = *patch_rx.borrow();
+                            live_rev.set(current_friends_rev().wrapping_add(*patch_rx.borrow()));
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let _ = (*live_rev.read(), friends_rev, account_id.as_deref(), is_visible);
 
     let friends = services.list_friends();
     let q = query.read().trim().to_ascii_lowercase();
@@ -214,14 +267,19 @@ pub fn add_verified_friend(
     custom_label: Option<&str>,
 ) -> Result<FriendRecord, String> {
     let trimmed = recipient.trim();
-    if trimmed.starts_with('$') || trimmed.starts_with('@') {
+    let res = if trimmed.starts_with('$') || trimmed.starts_with('@') {
         if services.is_network_disabled() {
             return Err("Enable network access to verify this $handle's BRC-169 identity certificate.".into());
         }
         let verified = crate::brc100_native::resolve_and_verify_cloud_handle(services, trimmed)?;
-        return services.add_friend(&verified.identity_key, Some(&verified.display));
+        services.add_friend(&verified.identity_key, Some(&verified.display))
+    } else {
+        services.add_friend(trimmed, custom_label)
+    };
+    if res.is_ok() {
+        notify_friends_changed(services);
     }
-    services.add_friend(trimmed, custom_label)
+    res
 }
 
 /// 1:1 port of `src/components/AddFriendPanel.tsx` with CTAs baked into the WalletNav action bar.
@@ -236,13 +294,15 @@ pub fn AddFriendPanel(
     let mut recipient = use_signal(String::new);
     let mut label = use_signal(String::new);
     let mut err_text = use_signal(|| Option::<String>::None);
+    let mut submitting = use_signal(|| false);
     let mut last_seq = use_signal(|| dock_trigger.read().seq);
 
     let raw_recipient = recipient.read().clone();
     let trimmed = raw_recipient.trim();
     let parsed = classify_recipient(trimmed);
     let is_handle = trimmed.starts_with('$');
-    let can_submit = parsed.is_some();
+    let is_submitting = *submitting.read();
+    let can_submit = parsed.is_some() && !is_submitting;
 
     let desired_dock = DockSpec {
         aria_label: "Add friend actions",
@@ -278,26 +338,62 @@ pub fn AddFriendPanel(
                     nav_child.set(None);
                 }
                 "add-friend" => {
+                    if *submitting.peek() {
+                        return;
+                    }
                     err_text.set(None);
                     let rec_val = recipient.read().clone();
                     let lbl_val = label.read().clone();
-                    match add_verified_friend(&svc_add, &rec_val, Some(&lbl_val)) {
-                        Ok(added) => {
-                            toast.set(Some(ToastNotice {
-                                title: "Friend added".into(),
-                                body: Some(added.label),
-                                tone: "success",
-                            }));
-                            dock_spec.set(None);
-                            nav_child.set(None);
-                        }
-                        Err(e) => {
-                            err_text.set(Some(e.clone()));
-                            toast.set(Some(ToastNotice {
-                                title: "Couldn't add friend".into(),
-                                body: Some(e),
-                                tone: "error",
-                            }));
+                    let needs_network = rec_val.trim().starts_with('$') || rec_val.trim().starts_with('@');
+                    if needs_network {
+                        submitting.set(true);
+                        let svc = Arc::clone(&svc_add);
+                        let rt = svc.engine.runtime_handle().clone();
+                        spawn(async move {
+                            let res = rt
+                                .spawn_blocking(move || add_verified_friend(&svc, &rec_val, Some(&lbl_val)))
+                                .await
+                                .unwrap_or_else(|e| Err(format!("Handle verification failed: {e}")));
+                            submitting.set(false);
+                            match res {
+                                Ok(added) => {
+                                    toast.set(Some(ToastNotice {
+                                        title: "Friend added".into(),
+                                        body: Some(added.label),
+                                        tone: "success",
+                                    }));
+                                    dock_spec.set(None);
+                                    nav_child.set(None);
+                                }
+                                Err(e) => {
+                                    err_text.set(Some(e.clone()));
+                                    toast.set(Some(ToastNotice {
+                                        title: "Couldn't add friend".into(),
+                                        body: Some(e),
+                                        tone: "error",
+                                    }));
+                                }
+                            }
+                        });
+                    } else {
+                        match add_verified_friend(&svc_add, &rec_val, Some(&lbl_val)) {
+                            Ok(added) => {
+                                toast.set(Some(ToastNotice {
+                                    title: "Friend added".into(),
+                                    body: Some(added.label),
+                                    tone: "success",
+                                }));
+                                dock_spec.set(None);
+                                nav_child.set(None);
+                            }
+                            Err(e) => {
+                                err_text.set(Some(e.clone()));
+                                toast.set(Some(ToastNotice {
+                                    title: "Couldn't add friend".into(),
+                                    body: Some(e),
+                                    tone: "error",
+                                }));
+                            }
                         }
                     }
                 }
@@ -308,32 +404,71 @@ pub fn AddFriendPanel(
 
     let svc_form = Arc::clone(&services);
     let current_err = err_text.read().clone();
-    let state_attr: &'static str = if current_err.is_some() { "failure" } else { "idle" };
+    let state_attr: &'static str = if is_submitting {
+        "submitting"
+    } else if current_err.is_some() {
+        "failure"
+    } else {
+        "idle"
+    };
     let on_form_submit = move |e: FormEvent| {
         e.prevent_default();
-        if !can_submit {
+        if !can_submit || *submitting.peek() {
             return;
         }
         err_text.set(None);
         let rec_val = recipient.read().clone();
         let lbl_val = label.read().clone();
-        match add_verified_friend(&svc_form, &rec_val, Some(lbl_val.as_str())) {
-            Ok(added) => {
-                toast.set(Some(ToastNotice {
-                    title: "Friend added".into(),
-                    body: Some(added.label),
-                    tone: "success",
-                }));
-                dock_spec.set(None);
-                nav_child.set(None);
-            }
-            Err(err) => {
-                err_text.set(Some(err.clone()));
-                toast.set(Some(ToastNotice {
-                    title: "Couldn't add friend".into(),
-                    body: Some(err),
-                    tone: "error",
-                }));
+        let needs_network = rec_val.trim().starts_with('$') || rec_val.trim().starts_with('@');
+        if needs_network {
+            submitting.set(true);
+            let svc = Arc::clone(&svc_form);
+            let rt = svc.engine.runtime_handle().clone();
+            spawn(async move {
+                let res = rt
+                    .spawn_blocking(move || add_verified_friend(&svc, &rec_val, Some(lbl_val.as_str())))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Handle verification failed: {e}")));
+                submitting.set(false);
+                match res {
+                    Ok(added) => {
+                        toast.set(Some(ToastNotice {
+                            title: "Friend added".into(),
+                            body: Some(added.label),
+                            tone: "success",
+                        }));
+                        dock_spec.set(None);
+                        nav_child.set(None);
+                    }
+                    Err(err) => {
+                        err_text.set(Some(err.clone()));
+                        toast.set(Some(ToastNotice {
+                            title: "Couldn't add friend".into(),
+                            body: Some(err),
+                            tone: "error",
+                        }));
+                    }
+                }
+            });
+        } else {
+            match add_verified_friend(&svc_form, &rec_val, Some(lbl_val.as_str())) {
+                Ok(added) => {
+                    toast.set(Some(ToastNotice {
+                        title: "Friend added".into(),
+                        body: Some(added.label),
+                        tone: "success",
+                    }));
+                    dock_spec.set(None);
+                    nav_child.set(None);
+                }
+                Err(err) => {
+                    err_text.set(Some(err.clone()));
+                    toast.set(Some(ToastNotice {
+                        title: "Couldn't add friend".into(),
+                        body: Some(err),
+                        tone: "error",
+                    }));
+                }
             }
         }
     };
@@ -415,7 +550,13 @@ pub fn FriendDetailsPanel(
     mut toast: Signal<Option<ToastNotice>>,
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
-    let mut rev = use_signal(|| 0u64);
+    let mut rev = use_signal(current_friends_rev);
+    use_future(move || async move {
+        let mut rx = subscribe_friends_rev();
+        while rx.changed().await.is_ok() {
+            rev.set(*rx.borrow());
+        }
+    });
     let _ = *rev.read();
     let friend_opt = services
         .list_friends()
@@ -492,6 +633,7 @@ pub fn FriendDetailsPanel(
                 "cancel-remove" => confirming_remove.set(false),
                 "confirm-remove" => match svc_act.remove_friend(&fid_remove) {
                     Ok(()) => {
+                        notify_friends_changed(&svc_act);
                         toast.set(Some(ToastNotice {
                             title: "Friend removed".into(),
                             body: None,
@@ -561,11 +703,16 @@ pub fn FriendDetailsPanel(
                             onclick: move |_| {
                                 let next_lbl = edit_label.read().clone();
                                 match svc_save.update_friend_label(&fid_save, &next_lbl) {
-                                    Ok(updated) => toast.set(Some(ToastNotice {
-                                        title: "Friend saved".into(),
-                                        body: Some(updated.label),
-                                        tone: "success",
-                                    })),
+                                    Ok(updated) => {
+                                        notify_friends_changed(&svc_save);
+                                        let next = *rev.read() + 1;
+                                        rev.set(next);
+                                        toast.set(Some(ToastNotice {
+                                            title: "Friend saved".into(),
+                                            body: Some(updated.label),
+                                            tone: "success",
+                                        }));
+                                    }
                                     Err(e) => toast.set(Some(ToastNotice {
                                         title: "Save failed".into(),
                                         body: Some(e),
@@ -614,6 +761,7 @@ pub fn FriendDetailsPanel(
                                     .and_then(|raw| svc_import.import_peer_identity_card_json(&chain_import, &friend_ik_import, &raw))
                                 {
                                     Ok(name) => {
+                                        notify_friends_changed(&svc_import);
                                         let next = *rev.read() + 1;
                                         rev.set(next);
                                         toast.set(Some(ToastNotice {
@@ -696,6 +844,14 @@ pub fn MessagesPanel(
     mut toast: Signal<Option<ToastNotice>>,
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
+    let mut friends_rev = use_signal(current_friends_rev);
+    use_future(move || async move {
+        let mut rx = subscribe_friends_rev();
+        while rx.changed().await.is_ok() {
+            friends_rev.set(*rx.borrow());
+        }
+    });
+    let _ = *friends_rev.read();
     let friends = services.list_friends();
     let default_peer = initial_peer_id.or_else(|| friends.first().map(|f| f.id.clone()));
     let mut active_peer_id = use_signal(move || default_peer);

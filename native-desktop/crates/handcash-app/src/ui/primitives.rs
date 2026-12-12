@@ -439,69 +439,85 @@ pub fn TextOverflowCarousel(
     #[props(default = 6)] max_fit_chars: usize,
 ) -> Element {
     let overflows = label.chars().count() > max_fit_chars;
-    let mut paused = use_signal(|| false);
-    let mut offset_px = use_signal(|| 0.0_f64);
-    let mut active_label = use_signal(|| label.clone());
-    if *active_label.read() != label {
-        active_label.set(label.clone());
-        offset_px.set(0.0);
+
+    // On aeon-native, the marquee animation is disabled (0Hz). Render a minimal
+    // static clipping viewport (no signals, no hover listeners, no track/item
+    // marquee wrappers) to keep Activity DOM size and hover latency minimal.
+    #[cfg(feature = "aeon")]
+    {
+        let state_attr = if overflows { "carousel" } else { "fit" };
+        return rsx! {
+            span {
+                class: "{class}",
+                "data-aeon-scope": "text-overflow",
+                "data-aeon-mode": "carousel",
+                "data-aeon-state": "{state_attr}",
+                span { "data-aeon-part": "viewport", "{label}" }
+            }
+        };
     }
 
-    // On aeon-native, mutating an inline `style` attribute every 50ms invalidates the
-    // full CSS selector cache and triggers a full-tree relayout at 20Hz (stalling the
-    // UI whenever the status pill shows >6 chars like "Syncing" or "Bridge off").
-    // Stay 0Hz on aeon until compositor-only transforms exist; keep the marquee on mobile/SSR.
     #[cfg(not(feature = "aeon"))]
-    use_future(move || async move {
-        loop {
-            let cur = active_label.read().clone();
-            let len = cur.chars().count();
-            if len <= max_fit_chars {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                continue;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            if *paused.read() {
-                continue;
-            }
-            let cycle_px = (len as f64) * 9.5 + 24.0;
-            let next = *offset_px.read() + 1.1;
-            if next >= cycle_px {
-                offset_px.set(0.0);
-            } else {
-                offset_px.set(next);
-            }
+    {
+        let mut paused = use_signal(|| false);
+        let mut offset_px = use_signal(|| 0.0_f64);
+        let mut active_label = use_signal(|| label.clone());
+        if *active_label.read() != label {
+            active_label.set(label.clone());
+            offset_px.set(0.0);
         }
-    });
 
-    let state_attr = if !overflows {
-        "fit"
-    } else if *paused.read() {
-        "paused"
-    } else {
-        "carousel"
-    };
-    let track_style = if overflows && !cfg!(feature = "aeon") {
-        format!("transform: translateX(-{:.1}px);", *offset_px.read())
-    } else {
-        String::new()
-    };
+        use_future(move || async move {
+            loop {
+                let cur = active_label.read().clone();
+                let len = cur.chars().count();
+                if len <= max_fit_chars {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    continue;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                if *paused.read() {
+                    continue;
+                }
+                let cycle_px = (len as f64) * 9.5 + 24.0;
+                let next = *offset_px.read() + 1.1;
+                if next >= cycle_px {
+                    offset_px.set(0.0);
+                } else {
+                    offset_px.set(next);
+                }
+            }
+        });
 
-    rsx! {
-        span {
-            class: "{class}",
-            "data-aeon-scope": "text-overflow",
-            "data-aeon-mode": "carousel",
-            "data-aeon-state": "{state_attr}",
-            onmouseenter: move |_| paused.set(true),
-            onmouseleave: move |_| paused.set(false),
-            span { "data-aeon-part": "viewport",
-                span {
-                    "data-aeon-part": "track",
-                    style: "{track_style}",
-                    span { "data-aeon-part": "item", "{label}" }
-                    if overflows && !cfg!(feature = "aeon") {
-                        span { "data-aeon-part": "item", aria_hidden: true, "{label}" }
+        let state_attr = if !overflows {
+            "fit"
+        } else if *paused.read() {
+            "paused"
+        } else {
+            "carousel"
+        };
+        let track_style = if overflows {
+            format!("transform: translateX(-{:.1}px);", *offset_px.read())
+        } else {
+            String::new()
+        };
+
+        rsx! {
+            span {
+                class: "{class}",
+                "data-aeon-scope": "text-overflow",
+                "data-aeon-mode": "carousel",
+                "data-aeon-state": "{state_attr}",
+                onmouseenter: move |_| paused.set(true),
+                onmouseleave: move |_| paused.set(false),
+                span { "data-aeon-part": "viewport",
+                    span {
+                        "data-aeon-part": "track",
+                        style: "{track_style}",
+                        span { "data-aeon-part": "item", "{label}" }
+                        if overflows {
+                            span { "data-aeon-part": "item", aria_hidden: true, "{label}" }
+                        }
                     }
                 }
             }

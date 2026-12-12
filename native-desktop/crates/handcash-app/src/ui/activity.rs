@@ -1451,6 +1451,7 @@ pub fn ActivityFeed(
 ) -> Element {
     let local_filters_open = use_signal(|| false);
     let local_filters = use_signal(PaymentFilters::default);
+    let mut visible_limit = use_signal(|| 30usize);
     let load_more_chart = use_aeon_machine::<handcash_machines::async_action::AsyncActionMachine>();
     let is_loading_more = matches!(load_more_chart.state(), handcash_machines::async_action::AsyncActionState::Busy);
     let services_ctx = try_use_context::<std::sync::Arc<AppServices>>();
@@ -1460,7 +1461,8 @@ pub fn ActivityFeed(
     let now = now_ms();
     let cur_filters = filters.read().clone();
     let active_filter_count = cur_filters.active_count();
-    let limit = if show_view_all { 15 } else { usize::MAX };
+    let cur_visible_limit = *visible_limit.read();
+    let limit = if show_view_all { 15 } else { cur_visible_limit };
     let has_more_older = !show_view_all && snap.activity_next_cursor.is_some();
 
     let origins: Vec<String> = {
@@ -1471,12 +1473,13 @@ pub fn ActivityFeed(
         set.into_iter().collect()
     };
 
-    let filtered_rows: Vec<&ActivityRow> = snap
+    let all_filtered: Vec<&ActivityRow> = snap
         .activity
         .iter()
         .filter(|r| !show_filters || cur_filters.matches(r, now))
-        .take(limit)
         .collect();
+    let hidden_loaded_count = all_filtered.len().saturating_sub(limit);
+    let filtered_rows: Vec<&ActivityRow> = all_filtered.into_iter().take(limit).collect();
 
     let body = rsx! {
         if show_filters && *filters_open.read() {
@@ -1599,6 +1602,17 @@ pub fn ActivityFeed(
                             "View full activity"
                         }
                     }
+                } else if hidden_loaded_count > 0 {
+                    li { class: "history-view-all-row",
+                        button {
+                            r#type: "button",
+                            class: "history-view-all",
+                            onclick: move |_| {
+                                visible_limit.set(cur_visible_limit.saturating_add(30));
+                            },
+                            "Show more activity ({hidden_loaded_count} more)"
+                        }
+                    }
                 } else if has_more_older {
                     if let Some(svc_more) = services_ctx.clone() {
                         li { class: "history-view-all-row",
@@ -1608,6 +1622,7 @@ pub fn ActivityFeed(
                                 disabled: is_loading_more,
                                 onclick: move |_| {
                                     if matches!(load_more_chart.state(), handcash_machines::async_action::AsyncActionState::Busy) { return; }
+                                    visible_limit.set(cur_visible_limit.saturating_add(30));
                                     load_more_chart.send(handcash_machines::async_action::AsyncActionEvent::Start { action: "load-more".into() });
                                     let svc = svc_more.clone();
                                     spawn(async move {

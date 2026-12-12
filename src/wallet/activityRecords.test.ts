@@ -374,6 +374,19 @@ describe('composeActivityRecords', () => {
     expect(records.every((record) => record.money === null)).toBe(true)
   })
 
+  it('keeps a self-sent token as separate sent and received records like a payment', () => {
+    const item = { name: 'SELF', origin: 'aa'.repeat(20), tokenId: 'aa'.repeat(20), amt: '150', dec: 2 }
+    const records = composeActivityRecords([
+      entry({ method: 'send-token', kind: 'spent', sats: 0, txid: TXID, item }),
+      entry({ method: 'receive-token', kind: 'earned', sats: 0, txid: TXID, item }),
+    ])
+    expect(records).toHaveLength(2)
+    expect(records.map((record) => record.subject.method)).toEqual([
+      'send-token',
+      'receive-token',
+    ])
+  })
+
   it('still folds same-direction legs of an ordinary transaction', () => {
     const records = composeActivityRecords([
       entry({

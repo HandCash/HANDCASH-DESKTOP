@@ -225,7 +225,7 @@ pub fn Dashboard(
     if !multi_coin && *active_coin.peek() != MarketCoin::Bsv {
         active_coin.set(MarketCoin::Bsv);
     }
-    let solana_enabled = crate::solana::is_enabled(&services);
+    let solana_enabled = multi_coin && crate::solana::is_enabled(&services);
     let selected_coin = if multi_coin {
         let c = *active_coin.read();
         if c == MarketCoin::Sol && !solana_enabled {
@@ -631,13 +631,13 @@ pub fn Dashboard(
                 section {
                     class: "wallet-nav-shell panel",
                     "data-aeon-scope": "wallet-nav",
-                    "data-aeon-state": active_section.as_attr(),
                     "data-has-detail-actions": has_detail_actions_attr,
 
                     div { class: "wallet-nav",
                         // Desktop titlebar pill: root label (+ / child) then either docked CTAs OR section tabs
                         div {
                             class: "wallet-nav-titlebar",
+                            "data-aeon-state": active_section.as_attr(),
                             "data-has-crumbs": has_crumbs_attr,
                             div {
                                 class: "wallet-nav-titlebar-pill",
@@ -1317,9 +1317,11 @@ pub fn Dashboard(
                                         }
                                     }
                                 }
-                                if active_section == NavSection::Collectables && active_child.is_none() {
-                                    div {
-                                        class: "wallet-nav-slot",
+                                div {
+                                    class: "wallet-nav-slot",
+                                    hidden: active_section != NavSection::Collectables,
+                                    "aria-hidden": if active_section != NavSection::Collectables { Some("true") } else { None },
+                                    if active_section == NavSection::Collectables && active_child.is_none() {
                                         collectables::InventoryPanel {
                                             chain: display_profile.chain.clone(),
                                             snap: display_snap.clone(),
@@ -1343,6 +1345,9 @@ pub fn Dashboard(
                                             view: collection_view,
                                             nav_child,
                                             query_ext: Some(friends_query),
+                                            account_id: Some(display_profile.account_id.clone()),
+                                            friends_rev: friends::current_friends_rev(),
+                                            is_visible: active_section == NavSection::Friends && active_child.is_none(),
                                         }
                                     }
                                 }

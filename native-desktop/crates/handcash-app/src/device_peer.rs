@@ -1663,7 +1663,7 @@ async fn sync_identities_inner(
     }
 
     if totals.profiles_added > 0 || totals.bap_packages_added > 0 || totals.cards_added > 0 {
-        services.bump_patch();
+        crate::ui::friends::notify_friends_changed(services);
     }
     Ok(totals)
 }
