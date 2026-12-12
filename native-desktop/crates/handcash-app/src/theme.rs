@@ -135,7 +135,7 @@ pub fn HandCashThemeProvider(mode: AeonMode, children: Element) -> Element {
 }
 
 /// Desktop shell fill-height & titlebar drag chrome (tokens, chrome, layout, and component layers
-/// are provided via `aeon-ui 0.5.4` `HANDCASH_AEON_LAYERS`).
+/// are provided via `aeon-ui 0.5.6` `HANDCASH_AEON_LAYERS`).
 pub const AEON_ELECTRON_CSS: &str =
     include_str!("../assets/styles/electron.css");
 
@@ -1036,63 +1036,12 @@ textarea,
   border-color: hsl(var(--primary) / 0.55);
   box-shadow: 0 0 0 3px hsl(var(--primary) / 0.15);
 }}
-/* Side-by-side layout parity for actions and connected-app-tabs-button (no grid-auto-flow: column in aeon-native) */
 .actions {{
   display: flex;
   flex-direction: row;
   flex-wrap: wrap;
   align-items: center;
   gap: 10px;
-}}
-.connected-app-tabs-button {{
-  display: inline-flex;
-  flex-direction: row;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-}}
-/* App launcher square tiles: explicit 72x72 sizing because aeon-native ignores grid-auto-rows */
-[data-aeon-scope="app-launcher"] {{
-  --launcher-cell: 72px;
-  list-style: none;
-  margin: 0;
-  padding: var(--hc-space-3);
-  display: grid;
-  grid-template-columns: repeat(auto-fill, 72px);
-  justify-content: center;
-  gap: 6px;
-}}
-[data-aeon-scope="app-launcher"] [data-aeon-part="cell"] {{
-  min-width: 0;
-  height: 72px;
-  position: relative;
-  box-sizing: border-box;
-}}
-[data-aeon-scope="app-launcher"] [data-aeon-part="cell"][data-aeon-state="idle"] {{
-  width: 72px;
-  aspect-ratio: 1 / 1;
-}}
-[data-aeon-scope="app-launcher"] [data-aeon-part="cell"][data-aeon-state="focused"] {{
-  width: 100%;
-  height: 72px;
-  z-index: 2;
-}}
-[data-aeon-scope="app-launcher"] [data-aeon-part="tile"] {{
-  width: 100%;
-  height: 100%;
-  min-width: 72px;
-  min-height: 72px;
-  aspect-ratio: 1 / 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  box-sizing: border-box;
-}}
-[data-aeon-scope="app-launcher"] [data-aeon-part="panel"] {{
-  width: 100%;
-  height: 72px;
-  grid-template-columns: 72px 1fr;
-  box-sizing: border-box;
 }}
 [data-aeon-scope="app-launcher"] [data-aeon-part="label"] {{
   display: flex;
@@ -1904,15 +1853,6 @@ textarea,
   border-radius: 0;
   background-color: transparent;
   padding: 10px 12px;
-}}
-/* Taffy compatibility: replace `display: contents` with explicit flex layout so
-   side-column activity rows and wallet-nav slots never collapse or disappear. */
-.wallet-nav-slot {{
-  display: flex;
-  flex-direction: column;
-  flex: 1 1 0;
-  min-height: 0;
-  width: 100%;
 }}
 .history-row {{
   display: flex;
@@ -3196,254 +3136,7 @@ a.history-row-link:focus-visible,
   min-width: 36px !important;
   max-width: 56px !important;
 }}
-/* Activity icon 4-corner subscripts: explicit px offsets because aeon-native does not evaluate calc(). */
-.history-icon-wrap {{
-  position: relative;
-  width: 36px;
-  height: 36px;
-  flex: 0 0 36px;
-  overflow: visible;
-}}
-.history-icon {{
-  position: relative;
-  z-index: 2;
-  width: 36px;
-  height: 36px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-  border-radius: var(--hc-radius);
-  background: var(--hc-sunken);
-  border: var(--hc-border-w) solid var(--hc-border);
-}}
-.history-icon > img.history-item-thumb {{
-  display: block;
-  width: 34px;
-  height: 34px;
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
-  border-radius: var(--hc-radius);
-}}
-.history-icon-stack {{
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 36px;
-  height: 36px;
-  z-index: 0;
-  pointer-events: none;
-}}
-.history-icon-stack-face {{
-  position: absolute;
-  top: -4px;
-  left: 4px;
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
-  overflow: hidden;
-  opacity: 0.7;
-}}
-.history-icon-stack-face > img {{
-  display: block;
-  width: 32px;
-  height: 32px;
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
-  border-radius: 8px;
-}}
-.history-action-badge {{
-  position: absolute;
-  right: -4px;
-  bottom: -4px;
-  z-index: 8;
-  box-sizing: border-box;
-  width: 16px;
-  height: 16px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: 2px solid hsl(var(--background));
-  border-radius: 50%;
-  color: #ffffff;
-  pointer-events: none;
-}}
-.history-action-badge--inline {{
-  position: static;
-  right: auto;
-  bottom: auto;
-  pointer-events: auto;
-}}
-.history-app-badge {{
-  position: absolute;
-  left: -4px;
-  bottom: -4px;
-  z-index: 8;
-  box-sizing: border-box;
-  width: 16px;
-  height: 16px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-  border: 2px solid hsl(var(--background));
-  border-radius: 50%;
-  background: var(--hc-sunken);
-  pointer-events: none;
-}}
-.history-app-badge [data-aeon-part="avatar"] {{
-  position: relative;
-  width: 12px;
-  height: 12px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 50%;
-  overflow: hidden;
-  font-size: 8px;
-  font-weight: 700;
-  line-height: 1;
-}}
-.history-app-badge [data-aeon-part="avatar"] > img {{
-  display: block;
-  width: 12px;
-  height: 12px;
-  object-fit: cover;
-  border-radius: 50%;
-}}
-.history-icon-wrap > .collectable-verify-mark,
-.history-icon-wrap > .history-pending-mark {{
-  position: absolute;
-  top: -4px;
-  right: -4px;
-  bottom: auto;
-  left: auto;
-  z-index: 8;
-  box-sizing: border-box;
-  width: 16px;
-  height: 16px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: 2px solid hsl(var(--background));
-  border-radius: 50%;
-  background: hsl(var(--background));
-  pointer-events: none;
-}}
-.history-batch-count {{
-  position: absolute;
-  left: -4px;
-  top: -4px;
-  z-index: 8;
-  box-sizing: border-box;
-  min-width: 16px;
-  max-width: 26px;
-  height: 16px;
-  padding: 0 3px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-  white-space: nowrap;
-  border: 2px solid hsl(var(--background));
-  border-radius: 999px;
-  background: var(--hc-accent);
-  color: #0a120e;
-  font-size: 9px;
-  font-weight: 700;
-  line-height: 1;
-  pointer-events: none;
-}}
-[data-aeon-mode="light"] .history-batch-count {{
-  color: #ffffff;
-}}
-/* Fix aeon-native tall single-char vertical text stacking in grids, dl/dt/dd, and .mono */
-.mono {{
-  min-width: 0;
-  overflow-wrap: break-word;
-  word-break: normal;
-}}
-.collectable-details,
-.collectable-traits,
-.item-history,
-.item-history-list,
-.item-history-copy,
-.payment-attempt-actions,
-.auth-copy,
-.wallet-setup-list,
-.settings-form {{
-  grid-template-columns: minmax(0, 1fr);
-  width: 100%;
-  min-width: 0;
-}}
-.collectable-details-meta {{
-  display: grid;
-  grid-template-columns: 5.5rem minmax(0, 1fr);
-  column-gap: 12px;
-  row-gap: 8px;
-  align-items: start;
-  width: 100%;
-  min-width: 0;
-}}
-.collectable-details-meta dt {{
-  margin: 0;
-  min-width: 0;
-  white-space: nowrap;
-}}
-.collectable-details-meta dd {{
-  display: block;
-  margin: 0;
-  width: 100%;
-  min-width: 0;
-}}
-.collectable-details-meta dd > .mono,
-.collectable-details-meta dd > span {{
-  display: block;
-  width: 100%;
-  min-width: 0;
-  overflow-wrap: break-word;
-  word-break: normal;
-  white-space: normal;
-}}
-.collectable-meta-copy {{
-  display: flex;
-  flex-direction: row;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 6px;
-  width: 100%;
-  max-width: 100%;
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-}}
-.collectable-meta-copy-text {{
-  display: block;
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  word-break: normal;
-}}
-.collectable-trait-strip [data-aeon-part="value"] {{
-  display: block;
-  width: 100%;
-  min-width: 0;
-  overflow-wrap: break-word;
-  word-break: normal;
-}}
-.item-history-copy span,
-.item-history-copy time {{
-  display: block;
-  width: 100%;
-  min-width: 0;
-  overflow-wrap: break-word;
-  word-break: normal;
-}}
-/* aeon-native 0.2.5 does not implement CSS subgrid; lay out wallet-details cleanly at full width */
+/* aeon-native does not implement CSS subgrid; lay out wallet-details cleanly at full width */
 .wallet-details {{
   display: flex;
   flex-direction: column;
@@ -3710,8 +3403,6 @@ mod tests {
         assert!(css.contains(".status-pill [data-aeon-scope=\"text-overflow\"] {\n  display: inline-flex;\n  align-items: center;\n  grid-column: 2;\n  grid-row: 1;\n  width: 0;\n  min-width: 100%;"));
         assert!(css.contains("animation: aeon-text-overflow-carousel var(--aeon-text-overflow-duration, 9s) linear infinite;"));
         assert!(css.contains("@keyframes aeon-text-overflow-carousel"));
-        assert!(css.contains("[data-aeon-scope=\"app-launcher\"] [data-aeon-part=\"tile\"]"));
-        assert!(css.contains("min-height: 72px;"));
         // BSV logo uses object-fit: contain (not cover)
         assert!(css.contains(".bsv-logo {\n  display: block;\n  border-radius: 0;\n  object-fit: contain;"));
         // Collectables tiles always have a visible surface and disable container-type in aeon-native
