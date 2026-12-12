@@ -46,14 +46,14 @@ Hand these four to a developer integrating today. Each one has HandCash behavior
 
 | | Call | Stop here |
 | --- | --- | --- |
-| Auth | `isAuthenticated`, then `waitForAuthentication` | The origin is the session. There is no `authToken` and no app secret. |
-| Payments | `createAction`, `signAction`, `abortAction`, `internalizeAction`, `listActions`, `listOutputs` on basket `default` | Amounts are satoshis. Auto-pay and the BRC-73 cap cover plain payments only. Retry `CHANGE_CHAINING_REQUIRED`. |
+| Auth | `isAuthenticated`, then `waitForAuthentication` | The origin (or verified cryptographic app identity) is the session. There is no `authToken` and no app secret. Pass `identityScope: 'pairwise'` (or `X-HandCash-Identity-Scope: pairwise`) on `getPublicKey({ identityKey: true })` for an origin-unlinkable pairwise key. |
+| Payments | `createAction`, `signAction`, `abortAction`, `internalizeAction`, `listActions`, `listOutputs` on your own custom baskets | Amounts are satoshis. Third-party `listOutputs` is isolated to origin-scoped custom baskets (reading `default`, `change`, `admin-*`, or wallet-internal specOp baskets returns `403 BASKET_ACCESS_DENIED`); use `POST /getBalance` (prompts once per origin) for spendable balance. `listActions` returns only actions created by your origin. Auto-pay and the BRC-73 cap cover plain payments only. Retry `CHANGE_CHAINING_REQUIRED`. |
 | Items | `listOutputs` on `p 1sat …`, `createAction` into basket `1sat`, `internalizeAction` with `basket insertion` | Always prompts. The app builds the ordinal script. Reads return only what the user granted. The contract is BRC-147, 150, 164, and 165; see [The 1Sat stack](#the-1sat-stack). |
 | Tokens | `listOutputs` on `p bntft …`; `issueBntAsset`, `mintBntAsset`, `transferBntAsset` | The wallet builds every token script. Apps never write into `bntft` or spend from it (`BNT_WALLET_ONLY`). |
 
-Ordinary signing rides along with auth when a back end needs proof the wallet holds the key: `getPublicKey`, `createSignature`, `verifySignature`, `encrypt`, `decrypt`, `createHmac`, `verifyHmac`. A `createSignature` whose `protocolID` is `[2, 'wallet identity proof']` is checked against the calling origin. Any other protocol is signed as a normal BRC-42 signature.
+Ordinary signing rides along with auth when a back end needs proof the wallet holds the key: `getPublicKey`, `createSignature`, `verifySignature`, `encrypt`, `decrypt`, `createHmac`, `verifyHmac`. A `createSignature` whose `protocolID` is `[2, 'wallet identity proof']` is checked against the calling origin. Any other non-reserved protocol is signed as a normal BRC-42 signature (reserved internal protocols such as `[2, 'handcash app identity']` return `400 RESERVED_KEY`).
 
-Two HandCash conveniences are safe behind a `404` check: `getBalance` (otherwise sum basket `default`) and `getClaimedCloudHandle` (otherwise the identity key).
+Two HandCash conveniences are safe behind a `404` check: `getBalance` (prompts third-party apps once per origin; `403 BALANCE_READ_DENIED` on deny) and `getClaimedCloudHandle` (otherwise the identity key). For HTTP 402 pay-per-request flows, `handcash-cli` also ships a BRC-105 client (`handcash http fetch|probe`).
 
 Leave the rest of this page for later. Certificates, identity discovery, and key-linkage reveals are forwarded to the wallet and have no HandCash proof that a third-party call succeeds. BRC-230 returns `404`. Market, migration, and handle writes return `403` to every other origin.
 
@@ -63,9 +63,9 @@ Leave the rest of this page for later. Certificates, identity discovery, and key
 | --- | --- | --- |
 | `sdk.getRedirectionUrl()` → user signs in → `authToken` | `wallet.isAuthenticated()` then `wallet.waitForAuthentication()` | No redirect, no token. The wallet shows one Authorize prompt for your origin and remembers it per account. |
 | `sdk.getAccountClient(authToken)` | Nothing | The connection is the origin. Every call carries `originator`; there is no per-user client to construct. |
-| `Connect.getCurrentUserProfile()` → handle, paymail, display name, avatar | `wallet.getPublicKey({ identityKey: true })` | The stable user identity is the identity public key. The handle is a HandCash extension: `getClaimedCloudHandle` on the bridge, feature-detect it. Email and avatar are not exposed. |
-| `Connect.getPermissions()` | Nothing to poll | Grants are per origin and per method group. A call the user has not approved prompts; a refused call returns `403 ACTION_DENIED` or `PERMISSION_DENIED`. |
-| App secret on your server | Nothing | There is no server secret. Your app never holds anything the user did not sign. |
+| `Connect.getCurrentUserProfile()` → handle, paymail, display name, avatar | `wallet.getPublicKey({ identityKey: true })` | Returns the account identity key by default for BRC-100 interoperability. Pass `identityScope: 'pairwise'` (or header `X-HandCash-Identity-Scope: pairwise`) — or enable per-app pairwise mode in Settings — to receive a deterministic, origin-unlinkable BRC-42/43 pairwise identity key (`identityScope: 'pairwise'`). The handle is a HandCash extension: `getClaimedCloudHandle` on the bridge, feature-detect it. Email and avatar are not exposed. |
+| `Connect.getPermissions()` | Nothing to poll | Grants are per origin (or verified cryptographic app principal) and per method group. A call the user has not approved prompts; a refused call returns `403 ACTION_DENIED`, `403 PERMISSION_DENIED`, or `403 BALANCE_READ_DENIED`. |
+| App secret on your server | Cryptographic app identity (`X-HandCash-App-Cert` or `POST /appAuthChallenge` + `POST /appAuthVerify` → `X-HandCash-App-Session`) | There is no shared server secret. Web apps may authenticate with an origin-bound signed certificate, and native/CLI/preview apps can complete the single-use challenge handshake bound to their key (anchored to the root-signed service directory `/.well-known/handcash-service.json`). |
 
 Task page: [Permissions and scopes](/brc-wallet/permissions) · [permissions.md](https://docs.handcash.io/brc-wallet/permissions.md)
 
@@ -77,11 +77,12 @@ Task page: [Permissions and scopes](/brc-wallet/permissions) · [permissions.md]
 | `denominationCurrencyCode: 'USD'` | Not available | Amounts are satoshis. Convert on your side before you build the output. |
 | Multiple `receivers` in one `pay` | Multiple `outputs` in one `createAction` | One transaction, one prompt. |
 | `description` shown in the HandCash app | `description` and each `outputDescription` | These are what the user reads in the approval prompt. Keep them specific. |
-| `Connect.getSpendableBalances()` | `wallet.listOutputs({ basket: 'default', limit: 1000 })` and sum `satoshis` | Portable. `POST /getBalance` on the HandCash bridge returns the same number as a convenience; feature-detect it. |
+| `Connect.getSpendableBalances()` | `POST /getBalance` (prompts once per origin) | Third-party apps cannot read internal baskets (`default`, `change`, `admin-*`, or wallet-engine specOp baskets return `403 BASKET_ACCESS_DENIED`). Use `POST /getBalance` (prompts once; `403 BALANCE_READ_DENIED` on deny) and keep app-owned UTXOs in your own origin-scoped custom baskets. |
 | `Connect.getBalances()` (multi-currency) | `POST /listAssetProfiles`, then `listCoins({ chain })` (`ltc`, `bch`, `btc`, `doge`) and `listArcUsd()` | Native multi-coin balances (BRC-213 / BRC-214 / Arc USD). Feature-detect via `listAssetProfiles`; see [`docs/multi-coin-and-swaps.md`](./multi-coin-and-swaps.md). |
 | `Connect.getExchangeRate()` | Not available | Use your own rate source. |
-| `Connect.getPaymentDetails({ transactionId })` | `wallet.listActions({ labels: [...], includeOutputs: true })` | Label every action you create; labels are how you find your own transactions later. |
-| Receiving a payment: nothing to do, HandCash credits the handle | `wallet.internalizeAction({ tx: atomicBeef, outputs: [{ protocol: 'wallet payment', paymentRemittance }] })` | The payer or your service hands the wallet the Atomic BEEF. Do not mark a delivery complete until `accepted` is true. |
+| `Connect.getPaymentDetails({ transactionId })` | `wallet.listActions({ labels: [...], includeOutputs: true })` | Label every action you create. The wallet automatically stamps an origin label on `createAction`, restricts `listActions` to the calling origin's own actions, strips `customInstructions` and internal tags, and blocks specOp, `handcash-consolidate`, `admin-*`, and foreign origin labels (`403 ACTION_READ_DENIED`). |
+| Receiving a payment: nothing to do, HandCash credits the handle | `wallet.internalizeAction({ tx: atomicBeef, outputs: [{ protocol: 'wallet payment', paymentRemittance }] })` | The payer or your service hands the wallet the Atomic BEEF. Do not mark a delivery complete until `accepted` is true. Repeated `outputIndex` entries are deduplicated, and an already-internalized replay returns `{ accepted: true, isMerge: true, txid, satoshis: 0 }` without firing duplicate sounds, toasts, or Activity rows. |
+| HTTP 402 pay-per-request APIs | `handcash http fetch|probe` (alias `pay-http`) in `handcash-cli` | BRC-105 HTTP 402 micropayment client over the local BRC-100 bridge: enforces a bounded `--max-sats` cap (default `1000` sats) before any bridge call, supports `probe`/`--dry-run`, builds two-phase BRC-29 payments (`noSend` → header/multipart → `sendWith`) with no automatic double-spend on repeated 402, and disables redirects so `x-bsv-payment` cannot leak cross-origin. |
 | Silent payments after one permission grant | Auto-pay, plus a `spendingAuthorization` cap in your web `manifest.json` (BRC-73) | User-controlled and per origin. Expect `CHANGE_CHAINING_REQUIRED` on rapid successive payments and retry with a short backoff. |
 | Staging a transaction your app finishes | `createAction` with `unlockingScriptLength` and `options.signAndProcess: false`, then `signAction({ reference, spends })` or `abortAction` | No Connect equivalent. This is how an app spends its own contract outputs. |
 
@@ -200,6 +201,8 @@ Task page: [Signing and encryption](/brc-wallet/signing) · [signing.md](https:/
 | Invalid token → re-authenticate | `NOT_AUTHENTICATED` → `waitForAuthentication` | |
 | — | `WALLET_LOCKED`, `OFFLINE_PAYMENTS_DISABLED`, `DOUBLE_SPENT` | Device state. A timeout is not a failure — check `listActions` by label before retrying a payment. |
 | — | `400 USE_P1SAT_SCOPE`, `400 INVALID_P1SAT_SPEND`, `403 MARKET_ORIGIN_DENIED` | Item scope grammar and HandCash-host-only methods. |
+| — | `403 BASKET_ACCESS_DENIED`, `403 ACTION_READ_DENIED`, `403 ACTION_LABEL_DENIED`, `403 BALANCE_READ_DENIED` | BRC-100 read boundary: internal/foreign baskets, reserved/foreign action labels, and unapproved balance reads are rejected fail-closed. |
+| — | `400 RESERVED_KEY`, `500 PRIVACY_GUARD_BLOCKED` | Direct queries to reserved key protocols (`[2, 'handcash app identity']`, custody protocols) are refused; outgoing HTTP responses are scanned fail-closed to prevent private scalar leaks. |
 
 Full list with HTTP statuses: [Permissions and scopes](/brc-wallet/permissions) · [permissions.md](https://docs.handcash.io/brc-wallet/permissions.md).
 
@@ -235,11 +238,15 @@ This is where features live. A payment, a collectable, and a fungible token are 
 | Feature | Protocol | Where it lands in the call |
 | --- | --- | --- |
 | Pay another identity | BRC-29 | `lockingScript` derived from the recipient's identity key; `paymentRemittance` on receive |
-| Derived keys, per-app | BRC-42 / BRC-43 | `protocolID`, `keyID`, `counterparty` on every key method |
-| Transaction proofs | BRC-62 Atomic BEEF | `inputBEEF` on `createAction`, `tx` on `internalizeAction` |
+| HTTP 402 pay-per-request | BRC-105 | `x-bsv-payment-*` challenge/payment headers & multipart payloads backed by BRC-29 outputs; shipped in `handcash-cli` (`handcash http fetch|probe`) with bounded `--max-sats` guard |
+| Derived keys, per-app & pairwise identity | BRC-42 / BRC-43 | `protocolID`, `keyID`, `counterparty` on every key method; optional `identityScope: 'pairwise'` on `getPublicKey({ identityKey: true })` |
+| Transaction proofs | BRC-62 / BRC-95 Atomic BEEF | `inputBEEF` on `createAction`, `tx` on `internalizeAction` |
 | Silent spending cap | BRC-73 | `spendingAuthorization` in your web `manifest.json` |
 | Collectables | 1Sat ordinals: BRC-147 basket profile, BRC-150 provenance, BRC-164 held-row key, BRC-165 permission grammar | Basket `1sat`, tags `ordinal`, `origin:`, `name:`, `app:`, `collection:`, `creator:`, `id:`; read scope `p 1sat <scope>`; spend label `p 1sat input id <key>`. See [The 1Sat stack](#the-1sat-stack). |
-| Fungible tokens | BNT open mode (BRC-255) | Basket `bntft`, tags `bnt`, `bntft:<assetId>`, `amt:`, `sym:`, `name:`, `creator:`; written by the wallet only |
+| Fungible tokens | BNT open & countersigned IPT modes (BRC-251–255) | Baskets `bntft`, `bntnft`, `iptft`, `iptnft`; tags `bnt`, `bntft:<assetId>`, `amt:`, `sym:`, `name:`, `creator:`; written by the wallet only |
+| Portable evidence, order reconciliation & timed capabilities | BRC-3 / BRC-43 / BRC-100 / BRC-150 / Atomic BEEF | Triple-entry receipt & handover bundles, `OrderReconciliationLedger`, `TimedCapabilityDescriptor` with prepared `nLockTime` return txs, plus read-only `handcash evidence` CLI queries. See [`docs/wallet-evidence-capabilities.md`](./wallet-evidence-capabilities.md). |
+| Wallet exit & history portability | BRC-38 / BRC-39 / BRC-157 / BRC-208 | Canonical BRC-38 JSON sealed in BRC-39 `WDAT` (Argon2id + AES-256-GCM), verified end-to-end on independent stock Toolbox (`src/wallet/exitPortability.test.ts`). See [`docs/wallet-exit-portability.md`](./wallet-exit-portability.md). |
+| Multi-device account holding & direct sessions | BRC-249 (draft) / BRC-246 (draft) / BRC-33 / BRC-78 | Cooperative active-spender tracker with `v: 2` AES-256-GCM sealed `holder.json` records, automatic spend-triggered device switching over `webrtpay/1` vault links (with optional relay-only ICE privacy mode and BRC-33 fallback). |
 | Certificates | BRC-52 | Forwarded, not proven. Leave off the integrator path until a third-party call is shown succeeding. |
 | Catalog and overlay packs | BRC-230 | Not in this release. Shipping on `feature/brc-230-index-expansion`; the methods return `404 INDEX_EXPANSION_UNAVAILABLE` today |
 
@@ -251,7 +258,8 @@ These travel over the same loopback bridge, use the same JSON envelope, and are 
 
 | Method | Purpose | Portable alternative |
 | --- | --- | --- |
-| `getBalance` | Spendable satoshis in one call | Sum `listOutputs` on basket `default` |
+| `getBalance` | Spendable satoshis in one call (prompts third-party apps once per origin; `403 BALANCE_READ_DENIED` on deny) | No raw `default` basket read on third-party origins; feature-detect `getBalance` or track your own origin-scoped basket outputs |
+| `appAuthChallenge`, `appAuthVerify` | Single-use cryptographic challenge handshake returning `X-HandCash-App-Session` for non-origin or multi-domain apps | Origin-bound `X-HandCash-App-Cert` header or standard browser `Origin` |
 | `getClaimedCloudHandle` | The `$handle` this device has claimed | Identity key, plus your own handle directory |
 | `listAssetProfiles` (BRC-214) | Discover supported payment currencies (`bsv`, `coin:ltc|bch|btc|doge`, `arc-usd`) and asset profiles without prompting | Feature-detect via `404` check |
 | `getCoinAddress`, `listCoins`, `sendCoins` (BRC-213 §9) | Receive, query, and send native LTC, BCH, BTC, DOGE (shares the per-app fiat-valued payment budget with BSV) | See [`docs/multi-coin-and-swaps.md`](./multi-coin-and-swaps.md) |
@@ -297,15 +305,21 @@ async function walletProfile(wallet: WalletClient) {
   return { version, oneSat: health.oneSat, hasGetBalance }
 }
 
-async function spendableSats(wallet: WalletClient, hasGetBalance: boolean) {
-  if (hasGetBalance) {
-    const res = await fetch(`${BRIDGE}/getBalance`, { method: 'POST', body: '{}' })
-    return (await res.json()).satoshis as number
-  }
-  const { outputs } = await wallet.listOutputs({ basket: 'default', limit: 1000 })
-  return outputs.reduce((sum, o) => sum + o.satoshis, 0)
+async function spendableSats(hasGetBalance: boolean) {
+  if (!hasGetBalance) return null // third-party origins cannot read internal basket 'default'
+  const res = await fetch(`${BRIDGE}/getBalance`, { method: 'POST', body: '{}' })
+  if (res.status === 403) return null // user declined BALANCE_READ_DENIED
+  return (await res.json()).satoshis as number
 }
 ```
+
+## Privacy, UTXO hygiene, and portability
+
+- **BRC-100 read boundary & pairwise identity:** Third-party origins are isolated to their own namespaced custom baskets (`403 BASKET_ACCESS_DENIED` on `default`, `change`, `admin-*`, and all 7 wallet-engine specOp baskets/tags) and their own origin-stamped `listActions` rows (`403 ACTION_READ_DENIED` on reserved/foreign labels; `customInstructions` stripped). `getBalance` prompts once per origin (`403 BALANCE_READ_DENIED`). Apps can opt into origin-unlinkable pairwise identities (`identityScope: 'pairwise'` / `X-HandCash-Identity-Scope: pairwise`), and an outgoing egress guard blocks any private scalar leak (`500 PRIVACY_GUARD_BLOCKED`).
+- **Default privacy posture (Track A/B):** BRC-249 `holder.json` records are sealed (`v: 2` AES-256-GCM under `HKDF(accountRootKey)`) so backup hosts never see cleartext `deviceId`, `state`, or `seq`. Direct WebRTC sessions (`directSession` / `vaultLink`) support a strict `relayOnly` mode (`iceTransportPolicy: 'relay'`, STUN stripped, fail-closed to BRC-33 messagebox if no TURN relay is configured). Default support log buckets rotate per upload with expanded secret scrubbing, backup endpoints are verified against the root-signed service directory (`/.well-known/handcash-service.json`, `handcash trust`), and chain probes rotate providers.
+- **Denomination-inventory UTXO consolidation:** Background change consolidation defaults to `inventory` mode (`src/wallet/changeConsolidationPath.ts`, `consolidateChange.ts`), preserving healthy dust/small/medium/large UTXO denominations and trimming only overcrowded buckets in bounded batches (`MAX_CONSOLIDATION_BATCH = 24`) instead of merging unrelated receives into one output. Full-pool collapse (`aggressive`) is strictly opt-in.
+- **Independent-wallet exit portability (BRC-39 / BRC-38):** Every account's spendable custody, BRC-29 remittance metadata, `1sat`/token baskets, `provenTxs`, and BRC-52 certificates round-trip cleanly into a fresh stock BSV Toolbox wallet with zero HandCash servers or proprietary tables (`src/wallet/exitPortability.test.ts`; see [`docs/wallet-exit-portability.md`](./wallet-exit-portability.md)).
+- **Portable evidence, order reconciliation & timed capabilities:** Standalone triple-entry BRC-3/43/100/150 receipt and handover bundles, `OrderReconciliationLedger`, `TimedCapabilityDescriptor` with prepared `nLockTime` return transactions, and strictly read-only `handcash evidence` agent queries keep settlement truth separate from proposals and custody (`src/wallet/evidenceBundle.ts`, `src/wallet/timedCapability.ts`, `native-desktop/crates/handcash-cli/src/commands/evidence.rs`; see [`docs/wallet-evidence-capabilities.md`](./wallet-evidence-capabilities.md)).
 
 ### The rule for app authors
 

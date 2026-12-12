@@ -28,7 +28,11 @@ import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const workspace = path.resolve(root, '..')
-const BRCS_REPO = path.join(workspace, 'BRCs')
+const BRCS_REPO = [
+  process.env.BRCS_REPO,
+  path.join(workspace, 'BRCs'),
+  path.join(workspace, '..', 'brcs-draft', 'BRCs'),
+].find((p) => p && fs.existsSync(p)) ?? path.join(workspace, 'BRCs')
 const CACHE_DIR = path.join(root, 'node_modules', '.cache', 'brc-map')
 const OUT_MD = path.join(root, 'docs', 'brc-coverage.md')
 const OUT_JSON = path.join(root, 'docs', 'brc-coverage.json')
@@ -56,24 +60,24 @@ const POLICY = {
 }
 
 const AREAS = {
-  payments: 'Paying and receiving BSV: BRC-29 payments, P2PKH sends, change, fees, payment delivery',
-  items: '1Sat ordinals / collectables: inscriptions, provenance, item send and receive, item views',
-  tokens: 'BSV-21 fungible tokens: balances, sends, issuance, token provenance',
+  payments: 'Paying and receiving BSV and coins: BRC-29 payments, BRC-105 HTTP 402 micropayments, P2PKH sends, change consolidation, fees, evidence bundles, payment delivery',
+  items: '1Sat ordinals / collectables: inscriptions, provenance, item send and receive, item views, timed capabilities',
+  tokens: 'Fungible tokens (BNT / IPT / legacy BSV-21): balances, sends, issuance, token provenance',
   market: 'Marketplace: listings, purchases, settlement, adverts',
-  identity: 'Identity: identity keys, certificates, issuer identities, public identity publishing, BAP, Sigma',
+  identity: 'Identity: identity keys, pairwise app identities, certificates, service directory trust root, issuer identities, public identity publishing, BAP, Sigma',
   handles: 'Handles and resolution: $handles, paymail-style lookup, contact directory',
   messaging: 'Messaging: BRC-33 messagebox, chat, notices, envelopes, inbox and outbox',
-  peer_sessions: 'Live device-to-device or peer sessions: WebRTC data channels, session upgrade, vault link',
-  app_bridge: 'App connection: the BRC-100 local bridge, origins, permission prompts, spending authorization',
+  peer_sessions: 'Live device-to-device or peer sessions: WebRTC data channels, relay-only privacy, session upgrade, vault link',
+  app_bridge: 'App connection: the BRC-100 local bridge, origins, read boundaries, permission prompts, spending authorization',
   keys_crypto: 'Key derivation and cryptography: BRC-42/43 keys, signatures, encryption, HMAC, vault keys',
   chain: 'Chain access: SPV, BEEF, Merkle proofs, headers, broadcasting, miners, indexers',
   local_state: 'Local wallet state: toolbox storage, baskets, outputs, actions, healing and repair',
-  backup_sync: 'Backup and history replication: BRC-39 history backups, journals, device sync',
+  backup_sync: 'Backup and history replication: BRC-38/39 history backups, exit portability, journals, device sync',
   devices_accounts: 'Devices and accounts: vault sub-accounts, account holding across devices, moving accounts, handover',
   import_migration: 'Import and migration: legacy HandCash, phrase sweeps, other wallets, 1Sat import',
   recovery_login: 'Unlock, login and recovery: passwords, device login, recovery shares, wipe',
-  diagnostics: 'Diagnostics: logs, log shipping, traces, health checks',
-  shell: 'Application shell: Electron main process, updates, windows, native integration',
+  diagnostics: 'Diagnostics: logs, log shipping, privacy scrubbing, traces, health checks',
+  shell: 'Application shell and CLI: native desktop shell, CLI commands, updates, windows, native integration',
   ui_support: 'UI support: view models, formatting, charts that only drive screens',
   other: 'None of the above',
 }
@@ -111,33 +115,65 @@ function brcSections(md) {
   return [...md.matchAll(/^#{2,4}\s+(.+)$/gm)].map((m) => m[1].replace(/[`*_]/g, '').trim()).slice(0, 60)
 }
 
-/** bsv-blockchain/BRCs upstream master, then our draft branches (`../BRCs-<n>`) override by number. */
+/** bsv-blockchain/BRCs upstream master, then our draft branches and repo-local drafts override by number. */
 function brcCatalog() {
   if (!fs.existsSync(BRCS_REPO)) throw new Error(`BRC catalog repo not found at ${BRCS_REPO}`)
-  try {
-    git(BRCS_REPO, 'fetch', '-q', 'upstream')
-  } catch {
-    console.error('[brc-map] could not fetch upstream BRCs; using the last fetched upstream/master')
+  const ref = ['upstream/master', 'origin/master', 'master'].find((r) => {
+    try {
+      execFileSync('git', ['-C', BRCS_REPO, 'rev-parse', '--verify', '--quiet', r], { stdio: ['ignore', 'pipe', 'ignore'] })
+      return true
+    } catch {
+      return false
+    }
+  })
+  if (!ref) throw new Error(`No master ref found in ${BRCS_REPO}`)
+  if (ref === 'upstream/master') {
+    try {
+      git(BRCS_REPO, 'fetch', '-q', 'upstream')
+    } catch {
+      console.error('[brc-map] could not fetch upstream BRCs; using the last fetched upstream/master')
+    }
   }
-  const ref = 'upstream/master'
   const catalog = new Map()
-  for (const file of git(BRCS_REPO, 'ls-tree', '-r', '--name-only', ref).split('\n')) {
-    const m = file.match(/\/(\d{4})\.md$/)
+  for (const file of git(BRCS_REPO, 'ls-tree', '-r', '--name-only', ref).split(String.fromCharCode(10))) {
+    const m = file.match(/[/]([0-9]{4})[.]md$/)
     if (!m) continue
     const md = git(BRCS_REPO, 'show', `${ref}:${file}`)
-    const title = (md.match(/^#\s+(?:BRC-\d+:\s*)?(.+)$/m)?.[1] ?? file).trim()
+    const title = (md.match(/^#\s+(?:BRC-[0-9]+:\s*)?(.+)$/m)?.[1] ?? file).trim()
     catalog.set(Number(m[1]), { n: Number(m[1]), title, file, status: /withdrawn/i.test(title) ? 'withdrawn' : 'merged', abstract: brcAbstract(md), sections: brcSections(md), text: md })
   }
-  for (const dir of fs.readdirSync(workspace).filter((d) => /^BRCs-\d+$/.test(d))) {
+  const overlayDraft = (file, displayPath) => {
+    const m = file.match(/[/]([0-9]{4})[.]md$/)
+    if (!m) return
+    const n = Number(m[1])
+    const md = fs.readFileSync(file, 'utf8')
+    const title = (md.match(/^#\s+(?:BRC-[0-9]+:\s*)?(.+)$/m)?.[1] ?? path.basename(file)).trim()
+    const prev = catalog.get(n)
+    const status = /withdrawn/i.test(title)
+      ? 'withdrawn'
+      : prev && prev.status === 'merged'
+        ? 'merged, revision on branch'
+        : 'draft'
+    catalog.set(n, { n, title, file: displayPath, status, abstract: brcAbstract(md), sections: brcSections(md), text: md })
+  }
+  for (const dir of fs.readdirSync(workspace).filter((d) => /^BRCs-[0-9]+$/.test(d))) {
     const n = Number(dir.slice(5))
     const file = execFileSync('find', [path.join(workspace, dir), '-name', `${String(n).padStart(4, '0')}.md`, '-not', '-path', '*/.git/*'], { encoding: 'utf8' })
-      .split('\n')
+      .split(String.fromCharCode(10))
       .find(Boolean)
-    if (!file) continue
-    const md = fs.readFileSync(file, 'utf8')
-    const title = (md.match(/^#\s+(?:BRC-\d+:\s*)?(.+)$/m)?.[1] ?? dir).trim()
-    const merged = catalog.has(n)
-    catalog.set(n, { n, title, file: path.relative(workspace, file), status: merged ? 'merged, revision on branch' : 'draft', abstract: brcAbstract(md), sections: brcSections(md), text: md })
+    if (file) overlayDraft(file, path.relative(workspace, file))
+  }
+  const brcsDraftDir = path.join(workspace, '..', 'brcs-draft', 'BRCs')
+  if (fs.existsSync(brcsDraftDir)) {
+    for (const file of execFileSync('find', [brcsDraftDir, '-maxdepth', '2', '-name', '[0-9][0-9][0-9][0-9].md', '-not', '-path', '*/.git/*'], { encoding: 'utf8' }).split(String.fromCharCode(10)).filter(Boolean)) {
+      overlayDraft(file, path.relative(path.join(workspace, '..'), file))
+    }
+  }
+  const repoDraftDir = path.join(root, 'docs', 'bsva', 'brcs')
+  if (fs.existsSync(repoDraftDir)) {
+    for (const file of execFileSync('find', [repoDraftDir, '-maxdepth', '3', '-name', '[0-9][0-9][0-9][0-9].md'], { encoding: 'utf8' }).split(String.fromCharCode(10)).filter(Boolean)) {
+      overlayDraft(file, path.relative(root, file))
+    }
   }
   return catalog
 }
@@ -146,13 +182,33 @@ function walk(dir, out = []) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const p = path.join(dir, e.name)
     if (e.isDirectory()) {
-      if (e.name !== 'fixtures') walk(p, out)
-    } else if (/\.(ts|tsx|mjs)$/.test(e.name) && !/\.(test|fixture|fixtures|testFixtures|d)[.-]/.test(e.name)) out.push(p)
+      if (e.name !== 'fixtures' && e.name !== 'tests' && e.name !== 'target') walk(p, out)
+    } else if (/\.(ts|tsx|mjs|rs)$/.test(e.name) && !/\.(test|fixture|fixtures|testFixtures|d)[.-]/.test(e.name) && !/_tests?\.rs$/.test(e.name) && e.name !== 'tests.rs') out.push(p)
   }
   return out
 }
 
-function header(source) {
+function rustHeader(source) {
+  const docLines = []
+  for (const line of source.split(String.fromCharCode(10))) {
+    const trimmed = line.trim()
+    if (!trimmed && docLines.length === 0) continue
+    if (trimmed.startsWith('// Copyright')) continue
+    if (trimmed.startsWith('//!')) {
+      docLines.push(trimmed.slice(3).trimStart())
+      continue
+    }
+    if (docLines.length === 0 && trimmed.startsWith('//')) {
+      docLines.push(trimmed.slice(2).trimStart())
+      continue
+    }
+    break
+  }
+  return capWords(docLines.join(String.fromCharCode(10)).trim(), 320)
+}
+
+function header(source, isRust = false) {
+  if (isRust) return rustHeader(source)
   const src = source.replace(/^(\s*\/\/\/[^\n]*\n)+/, '')
   const top = src.match(/^\s*((?:\/\/[^\n]*\n\s*)+|\/\*[\s\S]*?\*\/)/)
   const block = top?.[1] ?? src.match(/\/\*\*[\s\S]*?\*\//)?.[0] ?? ''
@@ -167,7 +223,7 @@ function header(source) {
 
 /** "sendBrc29Payment" → "Send BRC-29 payment". */
 function featureName(file) {
-  const base = path.basename(file).replace(/\.(ts|tsx|mjs)$/, '')
+  const base = path.basename(file).replace(/\.(ts|tsx|mjs|rs)$/, '')
   const spaced = base
     .replace(/[-_.]/g, ' ')
     .replace(/[Bb]rc(\d+)/g, ' BRC-$1 ')
@@ -177,30 +233,42 @@ function featureName(file) {
     .trim()
     .toLowerCase()
     .replace(/brc-(\d+)/g, 'BRC-$1')
-    .replace(/\b(spv|beef|bsv|ui|qr|p2pkh|ipc|rtc|bap|utxo|hd|wif|nft|ord|api|idb|url|uri|http|json|mnee|sdk)\b/g, (s) => s.toUpperCase())
-  const dir = path.relative(root, path.dirname(file)).split(path.sep).slice(2).join('/')
+    .replace(/\b(spv|beef|bsv|ui|qr|p2pkh|ipc|rtc|bap|utxo|hd|wif|nft|ord|api|idb|url|uri|http|json|mnee|sdk|cli|bnt|ipt)\b/g, (s) => s.toUpperCase())
+  const dir = path.relative(root, path.dirname(file)).split(path.sep).slice(2).filter((seg) => seg !== 'src').join('/')
   const name = spaced.charAt(0).toUpperCase() + spaced.slice(1)
-  return dir && base === 'index' ? dir : dir && !['import', 'token'].includes(dir) ? `${name} (${dir})` : name
+  return dir && (base === 'index' || base === 'mod' || base === 'lib') ? dir : dir && !['import', 'token'].includes(dir) ? `${name} (${dir})` : name
 }
 
 function moduleFacts(catalog) {
-  const files = ['src/wallet', 'src/contracts', 'src/ports', 'native-desktop/src'].flatMap((d) => (fs.existsSync(path.join(root, d)) ? walk(path.join(root, d)) : []))
+  const dirs = [
+    'src/wallet',
+    'src/contracts',
+    'src/ports',
+    'native-desktop/src',
+    'native-desktop/crates/handcash-cli/src',
+    'native-desktop/crates/handcash-app/src',
+  ]
+  const files = dirs.flatMap((d) => (fs.existsSync(path.join(root, d)) ? walk(path.join(root, d)) : []))
   return files.sort().map((abs) => {
-    const src = fs.readFileSync(abs, 'utf8')
+    const raw = fs.readFileSync(abs, 'utf8')
+    const isRust = abs.endsWith('.rs')
+    const src = isRust ? raw.split(/^\s*#\[cfg\(test\)\]/m)[0] : raw
     const rel = path.relative(root, abs)
     const mentions = [...new Set([...src.matchAll(/\bBRC[- ]?(\d{1,3})\b/gi)].map((m) => Number(m[1])))].filter((n) => catalog.has(n)).sort((a, b) => a - b)
-    const exports = [...new Set([...src.matchAll(/^export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|class|type|interface|enum)\s+(\w+)/gm)].map((m) => m[1]))].slice(0, 40)
-    const doc = header(src)
+    const exports = isRust
+      ? [...new Set([...src.matchAll(/^pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|const|struct|enum|trait|type)\s+(\w+)/gm)].map((m) => m[1]))].slice(0, 40)
+      : [...new Set([...src.matchAll(/^export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|class|type|interface|enum)\s+(\w+)/gm)].map((m) => m[1]))].slice(0, 40)
+    const doc = header(src, isRust)
     const code = src
       .split('\n')
-      .filter((l) => !/^\s*(import\s|\/\/|\*|\/\*)/.test(l) && l.trim())
+      .filter((l) => !/^\s*(import\s|use\s|\/\/|\*|\/\*)/.test(l) && l.trim())
       .slice(0, doc ? 30 : 70)
       .join('\n')
     const withoutImports = src
       .replace(/^(\s*\/\/\/[^\n]*\n)+/, '')
       .replace(/^\s*import\s[\s\S]*?\bfrom\s*['"][^'"]+['"];?[ \t]*$/gm, '')
       .replace(/^\s*import\s*['"][^'"]+['"];?[ \t]*$/gm, '')
-    const hasTopHeader = /^\s*(\/\/|\/\*)/.test(withoutImports)
+    const hasTopHeader = isRust ? doc.length > 0 : /^\s*(\/\/|\/\*)/.test(withoutImports)
     return { id: rel, kind: 'module', name: featureName(rel), path: rel, lines: src.split('\n').length, header: doc, hasTopHeader, exports, mentions, code: capWords(code, doc ? 260 : 600) }
   })
 }
@@ -211,6 +279,16 @@ function bridgeFacts() {
   const lines = src.split('\n')
   const families = {
     'Bridge: wallet balance (getBalance)': ['getBalance'],
+    'Bridge: app identity auth (appAuthChallenge, appAuthVerify)': ['appAuthChallenge', 'appAuthVerify'],
+    'Bridge: multi-coin & asset profiles (listAssetProfiles, getCoinAddress, listCoins, sendCoins, getArcUsdAddress, listArcUsd, sendArcUsd)': [
+      'listAssetProfiles',
+      'getCoinAddress',
+      'listCoins',
+      'sendCoins',
+      'getArcUsdAddress',
+      'listArcUsd',
+      'sendArcUsd',
+    ],
     'Bridge: cloud handle claim (claimCloudHandle, getClaimedCloudHandle, clearClaimedCloudHandle)': ['claimCloudHandle', 'getClaimedCloudHandle', 'clearClaimedCloudHandle'],
     'Bridge: HandCash migrate (getLegacyAddress, refreshLegacyAddress, listMigrationTxids)': ['getLegacyAddress', 'refreshLegacyAddress', 'listMigrationTxids'],
     'Bridge: market methods (listing adverts, purchase intents, settlement receipts, token icons)': [],
@@ -620,7 +698,7 @@ const out = [
   '',
   `Generated by \`node scripts/jev-brc-map.mjs\` on ${new Date().toISOString().slice(0, 10)} with Jev (\`${[...usage.models].join(', ') || MODEL}\`). Do not edit by hand.`,
   '',
-  `**${units.length} units** scanned (${units.filter((u) => u.kind === 'module').length} non-test modules under \`src/wallet\`, \`src/contracts\`, \`src/ports\`, \`electron\`, plus ${units.filter((u) => u.kind === 'bridge').length} HandCash-only bridge method families) against **${catalog.size} BRCs** (bsv-blockchain/BRCs \`upstream/master\` plus our draft branches). Jev judged **${features.length} of them to be features**; ${features.filter((u) => u.implements.length).length} implement at least one BRC, ${features.filter((u) => u.interop >= POLICY.interop).length} cross a boundary another implementation must agree on, and **${gaps.length} have an interoperable part no BRC specifies but should** (${gaps.filter((u) => u.gap.kind === 'new_brc').length} new BRCs, ${gaps.filter((u) => u.gap.kind === 'extend_existing').length} extensions).`,
+  `**${units.length} units** scanned (${units.filter((u) => u.kind === 'module').length} non-test modules under \`src/wallet\`, \`src/contracts\`, \`src/ports\`, \`native-desktop\`, plus ${units.filter((u) => u.kind === 'bridge').length} HandCash-only bridge method families) against **${catalog.size} BRCs** (bsv-blockchain/BRCs master plus local draft BRCs). Jev judged **${features.length} of them to be features**; ${features.filter((u) => u.implements.length).length} implement at least one BRC, ${features.filter((u) => u.interop >= POLICY.interop).length} cross a boundary another implementation must agree on, and **${gaps.length} have an interoperable part no BRC specifies but should** (${gaps.filter((u) => u.gap.kind === 'new_brc').length} new BRCs, ${gaps.filter((u) => u.gap.kind === 'extend_existing').length} extensions).`,
   '',
   `**How to read this.** Code collected every fact (headers, exports, BRC numbers named in source, the catalog); Jev made only judgments: feature or plumbing (≥ ${POLICY.feature}), area, interoperable (≥ ${POLICY.interop}), and for each candidate BRC whether the module *implements* it (builds, parses, verifies or enforces what it defines, ≥ ${POLICY.implements}) or only *uses* it through other code. Candidates are Jev's top catalog picks plus every BRC the file names. Mapping and gap questions see each BRC's abstract and section headings; every proposed gap is then checked against the full text of up to four specs (those it implements or names, the closest one, and the three sharing the most distinctive words) and dropped if one already specifies it. Feature names come from module names; descriptions are each module's own header comment.`,
   '',
