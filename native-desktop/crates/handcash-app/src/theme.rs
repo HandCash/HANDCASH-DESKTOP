@@ -3175,6 +3175,37 @@ a.history-row-link:focus-visible,
   object-fit: cover;
   border-radius: 50%;
 }}
+/* aeon-native does not implement cqw/cqh container length units; bound deferred & fungible images to their frame. */
+.fungible-avatar > .deferred-image {{
+  overflow: hidden;
+}}
+.collectable-media > .deferred-image > img,
+.history-icon > .deferred-image > img,
+.history-icon-stack-face > .deferred-image > img,
+.collect-facepile-face > .deferred-image > img,
+.fungible-avatar > .deferred-image > img,
+.fungible-avatar > img.fungible-avatar-image,
+.fungible-avatar > img {{
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: var(--art-radius, 8px);
+}}
+.profile-avatar {{
+  overflow: hidden;
+}}
+.profile-avatar > img {{
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: cover;
+  border-radius: inherit;
+}}
 /* aeon-native does not implement CSS subgrid; lay out wallet-details cleanly at full width */
 .wallet-details {{
   display: flex;

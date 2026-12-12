@@ -698,3 +698,82 @@ fn activity_row_button_images_never_overflow_icon_frame() {
         "Activity row button expanded vertically due to oversized image: rect={btn_rect:?}"
     );
 }
+
+#[test]
+fn send_flow_and_avatar_images_never_overflow_frames() {
+    #[component]
+    fn SendAndAvatarImagesHarness() -> Element {
+        let ov = build_theme_override_css(&ResolvedTheme::dark_handcash());
+        let big_img = aeon_native::ImageAttr::new(
+            aeon_native::ImagePixels::rgba8(256, 256, vec![0xff; 256 * 256 * 4]).unwrap(),
+        )
+        .into_attr_value();
+        let scoped = SCOPED_SHEETS.as_str();
+        rsx! {
+            style { "{scoped}" }
+            style { "{ov}" }
+            div {
+                class: "{ROOT_CLASSES}",
+                "data-hc": "",
+                "data-platform": PLATFORM,
+                "data-aeon-theme": "handcash",
+                "data-aeon-mode": "dark",
+                style: "width: 420px; height: 600px; display: flex; flex-direction: column; gap: 12px;",
+                // SendBntPanel preview: direct ArtworkImage inside .fungible-avatar
+                div { class: "send-collectable-preview",
+                    span { class: "fungible-avatar", style: "--fungible-face: 48px; --art-radius: 6px;",
+                        img { class: "fungible-avatar-image", width: "48", height: "48", "aeon-image": big_img.clone() }
+                    }
+                    span { class: "fungible-avatar", style: "--fungible-face: 48px; --art-radius: 6px;",
+                        span { class: "deferred-image",
+                            img { class: "fungible-avatar-image", width: "48", height: "48", "aeon-image": big_img.clone() }
+                        }
+                    }
+                }
+                // SendCollectablePanel single & batch previews
+                div { class: "send-collectable-preview",
+                    div { class: "collectable-media collectable-media-sm",
+                        img { class: "collectable-img", width: "48", height: "48", "aeon-image": big_img.clone() }
+                    }
+                    span { class: "burn-hero-media burn-hero-media--batch",
+                        span { class: "burn-batch-preview",
+                            span { class: "deferred-image",
+                                img { width: "40", height: "40", "aeon-image": big_img.clone() }
+                            }
+                        }
+                    }
+                    span { class: "burn-hero-media",
+                        img { class: "burn-hero-image", width: "48", height: "48", "aeon-image": big_img.clone() }
+                    }
+                }
+                // Profile & Peer avatars
+                div { style: "display: flex; gap: 8px;",
+                    span { class: "profile-avatar", style: "width: 32px; height: 32px;",
+                        img { "aeon-image": big_img.clone() }
+                    }
+                    span { class: "friend-avatar", "data-aeon-part": "peer-avatar", style: "width: 32px; height: 32px;",
+                        img { class: "peer-avatar-image", "aeon-image": big_img.clone() }
+                    }
+                }
+            }
+        }
+    }
+
+    handcash_app::theme::register_bundled_fonts();
+    let dom = VirtualDom::new(SendAndAvatarImagesHarness);
+    let session = AeonNativeSession::from_virtual_dom(dom, 420.0, 600.0);
+
+    let mut img_count = 0usize;
+    for node in session.tree.nodes.iter().flatten() {
+        if node.tag() == Some("img") {
+            let rect = session.layout.get(node.id).expect("img layout").abs_rect;
+            assert!(
+                rect.width <= 48.5 && rect.height <= 48.5,
+                "Send/avatar <img> overflowed 48px frame: class={:?} rect={rect:?}",
+                node.attr("class")
+            );
+            img_count += 1;
+        }
+    }
+    assert_eq!(img_count, 7, "expected 7 bounded Send/Burn/Avatar images");
+}

@@ -1798,7 +1798,7 @@ pub fn PublicIdentitiesPanel(
                                                 alt: "",
                                                 width: "88",
                                                 height: "88",
-                                                style: "object-fit: cover; border-radius: 12px;",
+                                                style: "width: 88px; height: 88px; display: block; object-fit: cover; border-radius: 12px;",
                                             }
                                         } else {
                                             span { "aria-hidden": "true", "+" }
