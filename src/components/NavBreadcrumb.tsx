@@ -7,10 +7,7 @@ type Crumb = {
 
 type TrailProps = {
   crumbs: Crumb[]
-  /**
-   * Desktop drops the section root (already in the titlebar) — keep a leading
-   * `/` so the trail still reads as a path under that label.
-   */
+  /** Optional leading `/` when an external prefix precedes the trail. */
   leadingSep?: boolean
   className?: string
 }
@@ -66,7 +63,7 @@ export function NavBreadcrumbTrail({ crumbs, leadingSep = false, className }: Tr
 
 /**
  * Compact stage head — same reading order as desktop:
- * path pill (`Activity / Send`) · trailing Back chrome.
+ * child path pill (`Send` or `Swap / Offers`) · trailing Back chrome.
  */
 export function NavBreadcrumb({ crumbs, onBack: onBackProp, leadingSep = false }: Props) {
   const onBack = onBackProp !== undefined ? onBackProp : navBreadcrumbBack(crumbs)

@@ -5879,14 +5879,14 @@ html[data-aeon-mode='light'] .wallet-nav-actions-pill {
   display: none;
 }
 
-/* Path continues the root label inside the pill — Activity / Send · then nav. */
+/* Child path inside the pill — Send (root omitted) · then nav. */
 .wallet-nav-titlebar-pill .wallet-nav-titlebar-crumbs {
   flex: 1 1 auto;
   align-self: center;
   min-width: 0;
   max-width: 28ch;
   margin: 0;
-  padding: 0 8px 0 0;
+  padding: 0 10px 0 12px;
   overflow: hidden;
   pointer-events: auto;
   /* Inherit Activity label type so / Currency does not reflow the pill. */
@@ -18224,13 +18224,16 @@ html[data-aeon-mode='light']:not(.platform-mobile):not(.layout-compact)
   background: var(--hc-bg-elevated);
 }
 
-.app-browser-navigation {
+.app-browser-navigation,
+.app-browser-actions {
   display: flex;
   align-items: center;
   gap: 3px;
 }
 
-.app-browser-navigation button {
+.app-browser-navigation button,
+.app-browser-actions button {
+  position: relative;
   display: grid;
   width: 32px;
   height: 32px;
@@ -18243,13 +18246,83 @@ html[data-aeon-mode='light']:not(.platform-mobile):not(.layout-compact)
   cursor: pointer;
 }
 
-.app-browser-navigation button:hover:not(:disabled) {
+.app-browser-navigation button:hover:not(:disabled),
+.app-browser-actions button:hover:not(:disabled) {
   background: var(--hc-hover);
 }
 
-.app-browser-navigation button:disabled {
+.app-browser-navigation button:disabled,
+.app-browser-actions button:disabled {
   opacity: 0.32;
   cursor: default;
+}
+
+.app-browser-tab-count {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  border: var(--hc-border-w) solid var(--hc-border-strong);
+  color: var(--hc-text);
+}
+
+.app-browser-address-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+  padding: 0 10px;
+  height: 34px;
+  border-radius: var(--hc-radius);
+  border: var(--hc-border-w) solid var(--hc-border);
+  background: var(--hc-surface);
+}
+
+.app-browser-address-form:focus-within {
+  border-color: var(--hc-accent);
+}
+
+.app-browser-address-form > svg {
+  flex: 0 0 auto;
+  color: var(--hc-muted);
+}
+
+.app-browser-address-form[data-aeon-state='insecure'] > svg,
+.app-browser-address-form[data-aeon-state='elsewhere'] > svg {
+  color: var(--hc-warn);
+}
+
+.app-browser-address-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--hc-text);
+  font-size: var(--hc-text-xs);
+}
+
+.app-browser-address-error {
+  padding: 6px 12px;
+  font-size: var(--hc-text-xs);
+  color: var(--hc-danger);
+  background: var(--hc-bg-elevated);
+  border-bottom: var(--hc-border-w) solid var(--hc-border);
+}
+
+.app-browser-quick-links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
 }
 
 .app-browser-forward svg {

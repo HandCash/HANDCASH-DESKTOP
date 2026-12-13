@@ -483,3 +483,123 @@ async function flushOnce(
   }
   return delivered
 }
+
+export type LocalSameVaultBrc29Hint = {
+  siblingScope: BoundAccountKeyScope
+  txid: string
+  vout: number
+  satoshis: number
+  senderIdentityKey: string
+  derivationPrefix: string
+  derivationSuffix: string
+  atomicBeef?: number[]
+}
+
+/**
+ * Collect pending BRC-29 payment notices stored locally by other locally-held
+ * sibling accounts in the same vault that are addressed to `active`.
+ * Strictly respects BRC-249 holding: never inspects accounts held elsewhere,
+ * and never opens or signs with another account's Toolbox.
+ */
+export async function collectLocalSameVaultBrc29Hints(active: {
+  chain: BoundAccountKeyScope['chain']
+  accountIndex: number
+  identityKey: string
+  vaultMaster?: import('./vaultMaster').VaultMaster
+}): Promise<LocalSameVaultBrc29Hint[]> {
+  if (!active.vaultMaster) return []
+  const [{ isHeldHere, readVaultAccounts }, { vaultIdentityKey }] = await Promise.all([
+    import('./vaultAccounts'),
+    import('./vaultMaster'),
+  ])
+  const accounts = readVaultAccounts(vaultIdentityKey(active.vaultMaster)).accounts
+  const activeEntry = accounts.find((a) => a.index === active.accountIndex)
+  if (activeEntry && !isHeldHere(activeEntry)) return []
+  const activeIk = active.identityKey.trim().toLowerCase()
+  if (!activeIk) return []
+
+  const hints: LocalSameVaultBrc29Hint[] = []
+  const seen = new Set<string>()
+  for (const sibling of accounts) {
+    if (!isHeldHere(sibling)) continue
+    const siblingIk = sibling.identityKey.trim().toLowerCase()
+    if (!siblingIk || siblingIk === activeIk) continue
+    const siblingScope: BoundAccountKeyScope = {
+      chain: active.chain,
+      accountIndex: sibling.index,
+      identityKey: siblingIk,
+    }
+    for (const row of load(siblingScope)) {
+      if (row.payeeIdentityKey.trim().toLowerCase() !== activeIk) continue
+      const txid = row.txid.trim().toLowerCase()
+      if (!/^[0-9a-f]{64}$/.test(txid) || seen.has(txid)) continue
+      if (noticeJournalSettled(siblingScope, txid, row.remittance.outputIndex ?? 0)) continue
+      seen.add(txid)
+      hints.push({
+        siblingScope,
+        txid,
+        vout: row.remittance.outputIndex ?? 0,
+        satoshis: row.satoshis,
+        senderIdentityKey: siblingIk,
+        derivationPrefix: row.remittance.derivationPrefix,
+        derivationSuffix: row.remittance.derivationSuffix,
+        atomicBeef: noticeJournalBeef(siblingScope, txid) ?? undefined,
+      })
+    }
+    for (const notice of owedJournalNotices(siblingScope)) {
+      if (notice.payee.trim().toLowerCase() !== activeIk) continue
+      const txid = notice.txid.trim().toLowerCase()
+      if (!/^[0-9a-f]{64}$/.test(txid) || seen.has(txid)) continue
+      seen.add(txid)
+      hints.push({
+        siblingScope,
+        txid,
+        vout: notice.vout,
+        satoshis: notice.satoshis,
+        senderIdentityKey: siblingIk,
+        derivationPrefix: notice.derivationPrefix,
+        derivationSuffix: notice.derivationSuffix,
+        atomicBeef: noticeJournalBeef(siblingScope, txid) ?? undefined,
+      })
+    }
+  }
+  return hints
+}
+
+/**
+ * Ingest any pending BRC-29 payment notices from locally-held sibling accounts
+ * in the same vault addressed to the active account, settling each sibling's
+ * durable outbox and notice journal once internalized.
+ */
+export async function ingestLocalSameVaultBrc29Notices(runtime: WalletRuntime): Promise<number> {
+  assertRuntimeCurrent(runtime)
+  const active = runtime.instance
+  const hints = await collectLocalSameVaultBrc29Hints(active)
+  assertRuntimeCurrent(runtime)
+  if (hints.length === 0) return 0
+  const { ingestPaymentsFromTipHints } = await import('./sendBrc29Payment')
+  const res = await ingestPaymentsFromTipHints(
+    hints.map((h) => ({
+      txid: h.txid,
+      senderIdentityKey: h.senderIdentityKey,
+      satoshis: h.satoshis,
+      brc29: {
+        derivationPrefix: h.derivationPrefix,
+        derivationSuffix: h.derivationSuffix,
+        outputIndex: h.vout,
+      },
+      tx: h.atomicBeef,
+    })),
+  )
+  assertRuntimeCurrent(runtime)
+  const imported = new Set(res.importedTxids.map((t) => t.trim().toLowerCase()))
+  if (imported.size === 0) return 0
+  for (const h of hints) {
+    if (!imported.has(h.txid)) continue
+    journalNoticeDone(h.siblingScope, h.txid, h.vout)
+    const remaining = load(h.siblingScope).filter((row) => row.txid !== h.txid)
+    save(remaining, h.siblingScope)
+  }
+  console.info(`[brc29-outbox] ingested ${imported.size} same-vault local notice(s)`)
+  return imported.size
+}

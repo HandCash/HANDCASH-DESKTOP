@@ -3809,6 +3809,24 @@ impl AppServices {
         });
     }
 
+    /// Immediately ingest any local same-vault pending BRC-29 notices for the active
+    /// account and (when online) flush outbound notices across locally held accounts
+    /// and poll the active account's remote BRC-29 / BNT inboxes.
+    pub fn spawn_poll_brc29_inbox(self: &Arc<Self>) {
+        if self.current_session_summary().is_none() {
+            return;
+        }
+        let svc = Arc::clone(self);
+        self.engine.runtime_handle().spawn(async move {
+            let _ = crate::messagebox::ingest_same_vault_pending_brc29_notices(&svc).await;
+            if !svc.is_network_disabled() {
+                let _ = crate::messagebox::flush_pending_brc29_payment_notices(&svc).await;
+                let _ = crate::messagebox::poll_active_account_brc29_inbox(&svc).await;
+                let _ = crate::messagebox::poll_active_account_bnt_inbox(&svc).await;
+            }
+        });
+    }
+
     /// Start the BRC-249 background holding service (`startHoldingService` / `HOLDING_SERVE_MS` parity).
     /// Reconciles `holder.json` on unlock, then polls `account-holding` every 5 s for every locally
     /// held account so incoming `release-request`s from other devices are accepted and released
@@ -7383,6 +7401,53 @@ impl AppServices {
         Ok(updated)
     }
 
+    /// Scan all issued rotating non-identity BSV receive addresses (`[2, "bsv receive address"]`,
+    /// plus lookahead) for unspent funding UTXOs and persist each with explicit BRC-42
+    /// `derivation_json` so it can be spent later. Auto-rotates when funds arrive on the
+    /// current receive index.
+    pub async fn scan_bsv_receive_addresses_async(&self) -> (usize, u64) {
+        let Some(summary) = self.current_session_summary() else {
+            return (0, 0);
+        };
+        let current_idx = crate::coin_wallet::current_bsv_receive_address(self)
+            .ok()
+            .map(|(_, idx)| idx);
+        let Ok(issued) = crate::coin_wallet::list_issued_bsv_receive_addresses(
+            self,
+            crate::coin_wallet::BSV_RECEIVE_LOOKAHEAD,
+        ) else {
+            return (0, 0);
+        };
+        let mut total_imported = 0usize;
+        let mut total_sats = 0u64;
+        let mut current_received = false;
+        for (idx, addr, _) in issued {
+            let deriv = handcash_engine::background::bsv_receive_derivation_json(idx);
+            if let Ok(ing) = self
+                .engine
+                .ingest_receive_address_utxos_with_derivation(
+                    &summary.account_id,
+                    summary.generation,
+                    &addr,
+                    Some(deriv),
+                )
+                .await
+            {
+                if ing.imported > 0 {
+                    total_imported = total_imported.saturating_add(ing.imported);
+                    total_sats = total_sats.saturating_add(ing.imported_sats);
+                    if current_idx == Some(idx) {
+                        current_received = true;
+                    }
+                }
+            }
+        }
+        if current_received {
+            let _ = crate::coin_wallet::rotate_bsv_receive_address(self);
+        }
+        (total_imported, total_sats)
+    }
+
     /// Sync chain headers, broadcast outbox, SPV proofs, spent-UTXO status, and BRC-150
     /// provenance directly against local wallet storage (`handcash-storage`).
     /// Does NOT require the local BRC-100 / device bridge to be online.
@@ -7391,6 +7456,8 @@ impl AppServices {
             .current_session_summary()
             .ok_or_else(|| "Unlock your wallet first.".to_string())?;
         let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
+        let same_vault_ingested =
+            crate::messagebox::ingest_same_vault_pending_brc29_notices(self).await;
         let tip = self
             .engine
             .sync_headers(&summary.account_id, summary.generation)
@@ -7401,6 +7468,7 @@ impl AppServices {
             .run_proof_poll(&summary.account_id, summary.generation)
             .await
             .map_err(|e| e.to_string())?;
+        let (rot_ingested, _) = self.scan_bsv_receive_addresses_async().await;
         let spent_reconciled = self
             .engine
             .probe_and_reconcile_spent_utxos(&summary.account_id, summary.generation, 32)
@@ -7426,12 +7494,15 @@ impl AppServices {
             self.mark_account_hydrated(&summary.account_id);
         }
         self.notify_snapshot_changed();
+        let total_ingested = lane2
+            .address_utxos_ingested
+            .saturating_add(rot_ingested)
+            .saturating_add(same_vault_ingested);
         Ok(format!(
-            "Sync complete: tip={}, proofs_settled={}, ingested={}, spent_reconciled={spent_reconciled}, brc150_proven={proven}",
+            "Sync complete: tip={}, proofs_settled={}, ingested={total_ingested}, spent_reconciled={spent_reconciled}, brc150_proven={proven}",
             tip.map(|h| h.to_string())
                 .unwrap_or_else(|| "offline".into()),
             lane2.proofs_settled,
-            lane2.address_utxos_ingested
         ))
     }
 
@@ -7678,7 +7749,25 @@ impl AppServices {
                         script_bytes: Some(script.clone()),
                     })
                 } else {
-                    None
+                    crate::coin_wallet::list_issued_bsv_receive_addresses(
+                        self,
+                        crate::coin_wallet::BSV_RECEIVE_LOOKAHEAD,
+                    )
+                    .ok()
+                    .and_then(|list| {
+                        list.into_iter()
+                            .find(|(_, rot_addr, _)| rot_addr == &addr)
+                            .map(|(idx, _, _)| handcash_storage::NewOutputSpec {
+                                vout: 0,
+                                satoshis,
+                                basket: "default".into(),
+                                is_change: true,
+                                derivation_json: Some(
+                                    handcash_engine::background::bsv_receive_derivation_json(idx),
+                                ),
+                                script_bytes: Some(script.clone()),
+                            })
+                    })
                 };
                 Ok((script, Some(addr), self_spec, None))
             }
@@ -9665,36 +9754,182 @@ impl AppServices {
         ))
     }
 
-    // ── Wallet Health — UTXO Heal (`src/wallet/utxoHeal.ts`) ──
+    // ── Wallet Health — UTXO Heal (`src/wallet/utxoHealFromHistory.ts`) ──
 
-    pub fn heal_wallet_utxos(&self) -> Result<String, String> {
+    async fn heal_wallet_utxos_core(&self, inbox_ingested: usize, notices_flushed: usize) -> Result<String, String> {
         let summary = self
             .current_session_summary()
             .ok_or_else(|| "Unlock the wallet first.".to_string())?;
+        if let Some(refusal) = self.active_account_spend_refusal() {
+            return Err(refusal);
+        }
+        let balance_before = self
+            .engine
+            .read_balance(&summary.account_id, summary.generation)
+            .await
+            .ok()
+            .map(|b| b.spendable_sats)
+            .unwrap_or(0);
         // 1. Ensure any ToolboxDb UTXOs are mirrored into AccountStore.
-        let _ = self.export_live_brc38_json();
+        let _ = self.export_live_brc38_json_async().await;
         // 2. Archive a fresh local BRC-39 snapshot before healing.
-        let _ = self.create_brc39_backup_bytes();
-        // 3. Run chain header sync, proof poll, and BRC-150 verification pass.
-        let sync_msg = self.sync_now()?;
+        let _ = self.create_brc39_backup_bytes_async().await;
+        // 3. Ingest any local same-vault pending BRC-29 notices addressed to this account.
+        let local_brc29 = crate::messagebox::ingest_same_vault_pending_brc29_notices(self).await;
+        // 4. Sync headers, release expired reservations, drain broadcast outbox, settle proofs,
+        //    and scan root + rotating BSV receive addresses.
+        let tip = self
+            .engine
+            .sync_headers(&summary.account_id, summary.generation)
+            .await
+            .map_err(|e| e.to_string())?;
+        let lane2 = self
+            .engine
+            .run_proof_poll(&summary.account_id, summary.generation)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (rot_ingested, _) = self.scan_bsv_receive_addresses_async().await;
+        // 5. Reconcile active local UTXOs against chain spent status (broader pass than background sync).
+        let spent_reconciled = self
+            .engine
+            .probe_and_reconcile_spent_utxos(&summary.account_id, summary.generation, 256)
+            .await
+            .unwrap_or(0);
+        // 6. Verify BRC-150 provenance on held collectables.
+        let proven = self
+            .engine
+            .run_brc150_pass(&summary.account_id, summary.generation, 10)
+            .await
+            .unwrap_or(0);
+        // 7. Best-effort custody & notice journal sync when cloud history backup is enabled.
+        if let (Some(base), Some(root)) = (
+            crate::native_services::resolved_history_base_url(self),
+            self.active_root_secret(),
+        ) {
+            let _ = crate::native_services::sync_custody_journal_with_base(
+                self,
+                &base,
+                &summary.chain,
+                &root,
+                &summary.identity_key,
+            )
+            .await;
+            let _ = crate::native_services::sync_notice_journal_with_base(
+                self,
+                &base,
+                &summary.chain,
+                &root,
+                &summary.identity_key,
+            )
+            .await;
+        }
+        if let Ok(bal) = self
+            .engine
+            .read_balance(&summary.account_id, summary.generation)
+            .await
+        {
+            self.persist_last_trusted_balance(&summary, bal.displayed_sats);
+        }
+        if self
+            .engine
+            .has_wallet_state(&summary.account_id, summary.generation)
+            .unwrap_or(false)
+        {
+            self.mark_account_hydrated(&summary.account_id);
+        }
+        self.notify_snapshot_changed();
         let snap = self.read_snapshot();
-        self.host_log.append(
-            "info",
-            "utxo-heal",
-            &format!(
-                "healed account #{}: {} spendable UTXOs ({} sats), {} items ({sync_msg})",
-                summary.account_index,
-                snap.balance.spendable_utxo_count,
-                snap.balance.spendable_sats,
-                snap.balance.item_count
-            ),
-        );
-        Ok(format!(
+        let recovered_sats = snap.balance.spendable_sats.saturating_sub(balance_before);
+        let total_brc29 = inbox_ingested.saturating_add(local_brc29);
+        let total_addr_ingested = lane2.address_utxos_ingested.saturating_add(rot_ingested);
+        let mut details: Vec<String> = Vec::new();
+        if recovered_sats > 0 {
+            details.push(format!("+{recovered_sats} sats recovered"));
+        }
+        if total_brc29 > 0 {
+            details.push(format!("{total_brc29} payment notice(s) received"));
+        }
+        if notices_flushed > 0 {
+            details.push(format!("{notices_flushed} outbound notice(s) delivered"));
+        }
+        if total_addr_ingested > 0 {
+            details.push(format!("{total_addr_ingested} address UTXO(s) imported"));
+        }
+        if spent_reconciled > 0 {
+            details.push(format!("{spent_reconciled} spent UTXO(s) reconciled"));
+        }
+        let base_line = format!(
             "{} spendable UTXO(s) ({} sats) · {} item(s) verified",
             snap.balance.spendable_utxo_count,
             snap.balance.spendable_sats,
             snap.balance.item_count
-        ))
+        );
+        let summary_text = if details.is_empty() {
+            base_line
+        } else {
+            format!("{} · {base_line}", details.join(", "))
+        };
+        if recovered_sats > 0 || total_brc29 > 0 || total_addr_ingested > 0 || spent_reconciled > 0 {
+            self.record_app_activity(
+                &summary,
+                serde_json::json!({
+                    "id": format!("utxo-heal:{}", now_ms()),
+                    "kind": "event",
+                    "method": "utxo-heal",
+                    "sats": recovered_sats as i64,
+                    "status": "complete",
+                    "description": summary_text,
+                    "at": now_ms(),
+                }),
+            );
+        }
+        self.host_log.append(
+            "info",
+            "utxo-heal",
+            &format!(
+                "healed account #{}: {} spendable UTXOs ({} sats), {} items (tip={}, proofs={}, brc29={}, flushed={}, addr={}, spent={}, brc150={proven})",
+                summary.account_index,
+                snap.balance.spendable_utxo_count,
+                snap.balance.spendable_sats,
+                snap.balance.item_count,
+                tip.map(|h| h.to_string()).unwrap_or_else(|| "offline".into()),
+                lane2.proofs_settled,
+                total_brc29,
+                notices_flushed,
+                total_addr_ingested,
+                spent_reconciled
+            ),
+        );
+        Ok(summary_text)
+    }
+
+    /// Async full UTXO heal: flushes pending outbound BRC-29 notices across locally held
+    /// vault accounts, ingests same-vault & remote BRC-29/BNT inboxes, scans root and
+    /// rotating BSV receive addresses, settles proofs, and reconciles active UTXOs.
+    pub async fn heal_wallet_utxos_async(self: &Arc<Self>) -> Result<String, String> {
+        let _ = self
+            .current_session_summary()
+            .ok_or_else(|| "Unlock the wallet first.".to_string())?;
+        if let Some(refusal) = self.active_account_spend_refusal() {
+            return Err(refusal);
+        }
+        let notices_flushed = if !self.is_network_disabled() {
+            crate::messagebox::flush_pending_brc29_payment_notices(self).await
+        } else {
+            0
+        };
+        let inbox_brc29 = crate::messagebox::poll_active_account_brc29_inbox(self).await;
+        let inbox_bnt = if !self.is_network_disabled() {
+            crate::messagebox::poll_active_account_bnt_inbox(self).await
+        } else {
+            0
+        };
+        self.heal_wallet_utxos_core(inbox_brc29.saturating_add(inbox_bnt), notices_flushed)
+            .await
+    }
+
+    pub fn heal_wallet_utxos(&self) -> Result<String, String> {
+        self.engine.block_on(self.heal_wallet_utxos_core(0, 0))
     }
 
     // ── Wipe Wallet & History Gate (`src/wallet/wipeWallet.ts`, `wipeHistoryGate.ts`) ──

@@ -18,7 +18,7 @@ const UI_USE_SIGNAL_CEILINGS: &[(&str, usize)] = &[
     ("friends.rs", 15),
     ("mod.rs", 12), // ratcheted down 14 -> 12 via AppMachine + WalletStatusMachine
     ("dashboard.rs", 8),
-    ("apps.rs", 7), // ratcheted down 12 -> 8 -> 7 via Notes + GrantExpiry + AppLauncher + DevKeysPanel
+    ("apps.rs", 5), // ratcheted down 12 -> 8 -> 7 -> 5 via Notes + GrantExpiry + AppLauncher + DevKeysPanel + AsyncActionMachine
     ("collectables.rs", 7), // ratcheted down 10 -> 7 via AssetSendMachine + AssetBurnUiMachine
     ("primitives.rs", 7),
     ("import.rs", 5), // ratcheted down 8 -> 5 via LegacyImportMachine

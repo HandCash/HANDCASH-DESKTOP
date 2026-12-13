@@ -259,24 +259,33 @@ export async function reconcileKnownUtxosByEvidence(opts?: {
       const sp = activeSp as unknown as LocalStorage;
       if (typeof sp.findOutputs !== "function") return;
       for (const spendable of [true, false]) {
-        let sideCount = 0;
+        // Local IndexedDB scans are fast; during manual heal we scan up to
+        // 4_000 rows per side and keep the newest `maxOutputs` rows so recent
+        // change / received outputs are never crowded out by old history.
+        const scanCap = opts?.forManualHeal ? 4_000 : maxOutputs;
+        const sideRows: EvidenceOutputRow[] = [];
         let afterOutputId: number | undefined;
-        for (let offset = 0; sideCount < maxOutputs; offset += RESTORE_MAX) {
+        for (let offset = 0; sideRows.length < scanCap; offset += RESTORE_MAX) {
+          const limit = Math.min(RESTORE_MAX, scanCap - sideRows.length);
           const batch = await sp.findOutputs({
             partial: { spendable },
             paged: {
-              limit: Math.min(RESTORE_MAX, maxOutputs - sideCount),
+              limit,
               offset,
             },
             ...(afterOutputId != null ? { afterOutputId } : {}),
           });
           if (!Array.isArray(batch) || batch.length === 0) break;
-          rows.push(...(batch as EvidenceOutputRow[]));
-          sideCount += batch.length;
-          if (batch.length < RESTORE_MAX) break;
+          sideRows.push(...(batch as EvidenceOutputRow[]));
+          if (batch.length < limit) break;
           afterOutputId = positiveId(
             (batch[batch.length - 1] as EvidenceOutputRow).outputId
           ) ?? undefined;
+        }
+        if (opts?.forManualHeal && sideRows.length > maxOutputs) {
+          rows.push(...sideRows.slice(-maxOutputs));
+        } else {
+          rows.push(...sideRows);
         }
       }
     });

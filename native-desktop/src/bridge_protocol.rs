@@ -40,6 +40,8 @@ const READ_METHODS: &[&str] = &[
     "verifysignature",
     "getlegacyaddress",
     "listmigrationtxids",
+    "openkeyrecovery",
+    "beginhandcashimport",
     "verifymarketlistingprovenance",
     "getmarketsettlementreceipt",
     "getmarketlistingstatus",
@@ -138,14 +140,17 @@ pub fn wallet_failure_for(code: Option<&str>, status: u16, path: &str) -> Wallet
             | "ITEM_VIEW_DENIED"
             | "COUNTERSIGNED_VIEW_DENIED"
             | "HANDLE_ISSUE_REFUSED"
-            | "HANDLE_ISSUE_GRANT_REVOKED" => return DENIED,
-            "HANDLE_ISSUE_GRANT_EXPIRED" => return GRANT_EXPIRED,
+            | "HANDLE_ISSUE_GRANT_REVOKED"
+            | "IMPORT_REVIEW_DENIED" => return DENIED,
+            "HANDLE_ISSUE_GRANT_EXPIRED" | "IMPORT_REVIEW_EXPIRED" => return GRANT_EXPIRED,
             "ORIGIN_REFUSED"
             | "INVALID_ORIGIN"
             | "INVALID_APP_CERT"
             | "INVALID_APP_AUTH"
             | "MARKET_ORIGIN_DENIED"
             | "MIGRATION_ORIGIN_DENIED"
+            | "MIGRATION_ORIGIN_REQUIRED"
+            | "IMPORT_REVIEW_REVOKED"
             | "PROTOCOL_REFUSE"
             | "RESERVED_KEY"
             | "RESERVED_KEY_REFUSED"
@@ -207,6 +212,8 @@ pub fn wallet_failure_for(code: Option<&str>, status: u16, path: &str) -> Wallet
             | "KEYRING_DECRYPT_FAILED"
             | "KEYRING_ENCRYPT_FAILED"
             | "KEYRING_ERROR"
+            | "INVALID_IMPORT"
+            | "IMPORT_ALREADY_USED"
             | "HANDLE_ISSUE_CHALLENGE_REJECTED" => return INVALID,
             "WALLET_BRIDGE_PENDING"
             | "ACTION_IN_PROGRESS"
@@ -223,8 +230,12 @@ pub fn wallet_failure_for(code: Option<&str>, status: u16, path: &str) -> Wallet
             | "INPUTS_UNVERIFIED"
             | "OFFLINE_PAYMENTS_DISABLED"
             | "CHANGE_CHAINING_REQUIRED"
+            | "TOO_MANY_IMPORTS"
+            | "IMPORT_SAVE_FAILED"
+            | "IMPORT_KEYGEN_FAILED"
             | "SPENDING_BUDGET_UNAVAILABLE" => return LATER,
             "UNIMPLEMENTED"
+            | "MIGRATION_PENDING_REVIEW_UNAVAILABLE"
             | "INDEX_EXPANSION_UNAVAILABLE"
             | "ASSET_PROTOCOL_RETIRED"
             | "RETIRED_FUNGIBLE_BASKET"
@@ -712,5 +723,20 @@ mod tests {
         assert!(!is_strict_loopback_http_url("http://127.0.0.1@evil.com:3321"));
         assert_eq!(validate_bridge_origin("http://127.0.0.1:3321").as_deref(), Some("http://127.0.0.1:3321"));
         assert_eq!(validate_bridge_origin("https://market.handcash.io").as_deref(), Some("https://market.handcash.io"));
+    }
+
+    #[test]
+    fn migration_bridge_methods_and_failure_classes() {
+        assert!(!is_spend_method_path("/beginHandCashImport"));
+        assert!(!is_spend_method_path("/openKeyRecovery"));
+        assert!(!is_spend_method_path("/getLegacyAddress"));
+        assert!(!is_spend_method_path("/listMigrationTxids"));
+        assert!(is_spend_method_path("/completeHandCashImport"));
+        assert_eq!(wallet_failure_for(Some("IMPORT_REVIEW_DENIED"), 403, "/completeHandCashImport"), DENIED);
+        assert_eq!(wallet_failure_for(Some("IMPORT_REVIEW_EXPIRED"), 408, "/completeHandCashImport"), GRANT_EXPIRED);
+        assert_eq!(wallet_failure_for(Some("IMPORT_REVIEW_REVOKED"), 403, "/completeHandCashImport"), POLICY);
+        assert_eq!(wallet_failure_for(Some("IMPORT_ALREADY_USED"), 409, "/completeHandCashImport"), INVALID);
+        assert_eq!(wallet_failure_for(Some("MIGRATION_PENDING_REVIEW_UNAVAILABLE"), 403, "/refreshLegacyAddress"), NOT_HERE);
+        assert_eq!(wallet_failure_for(Some("IMPORT_SAVE_FAILED"), 400, "/completeHandCashImport"), LATER);
     }
 }

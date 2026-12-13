@@ -2222,127 +2222,531 @@ pub async fn deliver_brc29_payment_notice(
     false
 }
 
-/// Retry any pending outbound BRC-29 payment notices for the active locally held account,
+fn journal_beef_for_txid(
+    services: &AppServices,
+    chain: &str,
+    sender_ik: &str,
+    txid: &str,
+) -> Option<Vec<u8>> {
+    let target = txid.trim().to_ascii_lowercase();
+    crate::native_services::notice_journal_entries(services, chain, sender_ik)
+        .into_iter()
+        .find_map(|entry| {
+            if entry.get("k").and_then(Value::as_str) != Some("owed") {
+                return None;
+            }
+            let op = entry.get("op").and_then(Value::as_str)?.to_ascii_lowercase();
+            let (op_txid, _) = op.split_once('.')?;
+            if op_txid != target {
+                return None;
+            }
+            let b64 = entry.get("beef").and_then(Value::as_str)?.trim();
+            if b64.is_empty() {
+                return None;
+            }
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .ok()
+                .filter(|b| !b.is_empty())
+        })
+}
+
+/// Retry any pending outbound BRC-29 payment and item notices across all locally held
+/// accounts in the unlocked vault (never touching accounts held elsewhere per BRC-249),
 /// voiding notices whose transaction is now permanently rejected or invalidated.
 pub async fn flush_pending_brc29_payment_notices(services: &Arc<AppServices>) -> usize {
     if services.is_network_disabled() {
         return 0;
     }
-    let (summary, root) = {
+    let accounts = services.list_vault_accounts();
+    let (chain, held_accounts): (String, Vec<(String, String, SecretKeyBytes)>) = {
         let Ok(guard) = services.session.lock() else {
             return 0;
         };
         let Some(ref active) = *guard else {
             return 0;
         };
-        (active.summary.clone(), active.deriver.root_key().clone())
+        let chain = active.summary.chain.clone();
+        let mut seen = HashSet::new();
+        let mut list = Vec::new();
+        let active_held = accounts
+            .iter()
+            .find(|a| a.index == active.summary.account_index)
+            .map(|a| a.held_here)
+            .unwrap_or(true);
+        if active_held {
+            let ik_l = active.summary.identity_key.trim().to_ascii_lowercase();
+            if seen.insert(ik_l.clone()) {
+                list.push((
+                    active.summary.account_id.clone(),
+                    ik_l,
+                    active.deriver.root_key().clone(),
+                ));
+            }
+        }
+        for acc in &accounts {
+            if !acc.held_here {
+                continue;
+            }
+            if let Ok(k) = active.vault.master.account_private_key(acc.index) {
+                if let Ok(ik) = k.public_key_hex() {
+                    let ik_l = ik.to_ascii_lowercase();
+                    if seen.insert(ik_l.clone()) {
+                        list.push((format!("{chain}:{ik_l}"), ik_l, k));
+                    }
+                }
+            }
+        }
+        (chain, list)
+    };
+    let mut delivered = 0usize;
+    for (account_id, account_ik, root) in held_accounts {
+        let pending: Vec<StoredPeerBrc29Notice> = load_notice_map(services, &chain, &account_ik)
+            .into_values()
+            .filter(|n| n.status == "pending")
+            .collect();
+        let pending_items: Vec<StoredPeerItemNotice> =
+            load_item_notice_map(services, &chain, &account_ik)
+                .into_values()
+                .filter(|n| n.status == "pending")
+                .collect();
+        if pending.is_empty() && pending_items.is_empty() {
+            continue;
+        }
+        let mut txids: Vec<String> = pending.iter().map(|n| n.txid.clone()).collect();
+        for n in &pending_items {
+            if !txids.contains(&n.txid) {
+                txids.push(n.txid.clone());
+            }
+        }
+        let lifecycle = services
+            .engine
+            .read_tx_lifecycle_map_for_account(&account_id, &txids)
+            .unwrap_or_default();
+        for notice in pending {
+            if let Some(lc) = lifecycle.get(&notice.txid) {
+                if handcash_net::is_permanent_rejection_reason(
+                    &lc.status,
+                    lc.failure_reason.as_deref(),
+                ) {
+                    mark_brc29_payment_notice_status(
+                        services,
+                        &chain,
+                        &account_ik,
+                        &notice.txid,
+                        "void",
+                    );
+                    crate::native_services::settle_journal_notice(
+                        services,
+                        &chain,
+                        &account_ik,
+                        &notice.txid,
+                        notice.output_index,
+                    );
+                    continue;
+                }
+            }
+            let beef = services
+                .engine
+                .get_tx_source_bytes_for_account(&account_id, &notice.txid)
+                .ok()
+                .flatten()
+                .filter(|(k, _)| k == "beef")
+                .map(|(_, b)| b)
+                .or_else(|| journal_beef_for_txid(services, &chain, &account_ik, &notice.txid));
+            if deliver_brc29_payment_notice(
+                services,
+                &root,
+                &chain,
+                &account_ik,
+                &notice,
+                beef.as_deref(),
+            )
+            .await
+            {
+                crate::native_services::settle_journal_notice(
+                    services,
+                    &chain,
+                    &account_ik,
+                    &notice.txid,
+                    notice.output_index,
+                );
+                delivered += 1;
+            }
+        }
+        for notice in pending_items {
+            if let Some(lc) = lifecycle.get(&notice.txid) {
+                if handcash_net::is_permanent_rejection_reason(
+                    &lc.status,
+                    lc.failure_reason.as_deref(),
+                ) {
+                    mark_brc29_item_notice_status(
+                        services,
+                        &chain,
+                        &account_ik,
+                        &notice.txid,
+                        "void",
+                    );
+                    continue;
+                }
+            }
+            let beef = services
+                .engine
+                .get_tx_source_bytes_for_account(&account_id, &notice.txid)
+                .ok()
+                .flatten()
+                .filter(|(k, _)| k == "beef")
+                .map(|(_, b)| b);
+            if deliver_brc29_item_notice(
+                services,
+                &root,
+                &chain,
+                &account_ik,
+                &notice,
+                beef.as_deref(),
+            )
+            .await
+            {
+                delivered += 1;
+            }
+        }
+    }
+    delivered
+}
+
+/// Ingest any pending BRC-29 payment or collectable notices stored locally by
+/// other locally-held sibling accounts in the same vault that are addressed to
+/// the active locally-held account. Never touches accounts held elsewhere (BRC-249).
+pub async fn ingest_same_vault_pending_brc29_notices(services: &AppServices) -> usize {
+    let (summary, deriver) = {
+        let Ok(guard) = services.session.lock() else {
+            return 0;
+        };
+        let Some(ref active) = *guard else {
+            return 0;
+        };
+        (active.summary.clone(), active.deriver.clone())
     };
     let accounts = services.list_vault_accounts();
-    let held_here = accounts
+    let active_held = accounts
         .iter()
         .find(|a| a.index == summary.account_index)
         .map(|a| a.held_here)
         .unwrap_or(true);
-    if !held_here {
+    if !active_held {
         return 0;
     }
-    let pending: Vec<StoredPeerBrc29Notice> = load_notice_map(services, &summary.chain, &summary.identity_key)
-        .into_values()
-        .filter(|n| n.status == "pending")
-        .collect();
-    let pending_items: Vec<StoredPeerItemNotice> = load_item_notice_map(services, &summary.chain, &summary.identity_key)
-        .into_values()
-        .filter(|n| n.status == "pending")
-        .collect();
-    if pending.is_empty() && pending_items.is_empty() {
-        return 0;
-    }
-    let mut txids: Vec<String> = pending.iter().map(|n| n.txid.clone()).collect();
-    for n in &pending_items {
-        if !txids.contains(&n.txid) {
-            txids.push(n.txid.clone());
+    let active_ik = summary.identity_key.trim().to_ascii_lowercase();
+    let broadcast_unconfirmed = !services.is_network_disabled();
+    let mut ingested = 0usize;
+
+    for sibling in &accounts {
+        if !sibling.held_here {
+            continue;
         }
-    }
-    let lifecycle = services
-        .engine
-        .read_tx_lifecycle_map(&summary.account_id, summary.generation, txids)
-        .await
-        .unwrap_or_default();
-    let mut delivered = 0usize;
-    for notice in pending {
-        if let Some(lc) = lifecycle.get(&notice.txid) {
-            if handcash_net::is_permanent_rejection_reason(&lc.status, lc.failure_reason.as_deref()) {
-                mark_brc29_payment_notice_status(
+        let sibling_ik = sibling.identity_key.trim().to_ascii_lowercase();
+        if sibling_ik.is_empty() || sibling_ik == active_ik {
+            continue;
+        }
+        let sibling_account_id = format!("{}:{sibling_ik}", summary.chain);
+
+        // 1. Payment notices saved in sibling's local durable notice map.
+        let payment_notices: Vec<StoredPeerBrc29Notice> =
+            load_notice_map(services, &summary.chain, &sibling_ik)
+                .into_values()
+                .filter(|n| {
+                    n.status != "void"
+                        && n.recipient_identity_key
+                            .trim()
+                            .eq_ignore_ascii_case(&active_ik)
+                })
+                .collect();
+        let mut seen_payment_txids: HashSet<String> = HashSet::new();
+        if !payment_notices.is_empty() {
+            let txids: Vec<String> = payment_notices.iter().map(|n| n.txid.clone()).collect();
+            let lifecycle = services
+                .engine
+                .read_tx_lifecycle_map_for_account(&sibling_account_id, &txids)
+                .unwrap_or_default();
+            for notice in payment_notices {
+                seen_payment_txids.insert(notice.txid.to_ascii_lowercase());
+                if let Some(lc) = lifecycle.get(&notice.txid) {
+                    if handcash_net::is_permanent_rejection_reason(
+                        &lc.status,
+                        lc.failure_reason.as_deref(),
+                    ) {
+                        mark_brc29_payment_notice_status(
+                            services,
+                            &summary.chain,
+                            &sibling_ik,
+                            &notice.txid,
+                            "void",
+                        );
+                        crate::native_services::settle_journal_notice(
+                            services,
+                            &summary.chain,
+                            &sibling_ik,
+                            &notice.txid,
+                            notice.output_index,
+                        );
+                        continue;
+                    }
+                }
+                let beef_bytes = services
+                    .engine
+                    .get_tx_source_bytes_for_account(&sibling_account_id, &notice.txid)
+                    .ok()
+                    .flatten()
+                    .map(|(_, b)| b)
+                    .or_else(|| {
+                        journal_beef_for_txid(services, &summary.chain, &sibling_ik, &notice.txid)
+                    });
+                let payment = InboundBrc29Payment {
+                    txid: notice.txid.clone(),
+                    satoshis: (notice.satoshis > 0).then_some(notice.satoshis),
+                    derivation_prefix: notice.derivation_prefix.clone(),
+                    derivation_suffix: notice.derivation_suffix.clone(),
+                    output_index: notice.output_index,
+                    beef_bytes,
+                    memo: (!notice.memo.trim().is_empty()).then(|| notice.memo.clone()),
+                };
+                match ingest_inbound_brc29_payment(
                     services,
-                    &summary.chain,
-                    &summary.identity_key,
-                    &notice.txid,
-                    "void",
-                );
-                continue;
+                    &summary,
+                    &deriver,
+                    &sibling_ik,
+                    &payment,
+                    broadcast_unconfirmed,
+                )
+                .await
+                {
+                    Ok(newly_added) => {
+                        if newly_added {
+                            ingested += 1;
+                        }
+                        if notice.status == "pending" {
+                            mark_brc29_payment_notice_status(
+                                services,
+                                &summary.chain,
+                                &sibling_ik,
+                                &notice.txid,
+                                "delivered",
+                            );
+                        }
+                        crate::native_services::settle_journal_notice(
+                            services,
+                            &summary.chain,
+                            &sibling_ik,
+                            &notice.txid,
+                            notice.output_index,
+                        );
+                    }
+                    Err(e) if e.starts_with("PERMANENT_REJECTED:") => {
+                        mark_brc29_payment_notice_status(
+                            services,
+                            &summary.chain,
+                            &sibling_ik,
+                            &notice.txid,
+                            "void",
+                        );
+                        crate::native_services::settle_journal_notice(
+                            services,
+                            &summary.chain,
+                            &sibling_ik,
+                            &notice.txid,
+                            notice.output_index,
+                        );
+                    }
+                    Err(_) => {}
+                }
             }
         }
-        let beef = services
-            .engine
-            .get_tx_source_bytes(&summary.account_id, summary.generation, &notice.txid)
-            .ok()
-            .flatten()
-            .filter(|(k, _)| k == "beef")
-            .map(|(_, b)| b);
-        if deliver_brc29_payment_notice(
+
+        // 2. Owed entries in sibling's durable notice journal not already covered above.
+        for entry in crate::native_services::notice_journal_entries(
             services,
-            &root,
             &summary.chain,
-            &summary.identity_key,
-            &notice,
-            beef.as_deref(),
-        )
-        .await
-        {
-            crate::native_services::settle_journal_notice(
+            &sibling_ik,
+        ) {
+            if entry.get("k").and_then(Value::as_str) != Some("owed") {
+                continue;
+            }
+            let Some(payee) = entry.get("payee").and_then(Value::as_str) else {
+                continue;
+            };
+            if !payee.trim().eq_ignore_ascii_case(&active_ik) {
+                continue;
+            }
+            let Some(op) = entry.get("op").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some((raw_txid, raw_vout)) = op.split_once('.') else {
+                continue;
+            };
+            let txid = raw_txid.trim().to_ascii_lowercase();
+            let Ok(output_index) = raw_vout.trim().parse::<u32>() else {
+                continue;
+            };
+            if seen_payment_txids.contains(&txid) {
+                continue;
+            }
+            let Some(prefix) = entry
+                .get("prefix")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(suffix) = entry
+                .get("suffix")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let satoshis = entry.get("sats").and_then(Value::as_u64).filter(|&s| s > 0);
+            let beef_bytes = entry
+                .get("beef")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+                .filter(|b| !b.is_empty())
+                .or_else(|| {
+                    services
+                        .engine
+                        .get_tx_source_bytes_for_account(&sibling_account_id, &txid)
+                        .ok()
+                        .flatten()
+                        .map(|(_, b)| b)
+                });
+            let payment = InboundBrc29Payment {
+                txid: txid.clone(),
+                satoshis,
+                derivation_prefix: prefix.to_string(),
+                derivation_suffix: suffix.to_string(),
+                output_index,
+                beef_bytes,
+                memo: None,
+            };
+            match ingest_inbound_brc29_payment(
                 services,
-                &summary.chain,
-                &summary.identity_key,
-                &notice.txid,
-                notice.output_index,
-            );
-            delivered += 1;
-        }
-    }
-    for notice in pending_items {
-        if let Some(lc) = lifecycle.get(&notice.txid) {
-            if handcash_net::is_permanent_rejection_reason(&lc.status, lc.failure_reason.as_deref()) {
-                mark_brc29_item_notice_status(
-                    services,
-                    &summary.chain,
-                    &summary.identity_key,
-                    &notice.txid,
-                    "void",
-                );
-                continue;
+                &summary,
+                &deriver,
+                &sibling_ik,
+                &payment,
+                broadcast_unconfirmed,
+            )
+            .await
+            {
+                Ok(newly_added) => {
+                    if newly_added {
+                        ingested += 1;
+                    }
+                    crate::native_services::settle_journal_notice(
+                        services,
+                        &summary.chain,
+                        &sibling_ik,
+                        &txid,
+                        output_index,
+                    );
+                }
+                Err(e) if e.starts_with("PERMANENT_REJECTED:") => {
+                    crate::native_services::settle_journal_notice(
+                        services,
+                        &summary.chain,
+                        &sibling_ik,
+                        &txid,
+                        output_index,
+                    );
+                }
+                Err(_) => {}
             }
         }
-        let beef = services
-            .engine
-            .get_tx_source_bytes(&summary.account_id, summary.generation, &notice.txid)
-            .ok()
-            .flatten()
-            .filter(|(k, _)| k == "beef")
-            .map(|(_, b)| b);
-        if deliver_brc29_item_notice(
-            services,
-            &root,
-            &summary.chain,
-            &summary.identity_key,
-            &notice,
-            beef.as_deref(),
-        )
-        .await
-        {
-            delivered += 1;
+
+        // 3. Collectable item notices saved in sibling's local durable item notice map.
+        let item_notices: Vec<StoredPeerItemNotice> =
+            load_item_notice_map(services, &summary.chain, &sibling_ik)
+                .into_values()
+                .filter(|n| {
+                    n.status != "void"
+                        && n.recipient_identity_key
+                            .trim()
+                            .eq_ignore_ascii_case(&active_ik)
+                })
+                .collect();
+        for notice in item_notices {
+            let beef_bytes = services
+                .engine
+                .get_tx_source_bytes_for_account(&sibling_account_id, &notice.txid)
+                .ok()
+                .flatten()
+                .map(|(_, b)| b);
+            let transfer = InboundBrc29ItemTransfer {
+                txid: notice.txid.clone(),
+                sender_identity_key: Some(sibling_ik.clone()),
+                outputs: notice
+                    .items
+                    .iter()
+                    .map(|it| InboundBrc29ItemOutput {
+                        vout: it.vout,
+                        name: it.name.clone(),
+                        origin: it.origin.clone(),
+                        derivation_prefix: it.derivation_prefix.clone(),
+                        derivation_suffix: it.derivation_suffix.clone(),
+                    })
+                    .collect(),
+                beef_bytes,
+            };
+            match ingest_inbound_brc29_item(
+                services,
+                &summary,
+                &deriver,
+                &sibling_ik,
+                &transfer,
+                broadcast_unconfirmed,
+            )
+            .await
+            {
+                Ok(newly_added) => {
+                    ingested += newly_added;
+                    if notice.status == "pending" {
+                        mark_brc29_item_notice_status(
+                            services,
+                            &summary.chain,
+                            &sibling_ik,
+                            &notice.txid,
+                            "delivered",
+                        );
+                    }
+                }
+                Err(e) if e.starts_with("PERMANENT_REJECTED:") => {
+                    mark_brc29_item_notice_status(
+                        services,
+                        &summary.chain,
+                        &sibling_ik,
+                        &notice.txid,
+                        "void",
+                    );
+                }
+                Err(_) => {}
+            }
         }
     }
-    delivered
+
+    if ingested > 0 {
+        if let Ok(bal) = services
+            .engine
+            .read_balance(&summary.account_id, summary.generation)
+            .await
+        {
+            services.persist_last_trusted_balance(&summary, bal.displayed_sats);
+        }
+        services.bump_patch();
+    }
+    ingested
 }
 
 /// Verify and internalize a single inbound BRC-29 payment into the active account's engine.
@@ -2560,18 +2964,20 @@ pub async fn ingest_inbound_brc29_payment(
 }
 
 /// Poll `inbox` for the active locally held account and ingest any verified BRC-29
-/// payments (`pay-sent` / `tip`). Never ACKs a payment until ingest succeeds (or is
-/// permanently consensus-rejected).
+/// payments (`pay-sent` / `tip`). Checks local same-vault pending notices from
+/// locally-held sibling accounts first (works even offline), then polls the remote
+/// messagebox. Never ACKs a payment until ingest succeeds (or is permanently rejected).
 pub async fn poll_active_account_brc29_inbox(services: &Arc<AppServices>) -> usize {
+    let mut ingested = ingest_same_vault_pending_brc29_notices(services).await;
     if services.is_network_disabled() {
-        return 0;
+        return ingested;
     }
     let (summary, deriver) = {
         let Ok(guard) = services.session.lock() else {
-            return 0;
+            return ingested;
         };
         let Some(ref active) = *guard else {
-            return 0;
+            return ingested;
         };
         (active.summary.clone(), active.deriver.clone())
     };
@@ -2582,21 +2988,21 @@ pub async fn poll_active_account_brc29_inbox(services: &Arc<AppServices>) -> usi
         .map(|a| a.held_here)
         .unwrap_or(true);
     if !held_here {
-        return 0;
+        return ingested;
     }
     let base_url = default_messagebox_base(services);
     let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
     else {
-        return 0;
+        return ingested;
     };
     let root = deriver.root_key();
     let Some(messages) = list_messages(&client, &base_url, root, "inbox").await else {
-        return 0;
+        return ingested;
     };
     let mut ack_ids: Vec<String> = Vec::new();
-    let mut ingested = 0usize;
+    let mut remote_ingested = 0usize;
     for m in messages {
         let msg_id = m.get("messageId").and_then(|v| {
             v.as_str()
@@ -2618,7 +3024,7 @@ pub async fn poll_active_account_brc29_inbox(services: &Arc<AppServices>) -> usi
             {
                 Ok(newly_added) => {
                     if newly_added {
-                        ingested += 1;
+                        remote_ingested += 1;
                     }
                     if let Some(id) = msg_id {
                         ack_ids.push(id);
@@ -2641,7 +3047,7 @@ pub async fn poll_active_account_brc29_inbox(services: &Arc<AppServices>) -> usi
             {
                 Ok(newly_added) => {
                     if newly_added > 0 {
-                        ingested += newly_added;
+                        remote_ingested += newly_added;
                     }
                     if let Some(id) = msg_id {
                         ack_ids.push(id);
@@ -2661,7 +3067,15 @@ pub async fn poll_active_account_brc29_inbox(services: &Arc<AppServices>) -> usi
     if !ack_ids.is_empty() {
         acknowledge_messages(&client, &base_url, root, "inbox", &ack_ids).await;
     }
-    if ingested > 0 {
+    ingested += remote_ingested;
+    if remote_ingested > 0 {
+        if let Ok(bal) = services
+            .engine
+            .read_balance(&summary.account_id, summary.generation)
+            .await
+        {
+            services.persist_last_trusted_balance(&summary, bal.displayed_sats);
+        }
         services.bump_patch();
     }
     ingested

@@ -669,6 +669,7 @@ pub fn FriendDetailsPanel(
 
     rsx! {
         div { class: "nav-child-panel friend-details", "data-aeon-scope": "friend-details",
+            div { class: "friends-add-form",
             section { class: "friend-details-overview", aria_labelledby: "friend-overview-name",
                 PeerAvatar {
                     label: friend.label.clone(),
@@ -830,6 +831,7 @@ pub fn FriendDetailsPanel(
                 p { class: "error", role: "alert",
                     "Remove {friend.label} from your friends list? Confirm in the action bar above."
                 }
+            }
             }
         }
     }

@@ -3635,6 +3635,7 @@ fn dispatch_brc100_request_with_caller(
             }
             crate::legacy_import::request_import_kind(crate::ui::import::ImportSourceKind::HandCash);
             services.notify_snapshot_changed();
+            crate::platform::focus_app_window();
             json_reply(
                 200,
                 json!({
@@ -3645,11 +3646,17 @@ fn dispatch_brc100_request_with_caller(
             )
         }
         "beginHandCashImport" => {
-            let origin = request_origin(headers).unwrap_or_default();
-            begin_handcash_import(&origin, &summary)
+            let origin = pre_resolved
+                .map(|c| c.caller_host.clone())
+                .or_else(|| request_origin(headers))
+                .unwrap_or_default();
+            begin_handcash_import(services, &origin, &summary)
         }
         "completeHandCashImport" => {
-            let origin = request_origin(headers).unwrap_or_default();
+            let origin = pre_resolved
+                .map(|c| c.caller_host.clone())
+                .or_else(|| request_origin(headers))
+                .unwrap_or_default();
             complete_handcash_import(services, &origin, &summary, &body)
         }
         "claimCloudHandle" => claim_cloud_handle(services, &summary, &deriver, &body),
@@ -5250,7 +5257,7 @@ struct PendingHandCashImport {
     expires_at: i64,
     private_key: Option<EphemeralPrivateKey>,
     fingerprint: Option<String>,
-    receipt: Option<Value>,
+    delivery: Option<Arc<(Mutex<Option<BridgeReply>>, std::sync::Condvar)>>,
     revoked: bool,
     in_review: bool,
 }
@@ -5365,6 +5372,40 @@ fn read_migration_txids(
         .collect()
 }
 
+/// Prepend unique migration/sweep txids (newest first, capped at `MIGRATION_MAX_TXIDS`),
+/// 1:1 with `recordMigrationTxids` in `src/wallet/migration.ts`.
+pub(crate) fn record_migration_txids(
+    services: &AppServices,
+    scope: &crate::legacy_import::AccountScope,
+    txids: &[String],
+) -> Vec<String> {
+    let key = format!(
+        "{MIGRATION_TXIDS_KEY_PREFIX}::{}:{}",
+        scope.identity_key, scope.chain
+    );
+    let existing: Vec<String> = services
+        .durable
+        .get(&key)
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::new();
+    for txid in txids.iter().chain(existing.iter()) {
+        let t = txid.trim().to_ascii_lowercase();
+        if t.is_empty() || !seen.insert(t.clone()) {
+            continue;
+        }
+        merged.push(t);
+        if merged.len() >= MIGRATION_MAX_TXIDS {
+            break;
+        }
+    }
+    if let Ok(encoded) = serde_json::to_string(&merged) {
+        let _ = services.durable.try_set(&key, &encoded, false);
+    }
+    merged
+}
+
 fn parse_recovery_hints(raw: Option<&Value>) -> Option<crate::legacy_import::RecoveryHints> {
     let obj = raw.and_then(Value::as_object)?;
     let txids: Vec<String> = obj
@@ -5420,11 +5461,26 @@ fn random_import_id() -> Result<String, ()> {
 }
 
 fn begin_handcash_import(
+    services: &AppServices,
     origin: &str,
     summary: &crate::state::SessionSummary,
 ) -> BridgeReply {
     if origin.trim().is_empty() {
         return err_reply(400, "MIGRATION_ORIGIN_REQUIRED", "Connect from a HandCash origin first.");
+    }
+    // Enforce BRC-249 cooperative holding on beginHandCashImport as well (TS HOLDING_GUARDED_BRC100_METHODS).
+    let held_here = services
+        .list_vault_accounts()
+        .into_iter()
+        .find(|a| a.index == summary.account_index)
+        .map(|a| a.held_here)
+        .unwrap_or(true);
+    if !held_here {
+        return err_reply(
+            409,
+            "ACCOUNT_HELD_ELSEWHERE",
+            "Active account is held on another device. Switch to a held account before importing.",
+        );
     }
     let host = normalize_origin_host(origin);
     let now = migration_now_ms();
@@ -5470,6 +5526,20 @@ fn begin_handcash_import(
     let Ok(id) = random_import_id() else {
         return err_reply(500, "IMPORT_KEYGEN_FAILED", "Could not prepare import id.");
     };
+    // Re-check receiving account and chain after keygen (TS v1.3.716 chain-switch guard).
+    let still_same_wallet = services.current_session_summary().is_some_and(|cur| {
+        cur.identity_key == summary.identity_key
+            && cur.chain == summary.chain
+            && cur.account_id == summary.account_id
+            && cur.generation == summary.generation
+    });
+    if !still_same_wallet {
+        return err_reply(
+            403,
+            "IMPORT_REVIEW_REVOKED",
+            "The receiving wallet changed. Connect again.",
+        );
+    }
     let public_key = BASE64.encode(pub_key.as_ref());
     let expires_at = now + HANDCASH_IMPORT_TTL_MS;
     let reply_val = json!({
@@ -5491,7 +5561,7 @@ fn begin_handcash_import(
             expires_at,
             private_key: Some(priv_key),
             fingerprint: None,
-            receipt: None,
+            delivery: None,
             revoked: false,
             in_review: false,
         },
@@ -5524,7 +5594,7 @@ fn complete_handcash_import(
     };
     let fingerprint = json!([peer_pub_b64, iv_b64, ct_b64]).to_string();
 
-    let (priv_key, context) = {
+    let (priv_key, context, delivery_slot) = {
         let mut map = pending_handcash_imports()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -5549,8 +5619,16 @@ fn complete_handcash_import(
         }
         if let Some(existing_fp) = &entry.fingerprint {
             if existing_fp == &fingerprint {
-                if let Some(receipt) = &entry.receipt {
-                    return json_reply(200, receipt.clone());
+                if let Some(slot) = entry.delivery.clone() {
+                    drop(map);
+                    let (lock, cv) = &*slot;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while guard.is_none() {
+                        guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    return guard.clone().unwrap_or_else(|| {
+                        err_reply(400, "IMPORT_SAVE_FAILED", "Could not save the encrypted import.")
+                    });
                 }
                 return err_reply(400, "IMPORT_SAVE_FAILED", "Could not save the encrypted import.");
             }
@@ -5559,7 +5637,9 @@ fn complete_handcash_import(
         let Some(priv_key) = entry.private_key.take() else {
             return err_reply(400, "IMPORT_REVIEW_REVOKED", "Receiver key expired.");
         };
+        let slot = Arc::new((Mutex::new(None), std::sync::Condvar::new()));
         entry.fingerprint = Some(fingerprint.clone());
+        entry.delivery = Some(Arc::clone(&slot));
         let ctx = handcash_import_context(
             &entry.id,
             &entry.identity_key,
@@ -5567,8 +5647,45 @@ fn complete_handcash_import(
             &entry.public_key,
             entry.expires_at,
         );
-        (priv_key, ctx)
+        (priv_key, ctx, slot)
     };
+
+    let reply = complete_handcash_import_inner(
+        services,
+        origin,
+        &host,
+        summary,
+        id,
+        priv_key,
+        &context,
+        peer_pub_b64,
+        iv_b64,
+        ct_b64,
+        body,
+    );
+    {
+        let (lock, cv) = &*delivery_slot;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(reply.clone());
+        cv.notify_all();
+    }
+    reply
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_handcash_import_inner(
+    services: &AppServices,
+    origin: &str,
+    host: &str,
+    summary: &crate::state::SessionSummary,
+    id: &str,
+    priv_key: EphemeralPrivateKey,
+    context: &str,
+    peer_pub_b64: &str,
+    iv_b64: &str,
+    ct_b64: &str,
+    body: &Value,
+) -> BridgeReply {
 
     // Decrypt and validate without leaking secret material in any error.
     let decrypted: Result<crate::legacy_import::StoredLegacySource, ()> = (|| {
@@ -5789,18 +5906,12 @@ fn complete_handcash_import(
     }
     crate::legacy_import::request_imported_source(source_id.clone());
     services.notify_snapshot_changed();
+    crate::platform::focus_app_window();
     let receipt = json!({
         "sourceId": source_id,
         "saved": true,
         "existing": existing,
     });
-    if let Some(entry) = pending_handcash_imports()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_mut(id)
-    {
-        entry.receipt = Some(receipt.clone());
-    }
     json_reply(200, receipt)
 }
 

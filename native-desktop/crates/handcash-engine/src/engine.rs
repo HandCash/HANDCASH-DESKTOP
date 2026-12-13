@@ -5,7 +5,7 @@
 //! coalesced view projection.
 
 use crate::background::{
-    ingest_receive_address_utxos_with_context, load_or_fetch_verified_header,
+    load_or_fetch_verified_header,
     run_brc150_pass, run_lane2_sync_pass, spawn_background_runtime, verify_brc150_with_hydration,
     verify_brc150_with_hydration_and_beef, AddressIngestSummary, BackgroundContext,
     BackgroundHandle, BackgroundStats, Lane2SyncSummary,
@@ -1881,9 +1881,28 @@ impl WalletEngine {
         generation: u64,
         address: &str,
     ) -> Result<AddressIngestSummary, EngineError> {
+        self.ingest_receive_address_utxos_with_derivation(account_id, generation, address, None)
+            .await
+    }
+
+    /// Scan `address` for unspent BSV funding UTXOs and persist each with explicit `derivation_json`
+    /// (e.g. rotating `[2, "bsv receive address"]` BRC-42 metadata).
+    pub async fn ingest_receive_address_utxos_with_derivation(
+        &self,
+        account_id: &str,
+        generation: u64,
+        address: &str,
+        derivation_json: Option<String>,
+    ) -> Result<AddressIngestSummary, EngineError> {
         let ctx = self.fenced_context(account_id, generation)?;
         self.scheduler
-            .run_chain_sync(|| ingest_receive_address_utxos_with_context(&ctx, address))
+            .run_chain_sync(|| {
+                crate::background::ingest_receive_address_utxos_with_derivation(
+                    &ctx,
+                    address,
+                    derivation_json.clone(),
+                )
+            })
             .await
             .map_err(EngineError::InvalidParam)
     }
@@ -1941,6 +1960,31 @@ impl WalletEngine {
             return Ok(None);
         }
         Ok(Some(Arc::new(AccountStore::open(&db_path, 3)?)))
+    }
+
+    /// Read a persisted transaction source (`beef` or `raw_tx`) for any locally stored account
+    /// without activating or mutating it (used for same-vault locally-held BRC-29 notice handoff).
+    pub fn get_tx_source_bytes_for_account(
+        &self,
+        account_id: &str,
+        txid: &str,
+    ) -> Result<Option<(String, Vec<u8>)>, EngineError> {
+        let Some(store) = self.store_for_account_if_exists(account_id)? else {
+            return Ok(None);
+        };
+        Ok(store.get_tx_source_bytes(txid)?)
+    }
+
+    /// Read transaction lifecycle rows for any locally stored account without activating it.
+    pub fn read_tx_lifecycle_map_for_account(
+        &self,
+        account_id: &str,
+        txids: &[String],
+    ) -> Result<std::collections::HashMap<String, handcash_storage::TxLifecycleMeta>, EngineError> {
+        let Some(store) = self.store_for_account_if_exists(account_id)? else {
+            return Ok(std::collections::HashMap::new());
+        };
+        Ok(store.list_tx_lifecycle_map(txids)?)
     }
 
     /// List unbroadcast transaction IDs (`draft` / `signed` / `queued`) for an account.
@@ -2039,7 +2083,7 @@ impl WalletEngine {
         let mut confirmed_spent: Vec<(String, Option<String>)> = Vec::new();
         let client = ctx.fetcher.client().clone();
         let limiter = ctx.fetcher.limiter().clone();
-        for (outpoint, txid, vout) in outpoints.into_iter().take(max_outpoints.clamp(1, 64)) {
+        for (outpoint, txid, vout) in outpoints.into_iter().take(max_outpoints.clamp(1, 512)) {
             let Ok(_permit) = limiter
                 .acquire("api.bitails.io", std::time::Duration::from_secs(3))
                 .await

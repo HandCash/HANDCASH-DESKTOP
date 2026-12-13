@@ -538,8 +538,20 @@ async function runHealCore(
   }
 
   // An output whose toolbox row a restore or wipe removed has no row to
-  // reclaim; only its custody-journal recipe can bring it back.
+  // reclaim; only its custody-journal recipe can bring it back. Manual heal
+  // also sweeps any locally-held same-vault BRC-29 payment notices so a
+  // transfer from a sibling account on this device lands immediately.
   if (opts.source === "manual") {
+    try {
+      const { ingestLocalSameVaultBrc29Notices } = await import(
+        "./pendingBrc29Outbox"
+      );
+      await ingestLocalSameVaultBrc29Notices(owner.runtime);
+      owner.guard();
+    } catch (err) {
+      if (isHealAbort(err)) throw err;
+      console.warn("[utxo-heal] same-vault BRC-29 ingest skipped", err);
+    }
     try {
       const { syncCustodyJournal } = await import("./custodyJournalBackup");
       await syncCustodyJournal(owner.runtime.instance, "manual-heal");

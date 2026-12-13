@@ -532,13 +532,11 @@ export const WalletNav = memo(function WalletNav({
     }
     return [root, { label: 'Transaction' }]
   })()
-  // Desktop titlebar already prints the section — drop the redundant root label,
-  // but keep back from the full stack (root's clearNavChild / ancestor pops).
-  // Compact stage mirrors that path reading: root stays in the path pill as
-  // Activity / Send (not a separate title + orphan trail).
+  // Drop the root section crumb from rendered breadcrumbs in both desktop and
+  // compact views, while keeping back from the full stack (root's clearNavChild
+  // / ancestor pops).
   const breadcrumbOnBack = navBreadcrumbBack(crumbs)
-  const breadcrumbCrumbs =
-    !compact && crumbs.length > 1 ? crumbs.slice(1) : crumbs
+  const breadcrumbCrumbs = crumbs.length > 1 ? crumbs.slice(1) : crumbs
 
   const selectSection = (next: NavSection) => {
     // Sync SFX + optimistic tab so a press always feels taken, even when the
@@ -626,33 +624,32 @@ export const WalletNav = memo(function WalletNav({
         {!compact ? (
           <div className="wallet-nav-titlebar">
             {/*
-             * One pill: root label (+ / child path) then nav plates.
-             * Child: Activity / Send · Cancel|Review — not Activity · plates · / Send.
+             * One pill: root label on section views, or child breadcrumb path
+             * (without the root section) on child views, then nav plates.
              * Trailing edge stays sparse (back, not root filters).
              */}
             <div className="wallet-nav-titlebar-pill">
-              {/* Path first — Activity / Send — then the nav plates (tabs or Cancel/Review). */}
-              <span className="wallet-nav-titlebar-label">
-                <span className="wallet-nav-titlebar-label-text">
-                  {sectionLabelText}
-                </span>
-                {SECTIONS.map((s) => (
-                  <span
-                    key={s.value}
-                    className="wallet-nav-titlebar-label-sizer"
-                    aria-hidden="true"
-                  >
-                    {s.label}
-                  </span>
-                ))}
-              </span>
               {stageChild && breadcrumbCrumbs.length > 0 ? (
                 <NavBreadcrumbTrail
                   crumbs={breadcrumbCrumbs}
-                  leadingSep={crumbs.length > 1}
                   className="nav-breadcrumb wallet-nav-titlebar-crumbs"
                 />
-              ) : null}
+              ) : (
+                <span className="wallet-nav-titlebar-label">
+                  <span className="wallet-nav-titlebar-label-text">
+                    {sectionLabelText}
+                  </span>
+                  {SECTIONS.map((s) => (
+                    <span
+                      key={s.value}
+                      className="wallet-nav-titlebar-label-sizer"
+                      aria-hidden="true"
+                    >
+                      {s.label}
+                    </span>
+                  ))}
+                </span>
+              )}
               {registeredDock ? (
                 <div
                   className="wallet-nav-titlebar-tabs"
@@ -745,7 +742,7 @@ export const WalletNav = memo(function WalletNav({
           {stageChild ? (
             <div className="wallet-nav-panel nav-child-stage">
               {compact ? (
-                <NavBreadcrumb crumbs={crumbs} onBack={breadcrumbOnBack} />
+                <NavBreadcrumb crumbs={breadcrumbCrumbs} onBack={breadcrumbOnBack} />
               ) : null}
               <div className="nav-child-body">
               <RenderProbe id={`stage:${stageChild.type}`}>

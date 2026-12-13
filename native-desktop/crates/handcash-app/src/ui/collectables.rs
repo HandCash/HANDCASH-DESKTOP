@@ -2418,8 +2418,21 @@ pub fn CollectableDetailsPanel(
                             DeferredModelViewer {
                                 src: art.clone(),
                                 alt: item.name.clone(),
-                                on_open_external: Some(EventHandler::new(move |u: String| {
-                                    let _ = crate::state::open_external_url(&u);
+                                on_open_external: Some(EventHandler::new({
+                                    let svc_model = try_use_context::<Arc<AppServices>>();
+                                    let model_alt = item.name.clone();
+                                    move |u: String| {
+                                        if let Some(ref svc) = svc_model {
+                                            let _ = crate::ui::app_browser::open_url_with_preference(
+                                                svc,
+                                                &u,
+                                                Some(&model_alt),
+                                                None,
+                                            );
+                                        } else {
+                                            let _ = crate::state::open_external_url(&u);
+                                        }
+                                    }
                                 })),
                             }
                         } else {
@@ -2507,13 +2520,26 @@ pub fn CollectableDetailsPanel(
                             r#type: "button",
                             class: "btn btn-ghost btn-icon",
                             "data-aeon-part": "open-in-market",
-                            onclick: move |_| {
-                                if let Err(e) = crate::state::open_external_url(HANDCASH_MARKET_INVENTORY_URL) {
-                                    toast_market.set(Some(ToastNotice {
-                                        title: "Could not open Market".into(),
-                                        body: Some(e),
-                                        tone: "error",
-                                    }));
+                            onclick: {
+                                let svc_market = try_use_context::<Arc<AppServices>>();
+                                move |_| {
+                                    let res = if let Some(ref svc) = svc_market {
+                                        crate::ui::app_browser::open_url_with_preference(
+                                            svc,
+                                            HANDCASH_MARKET_INVENTORY_URL,
+                                            Some("HandCash Market"),
+                                            Some(nav_child),
+                                        )
+                                    } else {
+                                        crate::state::open_external_url(HANDCASH_MARKET_INVENTORY_URL)
+                                    };
+                                    if let Err(e) = res {
+                                        toast_market.set(Some(ToastNotice {
+                                            title: "Could not open Market".into(),
+                                            body: Some(e),
+                                            tone: "error",
+                                        }));
+                                    }
                                 }
                             },
                             LaunchIcon { size: 14 }

@@ -33,9 +33,11 @@ use crate::native_ui::bootstrap::{
 };
 use crate::native_ui::dashboard::{project_dashboard, DashboardViewModel, SendDraft};
 use crate::native_ui::panels::{
-    CollectablesState, DevicesState, LegacyImportState, MessagesState, MessagesTab,
-    SettingsSubState, SwapDraft,
+    CollectablesState, DevKeysPendingAction, DevKeysState, DevicesState, LegacyImportState,
+    MessagesState, MessagesTab, SettingsSubState, SwapDraft,
 };
+use handcash_machines::async_action::{AsyncActionConfirm, AsyncActionEvent};
+use handcash_machines::dev_keys_panel::DevKeysPanelEvent;
 use crate::native_ui::permissions::{project_permission_modal, PermissionDraft};
 use crate::scan_login::{spawn_scan_login_relay, ScanLoginPhase};
 use crate::startup::StartupPhase;
@@ -90,6 +92,10 @@ impl<M: Statechart> MachineHost<M> {
         self.actor.state()
     }
 
+    pub fn context(&self) -> &M::Context {
+        self.actor.context()
+    }
+
     pub fn send(&mut self, event: M::Event) -> bool {
         let before = self.actor.snapshot().clone();
         let after = self.actor.send(event);
@@ -122,6 +128,7 @@ pub enum InputField {
     HistoryBackupUrl,
     RecoverTxId,
     WipeConfirm,
+    DevKeyFundAmount,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +150,7 @@ pub enum TreeAction {
     CycleAppearance,
     CycleFiatCode,
     ToggleSfx,
+    ToggleInAppBrowser,
     ReviewSend,
     LockWallet,
     // BRC-100 permission modals
@@ -197,9 +205,26 @@ pub enum TreeAction {
     SetHistoryBackupFileOnly,
     SetHistoryBackupCloudDefault,
     CheckRecoverTx,
+    RefreshDependencyHealth,
+    HealWalletUtxos,
     ToggleLab(LabFeature),
     ToggleWipeRecoveryAck,
     CheckWipeReadiness,
+    // Developer keys
+    DevKeyCreate,
+    DevKeyCopyPubkey(String),
+    DevKeyStartFund(u32),
+    DevKeySetFundPreset(u64),
+    DevKeyCancelFund,
+    DevKeySubmitFund(u32),
+    DevKeyRequestCopyConfig(u32),
+    DevKeyRequestRevokeCert(u32),
+    DevKeyRequestRecover(u32),
+    DevKeyRefresh(u32),
+    DevKeyRequestRemove(u32),
+    DevKeyRequestRemoveLegacyStub(String),
+    DevKeyConfirmAction,
+    DevKeyCancelConfirm,
 }
 
 #[derive(Default)]
@@ -308,6 +333,7 @@ pub struct HandCashTreeApp {
     messages: MessagesState,
     legacy_import: LegacyImportState,
     devices: DevicesState,
+    dev_keys: DevKeysState,
     settings_sub: SettingsSubState,
     permission_draft: PermissionDraft,
     pending_permission: Option<PendingPermissionModal>,
@@ -352,6 +378,14 @@ enum SwapAsyncEvent {
         recipient: String,
     },
     CollectableSendFailed(String),
+    HealthRefreshed,
+    HealDone(String),
+    HealFailed(String),
+    DevKeyRefreshed,
+    DevKeyFunded { n: u32, satoshis: u64 },
+    DevKeyRecovered { satoshis: u64 },
+    DevKeyRemoved,
+    DevKeyActionFailed(String),
 }
 
 impl HandCashTreeApp {
@@ -377,6 +411,7 @@ impl HandCashTreeApp {
             messages: MessagesState::default(),
             legacy_import: LegacyImportState::default(),
             devices: DevicesState::default(),
+            dev_keys: DevKeysState::default(),
             settings_sub: SettingsSubState::default(),
             permission_draft: PermissionDraft::default(),
             pending_permission: current_pending_permission(),
@@ -770,6 +805,77 @@ impl HandCashTreeApp {
                 SwapAsyncEvent::CollectableSendFailed(err) => {
                     self.collectables.send_busy = false;
                     self.collectables.send_status = Some(err);
+                }
+                SwapAsyncEvent::HealthRefreshed => {
+                    if let Some(ref svc) = self.services {
+                        self.snap = svc.read_snapshot();
+                    }
+                }
+                SwapAsyncEvent::HealDone(summary) => {
+                    self.settings_sub.heal_busy = false;
+                    self.settings_sub.heal_status = Some(summary.clone());
+                    if let Some(ref svc) = self.services {
+                        self.snap = svc.read_snapshot();
+                    }
+                    self.toast = Some(ToastNotice {
+                        title: "Wallet UTXOs healed".into(),
+                        body: Some(summary),
+                        tone: "success",
+                    });
+                }
+                SwapAsyncEvent::HealFailed(err) => {
+                    self.settings_sub.heal_busy = false;
+                    self.settings_sub.heal_status = Some(err.clone());
+                    self.toast = Some(ToastNotice {
+                        title: "Heal failed".into(),
+                        body: Some(err),
+                        tone: "error",
+                    });
+                }
+                SwapAsyncEvent::DevKeyRefreshed => {
+                    self.dev_keys.action_machine.send(AsyncActionEvent::Succeed);
+                }
+                SwapAsyncEvent::DevKeyFunded { n, satoshis } => {
+                    self.dev_keys.fund_amount.clear();
+                    self.dev_keys.panel_machine.send(DevKeysPanelEvent::Done);
+                    self.dev_keys.action_machine.send(AsyncActionEvent::Succeed);
+                    if let Some(ref svc) = self.services {
+                        self.snap = svc.read_snapshot();
+                    }
+                    self.toast = Some(ToastNotice {
+                        title: format!("Sent {satoshis} sats to Key {n}"),
+                        body: None,
+                        tone: "success",
+                    });
+                }
+                SwapAsyncEvent::DevKeyRecovered { satoshis } => {
+                    self.dev_keys.action_machine.send(AsyncActionEvent::Succeed);
+                    if let Some(ref svc) = self.services {
+                        self.snap = svc.read_snapshot();
+                    }
+                    self.toast = Some(ToastNotice {
+                        title: format!("Recovered {satoshis} sats"),
+                        body: None,
+                        tone: "success",
+                    });
+                }
+                SwapAsyncEvent::DevKeyRemoved => {
+                    self.dev_keys.action_machine.send(AsyncActionEvent::Succeed);
+                    self.toast = Some(ToastNotice {
+                        title: "Developer key removed".into(),
+                        body: None,
+                        tone: "success",
+                    });
+                }
+                SwapAsyncEvent::DevKeyActionFailed(err) => {
+                    self.dev_keys
+                        .action_machine
+                        .send(AsyncActionEvent::Fail { error: err.clone() });
+                    self.toast = Some(ToastNotice {
+                        title: "Developer key".into(),
+                        body: Some(err),
+                        tone: "error",
+                    });
                 }
             }
         }
@@ -1293,9 +1399,13 @@ impl HandCashTreeApp {
                     self.collectables.send_status = None;
                 }
                 let load_offers = matches!(child, NavChild::SwapOffers);
+                let refresh_dev_keys = matches!(child, NavChild::DevKeys);
                 self.nav_child = Some(child);
                 if load_offers {
                     self.spawn_load_swap_offers();
+                }
+                if refresh_dev_keys {
+                    self.spawn_refresh_all_dev_wallets();
                 }
                 true
             }
@@ -1384,6 +1494,14 @@ impl HandCashTreeApp {
                 if let Some(ref svc) = self.services {
                     let cur = svc.sfx_enabled();
                     svc.set_sfx_enabled(!cur);
+                    return true;
+                }
+                false
+            }
+            TreeAction::ToggleInAppBrowser => {
+                if let Some(ref svc) = self.services {
+                    let cur = crate::embedded_webview::is_in_app_browser_enabled(svc);
+                    crate::embedded_webview::set_in_app_browser_enabled(svc, !cur);
                     return true;
                 }
                 false
@@ -1842,6 +1960,46 @@ impl HandCashTreeApp {
                 };
                 true
             }
+            TreeAction::RefreshDependencyHealth => {
+                let Some(svc) = self.services.clone() else {
+                    return false;
+                };
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let svc_run = Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    svc_run.refresh_dependency_health_async().await;
+                    let _ = tx.send(SwapAsyncEvent::HealthRefreshed);
+                    if let Some(w) = wake {
+                        w.wake();
+                    }
+                });
+                true
+            }
+            TreeAction::HealWalletUtxos => {
+                if self.settings_sub.heal_busy {
+                    return false;
+                }
+                let Some(svc) = self.services.clone() else {
+                    return false;
+                };
+                self.settings_sub.heal_busy = true;
+                self.settings_sub.heal_status = Some("Healing wallet UTXOs…".into());
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let svc_run = Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    let ev = match svc_run.heal_wallet_utxos_async().await {
+                        Ok(summary) => SwapAsyncEvent::HealDone(summary),
+                        Err(err) => SwapAsyncEvent::HealFailed(err),
+                    };
+                    let _ = tx.send(ev);
+                    if let Some(w) = wake {
+                        w.wake();
+                    }
+                });
+                true
+            }
             TreeAction::ToggleLab(feat) => {
                 if let Some(ref svc) = self.services {
                     let cur = svc.lab_enabled(feat);
@@ -1872,6 +2030,325 @@ impl HandCashTreeApp {
                     };
                 }
                 true
+            }
+            TreeAction::DevKeyCreate => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                if self.dev_keys.is_busy() {
+                    return false;
+                }
+                self.dev_keys.action_machine.send(AsyncActionEvent::Start {
+                    action: "create".into(),
+                });
+                match crate::dev_keys::generate_dev_key(svc) {
+                    Ok(n) => {
+                        self.dev_keys.action_machine.send(AsyncActionEvent::Succeed);
+                        self.toast = Some(ToastNotice {
+                            title: format!("Key {n} created"),
+                            body: None,
+                            tone: "success",
+                        });
+                        self.spawn_refresh_dev_wallet(n);
+                    }
+                    Err(err) => {
+                        self.dev_keys
+                            .action_machine
+                            .send(AsyncActionEvent::Fail { error: err.clone() });
+                        self.toast = Some(ToastNotice {
+                            title: "Developer key".into(),
+                            body: Some(err),
+                            tone: "error",
+                        });
+                    }
+                }
+                true
+            }
+            TreeAction::DevKeyCopyPubkey(pk) => {
+                if crate::state::copy_to_clipboard(&pk).is_ok() {
+                    self.toast = Some(ToastNotice {
+                        title: "Public key copied".into(),
+                        body: None,
+                        tone: "success",
+                    });
+                }
+                true
+            }
+            TreeAction::DevKeyStartFund(n) => {
+                self.dev_keys.fund_amount.clear();
+                self.dev_keys.panel_machine.send(DevKeysPanelEvent::Fund { n });
+                true
+            }
+            TreeAction::DevKeySetFundPreset(sats) => {
+                self.dev_keys.fund_amount = sats.to_string();
+                true
+            }
+            TreeAction::DevKeyCancelFund => {
+                self.dev_keys.fund_amount.clear();
+                self.dev_keys.panel_machine.send(DevKeysPanelEvent::Cancel);
+                true
+            }
+            TreeAction::DevKeySubmitFund(n) => {
+                let Some(svc) = self.services.clone() else {
+                    return false;
+                };
+                let sats: u64 = self.dev_keys.fund_amount.trim().parse().unwrap_or(0);
+                if sats == 0 || self.dev_keys.is_busy() {
+                    return false;
+                }
+                self.dev_keys.action_machine.send(AsyncActionEvent::Start {
+                    action: "fund".into(),
+                });
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let svc_run = Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    let ev = match crate::dev_keys::fund_dev_wallet_async(&svc_run, n, sats).await {
+                        Ok(_) => SwapAsyncEvent::DevKeyFunded { n, satoshis: sats },
+                        Err(err) => SwapAsyncEvent::DevKeyActionFailed(err),
+                    };
+                    let _ = tx.send(ev);
+                    if let Some(w) = wake {
+                        w.wake();
+                    }
+                });
+                true
+            }
+            TreeAction::DevKeyRequestCopyConfig(n) => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                let body = crate::dev_keys::list_dev_keys(svc)
+                    .into_iter()
+                    .find(|k| k.n == n && k.legacy_stub.is_none())
+                    .map(|k| crate::dev_keys::dev_key_copy_body(&k))
+                    .unwrap_or_else(|| "It can spend what you fund it with, and nothing else.".into());
+                self.dev_keys.pending_action = Some(DevKeysPendingAction::CopyConfig(n));
+                self.dev_keys.action_machine.send(AsyncActionEvent::Request {
+                    action: "copy".into(),
+                    confirm: AsyncActionConfirm {
+                        title: format!("Copy Key {n}?"),
+                        body,
+                        confirm_label: "Copy key".into(),
+                        cancel_label: None,
+                        danger: false,
+                    },
+                });
+                true
+            }
+            TreeAction::DevKeyRequestRevokeCert(n) => {
+                self.dev_keys.pending_action = Some(DevKeysPendingAction::RevokeCert(n));
+                self.dev_keys.action_machine.send(AsyncActionEvent::Request {
+                    action: "revoke".into(),
+                    confirm: AsyncActionConfirm {
+                        title: format!("Revoke Key {n} certificate?"),
+                        body: "Servers should stop trusting this certificate. The isolated wallet balance is unchanged — Recover still moves money back.".into(),
+                        confirm_label: "Revoke".into(),
+                        cancel_label: None,
+                        danger: true,
+                    },
+                });
+                true
+            }
+            TreeAction::DevKeyRequestRecover(n) => {
+                self.dev_keys.pending_action = Some(DevKeysPendingAction::Recover(n));
+                self.dev_keys.action_machine.send(AsyncActionEvent::Request {
+                    action: "recover".into(),
+                    confirm: AsyncActionConfirm {
+                        title: format!("Recover Key {n}?"),
+                        body: "Moves its money back here. Items and tokens stay with the server. Stop the server first.".into(),
+                        confirm_label: "Recover".into(),
+                        cancel_label: None,
+                        danger: false,
+                    },
+                });
+                true
+            }
+            TreeAction::DevKeyRefresh(n) => {
+                if self.dev_keys.is_busy() {
+                    return false;
+                }
+                self.dev_keys.action_machine.send(AsyncActionEvent::Start {
+                    action: "refresh".into(),
+                });
+                self.spawn_refresh_dev_wallet(n);
+                true
+            }
+            TreeAction::DevKeyRequestRemove(n) => {
+                self.dev_keys.pending_action = Some(DevKeysPendingAction::Remove(n));
+                self.dev_keys.action_machine.send(AsyncActionEvent::Request {
+                    action: "remove".into(),
+                    confirm: AsyncActionConfirm {
+                        title: format!("Remove Key {n}?"),
+                        body: "A server still holding it keeps working until you stop it.".into(),
+                        confirm_label: "Remove".into(),
+                        cancel_label: None,
+                        danger: true,
+                    },
+                });
+                true
+            }
+            TreeAction::DevKeyRequestRemoveLegacyStub(id) => {
+                self.dev_keys.pending_action = Some(DevKeysPendingAction::RemoveLegacyStub(id));
+                self.dev_keys.action_machine.send(AsyncActionEvent::Request {
+                    action: "remove".into(),
+                    confirm: AsyncActionConfirm {
+                        title: "Remove legacy developer key?".into(),
+                        body: "Removes this preserved legacy key record from local storage.".into(),
+                        confirm_label: "Remove".into(),
+                        cancel_label: None,
+                        danger: true,
+                    },
+                });
+                true
+            }
+            TreeAction::DevKeyCancelConfirm => {
+                self.dev_keys.pending_action = None;
+                self.dev_keys.action_machine.send(AsyncActionEvent::Cancel);
+                true
+            }
+            TreeAction::DevKeyConfirmAction => {
+                let Some(pending) = self.dev_keys.pending_action.take() else {
+                    self.dev_keys.action_machine.send(AsyncActionEvent::Cancel);
+                    return true;
+                };
+                let Some(svc) = self.services.clone() else {
+                    return false;
+                };
+                self.dev_keys.action_machine.send(AsyncActionEvent::Confirm);
+                match pending {
+                    DevKeysPendingAction::CopyConfig(n) => {
+                        match crate::dev_keys::export_dev_key_config(&svc, n) {
+                            Ok(env_cfg) => {
+                                if crate::state::copy_secret_to_clipboard(&env_cfg).is_ok() {
+                                    self.dev_keys.action_machine.send(AsyncActionEvent::Succeed);
+                                    self.toast = Some(ToastNotice {
+                                        title: format!("Copied Key {n} server config"),
+                                        body: None,
+                                        tone: "success",
+                                    });
+                                } else {
+                                    let err = "Could not copy the key.".to_string();
+                                    self.dev_keys.action_machine.send(AsyncActionEvent::Fail { error: err.clone() });
+                                    self.toast = Some(ToastNotice {
+                                        title: "Developer key".into(),
+                                        body: Some(err),
+                                        tone: "error",
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                self.dev_keys.action_machine.send(AsyncActionEvent::Fail { error: err.clone() });
+                                self.toast = Some(ToastNotice {
+                                    title: "Developer key".into(),
+                                    body: Some(err),
+                                    tone: "error",
+                                });
+                            }
+                        }
+                    }
+                    DevKeysPendingAction::RevokeCert(n) => {
+                        match crate::dev_keys::revoke_dev_key_certificate(&svc, n) {
+                            Ok(()) => {
+                                self.dev_keys.action_machine.send(AsyncActionEvent::Succeed);
+                                self.toast = Some(ToastNotice {
+                                    title: format!("Key {n} certificate revoked"),
+                                    body: None,
+                                    tone: "success",
+                                });
+                            }
+                            Err(err) => {
+                                self.dev_keys.action_machine.send(AsyncActionEvent::Fail { error: err.clone() });
+                                self.toast = Some(ToastNotice {
+                                    title: "Developer key".into(),
+                                    body: Some(err),
+                                    tone: "error",
+                                });
+                            }
+                        }
+                    }
+                    DevKeysPendingAction::Recover(n) => {
+                        let tx = self.swap_async_tx.clone();
+                        let wake = self.wake_handle.clone();
+                        let svc_run = Arc::clone(&svc);
+                        svc.engine.runtime_handle().spawn(async move {
+                            let ev = match crate::dev_keys::recover_dev_wallet_async(&svc_run, n).await {
+                                Ok((_, satoshis)) => SwapAsyncEvent::DevKeyRecovered { satoshis },
+                                Err(err) => SwapAsyncEvent::DevKeyActionFailed(err),
+                            };
+                            let _ = tx.send(ev);
+                            if let Some(w) = wake {
+                                w.wake();
+                            }
+                        });
+                    }
+                    DevKeysPendingAction::Remove(n) => {
+                        let tx = self.swap_async_tx.clone();
+                        let wake = self.wake_handle.clone();
+                        let svc_run = Arc::clone(&svc);
+                        svc.engine.runtime_handle().spawn(async move {
+                            let ev = match crate::dev_keys::remove_dev_key_async(&svc_run, n).await {
+                                Ok(()) => SwapAsyncEvent::DevKeyRemoved,
+                                Err(err) => SwapAsyncEvent::DevKeyActionFailed(err),
+                            };
+                            let _ = tx.send(ev);
+                            if let Some(w) = wake {
+                                w.wake();
+                            }
+                        });
+                    }
+                    DevKeysPendingAction::RemoveLegacyStub(id) => {
+                        match crate::dev_keys::remove_legacy_stub_dev_key(&svc, &id) {
+                            Ok(()) => {
+                                self.dev_keys.action_machine.send(AsyncActionEvent::Succeed);
+                                self.toast = Some(ToastNotice {
+                                    title: "Developer key removed".into(),
+                                    body: None,
+                                    tone: "success",
+                                });
+                            }
+                            Err(err) => {
+                                self.dev_keys.action_machine.send(AsyncActionEvent::Fail { error: err.clone() });
+                                self.toast = Some(ToastNotice {
+                                    title: "Developer key".into(),
+                                    body: Some(err),
+                                    tone: "error",
+                                });
+                            }
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn spawn_refresh_dev_wallet(&self, n: u32) {
+        let Some(svc) = self.services.clone() else {
+            return;
+        };
+        let tx = self.swap_async_tx.clone();
+        let wake = self.wake_handle.clone();
+        let svc_run = Arc::clone(&svc);
+        svc.engine.runtime_handle().spawn(async move {
+            let ev = match crate::dev_keys::refresh_dev_wallet_async(&svc_run, n).await {
+                Ok(_) => SwapAsyncEvent::DevKeyRefreshed,
+                Err(_) => SwapAsyncEvent::DevKeyRefreshed,
+            };
+            let _ = tx.send(ev);
+            if let Some(w) = wake {
+                w.wake();
+            }
+        });
+    }
+
+    fn spawn_refresh_all_dev_wallets(&self) {
+        let Some(ref svc) = self.services else {
+            return;
+        };
+        for key in crate::dev_keys::list_dev_keys(svc) {
+            if key.wallet.is_some() && key.public_key.is_some() && key.legacy_stub.is_none() {
+                self.spawn_refresh_dev_wallet(key.n);
             }
         }
     }
@@ -1957,6 +2434,7 @@ impl AeonTreeApp for HandCashTreeApp {
                                     messages: &self.messages,
                                     legacy_import: &self.legacy_import,
                                     devices: &self.devices,
+                                    dev_keys: &self.dev_keys,
                                     settings_sub: &self.settings_sub,
                                     toast: &self.toast,
                                     logo,
@@ -2096,6 +2574,10 @@ impl AeonTreeApp for HandCashTreeApp {
                         }
                         InputField::RecoverTxId => self.settings_sub.recover_tx_input = value,
                         InputField::WipeConfirm => self.settings_sub.wipe_confirm_input = value,
+                        InputField::DevKeyFundAmount => {
+                            self.dev_keys.fund_amount =
+                                value.chars().filter(|c| c.is_ascii_digit()).collect();
+                        }
                     }
                 }
                 EventResponse::ignored()
@@ -2952,6 +3434,61 @@ mod tests {
         ));
         assert!(app.session.is_none());
         assert_eq!(app.app_state(), handcash_machines::app::AppState::Locked);
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dev_keys_native_ui_drives_machines_and_brc42_brc52_lifecycle() {
+        let dir = std::env::temp_dir().join(format!(
+            "handcash_dev_keys_native_ui_{}_{}",
+            std::process::id(),
+            crate::state::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let svc = AppServices::open_in(dir.clone(), false).expect("init AppServices");
+        let _ = svc
+            .create_vault("devkeytest", "StrongPass123!", "main")
+            .expect("create vault");
+        let mut app = HandCashTreeApp::with_services(Arc::clone(&svc));
+
+        assert!(app.apply_action(TreeAction::OpenChild(NavChild::DevKeys)));
+        assert!(app.apply_action(TreeAction::DevKeyCreate));
+        let listed = crate::dev_keys::list_dev_keys(&svc);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].n, 1);
+        assert!(listed[0].public_key.is_some());
+        assert!(listed[0].certificate.as_ref().is_some_and(|c| c.active));
+
+        // Export includes SERVER_PRIVATE_KEY, WALLET_STORAGE_URL, BSV_NETWORK, SERVER_CERTIFICATE
+        let env_before = crate::dev_keys::export_dev_key_config(&svc, 1).expect("export config");
+        assert!(env_before.contains("SERVER_PRIVATE_KEY="));
+        assert!(env_before.contains("WALLET_STORAGE_URL="));
+        assert!(env_before.contains("BSV_NETWORK=main"));
+        assert!(env_before.contains("SERVER_CERTIFICATE="));
+
+        // DevKeysPanelMachine transitions List -> Funding -> List
+        assert_eq!(*app.dev_keys.panel_machine.state(), handcash_machines::dev_keys_panel::DevKeysPanelState::List);
+        assert!(app.apply_action(TreeAction::DevKeyStartFund(1)));
+        assert_eq!(*app.dev_keys.panel_machine.state(), handcash_machines::dev_keys_panel::DevKeysPanelState::Funding);
+        assert_eq!(app.dev_keys.fund_key(), Some(1));
+        assert!(app.apply_action(TreeAction::DevKeySetFundPreset(10_000)));
+        assert_eq!(app.dev_keys.fund_amount, "10000");
+        assert!(app.apply_action(TreeAction::DevKeyCancelFund));
+        assert_eq!(*app.dev_keys.panel_machine.state(), handcash_machines::dev_keys_panel::DevKeysPanelState::List);
+
+        // AsyncActionMachine drives revoke confirm -> cancel -> confirm -> revoke
+        assert!(app.apply_action(TreeAction::DevKeyRequestRevokeCert(1)));
+        assert_eq!(*app.dev_keys.action_machine.state(), handcash_machines::async_action::AsyncActionState::Confirming);
+        assert!(app.apply_action(TreeAction::DevKeyCancelConfirm));
+        assert_eq!(*app.dev_keys.action_machine.state(), handcash_machines::async_action::AsyncActionState::Idle);
+
+        assert!(app.apply_action(TreeAction::DevKeyRequestRevokeCert(1)));
+        assert!(app.apply_action(TreeAction::DevKeyConfirmAction));
+        assert_eq!(*app.dev_keys.action_machine.state(), handcash_machines::async_action::AsyncActionState::Idle);
+        let env_after = crate::dev_keys::export_dev_key_config(&svc, 1).expect("export after revoke");
+        assert!(!env_after.contains("SERVER_CERTIFICATE="), "revoked cert must be omitted from export");
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);

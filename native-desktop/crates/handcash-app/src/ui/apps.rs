@@ -7,11 +7,13 @@
 //! - `src/components/NotesPanel.tsx`
 //! - `src/components/DevKeysPanel.tsx`
 
-use crate::icons::{AppsIcon, CodeIcon, CopyIcon, FileIcon, KeyIcon, LaunchIcon, SettingsIcon};
+use crate::icons::{
+    AppsIcon, CodeIcon, CopyIcon, FileIcon, GlobeIcon, KeyIcon, LaunchIcon, SettingsIcon,
+};
 use crate::machines::{CollectionView, NavChild, ToastNotice};
 use crate::state::{
     copy_to_clipboard, format_relative_time, load_builtin_chart_apps, note_title, now_ms,
-    truncate_mid, AppServices, ConnectedAppRecord, WalletSnapshot,
+    AppServices, ConnectedAppRecord, WalletSnapshot,
 };
 use crate::ui::chrome::{ActionIcon, ActionTone, DockActionSpec, DockSpec, DockTrigger};
 use crate::ui::collectables::CollectionViewToggle;
@@ -20,7 +22,12 @@ use aeon_dioxus::{use_aeon_machine, use_aeon_machine_with};
 use aeon_ui::button;
 use dioxus::prelude::*;
 use handcash_machines::app_launcher::{AppLauncherEvent, AppLauncherMachine};
-use handcash_machines::dev_keys_panel::DevKeysPanelMachine;
+use handcash_machines::async_action::{
+    AsyncActionConfirm, AsyncActionEvent, AsyncActionMachine, AsyncActionState,
+};
+use handcash_machines::dev_keys_panel::{
+    DevKeysPanelEvent, DevKeysPanelMachine, DevKeysPanelState,
+};
 use handcash_machines::grant_expiry::{GrantExpiryInput, GrantExpiryMachine, GrantExpiryState};
 use handcash_machines::notes::{Note as MachineNote, NotesEvent, NotesMachine, NotesState};
 use std::sync::Arc;
@@ -254,6 +261,13 @@ pub fn ConnectedAppsPanel(
 
     let cur_focused = launcher.context().focused;
     let launcher_state_attr = launcher.state_attr();
+    let browser_available = crate::embedded_webview::is_embedded_webview_available();
+    let active_browser_tabs = services.webview.active_sessions();
+    let has_browser_tabs = !active_browser_tabs.is_empty();
+    let first_browser_tab = active_browser_tabs.into_iter().next();
+    let svc_browser_btn = Arc::clone(&services);
+    let typed_web_target = crate::embedded_webview::origin_and_host_for_url(query.read().as_str());
+    let prefer_in_app = crate::embedded_webview::is_in_app_browser_enabled(&services);
 
     rsx! {
         div {
@@ -268,13 +282,44 @@ pub fn ConnectedAppsPanel(
                     class: "connected-panel-head-actions",
                     crate::ui::primitives::PanelFilter {
                         id: "apps-search-input".to_string(),
-                        label: "Search apps or origin".to_string(),
-                        placeholder: "Search apps or origin…".to_string(),
+                        label: "Search apps or web address".to_string(),
+                        placeholder: "App or web address…".to_string(),
                         value: query.read().clone(),
                         on_value_change: move |next| query.set(next),
                         shown: filtered_apps.len(),
                         total: apps.len(),
                         menu_key: Some("apps-search"),
+                    }
+                    if browser_available {
+                        button {
+                            r#type: "button",
+                            class: "wallet-nav-chrome-btn",
+                            aria_label: "In-app browser",
+                            title: if has_browser_tabs { "In-app browser (active)" } else { "Open in-app browser" },
+                            onclick: move |_| {
+                                if let Some(ref tab) = first_browser_tab {
+                                    let _ = svc_browser_btn.webview.send_command(
+                                        &tab.origin,
+                                        crate::embedded_webview::WebviewCommand::Focus,
+                                    );
+                                    nav_child.set(Some(NavChild::AppBrowser {
+                                        origin: tab.origin.clone(),
+                                        name: tab.title.clone(),
+                                        url: tab.url.clone(),
+                                    }));
+                                } else {
+                                    nav_child.set(Some(NavChild::AppBrowser {
+                                        origin: String::new(),
+                                        name: "Browser".to_string(),
+                                        url: String::new(),
+                                    }));
+                                }
+                            },
+                            GlobeIcon { size: 16 }
+                            if has_browser_tabs {
+                                span { class: "wallet-nav-chrome-dot", aria_hidden: "true" }
+                            }
+                        }
                     }
                     button {
                         r#type: "button",
@@ -285,6 +330,48 @@ pub fn ConnectedAppsPanel(
                         CodeIcon { size: 16 }
                     }
                     CollectionViewToggle { view }
+                }
+            }
+
+            if let Some((target_url, target_origin, target_host)) = typed_web_target {
+                {
+                    let open_url = target_url.clone();
+                    let open_origin = target_origin.clone();
+                    let open_host = target_host.clone();
+                    let open_desc = if browser_available && prefer_in_app {
+                        "In HandCash in-app browser"
+                    } else if browser_available {
+                        "Open in HandCash browser"
+                    } else {
+                        "Open in system browser"
+                    };
+                    rsx! {
+                        ul { class: "settings-list apps-search-open",
+                            li {
+                                button {
+                                    r#type: "button",
+                                    class: "settings-row",
+                                    onclick: move |_| {
+                                        query.set(String::new());
+                                        if browser_available {
+                                            nav_child.set(Some(NavChild::AppBrowser {
+                                                origin: open_origin.clone(),
+                                                name: open_host.clone(),
+                                                url: open_url.clone(),
+                                            }));
+                                        } else {
+                                            let _ = crate::state::open_external_url(&open_url);
+                                        }
+                                    },
+                                    GlobeIcon { size: 20 }
+                                    div { class: "settings-row-copy",
+                                        strong { "Open {target_host}" }
+                                        span { class: "settings-row-desc", "{open_desc}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -934,19 +1021,128 @@ pub fn NotesPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DevKeysPendingAction {
+    CopyConfig(u32),
+    RevokeCert(u32),
+    Recover(u32),
+    Remove(u32),
+    RemoveLegacyStub(String),
+}
+
+#[derive(Clone, Debug, Default)]
+struct DevKeysUiDraft {
+    amount: String,
+    pending_action: Option<DevKeysPendingAction>,
+    rev: u64,
+}
+
+fn bump_dev_keys_rev(mut draft: Signal<DevKeysUiDraft>) {
+    let mut d = draft.write();
+    d.rev = d.rev.wrapping_add(1);
+}
+
 /// 1:1 port of `src/components/DevKeysPanel.tsx`.
 #[component]
 pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
     let services = use_context::<Arc<AppServices>>();
     let dev_keys_chart = use_aeon_machine::<DevKeysPanelMachine>();
-    let dev_keys_state = dev_keys_chart.state_attr();
-    let mut keys = use_signal(|| services.list_dev_keys());
-    let mut label_input = use_signal(String::new);
-    let mut latest_env = use_signal(|| Option::<String>::None);
+    let action_chart = use_aeon_machine::<AsyncActionMachine>();
+    let mut draft = use_signal(DevKeysUiDraft::default);
 
-    let cur_keys = keys.read().clone();
-    let svc_create = Arc::clone(&services);
+    let svc_init = Arc::clone(&services);
+    use_hook(move || {
+        let wallet_nums: Vec<u32> = crate::dev_keys::list_dev_keys(&svc_init)
+            .into_iter()
+            .filter(|k| k.wallet.is_some() && k.public_key.is_some() && k.legacy_stub.is_none())
+            .map(|k| k.n)
+            .collect();
+        for n in wallet_nums {
+            let svc_ref = Arc::clone(&svc_init);
+            spawn(async move {
+                let _ = crate::dev_keys::refresh_dev_wallet_async(&svc_ref, n).await;
+                bump_dev_keys_rev(draft);
+            });
+        }
+    });
+
+    let _rev = draft.read().rev;
+    let dev_keys_state = dev_keys_chart.state_attr();
+    let action_state = action_chart.state_attr();
+    let action_ctx = action_chart.context();
+    let busy = matches!(action_chart.state(), AsyncActionState::Busy);
+    let fund_key = if dev_keys_chart.state() == DevKeysPanelState::Funding {
+        dev_keys_chart.context().fund_key
+    } else {
+        None
+    };
+    let running = |name: &str| busy && action_ctx.action.as_deref() == Some(name);
+    let cur_keys = crate::dev_keys::list_dev_keys(&services);
     let now = now_ms();
+
+    let make_create_handler = |svc_create: Arc<AppServices>| {
+        move |_| {
+            if busy {
+                return;
+            }
+            action_chart.send(AsyncActionEvent::Start {
+                action: "create".into(),
+            });
+            match crate::dev_keys::generate_dev_key(&svc_create) {
+                Ok(n) => {
+                    action_chart.send(AsyncActionEvent::Succeed);
+                    bump_dev_keys_rev(draft);
+                    toast.set(Some(ToastNotice {
+                        title: format!("Key {n} created"),
+                        body: None,
+                        tone: "success",
+                    }));
+                    let svc_ref = Arc::clone(&svc_create);
+                    spawn(async move {
+                        let _ = crate::dev_keys::refresh_dev_wallet_async(&svc_ref, n).await;
+                        bump_dev_keys_rev(draft);
+                    });
+                }
+                Err(e) => {
+                    action_chart.send(AsyncActionEvent::Fail { error: e.clone() });
+                    toast.set(Some(ToastNotice {
+                        title: "Developer key".into(),
+                        body: Some(e),
+                        tone: "error",
+                    }));
+                }
+            }
+        }
+    };
+    let create_key_empty = make_create_handler(Arc::clone(&services));
+    let create_key_head = make_create_handler(Arc::clone(&services));
+
+    let wallet_statuses: Vec<&crate::dev_keys::DevWalletStatus> = cur_keys
+        .iter()
+        .filter_map(|k| k.wallet.as_ref().map(|w| &w.status))
+        .collect();
+    let held_list: Vec<Option<&crate::dev_keys::DevWalletSummary>> = wallet_statuses
+        .iter()
+        .map(|s| crate::dev_keys::dev_wallet_holdings(s))
+        .collect();
+    let reading = wallet_statuses.iter().enumerate().any(|(i, s)| {
+        held_list[i].is_none() && !matches!(s, crate::dev_keys::DevWalletStatus::Unreachable { .. })
+    });
+    let unreachable = held_list.iter().filter(|h| h.is_none()).count();
+    let total_money: u64 = held_list
+        .iter()
+        .filter_map(|h| h.map(|s| s.money))
+        .sum();
+    let held_label = if reading {
+        "Reading…".to_string()
+    } else if unreachable == wallet_statuses.len() && !wallet_statuses.is_empty() {
+        "—".to_string()
+    } else {
+        format!("{total_money} sats")
+    };
+
+    let confirm_modal = action_ctx.confirm.clone();
+    let svc_confirm = Arc::clone(&services);
 
     rsx! {
         div {
@@ -956,84 +1152,8 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
             div { style: "display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px;",
                 div {
                     h3 { "Developer keys" }
-                    p { class: "settings-row-desc",
-                        "Isolated server wallet keys for backend apps and BRC-100 automation."
-                    }
-                }
-            }
-
-            div { style: "display: flex; gap: 8px; margin-bottom: 14px;",
-                input {
-                    style: "flex: 1;",
-                    placeholder: "Key label (optional, e.g. Staging API)",
-                    value: "{label_input}",
-                    oninput: move |e| label_input.set(e.value()),
-                }
-                button::Root {
-                    variant: button::ButtonVariant::Solid,
-                    class: "btn btn-primary",
-                    onclick: move |_| {
-                        let lbl = label_input.read().clone();
-                        match svc_create.create_dev_key(&lbl) {
-                            Ok((rec, env_str)) => {
-                                label_input.set(String::new());
-                                latest_env.set(Some(env_str));
-                                keys.set(svc_create.list_dev_keys());
-                                toast.set(Some(ToastNotice {
-                                    title: "Developer key created".into(),
-                                    body: Some(rec.label),
-                                    tone: "success",
-                                }));
-                            }
-                            Err(e) => toast.set(Some(ToastNotice {
-                                title: "Create failed".into(),
-                                body: Some(e),
-                                tone: "error",
-                            })),
-                        }
-                    },
-                    KeyIcon { size: 16 }
-                    button::Label { "New developer key" }
-                }
-            }
-
-            if let Some(ref env_block) = *latest_env.read() {
-                {
-                    let env_copy = env_block.clone();
-                    rsx! {
-                        div {
-                            class: "panel",
-                            style: "padding: 12px; margin-bottom: 14px; display: flex; flex-direction: column; gap: 8px;",
-                            strong { "Copy your new server key config" }
-                            pre {
-                                class: "mono",
-                                style: "margin: 0; font-size: 11px; white-space: pre-wrap; word-break: break-all;",
-                                "{env_block}"
-                            }
-                            div { class: "actions",
-                                button::Root {
-                                    variant: button::ButtonVariant::Solid,
-                                    class: "btn btn-primary",
-                                    onclick: move |_| {
-                                        if copy_to_clipboard(&env_copy).is_ok() {
-                                            toast.set(Some(ToastNotice {
-                                                title: "Copied developer key config".into(),
-                                                body: None,
-                                                tone: "success",
-                                            }));
-                                        }
-                                    },
-                                    CopyIcon { size: 14 }
-                                    button::Label { "Copy config" }
-                                }
-                                button::Root {
-                                    variant: button::ButtonVariant::Ghost,
-                                    class: "btn btn-ghost",
-                                    onclick: move |_| latest_env.set(None),
-                                    button::Label { "Dismiss" }
-                                }
-                            }
-                        }
+                    p { class: "settings-hint",
+                        "Keys you give your own server. Each one is a wallet your server spends, funded from here. None of them can reveal your wallet keys or sign as your identity."
                     }
                 }
             }
@@ -1041,57 +1161,543 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
             if cur_keys.is_empty() {
                 EmptyState {
                     icon: Some(rsx! { CodeIcon { size: 28 } }),
-                    title: "No developer keys yet",
-                    body: Some("Create an isolated server key to sign and fund automated BRC-100 requests.".into()),
+                    title: "No developer keys",
+                    body: Some("Create one to give a server its own wallet.".into()),
+                    action: Some(rsx! {
+                        button::Root {
+                            variant: button::ButtonVariant::Solid,
+                            class: "btn btn-primary",
+                            disabled: busy,
+                            onclick: create_key_empty,
+                            KeyIcon { size: 16 }
+                            button::Label { {if running("create") { "Creating…" } else { "New key" }} }
+                        }
+                    }),
                 }
             } else {
-                ul { class: "settings-list",
-                    for dk in cur_keys {
+                div {
+                    "data-aeon-part": "head",
+                    style: "display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap;",
+                    span {
+                        "data-aeon-part": "overview",
+                        class: "settings-row-desc",
+                        "{cur_keys.len()} keys · {wallet_statuses.len()} server wallets · Held: {held_label}"
+                    }
+                    button::Root {
+                        variant: button::ButtonVariant::Solid,
+                        class: "btn btn-primary",
+                        disabled: busy || fund_key.is_some(),
+                        onclick: create_key_head,
+                        KeyIcon { size: 16 }
+                        button::Label { {if running("create") { "Creating…" } else { "New key" }} }
+                    }
+                }
+                ul {
+                    class: "settings-list",
+                    "data-aeon-part": "keys",
+                    "data-aeon-state": "{action_state}",
+                    for key in cur_keys {
                         {
-                            let dkid = dk.id.clone();
-                            let dkid_rm = dk.id.clone();
-                            let pk_copy = dk.public_key.clone();
-                            let pk_short = truncate_mid(&dk.public_key, 10);
-                            let when = format_relative_time(dk.created_at, now);
-                            let svc_rm = Arc::clone(&services);
+                            let key_id = if let Some(ref stub) = key.legacy_stub {
+                                format!("stub:{}", stub.id)
+                            } else {
+                                format!("key:{}", key.n)
+                            };
+                            let title = if let Some(ref stub) = key.legacy_stub {
+                                stub.label.clone()
+                            } else {
+                                format!("Key {}", key.n)
+                            };
+                            let n = key.n;
+                            let is_funding = fund_key == Some(n) && key.legacy_stub.is_none();
+                            let pk_opt = key.public_key.clone();
+                            let created_str = if key.created_at > 0 {
+                                Some(format_relative_time(key.created_at, now))
+                            } else {
+                                None
+                            };
+                            let sign_badge = crate::dev_keys::dev_key_sign_label(&key);
+                            let copy_body_text = crate::dev_keys::dev_key_copy_body(&key);
+                            let can_recover = crate::dev_keys::dev_key_recoverable(&key);
+                            let can_remove = crate::dev_keys::dev_key_removable(&key);
+                            let has_active_cert = key.certificate.as_ref().is_some_and(|c| c.active);
+                            let wallet_opt = key.wallet.clone();
+                            let legacy_stub = key.legacy_stub.clone();
+                            let amount_val = draft.read().amount.clone();
+                            let fund_sats: u64 = amount_val.trim().parse().unwrap_or(0);
+                            let svc_fund = Arc::clone(&services);
+                            let svc_ref = Arc::clone(&services);
                             rsx! {
-                                li { key: "{dkid}",
-                                    div {
-                                        class: "friend-copy-row",
-                                        style: "display: flex; justify-content: space-between; align-items: center; padding: 10px 12px;",
+                                li {
+                                    key: "{key_id}",
+                                    class: "panel",
+                                    "data-aeon-part": "key",
+                                    style: "padding: 12px; margin-bottom: 10px; display: flex; flex-direction: column; gap: 8px;",
+                                    div { style: "display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;",
                                         div {
-                                            strong { "{dk.label}" }
-                                            p { class: "mono settings-row-desc", style: "margin: 2px 0 0;", "{pk_short} · {when}" }
-                                        }
-                                        div { class: "actions", style: "display: flex; gap: 6px;",
-                                            button::Root {
-                                                variant: button::ButtonVariant::Ghost,
-                                                class: "btn btn-ghost",
-                                                onclick: move |_| {
-                                                    if copy_to_clipboard(&pk_copy).is_ok() {
-                                                        toast.set(Some(ToastNotice {
-                                                            title: "Copied public key".into(),
-                                                            body: None,
-                                                            tone: "success",
-                                                        }));
+                                            strong { "{title}" }
+                                            div { style: "display: flex; gap: 8px; align-items: center; font-size: 12px; opacity: 0.8;",
+                                                if let Some(ref pk) = pk_opt {
+                                                    {
+                                                        let pk_copy = pk.clone();
+                                                        let pk_short = crate::dev_keys::dev_key_short_pubkey(pk);
+                                                        rsx! {
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "btn btn-ghost",
+                                                                onclick: move |_| {
+                                                                    if copy_to_clipboard(&pk_copy).is_ok() {
+                                                                        toast.set(Some(ToastNotice {
+                                                                            title: "Public key copied".into(),
+                                                                            body: None,
+                                                                            tone: "success",
+                                                                        }));
+                                                                    }
+                                                                },
+                                                                "{pk_short}"
+                                                            }
+                                                        }
                                                     }
-                                                },
-                                                button::Label { "Copy key" }
+                                                }
+                                                if let Some(ref created) = created_str {
+                                                    span { "{created}" }
+                                                }
                                             }
-                                            button::Root {
-                                                variant: button::ButtonVariant::Ghost,
-                                                class: "btn btn-ghost",
-                                                onclick: move |_| {
-                                                    if svc_rm.remove_dev_key(&dkid_rm).is_ok() {
-                                                        keys.set(svc_rm.list_dev_keys());
+                                        }
+                                        div { style: "display: flex; gap: 6px; flex-wrap: wrap; font-size: 11px;",
+                                            if let Some(ref badge) = sign_badge {
+                                                span { class: "permission-chip", "{badge}" }
+                                            }
+                                            if wallet_opt.is_some() {
+                                                span { class: "permission-chip", "Wallet" }
+                                            }
+                                            if let Some(ref cert) = key.certificate {
+                                                span { class: "permission-chip",
+                                                    {if cert.active { "Certificate" } else { "Certificate revoked" }}
+                                                }
+                                            }
+                                            if legacy_stub.is_some() {
+                                                span { class: "permission-chip", "Legacy" }
+                                            }
+                                        }
+                                    }
+
+                                    if let Some(ref w) = wallet_opt {
+                                        {
+                                            let held = crate::dev_keys::dev_wallet_holdings(&w.status);
+                                            let bal = held.map(|s| format!("{} sats", s.money)).unwrap_or_else(|| "—".into());
+                                            let items = held.map(|s| s.items.to_string()).unwrap_or_else(|| "—".into());
+                                            let tokens = held.map(|s| s.tokens.to_string()).unwrap_or_else(|| "—".into());
+                                            let note = crate::dev_keys::dev_key_wallet_note(&w.status, &w.storage_host);
+                                            rsx! {
+                                                p { class: "settings-row-desc", style: "margin: 0;",
+                                                    "Balance: {bal} · Items: {items} · Tokens: {tokens}"
+                                                }
+                                                p { class: "settings-row-desc", style: "margin: 0;", "{note}" }
+                                                if has_active_cert {
+                                                    p { class: "settings-row-desc", style: "margin: 0;",
+                                                        "Authorized with a revocable BRC-52 certificate. Isolated balance — only this server key spends what you fund."
                                                     }
+                                                }
+                                            }
+                                        }
+                                    } else if legacy_stub.is_some() {
+                                        p { class: "settings-row-desc", style: "margin: 0;",
+                                            "Legacy developer key record preserved from earlier Rust build."
+                                        }
+                                    } else {
+                                        p { class: "settings-row-desc", style: "margin: 0;",
+                                            {crate::dev_keys::dev_key_sign_note(&key)}
+                                        }
+                                    }
+
+                                    if is_funding {
+                                        div { class: "settings-form", "data-aeon-part": "fund", style: "display: flex; flex-direction: column; gap: 8px;",
+                                            input {
+                                                placeholder: "Amount (sats), e.g. 10000",
+                                                value: "{amount_val}",
+                                                oninput: move |e| {
+                                                    let digits: String = e.value().chars().filter(|c| c.is_ascii_digit()).collect();
+                                                    draft.write().amount = digits;
                                                 },
-                                                button::Label { "Remove" }
+                                            }
+                                            div { style: "display: flex; gap: 6px; flex-wrap: wrap;",
+                                                for sats in crate::dev_keys::DEV_KEY_FUND_PRESETS {
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "permission-chip",
+                                                        "data-aeon-state": if fund_sats == sats { "selected" } else { "idle" },
+                                                        onclick: move |_| draft.write().amount = sats.to_string(),
+                                                        "{sats} sats"
+                                                    }
+                                                }
+                                            }
+                                            div { class: "actions", style: "display: flex; gap: 8px;",
+                                                button::Root {
+                                                    variant: button::ButtonVariant::Ghost,
+                                                    class: "btn btn-ghost",
+                                                    disabled: busy,
+                                                    onclick: move |_| {
+                                                        draft.write().amount.clear();
+                                                        dev_keys_chart.send(DevKeysPanelEvent::Cancel);
+                                                    },
+                                                    button::Label { "Cancel" }
+                                                }
+                                                button::Root {
+                                                    variant: button::ButtonVariant::Solid,
+                                                    class: "btn btn-primary",
+                                                    disabled: fund_sats == 0 || busy,
+                                                    onclick: move |_| {
+                                                        if fund_sats == 0 || busy {
+                                                            return;
+                                                        }
+                                                        action_chart.send(AsyncActionEvent::Start { action: "fund".into() });
+                                                        let svc_go = Arc::clone(&svc_fund);
+                                                        spawn(async move {
+                                                            match crate::dev_keys::fund_dev_wallet_async(&svc_go, n, fund_sats).await {
+                                                                Ok(_) => {
+                                                                    draft.write().amount.clear();
+                                                                    bump_dev_keys_rev(draft);
+                                                                    dev_keys_chart.send(DevKeysPanelEvent::Done);
+                                                                    action_chart.send(AsyncActionEvent::Succeed);
+                                                                    toast.set(Some(ToastNotice {
+                                                                        title: format!("Sent {fund_sats} sats to Key {n}"),
+                                                                        body: None,
+                                                                        tone: "success",
+                                                                    }));
+                                                                }
+                                                                Err(err) => {
+                                                                    action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
+                                                                    toast.set(Some(ToastNotice {
+                                                                        title: "Developer key".into(),
+                                                                        body: Some(err),
+                                                                        tone: "error",
+                                                                    }));
+                                                                }
+                                                            }
+                                                        });
+                                                    },
+                                                    button::Label {
+                                                        {if running("fund") { "Sending…".to_string() } else if fund_sats > 0 { format!("Fund {fund_sats} sats") } else { "Fund".to_string() }}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        div { class: "actions", style: "display: flex; gap: 6px; flex-wrap: wrap;",
+                                            if let Some(ref stub) = legacy_stub {
+                                                {
+                                                    let pk_copy = stub.public_key.clone();
+                                                    let stub_id = stub.id.clone();
+                                                    rsx! {
+                                                        button::Root {
+                                                            variant: button::ButtonVariant::Ghost,
+                                                            class: "btn btn-ghost",
+                                                            onclick: move |_| {
+                                                                if copy_to_clipboard(&pk_copy).is_ok() {
+                                                                    toast.set(Some(ToastNotice {
+                                                                        title: "Copied public key".into(),
+                                                                        body: None,
+                                                                        tone: "success",
+                                                                    }));
+                                                                }
+                                                            },
+                                                            button::Label { "Copy key" }
+                                                        }
+                                                        button::Root {
+                                                            variant: button::ButtonVariant::Ghost,
+                                                            class: "btn btn-ghost",
+                                                            disabled: busy,
+                                                            onclick: move |_| {
+                                                                draft.write().pending_action = Some(DevKeysPendingAction::RemoveLegacyStub(stub_id.clone()));
+                                                                action_chart.send(AsyncActionEvent::Request {
+                                                                    action: "remove".into(),
+                                                                    confirm: AsyncActionConfirm {
+                                                                        title: "Remove legacy developer key?".into(),
+                                                                        body: "Removes this preserved legacy key record from local storage.".into(),
+                                                                        confirm_label: "Remove".into(),
+                                                                        cancel_label: None,
+                                                                        danger: true,
+                                                                    },
+                                                                });
+                                                            },
+                                                            button::Label { "Remove" }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                if wallet_opt.is_some() {
+                                                    button::Root {
+                                                        variant: button::ButtonVariant::Solid,
+                                                        class: "btn btn-primary",
+                                                        disabled: pk_opt.is_none() || busy,
+                                                        onclick: move |_| {
+                                                            draft.write().amount.clear();
+                                                            dev_keys_chart.send(DevKeysPanelEvent::Fund { n });
+                                                        },
+                                                        button::Label { "Fund" }
+                                                    }
+                                                }
+                                                button::Root {
+                                                    variant: button::ButtonVariant::Ghost,
+                                                    class: "btn btn-ghost",
+                                                    disabled: pk_opt.is_none() || busy,
+                                                    onclick: move |_| {
+                                                        draft.write().pending_action = Some(DevKeysPendingAction::CopyConfig(n));
+                                                        action_chart.send(AsyncActionEvent::Request {
+                                                            action: "copy".into(),
+                                                            confirm: AsyncActionConfirm {
+                                                                title: format!("Copy Key {n}?"),
+                                                                body: copy_body_text.clone(),
+                                                                confirm_label: "Copy key".into(),
+                                                                cancel_label: None,
+                                                                danger: false,
+                                                            },
+                                                        });
+                                                    },
+                                                    CopyIcon { size: 14 }
+                                                    button::Label { {if running("copy") { "Copying…" } else { "Copy server config" }} }
+                                                }
+                                                if has_active_cert {
+                                                    button::Root {
+                                                        variant: button::ButtonVariant::Ghost,
+                                                        class: "btn btn-ghost",
+                                                        disabled: busy,
+                                                        onclick: move |_| {
+                                                            draft.write().pending_action = Some(DevKeysPendingAction::RevokeCert(n));
+                                                            action_chart.send(AsyncActionEvent::Request {
+                                                                action: "revoke".into(),
+                                                                confirm: AsyncActionConfirm {
+                                                                    title: format!("Revoke Key {n} certificate?"),
+                                                                    body: "Servers should stop trusting this certificate. The isolated wallet balance is unchanged — Recover still moves money back.".into(),
+                                                                    confirm_label: "Revoke".into(),
+                                                                    cancel_label: None,
+                                                                    danger: true,
+                                                                },
+                                                            });
+                                                        },
+                                                        button::Label { {if running("revoke") { "Revoking…" } else { "Revoke certificate" }} }
+                                                    }
+                                                }
+                                                if can_recover {
+                                                    button::Root {
+                                                        variant: button::ButtonVariant::Ghost,
+                                                        class: "btn btn-ghost",
+                                                        disabled: pk_opt.is_none() || busy,
+                                                        onclick: move |_| {
+                                                            draft.write().pending_action = Some(DevKeysPendingAction::Recover(n));
+                                                            action_chart.send(AsyncActionEvent::Request {
+                                                                action: "recover".into(),
+                                                                confirm: AsyncActionConfirm {
+                                                                    title: format!("Recover Key {n}?"),
+                                                                    body: "Moves its money back here. Items and tokens stay with the server. Stop the server first.".into(),
+                                                                    confirm_label: "Recover".into(),
+                                                                    cancel_label: None,
+                                                                    danger: false,
+                                                                },
+                                                            });
+                                                        },
+                                                        button::Label { {if running("recover") { "Recovering…" } else { "Recover" }} }
+                                                    }
+                                                }
+                                                if let Some(ref w) = wallet_opt {
+                                                    button::Root {
+                                                        variant: button::ButtonVariant::Ghost,
+                                                        class: "btn btn-ghost",
+                                                        disabled: pk_opt.is_none() || busy || w.refreshing,
+                                                        onclick: move |_| {
+                                                            action_chart.send(AsyncActionEvent::Start { action: "refresh".into() });
+                                                            let svc_go = Arc::clone(&svc_ref);
+                                                            spawn(async move {
+                                                                let _ = crate::dev_keys::refresh_dev_wallet_async(&svc_go, n).await;
+                                                                action_chart.send(AsyncActionEvent::Succeed);
+                                                                bump_dev_keys_rev(draft);
+                                                            });
+                                                        },
+                                                        button::Label { {if w.refreshing { "Refreshing…" } else { "Refresh" }} }
+                                                    }
+                                                }
+                                                if can_remove {
+                                                    button::Root {
+                                                        variant: button::ButtonVariant::Ghost,
+                                                        class: "btn btn-ghost",
+                                                        disabled: busy,
+                                                        onclick: move |_| {
+                                                            draft.write().pending_action = Some(DevKeysPendingAction::Remove(n));
+                                                            action_chart.send(AsyncActionEvent::Request {
+                                                                action: "remove".into(),
+                                                                confirm: AsyncActionConfirm {
+                                                                    title: format!("Remove Key {n}?"),
+                                                                    body: "A server still holding it keeps working until you stop it.".into(),
+                                                                    confirm_label: "Remove".into(),
+                                                                    cancel_label: None,
+                                                                    danger: true,
+                                                                },
+                                                            });
+                                                        },
+                                                        button::Label { {if running("remove") { "Removing…" } else { "Remove" }} }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            if let Some(confirm) = confirm_modal {
+                div {
+                    class: "panel",
+                    "data-aeon-part": "confirm",
+                    style: "padding: 12px; margin-top: 12px; display: flex; flex-direction: column; gap: 8px;",
+                    strong { "{confirm.title}" }
+                    p { class: "settings-row-desc", style: "margin: 0;", "{confirm.body}" }
+                    div { class: "actions", style: "display: flex; gap: 8px;",
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            onclick: move |_| {
+                                draft.write().pending_action = None;
+                                action_chart.send(AsyncActionEvent::Cancel);
+                            },
+                            button::Label { {confirm.cancel_label.clone().unwrap_or_else(|| "Cancel".into())} }
+                        }
+                        button::Root {
+                            variant: button::ButtonVariant::Solid,
+                            class: "btn btn-primary",
+                            onclick: move |_| {
+                                let pending = draft.write().pending_action.take();
+                                let Some(pending) = pending else {
+                                    action_chart.send(AsyncActionEvent::Cancel);
+                                    return;
+                                };
+                                action_chart.send(AsyncActionEvent::Confirm);
+                                let svc_go = Arc::clone(&svc_confirm);
+                                match pending {
+                                    DevKeysPendingAction::CopyConfig(n) => {
+                                        match crate::dev_keys::export_dev_key_config(&svc_go, n) {
+                                            Ok(env_cfg) => {
+                                                if crate::state::copy_secret_to_clipboard(&env_cfg).is_ok() {
+                                                    action_chart.send(AsyncActionEvent::Succeed);
+                                                    toast.set(Some(ToastNotice {
+                                                        title: format!("Copied Key {n} server config"),
+                                                        body: None,
+                                                        tone: "success",
+                                                    }));
+                                                } else {
+                                                    let err = "Could not copy the key.".to_string();
+                                                    action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
+                                                    toast.set(Some(ToastNotice {
+                                                        title: "Developer key".into(),
+                                                        body: Some(err),
+                                                        tone: "error",
+                                                    }));
+                                                }
+                                            }
+                                            Err(err) => {
+                                                action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
+                                                toast.set(Some(ToastNotice {
+                                                    title: "Developer key".into(),
+                                                    body: Some(err),
+                                                    tone: "error",
+                                                }));
+                                            }
+                                        }
+                                    }
+                                    DevKeysPendingAction::RevokeCert(n) => {
+                                        match crate::dev_keys::revoke_dev_key_certificate(&svc_go, n) {
+                                            Ok(()) => {
+                                                action_chart.send(AsyncActionEvent::Succeed);
+                                                bump_dev_keys_rev(draft);
+                                                toast.set(Some(ToastNotice {
+                                                    title: format!("Key {n} certificate revoked"),
+                                                    body: None,
+                                                    tone: "success",
+                                                }));
+                                            }
+                                            Err(err) => {
+                                                action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
+                                                toast.set(Some(ToastNotice {
+                                                    title: "Developer key".into(),
+                                                    body: Some(err),
+                                                    tone: "error",
+                                                }));
+                                            }
+                                        }
+                                    }
+                                    DevKeysPendingAction::Recover(n) => {
+                                        spawn(async move {
+                                            match crate::dev_keys::recover_dev_wallet_async(&svc_go, n).await {
+                                                Ok((_, satoshis)) => {
+                                                    action_chart.send(AsyncActionEvent::Succeed);
+                                                    bump_dev_keys_rev(draft);
+                                                    toast.set(Some(ToastNotice {
+                                                        title: format!("Recovered {satoshis} sats"),
+                                                        body: None,
+                                                        tone: "success",
+                                                    }));
+                                                }
+                                                Err(err) => {
+                                                    action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
+                                                    toast.set(Some(ToastNotice {
+                                                        title: "Developer key".into(),
+                                                        body: Some(err),
+                                                        tone: "error",
+                                                    }));
+                                                }
+                                            }
+                                        });
+                                    }
+                                    DevKeysPendingAction::Remove(n) => {
+                                        spawn(async move {
+                                            match crate::dev_keys::remove_dev_key_async(&svc_go, n).await {
+                                                Ok(()) => {
+                                                    action_chart.send(AsyncActionEvent::Succeed);
+                                                    bump_dev_keys_rev(draft);
+                                                    toast.set(Some(ToastNotice {
+                                                        title: "Developer key removed".into(),
+                                                        body: None,
+                                                        tone: "success",
+                                                    }));
+                                                }
+                                                Err(err) => {
+                                                    action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
+                                                    toast.set(Some(ToastNotice {
+                                                        title: "Developer key".into(),
+                                                        body: Some(err),
+                                                        tone: "error",
+                                                    }));
+                                                }
+                                            }
+                                        });
+                                    }
+                                    DevKeysPendingAction::RemoveLegacyStub(id) => {
+                                        match crate::dev_keys::remove_legacy_stub_dev_key(&svc_go, &id) {
+                                            Ok(()) => {
+                                                action_chart.send(AsyncActionEvent::Succeed);
+                                                bump_dev_keys_rev(draft);
+                                                toast.set(Some(ToastNotice {
+                                                    title: "Developer key removed".into(),
+                                                    body: None,
+                                                    tone: "success",
+                                                }));
+                                            }
+                                            Err(err) => {
+                                                action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
+                                                toast.set(Some(ToastNotice {
+                                                    title: "Developer key".into(),
+                                                    body: Some(err),
+                                                    tone: "error",
+                                                }));
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            button::Label { "{confirm.confirm_label}" }
                         }
                     }
                 }

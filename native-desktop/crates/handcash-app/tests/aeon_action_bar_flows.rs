@@ -7,7 +7,7 @@ use handcash_app::css_scope::SCOPED_SHEETS;
 use handcash_app::machines::{FiatCode, MarketCoin, NavChild, ToastNotice};
 use handcash_app::state::{AppServices, FxRates, WalletSnapshot};
 use handcash_app::theme::{build_theme_override_css, ResolvedTheme};
-use handcash_app::ui::app_browser::AppLaunchPanel;
+use handcash_app::ui::app_browser::{AppBrowserPanel, AppLaunchPanel};
 use handcash_app::ui::apps::AppDetailsPanel;
 use handcash_app::ui::chrome::{DockSpec, DockTrigger, WalletActionBarNav, WalletActionDock};
 use handcash_app::ui::collectables_extra::{BntAssetDetailsPanel, BurnBntPanel, SendBntPanel};
@@ -98,6 +98,8 @@ enum FlowCase {
     BntBurn,
     Swap,
     AppLaunch,
+    AppLaunchPreferInApp,
+    AppBrowserHome,
     AppDetails,
     ImportBrowser,
 }
@@ -218,6 +220,25 @@ fn FlowHarness(props: FlowHarnessProps) -> Element {
                         on_cancel: Some(EventHandler::new(|_| {})),
                     }
                 },
+                FlowCase::AppLaunchPreferInApp => rsx! {
+                    AppLaunchPanel {
+                        origin: "https://market.handcash.io".to_string(),
+                        name: "HandCash Market".to_string(),
+                        url: "https://market.handcash.io".to_string(),
+                        in_app_available: true,
+                        prefer_in_app: true,
+                        on_open_external: Some(EventHandler::new(|_| {})),
+                        on_open_in_app: Some(EventHandler::new(|_| {})),
+                        on_cancel: Some(EventHandler::new(|_| {})),
+                    }
+                },
+                FlowCase::AppBrowserHome => rsx! {
+                    AppBrowserPanel {
+                        name: "Browser".to_string(),
+                        origin: String::new(),
+                        url: String::new(),
+                    }
+                },
                 FlowCase::AppDetails => rsx! {
                     AppDetailsPanel {
                         origin: "https://market.handcash.io".to_string(),
@@ -301,10 +322,25 @@ fn all_wallet_activity_and_approval_flows_dock_into_unified_action_bar() {
     assert_eq!(docked_button_labels(&s), vec!["Cancel", "Browse swap offers", "Enter an amount"]);
     assert!(!has_inline_action_bar(&s));
 
-    // 6. AppLaunchPanel docks Cancel | Open in-app | Open in browser
+    // 6. AppLaunchPanel docks Cancel | Open in-app | Open in browser (and promotes Open in-app when preferred)
     let s = run_case(&services, FlowCase::AppLaunch, None);
     assert_eq!(docked_button_labels(&s), vec!["Cancel", "Open in-app", "Open in browser"]);
     assert!(!has_inline_action_bar(&s));
+
+    let s = run_case(&services, FlowCase::AppLaunchPreferInApp, None);
+    assert_eq!(docked_button_labels(&s), vec!["Cancel", "Open in browser", "Open in-app"]);
+    assert!(!has_inline_action_bar(&s));
+
+    // 6b. AppBrowserPanel renders address bar + stage wrapper so notice never overlaps toolbar
+    let s = run_case(&services, FlowCase::AppBrowserHome, None);
+    let has_address_input = s.tree.nodes.iter().flatten().any(|n| {
+        n.tag() == Some("input") && n.attr("aria-label") == Some("Web address")
+    });
+    let has_stage = s.tree.nodes.iter().flatten().any(|n| {
+        n.attr("class").is_some_and(|c| c.contains("app-browser-stage"))
+    });
+    assert!(has_address_input, "AppBrowserPanel must render editable Web address input");
+    assert!(has_stage, "AppBrowserPanel must wrap notice inside .app-browser-stage");
 
     // 7. AppDetailsPanel docks Disconnect | Open with zero duplicate inline bar
     let s = run_case(&services, FlowCase::AppDetails, None);
@@ -318,3 +354,57 @@ fn all_wallet_activity_and_approval_flows_dock_into_unified_action_bar() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn friend_copy_row_and_settings_fiat_layout_regression() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let _guard = rt.enter();
+    let (dir, services) = temp_services("friend-probe");
+    let _ = services.create_vault("alice", "rsi-fixture-pass", "main").expect("create_vault");
+    let _ = services.add_friend("$bob", Some("Bob Builder")).expect("add friend");
+    let dom = VirtualDom::new(handcash_app::HandCashApp);
+    dom.provide_root_context(Arc::clone(&services));
+    let mut session = AeonNativeSession::from_virtual_dom(dom, 420.0, 820.0);
+    for _ in 0..4 { session.sync(); }
+    let click = |s: &mut AeonNativeSession, pred: &dyn Fn(&aeon_native::NodeData) -> bool| {
+        let id = s.tree.nodes.iter().flatten().find(|n| pred(n) && s.layout.get(n.id).is_some_and(|l| l.abs_rect.width > 0.0 && l.abs_rect.height > 0.0)).map(|n| n.id).expect("click target");
+        let r = s.layout.get(id).expect("rect").abs_rect;
+        s.dispatch_pointer_down(r.x + r.width / 2.0, r.y + r.height / 2.0, dioxus::html::input_data::MouseButton::Primary);
+        s.dispatch_pointer_up(r.x + r.width / 2.0, r.y + r.height / 2.0, dioxus::html::input_data::MouseButton::Primary);
+        for _ in 0..4 { s.sync(); }
+    };
+    click(&mut session, &|n| (n.attr("aria-label") == Some("Friends") || n.attr("title") == Some("Friends")) && n.attr("class").is_some_and(|c| c.contains("wallet-nav-tab")));
+    click(&mut session, &|n| n.attr("class").is_some_and(|c| c.contains("friend-grid-card")));
+    let fd_id = session.tree.nodes.iter().flatten().find(|n| n.attr("data-aeon-scope") == Some("friend-details")).map(|n| n.id).expect("friend-details");
+    let mut saw_shared = false;
+    let mut saw_wallet_key = false;
+    let mut saw_bio = false;
+    for n in session.tree.nodes.iter().flatten() {
+        if n.id != fd_id && !session.tree.ancestors(n.id).contains(&fd_id) { continue; }
+        let txt = n.text().unwrap_or("");
+        if txt.is_empty() { continue; }
+        let r = session.layout.get(n.id).expect("text rect").abs_rect;
+        if txt == "Shared identity" {
+            assert!(r.width >= 40.0 && r.height >= 10.0, "Shared identity collapsed: {r:?}");
+            saw_shared = true;
+        }
+        if txt == "Wallet key" {
+            assert!(r.width >= 40.0 && r.height >= 10.0, "Wallet key collapsed: {r:?}");
+            saw_wallet_key = true;
+        }
+        if txt.starts_with("Not shared with you") {
+            assert!(r.width >= 120.0 && r.height >= 12.0 && r.height < 100.0, "bio collapsed/wrapped to 0px: {r:?}");
+            saw_bio = true;
+        }
+    }
+    assert!(saw_shared && saw_wallet_key && saw_bio, "missing friend-copy-row text nodes");
+
+    // Click Back from FriendDetailsPanel to restore bottom nav bar, then open Settings
+    click(&mut session, &|n| n.attr("aria-label").is_some_and(|a| a.starts_with("Back")));
+    click(&mut session, &|n| (n.attr("aria-label") == Some("Settings") || n.attr("title") == Some("Settings")) && n.attr("class").is_some_and(|c| c.contains("wallet-nav-tab")));
+    let flag_id = session.tree.nodes.iter().flatten().find(|n| n.attr("class").is_some_and(|c| c.split_whitespace().any(|t| t == "settings-fiat-flag"))).map(|n| n.id).expect("settings-fiat-flag");
+    let flag_r = session.layout.get(flag_id).expect("flag rect").abs_rect;
+    assert!((flag_r.width - 20.0).abs() <= 2.0 && (flag_r.height - 20.0).abs() <= 2.0, "settings-fiat-flag stretched: {flag_r:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

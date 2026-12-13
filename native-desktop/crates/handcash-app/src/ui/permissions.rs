@@ -783,6 +783,10 @@ pub fn human_action_copy(method: &str, title: Option<&str>) -> (&'static str, &'
             "wants to use a wallet certificate",
         ),
         "relinquishOutput" => ("Release funds", "wants to relinquish a wallet output"),
+        "completeHandCashImport" => (
+            "Save HandCash keys",
+            "wants to save exported HandCash keys for review in Settings",
+        ),
         _ => ("Wallet request", "wants to use your wallet"),
     }
 }
@@ -1114,8 +1118,19 @@ pub fn PermissionRequestPanel(
                             class: "link-btn permission-visit-link",
                             onclick: {
                                 let target = url.clone();
+                                let app_title = pending.app_name.clone();
+                                let svc_visit = try_use_context::<std::sync::Arc<crate::state::AppServices>>();
                                 move |_| {
-                                    let _ = crate::state::open_external_url(&target);
+                                    if let Some(ref svc) = svc_visit {
+                                        let _ = crate::ui::app_browser::open_url_with_preference(
+                                            svc,
+                                            &target,
+                                            Some(&app_title),
+                                            None,
+                                        );
+                                    } else {
+                                        let _ = crate::state::open_external_url(&target);
+                                    }
                                 }
                             },
                             "Visit site"

@@ -14,6 +14,9 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
+/// Durable preference key for opening apps and web links in the isolated `handcash-webview`.
+pub const IN_APP_BROWSER_PREF_KEY: &str = "handcash.browser.inApp";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmbeddedWebviewMode {
     External,
@@ -72,6 +75,7 @@ pub enum HelperEvent {
     Loading { url: String },
     Loaded { url: String },
     Navigated { url: String },
+    TitleChanged { title: String },
     Closed,
     Error { message: String },
 }
@@ -161,6 +165,68 @@ pub fn is_allowed_bridge_url(raw: &str) -> bool {
     handcash_shell::bridge_protocol::is_strict_loopback_http_url(raw)
 }
 
+/// Normalize a web URL via the canonical `appBrowser` statechart rule into `(safe_url, origin, host)`.
+pub fn origin_and_host_for_url(raw: &str) -> Option<(String, String, String)> {
+    match handcash_machines::app_browser::decide_app_browser_target(raw) {
+        handcash_machines::app_browser::AppBrowserTarget::Open { url, host } => {
+            let origin = url
+                .split_once("://")
+                .map(|(scheme, _)| format!("{scheme}://{host}"))
+                .unwrap_or_else(|| format!("https://{host}"));
+            Some((url, origin, host))
+        }
+        handcash_machines::app_browser::AppBrowserTarget::Refuse { .. } => None,
+    }
+}
+
+pub fn is_in_app_browser_enabled(services: &crate::state::AppServices) -> bool {
+    services.durable.get(IN_APP_BROWSER_PREF_KEY).as_deref() == Some("1")
+}
+
+pub fn set_in_app_browser_enabled(services: &crate::state::AppServices, enabled: bool) {
+    let _ = services.durable.set(
+        IN_APP_BROWSER_PREF_KEY,
+        if enabled { "1" } else { "0" },
+        false,
+    );
+    services.bump_patch();
+}
+
+pub fn preferred_browser_mode(services: &crate::state::AppServices) -> EmbeddedWebviewMode {
+    if is_in_app_browser_enabled(services) && is_embedded_webview_available() {
+        EmbeddedWebviewMode::InApp
+    } else {
+        EmbeddedWebviewMode::External
+    }
+}
+
+/// Open a web URL using the user's preferred browser surface (`InApp` or `External`).
+pub fn open_preferred_url(
+    services: &crate::state::AppServices,
+    url: &str,
+    title: Option<&str>,
+) -> Result<EmbeddedWebviewMode, String> {
+    let trimmed = url.trim();
+    if preferred_browser_mode(services) == EmbeddedWebviewMode::InApp
+        && is_allowed_embedded_url(trimmed)
+    {
+        let (safe_url, origin, host) = origin_and_host_for_url(trimmed)
+            .unwrap_or_else(|| (trimmed.to_string(), trimmed.to_string(), trimmed.to_string()));
+        let label = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&host);
+        let bridge_url = services.local_bridge_http_url();
+        let solana = crate::solana::is_enabled(services);
+        services
+            .webview
+            .open(&origin, label, &safe_url, &bridge_url, solana)?;
+        return Ok(EmbeddedWebviewMode::InApp);
+    }
+    crate::state::open_external_url(trimmed)?;
+    Ok(EmbeddedWebviewMode::External)
+}
+
 impl EmbeddedWebviewManager {
     pub fn new() -> Self {
         let token = encode_hex(SecretKeyBytes::random().as_bytes());
@@ -188,6 +254,22 @@ impl EmbeddedWebviewManager {
     pub fn snapshot(&self, origin: &str) -> Option<EmbeddedWebviewSnapshot> {
         let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         guard.get(origin).map(|s| s.snapshot.clone())
+    }
+
+    pub fn active_sessions(&self) -> Vec<EmbeddedWebviewSnapshot> {
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<EmbeddedWebviewSnapshot> = guard
+            .values()
+            .filter(|s| s.snapshot.active)
+            .map(|s| s.snapshot.clone())
+            .collect();
+        out.sort_by(|a, b| a.origin.cmp(&b.origin));
+        out
+    }
+
+    pub fn active_session_count(&self) -> usize {
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.values().filter(|s| s.snapshot.active).count()
     }
 
     pub fn open(
@@ -406,6 +488,12 @@ fn apply_helper_event(snap: &mut EmbeddedWebviewSnapshot, ev: HelperEvent) {
             snap.status = EmbeddedWebviewStatus::Ready;
             snap.active = true;
         }
+        HelperEvent::TitleChanged { title } => {
+            let trimmed = title.trim();
+            if !trimmed.is_empty() {
+                snap.title = trimmed.to_string();
+            }
+        }
         HelperEvent::Closed => {
             snap.status = EmbeddedWebviewStatus::Closed;
             snap.active = false;
@@ -478,9 +566,52 @@ mod tests {
 
         apply_helper_event(
             &mut snap,
+            serde_json::from_str(r#"{"event":"title_changed","title":"HandCash Market — Items"}"#).unwrap(),
+        );
+        assert_eq!(snap.title, "HandCash Market — Items");
+
+        apply_helper_event(
+            &mut snap,
             serde_json::from_str(r#"{"event":"closed"}"#).unwrap(),
         );
         assert_eq!(snap.status, EmbeddedWebviewStatus::Closed);
         assert!(!snap.active);
+    }
+
+    #[test]
+    fn empty_manager_reports_zero_active_sessions() {
+        let mgr = EmbeddedWebviewManager::new();
+        assert_eq!(mgr.active_session_count(), 0);
+        assert!(mgr.active_sessions().is_empty());
+    }
+
+    #[test]
+    fn origin_and_host_normalizes_valid_urls_and_rejects_unsafe() {
+        let (url, origin, host) = origin_and_host_for_url("market.handcash.io/items").unwrap();
+        assert_eq!(url, "https://market.handcash.io/items");
+        assert_eq!(origin, "https://market.handcash.io");
+        assert_eq!(host, "market.handcash.io");
+        let (lurl, lorig, lhost) = origin_and_host_for_url("http://localhost:5173/app").unwrap();
+        assert_eq!(lurl, "http://localhost:5173/app");
+        assert_eq!(lorig, "http://localhost:5173");
+        assert_eq!(lhost, "localhost:5173");
+        assert!(origin_and_host_for_url("javascript:alert(1)").is_none());
+        assert!(origin_and_host_for_url("").is_none());
+    }
+
+    #[test]
+    fn in_app_browser_preference_defaults_off_and_persists_in_durable_store() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-inapp-pref-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let services = crate::state::AppServices::open_in(dir.clone(), false).expect("open services");
+        assert!(!is_in_app_browser_enabled(&services));
+        set_in_app_browser_enabled(&services, true);
+        assert!(is_in_app_browser_enabled(&services));
+        set_in_app_browser_enabled(&services, false);
+        assert!(!is_in_app_browser_enabled(&services));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

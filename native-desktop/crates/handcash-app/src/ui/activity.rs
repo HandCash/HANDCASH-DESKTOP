@@ -1967,17 +1967,29 @@ pub fn PaymentDetailsPanel(
                         if let Some(ref url) = explorer_url {
                             {
                                 let url_open = url.clone();
+                                let svc_open = try_use_context::<std::sync::Arc<AppServices>>();
                                 rsx! {
                                     button {
                                         r#type: "button",
                                         class: "payment-details-woc",
-                                        onclick: move |_| match open_external_url(&url_open) {
-                                            Ok(()) => {}
-                                            Err(e) => toast.set(Some(ToastNotice {
-                                                title: "Open explorer".into(),
-                                                body: Some(e),
-                                                tone: "error",
-                                            })),
+                                        onclick: move |_| {
+                                            let res = if let Some(ref svc) = svc_open {
+                                                crate::ui::app_browser::open_url_with_preference(
+                                                    svc,
+                                                    &url_open,
+                                                    Some("WhatsOnChain"),
+                                                    nav_child,
+                                                )
+                                            } else {
+                                                open_external_url(&url_open)
+                                            };
+                                            if let Err(e) = res {
+                                                toast.set(Some(ToastNotice {
+                                                    title: "Open explorer".into(),
+                                                    body: Some(e),
+                                                    tone: "error",
+                                                }));
+                                            }
                                         },
                                         LaunchIcon { size: 14 }
                                         span { "Open in WhatsOnChain" }
@@ -2091,17 +2103,29 @@ pub fn PaymentDetailsPanel(
                             if let Some(ref c_url) = conflict_explorer_url {
                                 {
                                     let c_open = c_url.clone();
+                                    let svc_conflict = try_use_context::<std::sync::Arc<AppServices>>();
                                     rsx! {
                                         button::Root {
                                             variant: button::ButtonVariant::Ghost,
                                             class: "btn btn-ghost",
-                                            onclick: move |_| match open_external_url(&c_open) {
-                                                Ok(()) => {}
-                                                Err(e) => toast.set(Some(ToastNotice {
-                                                    title: "Open explorer".into(),
-                                                    body: Some(e),
-                                                    tone: "error",
-                                                })),
+                                            onclick: move |_| {
+                                                let res = if let Some(ref svc) = svc_conflict {
+                                                    crate::ui::app_browser::open_url_with_preference(
+                                                        svc,
+                                                        &c_open,
+                                                        Some("Explorer"),
+                                                        nav_child,
+                                                    )
+                                                } else {
+                                                    open_external_url(&c_open)
+                                                };
+                                                if let Err(e) = res {
+                                                    toast.set(Some(ToastNotice {
+                                                        title: "Open explorer".into(),
+                                                        body: Some(e),
+                                                        tone: "error",
+                                                    }));
+                                                }
                                             },
                                             LaunchIcon { size: 14 }
                                             button::Label { "Inspect conflicting tx" }

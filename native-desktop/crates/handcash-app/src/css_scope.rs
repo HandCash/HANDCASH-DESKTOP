@@ -464,7 +464,6 @@ fn rewrite_has_clauses(sel: &str) -> Option<String> {
             ".wallet-nav-stage:has(.chat-shell) > .wallet-nav-panel",
             ".wallet-nav-stage[data-chat] > .wallet-nav-panel",
         ),
-        (".nav-section-body:has(> .empty-state)", ".nav-section-body"),
         (".history-with-filters:has(.empty-state)", ".history-with-filters"),
         (
             ".wallet-hero > .wallet-hero-head.connected-panel-head:has(.fiat-currency-dropdown)",
@@ -531,7 +530,7 @@ fn rewrite_has_clauses(sel: &str) -> Option<String> {
         (".nav-child-body:has(.receive-panel)", ".nav-child-body"),
         (".nav-child-body:has(.send-panel)", ".nav-child-body"),
         (".nav-child-body:has(.scan-panel)", ".nav-child-body"),
-        (".nav-child-body:has(.chat-with-scroll)", ".nav-child-body"),
+        (".nav-child-body:has(.chat-with-scroll)", ".wallet-nav-stage[data-chat] .nav-child-body"),
         (".nav-child-stage:has(.chat-shell--nested)", ".nav-child-stage"),
         (
             ":has(> [data-aeon-part='description']:not(:empty))",

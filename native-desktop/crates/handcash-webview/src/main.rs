@@ -18,7 +18,7 @@ use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::WindowBuilder;
-use wry::WebViewBuilder;
+use wry::{NewWindowResponse, PageLoadEvent, WebViewBuilder};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -39,6 +39,7 @@ enum HelperEvent {
     Loading { url: String },
     Loaded { url: String },
     Navigated { url: String },
+    TitleChanged { title: String },
     Closed,
     Error { message: String },
 }
@@ -48,6 +49,10 @@ enum UserEvent {
     Command(HostCommand),
     EvalScript(String),
     NavigationChanged(String),
+    PageLoadStarted(String),
+    PageLoadFinished(String),
+    TitleChanged(String),
+    OpenUrl(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -735,6 +740,9 @@ fn main() {
     let nav_bindings_ref = Arc::clone(&active_brc185_bindings);
     let nav_bridge_url = bridge_url.clone();
     let nav_proxy = proxy.clone();
+    let load_proxy = proxy.clone();
+    let title_proxy = proxy.clone();
+    let popup_proxy = proxy.clone();
     let ipc_url_ref = Arc::clone(&current_url);
     let ipc_bindings_ref = Arc::clone(&active_brc185_bindings);
     let ipc_proxy = proxy.clone();
@@ -748,6 +756,28 @@ fn main() {
     let webview = WebViewBuilder::new()
         .with_url(&initial_url)
         .with_initialization_script_for_main_only(&init_script, true)
+        .with_on_page_load_handler(move |event, url| {
+            match event {
+                PageLoadEvent::Started => {
+                    let _ = load_proxy.send_event(UserEvent::PageLoadStarted(url));
+                }
+                PageLoadEvent::Finished => {
+                    let _ = load_proxy.send_event(UserEvent::PageLoadFinished(url));
+                }
+            }
+        })
+        .with_document_title_changed_handler(move |doc_title| {
+            let trimmed = doc_title.trim().to_string();
+            if !trimmed.is_empty() {
+                let _ = title_proxy.send_event(UserEvent::TitleChanged(trimmed));
+            }
+        })
+        .with_new_window_req_handler(move |url, _features| {
+            if is_allowed_web_url(&url) {
+                let _ = popup_proxy.send_event(UserEvent::OpenUrl(url));
+            }
+            NewWindowResponse::Deny
+        })
         .with_navigation_handler(move |url| {
             if !is_allowed_web_url(&url) {
                 return false;
@@ -951,8 +981,9 @@ fn main() {
     emit_event(&HelperEvent::Ready {
         url: initial_url.clone(),
     });
-    emit_event(&HelperEvent::Loaded { url: initial_url });
+    emit_event(&HelperEvent::Loading { url: initial_url });
 
+    let loop_url_ref = Arc::clone(&current_url);
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
@@ -966,12 +997,44 @@ fn main() {
             Event::UserEvent(UserEvent::NavigationChanged(url)) => {
                 emit_event(&HelperEvent::Navigated { url });
             }
+            Event::UserEvent(UserEvent::PageLoadStarted(url)) => {
+                if is_allowed_web_url(&url) {
+                    if let Ok(mut guard) = loop_url_ref.lock() {
+                        *guard = url.clone();
+                    }
+                    emit_event(&HelperEvent::Loading { url });
+                }
+            }
+            Event::UserEvent(UserEvent::PageLoadFinished(url)) => {
+                if is_allowed_web_url(&url) {
+                    if let Ok(mut guard) = loop_url_ref.lock() {
+                        *guard = url.clone();
+                    }
+                    emit_event(&HelperEvent::Loaded { url });
+                }
+            }
+            Event::UserEvent(UserEvent::TitleChanged(doc_title)) => {
+                window.set_title(&format!("{doc_title} — HandCash"));
+                emit_event(&HelperEvent::TitleChanged { title: doc_title });
+            }
+            Event::UserEvent(UserEvent::OpenUrl(url)) => {
+                if is_allowed_web_url(&url) {
+                    if let Ok(mut guard) = loop_url_ref.lock() {
+                        *guard = url.clone();
+                    }
+                    emit_event(&HelperEvent::Loading { url: url.clone() });
+                    let _ = webview.load_url(&url);
+                }
+            }
             Event::UserEvent(UserEvent::EvalScript(script)) => {
                 let _ = webview.evaluate_script(&script);
             }
             Event::UserEvent(UserEvent::Command(cmd)) => match cmd {
                 HostCommand::Navigate { url } => {
                     if is_allowed_web_url(&url) {
+                        if let Ok(mut guard) = loop_url_ref.lock() {
+                            *guard = url.clone();
+                        }
                         emit_event(&HelperEvent::Loading { url: url.clone() });
                         let _ = webview.load_url(&url);
                     }

@@ -1228,13 +1228,26 @@ pub fn BntAssetDetailsPanel(
                             r#type: "button",
                             class: "btn btn-ghost btn-icon",
                             "data-aeon-part": "open-in-market",
-                            onclick: move |_| {
-                                if let Err(e) = crate::state::open_external_url(HANDCASH_MARKET_INVENTORY_URL) {
-                                    toast.set(Some(ToastNotice {
-                                        title: "Could not open Market".into(),
-                                        body: Some(e),
-                                        tone: "error",
-                                    }));
+                            onclick: {
+                                let svc_market = try_use_context::<Arc<crate::state::AppServices>>();
+                                move |_| {
+                                    let res = if let Some(ref svc) = svc_market {
+                                        crate::ui::app_browser::open_url_with_preference(
+                                            svc,
+                                            HANDCASH_MARKET_INVENTORY_URL,
+                                            Some("HandCash Market"),
+                                            None,
+                                        )
+                                    } else {
+                                        crate::state::open_external_url(HANDCASH_MARKET_INVENTORY_URL)
+                                    };
+                                    if let Err(e) = res {
+                                        toast.set(Some(ToastNotice {
+                                            title: "Could not open Market".into(),
+                                            body: Some(e),
+                                            tone: "error",
+                                        }));
+                                    }
                                 }
                             },
                             LaunchIcon { size: 14 }

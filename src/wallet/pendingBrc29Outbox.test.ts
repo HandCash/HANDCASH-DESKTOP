@@ -79,6 +79,23 @@ vi.mock('./friends', () => ({
   listFriends: () => [{ identityKey: '02' + 'bb'.repeat(32), messagebox: 'https://box.example' }],
 }))
 
+const vaultAccountsState = {
+  accounts: [] as Array<{ index: number; identityKey: string; heldHere: boolean }>,
+}
+vi.mock('./vaultAccounts', () => ({
+  readVaultAccounts: () => ({ accounts: vaultAccountsState.accounts }),
+  isHeldHere: (entry: { heldHere?: boolean }) => entry.heldHere !== false,
+}))
+vi.mock('./vaultMaster', () => ({
+  vaultIdentityKey: () => '02' + 'ff'.repeat(32),
+}))
+const ingestPaymentsFromTipHints = vi.fn(async (hints: Array<{ txid: string }>) => ({
+  importedTxids: hints.map((h) => h.txid),
+}))
+vi.mock('./sendBrc29Payment', () => ({
+  ingestPaymentsFromTipHints: (hints: Array<{ txid: string }>) => ingestPaymentsFromTipHints(hints),
+}))
+
 const KEY = 'handcash.brc29.pendingOutbox.v1'
 const ROOT = 'ab'.repeat(32)
 
@@ -113,6 +130,11 @@ beforeEach(async () => {
   notifyPeerBrc29Payment.mockImplementation(async () => ({
     delivered: 'cloud',
     beefInBox: true,
+  }))
+  vaultAccountsState.accounts = []
+  ingestPaymentsFromTipHints.mockClear()
+  ingestPaymentsFromTipHints.mockImplementation(async (hints: Array<{ txid: string }>) => ({
+    importedTxids: hints.map((h) => h.txid),
   }))
 })
 
@@ -524,5 +546,85 @@ describe('enqueuePendingBrc29Remit', () => {
     enqueuePendingBrc29Remit({ ...row(1), txid: 'nope' })
 
     expect(store.get(KEY)).toBeUndefined()
+  })
+})
+
+describe('ingestLocalSameVaultBrc29Notices', () => {
+  const ACTIVE_IK = '02' + 'bb'.repeat(32)
+  const HELD_SIBLING_IK = '03' + 'aa'.repeat(32)
+  const REMOTE_SIBLING_IK = '03' + 'cc'.repeat(32)
+
+  it('ingests pending notices from locally-held siblings, skips remote siblings, and settles sibling state', async () => {
+    const { enqueuePendingBrc29Remit, ingestLocalSameVaultBrc29Notices } = await import('./pendingBrc29Outbox')
+    const { journalOwedNotice, owedJournalNotices } = await import('./noticeJournal')
+    const { accountLocalKeyFor } = await import('./accountLocalKeys')
+
+    vaultAccountsState.accounts = [
+      { index: 0, identityKey: HELD_SIBLING_IK, heldHere: true },
+      { index: 1, identityKey: ACTIVE_IK, heldHere: true },
+      { index: 2, identityKey: REMOTE_SIBLING_IK, heldHere: false },
+    ]
+
+    const heldSiblingScope = { chain: 'main' as const, accountIndex: 0, identityKey: HELD_SIBLING_IK }
+    const remoteSiblingScope = { chain: 'main' as const, accountIndex: 2, identityKey: REMOTE_SIBLING_IK }
+
+    enqueuePendingBrc29Remit(
+      { ...row(1), payeeIdentityKey: ACTIVE_IK, senderIdentityKey: HELD_SIBLING_IK },
+      heldSiblingScope,
+    )
+    journalOwedNotice(heldSiblingScope, {
+      txid: row(1).txid,
+      vout: 0,
+      satoshis: row(1).satoshis,
+      payee: ACTIVE_IK,
+      derivationPrefix: 'pre',
+      derivationSuffix: 'suf',
+      atomicBeef: [9, 8, 7],
+    })
+    // Remote-held sibling notice must NEVER be inspected or settled.
+    enqueuePendingBrc29Remit(
+      { ...row(2), payeeIdentityKey: ACTIVE_IK, senderIdentityKey: REMOTE_SIBLING_IK },
+      remoteSiblingScope,
+    )
+
+    const runtime = {
+      instance: {
+        chain: 'main',
+        accountIndex: 1,
+        identityKey: ACTIVE_IK,
+        rootKeyHex: ROOT,
+        vaultMaster: { mnemonic: 'stub' },
+      },
+      signal: new AbortController().signal,
+    }
+
+    expect(await ingestLocalSameVaultBrc29Notices(runtime as never)).toBe(1)
+    expect(ingestPaymentsFromTipHints).toHaveBeenCalledWith([
+      expect.objectContaining({
+        txid: row(1).txid,
+        senderIdentityKey: HELD_SIBLING_IK,
+        tx: [9, 8, 7],
+      }),
+    ])
+    expect(owedJournalNotices(heldSiblingScope)).toEqual([])
+    const heldKey = accountLocalKeyFor(KEY, heldSiblingScope)
+    expect(JSON.parse(store.get(heldKey) ?? '[]')).toEqual([])
+    const remoteKey = accountLocalKeyFor(KEY, remoteSiblingScope)
+    expect(JSON.parse(store.get(remoteKey) ?? '[]')).toHaveLength(1)
+  })
+
+  it('returns 0 without inspecting siblings when active account is held elsewhere', async () => {
+    const { collectLocalSameVaultBrc29Hints } = await import('./pendingBrc29Outbox')
+    vaultAccountsState.accounts = [
+      { index: 0, identityKey: HELD_SIBLING_IK, heldHere: true },
+      { index: 1, identityKey: ACTIVE_IK, heldHere: false },
+    ]
+    const hints = await collectLocalSameVaultBrc29Hints({
+      chain: 'main',
+      accountIndex: 1,
+      identityKey: ACTIVE_IK,
+      vaultMaster: { mnemonic: 'stub' } as never,
+    })
+    expect(hints).toEqual([])
   })
 })

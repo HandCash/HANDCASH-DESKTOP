@@ -209,7 +209,7 @@ fn find_button_by_text(session: &AeonNativeSession, label: &str) -> Option<NodeI
 }
 
 fn click_node(session: &mut AeonNativeSession, id: NodeId, viewport_h: f32) -> Result<(), String> {
-    for _ in 0..16 {
+    for _ in 0..32 {
         let rect = node_rect(session, id).ok_or_else(|| format!("missing layout for {id:?}"))?;
         let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
         if rect.y >= 0.0
@@ -233,7 +233,8 @@ fn click_node(session: &mut AeonNativeSession, id: NodeId, viewport_h: f32) -> R
             .ok_or_else(|| format!("offscreen control {id:?} has no scroller (rect={rect:?})"))?;
         let bounds = node_rect(session, scroller).ok_or("scroller has no layout")?;
         let scroll_y = (bounds.y.max(0.0) + bounds.bottom().min(viewport_h)) / 2.0;
-        let dy = if y < scroll_y { 120.0 } else { -120.0 };
+        let delta = (scroll_y - y).clamp(-180.0, 180.0);
+        let dy = if delta.abs() < 4.0 { if y < scroll_y { 24.0 } else { -24.0 } } else { delta };
         session.dispatch_wheel(bounds.x + bounds.w / 2.0, scroll_y, 0.0, dy);
     }
     let rect = node_rect(session, id).ok_or_else(|| format!("missing layout for {id:?}"))?;
@@ -504,7 +505,8 @@ fn eval_shot(
         if rect.w <= 0.0 || rect.h <= 0.0 {
             continue;
         }
-        // Allow items inside horizontal scrollers (`.id-deck`, ticker, etc.) to extend past viewport right edge.
+        // Allow items inside horizontal scrollers (`.id-deck`, ticker, etc.) and ellipsized single-line
+        // text inside a bounded parent (`overflow: hidden; text-overflow: ellipsis`) to exceed viewport.
         let in_h_scroller = deck_id.is_some_and(|did| {
             node.id != did && session.tree.ancestors(node.id).contains(&did)
         }) || session.tree.ancestors(node.id).into_iter().any(|anc| {
@@ -513,7 +515,22 @@ fn eval_shot(
                 .get(anc)
                 .is_some_and(|n| n.scroll.max_scroll_x() > 0.0)
         });
-        if !in_h_scroller && rect.right() > width as f32 + 2.0 {
+        let in_clipped_ellipsis = node.tag().is_none()
+            && session.tree.ancestors(node.id).into_iter().any(|anc| {
+                let Some(an) = session.tree.get(anc) else { return false; };
+                let clipped_cls = an.attr("class").unwrap_or("").split_whitespace().any(|tok| {
+                    matches!(
+                        tok,
+                        "public-identity-name"
+                            | "wallet-account-handle"
+                            | "wallet-detail-value"
+                            | "nav-breadcrumb-current"
+                    )
+                });
+                clipped_cls
+                    && node_rect(&session, anc).is_some_and(|ar| ar.right() <= width as f32 + 2.0)
+            });
+        if !in_h_scroller && !in_clipped_ellipsis && rect.right() > width as f32 + 2.0 {
             let cls = node.attr("class").unwrap_or("");
             let tag = node.tag().unwrap_or("text");
             overflows.push(format!(
@@ -1616,17 +1633,35 @@ fn eval_screen_shot(
     let mut component_issues: Vec<String> = Vec::new();
 
     // Detect if a floating dropdown overlay is intentionally open
-    let dropdown_ids: Vec<NodeId> = ["wallet-account-dropdown", "fiat-currency-dropdown"]
-        .iter()
-        .flat_map(|id_attr| {
-            session.tree.nodes.iter().flatten().filter(move |n| n.attr("id") == Some(*id_attr)).map(|n| n.id)
-        })
-        .collect();
+    let dropdown_ids: Vec<NodeId> = session.tree.nodes.iter().flatten().filter(|n| {
+        let id_match = matches!(
+            n.attr("id"),
+            Some("wallet-account-dropdown" | "fiat-currency-dropdown" | "settings-fiat-dropdown" | "identity-more-dropdown")
+        );
+        let cls_match = n.attr("class").unwrap_or("").split_whitespace().any(|c| c == "wallet-account-dropdown");
+        id_match || cls_match
+    }).map(|n| n.id).collect();
 
     // 1. Horizontal viewport overflow + collapsed controls + broken images
     for node in session.tree.nodes.iter().flatten() {
         if is_ignorable_node(&session, node.id) { continue; }
         let Some(rect) = node_rect(&session, node.id) else { continue; };
+        if node.tag().is_none() && rect.is_valid() && rect.w < 1.0 {
+            if let Some(txt) = node.text().map(str::trim).filter(|t| !t.is_empty()) {
+                let parent_visible = node.parent.and_then(|pid| node_rect(&session, pid)).is_some_and(|pr| pr.w >= 20.0 && pr.h >= 8.0)
+                    && !session.tree.ancestors(node.id).into_iter().any(|anc| {
+                        let Some(an) = session.tree.get(anc) else { return false; };
+                        an.attr("aria-hidden") == Some("true")
+                            || an.attr("hidden").is_some()
+                            || an.attr("class").is_some_and(|c| c.split_whitespace().any(|tok| matches!(tok, "sr-only" | "visually-hidden")))
+                            || node_rect(&session, anc).is_some_and(|ar| ar.w < 1.0 || ar.h < 1.0)
+                    });
+                if parent_visible && collapsed.len() < 15 {
+                    let preview: String = txt.chars().take(32).collect();
+                    collapsed.push(format!("zero-width text {preview:?} ({:.1}x{:.1})", rect.w, rect.h));
+                }
+            }
+        }
         if !rect.is_valid() || rect.w <= 0.0 || rect.h <= 0.0 { continue; }
 
         let in_h_scroller = session.tree.ancestors(node.id).into_iter().any(|anc| {
@@ -1663,7 +1698,21 @@ fn eval_screen_shot(
             }
         }
         if node.tag() == Some("img") {
-            if !painted_images.iter().any(|(nid, _, _)| *nid == node.id) {
+            let clipped_offscreen = rect.bottom() <= 0.0
+                || rect.y >= height as f32
+                || session.tree.ancestors(node.id).into_iter().any(|anc| {
+                    let Some(an) = session.tree.get(anc) else { return false; };
+                    if an.scroll.max_scroll_y() <= 0.5 && an.scroll.max_scroll_x() <= 0.5 {
+                        return false;
+                    }
+                    node_rect(&session, anc).is_some_and(|ar| {
+                        rect.bottom() <= ar.y + 1.0
+                            || rect.y >= ar.bottom() - 1.0
+                            || rect.right() <= ar.x + 1.0
+                            || rect.x >= ar.right() - 1.0
+                    })
+                });
+            if !clipped_offscreen && !painted_images.iter().any(|(nid, _, _)| *nid == node.id) {
                 collapsed.push(format!("{} unpainted img ({:.1}x{:.1})", node_label(&session, node.id), rect.w, rect.h));
             }
         }
@@ -2014,12 +2063,25 @@ fn eval_screen_shot(
                 if (ir.w - ir.h).abs() > 2.0 {
                     component_issues.push(format!("QR <img> non-square: {:.1}x{:.1}", ir.w, ir.h));
                 }
-                if !painted_images.iter().any(|(nid, _, _)| *nid == img_id) {
-                    component_issues.push("QR <img> not in painted_images".into());
-                }
-                if let Some(luma) = frame_mean_luma_in_rect(&frame, ir) {
-                    if luma < 70.0 {
-                        component_issues.push(format!("QR <img> rendered too dark (mean luma {luma:.1} < 70)"));
+                let qr_clipped_offscreen = ir.bottom() <= 0.0
+                    || ir.y >= height as f32
+                    || session.tree.ancestors(img_id).into_iter().any(|anc| {
+                        let Some(an) = session.tree.get(anc) else { return false; };
+                        if an.scroll.max_scroll_y() <= 0.5 {
+                            return false;
+                        }
+                        node_rect(&session, anc).is_some_and(|ar| {
+                            ir.bottom() <= ar.y + 1.0 || ir.y >= ar.bottom() - 1.0
+                        })
+                    });
+                if !qr_clipped_offscreen {
+                    if !painted_images.iter().any(|(nid, _, _)| *nid == img_id) {
+                        component_issues.push("QR <img> not in painted_images".into());
+                    }
+                    if let Some(luma) = frame_mean_luma_in_rect(&frame, ir) {
+                        if luma < 70.0 {
+                            component_issues.push(format!("QR <img> rendered too dark (mean luma {luma:.1} < 70)"));
+                        }
                     }
                 }
             }
@@ -2064,6 +2126,54 @@ fn eval_screen_shot(
                     "text {} ({:.1}x{:.1}) overflows button {} ({:.1}x{:.1})",
                     node_label(&session, child.id), tr.w, tr.h,
                     node_label(&session, node.id), br.w, br.h
+                ));
+            }
+        }
+    }
+
+    // (i) Vertical scrollability: any overflowing content inside .wallet-nav-stage or .auth-shell must be reachable via an ancestor scroller
+    {
+        let stage_id = find_visible_by_class(&session, "wallet-nav-stage");
+        let auth_id = find_visible_by_class(&session, "auth-shell");
+        let stage_bottom = stage_id.and_then(|id| node_rect(&session, id)).map(|r| r.bottom());
+        let auth_bottom = auth_id.and_then(|id| node_rect(&session, id)).map(|r| r.bottom());
+        let mut unscrollable_count = 0usize;
+        for node in session.tree.nodes.iter().flatten() {
+            if is_ignorable_node(&session, node.id) { continue; }
+            let is_content = matches!(node.tag(), Some("button" | "input" | "textarea"))
+                || node.text().map(str::trim).is_some_and(|t| !t.is_empty());
+            if !is_content { continue; }
+            if dropdown_ids.iter().any(|&did| node.id == did || session.tree.ancestors(node.id).contains(&did)) {
+                continue;
+            }
+            let Some(r) = node_rect(&session, node.id) else { continue; };
+            if r.w < 2.0 || r.h < 2.0 { continue; }
+            let ancs = session.tree.ancestors(node.id);
+            let container_bottom = if let (Some(sid), Some(sb)) = (stage_id, stage_bottom) {
+                if ancs.contains(&sid) { Some(sb.min(height as f32)) } else { None }
+            } else {
+                None
+            }.or_else(|| {
+                if let (Some(aid), Some(ab)) = (auth_id, auth_bottom) {
+                    if ancs.contains(&aid) { Some(ab.min(height as f32)) } else { None }
+                } else {
+                    None
+                }
+            });
+            let Some(cbot) = container_bottom else { continue; };
+            if r.bottom() <= cbot + 6.0 { continue; }
+            let max_reachable = ancs.iter().filter_map(|&anc| {
+                let an = session.tree.get(anc)?;
+                let ms = an.scroll.max_scroll_y();
+                if ms <= 0.5 { return None; }
+                let ar = node_rect(&session, anc)?;
+                Some(ar.bottom().min(cbot) + ms)
+            }).fold(0.0f32, f32::max);
+            if max_reachable + 6.0 < r.bottom() && unscrollable_count < 6 && component_issues.len() < 20 {
+                unscrollable_count += 1;
+                component_issues.push(format!(
+                    "unscrollable overflow: {} bottom={:.1} > container_bottom={:.1} (max_reachable={:.1})",
+                    node_label(&session, node.id), r.bottom(), cbot, max_reachable
                 ));
             }
         }

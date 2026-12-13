@@ -296,6 +296,131 @@ pub fn host_of(url: &str) -> String {
         .to_string()
 }
 
+pub const DEV_KEY_FUND_PRESETS: [u64; 3] = [1_000, 10_000, 100_000];
+
+pub fn dev_wallet_holdings(status: &DevWalletStatus) -> Option<&DevWalletSummary> {
+    match status {
+        DevWalletStatus::Loading => None,
+        DevWalletStatus::Ready { summary } => Some(summary),
+        DevWalletStatus::Settling { summary, .. } | DevWalletStatus::Unreachable { summary, .. } => {
+            summary.as_ref()
+        }
+    }
+}
+
+pub fn dev_key_short_pubkey(public_key: &str) -> String {
+    if public_key.len() <= 16 {
+        return public_key.to_string();
+    }
+    format!("{}…{}", &public_key[..8], &public_key[public_key.len() - 6..])
+}
+
+pub fn dev_key_sign_label(key: &DevKeyView) -> Option<String> {
+    let sign = key.sign.as_ref()?;
+    if key.public_key.is_none() {
+        return Some("Another identity".to_string());
+    }
+    if sign.active {
+        if let Some(ref name) = sign.name {
+            return Some(format!("Signs as {name}"));
+        }
+    }
+    Some("Signing retired".to_string())
+}
+
+fn sign_risk_copy(name: &str) -> String {
+    format!(
+        "Whoever holds this key can rotate {name}’s identity key and take the identity from you. Rotate the identity key on Identity to retire it."
+    )
+}
+
+pub fn dev_key_sign_note(key: &DevKeyView) -> String {
+    if key.public_key.is_none() {
+        return "Present the identity it signs as to use it.".to_string();
+    }
+    if let Some(ref sign) = key.sign {
+        if sign.active {
+            return sign_risk_copy(sign.name.as_deref().unwrap_or("this"));
+        }
+    }
+    "An identity key rotation retired it. It no longer signs.".to_string()
+}
+
+pub fn dev_key_copy_body(key: &DevKeyView) -> String {
+    if let Some(ref sign) = key.sign {
+        if sign.active {
+            if let Some(ref name) = sign.name {
+                return sign_risk_copy(name);
+            }
+        }
+    }
+    if key.certificate.as_ref().is_some_and(|c| c.active) {
+        return "Copies the isolated server wallet key and its revocable BRC-52 certificate. Revoke the certificate any time from this card.".to_string();
+    }
+    "It can spend what you fund it with, and nothing else.".to_string()
+}
+
+pub fn dev_key_removable(key: &DevKeyView) -> bool {
+    if key.legacy_stub.is_some() {
+        return true;
+    }
+    if key.sign.as_ref().is_some_and(|s| s.active) {
+        return false;
+    }
+    let Some(ref wallet) = key.wallet else {
+        return true;
+    };
+    matches!(
+        wallet.status,
+        DevWalletStatus::Ready {
+            summary: DevWalletSummary {
+                money: 0,
+                items: 0,
+                tokens: 0,
+                ..
+            }
+        }
+    )
+}
+
+pub fn dev_key_recoverable(key: &DevKeyView) -> bool {
+    let Some(ref wallet) = key.wallet else {
+        return false;
+    };
+    if matches!(wallet.status, DevWalletStatus::Settling { recovering, .. } if recovering > 0) {
+        return true;
+    }
+    dev_wallet_holdings(&wallet.status).is_some_and(|s| s.money > 0)
+}
+
+pub fn dev_key_wallet_note(status: &DevWalletStatus, host: &str) -> String {
+    match status {
+        DevWalletStatus::Loading => format!("Reading {host}…"),
+        DevWalletStatus::Ready { .. } => {
+            format!("Stored on {host}. Only your server spends it.")
+        }
+        DevWalletStatus::Unreachable { error, .. } => {
+            format!("Can’t reach {host}: {error}")
+        }
+        DevWalletStatus::Settling {
+            funding,
+            recovering,
+            ..
+        } => {
+            let mut parts = Vec::new();
+            if *funding > 0 {
+                parts.push(format!("{funding} sats on its way to the server"));
+            }
+            if *recovering > 0 {
+                parts.push(format!(
+                    "{recovering} sats on its way back — Recover finishes it"
+                ));
+            }
+            parts.join(" · ")
+        }
+    }
+}
+
 // ── Ledger parsing, v1/v2 migration & legacy handcash.devKeys.v1 preservation ──
 
 fn parse_v1_funds(raw: &Value, identity_key: &str) -> Vec<PendingDevFund> {
@@ -2547,7 +2672,6 @@ mod tests {
 
     #[tokio::test]
     async fn toolbox_storage_client_rejects_forged_server_handshake_over_http() {
-        use std::io::Read as _;
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_ip().unwrap();
         let fake_server_sk = SecretKeyBytes::from_hex(&"77".repeat(32)).unwrap();
@@ -2587,7 +2711,6 @@ mod tests {
 
     #[tokio::test]
     async fn toolbox_storage_client_accepts_valid_brc103_and_rejects_forged_rpc_response() {
-        use std::io::Read as _;
         let run_case = |tamper_rpc_sig: bool| async move {
             let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
             let addr = server.server_addr().to_ip().unwrap();
@@ -2689,5 +2812,58 @@ mod tests {
         assert!(run_case(false).await.is_ok(), "valid BRC-103/104 server must succeed");
         let err = run_case(true).await.err().expect("tampered BRC-104 RPC response must fail");
         assert!(err.contains("signature"), "{err}");
+    }
+
+    #[test]
+    fn dev_key_view_helpers_match_ts_panel_rules() {
+        let empty_wallet = DevKeyView {
+            n: 1,
+            public_key: Some("02112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00".into()),
+            created_at: 1_700_000_000_000,
+            sign: None,
+            certificate: Some(DevKeyCertView {
+                serial_number: "abc".into(),
+                certifier: "02ff".into(),
+                active: true,
+            }),
+            wallet: Some(DevKeyWalletView {
+                status: DevWalletStatus::Ready {
+                    summary: DevWalletSummary::default(),
+                },
+                storage_host: "storage.example".into(),
+                refreshing: false,
+            }),
+            legacy_stub: None,
+        };
+        assert!(dev_key_removable(&empty_wallet));
+        assert!(!dev_key_recoverable(&empty_wallet));
+        assert!(dev_key_copy_body(&empty_wallet).contains("BRC-52"));
+        assert_eq!(
+            dev_key_short_pubkey(empty_wallet.public_key.as_deref().unwrap()),
+            "02112233…eeff00"
+        );
+
+        let mut funded_wallet = empty_wallet.clone();
+        funded_wallet.wallet.as_mut().unwrap().status = DevWalletStatus::Ready {
+            summary: DevWalletSummary {
+                money: 5_000,
+                money_outputs: 1,
+                items: 0,
+                tokens: 0,
+            },
+        };
+        assert!(!dev_key_removable(&funded_wallet));
+        assert!(dev_key_recoverable(&funded_wallet));
+
+        let mut settling_recover = empty_wallet.clone();
+        settling_recover.wallet.as_mut().unwrap().status = DevWalletStatus::Settling {
+            summary: None,
+            funding: 1_000,
+            recovering: 2_500,
+        };
+        assert!(!dev_key_removable(&settling_recover));
+        assert!(dev_key_recoverable(&settling_recover));
+        let note = dev_key_wallet_note(&settling_recover.wallet.as_ref().unwrap().status, "storage.example");
+        assert!(note.contains("1000 sats") && note.contains("2500 sats"), "{note}");
     }
 }

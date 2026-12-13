@@ -533,6 +533,7 @@ export function Dashboard({
         )
         const {
           flushPendingBrc29Outbox,
+          ingestLocalSameVaultBrc29Notices,
           dueBrc29NoticeCount,
         } = await import('../wallet/pendingBrc29Outbox')
         const {
@@ -542,6 +543,7 @@ export function Dashboard({
         const outboxBusy =
           dueBrc29NoticeCount() > 0 || dueItemNoticeCount() > 0
         await flushPendingBrc29Outbox({ rootKeyHex: active.rootKeyHex, runtime })
+        await ingestLocalSameVaultBrc29Notices(runtime)
         await flushPendingItemOutbox({ rootKeyHex: active.rootKeyHex, runtime })
         const hints = await pollInboundTipHints({
           rootKeyHex: active.rootKeyHex,

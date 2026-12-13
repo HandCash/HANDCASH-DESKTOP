@@ -17,6 +17,8 @@ pub enum AppearancePreference {
 pub struct SettingsPreferences {
     pub appearance: AppearancePreference,
     pub sound: bool,
+    #[serde(default)]
+    pub in_app_browser: bool,
 }
 
 impl Default for SettingsPreferences {
@@ -24,6 +26,7 @@ impl Default for SettingsPreferences {
         Self {
             appearance: AppearancePreference::System,
             sound: true,
+            in_app_browser: false,
         }
     }
 }
@@ -32,6 +35,7 @@ impl Default for SettingsPreferences {
 pub enum SettingsPreferencePath {
     Appearance(AppearancePreference),
     Sound(bool),
+    InAppBrowser(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +97,7 @@ impl HandCashChart for SettingsPreferencesMachine {
                 match path {
                     SettingsPreferencePath::Appearance(value) => next.appearance = value,
                     SettingsPreferencePath::Sound(value) => next.sound = value,
+                    SettingsPreferencePath::InAppBrowser(value) => next.in_app_browser = value,
                 }
                 (
                     Snapshot::new(SettingsPreferencesState::Ready, next),
@@ -137,11 +142,21 @@ mod tests {
                 SettingsPreferencePath::Sound(false)
             )]
         );
+        let e3 = actor.send(SettingsPreferencesEvent::Choose(
+            SettingsPreferencePath::InAppBrowser(true),
+        ));
+        assert_eq!(
+            e3,
+            vec![SettingsPreferencesEffect::PersistChoice(
+                SettingsPreferencePath::InAppBrowser(true)
+            )]
+        );
         assert_eq!(
             *actor.context(),
             SettingsPreferences {
                 appearance: AppearancePreference::Dark,
                 sound: false,
+                in_app_browser: true,
             }
         );
         assert_eq!(actor.state_attr(), "ready");
@@ -153,9 +168,11 @@ mod tests {
         let effects = actor.send(SettingsPreferencesEvent::Sync(SettingsPreferences {
             appearance: AppearancePreference::Light,
             sound: false,
+            in_app_browser: true,
         }));
         assert_eq!(actor.context().appearance, AppearancePreference::Light);
         assert!(!actor.context().sound);
+        assert!(actor.context().in_app_browser);
         assert!(effects.is_empty());
         assert!(actor.effects().is_empty());
     }

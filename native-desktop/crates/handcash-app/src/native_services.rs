@@ -269,8 +269,10 @@ fn url_authority_host(url: &str) -> Result<String, String> {
     })
 }
 
-/// Build the canonical `HandCash-request-v1` signing preimage, binding target `host` to
-/// prevent cross-host request replay (`HC-S41-01`).
+/// Build the canonical `HandCash-request-v1` signing preimage matching
+/// `src/wallet/identityRequestAuth.ts` and `BRC-CLOUD/src/identityRequestAuth.js`.
+/// Emits the canonical 8-header `BOUND_HEADERS` list when `spendable_sats` and
+/// `action_count` are empty, and `LEGACY_BOUND_HEADERS` (10 headers) otherwise.
 #[allow(clippy::too_many_arguments)]
 pub fn build_identity_request_preimage(
     scope: &str,
@@ -285,22 +287,35 @@ pub fn build_identity_request_preimage(
     action_count: &str,
     if_match: &str,
 ) -> Result<String, String> {
-    let host_authority = url_authority_host(url)?;
+    // Validate that the request URL carries a non-empty host authority.
+    let _ = url_authority_host(url)?;
     let body_hash = encode_hex(&sha256(body_bytes));
     let path_q = url_path_and_query(url);
-    let bound = json!([
-        ["host", host_authority],
-        ["content-type", content_type],
-        ["content-disposition", ""],
-        ["x-handcash-recipient", ""],
-        ["x-brc33-recipient", ""],
-        ["x-handcash-filename", ""],
-        ["x-brc33-filename", ""],
-        ["x-handcash-exported-at", exported_at],
-        ["x-handcash-spendable-sats", spendable_sats],
-        ["x-handcash-action-count", action_count],
-        ["if-match", if_match],
-    ]);
+    let bound = if spendable_sats.is_empty() && action_count.is_empty() {
+        json!([
+            ["content-type", content_type],
+            ["content-disposition", ""],
+            ["x-handcash-recipient", ""],
+            ["x-brc33-recipient", ""],
+            ["x-handcash-filename", ""],
+            ["x-brc33-filename", ""],
+            ["x-handcash-exported-at", exported_at],
+            ["if-match", if_match],
+        ])
+    } else {
+        json!([
+            ["content-type", content_type],
+            ["content-disposition", ""],
+            ["x-handcash-recipient", ""],
+            ["x-brc33-recipient", ""],
+            ["x-handcash-filename", ""],
+            ["x-brc33-filename", ""],
+            ["x-handcash-exported-at", exported_at],
+            ["x-handcash-spendable-sats", spendable_sats],
+            ["x-handcash-action-count", action_count],
+            ["if-match", if_match],
+        ])
+    };
     Ok(json!([
         "HandCash-request-v1",
         scope,
@@ -5157,62 +5172,159 @@ mod tests {
     }
 
     #[test]
-    fn rejects_cross_host_handcash_request_v1_replay() {
+    fn handcash_request_v1_preimage_matches_brc_cloud_and_ts_contract() {
         let sk = SecretKeyBytes::random();
         let ik = sk.public_key_hex().unwrap().to_ascii_lowercase();
         let ts = 1_700_000_000_000i64;
-        let url_a = format!("https://evil.example/v1/wallets/{ik}/wallet.brc39");
-        let url_b = format!("https://brc-cloud.handcash.io/v1/wallets/{ik}/wallet.brc39");
-        let body = b"payload";
+        let msg_url = "https://brc-cloud.bcryderman.workers.dev/v1/messagebox/sendMessage";
+        let body = br#"{"message":{"messageBox":"inbox"}}"#;
 
+        // Canonical 8-header BOUND_HEADERS form (matches src/wallet/identityRequestAuth.ts & BRC-CLOUD).
         let headers = signed_identity_request_headers(
+            &sk,
+            "messagebox",
+            "POST",
+            msg_url,
+            "application/json",
+            body,
+            ts,
+            "",
+            "",
+            "",
+        )
+        .unwrap();
+        let nonce = &headers[2].1;
+        let sig = &headers[3].1;
+        let expected_preimage = json!([
+            "HandCash-request-v1",
+            "messagebox",
+            "POST",
+            "/v1/messagebox/sendMessage",
+            ts,
+            nonce,
+            encode_hex(&sha256(body)),
+            [
+                ["content-type", "application/json"],
+                ["content-disposition", ""],
+                ["x-handcash-recipient", ""],
+                ["x-brc33-recipient", ""],
+                ["x-handcash-filename", ""],
+                ["x-brc33-filename", ""],
+                ["x-handcash-exported-at", ""],
+                ["if-match", ""],
+            ],
+        ])
+        .to_string();
+        let actual_preimage = build_identity_request_preimage(
+            "messagebox",
+            "POST",
+            msg_url,
+            "application/json",
+            body,
+            ts,
+            nonce,
+            "",
+            "",
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(actual_preimage, expected_preimage);
+        assert!(!actual_preimage.contains("[\"host\""));
+        assert!(verify_compact_sig(&ik, expected_preimage.as_bytes(), sig));
+        assert!(verify_identity_request_signature(
+            &ik,
+            "messagebox",
+            "POST",
+            msg_url,
+            "application/json",
+            body,
+            ts,
+            nonce,
+            "",
+            "",
+            "",
+            "",
+            sig,
+        ));
+        // Tampering scope, path, or body fails verification.
+        assert!(!verify_identity_request_signature(
+            &ik,
+            "history",
+            "POST",
+            msg_url,
+            "application/json",
+            body,
+            ts,
+            nonce,
+            "",
+            "",
+            "",
+            "",
+            sig,
+        ));
+        assert!(!verify_identity_request_signature(
+            &ik,
+            "messagebox",
+            "POST",
+            msg_url,
+            "application/json",
+            b"tampered",
+            ts,
+            nonce,
+            "",
+            "",
+            "",
+            "",
+            sig,
+        ));
+        // Legacy 10-header form (when spendable_sats/action_count are sent on PUT) matches BRC-CLOUD LEGACY_BOUND_HEADERS.
+        let hist_url = format!("https://brc-cloud.handcash.io/v1/wallets/{ik}/wallet.brc39");
+        let put_headers = signed_identity_request_headers(
             &sk,
             "history",
             "PUT",
-            &url_a,
+            &hist_url,
             BRC39_MEDIA,
-            body,
+            b"payload",
             ts,
             "1700000000000",
             "1000",
             "2",
         )
         .unwrap();
-        let nonce = &headers[2].1;
-        let sig = &headers[3].1;
-
-        // Signature verifies against the exact target host it was signed for...
+        let put_nonce = &put_headers[2].1;
+        let put_sig = &put_headers[3].1;
         assert!(verify_identity_request_signature(
             &ik,
             "history",
             "PUT",
-            &url_a,
+            &hist_url,
             BRC39_MEDIA,
-            body,
+            b"payload",
             ts,
-            nonce,
+            put_nonce,
             "1700000000000",
             "1000",
             "2",
             "",
-            sig,
+            put_sig,
         ));
-        // ...and MUST fail verification when replayed to a different host (`HC-S41-01`).
-        assert!(!verify_identity_request_signature(
-            &ik,
+        // Malformed URL without host still fails closed.
+        assert!(build_identity_request_preimage(
             "history",
-            "PUT",
-            &url_b,
-            BRC39_MEDIA,
-            body,
+            "GET",
+            "/relative/only",
+            "",
+            &[],
             ts,
             nonce,
-            "1700000000000",
-            "1000",
-            "2",
             "",
-            sig,
-        ));
+            "",
+            "",
+            "",
+        )
+        .is_err());
     }
 
     #[test]

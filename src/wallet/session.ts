@@ -325,7 +325,7 @@ async function flushDurablePropagation(runtime = getWalletRuntime()): Promise<vo
   const wallet = runtime.instance
   const [
     { flushPendingMinerOutbox },
-    { flushPendingBrc29Outbox },
+    { flushPendingBrc29Outbox, ingestLocalSameVaultBrc29Notices },
     { flushPendingItemOutbox },
     { flushTransactionTelemetry },
   ] = await Promise.all([
@@ -338,6 +338,7 @@ async function flushDurablePropagation(runtime = getWalletRuntime()): Promise<vo
   await flushPendingMinerOutbox({ runtime })
   await Promise.all([
     flushPendingBrc29Outbox({ rootKeyHex: wallet.rootKeyHex, runtime }),
+    ingestLocalSameVaultBrc29Notices(runtime),
     flushPendingItemOutbox({ rootKeyHex: wallet.rootKeyHex, runtime }),
     flushTransactionTelemetry({ runtime }),
   ])

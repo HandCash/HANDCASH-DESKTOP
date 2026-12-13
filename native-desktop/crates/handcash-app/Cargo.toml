@@ -47,6 +47,7 @@ aes-gcm.workspace = true
 base64.workspace = true
 bs58.workspace = true
 dioxus.workspace = true
+flate2.workspace = true
 handcash-bitcoin.workspace = true
 handcash-engine.workspace = true
 handcash-machines.workspace = true

@@ -9,8 +9,16 @@
 
 use crate::bnt_native::{list_bnt_assets, list_countersigned_assets};
 use crate::brc100_native::pending_permission_diagnostics;
+use crate::dev_keys::{
+    dev_key_recoverable, dev_key_removable, dev_key_short_pubkey, dev_key_sign_label,
+    dev_key_sign_note, dev_key_wallet_note, dev_wallet_holdings, list_dev_keys, DevKeyView,
+    DevWalletStatus, DEV_KEY_FUND_PRESETS,
+};
 use crate::legacy_import::list_sources_for_active;
-use crate::machines::{MarketCoin, NavChild, SettingSubpage};
+use crate::machines::{DisplayCurrency, MarketCoin, NavChild, SettingSubpage};
+use crate::native_ui::MachineHost;
+use handcash_machines::async_action::{AsyncActionMachine, AsyncActionState};
+use handcash_machines::dev_keys_panel::{DevKeysPanelMachine, DevKeysPanelState};
 use crate::native_ui::dashboard::DashboardViewModel;
 use crate::native_ui::{project_text_overflow, ActionRegistry, InputField, TreeAction};
 use crate::p2p_chat_calls::parse_chat_command;
@@ -168,6 +176,8 @@ pub struct SettingsSubState {
     pub wipe_confirm_input: String,
     pub wipe_recovery_acknowledged: bool,
     pub wipe_status: Option<String>,
+    pub heal_busy: bool,
+    pub heal_status: Option<String>,
 }
 
 impl SettingsSubState {
@@ -1612,6 +1622,15 @@ pub fn project_settings_section(
                 .text(if sfx_on { "Sound: On" } else { "Sound: Off" })
                 .finish();
             actions.on_click(sfx_btn, TreeAction::ToggleSfx);
+
+            let in_app_on = crate::embedded_webview::is_in_app_browser_enabled(vm.services);
+            let browser_btn = b
+                .button(row)
+                .class("btn btn-ghost")
+                .clickable()
+                .text(if in_app_on { "Browser: In-app" } else { "Browser: System" })
+                .finish();
+            actions.on_click(browser_btn, TreeAction::ToggleInAppBrowser);
         });
 
     let subpages: &[SettingSubpage] = &[
@@ -1823,6 +1842,13 @@ pub fn project_setting_subpage(
                 format_bsv(vm.snap.balance.displayed_sats),
                 if vm.snap.bridge_online { "online" } else { "offline" }
             ));
+            let refresh_btn = builder
+                .button(panel)
+                .class("btn btn-ghost")
+                .clickable()
+                .text("Refresh")
+                .finish();
+            actions.on_click(refresh_btn, TreeAction::RefreshDependencyHealth);
             for probe in &health.probes {
                 builder.p(panel).text(format!(
                     "{} — {} ({})",
@@ -1830,6 +1856,31 @@ pub fn project_setting_subpage(
                     probe.status.label(),
                     probe.detail
                 ));
+            }
+            builder
+                .h3(panel)
+                .inline_style("margin:12px 0 4px;font-size:14px;")
+                .text("Local recovery");
+            if let Some(ref msg) = vm.settings_sub.heal_status {
+                builder.p(panel).text(msg.clone());
+            } else {
+                builder
+                    .p(panel)
+                    .text("Reconciles UTXOs, scans receive addresses, and ingests pending BRC-29 payments.");
+            }
+            let heal_btn = builder
+                .button(panel)
+                .class("btn btn-primary")
+                .attr("data-aeon-part", "heal-action")
+                .clickable()
+                .text(if vm.settings_sub.heal_busy {
+                    "Healing…"
+                } else {
+                    "Heal"
+                })
+                .finish();
+            if !vm.settings_sub.heal_busy {
+                actions.on_click(heal_btn, TreeAction::HealWalletUtxos);
             }
         }
         SettingSubpage::Support => {
@@ -1980,4 +2031,523 @@ pub fn project_setting_subpage(
             actions.on_click(btn, TreeAction::CheckWipeReadiness);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Developer Keys (`NavChild::DevKeys`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DevKeysPendingAction {
+    CopyConfig(u32),
+    RevokeCert(u32),
+    Recover(u32),
+    Remove(u32),
+    RemoveLegacyStub(String),
+}
+
+pub struct DevKeysState {
+    pub panel_machine: MachineHost<DevKeysPanelMachine>,
+    pub action_machine: MachineHost<AsyncActionMachine>,
+    pub pending_action: Option<DevKeysPendingAction>,
+    pub fund_amount: String,
+}
+
+impl Default for DevKeysState {
+    fn default() -> Self {
+        Self {
+            panel_machine: MachineHost::default(),
+            action_machine: MachineHost::default(),
+            pending_action: None,
+            fund_amount: String::new(),
+        }
+    }
+}
+
+impl DevKeysState {
+    pub fn action_state_attr(&self) -> &'static str {
+        match self.action_machine.state() {
+            AsyncActionState::Idle => "idle",
+            AsyncActionState::Confirming => "confirming",
+            AsyncActionState::Busy => "busy",
+            AsyncActionState::Failure => "failure",
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(self.action_machine.state(), AsyncActionState::Busy)
+    }
+
+    pub fn running_action(&self, name: &str) -> bool {
+        self.is_busy() && self.action_machine.context().action.as_deref() == Some(name)
+    }
+
+    pub fn fund_key(&self) -> Option<u32> {
+        if *self.panel_machine.state() == DevKeysPanelState::Funding {
+            self.panel_machine.context().fund_key
+        } else {
+            None
+        }
+    }
+}
+
+fn format_dev_primary(sats: u64, vm: &DashboardViewModel<'_>) -> String {
+    match vm.currency {
+        DisplayCurrency::Bsv => format_bsv(sats),
+        DisplayCurrency::Usd => vm
+            .fx
+            .format_sats(sats, vm.fiat_code)
+            .unwrap_or_else(|| format!("{sats} sats")),
+    }
+}
+
+pub fn project_dev_keys_panel(
+    builder: &mut TreeBuilder<'_>,
+    panel: NodeId,
+    vm: &DashboardViewModel<'_>,
+    actions: &mut ActionRegistry,
+) {
+    let keys = list_dev_keys(vm.services);
+    let panel_state = vm.dev_keys.panel_machine.state().as_str();
+    let action_state = vm.dev_keys.action_state_attr();
+    let fund_key = vm.dev_keys.fund_key();
+    let busy = vm.dev_keys.is_busy();
+    let now = crate::state::now_ms();
+
+    builder
+        .div(panel)
+        .class("nav-section-body settings-scroll")
+        .scope("dev-keys")
+        .state(panel_state)
+        .inline_style("display:flex;flex-direction:column;gap:12px;width:100%;min-width:0;box-sizing:border-box;")
+        .children(|b, root| {
+            b.h2(root)
+                .inline_style("margin:0;font-size:16px;")
+                .text("Developer keys");
+            b.p(root)
+                .class("settings-hint")
+                .inline_style("margin:0;font-size:12px;opacity:0.78;")
+                .text("Keys you give your own server. Each one is a wallet your server spends, funded from here. None of them can reveal your wallet keys or sign as your identity.");
+
+            if keys.is_empty() {
+                b.div(root)
+                    .class("empty-state")
+                    .inline_style("display:flex;flex-direction:column;gap:8px;padding:16px;")
+                    .children(|b, empty| {
+                        b.h3(empty).inline_style("margin:0;font-size:14px;").text("No developer keys");
+                        b.p(empty)
+                            .inline_style("margin:0;font-size:13px;opacity:0.75;")
+                            .text("Create one to give a server its own wallet.");
+                        let create_btn = b
+                            .button(empty)
+                            .class("btn btn-primary")
+                            .clickable()
+                            .text(if vm.dev_keys.running_action("create") {
+                                "Creating…"
+                            } else {
+                                "New key"
+                            })
+                            .finish();
+                        if !busy {
+                            actions.on_click(create_btn, TreeAction::DevKeyCreate);
+                        }
+                    });
+            } else {
+                let wallet_statuses: Vec<&DevWalletStatus> = keys
+                    .iter()
+                    .filter_map(|k| k.wallet.as_ref().map(|w| &w.status))
+                    .collect();
+                let held_list: Vec<Option<&crate::dev_keys::DevWalletSummary>> = wallet_statuses
+                    .iter()
+                    .map(|s| dev_wallet_holdings(s))
+                    .collect();
+                let reading = wallet_statuses
+                    .iter()
+                    .enumerate()
+                    .any(|(i, s)| held_list[i].is_none() && !matches!(s, DevWalletStatus::Unreachable { .. }));
+                let unreachable = held_list.iter().filter(|h| h.is_none()).count();
+                let total_money: u64 = held_list
+                    .iter()
+                    .filter_map(|h| h.map(|s| s.money))
+                    .sum();
+
+                b.div(root)
+                    .attr("data-aeon-part", "head")
+                    .inline_style("display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;")
+                    .children(|b, head| {
+                        let held_text = if reading {
+                            "Reading…".to_string()
+                        } else if unreachable == wallet_statuses.len() && !wallet_statuses.is_empty() {
+                            "—".to_string()
+                        } else {
+                            format_dev_primary(total_money, vm)
+                        };
+                        let unreach_suffix = if !reading && unreachable > 0 {
+                            format!(" · {unreachable} unreachable")
+                        } else {
+                            String::new()
+                        };
+                        b.span(head)
+                            .attr("data-aeon-part", "overview")
+                            .inline_style("font-size:12px;opacity:0.85;")
+                            .text(format!(
+                                "{} {} · {} {} · Held by servers: {}{}",
+                                keys.len(),
+                                if keys.len() == 1 { "Key" } else { "Keys" },
+                                wallet_statuses.len(),
+                                if wallet_statuses.len() == 1 { "Server wallet" } else { "Server wallets" },
+                                held_text,
+                                unreach_suffix
+                            ));
+                        let create_btn = b
+                            .button(head)
+                            .class("btn btn-primary")
+                            .clickable()
+                            .text(if vm.dev_keys.running_action("create") {
+                                "Creating…"
+                            } else {
+                                "New key"
+                            })
+                            .finish();
+                        if !busy && fund_key.is_none() {
+                            actions.on_click(create_btn, TreeAction::DevKeyCreate);
+                        }
+                    });
+
+                b.ul(root)
+                    .attr("data-aeon-part", "keys")
+                    .state(action_state)
+                    .inline_style("display:flex;flex-direction:column;gap:10px;padding:0;margin:0;list-style:none;")
+                    .children(|b, ul| {
+                        for key in &keys {
+                            project_dev_key_card(b, ul, key, vm, fund_key, busy, now, actions);
+                        }
+                    });
+            }
+
+            if let Some(ref confirm) = vm.dev_keys.action_machine.context().confirm {
+                b.div(root)
+                    .class("panel")
+                    .attr("data-aeon-part", "confirm")
+                    .inline_style("padding:12px;display:flex;flex-direction:column;gap:8px;")
+                    .children(|b, card| {
+                        b.h3(card).inline_style("margin:0;font-size:14px;").text(confirm.title.clone());
+                        b.p(card)
+                            .inline_style("margin:0;font-size:12px;opacity:0.85;")
+                            .text(confirm.body.clone());
+                        b.div(card)
+                            .class("actions")
+                            .inline_style("display:flex;gap:8px;")
+                            .children(|b, row| {
+                                let cancel_btn = b
+                                    .button(row)
+                                    .class("btn btn-ghost")
+                                    .clickable()
+                                    .text(confirm.cancel_label.clone().unwrap_or_else(|| "Cancel".into()))
+                                    .finish();
+                                actions.on_click(cancel_btn, TreeAction::DevKeyCancelConfirm);
+                                let ok_btn = b
+                                    .button(row)
+                                    .class("btn btn-primary")
+                                    .clickable()
+                                    .text(confirm.confirm_label.clone())
+                                    .finish();
+                                actions.on_click(ok_btn, TreeAction::DevKeyConfirmAction);
+                            });
+                    });
+            }
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_dev_key_card(
+    b: &mut TreeBuilder<'_>,
+    ul: NodeId,
+    key: &DevKeyView,
+    vm: &DashboardViewModel<'_>,
+    fund_key: Option<u32>,
+    busy: bool,
+    now: i64,
+    actions: &mut ActionRegistry,
+) {
+    let card_state = match &key.wallet {
+        Some(w) => match w.status {
+            DevWalletStatus::Loading => "loading",
+            DevWalletStatus::Ready { .. } => "ready",
+            DevWalletStatus::Settling { .. } => "settling",
+            DevWalletStatus::Unreachable { .. } => "unreachable",
+        },
+        None => "sign-only",
+    };
+    let title = if let Some(ref stub) = key.legacy_stub {
+        stub.label.clone()
+    } else {
+        format!("Key {}", key.n)
+    };
+    let sign_badge = dev_key_sign_label(key);
+    let created_str = if key.created_at > 0 {
+        Some(crate::state::format_relative_time(key.created_at, now))
+    } else {
+        None
+    };
+
+    b.li(ul)
+        .class("panel")
+        .attr("data-aeon-part", "key")
+        .state(card_state)
+        .inline_style("padding:12px;display:flex;flex-direction:column;gap:8px;")
+        .children(|b, li| {
+            b.div(li)
+                .attr("data-aeon-part", "key-head")
+                .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;")
+                .children(|b, head| {
+                    b.div(head)
+                        .inline_style("display:flex;flex-direction:column;gap:2px;")
+                        .children(|b, left| {
+                            b.h3(left).inline_style("margin:0;font-size:14px;").text(title);
+                            b.div(left)
+                                .inline_style("display:flex;align-items:center;gap:8px;font-size:12px;opacity:0.78;")
+                                .children(|b, meta| {
+                                    if let Some(ref pk) = key.public_key {
+                                        let pk_btn = b
+                                            .button(meta)
+                                            .class("btn btn-ghost")
+                                            .attr("data-aeon-part", "pubkey")
+                                            .clickable()
+                                            .text(dev_key_short_pubkey(pk))
+                                            .finish();
+                                        actions.on_click(pk_btn, TreeAction::DevKeyCopyPubkey(pk.clone()));
+                                    }
+                                    if let Some(ref created) = created_str {
+                                        b.span(meta).text(created.clone());
+                                    }
+                                });
+                        });
+                    b.div(head)
+                        .attr("data-aeon-part", "capabilities")
+                        .inline_style("display:flex;gap:6px;flex-wrap:wrap;font-size:11px;")
+                        .children(|b, caps| {
+                            if let Some(ref s) = sign_badge {
+                                b.span(caps).attr("data-aeon-part", "capability").text(s.clone());
+                            }
+                            if key.wallet.is_some() {
+                                b.span(caps).attr("data-aeon-part", "capability").text("Wallet");
+                            }
+                            if let Some(ref cert) = key.certificate {
+                                b.span(caps)
+                                    .attr("data-aeon-part", "capability")
+                                    .text(if cert.active { "Certificate" } else { "Certificate revoked" });
+                            }
+                            if key.legacy_stub.is_some() {
+                                b.span(caps).attr("data-aeon-part", "capability").text("Legacy");
+                            }
+                        });
+                });
+
+            if let Some(ref wallet) = key.wallet {
+                let held = dev_wallet_holdings(&wallet.status);
+                let bal_text = match held {
+                    Some(s) => format_dev_primary(s.money, vm),
+                    None => if matches!(wallet.status, DevWalletStatus::Unreachable { .. }) { "—".into() } else { "…".into() },
+                };
+                let items_text = held.map(|s| s.items.to_string()).unwrap_or_else(|| "—".into());
+                let tokens_text = held.map(|s| s.tokens.to_string()).unwrap_or_else(|| "—".into());
+                b.p(li)
+                    .inline_style("margin:0;font-size:12px;")
+                    .text(format!("Balance: {bal_text} · Items: {items_text} · Tokens: {tokens_text}"));
+                b.p(li)
+                    .attr("data-aeon-part", "key-note")
+                    .inline_style("margin:0;font-size:12px;opacity:0.75;")
+                    .text(dev_key_wallet_note(&wallet.status, &wallet.storage_host));
+                if key.certificate.as_ref().is_some_and(|c| c.active) {
+                    b.p(li)
+                        .attr("data-aeon-part", "key-note")
+                        .inline_style("margin:0;font-size:12px;opacity:0.75;")
+                        .text("Authorized with a revocable BRC-52 certificate. Isolated balance — only this server key spends what you fund.");
+                }
+                if key.sign.as_ref().is_some_and(|s| s.active) && key.public_key.is_some() {
+                    b.p(li)
+                        .attr("data-aeon-part", "key-note")
+                        .inline_style("margin:0;font-size:12px;opacity:0.85;")
+                        .text(dev_key_sign_note(key));
+                }
+            } else if key.legacy_stub.is_some() {
+                b.p(li)
+                    .attr("data-aeon-part", "key-note")
+                    .inline_style("margin:0;font-size:12px;opacity:0.75;")
+                    .text("Legacy developer key record preserved from earlier Rust build.");
+            } else {
+                b.p(li)
+                    .attr("data-aeon-part", "key-note")
+                    .inline_style("margin:0;font-size:12px;opacity:0.75;")
+                    .text(dev_key_sign_note(key));
+            }
+
+            if fund_key == Some(key.n) && key.legacy_stub.is_none() {
+                let fund_sats: u64 = vm.dev_keys.fund_amount.trim().parse().unwrap_or(0);
+                b.div(li)
+                    .class("settings-form")
+                    .attr("data-aeon-part", "fund")
+                    .inline_style("display:flex;flex-direction:column;gap:8px;")
+                    .children(|b, form| {
+                        let amt_in = b
+                            .input(form)
+                            .class("field-input")
+                            .attr("type", "text")
+                            .attr("placeholder", "Amount (sats), e.g. 10000")
+                            .attr("aria-label", "Fund amount in satoshis")
+                            .input_value(vm.dev_keys.fund_amount.clone())
+                            .listener("input")
+                            .finish();
+                        actions.on_input(amt_in, InputField::DevKeyFundAmount);
+
+                        b.div(form)
+                            .attr("data-aeon-part", "fund-presets")
+                            .inline_style("display:flex;gap:6px;flex-wrap:wrap;")
+                            .children(|b, presets| {
+                                for sats in DEV_KEY_FUND_PRESETS {
+                                    let chip = b
+                                        .button(presets)
+                                        .class("permission-chip")
+                                        .state(if fund_sats == sats { "selected" } else { "idle" })
+                                        .clickable()
+                                        .text(format!("{sats} sats"))
+                                        .finish();
+                                    actions.on_click(chip, TreeAction::DevKeySetFundPreset(sats));
+                                }
+                            });
+
+                        let preview = if fund_sats > 0 {
+                            format!("≈ {} from this wallet.", format_dev_primary(fund_sats, vm))
+                        } else {
+                            "Paid from this wallet.".to_string()
+                        };
+                        b.p(form)
+                            .attr("data-aeon-part", "fund-preview")
+                            .inline_style("margin:0;font-size:12px;opacity:0.8;")
+                            .text(preview);
+
+                        b.div(form)
+                            .class("actions")
+                            .inline_style("display:flex;gap:8px;")
+                            .children(|b, row| {
+                                let cancel_btn = b
+                                    .button(row)
+                                    .class("btn btn-ghost")
+                                    .clickable()
+                                    .text("Cancel")
+                                    .finish();
+                                if !busy {
+                                    actions.on_click(cancel_btn, TreeAction::DevKeyCancelFund);
+                                }
+                                let fund_label = if vm.dev_keys.running_action("fund") {
+                                    "Sending…".to_string()
+                                } else if fund_sats > 0 {
+                                    format!("Fund {fund_sats} sats")
+                                } else {
+                                    "Fund".to_string()
+                                };
+                                let submit_btn = b
+                                    .button(row)
+                                    .class("btn btn-primary")
+                                    .clickable()
+                                    .text(fund_label)
+                                    .finish();
+                                if fund_sats > 0 && !busy {
+                                    actions.on_click(submit_btn, TreeAction::DevKeySubmitFund(key.n));
+                                }
+                            });
+                    });
+            } else {
+                b.div(li)
+                    .attr("data-aeon-part", "key-actions")
+                    .inline_style("display:flex;gap:6px;flex-wrap:wrap;")
+                    .children(|b, row| {
+                        if let Some(ref stub) = key.legacy_stub {
+                            let copy_btn = b
+                                .button(row)
+                                .class("btn btn-ghost")
+                                .clickable()
+                                .text("Copy key")
+                                .finish();
+                            actions.on_click(copy_btn, TreeAction::DevKeyCopyPubkey(stub.public_key.clone()));
+                            let rm_btn = b
+                                .button(row)
+                                .class("btn btn-ghost")
+                                .clickable()
+                                .text("Remove")
+                                .finish();
+                            if !busy {
+                                actions.on_click(rm_btn, TreeAction::DevKeyRequestRemoveLegacyStub(stub.id.clone()));
+                            }
+                            return;
+                        }
+
+                        if key.wallet.is_some() {
+                            let fund_btn = b
+                                .button(row)
+                                .class("btn btn-primary")
+                                .clickable()
+                                .text("Fund")
+                                .finish();
+                            if key.public_key.is_some() && !busy {
+                                actions.on_click(fund_btn, TreeAction::DevKeyStartFund(key.n));
+                            }
+                        }
+                        let copy_btn = b
+                            .button(row)
+                            .class(if key.wallet.is_some() { "btn btn-ghost" } else { "btn btn-primary" })
+                            .clickable()
+                            .text(if vm.dev_keys.running_action("copy") { "Copying…" } else { "Copy server config" })
+                            .finish();
+                        if key.public_key.is_some() && !busy {
+                            actions.on_click(copy_btn, TreeAction::DevKeyRequestCopyConfig(key.n));
+                        }
+                        if key.certificate.as_ref().is_some_and(|c| c.active) {
+                            let rev_btn = b
+                                .button(row)
+                                .class("btn btn-ghost")
+                                .clickable()
+                                .text(if vm.dev_keys.running_action("revoke") { "Revoking…" } else { "Revoke certificate" })
+                                .finish();
+                            if !busy {
+                                actions.on_click(rev_btn, TreeAction::DevKeyRequestRevokeCert(key.n));
+                            }
+                        }
+                        if dev_key_recoverable(key) {
+                            let rec_btn = b
+                                .button(row)
+                                .class("btn btn-ghost")
+                                .clickable()
+                                .text(if vm.dev_keys.running_action("recover") { "Recovering…" } else { "Recover" })
+                                .finish();
+                            if key.public_key.is_some() && !busy {
+                                actions.on_click(rec_btn, TreeAction::DevKeyRequestRecover(key.n));
+                            }
+                        }
+                        if let Some(ref wallet) = key.wallet {
+                            let ref_btn = b
+                                .button(row)
+                                .class("btn btn-ghost")
+                                .clickable()
+                                .text(if wallet.refreshing { "Refreshing…" } else { "Refresh" })
+                                .finish();
+                            if key.public_key.is_some() && !busy && !wallet.refreshing {
+                                actions.on_click(ref_btn, TreeAction::DevKeyRefresh(key.n));
+                            }
+                        }
+                        if dev_key_removable(key) {
+                            let rm_btn = b
+                                .button(row)
+                                .class("btn btn-ghost")
+                                .clickable()
+                                .text(if vm.dev_keys.running_action("remove") { "Removing…" } else { "Remove" })
+                                .finish();
+                            if !busy {
+                                actions.on_click(rm_btn, TreeAction::DevKeyRequestRemove(key.n));
+                            }
+                        }
+                    });
+            }
+        });
 }

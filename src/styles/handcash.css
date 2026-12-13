@@ -5879,14 +5879,14 @@ html[data-aeon-mode='light'] .wallet-nav-actions-pill {
   display: none;
 }
 
-/* Path continues the root label inside the pill — Activity / Send · then nav. */
+/* Child path inside the pill — Send (root omitted) · then nav. */
 .wallet-nav-titlebar-pill .wallet-nav-titlebar-crumbs {
   flex: 1 1 auto;
   align-self: center;
   min-width: 0;
   max-width: 28ch;
   margin: 0;
-  padding: 0 8px 0 0;
+  padding: 0 10px 0 12px;
   overflow: hidden;
   pointer-events: auto;
   /* Inherit Activity label type so / Currency does not reflow the pill. */

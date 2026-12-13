@@ -845,6 +845,7 @@ pub fn WalletAccountMenu(
                                                                     balance_sats: sats,
                                                                 });
                                                                 svc_switch.spawn_sync_identities_from_peers();
+                                                                svc_switch.spawn_poll_brc29_inbox();
                                                                 svc_switch.spawn_recompose_if_empty(false);
                                                                 nav_child.set(None);
                                                                 menu_chart.send(WalletAccountMenuEvent::Switched);
@@ -898,6 +899,7 @@ pub fn WalletAccountMenu(
                                                                         }
                                                                         menu_chart.send(WalletAccountMenuEvent::View { account_index: None });
                                                                     }
+                                                                    svc_edit.spawn_poll_brc29_inbox();
                                                                     svc_edit.spawn_recompose_if_empty(false);
                                                                 }
                                                             }

@@ -5,8 +5,8 @@
 
 use crate::icons::{
     ActivityIcon, AppsIcon, BackIcon, ChainMark, CodeIcon, CoinGlyphIcon, CollectablesIcon,
-    FilterIcon, FriendsIcon, IdentityIcon, MessagesIcon, PersonAddIcon, ReceiveIcon, SendIcon,
-    SettingsIcon, SwapIcon,
+    FilterIcon, FriendsIcon, GlobeIcon, IdentityIcon, MessagesIcon, PersonAddIcon, ReceiveIcon,
+    SendIcon, SettingsIcon, SwapIcon,
 };
 use crate::machines::{
     session_to_wallet_profile, DisplayCurrency, FiatCode, MarketCoin, NavChild, NavSection,
@@ -79,7 +79,7 @@ impl SectionSearchSignals {
 /// closing a dropdown never re-renders the full `Dashboard` and active tab panel.
 #[component]
 fn WalletHeroFrame(open_menu: Signal<Option<&'static str>>, children: Element) -> Element {
-    let menu_open_attr = if open_menu.read().is_some() {
+    let menu_open_attr = if matches!(*open_menu.read(), Some("account" | "fiat")) {
         Some("true")
     } else {
         None
@@ -634,7 +634,7 @@ pub fn Dashboard(
                     "data-has-detail-actions": has_detail_actions_attr,
 
                     div { class: "wallet-nav",
-                        // Desktop titlebar pill: root label (+ / child) then either docked CTAs OR section tabs
+                        // Desktop titlebar pill: section label on root views, or child breadcrumb (without root) on child views, then either docked CTAs OR section tabs
                         div {
                             class: "wallet-nav-titlebar",
                             "data-aeon-state": active_section.as_attr(),
@@ -642,20 +642,6 @@ pub fn Dashboard(
                             div {
                                 class: "wallet-nav-titlebar-pill",
                                 "data-has-crumbs": has_crumbs_attr,
-                                span { class: "wallet-nav-titlebar-label",
-                                    span { class: "wallet-nav-titlebar-label-text",
-                                        "{active_section.label()}"
-                                    }
-                                    if active_child.is_none() {
-                                        for sec in NavSection::ALL {
-                                            span {
-                                                class: "wallet-nav-titlebar-label-sizer",
-                                                aria_hidden: true,
-                                                "{sec.label()}"
-                                            }
-                                        }
-                                    }
-                                }
                                 if let Some(ref child) = active_child {
                                     {
                                         let crumb_label: String = match child {
@@ -679,8 +665,20 @@ pub fn Dashboard(
                                         };
                                         rsx! {
                                             nav { class: "nav-breadcrumb wallet-nav-titlebar-crumbs",
-                                                span { class: "nav-breadcrumb-sep nav-breadcrumb-sep--leading", "/" }
                                                 span { class: "nav-breadcrumb-current", "{crumb_label}" }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    span { class: "wallet-nav-titlebar-label",
+                                        span { class: "wallet-nav-titlebar-label-text",
+                                            "{active_section.label()}"
+                                        }
+                                        for sec in NavSection::ALL {
+                                            span {
+                                                class: "wallet-nav-titlebar-label-sizer",
+                                                aria_hidden: true,
+                                                "{sec.label()}"
                                             }
                                         }
                                     }
@@ -841,26 +839,66 @@ pub fn Dashboard(
                                         }
                                     }
                                 } else if active_section == NavSection::Apps {
-                                    div { class: "wallet-nav-actions-pill",
-                                        primitives::PanelFilter {
-                                            id: "apps-search-input".to_string(),
-                                            label: "Search apps or origin".to_string(),
-                                            placeholder: "Search apps or origin…".to_string(),
-                                            value: apps_query.read().clone(),
-                                            on_value_change: move |next| apps_query.set(next),
-                                            shown: 0,
-                                            total: 0,
-                                            menu_key: Some("titlebar-apps-search"),
+                                    {
+                                        let active_browser_tabs = services.webview.active_sessions();
+                                        let has_browser_tabs = !active_browser_tabs.is_empty();
+                                        let first_tab = active_browser_tabs.into_iter().next();
+                                        let svc_browser_btn = Arc::clone(&services);
+                                        let browser_available = crate::embedded_webview::is_embedded_webview_available();
+                                        rsx! {
+                                            div { class: "wallet-nav-actions-pill",
+                                                primitives::PanelFilter {
+                                                    id: "apps-search-input".to_string(),
+                                                    label: "Search apps or web address".to_string(),
+                                                    placeholder: "App or web address…".to_string(),
+                                                    value: apps_query.read().clone(),
+                                                    on_value_change: move |next| apps_query.set(next),
+                                                    shown: 0,
+                                                    total: 0,
+                                                    menu_key: Some("titlebar-apps-search"),
+                                                }
+                                                if browser_available {
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "wallet-nav-chrome-btn",
+                                                        aria_label: "In-app browser",
+                                                        title: if has_browser_tabs { "In-app browser (active)" } else { "Open in-app browser" },
+                                                        onclick: move |_| {
+                                                            if let Some(ref tab) = first_tab {
+                                                                let _ = svc_browser_btn.webview.send_command(
+                                                                    &tab.origin,
+                                                                    crate::embedded_webview::WebviewCommand::Focus,
+                                                                );
+                                                                nav_child.set(Some(NavChild::AppBrowser {
+                                                                    origin: tab.origin.clone(),
+                                                                    name: tab.title.clone(),
+                                                                    url: tab.url.clone(),
+                                                                }));
+                                                            } else {
+                                                                nav_child.set(Some(NavChild::AppBrowser {
+                                                                    origin: String::new(),
+                                                                    name: "Browser".to_string(),
+                                                                    url: String::new(),
+                                                                }));
+                                                            }
+                                                        },
+                                                        GlobeIcon { size: 16 }
+                                                        if has_browser_tabs {
+                                                            span { class: "wallet-nav-chrome-dot", aria_hidden: "true" }
+                                                        }
+                                                    }
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "wallet-nav-chrome-btn",
+                                                    aria_label: "Developer keys",
+                                                    title: "Developer keys",
+                                                    onclick: move |_| nav_child.set(Some(NavChild::DevKeys)),
+                                                    CodeIcon { size: 16 }
+                                                }
+                                                collectables::CollectionViewToggle { view: collection_view }
+                                            }
                                         }
-                                        button {
-                                            r#type: "button",
-                                            class: "wallet-nav-chrome-btn",
-                                            aria_label: "Developer keys",
-                                            title: "Developer keys",
-                                            onclick: move |_| nav_child.set(Some(NavChild::DevKeys)),
-                                            CodeIcon { size: 16 }
-                                        }
-                                        collectables::CollectionViewToggle { view: collection_view }
                                     }
                                 }
                             }
@@ -1166,12 +1204,14 @@ pub fn Dashboard(
                                             NavChild::AppLaunch { origin, name, url } => {
                                                 let orig_in = origin.clone();
                                                 let name_in = name.clone();
+                                                let prefer_in_app = crate::embedded_webview::is_in_app_browser_enabled(&services);
                                                 rsx! {
                                                     crate::ui::app_browser::AppLaunchPanel {
                                                         origin,
                                                         name,
                                                         url,
                                                         in_app_available: crate::embedded_webview::is_embedded_webview_available(),
+                                                        prefer_in_app,
                                                         on_open_external: Some(EventHandler::new(move |u: String| {
                                                             if let Err(e) = crate::state::open_external_url(&u) {
                                                                 toast.set(Some(ToastNotice {
@@ -1199,8 +1239,16 @@ pub fn Dashboard(
                                                     name,
                                                     origin,
                                                     url,
+                                                    auto_launch_in_app: true,
                                                     on_open_external: Some(EventHandler::new(move |u: String| {
                                                         let _ = crate::state::open_external_url(&u);
+                                                    })),
+                                                    on_switch_tab: Some(EventHandler::new(move |(next_origin, next_name, next_url): (String, String, String)| {
+                                                        nav_child.set(Some(NavChild::AppBrowser {
+                                                            origin: next_origin,
+                                                            name: next_name,
+                                                            url: next_url,
+                                                        }));
                                                     })),
                                                     on_close: Some(EventHandler::new(move |_| nav_child.set(None))),
                                                 }
@@ -1282,11 +1330,13 @@ pub fn Dashboard(
                             div {
                                 class: "wallet-nav-panel",
                                 hidden: active_child.is_some(),
+                                inert: active_child.is_some(),
                                 "aria-hidden": if active_child.is_some() { Some("true") } else { None },
                                 if (mounted_mask & nav_section_bit(NavSection::Activity)) != 0 {
                                     div {
                                         class: "wallet-nav-slot",
                                         hidden: active_section != NavSection::Activity,
+                                        inert: active_section != NavSection::Activity,
                                         "aria-hidden": if active_section != NavSection::Activity { Some("true") } else { None },
                                         activity::ActivityFeed {
                                             snap: display_snap.clone(),
@@ -1308,6 +1358,7 @@ pub fn Dashboard(
                                     div {
                                         class: "wallet-nav-slot",
                                         hidden: active_section != NavSection::Apps,
+                                        inert: active_section != NavSection::Apps,
                                         "aria-hidden": if active_section != NavSection::Apps { Some("true") } else { None },
                                         apps::ConnectedAppsPanel {
                                             snap: display_snap.clone(),
@@ -1320,6 +1371,7 @@ pub fn Dashboard(
                                 div {
                                     class: "wallet-nav-slot",
                                     hidden: active_section != NavSection::Collectables,
+                                    inert: active_section != NavSection::Collectables,
                                     "aria-hidden": if active_section != NavSection::Collectables { Some("true") } else { None },
                                     if active_section == NavSection::Collectables && active_child.is_none() {
                                         collectables::InventoryPanel {
@@ -1339,6 +1391,7 @@ pub fn Dashboard(
                                     div {
                                         class: "wallet-nav-slot",
                                         hidden: active_section != NavSection::Friends,
+                                        inert: active_section != NavSection::Friends,
                                         "aria-hidden": if active_section != NavSection::Friends { Some("true") } else { None },
                                         friends::FriendsPanel {
                                             chain: display_profile.chain.clone(),
@@ -1355,6 +1408,7 @@ pub fn Dashboard(
                                     div {
                                         class: "wallet-nav-slot",
                                         hidden: active_section != NavSection::Identity,
+                                        inert: active_section != NavSection::Identity,
                                         "aria-hidden": if active_section != NavSection::Identity { Some("true") } else { None },
                                         panels::IdentityPanel {
                                             profile: display_profile.clone(),
@@ -1366,6 +1420,7 @@ pub fn Dashboard(
                                     div {
                                         class: "wallet-nav-slot",
                                         hidden: active_section != NavSection::Settings,
+                                        inert: active_section != NavSection::Settings,
                                         "aria-hidden": if active_section != NavSection::Settings { Some("true") } else { None },
                                         panels::SettingsPanel {
                                             snap: display_snap.clone(),

@@ -238,6 +238,16 @@ pub fn ChatThreadHeader(
                     button::Label { "←" }
                 }
             }
+            div { class: "chat-thread-identity", style: "display: flex; align-items: center; gap: 10px; flex: 1 1 0; min-width: 0;",
+                PeerAvatar {
+                    label: friend.label.clone(),
+                    image_url,
+                }
+                div { class: "chat-thread-titles",
+                    strong { "{friend.label}" }
+                    span { class: "chat-thread-sub", "1:1 · Message · Tip · Pay · Files" }
+                }
+            }
             button::Root {
                 variant: button::ButtonVariant::Ghost,
                 class: "chat-call-btn btn btn-ghost",
@@ -253,16 +263,6 @@ pub fn ChatThreadHeader(
                 },
                 PhoneIcon { size: 16 }
                 button::Label { "Call" }
-            }
-            div { class: "chat-thread-identity", style: "display: flex; align-items: center; gap: 10px;",
-                PeerAvatar {
-                    label: friend.label.clone(),
-                    image_url,
-                }
-                div { class: "chat-thread-titles",
-                    strong { "{friend.label}" }
-                    span { class: "chat-thread-sub", "1:1 · Message · Tip · Pay · Files" }
-                }
             }
             if let Some(pay_cb) = on_pay {
                 button::Root {

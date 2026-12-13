@@ -46,6 +46,8 @@ pub struct AppBrowserPageContext {
     pub history: AppBrowserPageHistory,
     pub failure: Option<String>,
     pub progress: Option<u8>,
+    pub tabs_open: bool,
+    pub webview_rev: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -69,6 +71,9 @@ pub enum AppBrowserPageEvent {
     Reload,
     Stop,
     Retry,
+    ToggleTabs,
+    CloseTabs,
+    WebviewTick,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +105,8 @@ impl Statechart for AppBrowserPageMachine {
                 history: AppBrowserPageHistory::default(),
                 failure: None,
                 progress: None,
+                tabs_open: false,
+                webview_rev: 0,
             },
         )
     }
@@ -180,6 +187,18 @@ impl HandCashChart for AppBrowserPageMachine {
                 ctx.progress = None;
                 effects.push(AppBrowserPageEffect::Reload);
                 AppBrowserPageState::Loading
+            }
+            (_, AppBrowserPageEvent::ToggleTabs) => {
+                ctx.tabs_open = !ctx.tabs_open;
+                snapshot.value
+            }
+            (_, AppBrowserPageEvent::CloseTabs) => {
+                ctx.tabs_open = false;
+                snapshot.value
+            }
+            (_, AppBrowserPageEvent::WebviewTick) => {
+                ctx.webview_rev = ctx.webview_rev.wrapping_add(1);
+                snapshot.value
             }
             (AppBrowserPageState::Failed, AppBrowserPageEvent::Loaded { .. }) => {
                 AppBrowserPageState::Failed
@@ -341,5 +360,18 @@ mod tests {
             app_browser_location("http://localhost:5173", "http://localhost:5173/"),
             AppBrowserLocation::Insecure
         );
+    }
+
+    #[test]
+    fn toggles_tabs_and_tracks_webview_ticks() {
+        let mut actor = start();
+        assert!(!actor.context().tabs_open);
+        assert_eq!(actor.context().webview_rev, 0);
+        actor.send(AppBrowserPageEvent::ToggleTabs);
+        assert!(actor.context().tabs_open);
+        actor.send(AppBrowserPageEvent::CloseTabs);
+        assert!(!actor.context().tabs_open);
+        actor.send(AppBrowserPageEvent::WebviewTick);
+        assert_eq!(actor.context().webview_rev, 1);
     }
 }

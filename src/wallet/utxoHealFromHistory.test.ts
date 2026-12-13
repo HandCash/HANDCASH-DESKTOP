@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => {
   listSignedChequeTxids: vi.fn(() => [] as string[]),
   signedChequeAtomic: vi.fn(() => null as number[] | null),
   enqueuePendingMinerSubmit: vi.fn(() => true),
+  ingestLocalSameVaultBrc29Notices: vi.fn(async () => 0),
   durableGetItem: vi.fn((key: string) => durableStore[key] ?? ''),
   durableSetItem: vi.fn((key: string, value: string) => {
     if (value) durableStore[key] = value
@@ -127,6 +128,11 @@ vi.mock('./signedChequeArchive', () => ({
 vi.mock('./pendingMinerOutbox', () => ({
   enqueuePendingMinerSubmit: (...args: unknown[]) =>
     mocks.enqueuePendingMinerSubmit(...args),
+}))
+
+vi.mock('./pendingBrc29Outbox', () => ({
+  ingestLocalSameVaultBrc29Notices: (...args: unknown[]) =>
+    mocks.ingestLocalSameVaultBrc29Notices(...args),
 }))
 
 vi.mock('./durableStorage', () => ({
@@ -569,5 +575,14 @@ describe('healUtxoFromActivityHistory', () => {
     await new Promise((r) => setTimeout(r, 20))
     expect(mocks.keepChangeOfSignedTx).not.toHaveBeenCalled()
     expect(mocks.runChangeHeal).not.toHaveBeenCalled()
+  })
+
+  it('sweeps local same-vault BRC-29 notices during manual heal only', async () => {
+    mocks.ingestLocalSameVaultBrc29Notices.mockClear()
+    await runUtxoHealPass({ source: 'auto', force: true })
+    expect(mocks.ingestLocalSameVaultBrc29Notices).not.toHaveBeenCalled()
+
+    await runUtxoHealPass({ source: 'manual', force: true })
+    expect(mocks.ingestLocalSameVaultBrc29Notices).toHaveBeenCalledTimes(1)
   })
 })

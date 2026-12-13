@@ -1638,10 +1638,63 @@ textarea,
   overflow-y: auto;
   z-index: 100;
 }}
-.wallet-account-dropdown.settings-fiat-dropdown {{
-  max-height: 220px;
+.wallet-account-dropdown.settings-fiat-dropdown,
+.wallet-account-dropdown.identity-more-dropdown,
+.wallet-account-dropdown.identity-row-dropdown {{
+  top: auto;
+  bottom: 100%;
+  margin-top: 0;
+  margin-bottom: 6px;
+  right: 0;
+  left: auto;
+  max-height: 260px;
   overflow-y: auto;
-  z-index: 100;
+  z-index: 120;
+}}
+.wallet-account-dropdown.identity-more-dropdown,
+.wallet-account-dropdown.identity-row-dropdown {{
+  width: 220px;
+  min-width: 220px;
+  padding: 6px;
+}}
+.hc-root[data-hc] .wallet-account-menu.settings-fiat-menu,
+.wallet-account-menu.settings-fiat-menu {{
+  flex: 0 0 auto;
+  width: auto;
+}}
+.hc-root[data-hc] .wallet-hero-identity.settings-fiat-trigger,
+.settings-fiat-trigger {{
+  flex: 0 0 auto;
+  width: auto;
+  gap: 6px;
+  padding: 0 8px 0 6px;
+}}
+.hc-root[data-hc] .wallet-hero-identity.settings-fiat-trigger > span.settings-fiat-flag,
+.settings-fiat-trigger .settings-fiat-flag {{
+  flex: 0 0 auto;
+  width: 20px;
+  min-width: 20px;
+  max-width: 20px;
+  height: 20px;
+}}
+.hc-root[data-hc] .wallet-hero-identity.settings-fiat-trigger > span:not(.settings-fiat-flag),
+.settings-fiat-trigger > span:not(.settings-fiat-flag) {{
+  flex: 0 0 auto;
+}}
+.settings-group.is-menu-open,
+.settings-fiat-row {{
+  position: relative;
+}}
+.settings-group.is-menu-open,
+.settings-fiat-row.is-menu-open {{
+  z-index: 50;
+}}
+.settings-sfx-toggle {{
+  padding: 4px 10px;
+  min-width: 52px;
+}}
+.send-stage-edit {{
+  overflow-y: auto;
 }}
 .wallet-account-list {{
   gap: 2px;
@@ -1715,6 +1768,7 @@ textarea,
 .wallet-nav,
 .wallet-nav-stage,
 .wallet-nav-panel,
+.wallet-nav-slot,
 .nav-child-stage,
 .nav-section-with-scroll,
 .history-embedded {{
@@ -1724,6 +1778,16 @@ textarea,
   display: flex;
   flex-direction: column;
 }}
+.wallet-nav-slot[hidden],
+.wallet-nav-panel[hidden] {{
+  display: none !important;
+}}
+.history-with-filters .empty-state {{
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}}
 .nav-child-body {{
   flex: 1 1 0;
   min-height: 0;
@@ -1732,12 +1796,60 @@ textarea,
   display: flex;
   flex-direction: column;
 }}
+.hc-root[data-hc] .wallet-nav-stage[data-chat] .nav-child-body,
+.wallet-nav-stage[data-chat] .nav-child-body {{
+  overflow-y: auto;
+  overflow-x: hidden;
+}}
+.nav-child-panel {{
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+  overflow: visible;
+}}
+.receive-panel.nav-child-panel,
+.send-panel.nav-child-panel,
+.nav-child-panel.payment-details {{
+  flex: 1 0 auto;
+  min-height: auto;
+  overflow: visible;
+}}
+.hc-root[data-hc] .nav-child-body > .nav-section-body,
+.hc-root[data-hc] .nav-child-body > .settings-scroll,
+.hc-root[data-hc] .nav-child-body > .settings-detail,
+.nav-child-body > .nav-section-body,
+.nav-child-body > .settings-scroll,
+.nav-child-body > .settings-detail {{
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+  height: auto;
+  min-height: 0;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow: visible;
+}}
+.nav-child-panel.app-browser-panel {{
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
+}}
 .nav-section-scroll-body,
 .settings-scroll-body {{
+  display: flex;
+  flex-direction: column;
   flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+}}
+.nav-section-scroll-body > *,
+.settings-scroll-body > * {{
+  flex-shrink: 0;
 }}
 .history-list {{
   display: flex;
@@ -2833,7 +2945,7 @@ textarea,
   flex-direction: column;
   width: 460px;
   max-width: 100%;
-  max-height: 680px;
+  max-height: 100%;
   padding: 20px;
   border-radius: var(--hc-radius);
   background: var(--hc-surface-raised);
@@ -3280,6 +3392,347 @@ button.collection-grid-main *,
   overflow-wrap: anywhere;
   word-break: break-all;
 }}
+.receive-qr-frame.qr-frame {{
+  width: 180px;
+  height: 180px;
+  max-width: 100%;
+  padding: 10px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}}
+.receive-address.qr-value {{
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: 40px;
+  white-space: normal;
+}}
+.receive-address-text {{
+  display: block;
+  width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}}
+/* Titlebar crumb truncation so Back button never overflows on narrow/medium widths */
+.wallet-nav-titlebar {{
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}}
+.wallet-nav-titlebar-pill[data-has-crumbs] {{
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}}
+.wallet-nav-titlebar-pill[data-has-crumbs] .wallet-nav-titlebar-crumbs {{
+  display: inline-flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+}}
+.wallet-nav-titlebar-pill[data-has-crumbs] .nav-breadcrumb-current {{
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}}
+.wallet-nav-titlebar-actions {{
+  flex: 0 0 auto;
+  margin-left: auto;
+}}
+/* Settings segmented icon toggles: keep horizontal over aeon-ui radioGroup column default */
+.settings-icon-toggle,
+[data-aeon-scope="radioGroup"][data-aeon-part="root"].settings-icon-toggle {{
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}}
+.settings-icon-toggle-item,
+[data-aeon-scope="radioGroup"] .settings-icon-toggle-item {{
+  display: inline-flex;
+  flex: 0 0 auto;
+}}
+/* Friend details & Chat explicit vertical stacks for Taffy/aeon-native */
+.friend-details {{
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}}
+.friend-details .friends-add-form {{
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+  min-width: 0;
+}}
+.friend-details-overview > div,
+.friend-copy-row > div {{
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+}}
+.friend-copy-row .field-static-label,
+.friend-copy-row .friend-identity-bio,
+.friend-copy-row .wallet-detail-value {{
+  display: flex;
+  width: 100%;
+  min-width: 0;
+}}
+.friend-copy-row {{
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}}
+.friend-copy-row > button,
+.friend-copy-row > .friend-identity-actions,
+.friend-identity-actions {{
+  flex: 0 0 auto;
+  width: auto;
+}}
+/* Identity cards, hero & public identities layout (moved out of inline style: attrs in panels.rs) */
+.id-card {{
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: stretch;
+  text-align: left;
+}}
+.id-card-top,
+.id-card-bottom {{
+  display: flex;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  gap: 10px;
+}}
+.id-card-chip {{
+  align-self: flex-start;
+  flex-shrink: 0;
+}}
+.id-card-number {{
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  width: 100%;
+  gap: 4px;
+}}
+.id-card-number-row {{
+  display: flex;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  gap: 8px;
+}}
+.id-card-mark-ipt {{
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(255, 255, 255, 0.92);
+  background: none;
+}}
+.identity-hero {{
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+}}
+.identity-qr-img {{
+  width: 112px;
+  height: 112px;
+  flex-shrink: 0;
+}}
+.identity-meta {{
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}}
+.identity-compose,
+.identity-compose > [data-aeon-part="actions"] {{
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}}
+.public-identities-head,
+[data-aeon-scope="public-identities"] [data-aeon-part="record"] {{
+  position: relative;
+}}
+.public-identities-head[data-menu-open="true"],
+[data-aeon-scope="public-identities"] [data-aeon-part="record"][data-menu-open="true"] {{
+  z-index: 50;
+}}
+.public-identity-avatar-img {{
+  border-radius: 50%;
+  object-fit: cover;
+}}
+.hc-root[data-hc] .chat-shell--nested,
+.chat-shell--nested {{
+  flex: 1 0 320px;
+  min-height: 320px;
+  height: auto;
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
+}}
+.hc-root[data-hc] .chat-shell--nested .chat-thread-head,
+.hc-root[data-hc] .chat-shell--nested .chat-thread-tabs,
+.chat-shell--nested .chat-thread-head,
+.chat-shell--nested .chat-thread-tabs {{
+  position: relative;
+  top: auto;
+  flex: 0 0 auto;
+}}
+.chat-shell--nested .chat-thread,
+.chat-shell--nested .chat-sidebar,
+.chat-shell--nested .chat-thread-messages {{
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}}
+.chat-shell--nested .chat-thread-list,
+.chat-peer-list {{
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}}
+.chat-thread-identity {{
+  flex: 1 1 0;
+  min-width: 0;
+  margin-right: auto;
+}}
+.chat-thread-titles {{
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 0;
+}}
+.chat-thread-head .chat-call-btn {{
+  margin-inline-end: 0;
+  flex-shrink: 0;
+}}
+.chat-action-btn {{
+  line-height: 1;
+  font-size: 15px;
+}}
+.chat-shell[data-aeon-scope="messages"] .chat-msg {{
+  max-width: 86%;
+}}
+.chat-shell[data-aeon-scope="messages"] .chat-bubble {{
+  max-width: 100%;
+}}
+/* Auth screen scrolling & footer link alignment */
+.auth-shell {{
+  height: 100%;
+  max-height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  overflow-y: auto;
+  overflow-x: hidden;
+}}
+.auth-shell-content {{
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 24rem;
+  margin: auto;
+  padding: 20px 16px;
+  box-sizing: border-box;
+  flex: 0 0 auto;
+  max-height: none;
+  overflow: visible;
+}}
+.auth-shell-content--wide {{
+  max-width: 32rem;
+}}
+.auth-screen {{
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  width: 100%;
+  height: auto;
+  flex: 0 0 auto;
+  gap: 20px;
+}}
+.auth-copy {{
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 0 0 auto;
+}}
+.auth-form {{
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  flex: 0 0 auto;
+}}
+.auth-alt {{
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 6px;
+  line-height: 1.4;
+}}
+.auth-alt-sep {{
+  white-space: nowrap;
+}}
+/* Side column WhatIsBsvPanel: keep trigger unclipped and scroll only long explanation body */
+.dashboard-side > .what-is-bsv {{
+  flex-shrink: 0;
+}}
+.what-is-bsv-lede {{
+  max-height: 180px;
+  overflow-y: auto;
+}}
 .identity-key {{
   display: flex;
   flex-direction: row;
@@ -3298,6 +3751,18 @@ button.collection-grid-main *,
 /* Rich JS-parity notification toast cover in WhatIsBsvPanel (replaces unsupported ::before/::after & clamp()) */
 .what-is-bsv {{
   position: relative;
+}}
+.what-is-bsv:not(.what-is-bsv--compact) .bsv-stage {{
+  flex: 1 1 0;
+  min-height: 56px;
+}}
+.bsv-stage-chart .bsv-spark,
+.bsv-stage-chart .bsv-spark-empty {{
+  flex: 1 1 0;
+  min-height: 28px;
+  max-height: 72px;
+  height: auto;
+  margin-top: 8px;
 }}
 .what-is-bsv[data-aeon-state^="toast-"] .bsv-market-body {{
   opacity: 0;

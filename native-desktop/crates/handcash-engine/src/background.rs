@@ -521,6 +521,22 @@ pub(crate) fn find_permanently_rejected_ancestor(
     None
 }
 
+/// BRC-42 protocol for rotating non-identity BSV P2PKH receive addresses.
+pub const BSV_RECEIVE_PROTOCOL: (u8, &str) = (2, "bsv receive address");
+/// Default lookahead of rotating BSV receive addresses scanned on every Lane 2 pass.
+pub const BSV_RECEIVE_DEFAULT_LOOKAHEAD: u32 = 5;
+
+/// Canonical BRC-42 `derivation_json` for a rotating BSV receive address at `index`,
+/// matching `handcash_engine::send::derive_utxo_signing_key_with_bill_root`.
+pub fn bsv_receive_derivation_json(index: u32) -> String {
+    serde_json::json!({
+        "protocolID": [BSV_RECEIVE_PROTOCOL.0, BSV_RECEIVE_PROTOCOL.1],
+        "keyID": index.to_string(),
+        "counterparty": "self",
+    })
+    .to_string()
+}
+
 /// One Lane 2 pass: sync tip header -> drain durable broadcast outbox -> SPV-verify due proof_requests.
 pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
     let mut out = Lane2SyncSummary::default();
@@ -795,17 +811,36 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
         }
     }
 
-    // 3b. Scan the active account's receive P2PKH address for incoming BSV funding UTXOs.
+    // 3b. Scan the active account's legacy root P2PKH address AND rotating BSV receive addresses
+    //     (`[2, "bsv receive address"]`) for incoming BSV funding UTXOs.
     if !ctx.scheduler.is_spend_active() {
         let is_testnet = ctx.account_id.starts_with("test:") || ctx.fetcher.is_testnet();
-        let receive_addr = ctx
-            .active_keys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|(deriver, _)| deriver.root_key().p2pkh_address(is_testnet).ok());
-        if let Some(addr) = receive_addr {
-            if let Ok(ing) = ingest_receive_address_utxos_with_context(ctx, &addr).await {
+        let targets: Vec<(String, Option<String>)> = {
+            let guard = ctx.active_keys.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out_targets = Vec::new();
+            if let Some((deriver, _)) = guard.as_ref() {
+                if let Ok(root_addr) = deriver.root_key().p2pkh_address(is_testnet) {
+                    out_targets.push((root_addr, None));
+                }
+                for idx in 0..BSV_RECEIVE_DEFAULT_LOOKAHEAD {
+                    if let Ok(child) = deriver.derive_private_key(
+                        BSV_RECEIVE_PROTOCOL,
+                        &idx.to_string(),
+                        handcash_primitives::keys::Counterparty::SelfParty,
+                    ) {
+                        if let Ok(addr) = child.p2pkh_address(is_testnet) {
+                            out_targets.push((addr, Some(bsv_receive_derivation_json(idx))));
+                        }
+                    }
+                }
+            }
+            out_targets
+        };
+        for (addr, deriv) in targets {
+            if ctx.scheduler.is_spend_active() {
+                break;
+            }
+            if let Ok(ing) = ingest_receive_address_utxos_with_derivation(ctx, &addr, deriv).await {
                 out.address_utxos_ingested = out.address_utxos_ingested.saturating_add(ing.imported);
                 out.address_sats_ingested = out.address_sats_ingested.saturating_add(ing.imported_sats);
             }
@@ -856,6 +891,7 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
 /// verified best-chain header marks the transaction `mined`; all other inputs are recorded
 /// as `unconfirmed` and queued for BUMP proof settlement.
 /// Returns `Ok(true)` when newly persisted, `Ok(false)` when already known in SQLite.
+#[allow(clippy::too_many_arguments)]
 pub fn ingest_discovered_address_output(
     store: &AccountStore,
     address: &str,
@@ -866,6 +902,37 @@ pub fn ingest_discovered_address_output(
     _indexer_confirmed: bool,
     source_kind: TxSourceKind,
     source_bytes: &[u8],
+    now_ms: i64,
+) -> Result<bool, String> {
+    ingest_discovered_address_output_with_derivation(
+        store,
+        address,
+        expected_script,
+        txid,
+        vout,
+        expected_satoshis,
+        _indexer_confirmed,
+        source_kind,
+        source_bytes,
+        None,
+        now_ms,
+    )
+}
+
+/// Same as [`ingest_discovered_address_output`] but attaches explicit `derivation_json`
+/// (e.g. rotating `[2, "bsv receive address"]` BRC-42 metadata so the UTXO can be spent).
+#[allow(clippy::too_many_arguments)]
+pub fn ingest_discovered_address_output_with_derivation(
+    store: &AccountStore,
+    address: &str,
+    expected_script: &[u8],
+    txid: &str,
+    vout: u32,
+    expected_satoshis: u64,
+    _indexer_confirmed: bool,
+    source_kind: TxSourceKind,
+    source_bytes: &[u8],
+    derivation_json: Option<String>,
     now_ms: i64,
 ) -> Result<bool, String> {
     let txid_low = txid.trim().to_ascii_lowercase();
@@ -956,7 +1023,7 @@ pub fn ingest_discovered_address_output(
         basket: "default".into(),
         state: handcash_storage::UtxoState::Spendable,
         is_change: true,
-        derivation_json: None,
+        derivation_json,
         script_blob_hash: Some(script_hash),
         spent_by_txid: None,
     };
@@ -1000,6 +1067,15 @@ pub fn ingest_discovered_address_output(
 pub async fn ingest_receive_address_utxos_with_context(
     ctx: &BackgroundContext,
     address: &str,
+) -> Result<AddressIngestSummary, String> {
+    ingest_receive_address_utxos_with_derivation(ctx, address, None).await
+}
+
+/// Same as [`ingest_receive_address_utxos_with_context`] with optional BRC-42 `derivation_json`.
+pub async fn ingest_receive_address_utxos_with_derivation(
+    ctx: &BackgroundContext,
+    address: &str,
+    derivation_json: Option<String>,
 ) -> Result<AddressIngestSummary, String> {
     let addr = address.trim();
     if addr.is_empty() {
@@ -1062,7 +1138,7 @@ pub async fn ingest_receive_address_utxos_with_context(
                 }
             }
         }
-        if let Ok(true) = ingest_discovered_address_output(
+        if let Ok(true) = ingest_discovered_address_output_with_derivation(
             &ctx.store,
             addr,
             &expected_script,
@@ -1072,6 +1148,7 @@ pub async fn ingest_receive_address_utxos_with_context(
             false,
             src.kind,
             &src.bytes,
+            derivation_json.clone(),
             now,
         ) {
             summary.imported += 1;
@@ -2672,6 +2749,71 @@ mod tests {
             4_000,
         )
         .is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bsv_receive_derivation_persists_on_ingested_address_output() {
+        let tmp = std::env::temp_dir().join(format!("hc_bsv_recv_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = AccountStore::open(&tmp.join("wallet.sqlite"), 3).unwrap();
+
+        let root_sk = handcash_primitives::keys::SecretKeyBytes::from_bytes([0x33u8; 32]).unwrap();
+        let deriver = handcash_primitives::keys::KeyDeriver::new(root_sk);
+        let child = deriver
+            .derive_private_key(
+                BSV_RECEIVE_PROTOCOL,
+                "2",
+                handcash_primitives::keys::Counterparty::SelfParty,
+            )
+            .unwrap();
+        let addr = child.p2pkh_address(false).unwrap();
+        let script = handcash_bitcoin::signer::address_to_locking_script(&addr).unwrap();
+        let deriv = bsv_receive_derivation_json(2);
+        let parsed: serde_json::Value = serde_json::from_str(&deriv).unwrap();
+        assert_eq!(parsed["protocolID"], serde_json::json!([2, "bsv receive address"]));
+        assert_eq!(parsed["keyID"], serde_json::json!("2"));
+        assert_eq!(parsed["counterparty"], serde_json::json!("self"));
+
+        let tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "bb".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 12_345,
+                locking_script: script.clone(),
+            }],
+            lock_time: 0,
+        };
+        let txid = tx.txid_hex().unwrap();
+        let raw = tx.to_bytes().unwrap();
+
+        let inserted = ingest_discovered_address_output_with_derivation(
+            &store,
+            &addr,
+            &script,
+            &txid,
+            0,
+            12_345,
+            false,
+            TxSourceKind::RawTx,
+            &raw,
+            Some(deriv.clone()),
+            5_000,
+        )
+        .unwrap();
+        assert!(inserted);
+
+        let utxos = store.list_spendable_funding_utxos().unwrap();
+        assert_eq!(utxos.len(), 1);
+        assert_eq!(utxos[0].satoshis, 12_345);
+        assert_eq!(utxos[0].derivation_json.as_deref(), Some(deriv.as_str()));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

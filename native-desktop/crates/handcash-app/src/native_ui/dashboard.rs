@@ -7,9 +7,10 @@ use crate::machines::{DisplayCurrency, FiatCode, NavChild, NavSection, ToastNoti
 use crate::native_ui::bootstrap::project_brand_header;
 use crate::native_ui::panels::{
     project_burn_collectables, project_collectable_detail, project_collectables_section,
-    project_messages_panel, project_send_collectables, project_setting_subpage,
-    project_settings_section, project_swap_detail, project_swap_offers, project_swap_panel,
-    CollectablesState, DevicesState, LegacyImportState, MessagesState, SettingsSubState, SwapDraft,
+    project_dev_keys_panel, project_messages_panel, project_send_collectables,
+    project_setting_subpage, project_settings_section, project_swap_detail, project_swap_offers,
+    project_swap_panel, CollectablesState, DevKeysState, DevicesState, LegacyImportState,
+    MessagesState, SettingsSubState, SwapDraft,
 };
 use crate::native_ui::{project_text_overflow, ActionRegistry, InputField, TreeAction};
 use crate::state::{format_bsv, now_ms, AppServices, FxRates, SessionSummary, WalletSnapshot};
@@ -40,6 +41,7 @@ pub struct DashboardViewModel<'a> {
     pub messages: &'a MessagesState,
     pub legacy_import: &'a LegacyImportState,
     pub devices: &'a DevicesState,
+    pub dev_keys: &'a DevKeysState,
     pub settings_sub: &'a SettingsSubState,
     pub toast: &'a Option<ToastNotice>,
     pub logo: Option<ImageAttr>,
@@ -330,10 +332,14 @@ fn project_child(
         .class("wallet-nav-panel nav-child-stage")
         .children(|b, panel| match child {
             NavChild::Receive => {
+                let recv_addr = vm
+                    .services
+                    .derive_account_coin_address(crate::machines::MarketCoin::Bsv)
+                    .unwrap_or_else(|_| vm.profile.address.clone());
                 b.h2(panel).inline_style("margin:0;font-size:16px;").text("Receive");
                 b.p(panel)
                     .inline_style("margin:0;font-size:13px;opacity:0.8;")
-                    .text(format!("Address: {}", vm.profile.address));
+                    .text(format!("Address: {recv_addr}"));
                 b.p(panel)
                     .inline_style("margin:0;font-size:12px;opacity:0.7;")
                     .text(format!("Identity: {}", vm.profile.identity_key));
@@ -396,6 +402,7 @@ fn project_child(
             NavChild::Messages(peer) => {
                 project_messages_panel(b, panel, peer.as_deref(), vm, actions);
             }
+            NavChild::DevKeys => project_dev_keys_panel(b, panel, vm, actions),
             NavChild::Setting(sub) => project_setting_subpage(b, panel, *sub, vm, actions),
             other => {
                 b.h2(panel)
@@ -475,7 +482,18 @@ fn project_section(
         }
         NavSection::Apps => {
             let apps = vm.services.list_connected_apps();
-            b.h2(panel).inline_style("margin:0;font-size:16px;").text("Connected apps");
+            b.div(panel)
+                .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;")
+                .children(|b, head| {
+                    b.h2(head).inline_style("margin:0;font-size:16px;").text("Connected apps");
+                    let dev_btn = b
+                        .button(head)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text("Developer keys")
+                        .finish();
+                    actions.on_click(dev_btn, TreeAction::OpenChild(NavChild::DevKeys));
+                });
             if apps.is_empty() {
                 b.p(panel)
                     .class("empty-state")

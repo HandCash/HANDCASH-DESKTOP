@@ -1733,7 +1733,7 @@ pub fn AuthFlow(
 
                 if !is_locked && mode == AuthFormMode::Create {
                     p { class: "auth-alt",
-                        "Already have a wallet? "
+                        span { class: "auth-alt-sep", "Already have a wallet?" }
                         button {
                             r#type: "button",
                             class: "auth-alt-link",
@@ -1758,7 +1758,7 @@ pub fn AuthFlow(
                             },
                             "Migrate via BRC-100"
                         }
-                        " · New here? "
+                        span { class: "auth-alt-sep", "· New here?" }
                         button {
                             r#type: "button",
                             class: "auth-alt-link",

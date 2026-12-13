@@ -7,7 +7,7 @@ use crate::health::{dependency_health_alert, DependencyHealthSnapshot, HealthAle
 use crate::icons::{
     ActivityIcon, AppsIcon, ArcUsdGlyphIcon, BlockIcon, CheckIcon, CodeIcon, CoinGlyphIcon,
     CopyIcon, DarkModeIcon, DevicesIcon, DownloadIcon, EncryptIcon, ExpandMoreIcon, FileIcon,
-    FingerprintIcon, InfoIcon, LaunchIcon, LightModeIcon, LockIcon, LtcGlyphIcon, MonitorIcon,
+    FingerprintIcon, GlobeIcon, InfoIcon, LaunchIcon, LightModeIcon, LockIcon, LtcGlyphIcon, MonitorIcon,
     PaletteIcon, RefreshIcon, RepeatIcon, ScanQrIcon, ScreenshotIcon, SystemUpdateIcon,
     TouchAppIcon, VolumeUpIcon, WarningIcon,
 };
@@ -724,7 +724,7 @@ pub fn ReceivePanel(
                                     tone: "error",
                                 })),
                             },
-                            "{value}"
+                            span { class: "receive-address-text", "{value}" }
                         }
                     }
                     p { class: "receive-eta-row", "data-native": "",
@@ -829,7 +829,6 @@ pub fn IdentityCards(
                             key: "{c.id}",
                             r#type: "button",
                             class: "id-card",
-                            style: "display: flex; flex-direction: column; justify-content: space-between; align-items: stretch; text-align: left;",
                             "data-aeon-part": "card",
                             "data-aeon-state": "{c.kind}",
                             "data-own": "{own_str}",
@@ -843,31 +842,28 @@ pub fn IdentityCards(
                                     }));
                                 }
                             },
-                            span { class: "id-card-top", style: "display: flex; flex-direction: row; justify-content: space-between; align-items: center; width: 100%; gap: 10px;",
+                            span { class: "id-card-top",
                                 span { class: "id-card-title", "{c.title}" }
                                 span { class: "id-card-kind", "{kind_label}" }
                             }
-                            span { class: "id-card-chip", style: "align-self: flex-start; flex-shrink: 0;", "aria-hidden": "true" }
+                            span { class: "id-card-chip", "aria-hidden": "true" }
                             span {
                                 class: "id-card-number mono",
-                                style: "display: flex; flex-direction: column; align-items: stretch; width: 100%; gap: 4px;",
                                 for (r, row) in c.groups.chunks(4).enumerate() {
                                     span {
                                         key: "{r}",
                                         class: "id-card-number-row",
-                                        style: "display: flex; flex-direction: row; justify-content: space-between; align-items: center; width: 100%; gap: 8px;",
                                         for (i, g) in row.iter().enumerate() {
                                             span { key: "{i}", "{g}" }
                                         }
                                     }
                                 }
                             }
-                            span { class: "id-card-bottom", style: "display: flex; flex-direction: row; justify-content: space-between; align-items: center; width: 100%; gap: 10px;",
+                            span { class: "id-card-bottom",
                                 span { class: "id-card-holder", "{c.holder}" }
                                 if c.kind == "handle" {
                                     span {
                                         class: "id-card-mark id-card-mark-ipt",
-                                        style: "display: inline-flex; align-items: center; justify-content: center; color: rgba(255, 255, 255, 0.92); background: none;",
                                         "aria-hidden": "true",
                                         crate::icons::HandCashMarkIcon { size: 24 }
                                     }
@@ -932,20 +928,18 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
 
                 section { class: "identity-card", aria_label: "Wallet identity",
                     div { class: "identity-hero",
-                        style: "display:flex;flex-direction:row;align-items:stretch;gap:12px;width:100%;min-width:0;",
                         div { class: "identity-qr",
                             div { class: "identity-qr-frame",
                                 img {
+                                    class: "identity-qr-img",
                                     src: "{qr_src}", "aeon-image": qr_pixels,
                                     width: "112", height: "112",
-                                    style: "width:112px;height:112px;flex-shrink:0;",
                                     alt: "Identity QR",
                                 }
                             }
                         }
                         div {
                             class: "identity-meta",
-                            style: "display:flex;flex-direction:column;justify-content:center;align-items:flex-start;gap:8px;flex:1;min-width:0;",
                             ul { class: "identity-list",
                                 li { class: "identity-field",
                                     span { class: "identity-field-label", "Network" }
@@ -972,19 +966,34 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                                 }
                             }
                             if !has_claimed_handle {
-                                button::Root {
-                                    variant: button::ButtonVariant::Ghost,
-                                    class: "btn btn-ghost identity-claim-btn",
-                                    onclick: move |_| {
-                                        if let Err(e) = open_external_url("https://handcash.io") {
-                                            toast.set(Some(ToastNotice {
-                                                title: "Claim handle".into(),
-                                                body: Some(e),
-                                                tone: "error",
-                                            }));
+                                {
+                                    let svc_claim = try_use_context::<Arc<AppServices>>();
+                                    rsx! {
+                                        button::Root {
+                                            variant: button::ButtonVariant::Ghost,
+                                            class: "btn btn-ghost identity-claim-btn",
+                                            onclick: move |_| {
+                                                let res = if let Some(ref svc) = svc_claim {
+                                                    crate::ui::app_browser::open_url_with_preference(
+                                                        svc,
+                                                        "https://handcash.io",
+                                                        Some("HandCash"),
+                                                        None,
+                                                    )
+                                                } else {
+                                                    open_external_url("https://handcash.io")
+                                                };
+                                                if let Err(e) = res {
+                                                    toast.set(Some(ToastNotice {
+                                                        title: "Claim handle".into(),
+                                                        body: Some(e),
+                                                        tone: "error",
+                                                    }));
+                                                }
+                                            },
+                                            button::Label { "Claim handle" }
                                         }
-                                    },
-                                    button::Label { "Claim handle" }
+                                    }
                                 }
                             }
                         }
@@ -1230,7 +1239,6 @@ pub fn PublicIdentitiesPanel(
     rsx! {
         section {
             class: "identity-card identity-compose",
-            style: "display: flex; flex-direction: column; gap: 8px; width: 100%; min-width: 0;",
             "data-aeon-scope": "public-identities",
             "data-aeon-state": "{pub_state_attr}",
             aria_label: "Public identities",
@@ -1245,12 +1253,11 @@ pub fn PublicIdentitiesPanel(
             div {
                 "data-aeon-part": "actions",
                 "data-aeon-state": "idle",
-                style: "display: flex; flex-direction: column; gap: 8px; width: 100%; min-width: 0;",
                 if pub_state == PublicIdentitiesState::Browsing {
                     div {
                         class: "public-identities-head",
                         "data-aeon-part": "head",
-                        style: if *more_open.read() { "position: relative; z-index: 50;" } else { "position: relative;" },
+                        "data-menu-open": if *more_open.read() { Some("true") } else { None },
                         onkeydown: move |e: KeyboardEvent| {
                             if e.key() == Key::Escape && *more_open.read() {
                                 e.stop_propagation();
@@ -1273,8 +1280,8 @@ pub fn PublicIdentitiesPanel(
                         }
                         if *more_open.read() {
                             div {
-                                class: "wallet-account-dropdown",
-                                style: "width: 220px; min-width: 220px; padding: 6px;",
+                                id: "identity-more-dropdown",
+                                class: "wallet-account-dropdown identity-more-dropdown",
                                 role: "menu",
                                 onclick: move |e| e.stop_propagation(),
                                 button {
@@ -1458,15 +1465,15 @@ pub fn PublicIdentitiesPanel(
                                         key: "{ik}",
                                         "data-aeon-part": "record",
                                         "data-aeon-state": "{rec_state}",
-                                        style: if row_menu_open { "position: relative; z-index: 50;" } else { "position: relative;" },
+                                        "data-menu-open": if row_menu_open { Some("true") } else { None },
                                         span { class: "public-identity-avatar", "aria-hidden": "true",
                                             if let Some(ref src) = img_avatar {
                                                 img {
+                                                    class: "public-identity-avatar-img",
                                                     src: "{src}",
                                                     alt: "",
                                                     width: "40",
                                                     height: "40",
-                                                    style: "border-radius: 50%; object-fit: cover;",
                                                 }
                                             } else {
                                                 ProfileIdenticon { id: profile_id.clone(), size: 40 }
@@ -1552,8 +1559,7 @@ pub fn PublicIdentitiesPanel(
                                             }
                                             if row_menu_open {
                                                 div {
-                                                    class: "wallet-account-dropdown",
-                                                    style: "width: 220px; min-width: 220px; padding: 6px;",
+                                                    class: "wallet-account-dropdown identity-row-dropdown",
                                                     role: "menu",
                                                     onkeydown: move |e: KeyboardEvent| {
                                                         if e.key() == Key::Escape {
@@ -2100,13 +2106,17 @@ pub fn SettingsPanel(
         AppearancePreference::Light => MachineAppearance::Light,
     };
     let init_sound = services.sfx_enabled();
+    let init_in_app_browser = crate::embedded_webview::is_in_app_browser_enabled(&services);
     use_hook(move || {
         prefs_chart.send(SettingsPreferencesEvent::Sync(SettingsPreferences {
             appearance: init_appearance,
             sound: init_sound,
+            in_app_browser: init_in_app_browser,
         }));
     });
     let sfx_now = prefs_chart.context().sound;
+    let in_app_browser_now = prefs_chart.context().in_app_browser;
+    let in_app_browser_available = crate::embedded_webview::is_embedded_webview_available();
     let mut updater_rev = use_signal(|| 0u64);
     let _ = *updater_rev.read();
     let updater_status = services.updater.status();
@@ -2161,11 +2171,13 @@ pub fn SettingsPanel(
         health_view.summary.clone()
     };
 
+    let settings_state_attr = prefs_chart.state_attr();
+
     rsx! {
         div {
             class: "nav-section-body settings-nav settings-with-scroll",
             "data-aeon-scope": "settings",
-            div { class: "connected-panel-head settings-panel-head",
+            "data-aeon-state": "{settings_state_attr}",            div { class: "connected-panel-head settings-panel-head",
                 h2 { "Settings" }
             }
             div { class: "settings-scroll-body",
@@ -2220,8 +2232,8 @@ pub fn SettingsPanel(
                 crate::ui::primitives::SettingsSection {
                     title: "Preferences".to_string(),
                     part: "preferences",
-                    style: if fiat_open {
-                        Some("position: relative; z-index: 50;".to_string())
+                    class: if fiat_open {
+                        Some("is-menu-open".to_string())
                     } else {
                         None
                     },
@@ -2313,7 +2325,7 @@ pub fn SettingsPanel(
                         }
 
                         li {
-                            style: if fiat_open { "position: relative; z-index: 50;" } else { "position: relative;" },
+                            class: if fiat_open { "settings-fiat-row is-menu-open" } else { "settings-fiat-row" },
                             list_row::Root { "data-aeon-layout": "control",
                                 list_row::Leading {
                                     span { class: "settings-row-icon", "data-tone": "default",
@@ -2344,8 +2356,7 @@ pub fn SettingsPanel(
                                                 r#type: "button",
                                                 role: "switch",
                                                 aria_checked: sfx_now,
-                                                class: "settings-icon-toggle-btn",
-                                                style: "padding: 4px 10px; min-width: 52px;",
+                                                class: "settings-icon-toggle-btn settings-sfx-toggle",
                                                 "data-selected": if sfx_now { Some("") } else { None },
                                                 onclick: move |_| {
                                                     let next = !sfx_now;
@@ -2359,6 +2370,48 @@ pub fn SettingsPanel(
                                         }
                                     }
                                 }
+                            }
+                        }
+
+                        crate::ui::primitives::SettingsControlRow {
+                            icon: Some(rsx! { GlobeIcon { size: 20 } }),
+                            label: "Browser".to_string(),
+                            description: Some(if !in_app_browser_available {
+                                "Opens apps and links in your system browser (in-app browser helper not installed).".to_string()
+                            } else if in_app_browser_now {
+                                "Opens apps and links in HandCash’s isolated in-app browser with BRC-100 bridge.".to_string()
+                            } else {
+                                "Opens apps and links in your system browser. Switch to In-app for an isolated window inside HandCash.".to_string()
+                            }),
+                            crate::ui::primitives::SettingsIconToggle {
+                                aria_label: "Browser".to_string(),
+                                value: if in_app_browser_available && in_app_browser_now {
+                                    "in-app".to_string()
+                                } else {
+                                    "external".to_string()
+                                },
+                                on_change: {
+                                    let svc_browser = Arc::clone(&services);
+                                    move |next: String| {
+                                        let use_in_app = in_app_browser_available && next == "in-app";
+                                        prefs_chart.send(SettingsPreferencesEvent::Choose(
+                                            SettingsPreferencePath::InAppBrowser(use_in_app),
+                                        ));
+                                        crate::embedded_webview::set_in_app_browser_enabled(&svc_browser, use_in_app);
+                                    }
+                                },
+                                options: vec![
+                                    crate::ui::primitives::SettingsIconToggleOption {
+                                        value: "external".to_string(),
+                                        label: "System".to_string(),
+                                        icon: rsx! { LaunchIcon { size: 16 } },
+                                    },
+                                    crate::ui::primitives::SettingsIconToggleOption {
+                                        value: "in-app".to_string(),
+                                        label: "In-app".to_string(),
+                                        icon: rsx! { GlobeIcon { size: 16 } },
+                                    },
+                                ],
                             }
                         }
 
@@ -2967,28 +3020,45 @@ fn WalletHealthPanel(
                                     "data-aeon-part": "heal-action",
                                     "data-aeon-state": "{cur_heal_state}",
                                     onclick: move |_| {
-                                        heal_state.set("running");
-                                        match svc_heal.heal_wallet_utxos() {
-                                            Ok(summary) => {
-                                                heal_summary.set(Some(summary.clone()));
-                                                heal_state.set("done");
-                                                snapshot.set(svc_heal.read_snapshot());
-                                                toast.set(Some(ToastNotice {
-                                                    title: "Wallet UTXOs healed".into(),
-                                                    body: Some(summary),
-                                                    tone: "success",
-                                                }));
-                                            }
-                                            Err(e) => {
-                                                heal_summary.set(Some(e.clone()));
-                                                heal_state.set("error");
-                                                toast.set(Some(ToastNotice {
-                                                    title: "Heal failed".into(),
-                                                    body: Some(e),
-                                                    tone: "error",
-                                                }));
-                                            }
+                                        if *heal_state.peek() == "running" {
+                                            return;
                                         }
+                                        heal_state.set("running");
+                                        let svc_run = Arc::clone(&svc_heal);
+                                        spawn(async move {
+                                            let svc_bg = Arc::clone(&svc_run);
+                                            let res = svc_run
+                                                .engine
+                                                .runtime_handle()
+                                                .spawn(async move {
+                                                    svc_bg.heal_wallet_utxos_async().await
+                                                })
+                                                .await
+                                                .unwrap_or_else(|e| {
+                                                    Err(format!("Heal task failed: {e}"))
+                                                });
+                                            match res {
+                                                Ok(summary) => {
+                                                    heal_summary.set(Some(summary.clone()));
+                                                    heal_state.set("done");
+                                                    snapshot.set(svc_run.read_snapshot());
+                                                    toast.set(Some(ToastNotice {
+                                                        title: "Wallet UTXOs healed".into(),
+                                                        body: Some(summary),
+                                                        tone: "success",
+                                                    }));
+                                                }
+                                                Err(e) => {
+                                                    heal_summary.set(Some(e.clone()));
+                                                    heal_state.set("error");
+                                                    toast.set(Some(ToastNotice {
+                                                        title: "Heal failed".into(),
+                                                        body: Some(e),
+                                                        tone: "error",
+                                                    }));
+                                                }
+                                            }
+                                        });
                                     },
                                     button::Label {
                                         if cur_heal_state == "running" { "Healing…" } else { "Heal" }
