@@ -63,11 +63,11 @@
       <stop offset="55%" stop-color="#38D385" stop-opacity="0.08"/>
       <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="conn-grade-b" x1="0%" y1="0%" x2="100%" y2="0%">
+    <linearGradient id="conn-relay" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#56FF97" stop-opacity="0.95"/>
       <stop offset="100%" stop-color="#38D385" stop-opacity="0.85"/>
     </linearGradient>
-    <linearGradient id="conn-grade-c" x1="0%" y1="0%" x2="100%" y2="0%">
+    <linearGradient id="conn-verifiable" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#56FF97" stop-opacity="0.85"/>
       <stop offset="100%" stop-color="#7CD9AE" stop-opacity="0.75"/>
     </linearGradient>
@@ -136,7 +136,7 @@
   <rect x="0" y="898" width="1600" height="2" fill="url(#hc-hairline)"/>
 
   <!-- ========================================================= -->
-  <!-- ZONE 1: HEADER BAND (HEADLINE + 3-GRADE TRUST MODEL)      -->
+  <!-- ZONE 1: HEADER BAND (HEADLINE + TRUST BOUNDARY MODEL)     -->
   <!-- ========================================================= -->
   <g id="header">
     <!-- Eyebrow kicker -->
@@ -150,37 +150,37 @@
     <!-- Punchy Subheadline -->
     <text x="64" y="140" class="font-sans" fill="#B2C5BA" font-size="19.5" font-weight="500" letter-spacing="0.1" text-rendering="geometricPrecision">Replaceable providers, never gatekeepers — credible exit at every layer.</text>
 
-    <!-- Compact Three-Grade Trust Model Legend Card -->
-    <g transform="translate(996 36)">
-      <rect x="0" y="0" width="540" height="114" rx="14" fill="#06110B" stroke="#56FF97" stroke-opacity="0.22" stroke-width="1.2"/>
-      <text x="20" y="24" class="font-sans" fill="#7E9A8C" font-size="10.5" font-weight="700" letter-spacing="2.2">THREE-GRADE TRUST MODEL</text>
-      <line x1="20" y1="33" x2="520" y2="33" stroke="#56FF97" stroke-opacity="0.12" stroke-width="1"/>
+    <!-- Compact Trust Boundary Model Legend Card -->
+    <g transform="translate(972 36)">
+      <rect x="0" y="0" width="564" height="114" rx="14" fill="#06110B" stroke="#56FF97" stroke-opacity="0.22" stroke-width="1.2"/>
+      <text x="20" y="24" class="font-sans" fill="#7E9A8C" font-size="10.5" font-weight="700" letter-spacing="2.2">TRUST BOUNDARY MODEL</text>
+      <line x1="20" y1="33" x2="544" y2="33" stroke="#56FF97" stroke-opacity="0.12" stroke-width="1"/>
 
-      <!-- Grade A -->
+      <!-- Custody -->
       <g transform="translate(20 45)">
-        <rect x="0" y="0" width="72" height="20" rx="10" fill="#56FF97"/>
-        <text x="36" y="14" text-anchor="middle" class="font-sans" fill="#03150A" font-size="10.5" font-weight="800" letter-spacing="0.9">GRADE A</text>
-        <text x="0" y="38" class="font-sans" fill="#FFFFFF" font-size="13.5" font-weight="700">Chain Custody</text>
+        <rect x="0" y="0" width="78" height="20" rx="10" fill="#56FF97"/>
+        <text x="39" y="13.6" text-anchor="middle" class="font-sans" fill="#03150A" font-size="10" font-weight="800" letter-spacing="0.8">CUSTODY</text>
+        <text x="0" y="38" class="font-sans" fill="#FFFFFF" font-size="13.5" font-weight="700">Spend Authority</text>
         <text x="0" y="55" class="font-sans" fill="#8EA699" font-size="11.5" font-weight="500">Local keys &amp; UTXOs</text>
       </g>
 
-      <line x1="183" y1="46" x2="183" y2="100" stroke="#56FF97" stroke-opacity="0.14" stroke-width="1"/>
+      <line x1="188" y1="46" x2="188" y2="100" stroke="#56FF97" stroke-opacity="0.14" stroke-width="1"/>
 
-      <!-- Grade B -->
-      <g transform="translate(199 45)">
-        <rect x="0" y="0" width="72" height="20" rx="10" fill="#0B2417" stroke="#38D385" stroke-opacity="0.75" stroke-width="1.1"/>
-        <text x="36" y="14" text-anchor="middle" class="font-sans" fill="#56FF97" font-size="10.5" font-weight="700" letter-spacing="0.9">GRADE B</text>
-        <text x="0" y="38" class="font-sans" fill="#FFFFFF" font-size="13.5" font-weight="700">Identity Relay</text>
-        <text x="0" y="55" class="font-sans" fill="#8EA699" font-size="11.5" font-weight="500">Encrypted E2EE only</text>
+      <!-- Blind Relay -->
+      <g transform="translate(204 45)">
+        <rect x="0" y="0" width="104" height="20" rx="10" fill="#0B2417" stroke="#38D385" stroke-opacity="0.75" stroke-width="1.1"/>
+        <text x="52" y="13.6" text-anchor="middle" class="font-sans" fill="#56FF97" font-size="10" font-weight="700" letter-spacing="0.8">BLIND RELAY</text>
+        <text x="0" y="38" class="font-sans" fill="#FFFFFF" font-size="13.5" font-weight="700">Encrypted Transit</text>
+        <text x="0" y="55" class="font-sans" fill="#8EA699" font-size="11.5" font-weight="500">E2EE &amp; zero custody</text>
       </g>
 
-      <line x1="362" y1="46" x2="362" y2="100" stroke="#56FF97" stroke-opacity="0.14" stroke-width="1"/>
+      <line x1="364" y1="46" x2="364" y2="100" stroke="#56FF97" stroke-opacity="0.14" stroke-width="1"/>
 
-      <!-- Grade C -->
-      <g transform="translate(378 45)">
-        <rect x="0" y="0" width="72" height="20" rx="10" fill="#0C1813" stroke="#8ABAA3" stroke-opacity="0.55" stroke-width="1.1"/>
-        <text x="36" y="14" text-anchor="middle" class="font-sans" fill="#B8DEC9" font-size="10.5" font-weight="700" letter-spacing="0.9">GRADE C</text>
-        <text x="0" y="38" class="font-sans" fill="#FFFFFF" font-size="13.5" font-weight="700">Oracle / Cache</text>
+      <!-- Open Indexer -->
+      <g transform="translate(380 45)">
+        <rect x="0" y="0" width="116" height="20" rx="10" fill="#0C1813" stroke="#8ABAA3" stroke-opacity="0.55" stroke-width="1.1"/>
+        <text x="58" y="13.6" text-anchor="middle" class="font-sans" fill="#B8DEC9" font-size="10" font-weight="700" letter-spacing="0.8">OPEN INDEXER</text>
+        <text x="0" y="38" class="font-sans" fill="#FFFFFF" font-size="13.5" font-weight="700">Open Cache &amp; SPV</text>
         <text x="0" y="55" class="font-sans" fill="#8EA699" font-size="11.5" font-weight="500">Verified locally</text>
       </g>
     </g>
@@ -190,7 +190,7 @@
   </g>
 
   <!-- ========================================================= -->
-  <!-- ZONE 2A: LEFT HERO HUB — ON-DEVICE WALLET (GRADE A)       -->
+  <!-- ZONE 2A: LEFT HERO HUB — ON-DEVICE WALLET (CUSTODY)       -->
   <!-- ========================================================= -->
   <g id="wallet-hub">
     <!-- Outer glow + vault frame -->
@@ -199,11 +199,11 @@
     <rect x="124" y="195" width="368" height="2" fill="url(#hc-hairline)"/>
 
     <!-- Vault card header strip -->
-    <rect x="88" y="217" width="216" height="26" rx="13" fill="#56FF97"/>
-    <text x="196" y="234" text-anchor="middle" class="font-sans" fill="#03150A" font-size="11.5" font-weight="800" letter-spacing="1.1">GRADE A  ·  CHAIN CUSTODY</text>
+    <rect x="88" y="217" width="186" height="26" rx="13" fill="#56FF97"/>
+    <text x="181" y="234" text-anchor="middle" class="font-sans" fill="#03150A" font-size="11.5" font-weight="800" letter-spacing="1.1">ON-DEVICE CUSTODY</text>
 
     <circle cx="404" cy="230" r="3.5" fill="#56FF97"/>
-    <text x="415" y="234" class="font-sans" fill="#56FF97" font-size="11.5" font-weight="700" letter-spacing="1.6">ON-DEVICE VAULT</text>
+    <text x="415" y="234" class="font-sans" fill="#56FF97" font-size="11.5" font-weight="700" letter-spacing="1.6">SOVEREIGN VAULT</text>
 
     <!-- Bespoke Centerpiece Architectural Illustration (cx=308, cy=344) -->
     <g id="vault-illustration">
@@ -346,11 +346,11 @@
 
     <!-- Crisp foreground Bezier connectors -->
     <line x1="552" y1="477" x2="614" y2="477" stroke="#56FF97" stroke-width="2.4"/>
-    <path d="M 662 477 C 702 477, 700 245, 740 245" stroke="url(#conn-grade-b)" stroke-width="2.1"/>
-    <path d="M 662 477 C 702 477, 700 361, 740 361" stroke="url(#conn-grade-b)" stroke-width="2.1"/>
-    <path d="M 662 477 L 740 477" stroke="url(#conn-grade-c)" stroke-width="2.1"/>
-    <path d="M 662 477 C 702 477, 700 593, 740 593" stroke="url(#conn-grade-c)" stroke-width="2.1"/>
-    <path d="M 662 477 C 702 477, 700 709, 740 709" stroke="url(#conn-grade-c)" stroke-width="2.1"/>
+    <path d="M 662 477 C 702 477, 700 245, 740 245" stroke="url(#conn-relay)" stroke-width="2.1"/>
+    <path d="M 662 477 C 702 477, 700 361, 740 361" stroke="url(#conn-relay)" stroke-width="2.1"/>
+    <path d="M 662 477 L 740 477" stroke="url(#conn-verifiable)" stroke-width="2.1"/>
+    <path d="M 662 477 C 702 477, 700 593, 740 593" stroke="url(#conn-verifiable)" stroke-width="2.1"/>
+    <path d="M 662 477 C 702 477, 700 709, 740 709" stroke="url(#conn-verifiable)" stroke-width="2.1"/>
 
     <!-- Port anchor on Vault right edge -->
     <circle cx="552" cy="477" r="5.5" fill="#041009" stroke="#56FF97" stroke-width="2.2"/>
@@ -378,7 +378,7 @@
     <!-- LAYER 1: P2P Remittance & Messaging (y=195..295, cy=245) -->
     <g transform="translate(740 195)">
       <rect x="0" y="0" width="796" height="100" rx="14" fill="url(#layer-card-bg)" stroke="#38D385" stroke-opacity="0.38" stroke-width="1.2"/>
-      <!-- Left Grade Accent Bar -->
+      <!-- Left Role Accent Bar -->
       <rect x="0" y="16" width="3.5" height="68" rx="1.75" fill="#38D385"/>
 
       <!-- Icon Medallion: P2P Remittance & Encrypted Messaging -->
@@ -398,11 +398,11 @@
       <text x="96" y="81" class="font-mono" fill="#56FF97" font-size="12" font-weight="600">BRC-29  ·  BRC-33  ·  BRC-62/95  ·  BRC-150  ·  BRC-246</text>
 
       <!-- Right Swappable Host Column -->
-      <line x1="612" y1="18" x2="612" y2="82" stroke="#56FF97" stroke-opacity="0.14" stroke-width="1"/>
-      <rect x="630" y="18" width="146" height="23" rx="11.5" fill="#0B2417" stroke="#38D385" stroke-opacity="0.70" stroke-width="1"/>
-      <text x="703" y="33.5" text-anchor="middle" class="font-sans" fill="#56FF97" font-size="10.5" font-weight="700" letter-spacing="1">GRADE B  ·  RELAY</text>
-      <use href="#swappable-nodes" x="703" y="58"/>
-      <text x="703" y="82" text-anchor="middle" class="font-sans" fill="#9BB5A6" font-size="11.5" font-weight="600">Any Messagebox</text>
+      <line x1="600" y1="18" x2="600" y2="82" stroke="#56FF97" stroke-opacity="0.14" stroke-width="1"/>
+      <rect x="615" y="18" width="166" height="23" rx="11.5" fill="#0B2417" stroke="#38D385" stroke-opacity="0.70" stroke-width="1"/>
+      <text x="698" y="33.2" text-anchor="middle" class="font-sans" fill="#56FF97" font-size="9.8" font-weight="700" letter-spacing="0.8">BLIND RELAY</text>
+      <use href="#swappable-nodes" x="698" y="58"/>
+      <text x="698" y="82" text-anchor="middle" class="font-sans" fill="#9BB5A6" font-size="11.5" font-weight="600">Any Messagebox</text>
     </g>
 
     <!-- LAYER 2: Encrypted Backup & Recovery (y=311..411, cy=361) -->
@@ -426,11 +426,11 @@
       <text x="96" y="81" class="font-mono" fill="#56FF97" font-size="12" font-weight="600">BRC-38  ·  BRC-39  ·  BRC-140  ·  BRC-154</text>
 
       <!-- Right Swappable Host Column -->
-      <line x1="612" y1="18" x2="612" y2="82" stroke="#56FF97" stroke-opacity="0.14" stroke-width="1"/>
-      <rect x="630" y="18" width="146" height="23" rx="11.5" fill="#0B2417" stroke="#38D385" stroke-opacity="0.70" stroke-width="1"/>
-      <text x="703" y="33.5" text-anchor="middle" class="font-sans" fill="#56FF97" font-size="10.5" font-weight="700" letter-spacing="1">GRADE B  ·  BACKUP</text>
-      <use href="#swappable-nodes" x="703" y="58"/>
-      <text x="703" y="82" text-anchor="middle" class="font-sans" fill="#9BB5A6" font-size="11.5" font-weight="600">Pluggable Holders</text>
+      <line x1="600" y1="18" x2="600" y2="82" stroke="#56FF97" stroke-opacity="0.14" stroke-width="1"/>
+      <rect x="615" y="18" width="166" height="23" rx="11.5" fill="#0B2417" stroke="#38D385" stroke-opacity="0.70" stroke-width="1"/>
+      <text x="698" y="33.2" text-anchor="middle" class="font-sans" fill="#56FF97" font-size="9.8" font-weight="700" letter-spacing="0.8">ENCRYPTED BACKUP</text>
+      <use href="#swappable-nodes" x="698" y="58"/>
+      <text x="698" y="82" text-anchor="middle" class="font-sans" fill="#9BB5A6" font-size="11.5" font-weight="600">Pluggable Holders</text>
     </g>
 
     <!-- LAYER 3: Open Overlay Discovery (y=427..527, cy=477) -->
@@ -452,11 +452,11 @@
       <text x="96" y="81" class="font-mono" fill="#8BE5BC" font-size="12" font-weight="600">BRC-22  ·  BRC-24  ·  BRC-48</text>
 
       <!-- Right Swappable Host Column -->
-      <line x1="612" y1="18" x2="612" y2="82" stroke="#56FF97" stroke-opacity="0.14" stroke-width="1"/>
-      <rect x="630" y="18" width="146" height="23" rx="11.5" fill="#0B1A14" stroke="#7CD9AE" stroke-opacity="0.55" stroke-width="1"/>
-      <text x="703" y="33.5" text-anchor="middle" class="font-sans" fill="#B5E6CE" font-size="10.5" font-weight="700" letter-spacing="1">GRADE C  ·  ORACLE</text>
-      <use href="#swappable-nodes" x="703" y="58"/>
-      <text x="703" y="82" text-anchor="middle" class="font-sans" fill="#9BB5A6" font-size="11.5" font-weight="600">Any Overlay Host</text>
+      <line x1="600" y1="18" x2="600" y2="82" stroke="#56FF97" stroke-opacity="0.14" stroke-width="1"/>
+      <rect x="615" y="18" width="166" height="23" rx="11.5" fill="#0B1A14" stroke="#7CD9AE" stroke-opacity="0.55" stroke-width="1"/>
+      <text x="698" y="33.2" text-anchor="middle" class="font-sans" fill="#B5E6CE" font-size="9.8" font-weight="700" letter-spacing="0.8">VERIFIABLE OVERLAY</text>
+      <use href="#swappable-nodes" x="698" y="58"/>
+      <text x="698" y="82" text-anchor="middle" class="font-sans" fill="#9BB5A6" font-size="11.5" font-weight="600">Any Overlay Host</text>
     </g>
 
     <!-- LAYER 4: Content-Addressed Storage (y=543..643, cy=593) -->
@@ -477,11 +477,11 @@
       <text x="96" y="81" class="font-mono" fill="#8BE5BC" font-size="12" font-weight="600">BRC-26 UHRP  ·  BRC-248</text>
 
       <!-- Right Swappable Host Column -->
-      <line x1="612" y1="18" x2="612" y2="82" stroke="#56FF97" stroke-opacity="0.14" stroke-width="1"/>
-      <rect x="630" y="18" width="146" height="23" rx="11.5" fill="#0B1A14" stroke="#7CD9AE" stroke-opacity="0.55" stroke-width="1"/>
-      <text x="703" y="33.5" text-anchor="middle" class="font-sans" fill="#B5E6CE" font-size="10.5" font-weight="700" letter-spacing="1">GRADE C  ·  MIRROR</text>
-      <use href="#swappable-nodes" x="703" y="58"/>
-      <text x="703" y="82" text-anchor="middle" class="font-sans" fill="#9BB5A6" font-size="11.5" font-weight="600">Hash-Verified Host</text>
+      <line x1="600" y1="18" x2="600" y2="82" stroke="#56FF97" stroke-opacity="0.14" stroke-width="1"/>
+      <rect x="615" y="18" width="166" height="23" rx="11.5" fill="#0B1A14" stroke="#7CD9AE" stroke-opacity="0.55" stroke-width="1"/>
+      <text x="698" y="33.2" text-anchor="middle" class="font-sans" fill="#B5E6CE" font-size="9.8" font-weight="700" letter-spacing="0.8">HASH-VERIFIED MIRROR</text>
+      <use href="#swappable-nodes" x="698" y="58"/>
+      <text x="698" y="82" text-anchor="middle" class="font-sans" fill="#9BB5A6" font-size="11.5" font-weight="600">Any Content Host</text>
     </g>
 
     <!-- LAYER 5: Open Connect & Federated SPV (y=659..759, cy=709) -->
@@ -508,11 +508,11 @@
       <text x="96" y="81" class="font-mono" fill="#8BE5BC" font-size="12" font-weight="600">BRC-100  ·  BRC-62/74  ·  E2EE RELAY  ·  SPV INDEXERS</text>
 
       <!-- Right Swappable Host Column -->
-      <line x1="612" y1="18" x2="612" y2="82" stroke="#56FF97" stroke-opacity="0.14" stroke-width="1"/>
-      <rect x="630" y="18" width="146" height="23" rx="11.5" fill="#0B1A14" stroke="#7CD9AE" stroke-opacity="0.55" stroke-width="1"/>
-      <text x="703" y="33.5" text-anchor="middle" class="font-sans" fill="#B5E6CE" font-size="10.5" font-weight="700" letter-spacing="1">GRADE C  ·  SPV</text>
-      <use href="#swappable-nodes" x="703" y="58"/>
-      <text x="703" y="82" text-anchor="middle" class="font-sans" fill="#9BB5A6" font-size="11.5" font-weight="600">Federated Nodes</text>
+      <line x1="600" y1="18" x2="600" y2="82" stroke="#56FF97" stroke-opacity="0.14" stroke-width="1"/>
+      <rect x="615" y="18" width="166" height="23" rx="11.5" fill="#0B1A14" stroke="#7CD9AE" stroke-opacity="0.55" stroke-width="1"/>
+      <text x="698" y="33.2" text-anchor="middle" class="font-sans" fill="#B5E6CE" font-size="9.8" font-weight="700" letter-spacing="0.8">FEDERATED SPV</text>
+      <use href="#swappable-nodes" x="698" y="58"/>
+      <text x="698" y="82" text-anchor="middle" class="font-sans" fill="#9BB5A6" font-size="11.5" font-weight="600">Multi-Provider Nodes</text>
     </g>
 
     <!-- Crisp port connectors layered cleanly above right card borders -->
@@ -562,8 +562,8 @@
     <line x1="396" y1="810" x2="396" y2="850" stroke="#56FF97" stroke-opacity="0.28" stroke-width="1.2"/>
 
     <!-- Core Takeaway Message -->
-    <text x="424" y="826" class="font-sans" fill="#FFFFFF" font-size="16.5" font-weight="700">If BRC-CLOUD disappeared tomorrow, your funds stay verifiable and spendable.</text>
-    <text x="424" y="849" class="font-sans" fill="#8EA89A" font-size="13" font-weight="500">Standardize boundaries, not internals  ·  Local fail-closed verification  ·  Zero API-key tolls</text>
+    <text x="424" y="826" class="font-sans" fill="#FFFFFF" font-size="16.5" font-weight="700">Your wallet works across all your devices — with or without us.</text>
+    <text x="424" y="849" class="font-sans" fill="#8EA89A" font-size="13" font-weight="500">Standardize boundaries, not internals  ·  Local fail-closed verification  ·  No vendor lock-in</text>
 
     <!-- Right Brand Tagline Pill -->
     <rect x="1232" y="812" width="278" height="36" rx="18" fill="#0A2215" stroke="#56FF97" stroke-opacity="0.48" stroke-width="1.2"/>

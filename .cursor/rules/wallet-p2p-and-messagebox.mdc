@@ -1,5 +1,5 @@
 ---
-description: P2P grades, remittance vs latch state, messagebox (BRC-33 vs BRC-CLOUD)
+description: Trust boundaries (Custody / Blind Relay / Open Indexer), remittance vs latch state, messagebox (BRC-33 vs BRC-CLOUD)
 alwaysApply: true
 ---
 
@@ -10,9 +10,9 @@ Full plan: [`docs/wallet-p2p-messagebox.md`](../../docs/wallet-p2p-messagebox.md
 ## Vocabulary
 
 - **P2P** = counterparty gets value/facts without an indexer deciding ownership/identity.
-  - **A** chain custody (P2PKH tip)
-  - **B** identity messagebox (BRC-33; any host)
-  - **C** convenience (GorillaPool content, handle resolve)
+  - **Custody** — spend authority (local keys & P2PKH tip)
+  - **Blind Relay** — encrypted transit (BRC-33 messagebox; any host, zero custody)
+  - **Open Indexer** — open cache & SPV helpers (GorillaPool content, handle resolve; verified locally)
 - **BRC-150 remittance** (`customInstructions.provenance`) is **local** — does not travel on P2PKH. It is the **only** item authenticity/identity model; **BRC-156 (soft-latch) was cancelled and fully removed** — there is no on-chain latch companion.
 - Item tips are plain P2PKH; item identity/authenticity is the BRC-150 offline tip→origin proof, not on-chain state.
 - **Messagebox** = BRC-33 store-and-forward. **BRC-CLOUD is a convenience host**, not required for custody. Prefer resolved `messagebox` URL from handle resolve; do not hardcode our cloud as the only box forever. A live pair may upgrade to a WebRTC data channel (draft BRC-246 v2, `directSession/`): signed offer/answer ride box `session-upgrade`, the signature covers the SDP (so the DTLS fingerprint), and two installs of one identity pair by device id. The box stays the rendezvous and the offline inbox; an unacknowledged frame falls back to it. Never put an endpoint in a handle record; no native socket in either shell.
@@ -21,8 +21,8 @@ Full plan: [`docs/wallet-p2p-messagebox.md`](../../docs/wallet-p2p-messagebox.md
 
 ## When changing send / receive / chat
 
-1. Custody paths stay grade A; never gate collectable/BSV success on messagebox.
-2. Do not describe remittance as “sent to the peer” in UI copy — it does not ride P2PKH. The **item inbox envelope** is still how the peer gets identity: `notifyPeerItemIncoming` must attach BRC-150 remittance (`meta.provenance`) with the Atomic BEEF of this hop so receive can `verifyProvenanceForHeldTip` from the package. Batch cards also carry their exact output index; receive and outbox must not deduplicate distinct items by txid alone. Indexer / WhatsOnChain hydrate is grade **C** fallback for a lean origin body, not the send contract.
+1. Custody paths stay on-chain (Custody boundary); never gate collectable/BSV success on messagebox.
+2. Do not describe remittance as “sent to the peer” in UI copy — it does not ride P2PKH. The **item inbox envelope** is still how the peer gets identity: `notifyPeerItemIncoming` must attach BRC-150 remittance (`meta.provenance`) with the Atomic BEEF of this hop so receive can `verifyProvenanceForHeldTip` from the package. Batch cards also carry their exact output index; receive and outbox must not deduplicate distinct items by txid alone. Indexer / WhatsOnChain hydrate is an **Open Indexer** fallback for a lean origin body, not the send contract.
 3. Chat delivery takes a box base URL (`Friend.messagebox` → `deliverOutbound`); BRC-CLOUD is fallback only. Bodies are BRC-169 §7 / BRC-78 envelopes. A live WebRTC data channel (draft BRC-246) carries the same sealed chat. A box that serves the BRC-104 handshake gets BRC-103 sessions (`messageboxPeerAuth.ts`): a box that claims BRC-104 and fails it, or asks for certificates, is refused, and a box that passed is never downgraded in that run. Other boxes get `X-BRC33-*` (`messageboxAuth.ts`), plus `X-BRC103-*` on BRC-CLOUD only. Messagebox sessions never reveal certificates.
 4. Settings statecharts + `layers.ts` glossary must stay accurate if behaviour changes.
 5. Do not regress BRC-33 field names (`sender`, `messageIds`, `status: success`).

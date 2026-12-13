@@ -47,4 +47,4 @@ Each step ships alone, keeps reading the old store until the new one is confirme
 
 ## Not changed
 
-Custody stays grade A: chain plus toolbox decide what is spendable. Facts record what this wallet knows; they never mark data as proven without a complete proof (insight `proven-means-proven`). Refresh stays chain ingest; this is the history replica layer (`layers.ts`).
+Custody stays on-chain and local (Custody boundary): chain plus toolbox decide what is spendable. Facts record what this wallet knows; they never mark data as proven without a complete proof (insight `proven-means-proven`). Refresh stays chain ingest; this is the history replica layer (`layers.ts`).

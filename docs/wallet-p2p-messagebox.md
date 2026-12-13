@@ -13,11 +13,11 @@ Canvas (session): `wallet-io-master.canvas.tsx` tabs Transit / Messages / What P
 
 Counterparty can obtain **value or facts addressed to them** without a third party deciding **who owns what** or **what an item is**.
 
-| Grade | Meaning | Examples |
-|-------|---------|----------|
-| **A — Chain custody** | Facts on a tx found via payee address/key | P2PKH BSV and 1Sat item tips |
-| **B — Identity relay** | Store-and-forward to identityKey; operator must not decide meaning | BRC-33 messagebox (any host) |
-| **C — Convenience oracle** | Display / resolve helpers; not custody authority | GorillaPool `/content`; handle resolve host |
+| Trust boundary | Meaning | Examples |
+|----------------|---------|----------|
+| **Custody** | Spend authority — local keys and facts on a tx found via payee address/key | P2PKH BSV and 1Sat item tips |
+| **Blind Relay** | Encrypted transit — store-and-forward to identityKey with zero custody; operator must not decide meaning | BRC-33 messagebox (any host) |
+| **Open Indexer** | Open cache & SPV — display / resolve / discovery helpers verified locally; never custody authority | GorillaPool `/content`; handle resolve host |
 
 Device peer `:3340` and BRC-39 are **same-identity** sync — not counterparty P2P.
 
@@ -29,13 +29,13 @@ Device peer `:3340` and BRC-39 are **same-identity** sync — not counterparty P
 
 Item identity and authenticity use the BRC-150 offline tip→origin proof. There
 is no on-chain latch companion. GorillaPool after origin is known is **media
-CDN (grade C)**, not the custody or authenticity authority.
+CDN (Open Indexer)**, not the custody or authenticity authority.
 
 ### Messagebox
 
 Standard idea: **BRC-33 PeerServ** (send / list / ack), addressed via **BRC-169** resolve → identity key + **messagebox URL**.
 
-**BRC-CLOUD `/v1/messagebox` is a HandCash convenience host**, not the definition of messaging. Custody (A) must never require it.
+**BRC-CLOUD `/v1/messagebox` is a HandCash convenience host**, not the definition of messaging. Custody must never require it.
 
 Installs of one vault move accounts **device to device** (draft BRC-249). Each unlocked install keeps a **vault link** to the others: a BRC-246 session (`webrtpay/1`) on the vault identity (account 0), signalled in box **`vault-link`** (never `webrtpay_messages`, so chat sessions never answer it). The signed `release-request` / `release-accept` ride the link. Box **`account-holding`** on the account's own key carries them only when no link opens or a frame is not acked, and always carries `handover` parts sealed to self, so they wait for an offline holder. None of this is counterparty P2P, and it never gates a payment. A request that cannot reach the holder by either path fails the move, and nobody is asked to confirm one. Only the install holding an account acknowledges that account's messages.
 
@@ -86,15 +86,15 @@ nothing rides the messagebox. Settings shows money (basket `default`), items
 
 | Concern | Today | Target |
 |---------|-------|--------|
-| BSV / item-tip custody | Grade A P2PKH | Keep |
+| BSV / item-tip custody | Custody (P2PKH) | Keep |
 | Item identity / authenticity | BRC-150 v2 offline tip→origin proof | Keep; fail closed when proof cannot be verified |
-| BRC-150 remittance to peer | Inbox envelope `meta.provenance` + Atomic BEEF of this hop | Keep; receive verifies from the package. Indexer hydrate is C fallback for a slimmed origin body. Never gate chain custody on delivery |
+| BRC-150 remittance to peer | Inbox envelope `meta.provenance` + Atomic BEEF of this hop | Keep; receive verifies from the package. Indexer hydrate is an Open Indexer fallback for a slimmed origin body. Never gate chain custody on delivery |
 | Chat delivery | Resolved peer **messagebox URL**; BRC-CLOUD fallback; live draft-BRC-246 WebRTC data channel when both wallets are online | Keep box as rendezvous (signalling box `webrtpay_messages`; direct payments in `webrtpay_signals`) + offline inbox; the channel is the hot path |
 | Chat encryption | BRC-169 §7 envelope + BRC-78 content (legacy plaintext inbound still accepted) | Tolls / reachability policy; full Authrite Peer sessions |
 | Pay-into-messagebox (BRC-29 remittance) | **Used for HandCash peers** — tip / pay-sent / Send-to-friend | `brc29SendMachine`: `createAction` broadcasts immediately (toolbox/Babbage). Remittance ± inline `beefB64` on `sendMessage` (not `/files`). Inbox miss → outbox retry, not a second tx. Inbox not ACKed until ingest. The payment output records `notice: pending` until a delivery marks it `delivered` (`paymentNotice.ts`); that rides BRC-39 and the handover delta, so a restored device or new holder re-sends exactly the notices still owed. The outbox never drops an owed notice: misses back off from 30 s to hourly, a row leaves only when the record says delivered or the payment failed, the flush re-reads the records every 10 min, and after 20 misses the payment's details show it stalled with **Notify now**. Because the BRC-39 push waits 45 s after a send, the notice is also journaled once the payment is sealed, before it propagates (`noticeJournal.ts`: payee, derivation, Atomic BEEF up to 64 KB), and replicated sealed beside BRC-39 as `notices.journal` within seconds; a delivery writes a tombstone, and a queued notice a tombstone settled — on any device — is dropped unsent and its stale record marked delivered. A device lost in that window leaves the notice for the next one, which can hand the payee a payment that never reached a miner. A restore that replaces localState reconciles before the next payment (`paymentReconcile.ts`): pull the journal, re-queue every owed notice, list in Activity any journaled payment the restored history lost; a foreground send waits for it at most 20 s, then sends anyway. A lost payment is resumed, never re-made: its journaled BEEF goes through `registerSignedSend` (inputs sealed before the hold lifts, same txid propagated), its notice waits for the miner verdict, and a proven reject settles the notice unsent; without a BEEF its Activity row stays pending until the chain shows it. A displaced install tombstones and pushes the notices of the payments it voids at handover before voiding them, so a holder never hands their BEEF to a payee. Activity marks a payment whose notice is still owed ("Notifying recipient…", "needs attention" once stalled). The payee keeps one card per payment output. |
 | Item/token send | Plain P2PKH transaction + asset metadata | `signedSendLifecycle` owns the same durable miner/Arcade/BUMP relationship as BSV; `ItemSettlePath` only routes optional remittance/internalization |
-| Plain identity-address P2PKH | Pasted address / external wallet only; nothing this wallet writes locks there (BRC-42/43: a BRC-100 wallet never signs with its identity key) | Address-index scan + `fundWalletFromP2PKHOutpoints` fallback (grade C) for outputs others or earlier releases sent |
-| Inscription media | GP `/content/<origin>` | Keep as C; optional “fetch origin tx + parse” path when offline to GP |
+| Plain identity-address P2PKH | Pasted address / external wallet only; nothing this wallet writes locks there (BRC-42/43: a BRC-100 wallet never signs with its identity key) | Address-index scan + `fundWalletFromP2PKHOutpoints` fallback (Open Indexer) for outputs others or earlier releases sent |
+| Inscription media | GP `/content/<origin>` | Keep as Open Indexer; optional “fetch origin tx + parse” path when offline to GP |
 
 ---
 
@@ -144,12 +144,12 @@ nothing rides the messagebox. Settings shows money (basket `default`), items
 - Batch cards carry their exact output index. Receive merges every card sharing a
   txid before internalize, so each held output keeps its own name, origin, and
   BRC-150 remittance; the outbox likewise keys retries by txid + output index.
-- Slimming a fat mint origin to txid-only is a **size** fallback so the package still travels. Fetching that origin from an indexer is grade C, not the reason send omitted the proof.
-- Not a substitute for chain custody (A). Messagebox miss still retries the outbox; it does not create a second payment tx.
+- Slimming a fat mint origin to txid-only is a **size** fallback so the package still travels. Fetching that origin from an indexer is an Open Indexer fallback, not the reason send omitted the proof.
+- Not a substitute for on-chain Custody. Messagebox miss still retries the outbox; it does not create a second payment tx.
 
 ### Phase 5 — Handle trust (BRC-169)
 
-A handle is a convenience name for an identity key (grade C) **and**, in HandCash product terms, an **Issuer-Permissioned Token**: supply-1 `iptnft` (BRC-214 / draft BRC-253), issuer = the domain's BRC-169 handle certifier. It is never open BNT (`bntnft`). Resolve and the BRC-52 certificate stay the naming authority (grade C); the on-chain tip (when countersigned mode ships, `bnt-tokens.md` phase 4) is the transferable IPT. Until then Identity shows the certificate under the `iptnft` profile (`handleIpt.ts`) and does not mint a fake tip.
+A handle is a convenience name for an identity key (Open Indexer) **and**, in HandCash product terms, an **Issuer-Permissioned Token**: supply-1 `iptnft` (BRC-214 / draft BRC-253), issuer = the domain's BRC-169 handle certifier. It is never open BNT (`bntnft`). Resolve and the BRC-52 certificate stay the naming authority (Open Indexer); the on-chain tip (when countersigned mode ships, `bnt-tokens.md` phase 4) is the transferable IPT. Until then Identity shows the certificate under the `iptnft` profile (`handleIpt.ts`) and does not mint a fake tip.
 
 The wallet trusts the resolver's answer only as far as these checks go:
 

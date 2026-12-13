@@ -154,7 +154,7 @@ Local HTTP `127.0.0.1:2121` (HTTPS) / `:3321` (HTTP). `brc100Handler.ts` gates m
 
 ## Invariants
 
-- Custody paths stay grade A; never gate BSV/item success on messagebox.
+- Custody paths stay on-chain (Custody boundary); never gate BSV/item success on Blind Relay / messagebox.
 - No BRC-156 / soft-latch (withdrawn).
 - No catch covenant → P2PKH on item send.
 - BRC-29: one payment tx; inbox miss → remittance outbox retry only.
