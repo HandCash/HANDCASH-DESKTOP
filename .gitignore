@@ -23,10 +23,3 @@ tsconfig.tsbuildinfo
 # local scratch
 .release-*
 .feature-peer-chat/
-
-# consolidated mobile shell build artifacts
-mobile/node_modules/
-mobile/dist/
-mobile/android/
-mobile/ios/
-mobile/artifacts/

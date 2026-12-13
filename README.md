@@ -10,7 +10,7 @@ Official HandCash **desktop wallet (BETA)** — self-custodial, multi-coin, buil
 - **Built-in cross-chain swaps & experimental wrapping** — Swap between BSV, LTC, BCH, BTC, DOGE, and Arc USD via direct wallet-to-wallet atomic HTLC swaps (BRC-256 + offer book + watchtower) or the Exolix fixed-rate route (BSV/LTC/BCH/BTC/DOGE). Experimental Arc USDC → BNT-backed claim unit wrapping is available under **Settings → Labs → Wrap USDC (Arc)**.
 - **Collectables, Tokens & Market** — 1Sat Ordinals (`1sat`, BRC-147/150/164/165 offline ancestry proofs), Bitcoin Native Tokens (`bntft` / `bntnft`, BRC-255), Issuer-Permissioned Tokens (`iptft` / `iptnft`, BRC-253), and decentralized `ordinal-v2` HandCash Market listings.
 - **P2P Messaging & Calls** — Pairwise BRC-33 messagebox and BRC-246 v2 direct channels with BRC-78 sealed envelopes and BRC-218 chat payments.
-- **Statechart-first Aeon UI & pure-Rust desktop app** — Linux development and packaging use pure-Rust `handcash-aeon` (`aeon-native`: Taffy + Parley + Vello, zero Electron/Node runtime), with `handcash-desktop` as an opt-in fallback (`--desktop` / `HANDCASH_USE_DESKTOP=1`) and `native-macos/` + Rust `handcash-sidecar` on macOS. Desktop and Mobile (`mobile/`) share the `@handcash/wallet-ui` core.
+- **Statechart-first Aeon UI & pure-Rust desktop app** — Linux development and packaging use pure-Rust `handcash-aeon` (`aeon-native`: Taffy + Parley + Vello, zero Electron/Node runtime), with `handcash-desktop` as an opt-in fallback (`--desktop` / `HANDCASH_USE_DESKTOP=1`) and `native-macos/` + Rust `handcash-sidecar` on macOS. Desktop and Mobile (`HANDCASH-MOBILE`) share the `@handcash/wallet-ui` core.
 
 ## Documentation
 
@@ -128,7 +128,6 @@ export APPLE_TEAM_ID=...
 |---|---|
 | `native-desktop/crates/` | Pure-Rust workspace: `handcash-app` (`handcash-aeon` desktop UI + multi-coin/Arc USD/Solana/swap/BRC-100 services), `handcash-machines`, `handcash-engine`, `handcash-bitcoin`, `handcash-primitives` (incl. standard BIP-44/84 & SLIP-0010 HD), `handcash-storage`, `handcash-net`, `handcash-shell`, `handcash-cli` |
 | `native-macos/` | Swift AppKit host for Mac; runs the Rust `handcash-sidecar` |
-| `mobile/` | Consolidated Capacitor Android/iOS host mounting shared `@handcash/wallet-ui` |
 | `src/machines/` | Named Aeon/XState statecharts before JSX |
 | `src/wallet/` | Wallet layers: custody → localState (IDB) → chainIngest (Refresh) → historyReplica (BRC-39), plus multi-coin (`coins/`, `ltc/`, `bch/`, `btc/`, `doge/`, `arcUsdc/`, `solana/`, `swap/`). SSoT: `src/wallet/layers.ts` |
 | `src/components/` | Surfaces that project `data-aeon-state` |

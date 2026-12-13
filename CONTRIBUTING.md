@@ -9,7 +9,6 @@ If you have found a security vulnerability, **do not open a public issue or pull
 - `src/` — Shared `@handcash/wallet-ui` core (XState machines in `src/machines/`, wallet layers in `src/wallet/`, UI components in `src/components/`).
 - `native-desktop/` — Rust desktop workspace (`handcash-aeon`, local BRC-100 HTTP(S) bridge, host services).
 - `native-macos/` — Swift AppKit host for macOS.
-- `mobile/` — Capacitor mobile shell sharing `@handcash/wallet-ui`.
 - `packages/wallet-engine/` — Legacy durable BRC-100 wallet engine (retains its upstream third-party notices).
 
 ## Architecture Conventions

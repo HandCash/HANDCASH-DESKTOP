@@ -70,7 +70,7 @@ Auditors should note the following intentional exclusions and scheduled removals
    - Read-only legacy BRC-2 / BRC-78 decrypt fallbacks in `device_peer.rs` / `devicePeerAuth.ts`, `native_services.rs`, `p2p_chat_calls.rs`, `recordingCrypto.ts`, and `noteCrypto.ts`.
 2. **Legacy HandCash handle PKI probe:** Single read-only BSV-only lookup `GET https://cloud.handcash.io/api/bsvalias/id/{handle}@handcash.io` (`src/wallet/import/handcashHandle.ts`, `native-desktop/crates/handcash-app/src/legacy_import.rs`); slated for replacement with a non-Paymail BRC-169 endpoint (`docs/nchain-patent-pledge-audit.md` M4).
 3. **Withdrawn / unsupported protocols:** BRC-156 soft-latch is withdrawn and removed; BSV-20/BSV-21 inscriptions are never imported or displayed.
-4. **Out-of-scope components:** Backend/cloud services (`HANDCASH-CLOUD`, `BRC-CLOUD`, `handcash-market/`), Mobile native shells (`HANDCASH-MOBILE`, `mobile/`), upstream UI rendering libraries (`aeon-native`, `vendor/aeon-ui-engine` except security-prompt fidelity), and test/screenshot harnesses (`ux_simulator.rs`, `e2e_store_screenshots.rs`, `mock/`).
+4. **Out-of-scope components:** Backend/cloud services (`HANDCASH-CLOUD`, `BRC-CLOUD`, `handcash-market/`), Mobile native shell (`HANDCASH-MOBILE`), upstream UI rendering libraries (`aeon-native`, `vendor/aeon-ui-engine` except security-prompt fidelity), and test/screenshot harnesses (`ux_simulator.rs`, `e2e_store_screenshots.rs`, `mock/`).
 5. **Separate legal/licensing gates:** Legal counsel determinations under `docs/licensing-launch-blockers.md` (L1, L5) and `docs/nchain-patent-pledge-audit.md` (clean-room Rust patent posture) are outside the technical security audit.
 
 ---
