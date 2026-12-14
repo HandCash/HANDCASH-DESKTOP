@@ -7,12 +7,14 @@
 //! - `src/components/NotesPanel.tsx`
 //! - `src/components/DevKeysPanel.tsx`
 
+use crate::browser_tabs::BrowserTabsStore;
 use crate::icons::{
     AppsIcon, CodeIcon, CopyIcon, FileIcon, GlobeIcon, KeyIcon, LaunchIcon, SettingsIcon,
+    ViewGridIcon,
 };
 use crate::machines::{CollectionView, NavChild, ToastNotice};
 use crate::state::{
-    copy_to_clipboard, format_relative_time, load_builtin_chart_apps, note_title, now_ms,
+    copy_to_clipboard, format_relative_time, note_title, now_ms,
     AppServices, ConnectedAppRecord, WalletSnapshot,
 };
 use crate::ui::chrome::{ActionIcon, ActionTone, DockActionSpec, DockSpec, DockTrigger};
@@ -185,7 +187,6 @@ pub fn ScopeIcon(scope_id: String, #[props(default = 13)] size: u32) -> Element 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LauncherTileKind {
     NativeNotes,
-    ChartApp(String),
     PeerApp(ConnectedAppRecord),
 }
 
@@ -193,6 +194,7 @@ enum LauncherTileKind {
 struct LauncherTile {
     id: String,
     label: String,
+    subtitle: String,
     kind: LauncherTileKind,
 }
 
@@ -200,19 +202,40 @@ impl LauncherTile {
     fn kind_attr(&self) -> &'static str {
         match self.kind {
             LauncherTileKind::NativeNotes => "native",
-            LauncherTileKind::ChartApp(_) => "chart",
             LauncherTileKind::PeerApp(_) => "peer",
         }
     }
 }
 
-/// 1:1 port of `src/components/ConnectedAppsPanel.tsx` + `src/components/AppLauncherGrid.tsx`.
+fn open_launcher_tile(kind: &LauncherTileKind, mut nav_child: Signal<Option<NavChild>>) {
+    match kind {
+        LauncherTileKind::NativeNotes => {
+            nav_child.set(Some(NavChild::Notes));
+        }
+        LauncherTileKind::PeerApp(app) => {
+            if let Ok((safe_url, _)) = crate::ui::app_browser::decide_app_browser_target(&app.origin) {
+                nav_child.set(Some(NavChild::AppLaunch {
+                    origin: app.origin.clone(),
+                    name: app_title(app),
+                    url: safe_url,
+                }));
+            } else {
+                nav_child.set(Some(NavChild::AppDetails(app.origin.clone())));
+            }
+        }
+    }
+}
+
+/// Connected Apps launcher & list (Notes + connected peer apps; leverages WalletActionDock).
 #[component]
 pub fn ConnectedAppsPanel(
     snap: WalletSnapshot,
     view: Signal<CollectionView>,
     mut nav_child: Signal<Option<NavChild>>,
     #[props(default)] query_ext: Option<Signal<String>>,
+    #[props(default)] browser_tabs: Option<Signal<BrowserTabsStore>>,
+    #[props(default = true)] is_visible: bool,
+    #[props(default)] focused_tile_ext: Option<Signal<Option<String>>>,
 ) -> Element {
     let _ = snap;
     let services = use_context::<Arc<AppServices>>();
@@ -221,9 +244,9 @@ pub fn ConnectedAppsPanel(
     let launcher = use_aeon_machine::<AppLauncherMachine>();
 
     let apps = services.list_connected_apps();
-    let charts = use_hook(load_builtin_chart_apps);
     let q = query.read().trim().to_ascii_lowercase();
     let cur_view = *view.read();
+    let show_notes = q.is_empty() || "notes".contains(&q);
     let filtered_apps: Vec<ConnectedAppRecord> = apps
         .iter()
         .filter(|a| {
@@ -235,39 +258,133 @@ pub fn ConnectedAppsPanel(
         .collect();
 
     let mut tiles = Vec::new();
-    if q.is_empty() || "notes".contains(&q) {
+    if show_notes {
         tiles.push(LauncherTile {
             id: "native:notes".into(),
             label: "Notes".into(),
+            subtitle: "Private device notes".into(),
             kind: LauncherTileKind::NativeNotes,
         });
     }
-    for chart in charts.iter() {
-        if chart.verified && (q.is_empty() || chart.name.to_ascii_lowercase().contains(&q)) {
-            tiles.push(LauncherTile {
-                id: format!("chart:{}", chart.id),
-                label: chart.name.clone(),
-                kind: LauncherTileKind::ChartApp(chart.id.clone()),
-            });
-        }
-    }
     for app in filtered_apps.iter() {
+        let host = app
+            .origin
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_string();
         tiles.push(LauncherTile {
             id: format!("peer:{}", app.origin),
             label: app_title(app),
+            subtitle: host,
             kind: LauncherTileKind::PeerApp(app.clone()),
         });
     }
 
-    let cur_focused = launcher.context().focused;
+    let raw_focused = launcher.context().focused;
+    if (!is_visible || cur_view != CollectionView::Grid) && raw_focused.is_some() {
+        launcher.send(AppLauncherEvent::Dismiss);
+    }
+    let cur_focused = if is_visible && cur_view == CollectionView::Grid {
+        raw_focused.filter(|id| tiles.iter().any(|t| t.id == *id))
+    } else {
+        None
+    };
+    if let Some(mut ext) = focused_tile_ext {
+        if *ext.peek() != cur_focused {
+            ext.set(cur_focused.clone());
+        }
+    }
+
+    let focused_tile = cur_focused
+        .as_deref()
+        .and_then(|id| tiles.iter().find(|t| t.id == id))
+        .cloned();
+    let dock = crate::ui::chrome::WalletActionDock::try_use();
+    let has_dock = dock.is_some();
+    let desired_dock = if is_visible {
+        focused_tile.as_ref().map(|tile| match &tile.kind {
+            LauncherTileKind::NativeNotes => DockSpec {
+                aria_label: "Notes app actions",
+                secondary: Some(DockActionSpec::new(
+                    "cancel-app",
+                    "Cancel",
+                    ActionTone::Secondary,
+                    ActionIcon::Close,
+                )),
+                primary: DockActionSpec::new(
+                    "open-app",
+                    "Open Notes",
+                    ActionTone::Primary,
+                    ActionIcon::Launch,
+                )
+                .short_label("Open"),
+            },
+            LauncherTileKind::PeerApp(app) => {
+                let has_home = crate::ui::app_browser::decide_app_browser_target(&app.origin).is_ok();
+                DockSpec::three(
+                    "App actions",
+                    DockActionSpec::new(
+                        "cancel-app",
+                        "Cancel",
+                        ActionTone::Secondary,
+                        ActionIcon::Close,
+                    ),
+                    DockActionSpec::new(
+                        "manage-app",
+                        "Manage",
+                        ActionTone::Secondary,
+                        ActionIcon::Settings,
+                    ),
+                    DockActionSpec::new(
+                        "open-app",
+                        "Open",
+                        ActionTone::Primary,
+                        ActionIcon::Launch,
+                    )
+                    .disabled(!has_home),
+                )
+            }
+        })
+    } else {
+        None
+    };
+    let focused_for_dock = focused_tile.clone();
+    let _on_dock_action = crate::ui::chrome::use_wallet_action_dock(
+        if is_visible { dock } else { None },
+        desired_dock,
+        move |action_id| {
+            if !is_visible {
+                return;
+            }
+            match action_id {
+                "cancel-app" => launcher.send(AppLauncherEvent::Dismiss),
+                "manage-app" => {
+                    if let Some(LauncherTile {
+                        kind: LauncherTileKind::PeerApp(ref app),
+                        ..
+                    }) = focused_for_dock
+                    {
+                        launcher.send(AppLauncherEvent::Dismiss);
+                        nav_child.set(Some(NavChild::AppDetails(app.origin.clone())));
+                    }
+                }
+                "open-app" => {
+                    if let Some(ref tile) = focused_for_dock {
+                        launcher.send(AppLauncherEvent::Dismiss);
+                        open_launcher_tile(&tile.kind, nav_child);
+                    }
+                }
+                _ => {}
+            }
+        },
+    );
+
     let launcher_state_attr = launcher.state_attr();
-    let browser_available = crate::embedded_webview::is_embedded_webview_available();
-    let active_browser_tabs = services.webview.active_sessions();
-    let has_browser_tabs = !active_browser_tabs.is_empty();
-    let first_browser_tab = active_browser_tabs.into_iter().next();
-    let svc_browser_btn = Arc::clone(&services);
+    let open_tab_count = browser_tabs
+        .map(|bt| bt.read().open_tab_count())
+        .unwrap_or(0);
     let typed_web_target = crate::embedded_webview::origin_and_host_for_url(query.read().as_str());
-    let prefer_in_app = crate::embedded_webview::is_in_app_browser_enabled(&services);
 
     rsx! {
         div {
@@ -290,36 +407,22 @@ pub fn ConnectedAppsPanel(
                         total: apps.len(),
                         menu_key: Some("apps-search"),
                     }
-                    if browser_available {
-                        button {
-                            r#type: "button",
-                            class: "wallet-nav-chrome-btn",
-                            aria_label: "In-app browser",
-                            title: if has_browser_tabs { "In-app browser (active)" } else { "Open in-app browser" },
-                            onclick: move |_| {
-                                if let Some(ref tab) = first_browser_tab {
-                                    let _ = svc_browser_btn.webview.send_command(
-                                        &tab.origin,
-                                        crate::embedded_webview::WebviewCommand::Focus,
-                                    );
-                                    nav_child.set(Some(NavChild::AppBrowser {
-                                        origin: tab.origin.clone(),
-                                        name: tab.title.clone(),
-                                        url: tab.url.clone(),
-                                    }));
-                                } else {
-                                    nav_child.set(Some(NavChild::AppBrowser {
-                                        origin: String::new(),
-                                        name: "Browser".to_string(),
-                                        url: String::new(),
-                                    }));
-                                }
-                            },
-                            GlobeIcon { size: 16 }
-                            if has_browser_tabs {
-                                span { class: "wallet-nav-chrome-dot", aria_hidden: "true" }
+                    button::Root {
+                        variant: button::ButtonVariant::Ghost,
+                        class: "wallet-nav-chrome-btn connected-app-tabs-button",
+                        aria_label: format!(
+                            "Show {open_tab_count} open web {}",
+                            if open_tab_count == 1 { "page" } else { "pages" }
+                        ),
+                        title: "Open web pages",
+                        disabled: open_tab_count == 0,
+                        onclick: move |_| {
+                            if let Some(mut bt) = browser_tabs {
+                                bt.write().set_tab_switcher_open(true);
                             }
-                        }
+                        },
+                        ViewGridIcon { size: 16 }
+                        span { "{open_tab_count}" }
                     }
                     button {
                         r#type: "button",
@@ -338,13 +441,7 @@ pub fn ConnectedAppsPanel(
                     let open_url = target_url.clone();
                     let open_origin = target_origin.clone();
                     let open_host = target_host.clone();
-                    let open_desc = if browser_available && prefer_in_app {
-                        "In HandCash in-app browser"
-                    } else if browser_available {
-                        "Open in HandCash browser"
-                    } else {
-                        "Open in system browser"
-                    };
+                    let open_desc = "In the wallet browser";
                     rsx! {
                         ul { class: "settings-list apps-search-open",
                             li {
@@ -353,15 +450,18 @@ pub fn ConnectedAppsPanel(
                                     class: "settings-row",
                                     onclick: move |_| {
                                         query.set(String::new());
-                                        if browser_available {
-                                            nav_child.set(Some(NavChild::AppBrowser {
-                                                origin: open_origin.clone(),
-                                                name: open_host.clone(),
-                                                url: open_url.clone(),
-                                            }));
-                                        } else {
-                                            let _ = crate::state::open_external_url(&open_url);
+                                        if let Some(mut bt) = browser_tabs {
+                                            bt.write().open_tab(
+                                                open_origin.clone(),
+                                                open_host.clone(),
+                                                open_url.clone(),
+                                            );
                                         }
+                                        nav_child.set(Some(NavChild::AppBrowser {
+                                            origin: open_origin.clone(),
+                                            name: open_host.clone(),
+                                            url: open_url.clone(),
+                                        }));
                                     },
                                     GlobeIcon { size: 20 }
                                     div { class: "settings-row-copy",
@@ -389,9 +489,10 @@ pub fn ConnectedAppsPanel(
                             for tile in tiles.iter() {
                                 {
                                     let tid = tile.id.clone();
-                                    let tid_panel = tile.id.clone();
                                     let tlabel = tile.label.clone();
+                                    let tsub = tile.subtitle.clone();
                                     let tkind = tile.kind.clone();
+                                    let tkind_panel = tile.kind.clone();
                                     let tkind_open = tile.kind.clone();
                                     let kind_attr = tile.kind_attr();
                                     let is_open = cur_focused.as_deref() == Some(tile.id.as_str());
@@ -403,7 +504,7 @@ pub fn ConnectedAppsPanel(
                                     };
                                     let peer_origin = match &tile.kind {
                                         LauncherTileKind::PeerApp(a) => Some(a.origin.clone()),
-                                        _ => None,
+                                        LauncherTileKind::NativeNotes => None,
                                     };
                                     let icon_el = match &tile.kind {
                                         LauncherTileKind::PeerApp(a) => rsx! {
@@ -414,11 +515,6 @@ pub fn ConnectedAppsPanel(
                                                 FileIcon { size: 22 }
                                             }
                                         },
-                                        LauncherTileKind::ChartApp(_) => rsx! {
-                                            span { class: "app-launcher-glyph", "aria-hidden": "true",
-                                                AppsIcon { size: 22 }
-                                            }
-                                        },
                                     };
                                     let icon_el_panel = match &tile.kind {
                                         LauncherTileKind::PeerApp(a) => rsx! {
@@ -427,11 +523,6 @@ pub fn ConnectedAppsPanel(
                                         LauncherTileKind::NativeNotes => rsx! {
                                             span { class: "app-launcher-glyph", "aria-hidden": "true",
                                                 FileIcon { size: 22 }
-                                            }
-                                        },
-                                        LauncherTileKind::ChartApp(_) => rsx! {
-                                            span { class: "app-launcher-glyph", "aria-hidden": "true",
-                                                AppsIcon { size: 22 }
                                             }
                                         },
                                     };
@@ -452,23 +543,20 @@ pub fn ConnectedAppsPanel(
                                                 onclick: move |_| {
                                                     launcher.send(AppLauncherEvent::Tap { id: tid.clone() });
                                                     if is_open {
-                                                        match &tkind {
-                                                            LauncherTileKind::NativeNotes => {
-                                                                nav_child.set(Some(NavChild::Notes));
-                                                            }
-                                                            LauncherTileKind::ChartApp(cid) => {
-                                                                nav_child.set(Some(NavChild::ChartApp(cid.clone())));
-                                                            }
-                                                            LauncherTileKind::PeerApp(app) => {
-                                                                nav_child.set(Some(NavChild::AppDetails(app.origin.clone())));
-                                                            }
-                                                        }
+                                                        open_launcher_tile(&tkind, nav_child);
                                                     }
                                                 },
                                                 {icon_el}
                                             }
                                             if is_open {
-                                                div { "data-aeon-part": "panel",
+                                                div {
+                                                    "data-aeon-part": "panel",
+                                                    onclick: move |_| {
+                                                        if has_dock {
+                                                            launcher.send(AppLauncherEvent::Dismiss);
+                                                            open_launcher_tile(&tkind_panel, nav_child);
+                                                        }
+                                                    },
                                                     {icon_el_panel}
                                                     div { "data-aeon-part": "body",
                                                         span { "data-aeon-part": "label",
@@ -478,42 +566,34 @@ pub fn ConnectedAppsPanel(
                                                                 max_fit_chars: 14,
                                                             }
                                                         }
-                                                        div { "data-aeon-part": "actions",
-                                                            if let Some(orig) = peer_origin {
+                                                        if has_dock {
+                                                            span { "data-aeon-part": "subtitle", "{tsub}" }
+                                                        } else {
+                                                            div { "data-aeon-part": "actions",
+                                                                if let Some(orig) = peer_origin {
+                                                                    button::Root {
+                                                                        variant: button::ButtonVariant::Ghost,
+                                                                        class: "btn btn-ghost",
+                                                                        aria_label: format!("Manage {tlabel}"),
+                                                                        title: "Manage",
+                                                                        onclick: move |_| {
+                                                                            nav_child.set(Some(NavChild::AppDetails(orig.clone())));
+                                                                        },
+                                                                        SettingsIcon { size: 16 }
+                                                                        span { "Manage" }
+                                                                    }
+                                                                }
                                                                 button::Root {
                                                                     variant: button::ButtonVariant::Ghost,
                                                                     class: "btn btn-ghost",
+                                                                    aria_label: format!("Open {tlabel}"),
+                                                                    title: "Open",
                                                                     onclick: move |_| {
-                                                                        nav_child.set(Some(NavChild::AppDetails(orig.clone())));
+                                                                        open_launcher_tile(&tkind_open, nav_child);
                                                                     },
-                                                                    SettingsIcon { size: 16 }
-                                                                    span { "Manage" }
+                                                                    LaunchIcon { size: 16 }
+                                                                    span { "Open" }
                                                                 }
-                                                            }
-                                                            button::Root {
-                                                                variant: button::ButtonVariant::Ghost,
-                                                                class: "btn btn-ghost",
-                                                                onclick: move |_| {
-                                                                    let _ = &tid_panel;
-                                                                    match &tkind_open {
-                                                                        LauncherTileKind::NativeNotes => {
-                                                                            nav_child.set(Some(NavChild::Notes));
-                                                                        }
-                                                                        LauncherTileKind::ChartApp(cid) => {
-                                                                            nav_child.set(Some(NavChild::ChartApp(cid.clone())));
-                                                                        }
-                                                                        LauncherTileKind::PeerApp(app) => {
-                                                                            let name = app_title(app);
-                                                                            nav_child.set(Some(NavChild::AppLaunch {
-                                                                                origin: app.origin.clone(),
-                                                                                name,
-                                                                                url: app.origin.clone(),
-                                                                            }));
-                                                                        }
-                                                                    }
-                                                                },
-                                                                LaunchIcon { size: 16 }
-                                                                span { "Open" }
                                                             }
                                                         }
                                                     }
@@ -526,12 +606,7 @@ pub fn ConnectedAppsPanel(
                         }
                     }
                 }
-            } else if apps.is_empty() {
-                EmptyState {
-                    icon: Some(rsx! { AppsIcon { size: 28 } }),
-                    title: "No apps connected",
-                }
-            } else if filtered_apps.is_empty() {
+            } else if !show_notes && filtered_apps.is_empty() {
                 div { class: "friends-empty",
                     strong { "No apps found" }
                     span { "Try another name or origin." }
@@ -539,6 +614,26 @@ pub fn ConnectedAppsPanel(
             } else {
                 div { class: "nav-section-scroll-body",
                     ul { class: "connected-app-list",
+                        if show_notes {
+                            li { class: "connected-app-row", "data-ready": "",
+                                div { class: "connected-app-row-live",
+                                    div { class: "connected-app-card-top",
+                                        button {
+                                            r#type: "button",
+                                            class: "connected-app-main",
+                                            onclick: move |_| nav_child.set(Some(NavChild::Notes)),
+                                            span { class: "app-launcher-glyph", "aria-hidden": "true",
+                                                FileIcon { size: 20 }
+                                            }
+                                            span { class: "connected-app-body",
+                                                strong { class: "connected-app-name", "Notes" }
+                                                span { class: "connected-app-host", "Private device notes" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         for app in filtered_apps.iter() {
                             {
                                 let orig = app.origin.clone();
@@ -577,20 +672,22 @@ pub fn ConnectedAppsPanel(
                                                 button::Root {
                                                     variant: button::ButtonVariant::Ghost,
                                                     class: "btn btn-ghost btn-icon connected-app-icon-action",
+                                                    aria_label: format!("Manage {title}"),
+                                                    title: format!("Manage {title}"),
                                                     onclick: move |_| nav_child.set(Some(NavChild::AppDetails(orig_manage.clone()))),
                                                     SettingsIcon { size: 17 }
                                                 }
-                                                button::Root {
-                                                    variant: button::ButtonVariant::Ghost,
-                                                    class: "btn btn-ghost btn-icon connected-app-icon-action",
-                                                    onclick: move |_| {
+                                                crate::ui::app_browser::AppLaunchMenu {
+                                                    url: orig_open.clone(),
+                                                    origin: orig_open.clone(),
+                                                    name: title_open.clone(),
+                                                    on_launch: Some(EventHandler::new(move |(origin, url): (String, String)| {
                                                         nav_child.set(Some(NavChild::AppLaunch {
-                                                            origin: orig_open.clone(),
+                                                            origin,
                                                             name: title_open.clone(),
-                                                            url: orig_open.clone(),
+                                                            url,
                                                         }));
-                                                    },
-                                                    LaunchIcon { size: 17 }
+                                                    })),
                                                 }
                                             }
                                         }
@@ -637,6 +734,9 @@ pub fn AppDetailsPanel(
         };
     };
 
+    let home_url = crate::ui::app_browser::decide_app_browser_target(&app.origin)
+        .ok()
+        .map(|(u, _)| u);
     let is_confirming = *confirming_disconnect.read();
     let desired_dock = if is_confirming {
         DockSpec {
@@ -667,8 +767,9 @@ pub fn AppDetailsPanel(
                 "open-app",
                 "Open",
                 ActionTone::Primary,
-                ActionIcon::Check,
-            ),
+                ActionIcon::Launch,
+            )
+            .disabled(home_url.is_none()),
         }
     };
     if *dock_spec.read() != Some(desired_dock.clone()) {
@@ -705,12 +806,14 @@ pub fn AppDetailsPanel(
                     })),
                 },
                 "open-app" => {
-                    dock_spec.set(None);
-                    nav_child.set(Some(NavChild::AppLaunch {
-                        origin: orig_act.clone(),
-                        name: title_act.clone(),
-                        url: orig_act.clone(),
-                    }));
+                    if let Ok((safe_url, _)) = crate::ui::app_browser::decide_app_browser_target(&orig_act) {
+                        dock_spec.set(None);
+                        nav_child.set(Some(NavChild::AppLaunch {
+                            origin: orig_act.clone(),
+                            name: title_act.clone(),
+                            url: safe_url,
+                        }));
+                    }
                 }
                 _ => {}
             }
@@ -722,7 +825,6 @@ pub fn AppDetailsPanel(
     let _incoming_origin = app.origin.clone();
     let _svc_incoming = Arc::clone(&services);
     let has_dock = crate::ui::chrome::WalletActionDock::try_use().is_some();
-    let launch_label = format!("Launch {title}");
     let launch_origin = app.origin.clone();
     let revoke_origin = app.origin.clone();
     let revoke_title = title.clone();
@@ -820,19 +922,17 @@ pub fn AppDetailsPanel(
             if !has_dock {
                 div { class: "actions app-details-actions wallet-action-bar",
                     if has_home {
-                        button::Root {
-                            variant: button::ButtonVariant::Solid,
-                            class: "btn btn-primary btn-icon connected-app-icon-action",
-                            aria_label: launch_label.clone(),
-                            title: launch_label,
-                            onclick: move |_| {
+                        crate::ui::app_browser::AppLaunchMenu {
+                            url: launch_origin.clone(),
+                            origin: launch_origin.clone(),
+                            name: title.clone(),
+                            on_launch: Some(EventHandler::new(move |(origin, url): (String, String)| {
                                 nav_child.set(Some(NavChild::AppLaunch {
-                                    origin: launch_origin.clone(),
+                                    origin,
                                     name: title.clone(),
-                                    url: launch_origin.clone(),
+                                    url,
                                 }));
-                            },
-                            LaunchIcon { size: 17 }
+                            })),
                         }
                     }
                     button::Root {
@@ -862,7 +962,8 @@ pub fn AppDetailsPanel(
     }
 }
 
-/// 1:1 port of `src/components/NotesPanel.tsx` (sealed per-account private notes).
+/// 1:1 port of `src/components/NotesPanel.tsx` (sealed per-account private notes),
+/// refactored to dock list & editor CTAs into `WalletActionDock`.
 #[component]
 pub fn NotesPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
     let services = use_context::<Arc<AppServices>>();
@@ -886,6 +987,7 @@ pub fn NotesPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
     let cur_state = notes_chart.state();
     let cur_ctx = notes_chart.context();
     let state_attr = notes_chart.state_attr();
+    let busy = matches!(cur_state, NotesState::Saving | NotesState::Deleting);
     let is_editing = matches!(
         cur_state,
         NotesState::Editing | NotesState::Saving | NotesState::Deleting
@@ -894,11 +996,90 @@ pub fn NotesPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
     let svc_del = Arc::clone(&services);
     let now = now_ms();
 
-    let delete_label = if cur_ctx.note_id.is_some() { "Delete" } else { "Discard" };
+    let has_note_id = cur_ctx.note_id.is_some();
+    let delete_label = if has_note_id { "Delete" } else { "Discard" };
+    let done_label = if cur_state == NotesState::Saving { "Sealing…" } else { "Done" };
     let id_for_delete = cur_ctx.note_id.clone();
     let id_for_save = cur_ctx.note_id.clone();
     let draft_val = cur_ctx.draft.clone();
     let changed = cur_ctx.draft != cur_ctx.original;
+
+    let dock = crate::ui::chrome::WalletActionDock::try_use();
+    let has_dock = dock.is_some();
+    let desired_dock = if is_editing {
+        DockSpec {
+            aria_label: "Note editor actions",
+            secondary: Some(
+                DockActionSpec::new(
+                    "delete-note",
+                    delete_label,
+                    if has_note_id { ActionTone::Danger } else { ActionTone::Secondary },
+                    ActionIcon::Close,
+                )
+                .disabled(busy),
+            ),
+            primary: DockActionSpec::new(
+                "save-note",
+                done_label,
+                ActionTone::Primary,
+                ActionIcon::Check,
+            )
+            .disabled(busy),
+        }
+    } else {
+        DockSpec {
+            aria_label: "Notes actions",
+            secondary: None,
+            primary: DockActionSpec::new(
+                "new-note",
+                "New note",
+                ActionTone::Primary,
+                ActionIcon::Add,
+            )
+            .short_label("New"),
+        }
+    };
+
+    let on_action = crate::ui::chrome::use_wallet_action_dock(
+        dock,
+        Some(desired_dock),
+        move |action_id| match action_id {
+            "new-note" => notes_chart.send(NotesEvent::New),
+            "delete-note" => {
+                notes_chart.send(NotesEvent::Delete);
+                if let Some(ref id_str) = id_for_delete {
+                    match svc_del.delete_note(id_str) {
+                        Ok(_) => notes_chart.send(NotesEvent::DeleteDone),
+                        Err(e) => notes_chart.send(NotesEvent::DeleteError { error: e }),
+                    }
+                }
+            }
+            "save-note" => {
+                let body_val = notes_chart.context().draft.clone();
+                notes_chart.send(NotesEvent::Done);
+                if changed {
+                    match svc_save.save_note(id_for_save.as_deref(), &body_val) {
+                        Ok(next_list) => {
+                            let saved = next_list.into_iter().next().map(|n| MachineNote {
+                                id: n.id,
+                                body: n.body,
+                                saved_at: n.saved_at.max(0) as u64,
+                            });
+                            notes_chart.send(NotesEvent::SaveDone { note: saved });
+                            toast.set(Some(ToastNotice {
+                                title: "Note saved".into(),
+                                body: None,
+                                tone: "success",
+                            }));
+                        }
+                        Err(e) => notes_chart.send(NotesEvent::SaveError { error: e }),
+                    }
+                }
+            }
+            _ => {}
+        },
+    );
+
     rsx! {
         div {
             class: "nav-section-body settings-detail settings-scroll",
@@ -911,105 +1092,98 @@ pub fn NotesPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                         class: "input notes-editor",
                         aria_label: "Note",
                         placeholder: "Write a note",
-                        rows: "8",
+                        rows: "10",
+                        disabled: busy,
                         value: "{draft_val}",
                         oninput: move |e| notes_chart.send(NotesEvent::Edit { body: e.value() }),
                     }
                     if let Some(ref e) = cur_ctx.error {
                         p { class: "permission-note", role: "alert", "{e}" }
                     }
-                    div { class: "actions",
-                        button::Root {
-                            variant: button::ButtonVariant::Ghost,
-                            class: "btn btn-ghost",
-                            "data-aeon-part": "delete",
-                            onclick: move |_| {
-                                notes_chart.send(NotesEvent::Delete);
-                                if let Some(ref id_str) = id_for_delete {
-                                    match svc_del.delete_note(id_str) {
-                                        Ok(_) => notes_chart.send(NotesEvent::DeleteDone),
-                                        Err(e) => notes_chart.send(NotesEvent::DeleteError { error: e }),
-                                    }
+                    if !has_dock {
+                        div { class: "actions",
+                            button::Root {
+                                variant: button::ButtonVariant::Ghost,
+                                class: "btn btn-ghost",
+                                "data-aeon-part": "delete",
+                                disabled: busy,
+                                onclick: move |_| on_action.call("delete-note"),
+                                button::Label {
+                                    {delete_label}
                                 }
-                            },
-                            button::Label {
-                                {delete_label}
                             }
-                        }
-                        button::Root {
-                            variant: button::ButtonVariant::Solid,
-                            class: "btn btn-primary",
-                            "data-aeon-part": "done",
-                            onclick: move |_| {
-                                let body_val = notes_chart.context().draft.clone();
-                                notes_chart.send(NotesEvent::Done);
-                                if changed {
-                                    match svc_save.save_note(id_for_save.as_deref(), &body_val) {
-                                        Ok(next_list) => {
-                                            let saved = next_list.into_iter().next().map(|n| MachineNote {
-                                                id: n.id,
-                                                body: n.body,
-                                                saved_at: n.saved_at.max(0) as u64,
-                                            });
-                                            notes_chart.send(NotesEvent::SaveDone { note: saved });
-                                            toast.set(Some(ToastNotice {
-                                                title: "Note saved".into(),
-                                                body: None,
-                                                tone: "success",
-                                            }));
-                                        }
-                                        Err(e) => notes_chart.send(NotesEvent::SaveError { error: e }),
-                                    }
-                                }
-                            },
-                            button::Label { "Done" }
+                            button::Root {
+                                variant: button::ButtonVariant::Solid,
+                                class: "btn btn-primary",
+                                "data-aeon-part": "done",
+                                disabled: busy,
+                                onclick: move |_| on_action.call("save-note"),
+                                button::Label { "{done_label}" }
+                            }
                         }
                     }
                 }
+            } else if cur_ctx.notes.is_empty() {
+                EmptyState {
+                    icon: Some(rsx! { FileIcon { size: 28 } }),
+                    title: "No notes yet".to_string(),
+                    body: Some("Sealed on this device. Only this account can open them.".to_string()),
+                    action: if !has_dock {
+                        Some(rsx! {
+                            button::Root {
+                                variant: button::ButtonVariant::Solid,
+                                class: "btn btn-primary btn-compact",
+                                "data-aeon-part": "new",
+                                onclick: move |_| on_action.call("new-note"),
+                                button::Label { "New note" }
+                            }
+                        })
+                    } else {
+                        None
+                    },
+                }
             } else {
-                div { "data-aeon-part": "head", style: "display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;",
+                div { "data-aeon-part": "head",
                     p { class: "settings-section-lede", style: "margin: 0;",
                         "Sealed on this device. Only this account can open them."
                     }
-                    button::Root {
-                        variant: button::ButtonVariant::Solid,
-                        class: "btn btn-primary btn-compact",
-                        "data-aeon-part": "new",
-                        onclick: move |_| notes_chart.send(NotesEvent::New),
-                        button::Label { "New note" }
+                    if !has_dock {
+                        button::Root {
+                            variant: button::ButtonVariant::Solid,
+                            class: "btn btn-primary btn-compact",
+                            "data-aeon-part": "new",
+                            onclick: move |_| on_action.call("new-note"),
+                            button::Label { "New note" }
+                        }
                     }
                 }
-                if cur_ctx.notes.is_empty() {
-                    p { class: "settings-section-lede", "data-aeon-part": "empty", "No notes yet." }
-                } else {
-                    ul { class: "settings-list", "data-aeon-part": "list",
-                        for note in cur_ctx.notes {
-                            {
-                                let nid = note.id.clone();
-                                let ntitle = note_title(&note.body);
-                                let nwhen = format_relative_time(note.saved_at as i64, now);
-                                rsx! {
-                                    li { key: "{nid}", class: "settings-nav-item",
-                                        button {
-                                            r#type: "button",
-                                            class: "settings-nav-row",
+                ul { class: "settings-list", "data-aeon-part": "list",
+                    for note in cur_ctx.notes {
+                        {
+                            let nid = note.id.clone();
+                            let ntitle = note_title(&note.body);
+                            let nwhen = format_relative_time(note.saved_at as i64, now);
+                            rsx! {
+                                li { key: "{nid}", class: "settings-nav-item",
+                                    button {
+                                        r#type: "button",
+                                        class: "settings-nav-row",
+                                        "data-aeon-scope": "listRow",
+                                        "data-aeon-part": "root",
+                                        onclick: move |_| notes_chart.send(NotesEvent::Open { id: nid.clone() }),
+                                        span {
+                                            "aria-hidden": "true",
                                             "data-aeon-scope": "listRow",
-                                            "data-aeon-part": "root",
-                                            onclick: move |_| notes_chart.send(NotesEvent::Open { id: nid.clone() }),
+                                            "data-aeon-part": "leading",
                                             span {
                                                 "aria-hidden": "true",
-                                                "data-aeon-scope": "listRow",
-                                                "data-aeon-part": "leading",
-                                                span {
-                                                    "aria-hidden": "true",
-                                                    class: "settings-row-icon",
-                                                    "data-tone": "default",
-                                                    FileIcon { size: 17 }
-                                                }
+                                                class: "settings-row-icon",
+                                                "data-tone": "default",
+                                                FileIcon { size: 17 }
                                             }
-                                            span { "data-aeon-scope": "listRow", "data-aeon-part": "label", "{ntitle}" }
-                                            span { "data-aeon-scope": "listRow", "data-aeon-part": "description", "{nwhen}" }
                                         }
+                                        span { "data-aeon-scope": "listRow", "data-aeon-part": "label", "{ntitle}" }
+                                        span { "data-aeon-scope": "listRow", "data-aeon-part": "description", "{nwhen}" }
                                     }
                                 }
                             }

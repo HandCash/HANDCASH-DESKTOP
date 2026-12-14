@@ -33,10 +33,11 @@ handcash-machines = { path = "crates/handcash-machines" }
 handcash-shell = { path = "." }
 
 # Aeon UI & Dioxus
-aeon-core = "0.4.3"
+aeon-core = "0.4.4"
 aeon-dioxus = "0.5.4"
-aeon-native = { version = "0.2.7", features = ["dioxus"] }
+aeon-native = { version = "0.2.8", features = ["dioxus"] }
 aeon-primitives = "0.4.3"
+aeon-servo = "0.1.0"
 aeon-ui = "0.5.6"
 dioxus = { version = "0.7.10", default-features = false, features = ["macro", "html", "signals", "hooks", "launch"] }
 dioxus-ssr = "0.7.10"
@@ -57,7 +58,7 @@ k256 = { version = "0.13", features = ["ecdsa", "ecdh", "arithmetic", "expose-fi
 rand = "0.8"
 ring = "0.17"
 ripemd = "0.1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -66,7 +67,7 @@ zeroize = { version = "1", features = ["derive"] }
 
 # Networking, runtime & media
 if-addrs = "0.15"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 png = "0.17"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
@@ -157,3 +158,8 @@ opt-level = "z"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Make yeslogic-fontconfig-sys's `dlopen` feature additive so `aeon-native` (fontique -> dlopen)
+# and `aeon-servo` (servo-fonts -> direct root Fc* symbols) coexist in the same dependency graph.
+[patch.crates-io]
+yeslogic-fontconfig-sys = { path = "patches/yeslogic-fontconfig-sys" }

@@ -47,6 +47,7 @@ pub struct AppBrowserPageContext {
     pub failure: Option<String>,
     pub progress: Option<u8>,
     pub tabs_open: bool,
+    pub editing_address: bool,
     pub webview_rev: u64,
 }
 
@@ -73,6 +74,7 @@ pub enum AppBrowserPageEvent {
     Retry,
     ToggleTabs,
     CloseTabs,
+    SetEditingAddress(bool),
     WebviewTick,
 }
 
@@ -106,6 +108,7 @@ impl Statechart for AppBrowserPageMachine {
                 failure: None,
                 progress: None,
                 tabs_open: false,
+                editing_address: false,
                 webview_rev: 0,
             },
         )
@@ -194,6 +197,10 @@ impl HandCashChart for AppBrowserPageMachine {
             }
             (_, AppBrowserPageEvent::CloseTabs) => {
                 ctx.tabs_open = false;
+                snapshot.value
+            }
+            (_, AppBrowserPageEvent::SetEditingAddress(editing)) => {
+                ctx.editing_address = editing;
                 snapshot.value
             }
             (_, AppBrowserPageEvent::WebviewTick) => {

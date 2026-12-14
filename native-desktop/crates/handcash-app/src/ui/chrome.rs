@@ -7,8 +7,8 @@
 
 use crate::icons::{
     AddIcon, AppsIcon, BackIcon, CheckIcon, CloseIcon, CopyIcon, DownloadIcon, EditIcon,
-    ExpandMoreIcon, FiatFlagIcon, FireIcon, LaunchIcon, PersonAddIcon, SendIcon, SwapIcon,
-    TickerCoinMark,
+    ExpandMoreIcon, FiatFlagIcon, FireIcon, LaunchIcon, PersonAddIcon, SendIcon, SettingsIcon,
+    SwapIcon, TickerCoinMark,
 };
 use crate::machines::{
     session_to_wallet_profile, FiatCode, MarketCoin, NavChild, NavSection, ToastNotice,
@@ -33,6 +33,7 @@ pub enum ActionTone {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionIcon {
+    Add,
     Check,
     Close,
     Back,
@@ -43,6 +44,7 @@ pub enum ActionIcon {
     Copy,
     Launch,
     Apps,
+    Settings,
     Swap,
 }
 
@@ -209,11 +211,15 @@ pub fn use_wallet_action_dock(
     desired: Option<DockSpec>,
     on_action: impl FnMut(&'static str) + 'static,
 ) -> EventHandler<&'static str> {
+    let ctx_dock = WalletActionDock::try_use();
+    let sub_dock = dock.or(ctx_dock);
     let last_seq = use_hook(|| {
         std::rc::Rc::new(std::cell::Cell::new(
-            dock.map(|d| d.trigger.peek().seq).unwrap_or_default(),
+            sub_dock.map(|d| d.trigger.peek().seq).unwrap_or_default(),
         ))
     });
+    let is_active = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(dock.is_some())));
+    is_active.set(dock.is_some());
     if let Some(mut d) = dock {
         d.set(desired);
     }
@@ -224,8 +230,9 @@ pub fn use_wallet_action_dock(
     });
     *handler_slot.borrow_mut() = Some(Box::new(on_action));
     let slot_eff = handler_slot.clone();
+    let active_eff = is_active.clone();
     use_effect(move || {
-        let Some(d) = dock else {
+        let Some(d) = sub_dock else {
             return;
         };
         let trig = *d.trigger.read();
@@ -233,6 +240,9 @@ pub fn use_wallet_action_dock(
             return;
         }
         last_seq.set(trig.seq);
+        if !active_eff.get() {
+            return;
+        }
         let cb_opt = slot_eff.borrow_mut().take();
         if let Some(mut cb) = cb_opt {
             cb(trig.action_id);
@@ -261,6 +271,7 @@ pub struct OpenMenuSignal(pub Signal<Option<&'static str>>);
 
 fn render_action_icon(icon: ActionIcon) -> Element {
     match icon {
+        ActionIcon::Add => rsx! { AddIcon { size: 17 } },
         ActionIcon::Check => rsx! { CheckIcon { size: 18 } },
         ActionIcon::Close => rsx! { CloseIcon { size: 18 } },
         ActionIcon::Back => rsx! { BackIcon { size: 18 } },
@@ -271,6 +282,7 @@ fn render_action_icon(icon: ActionIcon) -> Element {
         ActionIcon::Copy => rsx! { CopyIcon { size: 16 } },
         ActionIcon::Launch => rsx! { LaunchIcon { size: 17 } },
         ActionIcon::Apps => rsx! { AppsIcon { size: 17 } },
+        ActionIcon::Settings => rsx! { SettingsIcon { size: 17 } },
         ActionIcon::Swap => rsx! { SwapIcon { size: 17 } },
     }
 }
@@ -409,7 +421,7 @@ pub fn WalletActionBarInline(
                 {
                     let btn_class = match action.tone {
                         ActionTone::Primary => "btn btn-primary",
-                        ActionTone::Danger => "btn btn-ghost btn-danger",
+                        ActionTone::Danger => "btn btn-danger",
                         ActionTone::Secondary => "btn btn-ghost",
                     };
                     let aid = action.id;

@@ -7,12 +7,12 @@
 //! - `src/components/AppBrowserTabSwitcher.tsx`
 //! - `src/components/AppBrowserPanel.tsx`
 
+use crate::browser_tabs::surface_id_for_origin;
 use crate::embedded_webview::{
-    is_embedded_webview_available, origin_and_host_for_url, preferred_browser_mode,
-    EmbeddedWebviewMode, EmbeddedWebviewStatus, WebviewCommand,
+    origin_and_host_for_url, preferred_browser_mode, EmbeddedWebviewMode,
 };
 use crate::icons::{
-    BackIcon, CloseIcon, GlobeIcon, LaunchIcon, LockIcon, RefreshIcon, SearchIcon,
+    BackIcon, CloseIcon, LaunchIcon, LockIcon, RefreshIcon, SearchIcon, WarningIcon,
 };
 use crate::machines::NavChild;
 use crate::state::AppServices;
@@ -21,31 +21,22 @@ use crate::ui::chrome::{ActionIcon, ActionTone, DockActionSpec, DockSpec};
 use crate::ui::permissions::{WalletRequestActions, WalletRequestTemplate};
 use crate::ui::primitives::{DeferredImage, SearchField, TopBarPopover};
 use aeon_dioxus::{use_aeon_machine, use_aeon_machine_with};
-use aeon_ui::{button, status_banner};
+use aeon_ui::button;
 use dioxus::prelude::*;
 use handcash_machines::app_browser::{
     AppBrowserEvent, AppBrowserMachine, AppBrowserState, AppBrowserTarget,
 };
 use handcash_machines::app_browser_page::{
-    app_browser_location, AppBrowserPageEvent, AppBrowserPageHistory, AppBrowserPageInput,
-    AppBrowserPageMachine, AppBrowserPageState,
+    app_browser_location, app_browser_page_host, AppBrowserLocation, AppBrowserPageEvent,
+    AppBrowserPageInput, AppBrowserPageMachine, AppBrowserPageState,
 };
-use std::sync::Arc;
-
-const QUICK_LAUNCH_SITES: &[(&str, &str)] = &[
-    ("HandCash Market", "https://market.handcash.io"),
-    ("HandCash", "https://handcash.io"),
-];
 
 /// Validate whether a URL is a safe http(s) target for app launch/browser
 /// using the canonical `handcash_machines::app_browser::decide_app_browser_target`.
-pub fn decide_app_browser_target(raw: &str) -> Result<(String, String), &'static str> {
+pub fn decide_app_browser_target(raw: &str) -> Result<(String, String), String> {
     match handcash_machines::app_browser::decide_app_browser_target(raw) {
         AppBrowserTarget::Open { url, host } => Ok((url, host)),
-        AppBrowserTarget::Refuse { reason, .. } => Err(match reason {
-            handcash_machines::app_browser::AppBrowserRefusalReason::Empty => "Enter a web address",
-            _ => "Not a valid web address",
-        }),
+        AppBrowserTarget::Refuse { message, .. } => Err(message),
     }
 }
 
@@ -420,37 +411,50 @@ pub fn AppBrowserTabSwitcher(
                         let sel_origin = tab.origin.clone();
                         let close_origin = tab.origin.clone();
                         rsx! {
-                            div {
+                            article {
                                 key: "{tab.origin}",
                                 class: "app-browser-tab-card",
-                                "data-active": if is_active { Some("true") } else { None },
+                                "data-active": if is_active { Some("") } else { None },
                                 button {
                                     r#type: "button",
                                     class: "app-browser-tab-select app-browser-tab-card-main",
-                                    onclick: move |_| on_select.call(sel_origin.clone()),
-                                    div { class: "app-browser-tab-preview",
-                                        DeferredImage {
-                                            src: tab.preview_data_url.clone(),
-                                            alt: tab.name.clone(),
-                                            fallback: Some(rsx! {
-                                                span { class: "app-browser-tab-preview-fallback",
-                                                    AppAvatar { origin: tab.origin.clone(), name: tab.name.clone(), size: "md" }
-                                                    span { "{tab.name}" }
-                                                }
-                                            }),
+                                    aria_label: "Open {tab.name}",
+                                    onclick: move |_| {
+                                        on_select.call(sel_origin.clone());
+                                        if is_active {
+                                            on_done.call(());
+                                        }
+                                    },
+                                    div { class: "app-browser-tab-preview", aria_hidden: "true",
+                                        if let Some(preview) = tab.preview_data_url.clone() {
+                                            DeferredImage {
+                                                src: Some(preview),
+                                                alt: String::new(),
+                                                fallback: Some(rsx! {
+                                                    span { class: "app-browser-tab-preview-fallback",
+                                                        AppAvatar { origin: tab.origin.clone(), name: tab.name.clone(), size: "md" }
+                                                        span { "{tab.name}" }
+                                                    }
+                                                }),
+                                            }
+                                        } else {
+                                            span { class: "app-browser-tab-preview-fallback",
+                                                AppAvatar { origin: tab.origin.clone(), name: tab.name.clone(), size: "md" }
+                                                span { "{tab.name}" }
+                                            }
                                         }
                                     }
-                                    div { class: "app-browser-tab-copy",
+                                    span { class: "app-browser-tab-copy",
                                         strong { "{tab.name}" }
-                                        small { class: "mono", "{tab.url}" }
+                                        small { "{tab.url}" }
                                     }
                                 }
                                 button {
                                     r#type: "button",
                                     class: "app-browser-tab-close",
-                                    aria_label: "Close {tab.name}",
+                                    aria_label: "Close {tab.name} tab",
                                     onclick: move |_| on_close.call(close_origin.clone()),
-                                    CloseIcon { size: 14 }
+                                    CloseIcon { size: 16 }
                                 }
                             }
                         }
@@ -461,20 +465,63 @@ pub fn AppBrowserTabSwitcher(
     }
 }
 
-/// Opens apps in the OS browser connected to the local BRC-100 bridge, with an
-/// optional process-isolated embedded in-app webview mode (`handcash-webview`)
-/// that bridges BRC-100 and (when Solana Lab is enabled) Solana Wallet Standard.
+#[cfg(feature = "aeon")]
+fn map_mouse_button(btn: Option<dioxus::html::input_data::MouseButton>) -> aeon_servo::WebViewPointerButton {
+    use dioxus::html::input_data::MouseButton;
+    match btn {
+        Some(MouseButton::Secondary) => aeon_servo::WebViewPointerButton::Secondary,
+        Some(MouseButton::Auxiliary) => aeon_servo::WebViewPointerButton::Auxiliary,
+        Some(MouseButton::Fourth) => aeon_servo::WebViewPointerButton::Back,
+        Some(MouseButton::Fifth) => aeon_servo::WebViewPointerButton::Forward,
+        _ => aeon_servo::WebViewPointerButton::Primary,
+    }
+}
+
+#[cfg(feature = "aeon")]
+fn map_modifiers(mods: Modifiers) -> aeon_servo::WebViewModifiers {
+    aeon_servo::WebViewModifiers {
+        shift: mods.contains(Modifiers::SHIFT),
+        ctrl: mods.contains(Modifiers::CONTROL),
+        alt: mods.contains(Modifiers::ALT),
+        meta: mods.contains(Modifiers::META),
+    }
+}
+
+#[cfg(feature = "aeon")]
+fn map_key_event(ev: &KeyboardEvent) -> aeon_servo::WebViewKeyEvent {
+    let key_str = ev.key().to_string();
+    let text = match ev.key() {
+        Key::Character(s) => Some(s),
+        _ => None,
+    };
+    aeon_servo::WebViewKeyEvent {
+        key: key_str,
+        code: ev.code().to_string(),
+        text,
+        modifiers: map_modifiers(ev.modifiers()),
+        repeat: ev.is_auto_repeating(),
+    }
+}
+
+/// 1:1 port of `src/components/AppBrowserPanel.tsx` backed by `aeon-servo`
+/// (`data-aeon-gpu-surface`) inside `aeon-native`.
 #[component]
 pub fn AppBrowserPanel(
     name: String,
     origin: String,
     url: String,
+    #[props(default)] surface_id: Option<String>,
+    #[props(default = true)] visible: bool,
     #[props(default)] auto_launch_in_app: bool,
+    #[props(default)] on_navigated: Option<EventHandler<(String, String)>>,
+    #[props(default)] on_preview: Option<EventHandler<(String, String)>>,
     #[props(default)] on_open_external: Option<EventHandler<String>>,
     #[props(default)] on_switch_tab: Option<EventHandler<(String, String, String)>>,
     #[props(default)] on_close: Option<EventHandler<String>>,
 ) -> Element {
-    let services = try_use_context::<Arc<AppServices>>();
+    let _ = auto_launch_in_app;
+    #[cfg(feature = "aeon")]
+    let servo = try_use_context::<crate::servo_browser::ServoBrowserHost>();
     let browser_chart = use_aeon_machine::<AppBrowserMachine>();
     let page_chart = use_aeon_machine_with::<AppBrowserPageMachine>(AppBrowserPageInput {
         origin: origin.clone(),
@@ -482,58 +529,10 @@ pub fn AppBrowserPanel(
     });
     let address_synced_url =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(String::new())));
-    let auto_launched_key = use_hook(|| {
-        std::rc::Rc::new(std::cell::RefCell::new(Option::<(String, String)>::None))
-    });
-
+    #[cfg(feature = "aeon")]
+    let servo_opened_key =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Option::<(String, String)>::None)));
     let _ = page_chart.context().webview_rev;
-
-    if let Some(svc) = services.clone() {
-        let watch_origin = origin.clone();
-        use_future(move || {
-            let svc = svc.clone();
-            let watch_origin = watch_origin.clone();
-            let mut rx = svc.webview.subscribe();
-            async move {
-                while rx.changed().await.is_ok() {
-                    page_chart.send(AppBrowserPageEvent::WebviewTick);
-                    match svc.webview.snapshot(&watch_origin) {
-                        Some(snap) => match snap.status {
-                            EmbeddedWebviewStatus::Launching | EmbeddedWebviewStatus::Loading => {
-                                page_chart.send(AppBrowserPageEvent::Loading);
-                            }
-                            EmbeddedWebviewStatus::Ready => {
-                                let history = AppBrowserPageHistory {
-                                    back: true,
-                                    forward: true,
-                                };
-                                if !snap.url.is_empty() {
-                                    page_chart.send(AppBrowserPageEvent::Navigated {
-                                        url: snap.url,
-                                        history,
-                                    });
-                                }
-                                page_chart.send(AppBrowserPageEvent::Loaded { history });
-                            }
-                            EmbeddedWebviewStatus::Failed(msg) => {
-                                page_chart.send(AppBrowserPageEvent::Failed { description: msg });
-                            }
-                            EmbeddedWebviewStatus::Idle | EmbeddedWebviewStatus::Closed => {
-                                page_chart.send(AppBrowserPageEvent::Loaded {
-                                    history: AppBrowserPageHistory::default(),
-                                });
-                            }
-                        },
-                        None => {
-                            page_chart.send(AppBrowserPageEvent::Loaded {
-                                history: AppBrowserPageHistory::default(),
-                            });
-                        }
-                    }
-                }
-            }
-        });
-    }
 
     let trimmed_url = url.trim().to_string();
     let is_blank_home = trimmed_url.is_empty();
@@ -543,17 +542,18 @@ pub fn AppBrowserPanel(
         decide_app_browser_target(&trimmed_url)
     };
     let close_orig = origin.clone();
-    let Ok((safe_url, initial_host)) = target else {
-        let _ = browser_chart.state();
-        return rsx! {
-            div {
-                class: "nav-child-panel app-browser-panel",
-                "data-aeon-scope": "app-browser",
-                "data-aeon-state": "error",
-                div { class: "app-browser-stage",
+    let (safe_url, initial_host) = match target {
+        Ok(pair) => pair,
+        Err(refusal_msg) => {
+            let _ = browser_chart.state();
+            return rsx! {
+                div {
+                    class: "nav-child-panel app-browser-panel",
+                    "data-aeon-scope": "app-browser",
+                    "data-aeon-state": "unavailable",
                     div { "data-aeon-part": "notice", role: "alert",
                         strong { "{name} cannot open here" }
-                        span { "Invalid web address." }
+                        span { "{refusal_msg}" }
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
@@ -564,92 +564,32 @@ pub fn AppBrowserPanel(
                         }
                     }
                 }
-            }
-        };
+            };
+        }
     };
 
-    let embedded_available = services.is_some() && is_embedded_webview_available();
-    let solana_lab_enabled = services
-        .as_ref()
-        .is_some_and(|svc| crate::solana::is_enabled(svc));
-    let embedded_snap = services
-        .as_ref()
-        .filter(|_| !origin.is_empty())
-        .and_then(|svc| svc.webview.snapshot(&origin));
-    let embedded_active = embedded_snap.as_ref().is_some_and(|s| s.active);
-    let active_sessions = services
-        .as_ref()
-        .map(|svc| svc.webview.active_sessions())
-        .unwrap_or_default();
-
-    // Auto-launch the isolated in-app webview once per (origin, url) when the user
-    // explicitly enters AppBrowserPanel from the dashboard.
-    {
-        let svc_auto = services.clone();
-        let auto_origin = origin.clone();
-        let auto_name = name.clone();
-        let auto_url = safe_url.clone();
-        let auto_launched_key = auto_launched_key.clone();
-        use_effect(move || {
-            if !auto_launch_in_app || !embedded_available || auto_url.is_empty() || auto_origin.is_empty() {
-                return;
-            }
-            let key = (auto_origin.clone(), auto_url.clone());
-            {
-                let mut launched = auto_launched_key.borrow_mut();
-                if launched.as_ref() == Some(&key) {
-                    return;
-                }
-                *launched = Some(key);
-            }
-            if let Some(svc) = svc_auto.as_ref() {
-                let already_same = svc
-                    .webview
-                    .snapshot(&auto_origin)
-                    .is_some_and(|s| s.active && s.url == auto_url);
-                if !already_same {
-                    let bridge_url = svc.local_bridge_http_url();
-                    let solana = crate::solana::is_enabled(svc);
-                    page_chart.send(AppBrowserPageEvent::Loading);
-                    if let Err(e) = svc.webview.open(
-                        &auto_origin,
-                        &auto_name,
-                        &auto_url,
-                        &bridge_url,
-                        solana,
-                    ) {
-                        page_chart.send(AppBrowserPageEvent::Failed { description: e });
-                    }
-                }
-            }
-        });
-    }
-
-    let display_url = embedded_snap
-        .as_ref()
-        .filter(|s| s.active && !s.url.is_empty())
-        .map(|s| s.url.clone())
-        .unwrap_or_else(|| safe_url.clone());
-    let display_title = embedded_snap
-        .as_ref()
-        .filter(|s| s.active && !s.title.trim().is_empty())
-        .map(|s| s.title.clone())
-        .unwrap_or_else(|| {
-            if name.trim().is_empty() {
-                "In-app browser".to_string()
-            } else {
-                name.clone()
-            }
-        });
-    let display_host = if display_url.is_empty() {
-        String::new()
+    let page_ctx = page_chart.context();
+    let display_url = if !page_ctx.url.trim().is_empty() {
+        page_ctx.url.clone()
     } else {
-        decide_app_browser_target(&display_url)
-            .map(|(_, h)| h)
-            .unwrap_or(initial_host)
+        safe_url.clone()
+    };
+    let display_name = if name.trim().is_empty() {
+        if initial_host.is_empty() {
+            "Browser".to_string()
+        } else {
+            initial_host.clone()
+        }
+    } else {
+        name.clone()
+    };
+    let page_host = if display_url.is_empty() {
+        initial_host.clone()
+    } else {
+        app_browser_page_host(&display_url)
     };
 
-    // Keep address bar input synced whenever the active page URL changes.
+    // Keep inline address editor synced with the active page URL.
     {
         let mut synced = address_synced_url.borrow_mut();
         if *synced != display_url {
@@ -666,86 +606,207 @@ pub fn AppBrowserPanel(
         .then(|| browser_chart.context().error.clone())
         .flatten();
 
-    let location_attr = if display_url.is_empty() || origin.is_empty() {
-        "app"
+    let location_kind = if display_url.is_empty() || origin.is_empty() {
+        AppBrowserLocation::App
     } else {
-        match app_browser_location(&origin, &display_url) {
-            handcash_machines::app_browser_page::AppBrowserLocation::App => "app",
-            handcash_machines::app_browser_page::AppBrowserLocation::Insecure => "insecure",
-            handcash_machines::app_browser_page::AppBrowserLocation::Elsewhere => "elsewhere",
-        }
+        app_browser_location(&origin, &display_url)
     };
-    let is_loading = embedded_snap.as_ref().is_some_and(|s| {
-        matches!(
-            s.status,
-            EmbeddedWebviewStatus::Launching | EmbeddedWebviewStatus::Loading
-        )
-    }) || (embedded_active && matches!(page_chart.state(), AppBrowserPageState::Loading));
+    let location_attr = match location_kind {
+        AppBrowserLocation::App => "app",
+        AppBrowserLocation::Insecure => "insecure",
+        AppBrowserLocation::Elsewhere => "elsewhere",
+    };
+    let location_title = if location_kind == AppBrowserLocation::Elsewhere {
+        page_host.clone()
+    } else {
+        display_name.clone()
+    };
+    let location_subtitle = match location_kind {
+        AppBrowserLocation::Elsewhere => format!("Not {display_name}"),
+        AppBrowserLocation::Insecure => format!("Not secure · {page_host}"),
+        AppBrowserLocation::App => page_host.clone(),
+    };
+
+    let history = page_ctx.history;
+    let progress = page_ctx.progress;
+    let failure_text = page_ctx.failure.clone().unwrap_or_default();
+    let loading = matches!(page_chart.state(), AppBrowserPageState::Loading);
+    let failed = matches!(page_chart.state(), AppBrowserPageState::Failed);
+    let panel_state = page_chart.state().as_str();
+    let gpu_surface_id = surface_id.unwrap_or_else(|| surface_id_for_origin(&origin));
+
+    // Open/attach Servo surface once per (surface_id, safe_url) and sync visibility.
+    #[cfg(feature = "aeon")]
+    {
+        let servo_open = servo.clone();
+        let sid_open = gpu_surface_id.clone();
+        let open_url = safe_url.clone();
+        let opened_key = servo_opened_key.clone();
+        use_effect(move || {
+            let Some(ref host) = servo_open else {
+                return;
+            };
+            if open_url.is_empty() {
+                return;
+            }
+            let key = (sid_open.clone(), open_url.clone());
+            {
+                let mut slot = opened_key.borrow_mut();
+                if slot.as_ref() == Some(&key) {
+                    return;
+                }
+                *slot = Some(key);
+            }
+            host.open_tab(&sid_open, &open_url);
+        });
+
+        if let Some(ref host) = servo {
+            host.set_visible(&gpu_surface_id, visible);
+        }
+
+        if let Some(host) = servo.clone() {
+            let sid_watch = gpu_surface_id.clone();
+            let orig_watch = origin.clone();
+            use_future(move || {
+                let host = host.clone();
+                let sid_watch = sid_watch.clone();
+                let orig_watch = orig_watch.clone();
+                let mut rx = host.subscribe();
+                async move {
+                    let mut last_url = String::new();
+                    let mut was_loading = false;
+                    let mut last_error: Option<String> = None;
+                    loop {
+                        if let Some(snap) = host.snapshot(&sid_watch) {
+                            let hist = handcash_machines::app_browser_page::AppBrowserPageHistory {
+                                back: snap.can_go_back,
+                                forward: snap.can_go_forward,
+                            };
+                            if !snap.url.is_empty() && snap.url != last_url {
+                                last_url = snap.url.clone();
+                                page_chart.send(AppBrowserPageEvent::Navigated {
+                                    url: snap.url.clone(),
+                                    history: hist,
+                                });
+                                if let Some(cb) = on_navigated {
+                                    cb.call((orig_watch.clone(), snap.url.clone()));
+                                }
+                            }
+                            if let Some(err) = snap.load_error.clone() {
+                                if last_error.as_deref() != Some(err.as_str()) {
+                                    last_error = Some(err.clone());
+                                    page_chart.send(AppBrowserPageEvent::Failed { description: err });
+                                }
+                            } else {
+                                last_error = None;
+                                if snap.loading {
+                                    if !was_loading {
+                                        page_chart.send(AppBrowserPageEvent::Loading);
+                                    }
+                                    if snap.progress > 0 {
+                                        page_chart.send(AppBrowserPageEvent::Progress {
+                                            value: f64::from(snap.progress),
+                                        });
+                                    }
+                                    was_loading = true;
+                                } else {
+                                    if was_loading || matches!(page_chart.state(), AppBrowserPageState::Loading) {
+                                        page_chart.send(AppBrowserPageEvent::Loaded { history: hist });
+                                        if let Some(cb) = on_preview {
+                                            if let Some(data_url) = host.capture_preview_data_url(&sid_watch, 720) {
+                                                cb.call((orig_watch.clone(), data_url));
+                                            }
+                                        }
+                                    }
+                                    was_loading = false;
+                                }
+                            }
+                            page_chart.send(AppBrowserPageEvent::WebviewTick);
+                        }
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    }
+    #[cfg(not(feature = "aeon"))]
+    let _ = (visible, on_preview);
+    let show_address_form = page_ctx.editing_address || is_blank_home;
 
     let ext_url = display_url.clone();
-    let reload_url = display_url.clone();
-    let launch_url = safe_url.clone();
-    let in_app_url = safe_url.clone();
-    let in_app_origin = origin.clone();
-    let in_app_title = display_title.clone();
-    let back_origin = origin.clone();
-    let fwd_origin = origin.clone();
-    let reload_origin = origin.clone();
+    let ext_url_fail = display_url.clone();
     let nav_origin = origin.clone();
-    let focus_origin = origin.clone();
-    let close_webview_origin = origin.clone();
-    let close_tab_webview_origin = origin.clone();
-
-    let svc_back = services.clone();
-    let svc_fwd = services.clone();
-    let svc_reload = services.clone();
-    let svc_nav = services.clone();
-    let svc_open_in_app = services.clone();
-    let svc_focus = services.clone();
-    let svc_close_webview = services.clone();
-    let svc_close_tab = services.clone();
-    let svc_tabs_select = services.clone();
-    let svc_tabs_close = services.clone();
-    let active_sessions_select = active_sessions.clone();
-
-    let bridge_summary = if solana_lab_enabled {
-        "BRC-100 + Solana Wallet Standard (Lab)"
-    } else {
-        "BRC-100 bridge"
-    };
-    let current_err = embedded_snap
-        .as_ref()
-        .and_then(|s| match &s.status {
-            EmbeddedWebviewStatus::Failed(msg) => Some(msg.clone()),
-            _ => None,
-        })
-        .or_else(|| {
-            matches!(page_chart.state(), AppBrowserPageState::Failed)
-                .then(|| page_chart.context().failure.clone())
-                .flatten()
-        });
-    let panel_state = if embedded_active {
-        "embedded"
-    } else if is_blank_home {
-        "idle"
-    } else {
-        page_chart.state().as_str()
-    };
-    let tab_entries: Vec<BrowserTabEntry> = active_sessions
-        .iter()
-        .map(|s| BrowserTabEntry {
-            origin: s.origin.clone(),
-            name: if s.title.trim().is_empty() {
-                s.origin.clone()
-            } else {
-                s.title.clone()
-            },
-            url: s.url.clone(),
-            preview_data_url: None,
-        })
-        .collect();
-    let tab_count = tab_entries.len();
-    let show_tabs_overlay = page_chart.context().tabs_open && tab_count > 0;
+    let progress_style = progress.map(|p| format!("width: {}%;", p.max(8)));
+    #[cfg(feature = "aeon")]
+    let (
+        servo_back,
+        servo_fwd,
+        servo_stop,
+        servo_reload,
+        servo_nav,
+        servo_retry,
+        servo_move,
+        servo_down,
+        servo_up,
+        servo_leave,
+        servo_wheel,
+        servo_kd,
+        servo_ku,
+        servo_focus,
+        servo_blur,
+    ) = (
+        servo.clone(),
+        servo.clone(),
+        servo.clone(),
+        servo.clone(),
+        servo.clone(),
+        servo.clone(),
+        servo.clone(),
+        servo.clone(),
+        servo.clone(),
+        servo.clone(),
+        servo.clone(),
+        servo.clone(),
+        servo.clone(),
+        servo.clone(),
+        servo.clone(),
+    );
+    #[cfg(feature = "aeon")]
+    let (
+        sid_back,
+        sid_fwd,
+        sid_stop,
+        sid_reload,
+        sid_nav,
+        sid_retry,
+        sid_move,
+        sid_down,
+        sid_up,
+        sid_leave,
+        sid_wheel,
+        sid_kd,
+        sid_ku,
+        sid_focus,
+        sid_blur,
+    ) = (
+        gpu_surface_id.clone(),
+        gpu_surface_id.clone(),
+        gpu_surface_id.clone(),
+        gpu_surface_id.clone(),
+        gpu_surface_id.clone(),
+        gpu_surface_id.clone(),
+        gpu_surface_id.clone(),
+        gpu_surface_id.clone(),
+        gpu_surface_id.clone(),
+        gpu_surface_id.clone(),
+        gpu_surface_id.clone(),
+        gpu_surface_id.clone(),
+        gpu_surface_id.clone(),
+        gpu_surface_id.clone(),
+        gpu_surface_id.clone(),
+    );
 
     rsx! {
         div {
@@ -758,11 +819,12 @@ pub fn AppBrowserPanel(
                         r#type: "button",
                         aria_label: "Back",
                         title: "Back",
-                        disabled: !embedded_active,
+                        disabled: !history.back,
                         onclick: move |_| {
                             page_chart.send(AppBrowserPageEvent::Back);
-                            if let Some(svc) = svc_back.as_ref() {
-                                let _ = svc.webview.send_command(&back_origin, WebviewCommand::Back);
+                            #[cfg(feature = "aeon")]
+                            if let Some(ref host) = servo_back {
+                                host.go_back(&sid_back);
                             }
                         },
                         BackIcon { size: 16 }
@@ -772,121 +834,123 @@ pub fn AppBrowserPanel(
                         class: "app-browser-forward",
                         aria_label: "Forward",
                         title: "Forward",
-                        disabled: !embedded_active,
+                        disabled: !history.forward,
                         onclick: move |_| {
                             page_chart.send(AppBrowserPageEvent::Forward);
-                            if let Some(svc) = svc_fwd.as_ref() {
-                                let _ = svc.webview.send_command(&fwd_origin, WebviewCommand::Forward);
+                            #[cfg(feature = "aeon")]
+                            if let Some(ref host) = servo_fwd {
+                                host.go_forward(&sid_fwd);
                             }
                         },
                         BackIcon { size: 16 }
                     }
-                    button {
-                        r#type: "button",
-                        aria_label: if is_loading && embedded_active { "Stop loading" } else { "Reload" },
-                        title: if is_loading && embedded_active {
-                            "Stop loading"
-                        } else if embedded_active {
-                            "Reload in-app webview"
-                        } else {
-                            "Open in browser"
-                        },
-                        disabled: !embedded_active && reload_url.is_empty(),
-                        onclick: move |_| {
-                            if embedded_active {
-                                if is_loading {
-                                    page_chart.send(AppBrowserPageEvent::Stop);
-                                    if let Some(svc) = svc_reload.as_ref() {
-                                        let _ = svc.webview.send_command(&reload_origin, WebviewCommand::Stop);
-                                    }
-                                } else {
-                                    page_chart.send(AppBrowserPageEvent::Reload);
-                                    if let Some(svc) = svc_reload.as_ref() {
-                                        let _ = svc.webview.send_command(&reload_origin, WebviewCommand::Reload);
-                                    }
+                    if loading {
+                        button {
+                            r#type: "button",
+                            aria_label: "Stop loading",
+                            title: "Stop loading",
+                            onclick: move |_| {
+                                page_chart.send(AppBrowserPageEvent::Stop);
+                                #[cfg(feature = "aeon")]
+                                if let Some(ref host) = servo_stop {
+                                    host.stop(&sid_stop);
                                 }
-                            } else if !reload_url.is_empty() {
-                                browser_chart.send(AppBrowserEvent::Type { value: reload_url.clone() });
-                                let _ = crate::native_services::launch_app_browser_window(&reload_url);
-                            }
-                        },
-                        if is_loading && embedded_active {
-                            CloseIcon { size: 15 }
-                        } else {
+                            },
+                            CloseIcon { size: 16 }
+                        }
+                    } else {
+                        button {
+                            r#type: "button",
+                            aria_label: "Reload",
+                            title: "Reload",
+                            disabled: display_url.is_empty(),
+                            onclick: move |_| {
+                                page_chart.send(AppBrowserPageEvent::Reload);
+                                #[cfg(feature = "aeon")]
+                                if let Some(ref host) = servo_reload {
+                                    host.reload(&sid_reload);
+                                }
+                            },
                             RefreshIcon { size: 16 }
                         }
                     }
                 }
-                form {
-                    class: "app-browser-address-form",
-                    "data-aeon-part": "location",
-                    "data-aeon-state": location_attr,
-                    onsubmit: move |ev| {
-                        ev.prevent_default();
-                        let raw = browser_chart.context().input.clone();
-                        browser_chart.send(AppBrowserEvent::Open);
-                        let Some((next_url, next_origin, next_host)) = origin_and_host_for_url(&raw) else {
-                            return;
-                        };
-                        if embedded_available {
-                            if embedded_active && next_origin == nav_origin {
-                                if let Some(svc) = svc_nav.as_ref() {
-                                    match svc.webview.send_command(
-                                        &nav_origin,
-                                        WebviewCommand::Navigate { url: next_url.clone() },
-                                    ) {
-                                        Ok(()) => {
-                                            let _ = svc.webview.send_command(&nav_origin, WebviewCommand::Focus);
-                                            page_chart.send(AppBrowserPageEvent::Loading);
-                                            browser_chart.send(AppBrowserEvent::OpenDone { ok: true, error: None });
-                                        }
-                                        Err(e) => {
-                                            browser_chart.send(AppBrowserEvent::OpenDone { ok: false, error: Some(e) });
-                                        }
+                if show_address_form {
+                    form {
+                        class: "app-browser-address-form",
+                        "data-aeon-part": "location",
+                        "data-aeon-state": location_attr,
+                        onsubmit: move |ev| {
+                            ev.prevent_default();
+                            let raw = browser_chart.context().input.clone();
+                            browser_chart.send(AppBrowserEvent::Open);
+                            let Some((next_url, next_origin, next_host)) = origin_and_host_for_url(&raw) else {
+                                return;
+                            };
+                            page_chart.send(AppBrowserPageEvent::SetEditingAddress(false));
+                            browser_chart.send(AppBrowserEvent::OpenDone { ok: true, error: None });
+                            if next_origin == nav_origin || nav_origin.is_empty() {
+                                #[cfg(feature = "aeon")]
+                                if let Some(ref host) = servo_nav {
+                                    host.load_url(&sid_nav, &next_url);
+                                }
+                                page_chart.send(AppBrowserPageEvent::Loading);
+                                page_chart.send(AppBrowserPageEvent::Navigated {
+                                    url: next_url.clone(),
+                                    history,
+                                });
+                                if let Some(cb) = on_navigated {
+                                    cb.call((next_origin.clone(), next_url.clone()));
+                                }
+                                if nav_origin.is_empty() {
+                                    if let Some(cb) = on_switch_tab {
+                                        cb.call((next_origin, next_host, next_url));
                                     }
                                 }
                             } else if let Some(cb) = on_switch_tab {
-                                browser_chart.send(AppBrowserEvent::OpenDone { ok: true, error: None });
                                 cb.call((next_origin, next_host, next_url));
-                            } else if let Some(svc) = svc_nav.as_ref() {
-                                let bridge_url = svc.local_bridge_http_url();
-                                let solana = crate::solana::is_enabled(svc);
-                                match svc.webview.open(&next_origin, &next_host, &next_url, &bridge_url, solana) {
-                                    Ok(()) => browser_chart.send(AppBrowserEvent::OpenDone { ok: true, error: None }),
-                                    Err(e) => browser_chart.send(AppBrowserEvent::OpenDone { ok: false, error: Some(e) }),
-                                }
                             }
-                        } else {
-                            match crate::state::open_external_url(&next_url) {
-                                Ok(()) => browser_chart.send(AppBrowserEvent::OpenDone { ok: true, error: None }),
-                                Err(e) => browser_chart.send(AppBrowserEvent::OpenDone { ok: false, error: Some(e) }),
-                            }
-                        }
-                    },
-                    LockIcon { size: 13 }
-                    input {
-                        class: "app-browser-address-input mono",
-                        r#type: "text",
-                        aria_label: "Web address",
-                        placeholder: "Enter a web address (e.g. market.handcash.io)",
-                        value: "{address_input}",
-                        oninput: move |ev| {
-                            browser_chart.send(AppBrowserEvent::Type { value: ev.value() });
                         },
+                        if location_kind == AppBrowserLocation::App {
+                            LockIcon { size: 13 }
+                        } else {
+                            WarningIcon { size: 13 }
+                        }
+                        input {
+                            class: "app-browser-address-input mono",
+                            r#type: "text",
+                            aria_label: "Web address",
+                            placeholder: "Enter a web address (e.g. market.handcash.io)",
+                            value: "{address_input}",
+                            oninput: move |ev| {
+                                browser_chart.send(AppBrowserEvent::Type { value: ev.value() });
+                            },
+                            onkeydown: move |ev| {
+                                if ev.key() == Key::Escape && !is_blank_home {
+                                    page_chart.send(AppBrowserPageEvent::SetEditingAddress(false));
+                                }
+                            },
+                        }
+                    }
+                } else {
+                    div {
+                        class: "app-browser-location",
+                        "data-aeon-part": "location",
+                        "data-aeon-state": location_attr,
+                        title: "{display_url}",
+                        onclick: move |_| page_chart.send(AppBrowserPageEvent::SetEditingAddress(true)),
+                        strong {
+                            if location_kind == AppBrowserLocation::App {
+                                LockIcon { size: 11 }
+                            } else {
+                                WarningIcon { size: 11 }
+                            }
+                            span { "{location_title}" }
+                        }
+                        span { "{location_subtitle}" }
                     }
                 }
-                div { class: "app-browser-actions",
-                    if tab_count > 0 {
-                        button {
-                            r#type: "button",
-                            aria_label: "Open web pages",
-                            title: "Open web pages ({tab_count})",
-                            onclick: move |_| {
-                                page_chart.send(AppBrowserPageEvent::ToggleTabs);
-                            },
-                            span { class: "app-browser-tab-count", "{tab_count}" }
-                        }
-                    }
+                div { class: "app-browser-navigation",
                     button {
                         r#type: "button",
                         aria_label: "Open in system browser",
@@ -906,15 +970,12 @@ pub fn AppBrowserPanel(
                     }
                     button {
                         r#type: "button",
-                        aria_label: "Close tab",
+                        aria_label: "Close {display_name} tab",
                         title: "Close tab",
                         onclick: move |_| {
-                            if !close_tab_webview_origin.is_empty() {
-                                if let Some(svc) = svc_close_tab.as_ref() {
-                                    svc.webview.close(&close_tab_webview_origin);
-                                }
+                            if let Some(cb) = on_close {
+                                cb.call(close_orig.clone());
                             }
-                            if let Some(cb) = on_close { cb.call(close_orig.clone()); }
                         },
                         CloseIcon { size: 16 }
                     }
@@ -924,152 +985,130 @@ pub fn AppBrowserPanel(
                 div { class: "app-browser-address-error", role: "alert", "{err}" }
             }
             div { class: "app-browser-stage",
-                if is_loading {
-                    div { "data-aeon-part": "progress", "data-aeon-state": "indeterminate" }
+                div {
+                    class: "app-browser-content",
+                    "data-aeon-gpu-surface": "{gpu_surface_id}",
+                    tabindex: "0",
+                    aria_busy: loading,
+                    onmousemove: move |ev: MouseEvent| {
+                        #[cfg(feature = "aeon")]
+                        if let Some(ref host) = servo_move {
+                            let p = ev.element_coordinates();
+                            host.pointer_move(&sid_move, p.x as f32, p.y as f32);
+                        }
+                    },
+                    onmousedown: move |ev: MouseEvent| {
+                        #[cfg(feature = "aeon")]
+                        if let Some(ref host) = servo_down {
+                            let p = ev.element_coordinates();
+                            host.set_focused(&sid_down, true);
+                            host.pointer_down(
+                                &sid_down,
+                                map_mouse_button(ev.trigger_button()),
+                                p.x as f32,
+                                p.y as f32,
+                            );
+                        }
+                    },
+                    onmouseup: move |ev: MouseEvent| {
+                        #[cfg(feature = "aeon")]
+                        if let Some(ref host) = servo_up {
+                            let p = ev.element_coordinates();
+                            host.pointer_up(
+                                &sid_up,
+                                map_mouse_button(ev.trigger_button()),
+                                p.x as f32,
+                                p.y as f32,
+                            );
+                        }
+                    },
+                    onmouseleave: move |_| {
+                        #[cfg(feature = "aeon")]
+                        if let Some(ref host) = servo_leave {
+                            host.pointer_leave(&sid_leave);
+                        }
+                    },
+                    onwheel: move |ev: WheelEvent| {
+                        #[cfg(feature = "aeon")]
+                        if let Some(ref host) = servo_wheel {
+                            let d = ev.delta().strip_units();
+                            let p = ev.element_coordinates();
+                            host.wheel(
+                                &sid_wheel,
+                                d.x as f32,
+                                d.y as f32,
+                                p.x as f32,
+                                p.y as f32,
+                                map_modifiers(ev.modifiers()),
+                            );
+                        }
+                    },
+                    onkeydown: move |ev: KeyboardEvent| {
+                        #[cfg(feature = "aeon")]
+                        if let Some(ref host) = servo_kd {
+                            ev.prevent_default();
+                            host.key_down(&sid_kd, map_key_event(&ev));
+                        }
+                    },
+                    onkeyup: move |ev: KeyboardEvent| {
+                        #[cfg(feature = "aeon")]
+                        if let Some(ref host) = servo_ku {
+                            host.key_up(&sid_ku, map_key_event(&ev));
+                        }
+                    },
+                    onfocus: move |_| {
+                        #[cfg(feature = "aeon")]
+                        if let Some(ref host) = servo_focus {
+                            host.set_focused(&sid_focus, true);
+                        }
+                    },
+                    onblur: move |_| {
+                        #[cfg(feature = "aeon")]
+                        if let Some(ref host) = servo_blur {
+                            host.set_focused(&sid_blur, false);
+                        }
+                    },
                 }
-                div { class: "app-browser-notice", "data-aeon-part": "notice",
-                    if let Some(err) = current_err {
-                        status_banner::Root { tone: status_banner::StatusTone::Danger, status: Some("error".to_string()),
-                            status_banner::Copy {
-                                status_banner::Title { "In-app browser unavailable" }
-                                status_banner::Body { "{err}" }
+                if failed {
+                    div { "data-aeon-part": "notice", role: "alert",
+                        strong { "{display_name} could not be opened" }
+                        span { "{failure_text}" }
+                        div { "data-aeon-part": "notice-actions",
+                            button::Root {
+                                variant: button::ButtonVariant::Solid,
+                                class: "btn btn-primary",
+                                onclick: move |_| {
+                                    page_chart.send(AppBrowserPageEvent::Retry);
+                                    #[cfg(feature = "aeon")]
+                                    if let Some(ref host) = servo_retry {
+                                        host.reload(&sid_retry);
+                                    }
+                                },
+                                button::Label { "Try again" }
                             }
-                        }
-                    } else if is_blank_home && !embedded_active {
-                        status_banner::Root { tone: status_banner::StatusTone::Info, status: Some("idle".to_string()),
-                            status_banner::Copy {
-                                status_banner::Title { "HandCash in-app browser" }
-                                status_banner::Body { "Enter any https:// or localhost web address above to open an isolated browser window connected to {bridge_summary}." }
-                            }
-                        }
-                        div { class: "app-browser-quick-links",
-                            for (site_label, site_url) in QUICK_LAUNCH_SITES {
-                                {
-                                    let site_label_str = (*site_label).to_string();
-                                    let site_url_str = (*site_url).to_string();
-                                    let svc_quick = services.clone();
-                                    rsx! {
-                                        button::Root {
-                                            key: "{site_url}",
-                                            variant: button::ButtonVariant::Ghost,
-                                            class: "btn btn-ghost",
-                                            onclick: move |_| {
-                                                if let Some((u, o, _)) = origin_and_host_for_url(&site_url_str) {
-                                                    if let Some(cb) = on_switch_tab {
-                                                        cb.call((o, site_label_str.clone(), u));
-                                                    } else if let Some(svc) = svc_quick.as_ref() {
-                                                        let bridge_url = svc.local_bridge_http_url();
-                                                        let solana = crate::solana::is_enabled(svc);
-                                                        let _ = svc.webview.open(&o, &site_label_str, &u, &bridge_url, solana);
-                                                    }
-                                                }
-                                            },
-                                            GlobeIcon { size: 15 }
-                                            button::Label { "{site_label}" }
+                            button::Root {
+                                variant: button::ButtonVariant::Ghost,
+                                class: "btn btn-ghost",
+                                onclick: move |_| {
+                                    if !ext_url_fail.is_empty() {
+                                        if let Some(cb) = on_open_external {
+                                            cb.call(ext_url_fail.clone());
+                                        } else {
+                                            let _ = crate::native_services::launch_app_browser_window(&ext_url_fail);
                                         }
                                     }
-                                }
-                            }
-                        }
-                    } else if embedded_active {
-                        status_banner::Root { tone: status_banner::StatusTone::Info, status: Some("embedded".to_string()),
-                            status_banner::Copy {
-                                status_banner::Title { "{display_title}" }
-                                status_banner::Body { "Open in HandCash’s isolated browser ({display_host}) with {bridge_summary}." }
-                            }
-                        }
-                    } else {
-                        status_banner::Root { tone: status_banner::StatusTone::Info, status: Some("ready".to_string()),
-                            status_banner::Copy {
-                                status_banner::Title { "{display_title} is ready on the local BRC-100 bridge" }
-                                status_banner::Body { "Open {safe_url} in the isolated in-app browser ({bridge_summary}) or in your system browser." }
-                            }
-                        }
-                    }
-                    if !is_blank_home || embedded_active {
-                        div { "data-aeon-part": "notice-actions", class: "actions",
-                            if embedded_active {
-                                button::Root {
-                                    variant: button::ButtonVariant::Solid,
-                                    class: "btn btn-primary",
-                                    onclick: move |_| {
-                                        if let Some(svc) = svc_focus.as_ref() {
-                                            let _ = svc.webview.send_command(&focus_origin, WebviewCommand::Focus);
-                                        }
-                                    },
-                                    button::Label { "Focus in-app window" }
-                                }
-                                button::Root {
-                                    variant: button::ButtonVariant::Ghost,
-                                    class: "btn btn-ghost",
-                                    onclick: move |_| {
-                                        if let Some(svc) = svc_close_webview.as_ref() {
-                                            svc.webview.close(&close_webview_origin);
-                                        }
-                                    },
-                                    button::Label { "Close in-app window" }
-                                }
-                            } else {
-                                if embedded_available {
-                                    button::Root {
-                                        variant: button::ButtonVariant::Solid,
-                                        class: "btn btn-primary",
-                                        onclick: move |_| {
-                                            if let Some(svc) = svc_open_in_app.as_ref() {
-                                                let bridge_url = svc.local_bridge_http_url();
-                                                let solana = crate::solana::is_enabled(svc);
-                                                page_chart.send(AppBrowserPageEvent::Loading);
-                                                if let Err(e) = svc.webview.open(
-                                                    &in_app_origin,
-                                                    &in_app_title,
-                                                    &in_app_url,
-                                                    &bridge_url,
-                                                    solana,
-                                                ) {
-                                                    page_chart.send(AppBrowserPageEvent::Failed { description: e });
-                                                }
-                                            }
-                                        },
-                                        button::Label { "Open in-app" }
-                                    }
-                                }
-                                button::Root {
-                                    variant: if embedded_available {
-                                        button::ButtonVariant::Ghost
-                                    } else {
-                                        button::ButtonVariant::Solid
-                                    },
-                                    class: if embedded_available { "btn btn-ghost" } else { "btn btn-primary" },
-                                    onclick: move |_| {
-                                        let _ = crate::native_services::launch_app_browser_window(&launch_url);
-                                    },
-                                    button::Label { "Open in system browser" }
-                                }
+                                },
+                                button::Label { "Open in browser" }
                             }
                         }
                     }
                 }
-                if show_tabs_overlay {
-                    AppBrowserTabSwitcher {
-                        tabs: tab_entries,
-                        active_origin: (!origin.is_empty()).then_some(origin.clone()),
-                        on_select: move |sel_origin: String| {
-                            page_chart.send(AppBrowserPageEvent::CloseTabs);
-                            if let Some(svc) = svc_tabs_select.as_ref() {
-                                let _ = svc.webview.send_command(&sel_origin, WebviewCommand::Focus);
-                            }
-                            if let Some(cb) = on_switch_tab {
-                                if let Some(s) = active_sessions_select.iter().find(|s| s.origin == sel_origin) {
-                                    cb.call((s.origin.clone(), s.title.clone(), s.url.clone()));
-                                }
-                            }
-                        },
-                        on_close: move |close_o: String| {
-                            if let Some(svc) = svc_tabs_close.as_ref() {
-                                svc.webview.close(&close_o);
-                            }
-                        },
-                        on_done: move |_| page_chart.send(AppBrowserPageEvent::CloseTabs),
+                if loading {
+                    span {
+                        "data-aeon-part": "progress",
+                        "data-aeon-state": if progress.is_none() { "indeterminate" } else { "determinate" },
+                        style: progress_style,
+                        aria_hidden: "true",
                     }
                 }
             }
@@ -1089,5 +1128,130 @@ mod tests {
         let (u, h) = decide_app_browser_target("https://app.example.com/path").unwrap();
         assert_eq!(u, "https://app.example.com/path");
         assert_eq!(h, "app.example.com");
+    }
+
+    #[test]
+    fn app_browser_panel_ssr_matches_ts_markup_and_gpu_surface() {
+        fn valid_host() -> Element {
+            rsx! {
+                AppBrowserPanel {
+                    name: "HandCash Market".to_string(),
+                    origin: "https://market.handcash.io".to_string(),
+                    url: "https://market.handcash.io/items".to_string(),
+                }
+            }
+        }
+        let mut dom = VirtualDom::new(valid_host);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("app-browser-toolbar"));
+        assert!(html.contains("app-browser-location"));
+        assert!(html.contains("HandCash Market"));
+        assert!(html.contains("market.handcash.io"));
+        assert!(html.contains(r#"data-aeon-gpu-surface="hc-browser-"#));
+        assert!(!html.contains("Focus in-app window"), "placeholder banner must be gone");
+
+        fn invalid_host() -> Element {
+            rsx! {
+                AppBrowserPanel {
+                    name: "Bad App".to_string(),
+                    origin: "javascript:alert(1)".to_string(),
+                    url: "javascript:alert(1)".to_string(),
+                }
+            }
+        }
+        let mut dom2 = VirtualDom::new(invalid_host);
+        dom2.rebuild_in_place();
+        let html2 = dioxus_ssr::render(&dom2);
+        assert!(html2.contains(r#"data-aeon-state="unavailable""#));
+        assert!(html2.contains("Bad App cannot open here"));
+        assert!(html2.contains("Close tab"));
+    }
+
+    #[cfg(feature = "aeon")]
+    #[test]
+    fn app_browser_visual_render_parity_snapshots() {
+        use crate::css_scope::{PLATFORM, ROOT_CLASSES, SCOPED_SHEETS};
+        use crate::theme::{cached_theme_override_css, HandCashThemeProvider, ResolvedTheme};
+        use aeon_native::AeonNativeSession;
+        use std::path::Path;
+
+        crate::theme::register_bundled_fonts();
+        let out_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.alignity/renders");
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        fn panel_host() -> Element {
+            let resolved = ResolvedTheme::dark_handcash();
+            let override_css = cached_theme_override_css(&resolved);
+            rsx! {
+                HandCashThemeProvider {
+                    mode: resolved.mode,
+                    style { "{SCOPED_SHEETS.as_str()}" }
+                    style { "{override_css}" }
+                    div {
+                        class: ROOT_CLASSES,
+                        "data-hc": "",
+                        "data-aeon-mode": resolved.mode.as_str(),
+                        "data-aeon-platform": PLATFORM,
+                        style: "width:100%;height:100%;display:flex;flex-direction:column;",
+                        AppBrowserPanel {
+                            name: "HandCash Market".to_string(),
+                            origin: "https://market.handcash.io".to_string(),
+                            url: "https://market.handcash.io/items".to_string(),
+                        }
+                    }
+                }
+            }
+        }
+        let mut session = AeonNativeSession::new(panel_host, 960.0, 640.0);
+        session.sync();
+        let panel_png = out_dir.join("browser-panel-parity.png");
+        session.save_png(&panel_png).expect("render browser-panel-parity.png");
+        assert!(std::fs::metadata(&panel_png).unwrap().len() > 1000);
+
+        fn tabs_host() -> Element {
+            let resolved = ResolvedTheme::dark_handcash();
+            let override_css = cached_theme_override_css(&resolved);
+            let tabs = vec![
+                BrowserTabEntry {
+                    origin: "https://market.handcash.io".to_string(),
+                    name: "HandCash Market".to_string(),
+                    url: "https://market.handcash.io/items".to_string(),
+                    preview_data_url: None,
+                },
+                BrowserTabEntry {
+                    origin: "https://handcash.io".to_string(),
+                    name: "HandCash".to_string(),
+                    url: "https://handcash.io/".to_string(),
+                    preview_data_url: None,
+                },
+            ];
+            rsx! {
+                HandCashThemeProvider {
+                    mode: resolved.mode,
+                    style { "{SCOPED_SHEETS.as_str()}" }
+                    style { "{override_css}" }
+                    div {
+                        class: ROOT_CLASSES,
+                        "data-hc": "",
+                        "data-aeon-mode": resolved.mode.as_str(),
+                        "data-aeon-platform": PLATFORM,
+                        style: "width:100%;height:100%;position:relative;",
+                        AppBrowserTabSwitcher {
+                            tabs,
+                            active_origin: Some("https://market.handcash.io".to_string()),
+                            on_select: move |_| {},
+                            on_close: move |_| {},
+                            on_done: move |_| {},
+                        }
+                    }
+                }
+            }
+        }
+        let mut session2 = AeonNativeSession::new(tabs_host, 960.0, 640.0);
+        session2.sync();
+        let tabs_png = out_dir.join("browser-tab-switcher-parity.png");
+        session2.save_png(&tabs_png).expect("render browser-tab-switcher-parity.png");
+        assert!(std::fs::metadata(&tabs_png).unwrap().len() > 1000);
     }
 }

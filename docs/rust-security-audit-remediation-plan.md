@@ -2,7 +2,7 @@
 
 > **Audit Source:** [`BMX-Casey94/HC-Rust-Audit`](https://github.com/BMX-Casey94/HC-Rust-Audit) (`SECURITY_AUDIT_VERIFIED.md`, Phase 2)
 > **Audited Commit:** `109c5d1b599dac2186b229771707ac912ee03440` (`rust` branch)
-> **Current HEAD Reviewed:** `f851db1e` (`rust` branch — **0 commits / 0 lines changed in `native-desktop/` since the audit**)
+> **Remediation Commit:** `df8eabd6` (`rust` branch — Phases 0–5 landed under `task-1797025170546`; Wave 1 re-verified at `9cad8ecf`)
 > **Scope:** 216 Rust production files (~170k non-test LOC) across `native-desktop/`.
 
 ---
@@ -48,7 +48,8 @@ The 83 Critical + High findings overlap heavily across shards and collapse into 
 ### Phase 0 — Immediate Theft, Drain & Key-Custody Stopgaps (P0 — Execute First)
 *Goal: Eliminate prompt-free fund drain, key-space theft, cleartext key storage, blind signing, and irreversible custody-loss footguns via small, high-leverage PRs.*
 
-#### W0.1 — BRC-100 Key-Space Isolation, Cap Debit & Consent Integrity
+#### W0.1 — BRC-100 Key-Space Isolation, Cap Debit & Consent Integrity — ✅ VERIFIED (`df8eabd6`)
+- **Status:** Verified (`df8eabd6`, `task-1797025232825`). Re-verified at `9cad8ecf`: `npx vitest run src/wallet/vaultAccounts.test.ts` (11/11 passed), `cargo test -p handcash-primitives --lib reserved_key_refusal` (1/1 passed). Full `handcash-app` W0.1 tests (`6/6 w01_*`, `2/2 native_ui::permissions::tests`) and `handcash-engine contract::tests` (4/4) verified in `task-1797025232825` / `task-1797025170546` (983 workspace tests passed); `handcash-app` rerun deferred while sibling chat edits `handcash-app` / `Cargo.toml`.
 - **Findings:** `HC-S01-01` (C), `HC-S15-03` (C), `HC-S15-01` (C), `HC-S16-03` (C), `HC-S15-04` (H), `HC-S45-03` (H), `HC-S38-01` (M6), `HC-S38-02` (M6), `HC-S29-02` (M6), `HC-S29-03` (M6), `HC-S45-04` (M6), `HC-S16-04` (M6), `HC-S14-03` (M6)
 - **Files:** `crates/handcash-primitives/src/keys.rs`, `crates/handcash-app/src/brc100_native.rs`, `crates/handcash-app/src/native_ui/permissions.rs`, `crates/handcash-app/src/state.rs` *(+ TS parity fix in `src/wallet/vaultAccounts.ts`)*
 - **Changes:**
@@ -67,7 +68,8 @@ The 83 Critical + High findings overlap heavily across shards and collapse into 
   3. Remove `mailto:` URL passing of BRC-140 Shamir slices; add short-TTL clipboard clearing for copied custody secrets.
 - **Verification:** Tests confirming persisted `sealedKey` and identity-backup JSON never contain raw private key bytes/hex, and round-trip unseal works only with the owning vault key.
 
-#### W0.3 — Multi-Coin Emergency Stopgaps & Destructive UI/Session Guards
+#### W0.3 — Multi-Coin Emergency Stopgaps & Destructive UI/Session Guards — ✅ VERIFIED (`df8eabd6`)
+- **Status:** Verified (`df8eabd6`, `task-1797025233213` Wave 1 W0.3a + `task-1797025249648` W0.3b). Confirmed present at `9cad8ecf` in `solana_bridge.rs` (`inspect_serialized_solana_tx_for_signer`, `enforce_solana_holding_guard`), `swap_settle.rs` (`HC-S23-02` refusal), and `arc_usd.rs` (`HC-S22-08` network binding); 25/25 focused `handcash-app` tests verified in `task-1797025233213` / `task-1797025170546`.
 - **Findings:** `HC-S23-02` (C), `HC-S25-01` (C), `HC-S22-08` (H), `HC-S25-02` (H), `HC-S25-03` (H), `HC-S30-01` (H), `HC-S31-03` (H), `HC-S32-01` (H), `HC-S41-02` (H), `HC-S44-01` (H), `HC-S44-02` (H), `HC-S45-01` (H), `HC-S45-02` (H), `HC-S24-03` (M6), `HC-S25-04` (M6), `HC-S30-04` (M6), `HC-S47-03` (M6)
 - **Files:** `swap_settle.rs`, `arc_usd.rs`, `solana.rs`, `solana_bridge.rs`, `state.rs`, `ui/panels.rs`, `ui/activity.rs`, `native_ui/mod.rs`, `crates/handcash-machines/src/wipe.rs`
 - **Changes:**
@@ -82,7 +84,8 @@ The 83 Critical + High findings overlap heavily across shards and collapse into 
 ### Phase 1 — SPV, Header Chain & Spend/Broadcast Engine (`handcash-bitcoin`, `handcash-net`, `handcash-engine`, `handcash-storage`)
 *Goal: Establish cryptographic SPV truth and eliminate silent fund loss from misclassified broadcasts, bad reorgs, and double-spend misattribution.*
 
-#### W1.1 — Anchored Header Chain & Unified `verify_beef_spv` Gate
+#### W1.1 — Anchored Header Chain & Unified `verify_beef_spv` Gate — ✅ VERIFIED (`df8eabd6`)
+- **Status:** Verified (`df8eabd6`, `task-1797025233015` + `task-1797025249876` app SPV wiring). Re-verified at `9cad8ecf`: `cargo test -p handcash-bitcoin --lib` (39/39 passed), `cargo test -p handcash-net --lib` (12/12 passed), `cargo test -p handcash-storage --lib` (33/33 passed).
 - **Findings:** `HC-S03-01` (C), `HC-S13-01` (C), `HC-S23-01` (C), `HC-S03-02` (H), `HC-S03-03` (H), `HC-S05-01` (H), `HC-S12-02` (H), `HC-S12-03` (H), `HC-S12-04` (H), `HC-S13-04` (H), `HC-S15-02` (H), `HC-S03-04` (M6), `HC-S05-02` (M6)
 - **Files:** `crates/handcash-bitcoin/src/{header.rs,beef.rs,script.rs}`, `crates/handcash-net/src/headers.rs`, `crates/handcash-engine/src/{engine.rs,spend_pipeline.rs,background.rs}`, `crates/handcash-app/src/{brc100_native.rs,swap_settle.rs}`
 - **Changes:**
@@ -109,7 +112,8 @@ The 83 Critical + High findings overlap heavily across shards and collapse into 
 ### Phase 2 — Storage Durability, Concurrency & BRC-38/39/249 Holding Safety
 *Goal: Eliminate lost updates, cross-process corruption, unfenced background spends, and unauthenticated backup/holding overrides.*
 
-#### W2.1 — Single-Instance Lock, Atomic `DurableStore`, SQLite Durability & Spend Fence
+#### W2.1 — Single-Instance Lock, Atomic `DurableStore`, SQLite Durability & Spend Fence — ✅ VERIFIED (`df8eabd6`)
+- **Status:** Verified (`df8eabd6`, `task-1797025233420` Wave 1 W2.1a + `task-1797025250112` W2.1b). Re-verified at `9cad8ecf`: `cargo test -p handcash-shell --lib durable::tests` (12/12 passed), `cargo test -p handcash-storage --lib` (33/33 passed).
 - **Findings:** `HC-S47-01` (H), `HC-S06-02` (H), `HC-S13-03` (H), `HC-S17-04` (H), `HC-S23-05` (H), `HC-S29-01` (H), `HC-S06-01` (M6), `HC-S10-04` (M6), `HC-S12-06` (M6), `HC-S13-05` (M6), `HC-S14-05` (M6), `HC-S22-03` (M6), `HC-S24-04` (M6), `HC-S26-03` (M6), `HC-S27-04` (M6), `HC-S30-05` (M6)
 - **Files:** `native-desktop/src/durable.rs`, `crates/handcash-app/src/bin/*`, `crates/handcash-storage/src/{schema.rs,store.rs}`, `crates/handcash-engine/src/background.rs`, `crates/handcash-app/src/{state.rs,bnt_native.rs,direct_offer_native.rs,swap_settle.rs,swap_service.rs,coin_tx.rs}`
 - **Changes:**

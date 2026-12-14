@@ -3,10 +3,11 @@
 //! with child-flow CTAs baked directly into `.wallet-nav-titlebar-tabs[data-permission=""]`
 //! via `WalletActionBarNav`.
 
+use crate::browser_tabs::BrowserTabsStore;
 use crate::icons::{
     ActivityIcon, AppsIcon, BackIcon, ChainMark, CodeIcon, CoinGlyphIcon, CollectablesIcon,
-    FilterIcon, FriendsIcon, GlobeIcon, IdentityIcon, MessagesIcon, PersonAddIcon, ReceiveIcon,
-    SendIcon, SettingsIcon, SwapIcon,
+    FilterIcon, FriendsIcon, IdentityIcon, MessagesIcon, PersonAddIcon, ReceiveIcon,
+    SendIcon, SettingsIcon, SwapIcon, ViewGridIcon,
 };
 use crate::machines::{
     session_to_wallet_profile, DisplayCurrency, FiatCode, MarketCoin, NavChild, NavSection,
@@ -138,8 +139,19 @@ pub fn Dashboard(
     let mut collectables_query = section_queries.collectables;
     let mut friends_query = section_queries.friends;
     let mut apps_query = section_queries.apps;
+    let mut browser_tabs = use_hook(|| Signal::new(BrowserTabsStore::new()));
+    #[cfg(feature = "aeon")]
+    let servo_host = try_use_context::<crate::servo_browser::ServoBrowserHost>();
+    use_effect(move || {
+        if let Some(NavChild::AppBrowser { origin, name, url }) = nav_child.read().clone() {
+            if !origin.trim().is_empty() || !url.trim().is_empty() {
+                browser_tabs.write().open_tab(origin, name, url);
+            }
+        }
+    });
     let mut selected_collectables = use_signal(BTreeSet::<String>::new);
     let mut selected_bnt = use_signal(BTreeSet::<String>::new);
+    let mut apps_focused_tile = use_signal(|| Option::<String>::None);
     let mounted_sections = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(nav_section_bit(*nav_section.peek()))));
     let last_display_account =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(profile.account_id.clone())));
@@ -195,6 +207,9 @@ pub fn Dashboard(
         }
         if !selected_bnt.peek().is_empty() {
             selected_bnt.set(BTreeSet::new());
+        }
+        if apps_focused_tile.peek().is_some() {
+            apps_focused_tile.set(None);
         }
         if dock_spec.peek().is_some() {
             dock_spec.set(None);
@@ -279,6 +294,7 @@ pub fn Dashboard(
                 | NavChild::FriendDetails(_)
                 | NavChild::AppDetails(_)
                 | NavChild::AppLaunch { .. }
+                | NavChild::Notes
                 | NavChild::Setting(
                     crate::machines::SettingSubpage::Import
                         | crate::machines::SettingSubpage::WipeWallet
@@ -289,7 +305,11 @@ pub fn Dashboard(
     let collect_selection_dock = active_child.is_none()
         && active_section == NavSection::Collectables
         && (!selected_collectables.read().is_empty() || !selected_bnt.read().is_empty());
-    let dock_allowed = child_supports_dock || collect_selection_dock;
+    // Apps root selection dock (Cancel · [Manage] · Open) while an app tile is focused.
+    let apps_selection_dock = active_child.is_none()
+        && active_section == NavSection::Apps
+        && apps_focused_tile.read().is_some();
+    let dock_allowed = child_supports_dock || collect_selection_dock || apps_selection_dock;
     if !dock_allowed && dock_spec.peek().is_some() {
         dock_spec.set(None);
     }
@@ -374,7 +394,29 @@ pub fn Dashboard(
     } else {
         format!("Show in {}", cur_fiat.name())
     };
-    let has_crumbs_attr = if active_child.is_some() {
+    let browser_foreground = matches!(active_child, Some(NavChild::AppBrowser { .. }));
+    let browser_snapshot = browser_tabs.read().clone();
+    let embedded_browser = browser_snapshot.active_tab().cloned();
+    let browser_under_permission = pending_perm.is_some() && embedded_browser.is_some();
+    let browser_visible = browser_foreground || browser_under_permission;
+    let content_fullscreen = matches!(active_child, Some(NavChild::Messages(_)))
+        || browser_foreground
+        || browser_under_permission;
+    let dashboard_class = match (content_fullscreen, browser_under_permission) {
+        (true, true) => "dashboard dashboard--chat-fullscreen dashboard--browser-permission",
+        (true, false) => "dashboard dashboard--chat-fullscreen",
+        (false, true) => "dashboard dashboard--browser-permission",
+        (false, false) => "dashboard",
+    };
+    let stage_child = if browser_foreground {
+        None
+    } else {
+        active_child.clone()
+    };
+    let has_stage_child = stage_child.is_some();
+    let open_tab_count = browser_snapshot.open_tab_count();
+    let tab_switcher_open = browser_snapshot.tab_switcher_open && open_tab_count > 0;
+    let has_crumbs_attr = if stage_child.is_some() {
         Some("")
     } else {
         None
@@ -401,7 +443,7 @@ pub fn Dashboard(
 
     rsx! {
         section {
-            class: "dashboard",
+            class: dashboard_class,
             "data-aeon-scope": "dashboard",
             "data-aeon-state": "ready",
             tabindex: "-1",
@@ -631,6 +673,7 @@ pub fn Dashboard(
                 section {
                     class: "wallet-nav-shell panel",
                     "data-aeon-scope": "wallet-nav",
+                    "data-aeon-state": if browser_foreground { "apps.app-browser" } else { active_section.as_attr() },
                     "data-has-detail-actions": has_detail_actions_attr,
 
                     div { class: "wallet-nav",
@@ -642,30 +685,102 @@ pub fn Dashboard(
                             div {
                                 class: "wallet-nav-titlebar-pill",
                                 "data-has-crumbs": has_crumbs_attr,
-                                if let Some(ref child) = active_child {
-                                    {
-                                        let crumb_label: String = match child {
-                                            NavChild::CollectableDetails(op) => display_snap
-                                                .items
-                                                .iter()
-                                                .find(|i| i.outpoint == *op)
-                                                .map(|i| i.name.clone())
+                                if let Some(ref child) = stage_child {
+                                    match child {
+                                        NavChild::AppLaunch { origin, name, .. } => {
+                                            let app_label = if !name.trim().is_empty() {
+                                                name.clone()
+                                            } else {
+                                                services
+                                                    .list_connected_apps()
+                                                    .into_iter()
+                                                    .find(|a| a.origin == *origin)
+                                                    .map(|a| a.name)
+                                                    .filter(|n| !n.trim().is_empty())
+                                                    .unwrap_or_else(|| {
+                                                        origin
+                                                            .trim_start_matches("https://")
+                                                            .trim_start_matches("http://")
+                                                            .trim_end_matches('/')
+                                                            .to_string()
+                                                    })
+                                            };
+                                            rsx! {
+                                                nav { class: "nav-breadcrumb wallet-nav-titlebar-crumbs", aria_label: "Breadcrumb",
+                                                    span { class: "nav-breadcrumb-item", "{app_label}" }
+                                                    span { class: "nav-breadcrumb-sep", aria_hidden: true, "/" }
+                                                    span { class: "nav-breadcrumb-current", "Launch" }
+                                                }
+                                            }
+                                        }
+                                        NavChild::Permission { origin, scope_id } => {
+                                            let app_label = services
+                                                .list_connected_apps()
+                                                .into_iter()
+                                                .find(|a| a.origin == *origin)
+                                                .map(|a| a.name)
                                                 .filter(|n| !n.trim().is_empty())
-                                                .unwrap_or_else(|| "Item".to_string()),
-                                            NavChild::BntAssetDetails(aid) => display_snap
-                                                .bnt_assets
-                                                .iter()
-                                                .find(|a| a.asset_id.eq_ignore_ascii_case(aid))
-                                                .map(|a| a.name.clone().or_else(|| a.sym.clone()).unwrap_or_else(|| "Asset".to_string()))
-                                                .filter(|n| !n.trim().is_empty())
-                                                .unwrap_or_else(|| "Asset".to_string()),
-                                            NavChild::SendCollectables(ops) => format!("{} items · Send", ops.len()),
-                                            NavChild::BurnCollectables(ops) => format!("{} items · Burn", ops.len()),
-                                            _ => child.label().to_string(),
-                                        };
-                                        rsx! {
-                                            nav { class: "nav-breadcrumb wallet-nav-titlebar-crumbs",
-                                                span { class: "nav-breadcrumb-current", "{crumb_label}" }
+                                                .unwrap_or_else(|| {
+                                                    origin
+                                                        .trim_start_matches("https://")
+                                                        .trim_start_matches("http://")
+                                                        .trim_end_matches('/')
+                                                        .to_string()
+                                                });
+                                            let scope_label = permissions::get_permission_scope(scope_id)
+                                                .map(|s| s.label)
+                                                .unwrap_or("Permission");
+                                            let orig_back = origin.clone();
+                                            rsx! {
+                                                nav { class: "nav-breadcrumb wallet-nav-titlebar-crumbs", aria_label: "Breadcrumb",
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "nav-breadcrumb-link",
+                                                        onclick: move |_| nav_child.set(Some(NavChild::AppDetails(orig_back.clone()))),
+                                                        "{app_label}"
+                                                    }
+                                                    span { class: "nav-breadcrumb-sep", aria_hidden: true, "/" }
+                                                    span { class: "nav-breadcrumb-current", "{scope_label}" }
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                            let crumb_label: String = match child {
+                                                NavChild::AppDetails(origin) => services
+                                                    .list_connected_apps()
+                                                    .into_iter()
+                                                    .find(|a| a.origin == *origin)
+                                                    .map(|a| a.name)
+                                                    .filter(|n| !n.trim().is_empty())
+                                                    .unwrap_or_else(|| {
+                                                        origin
+                                                            .trim_start_matches("https://")
+                                                            .trim_start_matches("http://")
+                                                            .trim_end_matches('/')
+                                                            .to_string()
+                                                    }),
+                                                NavChild::CollectableDetails(op) => display_snap
+                                                    .items
+                                                    .iter()
+                                                    .find(|i| i.outpoint == *op)
+                                                    .map(|i| i.name.clone())
+                                                    .filter(|n| !n.trim().is_empty())
+                                                    .unwrap_or_else(|| "Item".to_string()),
+                                                NavChild::BntAssetDetails(aid) => display_snap
+                                                    .bnt_assets
+                                                    .iter()
+                                                    .find(|a| a.asset_id.eq_ignore_ascii_case(aid))
+                                                    .map(|a| a.name.clone().or_else(|| a.sym.clone()).unwrap_or_else(|| "Asset".to_string()))
+                                                    .filter(|n| !n.trim().is_empty())
+                                                    .unwrap_or_else(|| "Asset".to_string()),
+                                                NavChild::SendCollectables(ops) => format!("{} items · Send", ops.len()),
+                                                NavChild::BurnCollectables(ops) => format!("{} items · Burn", ops.len()),
+                                                _ => child.label().to_string(),
+                                            };
+                                            rsx! {
+                                                nav { class: "nav-breadcrumb wallet-nav-titlebar-crumbs", aria_label: "Breadcrumb",
+                                                    span { class: "nav-breadcrumb-current", "{crumb_label}" }
+                                                }
                                             }
                                         }
                                     }
@@ -713,8 +828,24 @@ pub fn Dashboard(
                                                         open_menu.set(None);
                                                     }
                                                     dock_spec.set(None);
-                                                    nav_section.set(sec);
-                                                    nav_child.set(None);
+                                                    if sec == NavSection::Apps && active_section == NavSection::Apps {
+                                                        if browser_foreground {
+                                                            nav_child.set(None);
+                                                        } else if !has_stage_child {
+                                                            if let Some(tab) = browser_tabs.write().focus_tab(None) {
+                                                                nav_child.set(Some(NavChild::AppBrowser {
+                                                                    origin: tab.origin,
+                                                                    name: tab.name,
+                                                                    url: tab.url,
+                                                                }));
+                                                            }
+                                                        } else {
+                                                            nav_child.set(None);
+                                                        }
+                                                    } else {
+                                                        nav_section.set(sec);
+                                                        nav_child.set(None);
+                                                    }
                                                 },
                                                 match sec {
                                                     NavSection::Activity => rsx! { ActivityIcon { size: 18 } },
@@ -733,7 +864,7 @@ pub fn Dashboard(
                             }
 
                             div { class: "wallet-nav-titlebar-actions",
-                                if active_child.is_some() {
+                                if stage_child.is_some() {
                                     div { class: "wallet-nav-actions-pill", "data-standalone": "",
                                         button {
                                             r#type: "button",
@@ -747,6 +878,8 @@ pub fn Dashboard(
                                             BackIcon { size: 18 }
                                         }
                                     }
+                                } else if browser_foreground {
+                                    // TS WalletNavChrome suppresses root section titlebar actions while browsing.
                                 } else if active_section == NavSection::Activity {
                                     div { class: "wallet-nav-actions-pill", "data-standalone": "",
                                         button {
@@ -839,66 +972,41 @@ pub fn Dashboard(
                                         }
                                     }
                                 } else if active_section == NavSection::Apps {
-                                    {
-                                        let active_browser_tabs = services.webview.active_sessions();
-                                        let has_browser_tabs = !active_browser_tabs.is_empty();
-                                        let first_tab = active_browser_tabs.into_iter().next();
-                                        let svc_browser_btn = Arc::clone(&services);
-                                        let browser_available = crate::embedded_webview::is_embedded_webview_available();
-                                        rsx! {
-                                            div { class: "wallet-nav-actions-pill",
-                                                primitives::PanelFilter {
-                                                    id: "apps-search-input".to_string(),
-                                                    label: "Search apps or web address".to_string(),
-                                                    placeholder: "App or web address…".to_string(),
-                                                    value: apps_query.read().clone(),
-                                                    on_value_change: move |next| apps_query.set(next),
-                                                    shown: 0,
-                                                    total: 0,
-                                                    menu_key: Some("titlebar-apps-search"),
-                                                }
-                                                if browser_available {
-                                                    button {
-                                                        r#type: "button",
-                                                        class: "wallet-nav-chrome-btn",
-                                                        aria_label: "In-app browser",
-                                                        title: if has_browser_tabs { "In-app browser (active)" } else { "Open in-app browser" },
-                                                        onclick: move |_| {
-                                                            if let Some(ref tab) = first_tab {
-                                                                let _ = svc_browser_btn.webview.send_command(
-                                                                    &tab.origin,
-                                                                    crate::embedded_webview::WebviewCommand::Focus,
-                                                                );
-                                                                nav_child.set(Some(NavChild::AppBrowser {
-                                                                    origin: tab.origin.clone(),
-                                                                    name: tab.title.clone(),
-                                                                    url: tab.url.clone(),
-                                                                }));
-                                                            } else {
-                                                                nav_child.set(Some(NavChild::AppBrowser {
-                                                                    origin: String::new(),
-                                                                    name: "Browser".to_string(),
-                                                                    url: String::new(),
-                                                                }));
-                                                            }
-                                                        },
-                                                        GlobeIcon { size: 16 }
-                                                        if has_browser_tabs {
-                                                            span { class: "wallet-nav-chrome-dot", aria_hidden: "true" }
-                                                        }
-                                                    }
-                                                }
-                                                button {
-                                                    r#type: "button",
-                                                    class: "wallet-nav-chrome-btn",
-                                                    aria_label: "Developer keys",
-                                                    title: "Developer keys",
-                                                    onclick: move |_| nav_child.set(Some(NavChild::DevKeys)),
-                                                    CodeIcon { size: 16 }
-                                                }
-                                                collectables::CollectionViewToggle { view: collection_view }
-                                            }
+                                    div { class: "wallet-nav-actions-pill",
+                                        primitives::PanelFilter {
+                                            id: "apps-search-input".to_string(),
+                                            label: "Search apps or web address".to_string(),
+                                            placeholder: "App or web address…".to_string(),
+                                            value: apps_query.read().clone(),
+                                            on_value_change: move |next| apps_query.set(next),
+                                            shown: 0,
+                                            total: 0,
+                                            menu_key: Some("titlebar-apps-search"),
                                         }
+                                        button::Root {
+                                            variant: button::ButtonVariant::Ghost,
+                                            class: "wallet-nav-chrome-btn connected-app-tabs-button",
+                                            aria_label: format!(
+                                                "Show {open_tab_count} open web {}",
+                                                if open_tab_count == 1 { "page" } else { "pages" }
+                                            ),
+                                            title: "Open web pages",
+                                            disabled: open_tab_count == 0,
+                                            onclick: move |_| {
+                                                browser_tabs.write().set_tab_switcher_open(true);
+                                            },
+                                            ViewGridIcon { size: 16 }
+                                            span { "{open_tab_count}" }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "wallet-nav-chrome-btn",
+                                            aria_label: "Developer keys",
+                                            title: "Developer keys",
+                                            onclick: move |_| nav_child.set(Some(NavChild::DevKeys)),
+                                            CodeIcon { size: 16 }
+                                        }
+                                        collectables::CollectionViewToggle { view: collection_view }
                                     }
                                 }
                             }
@@ -913,6 +1021,7 @@ pub fn Dashboard(
                                 class: "wallet-nav-stage",
                             "data-compact-permission": if pending_perm.is_some() { Some("") } else { None },
                             "data-chat": if matches!(active_child, Some(NavChild::Messages(_))) { Some("") } else { None },
+                            "data-browser": if browser_visible { Some("") } else { None },
                             if let Some(ref modal) = pending_perm {
                                 div { class: "compact-only-permission",
                                     match modal.clone() {
@@ -962,7 +1071,125 @@ pub fn Dashboard(
                                     }
                                 }
                             }
-                            if let Some(child) = active_child.clone() {
+                            // Mounted embedded browser tabs (TS `WalletNav.tsx` parked-tab host).
+                            for tab in browser_snapshot.tabs.iter() {
+                                {
+                                    let tab_visible = browser_visible
+                                        && embedded_browser.as_ref().is_some_and(|a| a.origin == tab.origin);
+                                    let tab_origin = tab.origin.clone();
+                                    let tab_name = tab.name.clone();
+                                    let tab_entry_url = tab.entry_url.clone();
+                                    let tab_surface_id = tab.surface_id.clone();
+                                    #[cfg(feature = "aeon")]
+                                    let servo_close_tab = servo_host.clone();
+                                    rsx! {
+                                        div {
+                                            key: "browser-tab-{tab_origin}",
+                                            class: if tab_visible {
+                                                "wallet-nav-panel nav-child-stage nav-child-stage--browser"
+                                            } else {
+                                                "wallet-nav-panel nav-child-stage nav-child-stage--browser nav-child-stage--browser-parked"
+                                            },
+                                            aria_hidden: if tab_visible { None } else { Some("true") },
+                                            "data-parked": if tab_visible { None } else { Some("") },
+                                            inert: !tab_visible,
+                                            div { class: "nav-child-body nav-child-body--browser",
+                                                crate::ui::app_browser::AppBrowserPanel {
+                                                    name: tab_name,
+                                                    origin: tab_origin,
+                                                    url: tab_entry_url,
+                                                    surface_id: Some(tab_surface_id),
+                                                    visible: tab_visible,
+                                                    auto_launch_in_app: true,
+                                                    on_navigated: Some(EventHandler::new(move |(o, u): (String, String)| {
+                                                        browser_tabs.write().note_url(&o, u);
+                                                    })),
+                                                    on_preview: Some(EventHandler::new(move |(o, data_url): (String, String)| {
+                                                        browser_tabs.write().set_preview(&o, data_url);
+                                                    })),
+                                                    on_open_external: Some(EventHandler::new(move |u: String| {
+                                                        let _ = crate::state::open_external_url(&u);
+                                                    })),
+                                                    on_switch_tab: Some(EventHandler::new(move |(next_origin, next_name, next_url): (String, String, String)| {
+                                                        browser_tabs.write().open_tab(next_origin.clone(), next_name.clone(), next_url.clone());
+                                                        nav_section.set(NavSection::Apps);
+                                                        nav_child.set(Some(NavChild::AppBrowser {
+                                                            origin: next_origin,
+                                                            name: next_name,
+                                                            url: next_url,
+                                                        }));
+                                                    })),
+                                                    on_close: Some(EventHandler::new(move |close_origin: String| {
+                                                        #[cfg(feature = "aeon")]
+                                                        if let Some(ref host) = servo_close_tab {
+                                                            host.close_tab(&crate::browser_tabs::surface_id_for_origin(&close_origin));
+                                                        }
+                                                        let next = browser_tabs.write().close_tab(&close_origin);
+                                                        if let Some(tab) = next {
+                                                            if matches!(*nav_child.peek(), Some(NavChild::AppBrowser { .. })) {
+                                                                nav_child.set(Some(NavChild::AppBrowser {
+                                                                    origin: tab.origin,
+                                                                    name: tab.name,
+                                                                    url: tab.url,
+                                                                }));
+                                                            }
+                                                        } else if matches!(*nav_child.peek(), Some(NavChild::AppBrowser { .. })) {
+                                                            nav_child.set(None);
+                                                        }
+                                                    })),
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if tab_switcher_open {
+                                crate::ui::app_browser::AppBrowserTabSwitcher {
+                                    tabs: browser_snapshot
+                                        .tabs
+                                        .iter()
+                                        .map(|t| crate::ui::app_browser::BrowserTabEntry {
+                                            origin: t.origin.clone(),
+                                            name: t.name.clone(),
+                                            url: t.url.clone(),
+                                            preview_data_url: t.preview_data_url.clone(),
+                                        })
+                                        .collect(),
+                                    active_origin: browser_snapshot.active_origin.clone(),
+                                    on_select: move |sel_origin: String| {
+                                        if let Some(tab) = browser_tabs.write().focus_tab(Some(&sel_origin)) {
+                                            nav_section.set(NavSection::Apps);
+                                            nav_child.set(Some(NavChild::AppBrowser {
+                                                origin: tab.origin,
+                                                name: tab.name,
+                                                url: tab.url,
+                                            }));
+                                        }
+                                    },
+                                    on_close: move |close_origin: String| {
+                                        #[cfg(feature = "aeon")]
+                                        if let Some(ref host) = servo_host {
+                                            host.close_tab(&crate::browser_tabs::surface_id_for_origin(&close_origin));
+                                        }
+                                        let next = browser_tabs.write().close_tab(&close_origin);
+                                        if let Some(tab) = next {
+                                            if matches!(*nav_child.peek(), Some(NavChild::AppBrowser { .. })) {
+                                                nav_child.set(Some(NavChild::AppBrowser {
+                                                    origin: tab.origin,
+                                                    name: tab.name,
+                                                    url: tab.url,
+                                                }));
+                                            }
+                                        } else if matches!(*nav_child.peek(), Some(NavChild::AppBrowser { .. })) {
+                                            nav_child.set(None);
+                                        }
+                                    },
+                                    on_done: move |_| {
+                                        browser_tabs.write().set_tab_switcher_open(false);
+                                    },
+                                }
+                            }
+                            if let Some(child) = stage_child.clone() {
                                 div { class: "wallet-nav-panel nav-child-stage",
                                     div { class: "nav-child-body",
                                         match child {
@@ -1210,7 +1437,7 @@ pub fn Dashboard(
                                                         origin,
                                                         name,
                                                         url,
-                                                        in_app_available: crate::embedded_webview::is_embedded_webview_available(),
+                                                        in_app_available: true,
                                                         prefer_in_app,
                                                         on_open_external: Some(EventHandler::new(move |u: String| {
                                                             if let Err(e) = crate::state::open_external_url(&u) {
@@ -1234,25 +1461,7 @@ pub fn Dashboard(
                                                     }
                                                 }
                                             }
-                                            NavChild::AppBrowser { origin, name, url } => rsx! {
-                                                crate::ui::app_browser::AppBrowserPanel {
-                                                    name,
-                                                    origin,
-                                                    url,
-                                                    auto_launch_in_app: true,
-                                                    on_open_external: Some(EventHandler::new(move |u: String| {
-                                                        let _ = crate::state::open_external_url(&u);
-                                                    })),
-                                                    on_switch_tab: Some(EventHandler::new(move |(next_origin, next_name, next_url): (String, String, String)| {
-                                                        nav_child.set(Some(NavChild::AppBrowser {
-                                                            origin: next_origin,
-                                                            name: next_name,
-                                                            url: next_url,
-                                                        }));
-                                                    })),
-                                                    on_close: Some(EventHandler::new(move |_| nav_child.set(None))),
-                                                }
-                                            },
+                                            NavChild::AppBrowser { .. } => rsx! {},
                                             NavChild::Permission { origin, scope_id } => {
                                                 let ap = services.get_auto_pay_settings(&origin).map(|r| crate::ui::permissions::AutoPayChoice {
                                                     enabled: r.enabled,
@@ -1329,9 +1538,9 @@ pub fn Dashboard(
                             // Collectables unmounts when inactive to release decoded ordinal artwork.
                             div {
                                 class: "wallet-nav-panel",
-                                hidden: active_child.is_some(),
-                                inert: active_child.is_some(),
-                                "aria-hidden": if active_child.is_some() { Some("true") } else { None },
+                                hidden: stage_child.is_some() || browser_visible,
+                                inert: stage_child.is_some() || browser_visible,
+                                "aria-hidden": if stage_child.is_some() || browser_visible { Some("true") } else { None },
                                 if (mounted_mask & nav_section_bit(NavSection::Activity)) != 0 {
                                     div {
                                         class: "wallet-nav-slot",
@@ -1365,6 +1574,9 @@ pub fn Dashboard(
                                             view: collection_view,
                                             nav_child,
                                             query_ext: Some(apps_query),
+                                            browser_tabs: Some(browser_tabs),
+                                            is_visible: active_section == NavSection::Apps && active_child.is_none(),
+                                            focused_tile_ext: Some(apps_focused_tile),
                                         }
                                     }
                                 }
@@ -1438,7 +1650,7 @@ pub fn Dashboard(
                         // Bottom navigation / action bar for compact & mobile layouts (`src/components/WalletNav.tsx` lines 946-1003)
                         nav {
                             class: "wallet-nav-bar",
-                            aria_label: if pending_perm.is_some() { "Permission decision" } else if active_dock.is_some() { "Actions" } else { "Wallet sections" },
+                            aria_label: if pending_perm.is_some() { "Permission decision" } else if active_dock.is_some() { "Wallet action" } else { "Wallet sections" },
                             "data-permission": if pending_perm.is_some() || active_dock.is_some() { Some("") } else { None },
                             "data-cta": pending_perm.as_ref().and_then(|modal| {
                                 let view = match modal {
@@ -1486,8 +1698,24 @@ pub fn Dashboard(
                                                     selected_bnt.set(BTreeSet::new());
                                                 }
                                                 dock_spec.set(None);
-                                                nav_section.set(sec);
-                                                nav_child.set(None);
+                                                if sec == NavSection::Apps && active_section == NavSection::Apps {
+                                                    if browser_foreground {
+                                                        nav_child.set(None);
+                                                    } else if !has_stage_child {
+                                                        if let Some(tab) = browser_tabs.write().focus_tab(None) {
+                                                            nav_child.set(Some(NavChild::AppBrowser {
+                                                                origin: tab.origin,
+                                                                name: tab.name,
+                                                                url: tab.url,
+                                                            }));
+                                                        }
+                                                    } else {
+                                                        nav_child.set(None);
+                                                    }
+                                                } else {
+                                                    nav_section.set(sec);
+                                                    nav_child.set(None);
+                                                }
                                             },
                                             match sec {
                                                 NavSection::Activity => rsx! { ActivityIcon { size: 20 } },

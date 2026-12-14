@@ -12,8 +12,10 @@ publish.workspace = true
 default = ["aeon"]
 # Shipping desktop shell (dioxus/desktop: WebKitGTK on Linux, WKWebView on macOS, WebView2 on Windows).
 desktop = ["dioxus/desktop", "dioxus/document", "dep:image"]
-# Secondary native renderer (aeon-native: Taffy + Parley + Vello).
-aeon = ["dep:aeon-native", "dep:png", "dep:image", "dep:resvg"]
+# Secondary native renderer (aeon-native: Taffy + Parley + Vello) + aeon-servo embedded browser.
+aeon = ["dep:aeon-native", "dep:aeon-servo", "dep:png", "dep:image", "dep:resvg"]
+# Live Servo 0.9.0 webpage rendering engine inside aeon-native.
+servo = ["aeon", "aeon-servo/servo"]
 # Mobile runtime/platform opt-in for Android and iOS builds.
 mobile = []
 
@@ -42,6 +44,7 @@ aeon-core.workspace = true
 aeon-dioxus.workspace = true
 aeon-native = { workspace = true, optional = true }
 aeon-primitives.workspace = true
+aeon-servo = { workspace = true, optional = true }
 aeon-ui.workspace = true
 aes-gcm.workspace = true
 base64.workspace = true

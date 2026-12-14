@@ -9,6 +9,7 @@ pub mod app_identity_auth;
 pub mod arc_usd;
 pub mod bnt_native;
 pub mod brc100_native;
+pub mod browser_tabs;
 pub mod coin_market;
 pub mod coin_tx;
 pub mod coin_wallet;
@@ -37,6 +38,8 @@ mod parity;
 pub mod platform;
 pub mod scan_login;
 pub mod service_directory;
+#[cfg(feature = "aeon")]
+pub mod servo_browser;
 pub mod shell;
 pub mod solana;
 pub mod solana_bridge;

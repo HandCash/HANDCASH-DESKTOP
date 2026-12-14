@@ -489,6 +489,7 @@ impl HandCashTreeApp {
         }
 
         self.auth_form = AuthFormState::new(has_vault);
+        let unlocked_now = existing_session.is_some();
         self.session = existing_session;
         self.snap = snap;
         self.fx = fx;
@@ -496,6 +497,16 @@ impl HandCashTreeApp {
         self.appearance = appearance;
         self.services = Some(services);
         self.ensure_patch_watcher();
+        if unlocked_now {
+            self.start_unlocked_background_services();
+        }
+    }
+
+    fn start_unlocked_background_services(&self) {
+        if let Some(ref svc) = self.services {
+            svc.spawn_holding_service();
+            svc.spawn_poll_brc29_inbox();
+        }
     }
 
     fn ensure_patch_watcher(&mut self) {
@@ -672,6 +683,7 @@ impl HandCashTreeApp {
             self.auth_form.error = None;
             svc.scan_login.end_session();
             self.scan_phase = ScanLoginPhase::Idle;
+            self.start_unlocked_background_services();
             return true;
         }
         if next != self.scan_phase {
@@ -1239,6 +1251,7 @@ impl HandCashTreeApp {
                                 balance_sats: self.snap.balance.displayed_sats,
                             });
                         self.session = Some(summary);
+                        self.start_unlocked_background_services();
                         true
                     }
                     Err(err) => {
@@ -1274,6 +1287,7 @@ impl HandCashTreeApp {
                                 balance_sats: self.snap.balance.displayed_sats,
                             });
                         self.session = Some(summary);
+                        self.start_unlocked_background_services();
                         true
                     }
                     Err(err) => {
@@ -1316,6 +1330,7 @@ impl HandCashTreeApp {
                             balance_sats: self.snap.balance.displayed_sats,
                         });
                     self.session = Some(summary);
+                    self.start_unlocked_background_services();
                 }
                 true
             }
@@ -1335,6 +1350,7 @@ impl HandCashTreeApp {
                             balance_sats: self.snap.balance.displayed_sats,
                         });
                     self.session = Some(summary);
+                    self.start_unlocked_background_services();
                 }
                 true
             }
@@ -1373,6 +1389,7 @@ impl HandCashTreeApp {
                                 balance_sats: self.snap.balance.displayed_sats,
                             });
                         self.session = Some(summary);
+                        self.start_unlocked_background_services();
                         true
                     }
                     Err(err) => {

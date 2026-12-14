@@ -70,17 +70,21 @@ fn docked_button_labels(session: &AeonNativeSession) -> Vec<String> {
         })
         .expect("docked WalletActionBarNav must render inside .wallet-nav-titlebar-tabs[data-permission]")
         .id;
-    session
-        .tree
-        .nodes
-        .iter()
-        .flatten()
-        .filter(|n| {
-            n.tag() == Some("button")
-                && session.tree.ancestors(n.id).contains(&nav_tabs)
-        })
-        .filter_map(|n| n.attr("aria-label").map(ToString::to_string))
-        .collect()
+    fn walk(tree: &aeon_native::AeonTree, id: aeon_native::NodeId, out: &mut Vec<String>) {
+        if let Some(node) = tree.get(id) {
+            if node.tag() == Some("button") {
+                if let Some(label) = node.attr("aria-label") {
+                    out.push(label.to_string());
+                }
+            }
+            for &child in &node.children {
+                walk(tree, child, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&session.tree, nav_tabs, &mut out);
+    out
 }
 
 fn has_inline_action_bar(session: &AeonNativeSession) -> bool {
@@ -99,6 +103,8 @@ enum FlowCase {
     Swap,
     AppLaunch,
     AppLaunchPreferInApp,
+    AppLaunchExternalOnly,
+    AppLaunchInvalidUrl,
     AppBrowserHome,
     AppDetails,
     ImportBrowser,
@@ -232,6 +238,28 @@ fn FlowHarness(props: FlowHarnessProps) -> Element {
                         on_cancel: Some(EventHandler::new(|_| {})),
                     }
                 },
+                FlowCase::AppLaunchExternalOnly => rsx! {
+                    AppLaunchPanel {
+                        origin: "https://market.handcash.io".to_string(),
+                        name: "HandCash Market".to_string(),
+                        url: "https://market.handcash.io".to_string(),
+                        in_app_available: false,
+                        on_open_external: Some(EventHandler::new(|_| {})),
+                        on_open_in_app: Some(EventHandler::new(|_| {})),
+                        on_cancel: Some(EventHandler::new(|_| {})),
+                    }
+                },
+                FlowCase::AppLaunchInvalidUrl => rsx! {
+                    AppLaunchPanel {
+                        origin: "javascript:alert(1)".to_string(),
+                        name: "Bad App".to_string(),
+                        url: "javascript:alert(1)".to_string(),
+                        in_app_available: true,
+                        on_open_external: Some(EventHandler::new(|_| {})),
+                        on_open_in_app: Some(EventHandler::new(|_| {})),
+                        on_cancel: Some(EventHandler::new(|_| {})),
+                    }
+                },
                 FlowCase::AppBrowserHome => rsx! {
                     AppBrowserPanel {
                         name: "Browser".to_string(),
@@ -331,6 +359,22 @@ fn all_wallet_activity_and_approval_flows_dock_into_unified_action_bar() {
     assert_eq!(docked_button_labels(&s), vec!["Cancel", "Open in browser", "Open in-app"]);
     assert!(!has_inline_action_bar(&s));
 
+    let s = run_case(&services, FlowCase::AppLaunchExternalOnly, None);
+    assert_eq!(docked_button_labels(&s), vec!["Cancel", "Open in browser"]);
+    assert!(!has_inline_action_bar(&s));
+
+    let s = run_case(&services, FlowCase::AppLaunchInvalidUrl, None);
+    assert_eq!(docked_button_labels(&s), vec!["Cancel", "Open in-app", "Open in browser"]);
+    let disabled_labels: Vec<String> = s
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .filter(|n| n.tag() == Some("button") && n.attr("disabled").is_some())
+        .filter_map(|n| n.attr("aria-label").map(ToString::to_string))
+        .collect();
+    assert_eq!(disabled_labels, vec!["Open in-app", "Open in browser"]);
+
     // 6b. AppBrowserPanel renders address bar + stage wrapper so notice never overlaps toolbar
     let s = run_case(&services, FlowCase::AppBrowserHome, None);
     let has_address_input = s.tree.nodes.iter().flatten().any(|n| {
@@ -342,10 +386,13 @@ fn all_wallet_activity_and_approval_flows_dock_into_unified_action_bar() {
     assert!(has_address_input, "AppBrowserPanel must render editable Web address input");
     assert!(has_stage, "AppBrowserPanel must wrap notice inside .app-browser-stage");
 
-    // 7. AppDetailsPanel docks Disconnect | Open with zero duplicate inline bar
+    // 7. AppDetailsPanel docks Disconnect | Open with zero duplicate inline bar, and Open routes to AppLaunch
     let s = run_case(&services, FlowCase::AppDetails, None);
     assert_eq!(docked_button_labels(&s), vec!["Disconnect", "Open"]);
     assert!(!has_inline_action_bar(&s));
+    let s = run_case(&services, FlowCase::AppDetails, Some("open-app"));
+    let nav_attr = s.tree.nodes.iter().flatten().find_map(|n| n.attr("data-nav-child").map(ToString::to_string)).unwrap_or_default();
+    assert!(nav_attr.contains("AppLaunch") && nav_attr.contains("https://market.handcash.io"), "AppDetails Open CTA must route to NavChild::AppLaunch, got {nav_attr}");
 
     // 8. ImportItemBrowser docks Back | Import selected
     let s = run_case(&services, FlowCase::ImportBrowser, None);
@@ -405,6 +452,91 @@ fn friend_copy_row_and_settings_fiat_layout_regression() {
     let flag_id = session.tree.nodes.iter().flatten().find(|n| n.attr("class").is_some_and(|c| c.split_whitespace().any(|t| t == "settings-fiat-flag"))).map(|n| n.id).expect("settings-fiat-flag");
     let flag_r = session.layout.get(flag_id).expect("flag rect").abs_rect;
     assert!((flag_r.width - 20.0).abs() <= 2.0 && (flag_r.height - 20.0).abs() <= 2.0, "settings-fiat-flag stretched: {flag_r:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn app_launcher_grid_and_inline_action_bar_parity() {
+    use handcash_app::ui::chrome::{ActionIcon, ActionTone, DockActionSpec, WalletActionBarInline};
+    // 1. Verify WalletActionBarInline danger tone uses `btn btn-danger` matching WalletActionBar.tsx
+    fn inline_danger_view() -> Element {
+        let spec = DockSpec {
+            aria_label: "Confirm action",
+            secondary: Some(DockActionSpec::new("cancel", "Cancel", ActionTone::Danger, ActionIcon::Close)),
+            primary: DockActionSpec::new("ok", "Continue", ActionTone::Primary, ActionIcon::Check),
+        };
+        rsx! {
+            WalletActionBarInline { spec, on_action: move |_| {} }
+        }
+    }
+    let mut dom = VirtualDom::new(inline_danger_view);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("class=\"btn btn-danger\""), "Inline danger action must use btn btn-danger, got: {html}");
+    assert!(!html.contains("btn-ghost btn-danger"), "Inline danger action must not include btn-ghost, got: {html}");
+
+    // 2. Verify AppLauncherGrid double-tap on peer app opens AppLaunch with docked WalletActionBar + Launch breadcrumb
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let _guard = rt.enter();
+    let (dir, services) = temp_services("app-launcher-flow");
+    let _ = services.create_vault("alice", "rsi-fixture-pass", "main").expect("create_vault");
+    let _ = services.save_connected_app(handcash_app::state::ConnectedAppRecord {
+        origin: "https://market.handcash.io".to_string(),
+        name: "HandCash Market".to_string(),
+        connected_at: 1_700_000_000_000,
+        expires_at: None,
+        accept_incoming_funds: None,
+    });
+    let dom = VirtualDom::new(handcash_app::HandCashApp);
+    dom.provide_root_context(Arc::clone(&services));
+    let mut session = AeonNativeSession::from_virtual_dom(dom, 1120.0, 760.0);
+    for _ in 0..4 { session.sync(); }
+    let click = |s: &mut AeonNativeSession, label: &str, pred: &dyn Fn(&aeon_native::NodeData) -> bool| {
+        let id = s.tree.nodes.iter().flatten().find(|n| pred(n) && s.layout.get(n.id).is_some_and(|l| l.abs_rect.width > 0.0 && l.abs_rect.height > 0.0)).map(|n| n.id).unwrap_or_else(|| panic!("click target not found: {label}"));
+        let r = s.layout.get(id).expect("rect").abs_rect;
+        s.dispatch_pointer_down(r.x + r.width / 2.0, r.y + r.height / 2.0, dioxus::html::input_data::MouseButton::Primary);
+        s.dispatch_pointer_up(r.x + r.width / 2.0, r.y + r.height / 2.0, dioxus::html::input_data::MouseButton::Primary);
+        for _ in 0..4 { s.sync(); }
+    };
+    // Navigate to Apps (Connect) tab
+    click(&mut session, "Apps tab", &|n| (n.attr("aria-label") == Some("Connect") || n.attr("title") == Some("Connect")) && n.attr("class").is_some_and(|c| c.contains("wallet-nav-tab")));
+    // Built-in chart apps must not appear in the Apps section; Notes and connected peer apps remain.
+    for removed in ["Payment request", "Tip jar", "Split bill", "Send item", "Message box"] {
+        assert!(
+            !session.tree.nodes.iter().flatten().any(|n| n.attr("data-aeon-part") == Some("tile") && n.attr("title") == Some(removed)),
+            "Built-in chart app `{removed}` must not appear in Apps section"
+        );
+    }
+    assert!(
+        session.tree.nodes.iter().flatten().any(|n| n.attr("data-aeon-part") == Some("tile") && n.attr("title") == Some("Notes")),
+        "Notes tile must remain in Apps section"
+    );
+    // First tap focuses the peer app tile (opening the expanded panel & docking Cancel / Manage / Open); clicking Open launches AppLaunch
+    click(&mut session, "HandCash Market tile", &|n| n.attr("data-aeon-part") == Some("tile") && n.attr("title") == Some("HandCash Market"));
+    assert!(session.tree.nodes.iter().flatten().any(|n| n.attr("data-aeon-part") == Some("panel")), "First tap on peer app tile must expand launcher panel");
+    assert_eq!(docked_button_labels(&session), vec!["Cancel", "Manage", "Open"]);
+    click(&mut session, "Open CTA", &|n| n.tag() == Some("button") && n.attr("aria-label") == Some("Open") && n.attr("class").is_some_and(|c| c.contains("wallet-nav-tab")));
+    assert!(session.tree.nodes.iter().flatten().any(|n| n.attr("data-aeon-scope") == Some("app-launch")), "Opening peer app must show AppLaunchPanel");
+    assert_eq!(docked_button_labels(&session), vec!["Cancel", "Open in-app", "Open in browser"]);
+    let has_launch_crumb = session.tree.nodes.iter().flatten().any(|n| n.text() == Some("Launch"));
+    assert!(has_launch_crumb, "AppLaunch breadcrumb must display Launch");
+    // Clicking Cancel in docked WalletActionBar dismisses AppLaunch
+    click(&mut session, "Cancel CTA", &|n| n.tag() == Some("button") && n.attr("aria-label") == Some("Cancel") && n.attr("class").is_some_and(|c| c.contains("wallet-nav-tab")));
+    assert!(!session.tree.nodes.iter().flatten().any(|n| n.attr("data-aeon-scope") == Some("app-launch")), "Cancel in WalletActionBar must close AppLaunchPanel");
+
+    // Focus Notes tile -> docks Cancel / Open Notes -> opens NotesPanel with docked New note -> editor docks Discard / Done
+    click(&mut session, "Notes tile", &|n| n.attr("data-aeon-part") == Some("tile") && n.attr("title") == Some("Notes"));
+    assert_eq!(docked_button_labels(&session), vec!["Cancel", "Open Notes"]);
+    click(&mut session, "Open Notes CTA", &|n| n.tag() == Some("button") && n.attr("aria-label") == Some("Open Notes") && n.attr("class").is_some_and(|c| c.contains("wallet-nav-tab")));
+    if !session.tree.nodes.iter().flatten().any(|n| n.attr("data-aeon-scope") == Some("notes")) {
+        let scopes: Vec<_> = session.tree.nodes.iter().flatten().filter_map(|n| n.attr("data-aeon-scope")).collect();
+        panic!("Opening Notes must show NotesPanel; scopes={scopes:?}, docked={:?}", docked_button_labels(&session));
+    }
+    assert_eq!(docked_button_labels(&session), vec!["New note"]);
+    assert!(!session.tree.nodes.iter().flatten().any(|n| n.attr("data-aeon-part") == Some("new")), "Notes list must dock New note instead of rendering an inline button");
+    click(&mut session, "New note CTA", &|n| n.tag() == Some("button") && n.attr("aria-label") == Some("New note") && n.attr("class").is_some_and(|c| c.contains("wallet-nav-tab")));
+    assert_eq!(docked_button_labels(&session), vec!["Discard", "Done"]);
+    assert!(!session.tree.nodes.iter().flatten().any(|n| n.attr("data-aeon-part") == Some("done")), "Notes editor must dock Done instead of rendering an inline button");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

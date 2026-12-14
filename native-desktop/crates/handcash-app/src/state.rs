@@ -7457,7 +7457,7 @@ impl AppServices {
             .ok_or_else(|| "Unlock your wallet first.".to_string())?;
         let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
         let same_vault_ingested =
-            crate::messagebox::ingest_same_vault_pending_brc29_notices(self).await;
+            crate::messagebox::ingest_same_vault_pending_brc29_notices_with_options(self, true).await;
         let tip = self
             .engine
             .sync_headers(&summary.account_id, summary.generation)
@@ -9775,7 +9775,7 @@ impl AppServices {
         // 2. Archive a fresh local BRC-39 snapshot before healing.
         let _ = self.create_brc39_backup_bytes_async().await;
         // 3. Ingest any local same-vault pending BRC-29 notices addressed to this account.
-        let local_brc29 = crate::messagebox::ingest_same_vault_pending_brc29_notices(self).await;
+        let local_brc29 = crate::messagebox::ingest_same_vault_pending_brc29_notices_with_options(self, true).await;
         // 4. Sync headers, release expired reservations, drain broadcast outbox, settle proofs,
         //    and scan root + rotating BSV receive addresses.
         let tip = self

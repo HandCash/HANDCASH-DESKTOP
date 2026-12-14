@@ -101,9 +101,11 @@ fn main() {
             config,
         );
     } else {
+        let (servo_host, servo_hook) = handcash_app::servo_browser::ServoBrowserHost::create();
         let dom = VirtualDom::new(HandCashBootstrapApp);
         dom.provide_root_context(StartupHandle { rx });
-        aeon_native::run_virtual_dom(dom, config);
+        dom.provide_root_context(servo_host);
+        aeon_native::run_virtual_dom_with_gpu_hook(dom, config, servo_hook);
     }
     drop(instance_lock);
 }

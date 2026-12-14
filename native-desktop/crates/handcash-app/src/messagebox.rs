@@ -2254,7 +2254,7 @@ fn journal_beef_for_txid(
 /// Retry any pending outbound BRC-29 payment and item notices across all locally held
 /// accounts in the unlocked vault (never touching accounts held elsewhere per BRC-249),
 /// voiding notices whose transaction is now permanently rejected or invalidated.
-pub async fn flush_pending_brc29_payment_notices(services: &Arc<AppServices>) -> usize {
+pub async fn flush_pending_brc29_payment_notices(services: &AppServices) -> usize {
     if services.is_network_disabled() {
         return 0;
     }
@@ -2415,9 +2415,19 @@ pub async fn flush_pending_brc29_payment_notices(services: &Arc<AppServices>) ->
 }
 
 /// Ingest any pending BRC-29 payment or collectable notices stored locally by
-/// other locally-held sibling accounts in the same vault that are addressed to
-/// the active locally-held account. Never touches accounts held elsewhere (BRC-249).
+/// sibling accounts in the same vault that are addressed to the active locally-held
+/// account. Never signs with or mutates accounts held elsewhere (BRC-249).
 pub async fn ingest_same_vault_pending_brc29_notices(services: &AppServices) -> usize {
+    ingest_same_vault_pending_brc29_notices_with_options(services, false).await
+}
+
+/// Same-vault local BRC-29 notice ingest. When `include_unrejected_voids` is true
+/// (manual sync/heal), also retries notices previously marked `void` whose sender
+/// transaction lifecycle is not permanently rejected.
+pub async fn ingest_same_vault_pending_brc29_notices_with_options(
+    services: &AppServices,
+    include_unrejected_voids: bool,
+) -> usize {
     let (summary, deriver) = {
         let Ok(guard) = services.session.lock() else {
             return 0;
@@ -2441,21 +2451,21 @@ pub async fn ingest_same_vault_pending_brc29_notices(services: &AppServices) -> 
     let mut ingested = 0usize;
 
     for sibling in &accounts {
-        if !sibling.held_here {
-            continue;
-        }
         let sibling_ik = sibling.identity_key.trim().to_ascii_lowercase();
         if sibling_ik.is_empty() || sibling_ik == active_ik {
             continue;
         }
+        let sibling_held = sibling.held_here;
         let sibling_account_id = format!("{}:{sibling_ik}", summary.chain);
 
         // 1. Payment notices saved in sibling's local durable notice map.
+        //    Reading local durable notices/tx blobs is strictly read-only; mutations
+        //    (status/journal updates) are gated on `sibling_held` per BRC-249.
         let payment_notices: Vec<StoredPeerBrc29Notice> =
             load_notice_map(services, &summary.chain, &sibling_ik)
                 .into_values()
                 .filter(|n| {
-                    n.status != "void"
+                    (n.status != "void" || include_unrejected_voids)
                         && n.recipient_identity_key
                             .trim()
                             .eq_ignore_ascii_case(&active_ik)
@@ -2475,20 +2485,22 @@ pub async fn ingest_same_vault_pending_brc29_notices(services: &AppServices) -> 
                         &lc.status,
                         lc.failure_reason.as_deref(),
                     ) {
-                        mark_brc29_payment_notice_status(
-                            services,
-                            &summary.chain,
-                            &sibling_ik,
-                            &notice.txid,
-                            "void",
-                        );
-                        crate::native_services::settle_journal_notice(
-                            services,
-                            &summary.chain,
-                            &sibling_ik,
-                            &notice.txid,
-                            notice.output_index,
-                        );
+                        if sibling_held && notice.status != "void" {
+                            mark_brc29_payment_notice_status(
+                                services,
+                                &summary.chain,
+                                &sibling_ik,
+                                &notice.txid,
+                                "void",
+                            );
+                            crate::native_services::settle_journal_notice(
+                                services,
+                                &summary.chain,
+                                &sibling_ik,
+                                &notice.txid,
+                                notice.output_index,
+                            );
+                        }
                         continue;
                     }
                 }
@@ -2524,38 +2536,42 @@ pub async fn ingest_same_vault_pending_brc29_notices(services: &AppServices) -> 
                         if newly_added {
                             ingested += 1;
                         }
-                        if notice.status == "pending" {
+                        if sibling_held {
+                            if notice.status == "pending" || notice.status == "void" {
+                                mark_brc29_payment_notice_status(
+                                    services,
+                                    &summary.chain,
+                                    &sibling_ik,
+                                    &notice.txid,
+                                    "delivered",
+                                );
+                            }
+                            crate::native_services::settle_journal_notice(
+                                services,
+                                &summary.chain,
+                                &sibling_ik,
+                                &notice.txid,
+                                notice.output_index,
+                            );
+                        }
+                    }
+                    Err(e) if e.starts_with("PERMANENT_REJECTED:") => {
+                        if sibling_held {
                             mark_brc29_payment_notice_status(
                                 services,
                                 &summary.chain,
                                 &sibling_ik,
                                 &notice.txid,
-                                "delivered",
+                                "void",
+                            );
+                            crate::native_services::settle_journal_notice(
+                                services,
+                                &summary.chain,
+                                &sibling_ik,
+                                &notice.txid,
+                                notice.output_index,
                             );
                         }
-                        crate::native_services::settle_journal_notice(
-                            services,
-                            &summary.chain,
-                            &sibling_ik,
-                            &notice.txid,
-                            notice.output_index,
-                        );
-                    }
-                    Err(e) if e.starts_with("PERMANENT_REJECTED:") => {
-                        mark_brc29_payment_notice_status(
-                            services,
-                            &summary.chain,
-                            &sibling_ik,
-                            &notice.txid,
-                            "void",
-                        );
-                        crate::native_services::settle_journal_notice(
-                            services,
-                            &summary.chain,
-                            &sibling_ik,
-                            &notice.txid,
-                            notice.output_index,
-                        );
                     }
                     Err(_) => {}
                 }
@@ -2645,22 +2661,26 @@ pub async fn ingest_same_vault_pending_brc29_notices(services: &AppServices) -> 
                     if newly_added {
                         ingested += 1;
                     }
-                    crate::native_services::settle_journal_notice(
-                        services,
-                        &summary.chain,
-                        &sibling_ik,
-                        &txid,
-                        output_index,
-                    );
+                    if sibling_held {
+                        crate::native_services::settle_journal_notice(
+                            services,
+                            &summary.chain,
+                            &sibling_ik,
+                            &txid,
+                            output_index,
+                        );
+                    }
                 }
                 Err(e) if e.starts_with("PERMANENT_REJECTED:") => {
-                    crate::native_services::settle_journal_notice(
-                        services,
-                        &summary.chain,
-                        &sibling_ik,
-                        &txid,
-                        output_index,
-                    );
+                    if sibling_held {
+                        crate::native_services::settle_journal_notice(
+                            services,
+                            &summary.chain,
+                            &sibling_ik,
+                            &txid,
+                            output_index,
+                        );
+                    }
                 }
                 Err(_) => {}
             }
@@ -2671,7 +2691,7 @@ pub async fn ingest_same_vault_pending_brc29_notices(services: &AppServices) -> 
             load_item_notice_map(services, &summary.chain, &sibling_ik)
                 .into_values()
                 .filter(|n| {
-                    n.status != "void"
+                    (n.status != "void" || include_unrejected_voids)
                         && n.recipient_identity_key
                             .trim()
                             .eq_ignore_ascii_case(&active_ik)
@@ -2712,7 +2732,7 @@ pub async fn ingest_same_vault_pending_brc29_notices(services: &AppServices) -> 
             {
                 Ok(newly_added) => {
                     ingested += newly_added;
-                    if notice.status == "pending" {
+                    if sibling_held && (notice.status == "pending" || notice.status == "void") {
                         mark_brc29_item_notice_status(
                             services,
                             &summary.chain,
@@ -2723,13 +2743,15 @@ pub async fn ingest_same_vault_pending_brc29_notices(services: &AppServices) -> 
                     }
                 }
                 Err(e) if e.starts_with("PERMANENT_REJECTED:") => {
-                    mark_brc29_item_notice_status(
-                        services,
-                        &summary.chain,
-                        &sibling_ik,
-                        &notice.txid,
-                        "void",
-                    );
+                    if sibling_held {
+                        mark_brc29_item_notice_status(
+                            services,
+                            &summary.chain,
+                            &sibling_ik,
+                            &notice.txid,
+                            "void",
+                        );
+                    }
                 }
                 Err(_) => {}
             }
@@ -2747,6 +2769,59 @@ pub async fn ingest_same_vault_pending_brc29_notices(services: &AppServices) -> 
         services.bump_patch();
     }
     ingested
+}
+
+/// Classify whether a `validate_incoming_beef` / `validate_incoming_raw_tx` error is a
+/// permanent cryptographic/structural/rejection failure (safe to ACK/void) versus a
+/// transient error (missing header, missing parent while offline, stale generation, I/O)
+/// that must stay un-ACKed and retry on the next poll/sync/heal.
+fn is_permanent_spv_validation_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("missing verified header")
+        || (lower.contains("header") && lower.contains("missing"))
+        || lower.contains("missing tx ")
+        || lower.contains("missing transaction body")
+        || lower.contains("missing parent")
+        || lower.contains("txid-only stub")
+        || lower.contains("unconfirmed")
+        || lower.contains("not broadcast")
+        || lower.contains("not yet confirmed")
+        || lower.contains("stale generation")
+        || lower.contains("no active account")
+        || lower.contains("storage error")
+        || lower.contains("timeout")
+        || lower.contains("rate-limit")
+        || lower.contains("network")
+    {
+        return false;
+    }
+    lower.contains("rejected")
+        || lower.contains("invalidated")
+        || lower.contains("abandoned")
+        || lower.contains("signature")
+        || lower.contains("bip-143")
+        || lower.contains("sighash")
+        || lower.contains("merkle")
+        || lower.contains("spoofed")
+        || lower.contains("exceed")
+        || lower.contains("conservation")
+        || lower.contains("does not match")
+        || lower.contains("mismatches")
+        || lower.contains("non-final")
+        || lower.contains("cycle detected")
+        || lower.contains("duplicate input")
+        || lower.contains("invalid beef")
+        || lower.contains("invalid raw transaction")
+        || lower.contains("invalid bump")
+}
+
+fn map_spv_validation_err(err: impl std::fmt::Display) -> String {
+    let msg = err.to_string();
+    if is_permanent_spv_validation_error(&msg) {
+        format!("PERMANENT_REJECTED: {msg}")
+    } else {
+        msg
+    }
 }
 
 /// Verify and internalize a single inbound BRC-29 payment into the active account's engine.
@@ -2788,19 +2863,29 @@ pub async fn ingest_inbound_brc29_payment(
         }
     };
 
-    let (parsed_tx, is_beef, is_confirmed) =
-        if let Ok(beef) = handcash_bitcoin::beef::Beef::from_bytes(&source_bytes) {
+    let (parsed_tx, source_bytes, is_beef, is_confirmed) =
+        if let Ok(mut beef) = handcash_bitcoin::beef::Beef::from_bytes(&source_bytes) {
             let Some(tx) = beef.find_tx(&payment.txid).cloned() else {
                 return Err("BEEF does not contain announced payment txid".into());
             };
+            beef.link_matching_bumps();
             let confirmed = beef.has_matching_bump(&payment.txid);
-            (tx, true, confirmed)
+            // Providers like GorillaPool/WhatsOnChain return standard BRC-62 BEEF without
+            // the AtomicBEEF prefix; normalize to AtomicBEEF for `payment.txid` before SPV
+            // validation and storage so lean notices never fail as non-atomic.
+            let normalized = if beef.atomic_txid.is_none() {
+                beef.to_atomic_bytes(&payment.txid)
+                    .map_err(|e| format!("AtomicBEEF wrap failed: {e}"))?
+            } else {
+                source_bytes
+            };
+            (tx, normalized, true, confirmed)
         } else if let Ok(tx) = handcash_bitcoin::tx::Transaction::from_bytes(&source_bytes) {
             let actual_txid = tx.txid_hex().map_err(|e| format!("txid hash failed: {e}"))?;
             if !actual_txid.eq_ignore_ascii_case(&payment.txid) {
                 return Err("Raw tx hash does not match announced txid".into());
             }
-            (tx, false, false)
+            (tx, source_bytes, false, false)
         } else {
             return Err("Invalid transaction payload in payment notice".into());
         };
@@ -2836,12 +2921,12 @@ pub async fn ingest_inbound_brc29_payment(
         services
             .engine
             .validate_incoming_beef(&summary.account_id, summary.generation, &source_bytes)
-            .map_err(|e| format!("PERMANENT_REJECTED: {e}"))?;
+            .map_err(map_spv_validation_err)?;
     } else {
         services
             .engine
             .validate_incoming_raw_tx(&summary.account_id, summary.generation, &source_bytes)
-            .map_err(|e| format!("PERMANENT_REJECTED: {e}"))?;
+            .map_err(map_spv_validation_err)?;
     }
 
     if !is_confirmed && is_beef && broadcast_unconfirmed {
@@ -2965,10 +3050,19 @@ pub async fn ingest_inbound_brc29_payment(
 
 /// Poll `inbox` for the active locally held account and ingest any verified BRC-29
 /// payments (`pay-sent` / `tip`). Checks local same-vault pending notices from
-/// locally-held sibling accounts first (works even offline), then polls the remote
+/// sibling accounts first (works even offline), then polls the remote
 /// messagebox. Never ACKs a payment until ingest succeeds (or is permanently rejected).
-pub async fn poll_active_account_brc29_inbox(services: &Arc<AppServices>) -> usize {
-    let mut ingested = ingest_same_vault_pending_brc29_notices(services).await;
+pub async fn poll_active_account_brc29_inbox(services: &AppServices) -> usize {
+    poll_active_account_brc29_inbox_with_options(services, false).await
+}
+
+pub async fn poll_active_account_brc29_inbox_with_options(
+    services: &AppServices,
+    include_unrejected_voids: bool,
+) -> usize {
+    let mut ingested =
+        ingest_same_vault_pending_brc29_notices_with_options(services, include_unrejected_voids)
+            .await;
     if services.is_network_disabled() {
         return ingested;
     }
@@ -3084,7 +3178,7 @@ pub async fn poll_active_account_brc29_inbox(services: &Arc<AppServices>) -> usi
 /// Poll `bnt` (BRC-255 §8 / BRC-253 §11) for the active locally held account and ingest
 /// any verified inbound BNT/IPT transfers. Never ACKs a transfer until it is filed,
 /// already present, or proven invalid.
-pub async fn poll_active_account_bnt_inbox(services: &Arc<AppServices>) -> usize {
+pub async fn poll_active_account_bnt_inbox(services: &AppServices) -> usize {
     if services.is_network_disabled() {
         return 0;
     }
@@ -3653,19 +3747,26 @@ pub async fn ingest_inbound_brc29_item(
         }
     };
 
-    let (parsed_tx, is_beef, is_confirmed) =
-        if let Ok(beef) = handcash_bitcoin::beef::Beef::from_bytes(&source_bytes) {
+    let (parsed_tx, source_bytes, is_beef, is_confirmed) =
+        if let Ok(mut beef) = handcash_bitcoin::beef::Beef::from_bytes(&source_bytes) {
             let Some(tx) = beef.find_tx(&transfer.txid).cloned() else {
                 return Err("BEEF does not contain announced item txid".into());
             };
+            beef.link_matching_bumps();
             let confirmed = beef.has_matching_bump(&transfer.txid);
-            (tx, true, confirmed)
+            let normalized = if beef.atomic_txid.is_none() {
+                beef.to_atomic_bytes(&transfer.txid)
+                    .map_err(|e| format!("AtomicBEEF wrap failed: {e}"))?
+            } else {
+                source_bytes
+            };
+            (tx, normalized, true, confirmed)
         } else if let Ok(tx) = handcash_bitcoin::tx::Transaction::from_bytes(&source_bytes) {
             let actual_txid = tx.txid_hex().map_err(|e| format!("txid hash failed: {e}"))?;
             if !actual_txid.eq_ignore_ascii_case(&transfer.txid) {
                 return Err("Raw tx hash does not match announced txid".into());
             }
-            (tx, false, false)
+            (tx, source_bytes, false, false)
         } else {
             return Err("Invalid transaction payload in item notice".into());
         };
@@ -3718,12 +3819,12 @@ pub async fn ingest_inbound_brc29_item(
         services
             .engine
             .validate_incoming_beef(&summary.account_id, summary.generation, &source_bytes)
-            .map_err(|e| format!("PERMANENT_REJECTED: {e}"))?;
+            .map_err(map_spv_validation_err)?;
     } else {
         services
             .engine
             .validate_incoming_raw_tx(&summary.account_id, summary.generation, &source_bytes)
-            .map_err(|e| format!("PERMANENT_REJECTED: {e}"))?;
+            .map_err(map_spv_validation_err)?;
     }
 
     if !is_confirmed && is_beef && broadcast_unconfirmed {
