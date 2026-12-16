@@ -10,12 +10,15 @@ Official HandCash **desktop wallet (BETA)** — self-custodial, multi-coin, buil
 - **Built-in cross-chain swaps & experimental wrapping** — Swap between BSV, LTC, BCH, BTC, DOGE, and Arc USD via direct wallet-to-wallet atomic HTLC swaps (BRC-256 + offer book + watchtower) or the Exolix fixed-rate route (BSV/LTC/BCH/BTC/DOGE). Experimental Arc USDC → BNT-backed claim unit wrapping is available under **Settings → Labs → Wrap USDC (Arc)**.
 - **Collectables, Tokens & Market** — 1Sat Ordinals (`1sat`, BRC-147/150/164/165 offline ancestry proofs), Bitcoin Native Tokens (`bntft` / `bntnft`, BRC-255), Issuer-Permissioned Tokens (`iptft` / `iptnft`, BRC-253), and decentralized `ordinal-v2` HandCash Market listings.
 - **P2P Messaging & Calls** — Pairwise BRC-33 messagebox and BRC-246 v2 direct channels with BRC-78 sealed envelopes and BRC-218 chat payments.
-- **Statechart-first Aeon UI & pure-Rust desktop app** — Linux development and packaging use pure-Rust `handcash-aeon` (`aeon-native`: Taffy + Parley + Vello, zero Electron/Node runtime), with `handcash-desktop` as an opt-in fallback (`--desktop` / `HANDCASH_USE_DESKTOP=1`) and `native-macos/` + Rust `handcash-sidecar` on macOS. Desktop and Mobile (`HANDCASH-MOBILE`) share the `@handcash/wallet-ui` core.
+- **Statechart-first Aeon UI & pure-Rust desktop app** — Linux development and packaging use pure-Rust `handcash-aeon` (`aeon-native`: Taffy + Parley + Vello, no Node runtime), with `handcash-desktop` as an opt-in fallback (`--desktop` / `HANDCASH_USE_DESKTOP=1`) and `native-macos/` + Rust `handcash-sidecar` on macOS. Desktop and Mobile (`HANDCASH-MOBILE`) share the `@handcash/wallet-ui` core.
 
 ## Documentation
 
 | Topic | Document |
 |---|---|
+| Lean specs (current behaviour) | [`docs/specs/`](docs/specs/) |
+| Live ledgers (open work and status) | [`docs/ledgers/`](docs/ledgers/) |
+| Superseded plans & audits (history only) | [`docs/archive/`](docs/archive/) |
 | Multi-coin support, swaps, wrapping & multi-currency permissions | [`docs/multi-coin-and-swaps.md`](docs/multi-coin-and-swaps.md) |
 | Draft coin BRCs (BRC-213, BRC-214, BRC-256, BRC-212, BNT backed) | [`docs/bsva/brcs/coins/README.md`](docs/bsva/brcs/coins/README.md) |
 | Asset actions, bridge methods & permissions | [`docs/asset-actions-and-permissions.md`](docs/asset-actions-and-permissions.md) |

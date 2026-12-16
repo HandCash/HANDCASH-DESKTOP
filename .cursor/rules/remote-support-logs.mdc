@@ -84,7 +84,7 @@ custody at risk, regression vs previous session, severity.
 npm run triage android          # verdict
 npm run triage android -- --state   # just the extracted facts, no model call
 npm run triage android -- --json    # facts + raw answers
-npm run triage desktop-local        # this Mac: renderer ring in durable-prefs.json + electron main.log, no upload needed
+npm run triage desktop-local        # this Mac: renderer ring in durable-prefs.json + desktop main.log, no upload needed
 npm run triage -- --file saved.log  # any saved upload body
 ```
 

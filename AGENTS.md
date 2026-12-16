@@ -5,11 +5,11 @@
 
 ## Desktop renderer direction
 
-Linux development and packaging use `handcash-aeon` (`--no-default-features --features aeon`, pure-Rust `aeon-native` Taffy + Parley + Vello), with the shared `HandCashApp` / `native_ui` (`AeonTree`) and wallet services in this tree, while keeping `handcash-desktop` (`--no-default-features --features desktop`) as an opt-in fallback (`--desktop` / `HANDCASH_USE_DESKTOP=1`). Do not route new fixes into separate Alpha source or silently reinstall Blitz. Preserve existing wallet-data folders; changing renderer does not authorize merging or moving profiles. Screen parity still requires verification.
+Linux development and packaging use `handcash-aeon` (`--no-default-features --features aeon`, pure-Rust `aeon-native` Taffy + Parley + Vello), with the shared `HandCashApp` / `native_ui` (`AeonTree`) and wallet services in this tree, while keeping `handcash-desktop` (`--no-default-features --features desktop`) as an opt-in fallback (`--desktop` / `HANDCASH_USE_DESKTOP=1`). Do not route new fixes into separate Alpha source. Preserve existing wallet-data folders; changing renderer does not authorize merging or moving profiles. Screen parity still requires verification.
 
 ## Three parts
 
-`src/` is **`@handcash/wallet-ui`** (shared with Mobile). Electron is the Desktop shell only — never fork wallet panels into `HANDCASH-MOBILE`. See workspace `docs/handcash-three-parts.md`.
+`src/` is **`@handcash/wallet-ui`** (shared with Mobile). The native Rust shell (`native-desktop/`, plus `native-macos/` on Mac) is the Desktop shell only — never fork wallet panels into `HANDCASH-MOBILE`. See workspace `docs/handcash-three-parts.md`.
 
 ## North stars
 
@@ -50,6 +50,9 @@ Linux development and packaging use `handcash-aeon` (`--no-default-features --fe
 | Aeon consumer rules | `.cursor/rules/aeon-ui.mdc` |
 | BRC / migrate rules | `.cursor/rules/brc100-bsva.mdc` |
 | Wallet layer SSoT | `src/wallet/layers.ts` |
+| Lean specs (current behaviour) | `docs/specs/` |
+| Live ledgers (open work and status) | `docs/ledgers/` |
+| Superseded plans and audits (history only) | `docs/archive/` |
 | P2P / remittance / messagebox | `docs/wallet-p2p-messagebox.md` |
 | Coins of other chains, swaps, wrapping (held back from BSVA) | `docs/bsva/brcs/coins/README.md` |
 | Aeon engine (vendored) | `vendor/aeon-ui-engine/CONSUMER.md` |
@@ -61,8 +64,8 @@ Linux development and packaging use `handcash-aeon` (`--no-default-features --fe
 
 - Add a second UI framework (Tailwind, shadcn, MUI, …).
 - Invent a non–BRC-100 connect path for web apps.
-- Change migrate APIs without updating `items-market` `src/lib/brc100/*` and docs (legacy `/migrate` site — not BRC-MARKET).
-- Open `items-market` for storefront work. Live market is `handcash-market/` (`HandCash/BRC-MARKET`); wallet list/buy/settle is `src/wallet/market*`.
+- Change migrate APIs without updating the migrate client mirror and `docs/handcash-migration.md` in the same change set (see `.cursor/rules/brc100-bsva.mdc`).
+- Build storefront UI here. The marketplace is the separate `HandCash/BRC-MARKET` repo; wallet list/buy/settle is `src/wallet/market*`.
 - Treat missing cloud BRC-39 as “out of sync” with the chain, or treat Refresh as device history sync.
 
 ## Pushing & local install

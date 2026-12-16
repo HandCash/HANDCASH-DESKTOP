@@ -8,7 +8,7 @@ Semver while **BETA**: `MAJOR.MINOR.PATCH` in root `package.json`.
 | **minor** (`1.1.0` → `1.2.0`) | New features (collectables, settings, Aeon shell, …) |
 | **major** (`1.x` → `2.0.0`) | Breaking wallet/migrate/data changes |
 
-Artifact names are `HandCash-${version}-…`. Linux and Windows ship the **native Rust shell** zip (`npm run package:linux` / `package:win`); Mac ships the Swift host with the Rust sidecar (`package:mac`). The Electron shell has been removed.
+Artifact names are `HandCash-${version}-…`. Linux and Windows ship the **native Rust shell** zip (`npm run package:linux` / `package:win`); Mac ships the Swift host with the Rust sidecar (`package:mac`).
 
 ## Release flow
 
@@ -41,7 +41,7 @@ Desktop no longer dispatches a Mobile release. While devving, commit Desktop to 
 
 **Backfill Linux onto an existing tag** (Actions → Release Linux → Run workflow → tag `v1.0.0`).
 
-The migrate / wallet download site (`items-market` `/api/desktop-downloads`) resolves the **newest GitHub release automatically** (including prereleases). No manual version pin after publish. Optional emergency pin: `NEXT_PUBLIC_DESKTOP_VERSION` / `NEXT_PUBLIC_DESKTOP_RELEASE_TAG`.
+The migrate / wallet download site resolves the **newest GitHub release automatically** (including prereleases). No manual version pin after publish. Optional emergency pin: `NEXT_PUBLIC_DESKTOP_VERSION` / `NEXT_PUBLIC_DESKTOP_RELEASE_TAG`.
 
 | Platform | Ship artifact (Actions / package script) |
 |----------|------------------------------------------|

@@ -6,7 +6,7 @@ alwaysApply: true
 
 # BRC-100 / BSVA (Desktop)
 
-Desktop is a **BRC-100** wallet bridge (BSVA / Babbage-style local HTTP). Follow [BRC-100](https://brc.dev/100). Do not invent a parallel app-connect protocol.
+Desktop is a **BRC-100** wallet bridge (BSVA local HTTP). Follow [BRC-100](https://brc.dev/100). Do not invent a parallel app-connect protocol.
 
 ## Bridge (do not break)
 
@@ -28,19 +28,17 @@ Desktop is a **BRC-100** wallet bridge (BSVA / Babbage-style local HTTP). Follow
 ## HandCash migrate contract (keep mirrored)
 
 Methods (migration origins only): `getLegacyAddress`, `refreshLegacyAddress({ txids?, items? })`, `listMigrationTxids`.
-Encrypted exported-key import: `beginHandCashImport`, `completeHandCashImport` (HandCash extensions; see mirrored `items-market/docs/migrate-brc100.md`). They save a source and scan; they never sweep or return decrypted shares.
+Encrypted exported-key import: `beginHandCashImport`, `completeHandCashImport` (HandCash extensions; contract and flow in `docs/handcash-migration.md`). They save a source and scan; they never sweep or return decrypted shares.
 
 Allowed hosts: `handcash.io`, `market.handcash.io`, `preprod-market.handcash.io`, localhost.
 
-**Mirror types/docs** in the legacy migrate app (`items-market` — not BRC-MARKET):
+**Mirror types/docs** in the external migrate client (the migrate site's BRC-100 client types, client and its migrate doc). This repo owns the contract: `src/wallet/migration.ts`, `docs/handcash-migration.md`.
 
-- `items-market/src/lib/brc100/types.ts`
-- `items-market/src/lib/brc100/handcashBrcClient.ts`
-- `items-market/docs/migrate-brc100.md`
+Changing method names, payloads, or origin rules **requires updating this repo and the migrate client mirror in the same change set**.
 
-Changing method names, payloads, or origin rules **requires updating both repos in the same change set**.
+The marketplace storefront is the separate `HandCash/BRC-MARKET` repo. Wallet list / buy / settle lives here in `src/wallet/market*` and `src/machines/market*Machine.ts`. Do not build storefront UI here.
 
-The live marketplace is **`handcash-market/`** (`HandCash/BRC-MARKET`). Wallet list / buy / settle lives here in `src/wallet/market*` and `src/machines/market*Machine.ts`. Do not open `items-market` for storefront work.
+Current behaviour: `docs/specs/`. Open work and status: `docs/ledgers/`.
 
 ## Wallet layers (do not conflate)
 
@@ -66,7 +64,7 @@ Canonical SSoT: `src/wallet/layers.ts`.
 
 ## Do not
 
-- Change ports/paths without updating the migrate client + `items-market/docs/migrate-brc100.md`.
+- Change ports/paths without updating the migrate client mirror and `docs/handcash-migration.md`.
 - Allow migrate methods from arbitrary origins.
 - Bypass permission prompts for `createAction` / `signAction` / `internalizeAction`.
 - Put ordinals outside basket `1sat` without an explicit BSVA/HandCash decision.
