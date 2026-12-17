@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 /// Canonical BRC-CLOUD origin (`PUBLIC_BRC_CLOUD_ORIGIN` in `walletConfig.ts`).
 /// Must stay on the live reachable BRC-CLOUD host until a custom domain has DNS + Worker routes.
-pub const PUBLIC_BRC_CLOUD_ORIGIN: &str = "https://brc-cloud.bcryderman.workers.dev";
+pub use handcash_primitives::PUBLIC_BRC_CLOUD_ORIGIN;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(5_000);
 

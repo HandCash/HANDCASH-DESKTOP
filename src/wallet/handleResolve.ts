@@ -255,75 +255,155 @@ export async function resolveHandleByIdentityKey(
   return settled.flatMap((s) => (s.status === 'fulfilled' ? [s.value] : []))
 }
 
-/** BRC-CLOUD refused or failed a claim; `code` is its own error code when it sent one. */
+const CHALLENGE_HEX_RE = /^[0-9a-f]{64}$/i
+const LEGACY_PROOF_HEX_RE = /^[0-9a-f]{128}$/i
+
+/** BRC-CLOUD refused or failed a claim; `code` and `reason` carry its own fields when sent. */
 export class HandleClaimError extends Error {
   readonly status: number
   readonly code?: string
+  readonly reason?: string
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(message: string, status: number, code?: string, reason?: string) {
     super(message)
     this.name = 'HandleClaimError'
     this.status = status
     if (code) this.code = code
+    if (reason) this.reason = reason
   }
 }
 
 /**
+ * Validates and normalizes optional `legacyProof` + `challenge` claim arguments.
+ * When `legacyProof` is provided, the caller must supply the exact 64-char hex
+ * `challenge` that the legacy `m/2/0` key signed over.
+ */
+export function normalizeClaimProofArgs(args: {
+  legacyProof?: unknown
+  challenge?: unknown
+}): { legacyProof?: string; challenge?: string } {
+  let legacyProof: string | undefined
+  let challenge: string | undefined
+
+  if (args.legacyProof !== undefined) {
+    if (typeof args.legacyProof !== 'string' || !LEGACY_PROOF_HEX_RE.test(args.legacyProof.trim())) {
+      throw new HandleClaimError(
+        'Invalid legacyProof (expected 128-char hex signature)',
+        400,
+        'legacy-proof-malformed',
+      )
+    }
+    legacyProof = args.legacyProof.trim().toLowerCase()
+    if (args.challenge === undefined || (typeof args.challenge === 'string' && !args.challenge.trim())) {
+      throw new HandleClaimError(
+        'A claim challenge is required when supplying legacyProof',
+        400,
+        'challenge-required',
+      )
+    }
+  }
+
+  if (args.challenge !== undefined) {
+    if (typeof args.challenge !== 'string' || !CHALLENGE_HEX_RE.test(args.challenge.trim())) {
+      throw new HandleClaimError(
+        'Invalid claim challenge (expected 64-char hex)',
+        400,
+        'challenge-invalid',
+      )
+    }
+    challenge = args.challenge.trim().toLowerCase()
+  }
+
+  return { legacyProof, challenge }
+}
+
+async function parseClaimErrorResponse(res: Response, label: string): Promise<HandleClaimError> {
+  const raw = await res.text().catch(() => '')
+  let detail = raw.slice(0, 160)
+  let code: string | undefined
+  let reason: string | undefined
+  try {
+    const body = JSON.parse(raw) as {
+      error?: string | { code?: string; reason?: string; message?: string }
+      message?: string
+    }
+    const err = body?.error
+    if (typeof err === 'string') {
+      detail = err
+      code = err
+    } else if (err && typeof err === 'object') {
+      if (typeof err.code === 'string') code = err.code
+      if (typeof err.reason === 'string') reason = err.reason
+      detail = String(err.code || err.message || detail)
+    } else if (typeof body?.message === 'string') {
+      detail = body.message
+    }
+  } catch {
+    /* keep raw slice */
+  }
+  return new HandleClaimError(
+    `${label} (${res.status})${detail ? `: ${detail}` : ''}`,
+    res.status,
+    code,
+    reason,
+  )
+}
+
+/**
  * Signed claim: BRC-CLOUD issues a single-use challenge (2 minutes), then the
- * imported key signs the claim. A challenge is fetched per attempt, never cached.
+ * imported key signs the claim. A challenge is fetched per attempt unless the
+ * caller already fetched one to sign a `legacyProof` over.
  */
 export async function claimHandle(args: {
   handle: string
   identityKey: string
   /** The imported key that signs the claim; must match `identityKey`. */
   rootKeyHex: string
+  /** Optional 128-char hex compact ECDSA signature from legacy `m/2/0` key over the claim preimage. */
+  legacyProof?: string
+  /** Single-use 64-char hex challenge from `POST /v1/claim/challenge`; required when `legacyProof` is set. */
+  challenge?: string
   baseUrl?: string
 }): Promise<{ display: string; certificate: HandleCertificate; walletCertificate: unknown }> {
-  const base = normalizeBase(args.baseUrl || DEFAULT_METANET_HANDLES_BASE_URL)
-  const challengeRes = await fetch(`${base}/v1/claim/challenge`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({ handle: args.handle, identityKey: args.identityKey }),
+  const { legacyProof, challenge: suppliedChallenge } = normalizeClaimProofArgs({
+    legacyProof: args.legacyProof,
+    challenge: args.challenge,
   })
-  if (!challengeRes.ok) {
-    throw new HandleClaimError(`Handle claim challenge failed (${challengeRes.status})`, challengeRes.status)
+  const base = normalizeBase(args.baseUrl || DEFAULT_METANET_HANDLES_BASE_URL)
+  let challenge = suppliedChallenge
+  if (!challenge) {
+    const challengeRes = await fetch(`${base}/v1/claim/challenge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ handle: args.handle, identityKey: args.identityKey }),
+    })
+    if (!challengeRes.ok) {
+      throw await parseClaimErrorResponse(challengeRes, 'Handle claim challenge failed')
+    }
+    const parsed = (await challengeRes.json()) as { challenge?: unknown }
+    if (typeof parsed.challenge !== 'string' || !parsed.challenge) {
+      throw new Error('Handle claim challenge was not returned')
+    }
+    challenge = parsed.challenge
   }
-  const { challenge } = (await challengeRes.json()) as { challenge?: unknown }
-  if (typeof challenge !== 'string' || !challenge) {
-    throw new Error('Handle claim challenge was not returned')
+  const claimBody: {
+    handle: string
+    identityKey: string
+    challenge: string
+    legacyProof?: string
+  } = {
+    handle: args.handle,
+    identityKey: args.identityKey,
+    challenge,
+    ...(legacyProof ? { legacyProof } : {}),
   }
   const res = await signedIdentityFetch(args.rootKeyHex, 'handle-claim', `${base}/v1/claim`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({
-      handle: args.handle,
-      identityKey: args.identityKey,
-      challenge,
-    }),
+    body: JSON.stringify(claimBody),
   })
   if (!res.ok) {
-    const raw = await res.text().catch(() => '')
-    let detail = raw.slice(0, 160)
-    let code: string | undefined
-    try {
-      const body = JSON.parse(raw) as {
-        error?: string | { code?: string; message?: string }
-        message?: string
-      }
-      const err = body?.error
-      if (typeof err === 'string') {
-        detail = err
-        code = err
-      } else if (err && typeof err === 'object') {
-        if (typeof err.code === 'string') code = err.code
-        detail = String(err.code || err.message || detail)
-      } else if (typeof body?.message === 'string') {
-        detail = body.message
-      }
-    } catch {
-      /* keep raw slice */
-    }
-    throw new HandleClaimError(`Handle claim failed (${res.status})${detail ? `: ${detail}` : ''}`, res.status, code)
+    throw await parseClaimErrorResponse(res, 'Handle claim failed')
   }
   const data = (await res.json()) as ResolveRow & { display?: string }
   const certified = await certifiedHandle({

@@ -28,7 +28,7 @@ pub const HANDLE_MARKET_MIN_LENGTH: usize = 3;
 pub const HANDLE_MARKET_SCOPE: &str = "handle-market";
 
 /// Canonical BRC-169 home handle namespace.
-pub const HOME_HANDLE_DOMAIN: &str = "brc-cloud.bcryderman.workers.dev";
+pub use handcash_primitives::PUBLIC_BRC_CLOUD_HOST as HOME_HANDLE_DOMAIN;
 
 /// Durable storage key prefix (scoped per account as `{key}:wallet:{chain}:{idx}:{ik}`).
 pub const HANDLE_PURCHASES_STORAGE_KEY: &str = "handcash.handleMarket.purchases.v1";

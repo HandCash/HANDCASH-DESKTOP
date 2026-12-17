@@ -5955,7 +5955,7 @@ fn import_write_refusal_reply(
 // ---------------------------------------------------------------------------
 
 /// Canonical BRC-169 home handle namespace (`src/wallet/handleDomain.ts`).
-pub const HOME_HANDLE_DOMAIN: &str = "brc-cloud.bcryderman.workers.dev";
+pub use handcash_primitives::PUBLIC_BRC_CLOUD_HOST as HOME_HANDLE_DOMAIN;
 /// BRC-169 §4.5 handle-certificate type (`src/wallet/handleCertificate.ts`).
 pub const BRC169_HANDLE_CERT_TYPE: &str = "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=";
 /// Pinned certifier public key for `HOME_HANDLE_DOMAIN`.
@@ -6614,18 +6614,88 @@ pub fn clear_claimed_cloud_handle(
 struct CloudClaimFailure {
     status: u16,
     code: Option<String>,
+    reason: Option<String>,
     message: String,
+}
+
+fn is_hex_of_len(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_compressed_identity_key(s: &str) -> bool {
+    (s.starts_with("02") || s.starts_with("03")) && is_hex_of_len(s, 66)
+}
+
+fn normalize_claim_proof_args(body: &Value) -> Result<(Option<String>, Option<String>), CloudClaimFailure> {
+    let mut legacy_proof: Option<String> = None;
+    let mut challenge: Option<String> = None;
+
+    if let Some(lp_val) = body.get("legacyProof") {
+        let trimmed = lp_val.as_str().map(str::trim).unwrap_or_default();
+        if !is_hex_of_len(trimmed, 128) {
+            return Err(CloudClaimFailure {
+                status: 400,
+                code: Some("legacy-proof-malformed".into()),
+                reason: None,
+                message: "Invalid legacyProof (expected 128-char hex signature)".into(),
+            });
+        }
+        legacy_proof = Some(trimmed.to_ascii_lowercase());
+        let has_challenge = body
+            .get("challenge")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_challenge && body.get("challenge").is_none_or(|v| v.as_str().is_some_and(|s| s.trim().is_empty())) {
+            return Err(CloudClaimFailure {
+                status: 400,
+                code: Some("challenge-required".into()),
+                reason: None,
+                message: "A claim challenge is required when supplying legacyProof".into(),
+            });
+        }
+    }
+
+    if let Some(ch_val) = body.get("challenge") {
+        let trimmed = ch_val.as_str().map(str::trim).unwrap_or_default();
+        if !is_hex_of_len(trimmed, 64) {
+            return Err(CloudClaimFailure {
+                status: 400,
+                code: Some("challenge-invalid".into()),
+                reason: None,
+                message: "Invalid claim challenge (expected 64-char hex)".into(),
+            });
+        }
+        challenge = Some(trimmed.to_ascii_lowercase());
+    }
+
+    Ok((legacy_proof, challenge))
+}
+
+fn cloud_claim_failure_reply(err: &CloudClaimFailure) -> BridgeReply {
+    let code = err.code.as_deref().unwrap_or("HANDLE_CLAIM_FAILED");
+    let mut obj = serde_json::Map::new();
+    obj.insert("status".into(), json!("error"));
+    obj.insert("code".into(), json!(code));
+    if let Some(reason) = err.reason.as_deref() {
+        obj.insert("reason".into(), json!(reason));
+    }
+    obj.insert("description".into(), json!(err.message));
+    json_reply(err.status, Value::Object(obj))
 }
 
 fn parse_brc_cloud_error(status: u16, raw: &str) -> CloudClaimFailure {
     let mut detail = raw.chars().take(160).collect::<String>();
     let mut code: Option<String> = None;
+    let mut reason: Option<String> = None;
     if let Ok(v) = serde_json::from_str::<Value>(raw) {
         if let Some(err) = v.get("error") {
             if let Some(s) = err.as_str() {
                 detail = s.to_string();
                 code = Some(s.to_string());
             } else if let Some(obj) = err.as_object() {
+                if let Some(r) = obj.get("reason").and_then(Value::as_str) {
+                    reason = Some(r.to_string());
+                }
                 if let Some(c) = obj.get("code").and_then(Value::as_str) {
                     code = Some(c.to_string());
                     detail = c.to_string();
@@ -6641,6 +6711,7 @@ fn parse_brc_cloud_error(status: u16, raw: &str) -> CloudClaimFailure {
     CloudClaimFailure {
         status,
         code,
+        reason,
         message: format!("Handle claim failed ({status}){suffix}"),
     }
 }
@@ -6651,6 +6722,8 @@ fn claim_handle_remote(
     root_key: &SecretKeyBytes,
     base_url: &str,
     pinned_certifier: &str,
+    supplied_challenge: Option<&str>,
+    legacy_proof: Option<&str>,
 ) -> Result<(String, Value, Option<Value>), CloudClaimFailure> {
     let base = base_url.trim_end_matches('/');
     let client = reqwest::blocking::Client::builder()
@@ -6659,51 +6732,61 @@ fn claim_handle_remote(
         .map_err(|e| CloudClaimFailure {
             status: 502,
             code: None,
+            reason: None,
             message: format!("HTTP client init failed: {e}"),
         })?;
-    let challenge_url = format!("{base}/v1/claim/challenge");
-    let challenge_body = json!({ "handle": handle, "identityKey": identity_key });
-    let challenge_res = client
-        .post(&challenge_url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .json(&challenge_body)
-        .send()
-        .map_err(|e| CloudClaimFailure {
+    let challenge: String = if let Some(ch) = supplied_challenge {
+        ch.to_string()
+    } else {
+        let challenge_url = format!("{base}/v1/claim/challenge");
+        let challenge_body = json!({ "handle": handle, "identityKey": identity_key });
+        let challenge_res = client
+            .post(&challenge_url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .json(&challenge_body)
+            .send()
+            .map_err(|e| CloudClaimFailure {
+                status: 502,
+                code: None,
+                reason: None,
+                message: format!("Handle claim challenge failed: {e}"),
+            })?;
+        if !challenge_res.status().is_success() {
+            let status = challenge_res.status().as_u16();
+            let raw = challenge_res.text().unwrap_or_default();
+            let mut parsed = parse_brc_cloud_error(status, &raw);
+            parsed.message = parsed.message.replacen("Handle claim failed", "Handle claim challenge failed", 1);
+            return Err(parsed);
+        }
+        let challenge_json: Value = challenge_res.json().map_err(|e| CloudClaimFailure {
             status: 502,
             code: None,
-            message: format!("Handle claim challenge failed: {e}"),
+            reason: None,
+            message: format!("Invalid handle claim challenge response: {e}"),
         })?;
-    if !challenge_res.status().is_success() {
-        let status = challenge_res.status().as_u16();
-        return Err(CloudClaimFailure {
-            status,
-            code: None,
-            message: format!("Handle claim challenge failed ({status})"),
-        });
-    }
-    let challenge_json: Value = challenge_res.json().map_err(|e| CloudClaimFailure {
-        status: 502,
-        code: None,
-        message: format!("Invalid handle claim challenge response: {e}"),
-    })?;
-    let challenge = challenge_json
-        .get("challenge")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| CloudClaimFailure {
-            status: 502,
-            code: None,
-            message: "Handle claim challenge was not returned".into(),
-        })?;
+        challenge_json
+            .get("challenge")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| CloudClaimFailure {
+                status: 502,
+                code: None,
+                reason: None,
+                message: "Handle claim challenge was not returned".into(),
+            })?
+    };
 
     let claim_url = format!("{base}/v1/claim");
-    let claim_body_str = json!({
-        "handle": handle,
-        "identityKey": identity_key,
-        "challenge": challenge,
-    })
-    .to_string();
+    let mut claim_body = serde_json::Map::new();
+    claim_body.insert("handle".into(), json!(handle));
+    claim_body.insert("identityKey".into(), json!(identity_key));
+    claim_body.insert("challenge".into(), json!(challenge));
+    if let Some(proof) = legacy_proof {
+        claim_body.insert("legacyProof".into(), json!(proof));
+    }
+    let claim_body_str = Value::Object(claim_body).to_string();
     let signed_headers = crate::native_services::signed_identity_request_headers(
         root_key,
         "handle-claim",
@@ -6719,6 +6802,7 @@ fn claim_handle_remote(
     .map_err(|e| CloudClaimFailure {
         status: 500,
         code: None,
+        reason: None,
         message: format!("Could not sign handle claim request: {e}"),
     })?;
     let mut req = client
@@ -6734,6 +6818,7 @@ fn claim_handle_remote(
         .map_err(|e| CloudClaimFailure {
             status: 502,
             code: None,
+            reason: None,
             message: format!("Handle claim failed: {e}"),
         })?;
     if !claim_res.status().is_success() {
@@ -6744,6 +6829,7 @@ fn claim_handle_remote(
     let data: Value = claim_res.json().map_err(|e| CloudClaimFailure {
         status: 502,
         code: None,
+        reason: None,
         message: format!("Invalid handle claim response: {e}"),
     })?;
     let resp_handle = data
@@ -6765,6 +6851,7 @@ fn claim_handle_remote(
         return Err(CloudClaimFailure {
             status: 502,
             code: None,
+            reason: None,
             message: "Handle claim answered for a different identity key".into(),
         });
     }
@@ -6781,6 +6868,7 @@ fn claim_handle_remote(
             return Err(CloudClaimFailure {
                 status: 502,
                 code: None,
+                reason: None,
                 message: format!("Handle @{resp_handle}@{resp_domain} has no valid certificate ({reason})"),
             });
         }
@@ -6818,10 +6906,35 @@ pub fn claim_cloud_handle_with_base(
     let raw_handle = body.get("handle").and_then(Value::as_str).unwrap_or_default();
     let handle = match normalize_cloud_handle(raw_handle) {
         Ok(h) => h,
-        Err(e) => return err_reply(400, "INVALID_HANDLE", &e),
+        Err(e) => return err_reply(400, "malformed-handle", &e),
     };
     let ik = summary.identity_key.to_ascii_lowercase();
-    match claim_handle_remote(&handle, &ik, deriver.root_key(), base_url, pinned_certifier) {
+    if let Some(expected_val) = body.get("expectedIdentityKey") {
+        let expected = expected_val.as_str().map(str::trim).unwrap_or_default();
+        if !is_compressed_identity_key(expected) {
+            return err_reply(400, "malformed-identity-key", "Invalid expectedIdentityKey");
+        }
+        if !expected.eq_ignore_ascii_case(&ik) {
+            return err_reply(
+                409,
+                "IDENTITY_MISMATCH",
+                "Active wallet identity key does not match expectedIdentityKey",
+            );
+        }
+    }
+    let (legacy_proof, challenge) = match normalize_claim_proof_args(body) {
+        Ok(pair) => pair,
+        Err(err) => return cloud_claim_failure_reply(&err),
+    };
+    match claim_handle_remote(
+        &handle,
+        &ik,
+        deriver.root_key(),
+        base_url,
+        pinned_certifier,
+        challenge.as_deref(),
+        legacy_proof.as_deref(),
+    ) {
         Ok((display, cert, wallet_cert)) => {
             // Never persist if the active account changed mid-claim.
             if !services.current_session_summary().is_some_and(|now| {
@@ -6844,11 +6957,7 @@ pub fn claim_cloud_handle_with_base(
             }
             json_reply(200, json!(state))
         }
-        Err(err) => err_reply(
-            err.status,
-            err.code.as_deref().unwrap_or("HANDLE_CLAIM_FAILED"),
-            &err.message,
-        ),
+        Err(err) => cloud_claim_failure_reply(&err),
     }
 }
 
@@ -7260,6 +7369,8 @@ pub fn issue_handle_certificate_with_base(
         deriver.root_key(),
         base_url,
         pinned_certifier,
+        None,
+        None,
     ) {
         Ok((display, cert, wallet_cert)) => {
             let state = ClaimedHandleState {
@@ -9966,6 +10077,125 @@ mod brc100_extended_tests {
     }
 
     #[test]
+    fn brc100_claim_cloud_handle_legacy_proof_and_guards() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-legacy-claim-{nanos}"));
+        let _ = std::fs::create_dir_all(&dir);
+        let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        svc.create_vault("legacyuser", "password1234", "main").unwrap();
+        let summary = svc.current_session_summary().unwrap();
+        let deriver = svc.session.lock().unwrap().as_ref().unwrap().deriver.clone();
+        let subject_ik = summary.identity_key.to_ascii_lowercase();
+        let certifier_sk = SecretKeyBytes::from_hex("2641016ccb8e5602f53467fd6a8d91e2c58d44b8f727bd843da3f5f71e79e4c8").unwrap();
+        let certifier_pub = certifier_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let alice_cert = sign_test_handle_cert(&certifier_sk, "alice", HOME_HANDLE_DOMAIN, &subject_ik);
+
+        let challenge = "a".repeat(64);
+        let legacy_proof = "b".repeat(128);
+
+        // 1. Fail-closed validation before any network call.
+        let no_ch = claim_cloud_handle_with_base(&svc, &summary, &deriver, &json!({ "handle": "alice", "legacyProof": legacy_proof }), "http://127.0.0.1:1", &certifier_pub);
+        assert_eq!(no_ch.status, 400);
+        assert_eq!(serde_json::from_str::<Value>(&no_ch.body).unwrap()["code"], "challenge-required");
+
+        let bad_lp = claim_cloud_handle_with_base(&svc, &summary, &deriver, &json!({ "handle": "alice", "challenge": challenge, "legacyProof": "not-hex" }), "http://127.0.0.1:1", &certifier_pub);
+        assert_eq!(bad_lp.status, 400);
+        assert_eq!(serde_json::from_str::<Value>(&bad_lp.body).unwrap()["code"], "legacy-proof-malformed");
+
+        let bad_ch = claim_cloud_handle_with_base(&svc, &summary, &deriver, &json!({ "handle": "alice", "challenge": "short" }), "http://127.0.0.1:1", &certifier_pub);
+        assert_eq!(bad_ch.status, 400);
+        assert_eq!(serde_json::from_str::<Value>(&bad_ch.body).unwrap()["code"], "challenge-invalid");
+
+        let wrong_ik = claim_cloud_handle_with_base(&svc, &summary, &deriver, &json!({ "handle": "alice", "expectedIdentityKey": format!("02{}", "99".repeat(32)) }), "http://127.0.0.1:1", &certifier_pub);
+        assert_eq!(wrong_ik.status, 409);
+        assert_eq!(serde_json::from_str::<Value>(&wrong_ik.body).unwrap()["code"], "IDENTITY_MISMATCH");
+
+        let bad_ik = claim_cloud_handle_with_base(&svc, &summary, &deriver, &json!({ "handle": "alice", "expectedIdentityKey": "bad" }), "http://127.0.0.1:1", &certifier_pub);
+        assert_eq!(bad_ik.status, 400);
+        assert_eq!(serde_json::from_str::<Value>(&bad_ik.body).unwrap()["code"], "malformed-identity-key");
+
+        // 2. Reuses supplied challenge (skips /v1/claim/challenge), forwards legacyProof, and preserves error code+reason.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ik_srv = subject_ik.clone();
+        let ch_srv = challenge.clone();
+        let lp_srv = legacy_proof.clone();
+        let cert_srv = alice_cert.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 { break; }
+                    req_bytes.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none() {
+                        if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdrs = String::from_utf8_lossy(&req_bytes[..pos]);
+                            let cl = hdrs.lines().find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                            }).unwrap_or(0);
+                            expected_total = Some(pos + 4 + cl);
+                        }
+                    }
+                    if expected_total.is_some_and(|tot| req_bytes.len() >= tot) { break; }
+                }
+                let req = String::from_utf8_lossy(&req_bytes);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                assert_eq!(path, "/v1/claim", "must not call /v1/claim/challenge when challenge is supplied");
+                assert!(req.to_ascii_lowercase().contains("x-handcash-request-signature:"));
+                let parsed: Value = serde_json::from_str(body_part).unwrap();
+                assert_eq!(parsed["challenge"], ch_srv);
+                assert_eq!(parsed["legacyProof"], lp_srv);
+                let (status, body) = if parsed["handle"] == "reserved" {
+                    ("409 Conflict", json!({ "error": { "code": "handle-reserved", "reason": "legacy-mongo" } }).to_string())
+                } else {
+                    ("200 OK", json!({
+                        "handle": "alice",
+                        "domain": HOME_HANDLE_DOMAIN,
+                        "identityKey": ik_srv,
+                        "display": format!("@alice@{HOME_HANDLE_DOMAIN}"),
+                        "certificate": cert_srv,
+                    }).to_string())
+                };
+                let resp = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let ok = claim_cloud_handle_with_base(&svc, &summary, &deriver, &json!({
+            "handle": "$Alice",
+            "challenge": challenge.to_ascii_uppercase(),
+            "legacyProof": legacy_proof.to_ascii_uppercase(),
+            "expectedIdentityKey": subject_ik.to_ascii_uppercase(),
+        }), &base, &certifier_pub);
+        assert_eq!(ok.status, 200, "legacy claim: {}", ok.body);
+        assert_eq!(serde_json::from_str::<Value>(&ok.body).unwrap()["handle"], "alice");
+
+        let reserved = claim_cloud_handle_with_base(&svc, &summary, &deriver, &json!({
+            "handle": "reserved",
+            "challenge": challenge,
+            "legacyProof": legacy_proof,
+        }), &base, &certifier_pub);
+        assert_eq!(reserved.status, 409);
+        let rval: Value = serde_json::from_str(&reserved.body).unwrap();
+        assert_eq!(rval["code"], "handle-reserved");
+        assert_eq!(rval["reason"], "legacy-mongo");
+
+        server.join().unwrap();
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn brc100_p0_p1_p2_parity_gates_and_multicoin_endpoints() {
         let dir = std::env::temp_dir().join(format!(
             "hc-brc100-parity-{}",
@@ -10554,6 +10784,12 @@ mod brc100_extended_tests {
         let w_sol = std::thread::spawn(move || {
             request_consent(&s2, "https://dapp.example", "solana:connect", &json!({}), false)
         });
+        let sol_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while pending_permission_diagnostics().queued.is_empty()
+            && std::time::Instant::now() < sol_deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         // Concurrent plaintext http:// connect for localhost must NOT coalesce with https://localhost.
         let s3 = Arc::clone(&svc);
         let w_http = std::thread::spawn(move || {

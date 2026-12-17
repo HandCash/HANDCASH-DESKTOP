@@ -526,13 +526,12 @@ pub fn validate_beef_unproven_txs(
                 reason: "missing transaction body in BEEF".into(),
             }
         })?;
-        if entry.is_txid_only || entry.tx.is_none() {
+        let Some(tx) = entry.tx.as_ref().filter(|_| !entry.is_txid_only) else {
             return Err(BeefValidationError::InvalidTransaction {
                 txid: cur,
                 reason: "txid-only stub without transaction body is not allowed".into(),
             });
-        }
-        let tx = entry.tx.as_ref().unwrap();
+        };
         if let Ok(actual_id) = tx.txid_hex() {
             if !actual_id.eq_ignore_ascii_case(&cur) {
                 return Err(BeefValidationError::InvalidTransaction {
@@ -613,13 +612,12 @@ pub fn validate_beef_unproven_txs(
                 });
             }
             if let Some(parent_entry) = beef.txs.get(&prev_id) {
-                if parent_entry.is_txid_only || parent_entry.tx.is_none() {
+                let Some(parent) = parent_entry.tx.as_ref().filter(|_| !parent_entry.is_txid_only) else {
                     return Err(BeefValidationError::InvalidTransaction {
                         txid: tid,
                         reason: format!("input {vin} references txid-only parent {prev_id}"),
                     });
-                }
-                let parent = parent_entry.tx.as_ref().unwrap();
+                };
                 let Some(prev_out) = parent.outputs.get(inp.prev_vout as usize) else {
                     return Err(BeefValidationError::InvalidTransaction {
                         txid: tid,

@@ -13,3 +13,27 @@ pub mod keys;
 pub mod standard_hd;
 pub mod vault;
 pub mod x25519_seal;
+
+/// Canonical BRC-CLOUD origin (`PUBLIC_BRC_CLOUD_ORIGIN` in `src/wallet/walletConfig.ts`).
+/// Must stay on the live reachable BRC-CLOUD host until a custom domain has DNS + Worker routes.
+pub const PUBLIC_BRC_CLOUD_ORIGIN: &str = "https://brc-cloud.bcryderman.workers.dev";
+
+/// Host component of [`PUBLIC_BRC_CLOUD_ORIGIN`] (also the canonical BRC-169 `HOME_HANDLE_DOMAIN`).
+pub const PUBLIC_BRC_CLOUD_HOST: &str = "brc-cloud.bcryderman.workers.dev";
+
+/// Default BRC-CLOUD messagebox URL derived from [`PUBLIC_BRC_CLOUD_ORIGIN`].
+pub const PUBLIC_BRC_CLOUD_MESSAGEBOX_URL: &str = "https://brc-cloud.bcryderman.workers.dev/v1/messagebox";
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn brc_cloud_constants_are_consistent() {
+        assert_eq!(PUBLIC_BRC_CLOUD_ORIGIN, format!("https://{PUBLIC_BRC_CLOUD_HOST}"));
+        assert_eq!(
+            PUBLIC_BRC_CLOUD_MESSAGEBOX_URL,
+            format!("{PUBLIC_BRC_CLOUD_ORIGIN}/v1/messagebox")
+        );
+    }
+}

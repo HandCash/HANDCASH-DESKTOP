@@ -67,7 +67,7 @@ const MARKET_AUTHS_KEY_PREFIX: &str = "handcash.market.listingAuths.v1";
 const MARKET_RECEIPTS_KEY_PREFIX: &str = "handcash.market.settlementReceipts.v1";
 const BRC29_PROTOCOL: (u8, &str) = (2, "3241645161d8");
 const PUBLIC_BRC_CLOUD_ORIGIN: &str = crate::health::PUBLIC_BRC_CLOUD_ORIGIN;
-const PUBLIC_MESSAGEBOX_URL: &str = "https://brc-cloud.bcryderman.workers.dev/v1/messagebox";
+const PUBLIC_MESSAGEBOX_URL: &str = handcash_primitives::PUBLIC_BRC_CLOUD_MESSAGEBOX_URL;
 const LISTING_DETAIL_TIMEOUT_SECS: u64 = 8;
 const INTENT_TTL_MS: i64 = 15 * 60_000;
 

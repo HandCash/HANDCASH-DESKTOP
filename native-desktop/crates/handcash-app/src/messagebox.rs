@@ -171,7 +171,7 @@ pub fn messagebox_host_allows_authrite(base_url: &str) -> bool {
     };
     url.scheme() == "https"
         && url.host_str().is_some_and(|h| {
-            h.eq_ignore_ascii_case("brc-cloud.bcryderman.workers.dev")
+            h.eq_ignore_ascii_case(handcash_primitives::PUBLIC_BRC_CLOUD_HOST)
                 || h.eq_ignore_ascii_case("brc-cloud.handcash.io")
         })
 }

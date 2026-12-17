@@ -287,6 +287,14 @@ pub fn add_verified_friend(
     res
 }
 
+#[derive(Default)]
+struct AddFriendForm {
+    recipient: String,
+    label: String,
+    err_text: Option<String>,
+    submitting: bool,
+}
+
 /// 1:1 port of `src/components/AddFriendPanel.tsx` with CTAs baked into the WalletNav action bar.
 #[component]
 pub fn AddFriendPanel(
@@ -296,17 +304,14 @@ pub fn AddFriendPanel(
     mut toast: Signal<Option<ToastNotice>>,
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
-    let mut recipient = use_signal(String::new);
-    let mut label = use_signal(String::new);
-    let mut err_text = use_signal(|| Option::<String>::None);
-    let mut submitting = use_signal(|| false);
+    let mut form = use_signal(AddFriendForm::default);
     let mut last_seq = use_signal(|| dock_trigger.read().seq);
 
-    let raw_recipient = recipient.read().clone();
+    let raw_recipient = form.read().recipient.clone();
     let trimmed = raw_recipient.trim();
     let parsed = classify_recipient(trimmed);
     let is_handle = trimmed.starts_with('$');
-    let is_submitting = *submitting.read();
+    let is_submitting = form.read().submitting;
     let can_submit = parsed.is_some() && !is_submitting;
 
     let desired_dock = DockSpec {
@@ -343,15 +348,15 @@ pub fn AddFriendPanel(
                     nav_child.set(None);
                 }
                 "add-friend" => {
-                    if *submitting.peek() {
+                    if form.peek().submitting {
                         return;
                     }
-                    err_text.set(None);
-                    let rec_val = recipient.read().clone();
-                    let lbl_val = label.read().clone();
+                    form.write().err_text = None;
+                    let rec_val = form.read().recipient.clone();
+                    let lbl_val = form.read().label.clone();
                     let needs_network = rec_val.trim().starts_with('$') || rec_val.trim().starts_with('@');
                     if needs_network {
-                        submitting.set(true);
+                        form.write().submitting = true;
                         let svc = Arc::clone(&svc_add);
                         let rt = svc.engine.runtime_handle().clone();
                         spawn(async move {
@@ -359,7 +364,7 @@ pub fn AddFriendPanel(
                                 .spawn_blocking(move || add_verified_friend(&svc, &rec_val, Some(&lbl_val)))
                                 .await
                                 .unwrap_or_else(|e| Err(format!("Handle verification failed: {e}")));
-                            submitting.set(false);
+                            form.write().submitting = false;
                             match res {
                                 Ok(added) => {
                                     toast.set(Some(ToastNotice {
@@ -371,7 +376,7 @@ pub fn AddFriendPanel(
                                     nav_child.set(None);
                                 }
                                 Err(e) => {
-                                    err_text.set(Some(e.clone()));
+                                    form.write().err_text = Some(e.clone());
                                     toast.set(Some(ToastNotice {
                                         title: "Couldn't add friend".into(),
                                         body: Some(e),
@@ -392,7 +397,7 @@ pub fn AddFriendPanel(
                                 nav_child.set(None);
                             }
                             Err(e) => {
-                                err_text.set(Some(e.clone()));
+                                form.write().err_text = Some(e.clone());
                                 toast.set(Some(ToastNotice {
                                     title: "Couldn't add friend".into(),
                                     body: Some(e),
@@ -408,7 +413,8 @@ pub fn AddFriendPanel(
     }
 
     let svc_form = Arc::clone(&services);
-    let current_err = err_text.read().clone();
+    let current_err = form.read().err_text.clone();
+    let current_label = form.read().label.clone();
     let state_attr: &'static str = if is_submitting {
         "submitting"
     } else if current_err.is_some() {
@@ -418,15 +424,15 @@ pub fn AddFriendPanel(
     };
     let on_form_submit = move |e: FormEvent| {
         e.prevent_default();
-        if !can_submit || *submitting.peek() {
+        if !can_submit || form.peek().submitting {
             return;
         }
-        err_text.set(None);
-        let rec_val = recipient.read().clone();
-        let lbl_val = label.read().clone();
+        form.write().err_text = None;
+        let rec_val = form.read().recipient.clone();
+        let lbl_val = form.read().label.clone();
         let needs_network = rec_val.trim().starts_with('$') || rec_val.trim().starts_with('@');
         if needs_network {
-            submitting.set(true);
+            form.write().submitting = true;
             let svc = Arc::clone(&svc_form);
             let rt = svc.engine.runtime_handle().clone();
             spawn(async move {
@@ -434,7 +440,7 @@ pub fn AddFriendPanel(
                     .spawn_blocking(move || add_verified_friend(&svc, &rec_val, Some(lbl_val.as_str())))
                     .await
                     .unwrap_or_else(|e| Err(format!("Handle verification failed: {e}")));
-                submitting.set(false);
+                form.write().submitting = false;
                 match res {
                     Ok(added) => {
                         toast.set(Some(ToastNotice {
@@ -446,7 +452,7 @@ pub fn AddFriendPanel(
                         nav_child.set(None);
                     }
                     Err(err) => {
-                        err_text.set(Some(err.clone()));
+                        form.write().err_text = Some(err.clone());
                         toast.set(Some(ToastNotice {
                             title: "Couldn't add friend".into(),
                             body: Some(err),
@@ -467,7 +473,7 @@ pub fn AddFriendPanel(
                     nav_child.set(None);
                 }
                 Err(err) => {
-                    err_text.set(Some(err.clone()));
+                    form.write().err_text = Some(err.clone());
                     toast.set(Some(ToastNotice {
                         title: "Couldn't add friend".into(),
                         body: Some(err),
@@ -515,8 +521,9 @@ pub fn AddFriendPanel(
                             placeholder: "$alice, peerpay:…, or 02… / 03…",
                             value: "{raw_recipient}",
                             oninput: move |e| {
-                                err_text.set(None);
-                                recipient.set(e.value());
+                                let mut f = form.write();
+                                f.err_text = None;
+                                f.recipient = e.value();
                             },
                         }
                         if !trimmed.is_empty() && parsed.is_none() {
@@ -533,8 +540,8 @@ pub fn AddFriendPanel(
                                 id: "friend-label",
                                 "data-aeon-part": "control",
                                 placeholder: "How you'll recognize this peer",
-                                value: "{label}",
-                                oninput: move |e| label.set(e.value()),
+                                value: "{current_label}",
+                                oninput: move |e| form.write().label = e.value(),
                             }
                         }
                     }

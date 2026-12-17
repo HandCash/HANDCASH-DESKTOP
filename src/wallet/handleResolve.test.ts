@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  HandleClaimError,
   HandleNotFoundError,
   shouldResolveHandleInput,
   createHandleResolveDebouncer,
@@ -226,6 +227,89 @@ describe('claimHandle', () => {
     const sent = JSON.parse(String((claim?.[1] as RequestInit).body))
     expect(sent).toEqual({ handle: 'alice', identityKey: KEY_A, challenge: 'c'.repeat(64) })
     expect(sent).not.toHaveProperty('claimTicket')
+    expect(sent).not.toHaveProperty('legacyProof')
     expect(new Headers((claim?.[1] as RequestInit).headers).get('X-HandCash-Request-Signature')).toBeTruthy()
+  })
+
+  it('reuses a supplied challenge and includes legacyProof inside the signed /v1/claim body', async () => {
+    const fetchMock = answerClaim(await row('alice', KEY_A))
+    const challenge = 'A'.repeat(64)
+    const legacyProof = 'B'.repeat(128)
+    const claimed = await claimHandle({
+      handle: 'alice',
+      identityKey: KEY_A,
+      rootKeyHex: KEY_A_ROOT,
+      challenge,
+      legacyProof,
+    })
+    expect(claimed.certificate.subject).toBe(KEY_A)
+    const urls = fetchMock.mock.calls.map((c) => String(c[0]))
+    expect(urls.filter((u) => u.endsWith('/v1/claim/challenge'))).toHaveLength(0)
+    expect(urls.filter((u) => u.endsWith('/v1/claim'))).toHaveLength(1)
+    const claim = fetchMock.mock.calls[0]
+    const sent = JSON.parse(String((claim?.[1] as RequestInit).body))
+    expect(sent).toEqual({
+      handle: 'alice',
+      identityKey: KEY_A,
+      challenge: 'a'.repeat(64),
+      legacyProof: 'b'.repeat(128),
+    })
+    expect(new Headers((claim?.[1] as RequestInit).headers).get('X-HandCash-Request-Signature')).toBeTruthy()
+  })
+
+  it('fails closed before fetching when legacyProof lacks challenge or proof/challenge hex is malformed', async () => {
+    const fetchMock = answerClaim(await row('alice', KEY_A))
+    await expect(
+      claimHandle({
+        handle: 'alice',
+        identityKey: KEY_A,
+        rootKeyHex: KEY_A_ROOT,
+        legacyProof: 'b'.repeat(128),
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'challenge-required' })
+
+    await expect(
+      claimHandle({
+        handle: 'alice',
+        identityKey: KEY_A,
+        rootKeyHex: KEY_A_ROOT,
+        challenge: 'a'.repeat(64),
+        legacyProof: 'not-hex',
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'legacy-proof-malformed' })
+
+    await expect(
+      claimHandle({
+        handle: 'alice',
+        identityKey: KEY_A,
+        rootKeyHex: KEY_A_ROOT,
+        challenge: 'short',
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'challenge-invalid' })
+
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('preserves BRC-CLOUD status, code, and reason on claim errors', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            error: { code: 'handle-reserved', reason: 'legacy-mongo', message: 'Reserved for legacy owner' },
+          }),
+          { status: 409, headers: { 'Content-Type': 'application/json' } },
+        ),
+      ),
+    )
+    const err = await claimHandle({
+      handle: 'alice',
+      identityKey: KEY_A,
+      rootKeyHex: KEY_A_ROOT,
+      challenge: 'a'.repeat(64),
+      legacyProof: 'b'.repeat(128),
+    }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(HandleClaimError)
+    expect(err).toMatchObject({ status: 409, code: 'handle-reserved', reason: 'legacy-mongo' })
   })
 })

@@ -38,9 +38,9 @@ pub const HANDCASH_TRUST_ROOT_KEY_ID: &str = "1";
 
 pub const HANDCASH_BACKUP_SERVICE_ID: &str = "handcash-brc39-backup";
 
-/// Known HandCash backup origins (workers.dev today + canonical domain).
+/// Known HandCash backup origins (canonical default + production domain).
 pub const KNOWN_HANDCASH_BACKUP_ORIGINS: &[&str] = &[
-    "https://brc-cloud.bcryderman.workers.dev",
+    crate::health::PUBLIC_BRC_CLOUD_ORIGIN,
     "https://brc-cloud.handcash.io",
 ];
 

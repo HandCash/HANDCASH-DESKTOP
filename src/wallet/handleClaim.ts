@@ -17,7 +17,13 @@ import { storageRegistry } from '../storage/registry'
 import { durableGetItem, durableRemoveItem, durableSetItem } from './durableStorage'
 import { accountLocalKey, accountLocalKeyFor, type BoundAccountKeyScope } from './accountLocalKeys'
 
-import { claimHandle, HandleNotFoundError, resolveHandle } from './handleResolve'
+import {
+  claimHandle,
+  HandleClaimError,
+  HandleNotFoundError,
+  normalizeClaimProofArgs,
+  resolveHandle,
+} from './handleResolve'
 import { BRC169_HANDLE_CERT_TYPE, HANDLE_CERTIFIERS } from './handleCertificate'
 import { HOME_HANDLE_DOMAIN } from './handleDomain'
 import { formatHandCashHandle, normalizeHandleName } from './handleFormat'
@@ -78,10 +84,22 @@ export function isAuthorizedHandleClaimCaller(
   return isHandleClaimOrigin(origin)
 }
 
+const COMPRESSED_IDENTITY_KEY_RE = /^(02|03)[0-9a-f]{64}$/i
+
+export type ClaimCloudHandleArgs = {
+  handle: string
+  /** Optional 128-char hex compact ECDSA signature from legacy `m/2/0` key over the claim preimage. */
+  legacyProof?: string
+  /** Single-use 64-char hex challenge from `POST /v1/claim/challenge`; required when `legacyProof` is set. */
+  challenge?: string
+  /** Optional compressed pubkey; refuses the claim if the active wallet identity does not match. */
+  expectedIdentityKey?: string
+}
+
 function normalizeCloudHandle(raw: string): string {
   const h = normalizeHandleName(raw)
   if (!/^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9])?$/.test(h)) {
-    throw new Error('Invalid handle')
+    throw new HandleClaimError('Invalid handle', 400, 'malformed-handle')
   }
   return h
 }
@@ -323,39 +341,69 @@ export async function getClaimedCloudHandleVerified(): Promise<ClaimedHandleStat
 }
 
 let claimInFlight: Promise<ClaimedHandleState> | null = null
+let claimInFlightKey: string | null = null
 let claimBindingGeneration = 0
 
 /** Do not share a pending claim promise across active vault accounts. */
 export function rebindHandleClaimForAccount(): void {
   claimBindingGeneration += 1
   claimInFlight = null
+  claimInFlightKey = null
   heldSerials.clear()
   notifyClaimListeners()
 }
 
-export async function claimCloudHandlePayload(args: { handle: string }): Promise<ClaimedHandleState> {
-  if (claimInFlight) return claimInFlight
+export async function claimCloudHandlePayload(args: ClaimCloudHandleArgs): Promise<ClaimedHandleState> {
+  const active = getActiveWallet()
+  if (!active) throw new HandleClaimError('Wallet locked', 503, 'WALLET_LOCKED')
+
+  const handle = normalizeCloudHandle(args.handle)
+  const activeIdentityKey = active.identityKey.toLowerCase()
+  if (args.expectedIdentityKey !== undefined) {
+    if (
+      typeof args.expectedIdentityKey !== 'string' ||
+      !COMPRESSED_IDENTITY_KEY_RE.test(args.expectedIdentityKey.trim())
+    ) {
+      throw new HandleClaimError('Invalid expectedIdentityKey', 400, 'malformed-identity-key')
+    }
+    if (args.expectedIdentityKey.trim().toLowerCase() !== activeIdentityKey) {
+      throw new HandleClaimError(
+        'Active wallet identity key does not match expectedIdentityKey',
+        409,
+        'IDENTITY_MISMATCH',
+      )
+    }
+  }
+  const { legacyProof, challenge } = normalizeClaimProofArgs({
+    legacyProof: args.legacyProof,
+    challenge: args.challenge,
+  })
+
+  const flightKey = JSON.stringify([activeIdentityKey, handle, challenge ?? '', legacyProof ?? ''])
+  if (claimInFlight && claimInFlightKey === flightKey) return claimInFlight
   const bindingGeneration = claimBindingGeneration
   const pending = (async () => {
-    const active = getActiveWallet()
-    if (!active) throw new Error('Wallet locked')
-
-    const handle = normalizeCloudHandle(args.handle)
     const result = await claimHandle({
       handle,
       identityKey: active.identityKey,
       rootKeyHex: active.rootKeyHex,
+      ...(legacyProof ? { legacyProof } : {}),
+      ...(challenge ? { challenge } : {}),
     })
 
     const state: ClaimedHandleState = {
       handle,
       display: result.display,
-      identityKey: active.identityKey.toLowerCase(),
+      identityKey: activeIdentityKey,
       claimedAt: Date.now(),
       certificate: result.certificate,
     }
     if (bindingGeneration !== claimBindingGeneration) {
-      throw new Error('Active wallet account changed during handle claim')
+      throw new HandleClaimError(
+        'Active wallet account changed during handle claim',
+        409,
+        'IDENTITY_MISMATCH',
+      )
     }
     persistClaim(state)
     const walletCertificate = asWalletHandleCertificate(result.walletCertificate, state.identityKey)
@@ -363,9 +411,13 @@ export async function claimCloudHandlePayload(args: { handle: string }): Promise
     return state
   })()
   claimInFlight = pending
+  claimInFlightKey = flightKey
   try {
     return await pending
   } finally {
-    if (claimInFlight === pending) claimInFlight = null
+    if (claimInFlight === pending) {
+      claimInFlight = null
+      claimInFlightKey = null
+    }
   }
 }

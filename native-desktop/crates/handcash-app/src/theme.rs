@@ -1638,7 +1638,17 @@ textarea,
   overflow-y: auto;
   z-index: 100;
 }}
-.wallet-account-dropdown.settings-fiat-dropdown,
+.wallet-account-dropdown.settings-fiat-dropdown {{
+  top: 100%;
+  bottom: auto;
+  margin-top: 6px;
+  margin-bottom: 0;
+  right: 0;
+  left: auto;
+  max-height: 260px;
+  overflow-y: auto;
+  z-index: 120;
+}}
 .wallet-account-dropdown.identity-more-dropdown,
 .wallet-account-dropdown.identity-row-dropdown {{
   top: auto;

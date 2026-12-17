@@ -5145,7 +5145,10 @@ fn verify_bnt_ecdsa_sig(
     if sig_with_hash_type.len() < 9 {
         return Err("signature too short".into());
     }
-    let hash_type = *sig_with_hash_type.last().unwrap() as u32;
+    let Some(&last_byte) = sig_with_hash_type.last() else {
+        return Err("signature too short".into());
+    };
+    let hash_type = last_byte as u32;
     if (hash_type & 0x40) == 0 {
         return Err("signature missing SIGHASH_FORKID".into());
     }
@@ -5236,7 +5239,7 @@ fn verify_bnt_input_sig(
             if chunks.len() < 3 {
                 return Err(format!("input {vin}: countersigned IPT unlock too short"));
             }
-            let UnlockChunk::Data(holder_sig) = chunks.last().unwrap() else {
+            let Some(UnlockChunk::Data(holder_sig)) = chunks.last() else {
                 return Err(format!("input {vin}: missing holder signature"));
             };
             verify_bnt_ecdsa_sig(tx, vin, prev_script, prev_satoshis, holder, holder_sig, false)?;
@@ -8438,7 +8441,7 @@ pub fn parse_ef_with_prevouts(
     if ef.len() < 16 || ef.len() > MAX_IPT_WIRE_BYTES || &ef[4..10] != &[0, 0, 0, 0, 0, 0xef] {
         return Err(BntRefusal::new("bad-asset-args", "Not a valid BRC-30 EF transaction."));
     }
-    let version = u32::from_le_bytes(ef[0..4].try_into().unwrap());
+    let version = u32::from_le_bytes(std::array::from_fn(|j| ef[j]));
     let mut pos = 10usize;
     let in_count = read_varint_slice(ef, &mut pos)
         .ok_or_else(|| BntRefusal::new("bad-asset-args", "Invalid EF input count."))? as usize;
@@ -8455,9 +8458,8 @@ pub fn parse_ef_with_prevouts(
         prev_be.reverse();
         let prev_vout = u32::from_le_bytes(
             ef.get(pos..pos + 4)
-                .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF input vout."))?
-                .try_into()
-                .unwrap(),
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF input vout."))?,
         );
         pos += 4;
         let script_len = read_varint_slice(ef, &mut pos)
@@ -8468,16 +8470,14 @@ pub fn parse_ef_with_prevouts(
         pos += script_len;
         let sequence = u32::from_le_bytes(
             ef.get(pos..pos + 4)
-                .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF sequence."))?
-                .try_into()
-                .unwrap(),
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF sequence."))?,
         );
         pos += 4;
         let prev_sats = u64::from_le_bytes(
             ef.get(pos..pos + 8)
-                .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF prevout sats."))?
-                .try_into()
-                .unwrap(),
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF prevout sats."))?,
         );
         pos += 8;
         let prev_script_len = read_varint_slice(ef, &mut pos)
@@ -8503,9 +8503,8 @@ pub fn parse_ef_with_prevouts(
     for _ in 0..out_count {
         let sats = u64::from_le_bytes(
             ef.get(pos..pos + 8)
-                .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF output sats."))?
-                .try_into()
-                .unwrap(),
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF output sats."))?,
         );
         pos += 8;
         let slen = read_varint_slice(ef, &mut pos)
@@ -8521,9 +8520,8 @@ pub fn parse_ef_with_prevouts(
     }
     let lock_time = u32::from_le_bytes(
         ef.get(pos..pos + 4)
-            .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF locktime."))?
-            .try_into()
-            .unwrap(),
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF locktime."))?,
     );
     pos += 4;
     if pos != ef.len() {
@@ -9539,7 +9537,7 @@ fn handle_inbound_ipt_request(
             let Some(hsig) = read_script_push(&inp.unlocking_script, &mut pos) else {
                 return make_refusal("invalid");
             };
-            if pos != inp.unlocking_script.len() || hsig.len() < 9 || *hsig.last().unwrap() != IPT_HOLDER_SIGHASH as u8 {
+            if pos != inp.unlocking_script.len() || hsig.len() < 9 || hsig.last().copied() != Some(IPT_HOLDER_SIGHASH as u8) {
                 return make_refusal("invalid");
             }
             let Ok(digest) = handcash_bitcoin::signer::bip143_sighash(&tx, vin, pscript, 1, IPT_HOLDER_SIGHASH) else {

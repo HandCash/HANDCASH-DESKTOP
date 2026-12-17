@@ -22,6 +22,15 @@ encrypted export the user asked for.
      The source is saved; decrypted shares are never returned.
    - `openKeyRecoveryPayload`: brings Import forward for a pasted export.
      Optional history hints only speed up the scan.
+   - `claimCloudHandle({ handle, challenge?, legacyProof?, expectedIdentityKey? })`
+     (`src/wallet/handleClaim.ts`): binds the user's legacy `$handle` on
+     BRC-CLOUD (`POST /v1/claim`). When `legacyProof` (128-char hex compact
+     ECDSA signature from the legacy `m/2/0` key over the single-use challenge)
+     is supplied alongside `challenge`, Desktop reuses that exact challenge
+     and signs the request with the receiving wallet identity key; BRC-CLOUD
+     verifies `legacyProof` against the existing HandCash paymail PKI lookup
+     (no new HandCash Cloud endpoints). Pairwise identity mode and mismatched
+     `expectedIdentityKey` are refused.
 5. **Scan, preview, confirm.** Nothing moves until the user confirms a sweep
    on the preview.
 

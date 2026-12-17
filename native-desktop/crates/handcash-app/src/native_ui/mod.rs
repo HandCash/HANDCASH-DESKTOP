@@ -3200,6 +3200,14 @@ mod tests {
 
     fn tree_contains_text(host: &AeonTreeHost<HandCashTreeApp>, needle: &str) -> bool {
         host.session.tree.nodes.iter().flatten().any(|n| {
+            if let Some(pid) = n.parent {
+                if matches!(
+                    host.session.tree.get(pid).map(|p| &p.kind),
+                    Some(aeon_native::NodeKind::Element { tag }) if tag == "style"
+                ) {
+                    return false;
+                }
+            }
             matches!(&n.kind, aeon_native::NodeKind::Text { content } if content.contains(needle))
         })
     }
@@ -3413,8 +3421,11 @@ mod tests {
         click_node(&mut host, flip);
         let swap_in = find_input_by_label(&host, "Swap amount");
         type_into(&mut host, swap_in, "0.25");
-        // Seed a ranked quote (offline test) then click Review swap.
+        // Seed a fresh ranked quote matching the current request (HC-S39-01) then click Review swap.
         assert!(tree_contains_text(&host, "Get price"));
+        let now = crate::state::now_ms();
+        host.app.swap.quoted_request = Some((crate::machines::MarketCoin::Ltc, crate::machines::MarketCoin::Bsv, 25_000_000));
+        host.app.swap.quoted_at_ms = Some(now);
         host.app.swap.ranked_routes = vec![crate::swap_service::RankedSwapRoute::Exolix {
             quote: crate::swap_service::ExolixQuote {
                 from: crate::machines::MarketCoin::Ltc,
@@ -3423,7 +3434,7 @@ mod tests {
                 receive: 50_000_000,
                 min: 1_000_000,
                 max: 1_000_000_000,
-                fetched_at_ms: crate::state::now_ms(),
+                fetched_at_ms: now,
                 provider: "exolix".into(),
                 rate_id: None,
             },
@@ -3436,6 +3447,8 @@ mod tests {
         click_node(&mut host, rev_swap);
         assert!(host.app.swap.reviewing);
         assert!(tree_contains_text(&host, "Confirm swap"));
+        svc.set_lab_enabled(LabFeature::P2pAtomicSwaps, true);
+        host.rebuild_view();
         let offers_btn = find_button_by_text(&host, "Offers book");
         click_node(&mut host, offers_btn);
         assert!(tree_contains_text(&host, "Swap offers book"));
@@ -3555,7 +3568,11 @@ mod tests {
     fn rust_ui_layout_overflow_carousel_activity_and_square_app_tiles_parity() {
         let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::brc100_native::cancel_all_pending_permissions();
-        let (dir, svc, mut host) = setup_unlocked_host("parity5");
+        let dir = temp_dir("parity5");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let _ = svc.create_vault("alice", "supersecret123", "main").unwrap();
+        // Wide desktop window so .wallet-hero exceeds its 760px @container wrap breakpoint.
+        let mut host = AeonTreeHost::new(HandCashTreeApp::with_services(svc.clone()), 1280.0, 760.0);
 
         // 1. Text boxes never overflow their container (Send screen with long text)
         let send_btn = find_button_by_text(&host, "SEND");
@@ -4074,7 +4091,7 @@ mod tests {
         // 6. Turning Labs flags on exposes their UI entry points cleanly.
         svc.set_lab_enabled(LabFeature::InAppBrowser, true);
         svc.set_lab_enabled(LabFeature::DeveloperTools, true);
-        host.wake();
+        host.rebuild_view();
         assert!(tree_contains_text(&host, "Browser: System"));
         assert!(tree_contains_text(&host, "Statecharts"));
 

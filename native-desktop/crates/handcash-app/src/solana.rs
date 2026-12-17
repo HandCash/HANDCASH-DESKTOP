@@ -503,10 +503,10 @@ fn limbs_to_le_bytes(a: [u64; 4]) -> [u8; 32] {
 
 fn le_bytes_to_limbs(b: &[u8; 32]) -> [u64; 4] {
     [
-        u64::from_le_bytes(b[0..8].try_into().unwrap()),
-        u64::from_le_bytes(b[8..16].try_into().unwrap()),
-        u64::from_le_bytes(b[16..24].try_into().unwrap()),
-        u64::from_le_bytes(b[24..32].try_into().unwrap()),
+        u64::from_le_bytes(std::array::from_fn(|j| b[j])),
+        u64::from_le_bytes(std::array::from_fn(|j| b[8 + j])),
+        u64::from_le_bytes(std::array::from_fn(|j| b[16 + j])),
+        u64::from_le_bytes(std::array::from_fn(|j| b[24 + j])),
     ]
 }
 
@@ -587,8 +587,8 @@ pub fn ed25519_sign(message: &[u8], seed: &[u8; 32]) -> [u8; 64] {
 
 /// Verify an RFC 8032 Ed25519 signature.
 pub fn ed25519_verify(signature: &[u8; 64], message: &[u8], public_key: &[u8; 32]) -> bool {
-    let cap_r_bytes: [u8; 32] = signature[..32].try_into().unwrap();
-    let s_bytes: [u8; 32] = signature[32..].try_into().unwrap();
+    let cap_r_bytes: [u8; 32] = std::array::from_fn(|j| signature[j]);
+    let s_bytes: [u8; 32] = std::array::from_fn(|j| signature[32 + j]);
     let Some(cap_r) = decode_point(&cap_r_bytes) else {
         return false;
     };
@@ -1670,14 +1670,14 @@ pub fn decode_solana_transaction(tx_bytes: &[u8]) -> Result<DecodedSolanaTransac
                 if data.len() < 4 {
                     return Err("Malformed System Program instruction: truncated discriminant.".into());
                 }
-                let disc = u32::from_le_bytes(data[0..4].try_into().unwrap());
+                let disc = u32::from_le_bytes(std::array::from_fn(|j| data[j]));
                 match disc {
                     0 => {
                         if data.len() != 52 || resolved.len() < 2 {
                             return Err("Malformed System::CreateAccount instruction.".into());
                         }
-                        let lamports = u64::from_le_bytes(data[4..12].try_into().unwrap());
-                        let space = u64::from_le_bytes(data[12..20].try_into().unwrap());
+                        let lamports = u64::from_le_bytes(std::array::from_fn(|j| data[4 + j]));
+                        let space = u64::from_le_bytes(std::array::from_fn(|j| data[12 + j]));
                         let owner = encode_base58(&data[20..52]);
                         let from = resolved[0].clone();
                         let new_account = resolved[1].clone();
@@ -1705,7 +1705,7 @@ pub fn decode_solana_transaction(tx_bytes: &[u8]) -> Result<DecodedSolanaTransac
                         if data.len() != 12 || resolved.len() < 2 {
                             return Err("Malformed System::Transfer instruction.".into());
                         }
-                        let lamports = u64::from_le_bytes(data[4..12].try_into().unwrap());
+                        let lamports = u64::from_le_bytes(std::array::from_fn(|j| data[4 + j]));
                         let from = resolved[0].clone();
                         let to = resolved[1].clone();
                         *sol_deltas.entry(from.clone()).or_insert(0) -= lamports as i128;
@@ -1717,8 +1717,8 @@ pub fn decode_solana_transaction(tx_bytes: &[u8]) -> Result<DecodedSolanaTransac
                         if data.len() < 52 || resolved.len() < 3 {
                             return Err("Malformed System::TransferWithSeed instruction.".into());
                         }
-                        let lamports = u64::from_le_bytes(data[4..12].try_into().unwrap());
-                        let seed_len = u64::from_le_bytes(data[12..20].try_into().unwrap()) as usize;
+                        let lamports = u64::from_le_bytes(std::array::from_fn(|j| data[4 + j]));
+                        let seed_len = u64::from_le_bytes(std::array::from_fn(|j| data[12 + j])) as usize;
                         if data.len() != 52usize.saturating_add(seed_len) {
                             return Err("Malformed System::TransferWithSeed seed length.".into());
                         }
@@ -1748,7 +1748,7 @@ pub fn decode_solana_transaction(tx_bytes: &[u8]) -> Result<DecodedSolanaTransac
                         if data.len() != 9 || resolved.len() < 3 {
                             return Err("Malformed SPL Token::Transfer instruction.".into());
                         }
-                        let amount = u64::from_le_bytes(data[1..9].try_into().unwrap());
+                        let amount = u64::from_le_bytes(std::array::from_fn(|j| data[1 + j]));
                         let source = resolved[0].clone();
                         let destination = resolved[1].clone();
                         let authority = resolved[2].clone();
@@ -1777,7 +1777,7 @@ pub fn decode_solana_transaction(tx_bytes: &[u8]) -> Result<DecodedSolanaTransac
                         if data.len() != 9 || resolved.len() < 3 {
                             return Err("Malformed SPL Token::Approve instruction.".into());
                         }
-                        let amount = u64::from_le_bytes(data[1..9].try_into().unwrap());
+                        let amount = u64::from_le_bytes(std::array::from_fn(|j| data[1 + j]));
                         let source = resolved[0].clone();
                         let delegate = resolved[1].clone();
                         let owner = resolved[2].clone();
@@ -1823,7 +1823,7 @@ pub fn decode_solana_transaction(tx_bytes: &[u8]) -> Result<DecodedSolanaTransac
                         if data.len() != 9 || resolved.len() < 3 {
                             return Err("Malformed SPL Token::Burn instruction.".into());
                         }
-                        let amount = u64::from_le_bytes(data[1..9].try_into().unwrap());
+                        let amount = u64::from_le_bytes(std::array::from_fn(|j| data[1 + j]));
                         instructions.push(DecodedSolanaInstruction::SplBurn {
                             program_id: program_id.to_string(),
                             account: resolved[0].clone(),
@@ -1853,7 +1853,7 @@ pub fn decode_solana_transaction(tx_bytes: &[u8]) -> Result<DecodedSolanaTransac
                         if data.len() != 10 || resolved.len() < 4 {
                             return Err("Malformed SPL Token::TransferChecked instruction.".into());
                         }
-                        let amount = u64::from_le_bytes(data[1..9].try_into().unwrap());
+                        let amount = u64::from_le_bytes(std::array::from_fn(|j| data[1 + j]));
                         let decimals = data[9];
                         let source = resolved[0].clone();
                         let mint = resolved[1].clone();
@@ -1888,7 +1888,7 @@ pub fn decode_solana_transaction(tx_bytes: &[u8]) -> Result<DecodedSolanaTransac
                         if data.len() != 10 || resolved.len() < 4 {
                             return Err("Malformed SPL Token::ApproveChecked instruction.".into());
                         }
-                        let amount = u64::from_le_bytes(data[1..9].try_into().unwrap());
+                        let amount = u64::from_le_bytes(std::array::from_fn(|j| data[1 + j]));
                         let decimals = data[9];
                         let source = resolved[0].clone();
                         let mint = resolved[1].clone();
@@ -1915,7 +1915,7 @@ pub fn decode_solana_transaction(tx_bytes: &[u8]) -> Result<DecodedSolanaTransac
                         if data.len() != 10 || resolved.len() < 3 {
                             return Err("Malformed SPL Token::BurnChecked instruction.".into());
                         }
-                        let amount = u64::from_le_bytes(data[1..9].try_into().unwrap());
+                        let amount = u64::from_le_bytes(std::array::from_fn(|j| data[1 + j]));
                         let decimals = data[9];
                         instructions.push(DecodedSolanaInstruction::SplBurn {
                             program_id: program_id.to_string(),
@@ -1958,7 +1958,7 @@ pub fn decode_solana_transaction(tx_bytes: &[u8]) -> Result<DecodedSolanaTransac
                         if data.len() != 5 {
                             return Err("Malformed ComputeBudget::SetComputeUnitLimit instruction.".into());
                         }
-                        let units = u32::from_le_bytes(data[1..5].try_into().unwrap()) as u64;
+                        let units = u32::from_le_bytes(std::array::from_fn(|j| data[1 + j])) as u64;
                         instructions.push(DecodedSolanaInstruction::ComputeBudget {
                             action: "setComputeUnitLimit".into(),
                             value: units,
@@ -1968,7 +1968,7 @@ pub fn decode_solana_transaction(tx_bytes: &[u8]) -> Result<DecodedSolanaTransac
                         if data.len() != 9 {
                             return Err("Malformed ComputeBudget::SetComputeUnitPrice instruction.".into());
                         }
-                        let micro_lamports = u64::from_le_bytes(data[1..9].try_into().unwrap());
+                        let micro_lamports = u64::from_le_bytes(std::array::from_fn(|j| data[1 + j]));
                         instructions.push(DecodedSolanaInstruction::ComputeBudget {
                             action: "setComputeUnitPrice".into(),
                             value: micro_lamports,

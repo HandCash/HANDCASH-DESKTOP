@@ -1449,19 +1449,28 @@ pub fn ActivityFeed(
     mut nav_section: Signal<NavSection>,
     mut nav_child: Signal<Option<NavChild>>,
 ) -> Element {
-    let local_filters_open = use_signal(|| false);
+    #[derive(Clone, Copy)]
+    struct LocalActivityUi {
+        filters_open: bool,
+        visible_limit: usize,
+    }
+    let mut local_ui = use_signal(|| LocalActivityUi {
+        filters_open: false,
+        visible_limit: 30,
+    });
     let local_filters = use_signal(PaymentFilters::default);
-    let mut visible_limit = use_signal(|| 30usize);
     let load_more_chart = use_aeon_machine::<handcash_machines::async_action::AsyncActionMachine>();
     let is_loading_more = matches!(load_more_chart.state(), handcash_machines::async_action::AsyncActionState::Busy);
     let services_ctx = try_use_context::<std::sync::Arc<AppServices>>();
-    let mut filters_open = filters_open_ext.unwrap_or(local_filters_open);
     let mut filters = filters_ext.unwrap_or(local_filters);
+    let is_filters_open = filters_open_ext
+        .map(|s| *s.read())
+        .unwrap_or_else(|| local_ui.read().filters_open);
 
     let now = now_ms();
     let cur_filters = filters.read().clone();
     let active_filter_count = cur_filters.active_count();
-    let cur_visible_limit = *visible_limit.read();
+    let cur_visible_limit = local_ui.read().visible_limit;
     let limit = if show_view_all { 15 } else { cur_visible_limit };
     let has_more_older = !show_view_all && snap.activity_next_cursor.is_some();
 
@@ -1482,7 +1491,7 @@ pub fn ActivityFeed(
     let filtered_rows: Vec<&ActivityRow> = all_filtered.into_iter().take(limit).collect();
 
     let body = rsx! {
-        if show_filters && *filters_open.read() {
+        if show_filters && is_filters_open {
             PaymentFiltersPanel { filters, origins }
         }
         if filtered_rows.is_empty() {
@@ -1608,7 +1617,7 @@ pub fn ActivityFeed(
                             r#type: "button",
                             class: "history-view-all",
                             onclick: move |_| {
-                                visible_limit.set(cur_visible_limit.saturating_add(30));
+                                local_ui.write().visible_limit = cur_visible_limit.saturating_add(30);
                             },
                             "Show more activity ({hidden_loaded_count} more)"
                         }
@@ -1622,7 +1631,7 @@ pub fn ActivityFeed(
                                 disabled: is_loading_more,
                                 onclick: move |_| {
                                     if matches!(load_more_chart.state(), handcash_machines::async_action::AsyncActionState::Busy) { return; }
-                                    visible_limit.set(cur_visible_limit.saturating_add(30));
+                                    local_ui.write().visible_limit = cur_visible_limit.saturating_add(30);
                                     load_more_chart.send(handcash_machines::async_action::AsyncActionEvent::Start { action: "load-more".into() });
                                     let svc = svc_more.clone();
                                     spawn(async move {
@@ -1653,7 +1662,7 @@ pub fn ActivityFeed(
                         class: "connected-panel-head-actions",
                         button {
                             r#type: "button",
-                            class: if *filters_open.read() || active_filter_count > 0 {
+                            class: if is_filters_open || active_filter_count > 0 {
                                 "wallet-nav-chrome-btn activity-filter-btn is-active"
                             } else {
                                 "wallet-nav-chrome-btn activity-filter-btn"
@@ -1663,16 +1672,21 @@ pub fn ActivityFeed(
                             } else {
                                 "Filter activity".into()
                             },
-                            aria_expanded: *filters_open.read(),
+                            aria_expanded: is_filters_open,
                             title: if active_filter_count > 0 {
                                 format!("Filters ({active_filter_count})")
                             } else {
                                 "Filters".into()
                             },
-                            "data-active": if *filters_open.read() || active_filter_count > 0 { Some("true") } else { None },
+                            "data-active": if is_filters_open || active_filter_count > 0 { Some("true") } else { None },
                             onclick: move |_| {
-                                let next = !*filters_open.read();
-                                filters_open.set(next);
+                                if let Some(mut ext) = filters_open_ext {
+                                    let next = !*ext.read();
+                                    ext.set(next);
+                                } else {
+                                    let next = !local_ui.read().filters_open;
+                                    local_ui.write().filters_open = next;
+                                }
                             },
                             FilterIcon { size: 16 }
                             if active_filter_count > 0 {
@@ -1683,15 +1697,20 @@ pub fn ActivityFeed(
                 } else {
                     button {
                         r#type: "button",
-                        class: if *filters_open.read() || active_filter_count > 0 {
+                        class: if is_filters_open || active_filter_count > 0 {
                             "btn btn-ghost payment-filter-toggle is-active"
                         } else {
                             "btn btn-ghost payment-filter-toggle"
                         },
-                        aria_expanded: *filters_open.read(),
+                        aria_expanded: is_filters_open,
                         onclick: move |_| {
-                            let next = !*filters_open.read();
-                            filters_open.set(next);
+                            if let Some(mut ext) = filters_open_ext {
+                                let next = !*ext.read();
+                                ext.set(next);
+                            } else {
+                                let next = !local_ui.read().filters_open;
+                                local_ui.write().filters_open = next;
+                            }
                         },
                         FilterIcon { size: 15 }
                         if active_filter_count > 0 {

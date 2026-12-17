@@ -36,7 +36,7 @@ pub const LEGACY_HANDCASH_CERTIFIER_KEY: &str =
 pub const HANDCASH_BACKUP_SERVICE_ID: &str = "handcash-brc39-backup";
 
 /// Current default HTTPS endpoint for HandCash BRC-39 backup.
-pub const DEFAULT_BACKUP_URL: &str = "https://brc-cloud.bcryderman.workers.dev";
+pub use handcash_primitives::PUBLIC_BRC_CLOUD_ORIGIN as DEFAULT_BACKUP_URL;
 
 /// BRC-3 protocol & key ID matching `src/wallet/handcashTrustRoot.ts`.
 pub const HANDCASH_TRUST_ROOT_PROTOCOL: (u8, &str) = (2, "handcash trust root");

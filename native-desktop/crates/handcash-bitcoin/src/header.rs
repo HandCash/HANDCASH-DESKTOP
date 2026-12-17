@@ -593,7 +593,9 @@ impl HeaderChain {
             self.by_height.insert(hdr.height, hdr.clone());
             self.work_by_height.insert(hdr.height, running_work);
         }
-        self.tip_height = headers.last().unwrap().height;
+        if let Some(last) = headers.last() {
+            self.tip_height = last.height;
+        }
         Ok(reorged)
     }
 

@@ -59,7 +59,8 @@ The 83 Critical + High findings overlap heavily across shards and collapse into 
   4. Build `signAction` consent prompts from the persisted draft rather than the incoming request body; remove the auto-pay toggle from non-payment consent prompts; do not coalesce unrelated BRC-100 and Solana connect prompts.
 - **Verification:** Unit + integration tests attempting `createSignature` on `[2, 3241645161d8]` (refused), repeated `sendCoins`/`withdrawLtc`/`sendArcUsd` exhausting cap, item-bearing `createAction` forcing prompt, cross-scheme/cross-account grant isolation, and `signAction` tamper rejection.
 
-#### W0.2 — Encrypt Imported Issuer Keys & Harden Custody Secret Handling
+#### W0.2 — Encrypt Imported Issuer Keys & Harden Custody Secret Handling — ✅ VERIFIED (`df8eabd6`, re-verified 2026-12-17)
+- **Status:** Verified in live `state.rs` (`import_issuer_private_key` seals via `HCX1` and zeroizes buffers; unlock migration converts legacy plaintext Base64 to `HCX1`; identity backup strips `sealedKey`/`privateKey`/`rawKey`/`secret`/`wif`), zero `mailto:` Shamir URLs, and TTL clipboard clearing (`platform.rs`).
 - **Findings:** `HC-S40-01` (C), `HC-S31-01` (H), `HC-S38-03` (M6), `HC-S47-02` (M6)
 - **Files:** `crates/handcash-app/src/state.rs`, `crates/handcash-app/src/ui/panels.rs`, `native-desktop/src/seal.rs`
 - **Changes:**
@@ -95,7 +96,8 @@ The 83 Critical + High findings overlap heavily across shards and collapse into 
   4. Stop crediting indexer-asserted address-scan confirmations as `mined` without a verified BUMP (`HC-S13-04`); require raw-tx ingest to verify parents + broadcast before crediting (`HC-S12-03`).
 - **Verification:** Adversarial tests with forged low-difficulty headers, spoofed BUMPs, non-atomic/multi-tx BEEF, unanchored reorg headers, and HTLC fake-burial payloads (all rejected).
 
-#### W1.2 — Broadcast Verdicts, `noSend` Isolation, Reorg & Coin-Selection Integrity
+#### W1.2 — Broadcast Verdicts, `noSend` Isolation, Reorg & Coin-Selection Integrity — ✅ VERIFIED (`df8eabd6`, re-verified 2026-12-17)
+- **Status:** Verified in live `broadcast.rs` (`HC-S05-03` Arcade 2xx `MINED_IN_STALE_BLOCK`/reject classification), `store.rs` (`HC-S06-03` `reorg_orphaned` output demotion, `HC-S11-01` `noSend` outbox isolation, `HC-S11-06` atomic custom-input sealing), and `spend_pipeline.rs` (prod `.unwrap()` eliminated).
 - **Findings:** `HC-S05-03` (H), `HC-S06-03` (H), `HC-S11-01` (H), `HC-S11-02` (H), `HC-S11-03` (H), `HC-S12-01` (H), `HC-S13-02` (H), `HC-S30-02` (H), `HC-S33-01` (H), `HC-S06-04` (M6), `HC-S11-04` (M6), `HC-S11-05` (M6), `HC-S11-06` (M6)
 - **Files:** `crates/handcash-net/src/broadcast.rs`, `crates/handcash-engine/src/{send.rs,spend_pipeline.rs,background.rs}`, `crates/handcash-storage/src/store.rs`, `crates/handcash-machines/src/send.rs`, `crates/handcash-app/src/state.rs`
 - **Changes:**
@@ -123,7 +125,8 @@ The 83 Critical + High findings overlap heavily across shards and collapse into 
   4. Wire `WorkScheduler::run_spend` across all production spend entry points (`HC-S12-06`, `HC-S13-05`) and check the account/generation fence + cancellation token before every sign/broadcast step in background sweeps (`HC-S13-03`).
 - **Verification:** Multi-threaded contention tests on `DurableStore::update`, double-launch lock test, `upsert_utxo` state-preservation test, and sweep cancellation-on-lock/displacement test.
 
-#### W2.2 — Authenticated BRC-38/39 Restore & BRC-249 Release/Handover
+#### W2.2 — Authenticated BRC-38/39 Restore & BRC-249 Release/Handover — ✅ VERIFIED (`df8eabd6`, re-verified 2026-12-17)
+- **Status:** Verified in live `brc39.rs` (`HC-S02-02` `MAX_ITERATIONS`/`MAX_MEMORY_KIB`/`MAX_PARALLELISM` ceilings), `brc38_import.rs` (`HC-S07-01`/`HC-S07-02`/`HC-S31-06` identity binding & output ownership verification), and `native_services.rs` (`HC-S07-01`/`HC-S41-05` plaintext JSON rejection, `HC-S19-01` displaced-holder upload refusal, `HC-S41-01` host-bound `HandCash-request-v1`).
 - **Findings:** `HC-S07-01` (C), `HC-S07-02` (H), `HC-S19-01` (H), `HC-S41-01` (H), `HC-S02-02` (M6), `HC-S07-04` (M6), `HC-S19-02` (M6), `HC-S19-03` (M6), `HC-S19-04` (M6), `HC-S31-06` (M6), `HC-S32-03` (M6), `HC-S41-05` (M6)
 - **Files:** `crates/handcash-primitives/src/brc39.rs`, `crates/handcash-storage/src/brc38_import.rs`, `crates/handcash-app/src/{native_services.rs,state.rs}`, `crates/handcash-machines/src/account_move.rs`
 - **Changes:**

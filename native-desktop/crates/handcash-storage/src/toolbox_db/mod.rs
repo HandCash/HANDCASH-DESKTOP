@@ -180,10 +180,12 @@ impl ReaderPool {
     {
         let conn = {
             let mut guard = self.conns.lock().unwrap_or_else(|e| e.into_inner());
-            while guard.is_empty() {
+            loop {
+                if let Some(conn) = guard.pop() {
+                    break conn;
+                }
                 guard = self.available.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
-            guard.pop().unwrap()
         };
         let res = f(&conn);
         {

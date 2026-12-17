@@ -63,11 +63,14 @@ const resolveHandle = vi.fn(async (): Promise<Record<string, unknown>> => ({
   messagebox: null,
 }))
 
-vi.mock('./handleResolve', () => ({
-  HandleNotFoundError: class HandleNotFoundError extends Error {},
-  claimHandle: (...args: unknown[]) => claimHandle(...(args as [])),
-  resolveHandle: (...args: unknown[]) => resolveHandle(...(args as [])),
-}))
+vi.mock('./handleResolve', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./handleResolve')>()
+  return {
+    ...actual,
+    claimHandle: (...args: unknown[]) => claimHandle(...(args as [])),
+    resolveHandle: (...args: unknown[]) => resolveHandle(...(args as [])),
+  }
+})
 
 vi.mock('./migration', () => ({
   isMigrationOrigin: (origin: string | undefined) => {
@@ -172,6 +175,51 @@ describe('claimCloudHandlePayload', () => {
     await vi.waitFor(() => expect(relinquishCertificate).toHaveBeenCalledTimes(1))
     expect(relinquishCertificate.mock.calls[0]?.[0]).toMatchObject({ serialNumber: 'old-serial' })
     expect(acquireCertificate).not.toHaveBeenCalled()
+  })
+
+  it('forwards legacyProof and challenge when supplied, and validates expectedIdentityKey', async () => {
+    const { claimCloudHandlePayload } = await import('./handleClaim')
+    const challenge = 'c'.repeat(64)
+    const legacyProof = 'd'.repeat(128)
+    await claimCloudHandlePayload({
+      handle: 'alice',
+      challenge: challenge.toUpperCase(),
+      legacyProof: legacyProof.toUpperCase(),
+      expectedIdentityKey: OWN_KEY.toUpperCase(),
+    })
+    expect(claimHandle).toHaveBeenCalledWith({
+      handle: 'alice',
+      identityKey: OWN_KEY,
+      rootKeyHex: '0'.repeat(62) + '0b',
+      challenge,
+      legacyProof,
+    })
+  })
+
+  it('refuses mismatched or malformed expectedIdentityKey and malformed legacyProof before calling claimHandle', async () => {
+    const { claimCloudHandlePayload } = await import('./handleClaim')
+    await expect(
+      claimCloudHandlePayload({
+        handle: 'alice',
+        expectedIdentityKey: testIdentityKey(99),
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'IDENTITY_MISMATCH' })
+
+    await expect(
+      claimCloudHandlePayload({
+        handle: 'alice',
+        expectedIdentityKey: 'not-a-pubkey',
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'malformed-identity-key' })
+
+    await expect(
+      claimCloudHandlePayload({
+        handle: 'alice',
+        legacyProof: 'd'.repeat(128),
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'challenge-required' })
+
+    expect(claimHandle).not.toHaveBeenCalled()
   })
 
 })

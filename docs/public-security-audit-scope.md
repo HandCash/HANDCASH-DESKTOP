@@ -1,12 +1,12 @@
 # HandCash Desktop — Public Security Audit Scope & Readiness
 
-**Date:** 2026-12-11
+**Date:** 2026-12-17
 **Target:** HandCash Desktop (self-custodial BRC-100 wallet & pure-Rust Aeon desktop shell)
-**Pinned Baseline Commit:** `109c5d1b599dac2186b229771707ac912ee03440` (branch `rust`, version `1.3.724`)
-**`package-lock.json` SHA-256:** `c2660e985e62691d6c3baa34fc03ccbf86d02ec64169b9d941d21bacfce408c8`
+**Branch / Version:** `rust` (`1.3.724`; prior external audit baseline `109c5d1b599dac2186b229771707ac912ee03440`, Phases 0–5 remediated from `df8eabd6` onward)
+**`package-lock.json` SHA-256:** `d21ebe783b2a984fb96331570b40f970a39afb3caa5cc9b2d593a8ce37a3a67e`
 **Vulnerability Reporting:** `SECURITY.md` (`security@handcash.io`)
 
-> **Note on audit freeze:** Active parity work on `rust` (such as ongoing BNT and coin-swap edits) should be merged and tagged into a dedicated audit-freeze commit before external auditor kickoff. All paths and commands below are verified against `109c5d1b`.
+> **Note on audit freeze:** Cut an audit-freeze tag from the clean `rust` tip once external auditor kickoff begins and record that commit SHA + release artifact hashes alongside this document.
 
 ---
 
@@ -70,8 +70,11 @@ Auditors should note the following intentional exclusions and scheduled removals
    - Read-only legacy BRC-2 / BRC-78 decrypt fallbacks in `device_peer.rs` / `devicePeerAuth.ts`, `native_services.rs`, `p2p_chat_calls.rs`, `recordingCrypto.ts`, and `noteCrypto.ts`.
 2. **Legacy HandCash handle PKI probe:** Single read-only BSV-only lookup `GET https://cloud.handcash.io/api/bsvalias/id/{handle}@handcash.io` (`src/wallet/import/handcashHandle.ts`, `native-desktop/crates/handcash-app/src/legacy_import.rs`); slated for replacement with a non-Paymail BRC-169 endpoint (`docs/nchain-patent-pledge-audit.md` M4).
 3. **Withdrawn / unsupported protocols:** BRC-156 soft-latch is withdrawn and removed; BSV-20/BSV-21 inscriptions are never imported or displayed.
-4. **Out-of-scope components:** Backend/cloud services (`HANDCASH-CLOUD`, `BRC-CLOUD`, `handcash-market/`), Mobile native shell (`HANDCASH-MOBILE`), upstream UI rendering libraries (`aeon-native`, `vendor/aeon-ui-engine` except security-prompt fidelity), and test/screenshot harnesses (`ux_simulator.rs`, `e2e_store_screenshots.rs`, `mock/`).
-5. **Separate legal/licensing gates:** Legal counsel determinations under `docs/licensing-launch-blockers.md` (L1, L5) and `docs/nchain-patent-pledge-audit.md` (clean-room Rust patent posture) are outside the technical security audit.
+4. **Beta infrastructure & unsigned release-CI posture (explicitly noted for auditors):**
+   - **Release updater key (`W5.1`):** `native-desktop/src/release_update.rs` enforces Ed25519 manifest signatures + artifact SHA-256 verification fail-closed, but `DEFAULT_RELEASE_SIGNING_PUBLIC_KEY_HEX` remains a fail-closed NUMS placeholder until offline release-signing keys and CI manifest signing are provisioned; macOS/Windows CI workflows still build unsigned beta artifacts (`HANDCASH_ALLOW_UNSIGNED=1`).
+   - **Beta BRC-CLOUD origin:** Production Rust crates consolidate onto `handcash_primitives::PUBLIC_BRC_CLOUD_ORIGIN` (currently `https://brc-cloud.bcryderman.workers.dev` while custom-domain DNS/Worker routes for `brc-cloud.handcash.io` are staged).
+5. **Out-of-scope components:** Backend/cloud services (`HANDCASH-CLOUD`, `BRC-CLOUD`, `handcash-market/`), Mobile native shell (`HANDCASH-MOBILE`), upstream UI rendering libraries (`aeon-native`, `vendor/aeon-ui-engine` except security-prompt fidelity), and test/screenshot harnesses (`ux_simulator.rs`, `e2e_store_screenshots.rs`, `mock/`).
+6. **Separate legal/licensing gates:** Legal counsel determinations under `docs/licensing-launch-blockers.md` (L1, L5) and `docs/nchain-patent-pledge-audit.md` (clean-room Rust patent posture) are outside the technical security audit.
 
 ---
 
@@ -81,10 +84,10 @@ Verified local toolchain: Node `v26.13.0` (CI uses Node `22`), npm `11.20.0`, `r
 
 ### 4.1 Pin Checkout & Verify Lockfile
 ```bash
-git checkout 109c5d1b599dac2186b229771707ac912ee03440
+git checkout rust
 git status --short   # expect clean working tree for audit freeze
 sha256sum package-lock.json
-# Expected: c2660e985e62691d6c3baa34fc03ccbf86d02ec64169b9d941d21bacfce408c8
+# Expected: d21ebe783b2a984fb96331570b40f970a39afb3caa5cc9b2d593a8ce37a3a67e
 ```
 
 ### 4.2 Rust Workspace Build & Tests (Linux)
@@ -123,7 +126,9 @@ node scripts/generate-sbom-notices.mjs --verify-only
 | Local CycloneDX 1.5 SBOM & notice bundler | **Closed (local)** | `scripts/generate-sbom-notices.mjs` (3/3 tests pass) wired into Desktop packaging; signed CI artifact hashes remain an external release-tag check (L3/L4). |
 | Security disclosure policy | **Closed** | `SECURITY.md` (`security@handcash.io`). |
 | Public-audit scope, threat model & exclusions | **Closed** | This document (`docs/public-security-audit-scope.md`). |
-| Freeze & tag audit commit on clean tree | **Open** | Land/freeze active `rust` parity work, tag audit commit, and re-record commit + artifact SHA-256 hashes. |
+| `HC-Rust-Audit` remediation & prod `.unwrap()` cleanup | **Closed (in code & unit tests)** | Phases 0–5 landed from `df8eabd6`; W0.2/W1.2/W2.2 verified, 45 custody/settlement prod `.unwrap()` hotspots eliminated, and Rust `workers.dev` defaults consolidated onto `handcash_primitives::PUBLIC_BRC_CLOUD_ORIGIN`. |
+| Freeze & tag audit commit on clean tree | **Ready to tag** | Clean `rust` commit verified with Rust + TS test suites; tag audit commit at external auditor kickoff. |
+| Provision offline updater signing key & signed CI installers (`W5.1`/M5) | **Open (pre-GA)** | Updater fails closed on placeholder NUMS key until release key & CI signing workflows are provisioned. |
 | Remove legacy BRC-42 non-BSV sweep fallbacks | **Open (pre-launch)** | Remove read-only beta sweep helpers listed in §3.1 before GA launch. |
 | Independent crypto & security audit sign-off (T1) | **Open** | Primary target of external public security audit. |
 | Legal/patent clearance (L1, L5, clean-room Rust) | **Open** | Separate counsel review (`docs/licensing-launch-blockers.md`, `docs/nchain-patent-pledge-audit.md`). |

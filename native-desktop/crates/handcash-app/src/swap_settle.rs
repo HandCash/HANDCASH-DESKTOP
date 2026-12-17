@@ -2567,8 +2567,12 @@ async fn arm_claim_tower(
     let own_leg = ml;
     let (peer_main, _) = leg_outputs(&agreed, SwapLegId::Taker)?;
     let (own_main, _) = leg_outputs(&agreed, SwapLegId::Maker)?;
-    let peer_funding = r.peer.funding.as_ref().unwrap();
-    let own_funding = r.own.funding.as_ref().unwrap();
+    let Some(peer_funding) = r.peer.funding.as_ref() else {
+        return Err("missing peer funding".into());
+    };
+    let Some(own_funding) = r.own.funding.as_ref() else {
+        return Err("missing own funding".into());
+    };
     let held = r.peer.tower.as_ref().map(|t| t.held.clone()).unwrap_or_default();
 
     let template = if let Some(ref tpl) = r.peer.claim_template {
@@ -2779,8 +2783,7 @@ async fn execute_claim(
         return Err("secret does not open this swap".into());
     }
 
-    let (txid, hex) = if r.role == SwapRole::Maker && r.peer.claim_template.is_some() {
-        let tpl = r.peer.claim_template.as_ref().unwrap();
+    let (txid, hex) = if let (SwapRole::Maker, Some(tpl)) = (r.role, r.peer.claim_template.as_ref()) {
         let (filled_hex, filled_txid, _val) = fill_claim(
             &ClaimTemplate {
                 chain: tpl.chain.clone(),
@@ -3751,22 +3754,20 @@ async fn advance_one_swap(
                     spend_of(services, own_leg.chain, &of.txid, of.main, &hash_bytes, endpoints)
                         .await;
             }
-            if ofee.is_some()
-                && of.fee.is_some()
-                && record.own.fee_settled.is_none()
-                && (record.peer.claimed || may_refund)
-            {
-                fee_spend = Some(
-                    spend_of(
-                        services,
-                        own_leg.chain,
-                        &of.txid,
-                        of.fee.unwrap(),
-                        &hash_bytes,
-                        endpoints,
-                    )
-                    .await,
-                );
+            if let (Some(_), Some(fee_vout)) = (ofee, of.fee) {
+                if record.own.fee_settled.is_none() && (record.peer.claimed || may_refund) {
+                    fee_spend = Some(
+                        spend_of(
+                            services,
+                            own_leg.chain,
+                            &of.txid,
+                            fee_vout,
+                            &hash_bytes,
+                            endpoints,
+                        )
+                        .await,
+                    );
+                }
             }
         }
     }

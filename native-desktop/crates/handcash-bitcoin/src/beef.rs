@@ -417,13 +417,13 @@ impl Beef {
                 continue;
             };
             let mapped_bump = if self.has_matching_bump(&txid) {
-                let old_idx = entry.bump_index.unwrap();
-                let new_idx = *bump_map.entry(old_idx).or_insert_with(|| {
-                    let next = bumps.len();
-                    bumps.push(self.bumps[old_idx].clone());
-                    next
-                });
-                Some(new_idx)
+                entry.bump_index.map(|old_idx| {
+                    *bump_map.entry(old_idx).or_insert_with(|| {
+                        let next = bumps.len();
+                        bumps.push(self.bumps[old_idx].clone());
+                        next
+                    })
+                })
             } else {
                 None
             };
@@ -612,23 +612,24 @@ impl Beef {
         for txid in sorted_ids {
             let entry = &self.txs[&txid];
             let mapped_bump = if self.has_matching_bump(&txid) {
-                let old_idx = entry.bump_index.unwrap();
-                let new_idx = *bump_map.entry(old_idx).or_insert_with(|| {
-                    let next = bumps.len();
-                    bumps.push(self.bumps[old_idx].clone());
-                    next
-                });
-                if let Ok(raw) = txid_raw(&txid) {
-                    let target_le = reverse_32(raw);
-                    if let Some(level0) = bumps[new_idx].path.first_mut() {
-                        for leaf in level0.iter_mut() {
-                            if leaf.hash == Some(target_le) {
-                                leaf.txid = true;
+                entry.bump_index.map(|old_idx| {
+                    let new_idx = *bump_map.entry(old_idx).or_insert_with(|| {
+                        let next = bumps.len();
+                        bumps.push(self.bumps[old_idx].clone());
+                        next
+                    });
+                    if let Ok(raw) = txid_raw(&txid) {
+                        let target_le = reverse_32(raw);
+                        if let Some(level0) = bumps[new_idx].path.first_mut() {
+                            for leaf in level0.iter_mut() {
+                                if leaf.hash == Some(target_le) {
+                                    leaf.txid = true;
+                                }
                             }
                         }
                     }
-                }
-                Some(new_idx)
+                    new_idx
+                })
             } else {
                 None
             };
@@ -728,7 +729,10 @@ impl Beef {
             progress = false;
             let mut next = Vec::new();
             for txid in unproven {
-                let tx = self.txs[&txid].tx.as_ref().unwrap();
+                let Some(tx) = self.txs.get(&txid).and_then(|e| e.tx.as_ref()) else {
+                    next.push(txid);
+                    continue;
+                };
                 let all_inputs_valid = !tx.inputs.is_empty()
                     && tx
                         .inputs

@@ -299,6 +299,7 @@ mod tests {
             "handcash.desktop",
             "handcash.desktop.thin-shell",
             "handcash.mobile",
+            "handcash.mobile.HandCashRustPlugin",
             "handcash.brc39.v2",
             "handcash.brc100.",
             "handcash.brc100.vault",

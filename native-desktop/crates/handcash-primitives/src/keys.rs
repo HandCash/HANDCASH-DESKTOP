@@ -52,6 +52,7 @@ const WALLET_ASSET_PROTOCOLS: &[&str] = &[
     "swap order",
     "swap settle",
     "swap secret",
+    "swap record",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

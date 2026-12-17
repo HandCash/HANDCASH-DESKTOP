@@ -414,20 +414,19 @@ pub fn stats_from_board_row(
     } else {
         Vec::new()
     };
-    let chart_30d_recent = cached.is_some_and(|c| {
-        !c.sparklines.d30.is_empty()
-            && c.chart_30d_fetched_at_ms > 0
-            && now_ms.saturating_sub(c.chart_30d_fetched_at_ms) <= STALE_CHART_TTL_MS
-    });
-    let (cached_30d, chart_30d_fetched_at_ms) = if chart_30d_recent {
-        let c = cached.unwrap();
-        let anchored = downsample(
-            &append_current_price(&c.sparklines.d30, Some(price_usd)),
-            MAX_SPARKLINE_POINTS,
-        );
-        (anchored, c.chart_30d_fetched_at_ms)
-    } else {
-        (Vec::new(), 0)
+    let (cached_30d, chart_30d_fetched_at_ms, chart_30d_recent) = match cached {
+        Some(c)
+            if !c.sparklines.d30.is_empty()
+                && c.chart_30d_fetched_at_ms > 0
+                && now_ms.saturating_sub(c.chart_30d_fetched_at_ms) <= STALE_CHART_TTL_MS =>
+        {
+            let anchored = downsample(
+                &append_current_price(&c.sparklines.d30, Some(price_usd)),
+                MAX_SPARKLINE_POINTS,
+            );
+            (anchored, c.chart_30d_fetched_at_ms, true)
+        }
+        _ => (Vec::new(), 0, false),
     };
 
     let api_24h = finite_number(row.get("price_change_percentage_24h_in_currency"))
@@ -548,25 +547,25 @@ pub fn apply_bsv_spot_fallback(
     price_usd: f64,
     now_ms: i64,
 ) -> CoinMarketStats {
-    let chart_recent = cached.is_some_and(|c| {
-        c.fetched_at_ms > 0 && now_ms.saturating_sub(c.fetched_at_ms) <= STALE_CHART_TTL_MS
-    });
-    let sparklines = if chart_recent {
-        let c = cached.unwrap();
-        let anchor = |s: &[f64]| {
-            if s.len() >= 2 {
-                downsample(&append_current_price(s, Some(price_usd)), MAX_SPARKLINE_POINTS)
-            } else {
-                Vec::new()
+    let sparklines = match cached {
+        Some(c)
+            if c.fetched_at_ms > 0
+                && now_ms.saturating_sub(c.fetched_at_ms) <= STALE_CHART_TTL_MS =>
+        {
+            let anchor = |s: &[f64]| {
+                if s.len() >= 2 {
+                    downsample(&append_current_price(s, Some(price_usd)), MAX_SPARKLINE_POINTS)
+                } else {
+                    Vec::new()
+                }
+            };
+            CoinSparklines {
+                h24: anchor(&c.sparklines.h24),
+                d7: anchor(&c.sparklines.d7),
+                d30: anchor(&c.sparklines.d30),
             }
-        };
-        CoinSparklines {
-            h24: anchor(&c.sparklines.h24),
-            d7: anchor(&c.sparklines.d7),
-            d30: anchor(&c.sparklines.d30),
         }
-    } else {
-        CoinSparklines::default()
+        _ => CoinSparklines::default(),
     };
     let default_supply = coin_total_supply(MarketCoin::Bsv);
     CoinMarketStats {

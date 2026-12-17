@@ -214,10 +214,14 @@ pub fn generate_wrap_secret() -> Zeroizing<String> {
 }
 
 fn derive_pbkdf2_key(password: &str, salt: &[u8]) -> Zeroizing<[u8; 32]> {
+    const ITERATIONS: NonZeroU32 = match NonZeroU32::new(PBKDF2_ITERATIONS) {
+        Some(n) => n,
+        None => NonZeroU32::MIN,
+    };
     let mut key = Zeroizing::new([0u8; 32]);
     pbkdf2::derive(
         pbkdf2::PBKDF2_HMAC_SHA256,
-        NonZeroU32::new(PBKDF2_ITERATIONS).unwrap(),
+        ITERATIONS,
         salt,
         password.as_bytes(),
         &mut *key,

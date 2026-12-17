@@ -115,6 +115,7 @@ import {
   issueHandleCertificate,
   walletHandleIssueDeps,
 } from './handleIssuance'
+import { HandleClaimError } from './handleResolve'
 import {
   getLegacyAddressPayload,
   isAuthorizedMigrationCaller,
@@ -1174,12 +1175,20 @@ export async function dispatchWalletMethod(
       }
       return { spendable: getWrapSpendable() }
     }
-    case 'claimCloudHandle':
-      return claimCloudHandlePayload(
+    case 'claimCloudHandle': {
+      const body =
         args && typeof args === 'object' && !Array.isArray(args)
-          ? (args as { handle: string })
-          : { handle: '' },
-      )
+          ? (args as Record<string, unknown>)
+          : {}
+      return claimCloudHandlePayload({
+        handle: typeof body.handle === 'string' ? body.handle : '',
+        ...(body.challenge !== undefined ? { challenge: body.challenge as string } : {}),
+        ...(body.legacyProof !== undefined ? { legacyProof: body.legacyProof as string } : {}),
+        ...(body.expectedIdentityKey !== undefined
+          ? { expectedIdentityKey: body.expectedIdentityKey as string }
+          : {}),
+      })
+    }
     case 'getClaimedCloudHandle':
       return getClaimedCloudHandleVerified()
     case 'clearClaimedCloudHandle':
@@ -1912,6 +1921,22 @@ async function handleBrc100RequestInner(
     }
   }
 
+  if (
+    method === 'claimCloudHandle' &&
+    isThirdPartyOriginator(originator) &&
+    resolveEffectiveIdentityMode(originator) === 'pairwise'
+  ) {
+    return {
+      status: 403,
+      body: JSON.stringify({
+        status: 'error',
+        code: 'PAIRWISE_IDENTITY_NOT_ALLOWED',
+        description:
+          'Handle claim binds your main account identity and cannot run for an app connected in pairwise identity mode.',
+      }),
+    }
+  }
+
   if (method === 'issueHandle') {
     try {
       const issued = await runHeldBrc100Signing(active, () =>
@@ -2454,6 +2479,17 @@ async function handleBrc100RequestInner(
           dispatchWalletMethod(active.wallet, method, args, originator),
         )
       } catch (err) {
+        if (err instanceof HandleClaimError) {
+          return {
+            status: err.status,
+            body: JSON.stringify({
+              status: 'error',
+              ...(err.code ? { code: err.code } : {}),
+              ...(err.reason ? { reason: err.reason } : {}),
+              description: err.message,
+            }),
+          }
+        }
         const blocked = spendBlockedMessage(err)
         const mapped = brcSpendErrorCode(blocked ? new Error(blocked) : err)
         return {

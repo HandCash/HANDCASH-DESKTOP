@@ -125,4 +125,9 @@ defineSuite(
   'HandCash BRC-100 bridge (as an application)',
   async () => bridgeWallet(engineWallet(ROOT), 'conformance.example'),
   { originator: 'conformance.example', profiles: ['wallet', 'app-boundary'] },
+  [
+    // W0.1 (HC-S01-01 / HC-S15-03): BRC-29 custody protocol [2, '3241645161d8'] is
+    // intentionally blocked on app-origin bridge calls; apps move funds via wallet methods.
+    'brc29-payment-key',
+  ],
 )
