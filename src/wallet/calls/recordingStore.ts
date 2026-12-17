@@ -6,7 +6,7 @@
  */
 
 import { PrivateKey, ProtoWallet } from '@bsv/sdk'
-import { getActiveWallet } from '../session'
+import { getWalletRuntime } from '../walletRuntime'
 import type { RecordingStore } from './callRecorder'
 import { openMeta, openPart, recordingKey, type RecordingMeta } from './recordingCrypto'
 
@@ -26,7 +26,7 @@ export function recordingStoreAvailable(): boolean {
 }
 
 function account(): { identityKey: string; rootKeyHex: string } {
-  const wallet = getActiveWallet()
+  const wallet = getWalletRuntime()?.instance ?? null
   if (!wallet) throw new Error('No account is open')
   return wallet
 }

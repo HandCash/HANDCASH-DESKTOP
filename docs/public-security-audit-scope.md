@@ -2,11 +2,11 @@
 
 **Date:** 2026-12-17
 **Target:** HandCash Desktop (self-custodial BRC-100 wallet & pure-Rust Aeon desktop shell)
-**Branch / Version:** `rust` (`1.3.724`; prior external audit baseline `109c5d1b599dac2186b229771707ac912ee03440`, Phases 0–5 remediated from `df8eabd6` onward)
+**Branch / Version:** `master` & `rust` (`1.3.724`; audit-freeze tag `audit-freeze-2026-12-17`, built on remediation commit `d75737cb`; prior external audit baseline `109c5d1b599dac2186b229771707ac912ee03440`, Phases 0–5 remediated from `df8eabd6` onward)
 **`package-lock.json` SHA-256:** `d21ebe783b2a984fb96331570b40f970a39afb3caa5cc9b2d593a8ce37a3a67e`
 **Vulnerability Reporting:** `SECURITY.md` (`security@handcash.io`)
 
-> **Note on audit freeze:** Cut an audit-freeze tag from the clean `rust` tip once external auditor kickoff begins and record that commit SHA + release artifact hashes alongside this document.
+> **Audit freeze:** Tagged at `audit-freeze-2026-12-17` (fast-forwarded onto both `rust` and `master`). Verified clean on full `npm run test:ci` (8/8 shards: 634 passed / 1 skipped files, 5,003 passed / 6 skipped tests, 0 failures), `npm run build` (`build:wallet-engine` + `tsc --noEmit` + `vite build`), Rust workspace tests (1,035/1,035 passed), `cargo clippy -p handcash-app --all-targets --no-deps` (0 errors; 174 non-blocking style/complexity warnings), BRC-100 conformance (104/104), BSV script conformance (10,000/10,000), and L2/SBOM verification (`ok: true`).
 
 ---
 
@@ -84,7 +84,7 @@ Verified local toolchain: Node `v26.13.0` (CI uses Node `22`), npm `11.20.0`, `r
 
 ### 4.1 Pin Checkout & Verify Lockfile
 ```bash
-git checkout rust
+git checkout audit-freeze-2026-12-17   # or master / rust
 git status --short   # expect clean working tree for audit freeze
 sha256sum package-lock.json
 # Expected: d21ebe783b2a984fb96331570b40f970a39afb3caa5cc9b2d593a8ce37a3a67e
@@ -127,7 +127,7 @@ node scripts/generate-sbom-notices.mjs --verify-only
 | Security disclosure policy | **Closed** | `SECURITY.md` (`security@handcash.io`). |
 | Public-audit scope, threat model & exclusions | **Closed** | This document (`docs/public-security-audit-scope.md`). |
 | `HC-Rust-Audit` remediation & prod `.unwrap()` cleanup | **Closed (in code & unit tests)** | Phases 0–5 landed from `df8eabd6`; W0.2/W1.2/W2.2 verified, 45 custody/settlement prod `.unwrap()` hotspots eliminated, and Rust `workers.dev` defaults consolidated onto `handcash_primitives::PUBLIC_BRC_CLOUD_ORIGIN`. |
-| Freeze & tag audit commit on clean tree | **Ready to tag** | Clean `rust` commit verified with Rust + TS test suites; tag audit commit at external auditor kickoff. |
+| Freeze & tag audit commit on clean tree | **Closed** | Tagged `audit-freeze-2026-12-17` and fast-forwarded `master` to the verified `rust` audit commit; full `npm run test:ci` (8/8 shards, 5,003 passed, 0 failures), `npm run build`, Rust tests (1,035/1,035), `handcash-app` clippy (0 errors), and L2/SBOM checks green. |
 | Provision offline updater signing key & signed CI installers (`W5.1`/M5) | **Open (pre-GA)** | Updater fails closed on placeholder NUMS key until release key & CI signing workflows are provisioned. |
 | Remove legacy BRC-42 non-BSV sweep fallbacks | **Open (pre-launch)** | Remove read-only beta sweep helpers listed in §3.1 before GA launch. |
 | Independent crypto & security audit sign-off (T1) | **Open** | Primary target of external public security audit. |

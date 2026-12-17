@@ -10,6 +10,11 @@ vi.mock("../wallet/session", async (importOriginal) => ({
   getActiveWallet: () => ({ ...account, chain: "main" }),
 }));
 
+vi.mock("../wallet/walletRuntime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../wallet/walletRuntime")>()),
+  getWalletRuntime: () => ({ instance: { ...account, chain: "main" } }),
+}));
+
 vi.mock("../wallet/appActivity", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../wallet/appActivity")>();
   return {

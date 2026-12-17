@@ -32,10 +32,9 @@ import {
   type CollectionView,
 } from '../wallet/collectionView'
 import { isCompactLayout, subscribeCompactLayout } from '../wallet/layoutViewport'
-import { openAppDetails, openDevKeys } from '../wallet/navStore'
+import { openAppDetails, openDevKeys, openNativeApp } from '../wallet/navStore'
 import { playWalletSound } from '../wallet/soundService'
-import { EmptyState } from './EmptyState'
-import { AppsIcon, CodeIcon, SettingsIcon, ViewGridIcon } from './icons'
+import { CodeIcon, FileIcon, SettingsIcon, ViewGridIcon } from './icons'
 import { AppLaunchMenu } from './AppLaunchMenu'
 import { AppsSearchBar, appsSearchAddress, canOpenAppAddresses } from './AppsSearchBar'
 import { TitlebarActions } from './WalletNavChrome'
@@ -207,6 +206,7 @@ export function ConnectedAppsPanel({ apps, openTabCount, onShowTabs }: Props) {
       return name.includes(q) || origin.includes(q) || home.includes(q)
     })
   }, [orderedApps, query])
+  const showNotes = !query.trim() || 'notes'.includes(query.trim().toLowerCase())
   const tiles = useMemo(() => {
     const q = query.trim().toLowerCase()
     return launcherTiles([], filteredApps).filter((t) => t.kind === 'peer' || !q || t.label.toLowerCase().includes(q))
@@ -274,12 +274,10 @@ export function ConnectedAppsPanel({ apps, openTabCount, onShowTabs }: Props) {
             <AppLauncherGrid tiles={tiles} />
           )}
         </div>
-      ) : apps.length === 0 ? (
-        <EmptyState icon={<AppsIcon size={28} />} title="No apps connected" />
       ) : (
         <>
         <div className="nav-section-scroll-body">
-          {filteredApps.length === 0 ? (
+          {!showNotes && filteredApps.length === 0 ? (
             address ? null : (
             <div className="friends-empty">
               <strong>No apps found</strong>
@@ -288,6 +286,18 @@ export function ConnectedAppsPanel({ apps, openTabCount, onShowTabs }: Props) {
             )
           ) : (
             <ul className="connected-app-list">
+              {showNotes ? (
+                <li className="connected-app-row" data-ready="">
+                  <div className="connected-app-row-live">
+                    <div className="connected-app-card-top">
+                      <button type="button" className="connected-app-main" onClick={() => { playWalletSound('soft'); openNativeApp('notes') }}>
+                        <span className="app-launcher-glyph" aria-hidden="true"><FileIcon size={18} /></span>
+                        <span className="connected-app-body"><strong className="connected-app-name">Notes</strong><span className="connected-app-host">Private device notes</span></span>
+                      </button>
+                    </div>
+                  </div>
+                </li>
+              ) : null}
               {filteredApps.map((app) => (
                 <AppListItem
                   key={app.origin}

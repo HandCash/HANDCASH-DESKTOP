@@ -1133,7 +1133,7 @@ export function AuthScreen({
 
         {mode === 'onboarding' && !recoveryOnly && formMode === 'create' ? (
           <p className="auth-alt">
-            Already have a wallet?{' '}
+            <span className="auth-alt-sep">Already have a wallet?</span>{' '}
             <button
               type="button"
               className="auth-alt-link"
@@ -1150,8 +1150,7 @@ export function AuthScreen({
             <button type="button" className="auth-alt-link" onClick={() => setFormMode(EXISTING_WALLET_MODE)}>
               Migrate via BRC-100
             </button>
-            {' · '}
-            New here?{' '}
+            <span className="auth-alt-sep">· New here?</span>{' '}
             <button type="button" className="auth-alt-link" onClick={() => setFormMode('create')}>
               Create a wallet
             </button>

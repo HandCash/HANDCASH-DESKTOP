@@ -8,7 +8,7 @@ import { describeEffect, effectNeedsApproval } from '../apps/chartEffects'
 import { CHART_APPS_DESCRIPTION, shortIdentityKey } from '../apps/chartFormat'
 import type { ChartApp } from '../apps/chartTypes'
 import { chartNetworkFor, desktopChartSupport, desktopEffectPorts } from '../apps/desktopEffectPorts'
-import { getActiveWallet } from '../wallet/session'
+import { getWalletRuntime } from '../wallet/walletRuntime'
 import { playWalletSound } from '../wallet/soundService'
 import { SettingsNavRow, settingIconFor } from './settings'
 import { ChartAppView } from './ChartAppView'
@@ -85,7 +85,7 @@ function AppReview({ app, onRun, onBack }: { app: BuiltinApp; onRun: () => void;
  * With `appId` (from the Apps launcher) it opens that one app, and `onClose` fires on Back.
  */
 export function ChartAppsPanel({ appId, onClose }: { appId?: string; onClose?: () => void } = {}) {
-  const chain = getActiveWallet()?.chain ?? 'main'
+  const chain = getWalletRuntime()?.instance?.chain ?? 'main'
   const apps = useMemo(() => builtinApps(desktopChartSupport(chain)), [chain])
   const [snapshot, send] = useMachine(chartAppsMachine, {
     input: appId ? { appId, verified: apps.find((a) => a.id === appId)?.verification.ok ?? false } : undefined,

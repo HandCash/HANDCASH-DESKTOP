@@ -1,5 +1,5 @@
 import { createChartCache } from '@aeon-ui/primitives'
-import { getActiveWallet } from './session'
+import { getWalletRuntime } from './walletRuntime'
 import { listBntAssets, type BntAssetSummary } from './bnt/wallet'
 import { browseSwapOfferBook, withOwnTakes, type OfferBookPage } from './swap/offerBook'
 import { ownTakenOf } from './swap/settleRunner'
@@ -8,7 +8,7 @@ import { listPaymentOriginOptions, type PaymentOriginOption } from './paymentFil
 
 /** The open account on its network, which every wallet cache entry is keyed by. */
 export function openWalletCacheKey(): string {
-  const active = getActiveWallet()
+  const active = getWalletRuntime()?.instance ?? null
   return active ? `${active.identityKey}:${active.chain}:${active.accountIndex}` : 'locked'
 }
 

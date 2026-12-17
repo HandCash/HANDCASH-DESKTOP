@@ -9,7 +9,7 @@ import { sleep } from '../timing'
 import { hasDirectSession, tryDirectDeliver } from '../directSession/session'
 import { isSenderBlocked } from '../blockedSenders'
 import { getFriendByIdentityKey } from '../friends'
-import { getActiveWallet } from '../session'
+import { getWalletRuntime } from '../walletRuntime'
 import { recordCall } from './callHistory'
 import { createCallEngine, type CallEngine } from './callEngine'
 import { callIceServers, readCallSettings, writeCallSettings } from './callSettings'
@@ -32,14 +32,14 @@ function mayRing(peer: string): boolean {
 
 /** The secret this account shares with `peer` for one call; the account key is used here and dropped. */
 function mediaSecret(peer: string, callId: string): Promise<Uint8Array> {
-  const wallet = getActiveWallet()
+  const wallet = getWalletRuntime()?.instance ?? null
   if (!wallet) return Promise.reject(new Error('No account is open'))
   return callSecret(wallet.rootKeyHex, peer, callId)
 }
 
 async function connect(peer: string): Promise<boolean> {
   if (hasDirectSession(peer)) return true
-  const wallet = getActiveWallet()
+  const wallet = getWalletRuntime()?.instance ?? null
   if (!wallet) return false
   const { dialPeerForCall } = await import('../messageTransport')
   await dialPeerForCall(
@@ -49,7 +49,7 @@ async function connect(peer: string): Promise<boolean> {
   const deadline = Date.now() + CONNECT_WAIT_MS
   while (Date.now() < deadline) {
     if (hasDirectSession(peer)) return true
-    if (getActiveWallet() !== wallet) return false
+    if ((getWalletRuntime()?.instance ?? null) !== wallet) return false
     await sleep(CONNECT_POLL_MS)
   }
   return hasDirectSession(peer)
@@ -77,7 +77,7 @@ export function callEngine(): CallEngine {
     rememberDevice: (kind, deviceId) => writeCallSettings({ [kind]: deviceId }),
     captureScreen: screenShareAvailable() ? captureScreen : undefined,
     screenFailureText,
-    self: () => getActiveWallet()?.identityKey ?? '',
+    self: () => getWalletRuntime()?.instance?.identityKey ?? '',
     e2ee: frameEncryptionAvailable() ? { secret: mediaSecret, protector: createFrameProtector } : undefined,
   })
   return engine

@@ -9,7 +9,7 @@ import { appendAppLog } from './appLog'
 import { fetchDevicePeerHistory } from './devicePeer'
 import { listDeviceWallets, type DeviceWallet } from './deviceWallets'
 import { downloadAndRestoreBrc39Backup, restoreBrc39BackupBytes, type HistoryImportResult } from './historyBackup'
-import { getActiveWallet } from './session'
+import { getWalletRuntime } from './walletRuntime'
 
 export function historyPeers(identityKey: string): DeviceWallet[] {
   return listDeviceWallets().filter(
@@ -26,7 +26,7 @@ export type HistorySource = 'peer' | 'backup'
 export async function pullHistoryPeerFirst(
   password?: string | null,
 ): Promise<HistoryImportResult & { source: HistorySource }> {
-  const active = getActiveWallet()
+  const active = getWalletRuntime()?.instance ?? null
   if (active) {
     // Online peers first, then the most recently seen.
     const peers = historyPeers(active.identityKey).sort(

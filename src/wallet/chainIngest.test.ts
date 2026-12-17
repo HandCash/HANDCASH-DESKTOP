@@ -74,6 +74,7 @@ vi.mock('./appActivity', () => ({
   upsertAppActivity: vi.fn(),
   formatActivityTokenAmt: (amt: string) => amt,
   WALLET_ACTIVITY_ORIGIN: 'wallet',
+  listPendingInboundReceives: vi.fn(() => []),
 }))
 
 vi.mock('./staleOutputRelease', () => ({
@@ -81,10 +82,15 @@ vi.mock('./staleOutputRelease', () => ({
   restoreLiveSpendableOutputs: () => mockRestoreLiveSpendableOutputs(),
   promotePendingLocalChangeOutputs: () => mockPromotePendingLocalChangeOutputs(),
   reclaimSealedInputsNeverSpent: () => Promise.resolve(0),
+  healAppHeldChange: vi.fn(async () => ({ healed: 0 })),
   isUndefinedPartialFilterError: (err: unknown) =>
     /undefined.*filter|partial\.basket/i.test(
       err instanceof Error ? err.message : String(err),
     ),
+}))
+
+vi.mock('./consolidateChange', () => ({
+  maybeConsolidateChange: vi.fn(async () => ({ consolidated: false })),
 }))
 
 vi.mock('./oneSatImportGuard', () => ({

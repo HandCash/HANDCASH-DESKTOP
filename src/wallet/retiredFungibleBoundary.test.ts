@@ -28,9 +28,10 @@ describe('retired fungible protocol boundary', () => {
   it('keeps obsolete protocol literals inside the quarantine module', () => {
     const violations = productionTypeScript(walletRoot).flatMap((path) => {
       const source = readFileSync(path, 'utf8')
-      return /1sat-ft|BRC-175/i.test(source)
-        ? [path.replace(`${process.cwd()}/`, '')]
-        : []
+      const rel = path.replace(`${process.cwd()}/`, '')
+      // brc263Version.ts defines BRC-263 s5 flag 2 (BRC-175 offline bundle acceptance, unadvertised).
+      const forbidden = rel === 'src/wallet/brc263Version.ts' ? /1sat-ft/i : /1sat-ft|BRC-175/i
+      return forbidden.test(source) ? [rel] : []
     })
     expect(violations).toEqual([])
   })

@@ -1,6 +1,6 @@
 import { errorText } from '../wallet/errorText'
 import type { Chain } from '../wallet/vault'
-import { getActiveWallet } from '../wallet/session'
+import { getWalletRuntime } from '../wallet/walletRuntime'
 import { getFriendById, getFriendByIdentityKey, type Friend } from '../wallet/friends'
 import { appendMessage } from '../wallet/messageStore'
 import {
@@ -54,7 +54,7 @@ function byBox(messages: readonly BoxMessage[]): Map<string, string[]> {
 }
 
 function requireWallet() {
-  const active = getActiveWallet()
+  const active = getWalletRuntime()?.instance ?? null
   if (!active) throw new Error('Unlock the wallet first')
   return active
 }

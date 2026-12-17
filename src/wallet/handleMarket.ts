@@ -377,12 +377,12 @@ function readPurchases(key: string): HandlePurchase[] {
 }
 
 async function marketPost<T>(path: string, scope: HandleIssueScope, body: unknown): Promise<T> {
-  const [{ getActiveWallet }, { signedIdentityFetch }, { DEFAULT_BRC_CLOUD_BASE_URL }] = await Promise.all([
-    import('./session'),
+  const [{ getWalletRuntime }, { signedIdentityFetch }, { DEFAULT_BRC_CLOUD_BASE_URL }] = await Promise.all([
+    import('./walletRuntime'),
     import('./identityRequestAuth'),
     import('./walletConfig'),
   ])
-  const active = getActiveWallet()
+  const active = getWalletRuntime()?.instance ?? null
   if (!active || active.identityKey.toLowerCase() !== scope.identityKey) {
     throw new HandleMarketServerError('wrong-identity', 403, 'HandCash is not signing with that identity key')
   }

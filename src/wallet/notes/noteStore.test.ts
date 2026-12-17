@@ -5,7 +5,7 @@ const account = vi.hoisted(() => ({ rootKeyHex: '' }))
 vi.mock('../session', () => ({
   getActiveWallet: () => ({ rootKeyHex: account.rootKeyHex, identityKey: 'id', chain: 'main' }),
 }))
-vi.mock('../accountLocalKeys', () => ({ accountLocalKey: (base: string) => `${base}:test` }))
+vi.mock('../accountLocalKeys', () => ({ accountLocalKey: (base: string) => `${base}:test`, accountKeyScopeFor: () => 'test', accountLocalKeyFor: (base: string) => `${base}:test` }))
 
 import { durableGetItem, durableRemoveItem, durableSetItem } from '../durableStorage'
 import { deleteNote, noteTitle, openNotes, saveNote } from './noteStore'
