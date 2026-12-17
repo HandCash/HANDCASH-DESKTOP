@@ -47,7 +47,7 @@ impl Transaction {
     /// Parse a transaction from BRC-30 Extended Format (`version + 0000000000EF + inputs-with-prevouts + outputs + locktime`)
     /// or fall back to standard raw transaction wire bytes when the EF marker is absent.
     pub fn from_ef_bytes(bytes: &[u8]) -> Result<Self, BitcoinError> {
-        if bytes.len() >= 10 && &bytes[4..10] == &[0, 0, 0, 0, 0, 0xef] {
+        if bytes.len() >= 10 && bytes[4..10] == [0, 0, 0, 0, 0, 0xef] {
             let mut r = Reader::new(bytes);
             let version = r.read_u32_le()?;
             let _marker = r.read_exact::<6>()?;

@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { useMachine } from '@xstate/react'
 import { fromPromise } from 'xstate'
 import { stateToAttr } from '@aeon-ui/core'
@@ -9,6 +9,7 @@ import { useHeldArcUsd } from '../features/heldCoins'
 import { useRecentSwaps, useHeldCoins } from '../features/swap'
 import { useDisplayBalanceSats } from '../hooks/useDisplayBalanceSats'
 import { getCachedBsvMarket, refreshMarketBoard } from '../wallet/bsvMarket'
+import { isLabEnabled, subscribeLabs } from '../wallet/labs'
 import { openSwapDetails, openSwapOffers } from '../wallet/navStore'
 import { playPaymentSuccessSound } from '../wallet/paymentSuccessSound'
 import { playWalletSound } from '../wallet/soundService'
@@ -116,16 +117,27 @@ export function SwapPanel({ address, identityKey, chain, onFail }: Props) {
   const payLeg = useRef<HTMLElement>(null)
   const getLeg = useRef<HTMLElement>(null)
 
+  const p2pSwapsEnabled = useSyncExternalStore(
+    subscribeLabs,
+    () => isLabEnabled('p2pAtomicSwaps'),
+    () => isLabEnabled('p2pAtomicSwaps'),
+  )
+
   const machine = useMemo(
     () =>
       swapMachine.provide({
         actors: {
-          quote: fromPromise(({ input }) => quoteSwap(input, { listOffers: listSwapOffers, self: identityKey })),
+          quote: fromPromise(({ input }) =>
+            quoteSwap(input, {
+              listOffers: listSwapOffers,
+              self: identityKey,
+            }),
+          ),
           execute: fromPromise(({ input }) => runSwap(input, walletSwapPorts(address))),
           publish: fromPromise(({ input }) => publishOwnSwapOffer(input)),
         },
       }),
-    [address, identityKey],
+    [address, identityKey, p2pSwapsEnabled],
   )
   const [snap, send] = useMachine(machine)
   const { request, quote, picked, refusal, started, failure, draft, published } = snap.context
@@ -191,7 +203,7 @@ export function SwapPanel({ address, identityKey, chain, onFail }: Props) {
   }
 
   const offerDraft =
-    snap.matches('refused') && refusal?.kind === 'no-route' && current
+    p2pSwapsEnabled && snap.matches('refused') && refusal?.kind === 'no-route' && current
       ? draftOfferAtMarket({ from, to, pay, held: held[from] }, (a) => getCachedBsvMarket(a)?.priceUsd ?? null)
       : null
 
@@ -335,9 +347,11 @@ export function SwapPanel({ address, identityKey, chain, onFail }: Props) {
             <Button.Root className="btn btn-primary" variant="solid" size="lg" disabled={cta.disabled} status={cta.pending ? 'pending' : 'idle'} onClick={cta.onClick}>
               <Button.Label>{cta.label}</Button.Label>
             </Button.Root>
-            <Button.Root variant="ghost" size="sm" data-aeon-part="browse" onClick={openSwapOffers}>
-              <Button.Label>Browse swap offers</Button.Label>
-            </Button.Root>
+            {p2pSwapsEnabled ? (
+              <Button.Root variant="ghost" size="sm" data-aeon-part="browse" onClick={openSwapOffers}>
+                <Button.Label>Browse swap offers</Button.Label>
+              </Button.Root>
+            ) : null}
           </footer>
         </>
       ) : null}
@@ -462,7 +476,7 @@ function ReviewStep({
             <dt>Fee</dt>
             <dd>
               {route.fee > 0n
-                ? `${fmt(feeLegOf(route.offer) === 'taker' ? from : to, route.fee)} (0.5%), ${feeLegOf(route.offer) === 'taker' ? 'included in what you pay' : 'taken from what you receive'}; charged only if the swap completes`
+                ? `${fmt(feeLegOf(route.offer) === 'taker' ? from : to, route.fee)} (0.33%), ${feeLegOf(route.offer) === 'taker' ? 'included in what you pay' : 'taken from what you receive'}; charged only if the swap completes`
                 : 'None on a swap this small'}
             </dd>
             <dt>Timing</dt>

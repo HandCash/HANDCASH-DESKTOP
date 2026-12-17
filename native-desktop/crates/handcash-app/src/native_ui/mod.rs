@@ -25,7 +25,7 @@ use crate::legacy_import::{
 };
 use crate::machines::{
     session_to_wallet_profile, AuthFormMode, DisplayCurrency, FiatCode, MarketCoin, NavChild,
-    NavSection, ToastNotice,
+    NavSection, SettingSubpage, ToastNotice,
 };
 use crate::native_ui::auth::{project_auth, AuthFormState};
 use crate::native_ui::bootstrap::{
@@ -170,6 +170,8 @@ pub enum TreeAction {
     OpenBntComposer(String),
     CloseBntComposer,
     ReviewBntSend,
+    RenewIptBeacon(String),
+    RetireIptAsset(String),
     OpenInMarket,
     // Swaps
     SetSwapFrom(MarketCoin),
@@ -205,6 +207,7 @@ pub enum TreeAction {
     SetHistoryBackupFileOnly,
     SetHistoryBackupCloudDefault,
     CheckRecoverTx,
+    ResendBrc29Notice(String),
     RefreshDependencyHealth,
     HealWalletUtxos,
     ToggleLab(LabFeature),
@@ -295,6 +298,53 @@ pub fn project_text_overflow(
     .finish()
 }
 
+fn parse_bnt_ui_units(raw: &str, dec: u8) -> Result<u64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("Enter an amount first.".to_string());
+    }
+    let scale = 10u128
+        .checked_pow(dec as u32)
+        .ok_or_else(|| "Unsupported token decimals.".to_string())?;
+    let (whole_s, frac_s) = match s.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (s, ""),
+    };
+    if whole_s.is_empty() && frac_s.is_empty() {
+        return Err("Amount must be a positive number.".to_string());
+    }
+    if !whole_s.bytes().all(|b| b.is_ascii_digit()) || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Amount must contain only digits and an optional decimal point.".to_string());
+    }
+    if frac_s.len() > dec as usize {
+        return Err(format!("Amount supports at most {dec} decimal places."));
+    }
+    let whole: u128 = if whole_s.is_empty() {
+        0
+    } else {
+        whole_s.parse().map_err(|_| "Amount is too large.".to_string())?
+    };
+    let frac_padded = if frac_s.is_empty() {
+        0u128
+    } else {
+        let pad = dec as usize - frac_s.len();
+        let mut buf = frac_s.to_string();
+        for _ in 0..pad {
+            buf.push('0');
+        }
+        buf.parse().map_err(|_| "Amount is too large.".to_string())?
+    };
+    let total = whole
+        .checked_mul(scale)
+        .and_then(|v| v.checked_add(frac_padded))
+        .ok_or_else(|| "Amount overflows u64.".to_string())?;
+    let units = u64::try_from(total).map_err(|_| "Amount overflows u64.".to_string())?;
+    if units == 0 {
+        return Err("Amount must be greater than zero.".to_string());
+    }
+    Ok(units)
+}
+
 fn brand_logo_image() -> Option<ImageAttr> {
     static PIXELS: OnceLock<Option<ImagePixels>> = OnceLock::new();
     let pixels = PIXELS
@@ -345,6 +395,9 @@ pub struct HandCashTreeApp {
     scan_phase: ScanLoginPhase,
     swap_async_tx: std::sync::mpsc::Sender<SwapAsyncEvent>,
     swap_async_rx: std::sync::mpsc::Receiver<SwapAsyncEvent>,
+    /// Wallet snapshots read off the UI thread by the refresh loop in `ensure_patch_watcher`.
+    snap_async_tx: std::sync::mpsc::Sender<WalletSnapshot>,
+    snap_async_rx: std::sync::mpsc::Receiver<WalletSnapshot>,
 }
 
 enum SwapAsyncEvent {
@@ -354,6 +407,9 @@ enum SwapAsyncEvent {
         ranked: Vec<RankedSwapRoute>,
         refusal_detail: Option<String>,
         offer_draft: Option<handcash_machines::swap::SwapOfferDraft>,
+    },
+    QuoteExpired {
+        quote_gen: u64,
     },
     ExecuteDone {
         swap_id: String,
@@ -378,9 +434,19 @@ enum SwapAsyncEvent {
         recipient: String,
     },
     CollectableSendFailed(String),
+    BntActionDone {
+        title: String,
+        message: String,
+        clear_composer: bool,
+    },
+    BntActionFailed(String),
     HealthRefreshed,
     HealDone(String),
     HealFailed(String),
+    RecoverTxDone(String),
+    RecoverTxFailed(String),
+    ResendNoticeDone(String),
+    ResendNoticeFailed(String),
     DevKeyRefreshed,
     DevKeyFunded { n: u32, satoshis: u64 },
     DevKeyRecovered { satoshis: u64 },
@@ -429,10 +495,21 @@ impl HandCashTreeApp {
                 let (_tx, rx) = std::sync::mpsc::channel();
                 rx
             },
+            snap_async_tx: {
+                let (tx, _rx) = std::sync::mpsc::channel();
+                tx
+            },
+            snap_async_rx: {
+                let (_tx, rx) = std::sync::mpsc::channel();
+                rx
+            },
         };
         let (swap_tx, swap_rx) = std::sync::mpsc::channel();
         app.swap_async_tx = swap_tx;
         app.swap_async_rx = swap_rx;
+        let (snap_tx, snap_rx) = std::sync::mpsc::channel();
+        app.snap_async_tx = snap_tx;
+        app.snap_async_rx = snap_rx;
         app.sync_from_startup_rx();
         app
     }
@@ -517,11 +594,37 @@ impl HandCashTreeApp {
             return;
         };
         self.patch_wake_spawned = true;
-        let mut rx = svc.subscribe_patches();
-        let wake_for_patch = wake.clone();
+        // Snapshot refresh loop: reads run on the blocking pool, never on the UI thread.
+        // Patch bursts are coalesced into one read, and a patch that lands during a read
+        // triggers exactly one follow-up read. The 15s tick keeps the periodic refresh.
+        // Results are adopted by `NativeEvent::Wake` via `drain_snapshot_reads`.
+        let svc_refresh = Arc::clone(svc);
+        let snap_tx = self.snap_async_tx.clone();
+        let wake_for_snap = wake.clone();
         svc.engine.runtime_handle().spawn(async move {
-            while rx.changed().await.is_ok() {
-                wake_for_patch.wake();
+            let mut rx = svc_refresh.subscribe_patches();
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    res = rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {}
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let _ = rx.borrow_and_update();
+                let svc_bg = Arc::clone(&svc_refresh);
+                // A failed blocking read keeps the last UI snapshot; it never falls back to a UI-thread read.
+                let Ok(next) = tokio::task::spawn_blocking(move || svc_bg.read_snapshot()).await else {
+                    continue;
+                };
+                if snap_tx.send(next).is_err() {
+                    break;
+                }
+                wake_for_snap.wake();
             }
         });
         // Periodic wake for idle / background auto-lock evaluation (HC-S45-02).
@@ -533,6 +636,19 @@ impl HandCashTreeApp {
                 wake.wake();
             }
         });
+    }
+
+    /// Adopt wallet snapshots the background refresh loop has read since the last drain.
+    /// Returns true when the adopted snapshot differs from the one on screen.
+    fn drain_snapshot_reads(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(next) = self.snap_async_rx.try_recv() {
+            if next != self.snap {
+                self.snap = next;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Lock the unlocked session immediately if the idle or hidden-window grace deadline has elapsed (HC-S45-02).
@@ -706,7 +822,10 @@ impl HandCashTreeApp {
                     offer_draft,
                 } => {
                     // Drop stale async quote completions after pair/amount edits (`HC-S39-01`).
-                    if self.swap.quote_gen != quote_gen {
+                    let cur_pay = decimal_to_units(self.swap.from, self.swap.amount.trim()).unwrap_or(0);
+                    if self.swap.quote_gen != quote_gen
+                        || request != (self.swap.from, self.swap.to, cur_pay)
+                    {
                         continue;
                     }
                     self.swap.quoting = false;
@@ -722,6 +841,26 @@ impl HandCashTreeApp {
                         self.swap.quoted_at_ms = Some(crate::state::now_ms());
                         self.swap.quoted_request = Some(request);
                         self.swap.status = None;
+                        // Schedule automatic TTL expiry matching `SwapEffect::ScheduleQuoteTtl` (`HC-S34-03`).
+                        if let Some(ref svc) = self.services {
+                            let tx = self.swap_async_tx.clone();
+                            let wake = self.wake_handle.clone();
+                            let ttl_ms = handcash_machines::swap::SWAP_QUOTE_TTL_MS;
+                            svc.engine.runtime_handle().spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(ttl_ms)).await;
+                                let _ = tx.send(SwapAsyncEvent::QuoteExpired { quote_gen });
+                                if let Some(w) = wake {
+                                    w.wake();
+                                }
+                            });
+                        }
+                    }
+                }
+                SwapAsyncEvent::QuoteExpired { quote_gen } => {
+                    if self.swap.quote_gen == quote_gen && !self.swap.executing {
+                        self.swap.clear_quote();
+                        self.swap.status =
+                            Some("Quote expired — fetch a fresh quote before confirming.".into());
                     }
                 }
                 SwapAsyncEvent::ExecuteDone { swap_id, via } => {
@@ -818,10 +957,73 @@ impl HandCashTreeApp {
                     self.collectables.send_busy = false;
                     self.collectables.send_status = Some(err);
                 }
+                SwapAsyncEvent::BntActionDone {
+                    title,
+                    message,
+                    clear_composer,
+                } => {
+                    self.collectables.bnt_busy = false;
+                    self.collectables.bnt_status = Some(message.clone());
+                    if clear_composer {
+                        self.collectables.bnt_recipient.clear();
+                        self.collectables.bnt_amount.clear();
+                    }
+                    if let Some(ref svc) = self.services {
+                        self.snap = svc.read_snapshot();
+                    }
+                    self.toast = Some(ToastNotice {
+                        title,
+                        body: Some(message),
+                        tone: "success",
+                    });
+                }
+                SwapAsyncEvent::BntActionFailed(err) => {
+                    self.collectables.bnt_busy = false;
+                    self.collectables.bnt_status = Some(err);
+                }
                 SwapAsyncEvent::HealthRefreshed => {
                     if let Some(ref svc) = self.services {
                         self.snap = svc.read_snapshot();
                     }
+                }
+                SwapAsyncEvent::RecoverTxDone(summary) => {
+                    self.settings_sub.recover_busy = false;
+                    self.settings_sub.recover_status = Some(summary.clone());
+                    if let Some(ref svc) = self.services {
+                        self.snap = svc.read_snapshot();
+                    }
+                    self.toast = Some(ToastNotice {
+                        title: "Transaction recovery".into(),
+                        body: Some(summary),
+                        tone: "success",
+                    });
+                }
+                SwapAsyncEvent::RecoverTxFailed(err) => {
+                    self.settings_sub.recover_busy = false;
+                    self.settings_sub.recover_status = Some(err.clone());
+                    self.toast = Some(ToastNotice {
+                        title: "Recovery failed".into(),
+                        body: Some(err),
+                        tone: "error",
+                    });
+                }
+                SwapAsyncEvent::ResendNoticeDone(summary) => {
+                    self.settings_sub.resend_busy = false;
+                    self.settings_sub.resend_status = Some(summary.clone());
+                    self.toast = Some(ToastNotice {
+                        title: "Payment notice resent".into(),
+                        body: Some(summary),
+                        tone: "success",
+                    });
+                }
+                SwapAsyncEvent::ResendNoticeFailed(err) => {
+                    self.settings_sub.resend_busy = false;
+                    self.settings_sub.resend_status = Some(err.clone());
+                    self.toast = Some(ToastNotice {
+                        title: "Resend failed".into(),
+                        body: Some(err),
+                        tone: "error",
+                    });
                 }
                 SwapAsyncEvent::HealDone(summary) => {
                     self.settings_sub.heal_busy = false;
@@ -925,6 +1127,7 @@ impl HandCashTreeApp {
             .current_session_summary()
             .map(|s| s.identity_key.to_ascii_lowercase());
         let own_takes = own_taken_of(&svc);
+        let p2p_swaps_on = svc.lab_enabled(LabFeature::P2pAtomicSwaps);
         svc.engine.runtime_handle().spawn(async move {
             let now = crate::state::now_ms();
             let (book_res, exo_res) = tokio::join!(
@@ -970,7 +1173,7 @@ impl HandCashTreeApp {
             } else {
                 None
             };
-            let offer_draft = if ranked.is_empty() {
+            let offer_draft = if p2p_swaps_on && ranked.is_empty() {
                 draft_offer_at_market(
                     from,
                     to,
@@ -1063,6 +1266,9 @@ impl HandCashTreeApp {
         let Some(svc) = self.services.clone() else {
             return;
         };
+        if !svc.lab_enabled(LabFeature::P2pAtomicSwaps) {
+            return;
+        }
         let Some(draft) = self.swap.no_route_draft.clone() else {
             return;
         };
@@ -1087,6 +1293,9 @@ impl HandCashTreeApp {
         let Some(svc) = self.services.clone() else {
             return;
         };
+        if !svc.lab_enabled(LabFeature::P2pAtomicSwaps) {
+            return;
+        }
         self.swap.offers_loading = true;
         self.swap.offers_error = None;
         let tx = self.swap_async_tx.clone();
@@ -1195,7 +1404,11 @@ impl HandCashTreeApp {
         let wake = self.wake_handle.clone();
         let svc_run = Arc::clone(&svc);
         svc.engine.runtime_handle().spawn(async move {
-            serve_swap_settle(&svc_run, true).await;
+            if svc_run.lab_enabled(LabFeature::P2pAtomicSwaps) {
+                serve_swap_settle(&svc_run, true).await;
+            } else {
+                let _ = crate::swap_service::refresh_exolix_swap_records(&svc_run).await;
+            }
             let _ = tx.send(SwapAsyncEvent::SwapsRefreshed);
             if let Some(w) = wake {
                 w.wake();
@@ -1409,6 +1622,22 @@ impl HandCashTreeApp {
                 }
             }
             TreeAction::OpenChild(child) => {
+                if let Some(ref svc) = self.services {
+                    match &child {
+                        NavChild::Messages(_) if !svc.lab_enabled(LabFeature::P2pChatCalls) => {
+                            return false;
+                        }
+                        NavChild::SwapOffers if !svc.lab_enabled(LabFeature::P2pAtomicSwaps) => {
+                            return false;
+                        }
+                        NavChild::Setting(SettingSubpage::ChartApps | SettingSubpage::Statecharts)
+                            if !svc.lab_enabled(LabFeature::DeveloperTools) =>
+                        {
+                            return false;
+                        }
+                        _ => {}
+                    }
+                }
                 self.settings_sub.clear_reveal();
                 if matches!(child, NavChild::SendCollectable(_) | NavChild::SendCollectables(_)) {
                     self.collectables.send_reviewing = false;
@@ -1517,6 +1746,9 @@ impl HandCashTreeApp {
             }
             TreeAction::ToggleInAppBrowser => {
                 if let Some(ref svc) = self.services {
+                    if !svc.lab_enabled(LabFeature::InAppBrowser) {
+                        return false;
+                    }
                     let cur = crate::embedded_webview::is_in_app_browser_enabled(svc);
                     crate::embedded_webview::set_in_app_browser_enabled(svc, !cur);
                     return true;
@@ -1673,14 +1905,162 @@ impl HandCashTreeApp {
                 true
             }
             TreeAction::ReviewBntSend => {
-                let rec = self.collectables.bnt_recipient.trim();
-                self.collectables.bnt_status = if rec.is_empty() {
-                    Some("Enter a BNT recipient first.".to_string())
-                } else {
-                    Some(format!(
-                        "BNT transfer to {rec} validated (signing remains gated)."
-                    ))
+                if self.collectables.bnt_busy {
+                    return false;
+                }
+                let Some(asset_id) = self.collectables.bnt_composing_id.clone() else {
+                    return false;
                 };
+                let rec = self.collectables.bnt_recipient.trim().to_string();
+                if rec.is_empty() {
+                    self.collectables.bnt_status = Some("Enter a recipient $handle or identity key first.".to_string());
+                    return true;
+                }
+                let Some(asset) = self.snap.bnt_assets.iter().find(|a| a.asset_id == asset_id).cloned() else {
+                    self.collectables.bnt_status = Some("Asset is no longer in wallet snapshot.".to_string());
+                    return true;
+                };
+                let raw_amt = self.collectables.bnt_amount.trim().to_string();
+                let units_str = if asset.kind == "item" {
+                    "1".to_string()
+                } else {
+                    match parse_bnt_ui_units(&raw_amt, asset.dec) {
+                        Ok(u) => u.to_string(),
+                        Err(e) => {
+                            self.collectables.bnt_status = Some(e);
+                            return true;
+                        }
+                    }
+                };
+                let Some(svc) = self.services.clone() else {
+                    return false;
+                };
+                self.collectables.bnt_busy = true;
+                self.collectables.bnt_status = Some(if asset.mode == "countersign" {
+                    "Submitting countersigned IPT transfer…".to_string()
+                } else {
+                    "Signing and broadcasting BNT transfer…".to_string()
+                });
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let mode = asset.mode.clone();
+                let label = asset.sym.clone().or(asset.name.clone()).unwrap_or_else(|| asset_id.clone());
+                let svc_run = Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
+                        let active = {
+                            let guard = svc_run.session.lock().map_err(|_| "Session lock error".to_string())?;
+                            let a = guard.as_ref().ok_or_else(|| "Unlock the wallet first.".to_string())?;
+                            (a.summary.clone(), a.deriver.clone())
+                        };
+                        let recipient_key = crate::ui::collectables_extra::resolve_bnt_recipient_key(&svc_run, &active.0, &rec)?;
+                        let body = serde_json::json!({
+                            "assetId": asset_id,
+                            "recipient": recipient_key,
+                            "amount": units_str,
+                        });
+                        let reply = if mode == "countersign" {
+                            crate::bnt_native::transfer_countersigned_asset(&svc_run, &active.0, &active.1, &body, Some("handcash".to_string()))
+                        } else {
+                            crate::bnt_native::transfer_bnt_asset(&svc_run, &active.0, &active.1, &body, Some("handcash".to_string()))
+                        };
+                        let parsed: serde_json::Value = serde_json::from_str(&reply.body).unwrap_or(serde_json::Value::Null);
+                        if reply.status != 200 {
+                            let desc = parsed.get("description").and_then(serde_json::Value::as_str).unwrap_or(&reply.body);
+                            return Err(desc.to_string());
+                        }
+                        if parsed.get("status").and_then(serde_json::Value::as_str) == Some("proposal") {
+                            let req_id = parsed.get("requestId").and_then(serde_json::Value::as_str).unwrap_or("");
+                            let short = if req_id.len() > 12 { &req_id[..12] } else { req_id };
+                            Ok((format!("IPT proposal sent ({label})"), format!("Awaiting issuer countersignature ({short}…).")))
+                        } else {
+                            let txid = parsed.get("txid").and_then(serde_json::Value::as_str).unwrap_or("");
+                            let short = if txid.len() > 14 { format!("{}…{}", &txid[..8], &txid[txid.len() - 4..]) } else { txid.to_string() };
+                            Ok((format!("Sent {label}"), format!("Transfer complete ({short}).")))
+                        }
+                    }).await;
+                    let ev = match res {
+                        Ok(Ok((title, message))) => SwapAsyncEvent::BntActionDone { title, message, clear_composer: true },
+                        Ok(Err(e)) => SwapAsyncEvent::BntActionFailed(e),
+                        Err(e) => SwapAsyncEvent::BntActionFailed(format!("Transfer task failed: {e}")),
+                    };
+                    let _ = tx.send(ev);
+                    if let Some(w) = wake { w.wake(); }
+                });
+                true
+            }
+            TreeAction::RenewIptBeacon(asset_id) => {
+                if self.collectables.bnt_busy {
+                    return false;
+                }
+                let Some(svc) = self.services.clone() else {
+                    return false;
+                };
+                self.collectables.bnt_busy = true;
+                self.collectables.bnt_status = Some("Renewing IPT liveness beacon…".to_string());
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let svc_run = Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
+                        let active = {
+                            let guard = svc_run.session.lock().map_err(|_| "Session lock error".to_string())?;
+                            let a = guard.as_ref().ok_or_else(|| "Unlock the wallet first.".to_string())?;
+                            (a.summary.clone(), a.deriver.clone())
+                        };
+                        let reply = crate::bnt_native::renew_ipt_beacon(&svc_run, &active.0, &active.1, &serde_json::json!({ "assetId": asset_id }), Some("handcash".to_string()));
+                        let parsed: serde_json::Value = serde_json::from_str(&reply.body).unwrap_or(serde_json::Value::Null);
+                        if reply.status != 200 {
+                            return Err(parsed.get("description").and_then(serde_json::Value::as_str).unwrap_or(&reply.body).to_string());
+                        }
+                        let tip = parsed.get("beaconTip").and_then(serde_json::Value::as_str).unwrap_or("");
+                        Ok(("IPT beacon renewed".to_string(), format!("Beacon live at {tip}")))
+                    }).await;
+                    let ev = match res {
+                        Ok(Ok((title, message))) => SwapAsyncEvent::BntActionDone { title, message, clear_composer: false },
+                        Ok(Err(e)) => SwapAsyncEvent::BntActionFailed(e),
+                        Err(e) => SwapAsyncEvent::BntActionFailed(format!("Beacon renewal failed: {e}")),
+                    };
+                    let _ = tx.send(ev);
+                    if let Some(w) = wake { w.wake(); }
+                });
+                true
+            }
+            TreeAction::RetireIptAsset(asset_id) => {
+                if self.collectables.bnt_busy {
+                    return false;
+                }
+                let Some(svc) = self.services.clone() else {
+                    return false;
+                };
+                self.collectables.bnt_busy = true;
+                self.collectables.bnt_status = Some("Retiring IPT beacon…".to_string());
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let svc_run = Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
+                        let active = {
+                            let guard = svc_run.session.lock().map_err(|_| "Session lock error".to_string())?;
+                            let a = guard.as_ref().ok_or_else(|| "Unlock the wallet first.".to_string())?;
+                            (a.summary.clone(), a.deriver.clone())
+                        };
+                        let reply = crate::bnt_native::retire_countersigned_asset(&svc_run, &active.0, &active.1, &serde_json::json!({ "assetId": asset_id }), Some("handcash".to_string()));
+                        let parsed: serde_json::Value = serde_json::from_str(&reply.body).unwrap_or(serde_json::Value::Null);
+                        if reply.status != 200 {
+                            return Err(parsed.get("description").and_then(serde_json::Value::as_str).unwrap_or(&reply.body).to_string());
+                        }
+                        let txid = parsed.get("txid").and_then(serde_json::Value::as_str).unwrap_or("");
+                        Ok(("IPT retired".to_string(), format!("Asset released on-chain ({txid}).")))
+                    }).await;
+                    let ev = match res {
+                        Ok(Ok((title, message))) => SwapAsyncEvent::BntActionDone { title, message, clear_composer: false },
+                        Ok(Err(e)) => SwapAsyncEvent::BntActionFailed(e),
+                        Err(e) => SwapAsyncEvent::BntActionFailed(format!("Retire failed: {e}")),
+                    };
+                    let _ = tx.send(ev);
+                    if let Some(w) = wake { w.wake(); }
+                });
                 true
             }
             TreeAction::OpenInMarket => {
@@ -1726,9 +2106,24 @@ impl HandCashTreeApp {
                 false
             }
             TreeAction::ReviewSwap => {
-                if self.swap.ranked_routes.get(self.swap.picked).is_some() {
+                let pay_units = decimal_to_units(self.swap.from, self.swap.amount.trim()).unwrap_or(0);
+                let ttl_ms = handcash_machines::swap::SWAP_QUOTE_TTL_MS as i64;
+                let matches_req = pay_units > 0
+                    && self.swap.quoted_request == Some((self.swap.from, self.swap.to, pay_units));
+                let is_fresh = self
+                    .swap
+                    .quoted_at_ms
+                    .is_some_and(|t| crate::state::now_ms().saturating_sub(t) < ttl_ms);
+                if self.swap.ranked_routes.get(self.swap.picked).is_some() && matches_req && is_fresh {
                     self.swap.reviewing = true;
                     self.swap.status = None;
+                } else if !self.swap.ranked_routes.is_empty() {
+                    self.swap.clear_quote();
+                    self.swap.status = Some(if !matches_req {
+                        "Quote invalidated by edit — fetch a fresh quote.".into()
+                    } else {
+                        "Quote expired — fetch a fresh quote before reviewing.".into()
+                    });
                 } else {
                     self.spawn_swap_quote();
                 }
@@ -1968,13 +2363,59 @@ impl HandCashTreeApp {
                 true
             }
             TreeAction::CheckRecoverTx => {
-                let raw = self.settings_sub.recover_tx_input.trim();
+                if self.settings_sub.recover_busy {
+                    return false;
+                }
+                let raw = self.settings_sub.recover_tx_input.trim().to_string();
                 let valid = raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit());
-                self.settings_sub.recover_status = if valid {
-                    Some("Transaction ID format valid. Ready for recovery scan.".to_string())
-                } else {
-                    Some("Enter a 64-character hexadecimal transaction ID.".to_string())
+                if !valid {
+                    self.settings_sub.recover_status =
+                        Some("Enter a 64-character hexadecimal transaction ID.".to_string());
+                    return true;
+                }
+                let Some(svc) = self.services.clone() else {
+                    return false;
                 };
+                self.settings_sub.recover_busy = true;
+                self.settings_sub.recover_status =
+                    Some("Scanning transaction for BSV payments, 1Sat items, and same-vault notices…".into());
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let svc_run = Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    let ev = match svc_run.recover_from_tx_async(&raw).await {
+                        Ok(summary) => SwapAsyncEvent::RecoverTxDone(summary),
+                        Err(err) => SwapAsyncEvent::RecoverTxFailed(err),
+                    };
+                    let _ = tx.send(ev);
+                    if let Some(w) = wake {
+                        w.wake();
+                    }
+                });
+                true
+            }
+            TreeAction::ResendBrc29Notice(raw_txid) => {
+                if self.settings_sub.resend_busy {
+                    return false;
+                }
+                let Some(svc) = self.services.clone() else {
+                    return false;
+                };
+                self.settings_sub.resend_busy = true;
+                self.settings_sub.resend_status = Some("Resending BRC-29 payment notice…".into());
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let svc_run = Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    let ev = match svc_run.resend_brc29_payment_notice_async(&raw_txid).await {
+                        Ok(summary) => SwapAsyncEvent::ResendNoticeDone(summary),
+                        Err(err) => SwapAsyncEvent::ResendNoticeFailed(err),
+                    };
+                    let _ = tx.send(ev);
+                    if let Some(w) = wake {
+                        w.wake();
+                    }
+                });
                 true
             }
             TreeAction::RefreshDependencyHealth => {
@@ -2513,12 +2954,8 @@ impl AeonTreeApp for HandCashTreeApp {
                     self.pending_permission = next_perm;
                     changed = true;
                 }
-                if let Some(ref svc) = self.services {
-                    let next_snap = svc.read_snapshot();
-                    if next_snap != self.snap {
-                        self.snap = next_snap;
-                        changed = true;
-                    }
+                if self.drain_snapshot_reads() {
+                    changed = true;
                 }
                 if changed {
                     EventResponse::rebuild()
@@ -2660,6 +3097,26 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("hc-tree-ui-{tag}-{nanos}"))
+    }
+
+    #[test]
+    fn drain_snapshot_reads_adopts_only_changed_snapshots() {
+        let (_phase_tx, phase_rx) =
+            tokio::sync::watch::channel(StartupPhase::Failed("test".to_string()));
+        let mut app = HandCashTreeApp::from_startup_rx(phase_rx);
+        assert!(!app.drain_snapshot_reads(), "no background reads queued yet");
+
+        let mut next = app.snap.clone();
+        next.bridge_online = !next.bridge_online;
+        app.snap_async_tx.send(next.clone()).unwrap();
+        assert!(app.drain_snapshot_reads(), "a changed snapshot is adopted");
+        assert_eq!(app.snap, next);
+
+        app.snap_async_tx.send(next.clone()).unwrap();
+        assert!(
+            !app.drain_snapshot_reads(),
+            "an identical snapshot does not force a rebuild"
+        );
     }
 
     fn node_has_exact_text(host: &AeonTreeHost<HandCashTreeApp>, id: NodeId, label: &str) -> bool {
@@ -2943,6 +3400,8 @@ mod tests {
                 min: 1_000_000,
                 max: 1_000_000_000,
                 fetched_at_ms: crate::state::now_ms(),
+                provider: "exolix".into(),
+                rate_id: None,
             },
             pay: 25_000_000,
             receive: 50_000_000,
@@ -3017,12 +3476,15 @@ mod tests {
         click_node(&mut host, conf_burn);
         assert!(tree_contains_text(&host, "Burn of 1 item(s) verified"));
 
-        // --- P2P Messages ---
+        // --- P2P Messages (gated behind LabFeature::P2pChatCalls) ---
         let friend = svc
             .add_friend(&format!("02{}", "11".repeat(32)), Some("Bob"))
             .unwrap();
         let friends_tab = find_button_by_text(&host, "Friends");
         click_node(&mut host, friends_tab);
+        assert!(!tree_contains_text(&host, "Messages"));
+        svc.set_lab_enabled(LabFeature::P2pChatCalls, true);
+        host.wake();
         let msg_btn = find_button_by_text(&host, "Message");
         click_node(&mut host, msg_btn);
         assert!(tree_contains_text(&host, "P2P Messages"));
@@ -3506,6 +3968,328 @@ mod tests {
         assert_eq!(*app.dev_keys.action_machine.state(), handcash_machines::async_action::AsyncActionState::Idle);
         let env_after = crate::dev_keys::export_dev_key_config(&svc, 1).expect("export after revoke");
         assert!(!env_after.contains("SERVER_CERTIFICATE="), "revoked cert must be omitted from export");
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m3_labs_cut_list_defaults_off_and_gates_ui_and_pollers() {
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::brc100_native::cancel_all_pending_permissions();
+        let (dir, svc, mut host) = setup_unlocked_host("m3_labs_cut_list");
+
+        // 1. All 7 LabFeature flags default off in clean handcash.labs.v1.
+        assert_eq!(LabFeature::ALL.len(), 7);
+        for feat in LabFeature::ALL {
+            assert!(!svc.lab_enabled(feat), "{feat:?} must default off");
+            assert!(!crate::state::lab_flag_in(None, feat));
+            assert!(!crate::state::lab_flag_in(Some("{}"), feat));
+        }
+        assert_eq!(LabFeature::P2pChatCalls.key(), "p2pChatCalls");
+        assert_eq!(LabFeature::InAppBrowser.key(), "inAppBrowser");
+        assert_eq!(LabFeature::P2pAtomicSwaps.key(), "p2pAtomicSwaps");
+        assert_eq!(LabFeature::DeveloperTools.key(), "developerTools");
+
+        // 2. Friends stays in core, but Messages/Message buttons are hidden behind P2pChatCalls.
+        let _friend = svc
+            .add_friend(&format!("02{}", "22".repeat(32)), Some("Alice"))
+            .unwrap();
+        let friends_tab = find_button_by_text(&host, "Friends");
+        click_node(&mut host, friends_tab);
+        assert!(tree_contains_text(&host, "Friends"));
+        assert!(tree_contains_text(&host, "Alice"));
+        assert!(!tree_contains_text(&host, "Messages"));
+        assert!(!tree_contains_text(&host, "Message"));
+
+        // Direct open of Messages is refused while P2pChatCalls is off.
+        assert!(!host.app.apply_action(TreeAction::OpenChild(NavChild::Messages(None))));
+        assert!(host.app.nav_child.is_none());
+
+        // 3. Swap (Exolix) stays in core, but Offers book / SwapOffers is hidden behind P2pAtomicSwaps.
+        let swap_btn = find_button_by_text(&host, "SWAP");
+        click_node(&mut host, swap_btn);
+        assert!(tree_contains_text(&host, "Swap coins"));
+        assert!(!tree_contains_text(&host, "Offers book"));
+        assert!(!host.app.apply_action(TreeAction::OpenChild(NavChild::SwapOffers)));
+        let back_swap = find_button_by_text(&host, "Back");
+        click_node(&mut host, back_swap);
+
+        // 4. Settings hides Browser: In-app/System, Apps (ChartApps), and Statecharts by default.
+        let settings_tab = find_button_by_text(&host, "Settings");
+        click_node(&mut host, settings_tab);
+        assert!(!tree_contains_text(&host, "Browser: System"));
+        assert!(!tree_contains_text(&host, "Browser: In-app"));
+        assert!(!tree_contains_text(&host, "Statecharts"));
+        assert!(!host.app.apply_action(TreeAction::ToggleInAppBrowser));
+        assert!(!host.app.apply_action(TreeAction::OpenChild(NavChild::Setting(
+            SettingSubpage::Statecharts
+        ))));
+        assert!(!host.app.apply_action(TreeAction::OpenChild(NavChild::Setting(
+            SettingSubpage::ChartApps
+        ))));
+
+        // 5. Disabled P2pChatCalls skips chat/call inbox polling without touching network.
+        let chat_res = svc
+            .engine
+            .runtime_handle()
+            .block_on(crate::p2p_chat_calls::poll_chat_inbox_once(&svc));
+        let call_res = svc
+            .engine
+            .runtime_handle()
+            .block_on(crate::p2p_chat_calls::poll_call_signals_once(&svc));
+        assert_eq!(chat_res.expect("chat poll skip"), 0);
+        assert_eq!(call_res.expect("call poll skip"), 0);
+
+        // 6. Turning Labs flags on exposes their UI entry points cleanly.
+        svc.set_lab_enabled(LabFeature::InAppBrowser, true);
+        svc.set_lab_enabled(LabFeature::DeveloperTools, true);
+        host.wake();
+        assert!(tree_contains_text(&host, "Browser: System"));
+        assert!(tree_contains_text(&host, "Statecharts"));
+
+        svc.set_lab_enabled(LabFeature::P2pAtomicSwaps, true);
+        let swap_btn2 = find_button_by_text(&host, "SWAP");
+        click_node(&mut host, swap_btn2);
+        assert!(tree_contains_text(&host, "Offers book"));
+
+        svc.set_lab_enabled(LabFeature::P2pChatCalls, true);
+        let back_swap2 = find_button_by_text(&host, "Back");
+        click_node(&mut host, back_swap2);
+        let friends_tab2 = find_button_by_text(&host, "Friends");
+        click_node(&mut host, friends_tab2);
+        assert!(tree_contains_text(&host, "Messages"));
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hc_s39_01_native_swap_quote_disarms_on_edit_and_ttl_expiry() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-native-swap-s39-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (_summary, _) = svc
+            .create_vault("alice", "StrongPass1234!", "main")
+            .unwrap();
+        let mut app = HandCashTreeApp::with_services(svc.clone());
+        app.swap.from = MarketCoin::Bsv;
+        app.swap.to = MarketCoin::Ltc;
+        app.swap.amount = "0.01".into();
+        let pay = decimal_to_units(MarketCoin::Bsv, "0.01").unwrap();
+        let gen1 = app.swap.quote_gen;
+        let route = RankedSwapRoute::Exolix {
+            quote: crate::swap_service::ExolixQuote {
+                from: MarketCoin::Bsv,
+                to: MarketCoin::Ltc,
+                pay,
+                receive: 50_000,
+                min: 10_000,
+                max: 100_000_000,
+                fetched_at_ms: crate::state::now_ms(),
+                provider: "exolix".into(),
+                rate_id: None,
+            },
+            pay,
+            receive: 50_000,
+            net: 50_000,
+        };
+
+        // 1. Fresh QuoteLoaded arms the quote and allows ReviewSwap.
+        let _ = app.swap_async_tx.send(SwapAsyncEvent::QuoteLoaded {
+            quote_gen: gen1,
+            request: (MarketCoin::Bsv, MarketCoin::Ltc, pay),
+            ranked: vec![route.clone()],
+            refusal_detail: None,
+            offer_draft: None,
+        });
+        assert!(app.drain_swap_async_events());
+        assert_eq!(app.swap.ranked_routes.len(), 1);
+        assert!(app.apply_action(TreeAction::ReviewSwap));
+        assert!(app.swap.reviewing);
+
+        // 2. Editing pair disarms live quote immediately (`HC-S39-01`) and drops late completions.
+        assert!(app.apply_action(TreeAction::SetSwapTo(MarketCoin::Btc)));
+        assert!(!app.swap.reviewing);
+        assert!(app.swap.ranked_routes.is_empty());
+        assert_ne!(app.swap.quote_gen, gen1);
+        let _ = app.swap_async_tx.send(SwapAsyncEvent::QuoteLoaded {
+            quote_gen: gen1,
+            request: (MarketCoin::Bsv, MarketCoin::Ltc, pay),
+            ranked: vec![route.clone()],
+            refusal_detail: None,
+            offer_draft: None,
+        });
+        assert!(app.drain_swap_async_events());
+        assert!(app.swap.ranked_routes.is_empty());
+
+        // 3. TTL expiry event disarms live quote (`HC-S34-03`).
+        let gen2 = app.swap.quote_gen;
+        let _ = app.swap_async_tx.send(SwapAsyncEvent::QuoteLoaded {
+            quote_gen: gen2,
+            request: (MarketCoin::Bsv, MarketCoin::Btc, pay),
+            ranked: vec![route.clone()],
+            refusal_detail: None,
+            offer_draft: None,
+        });
+        assert!(app.drain_swap_async_events());
+        assert_eq!(app.swap.ranked_routes.len(), 1);
+        let _ = app.swap_async_tx.send(SwapAsyncEvent::QuoteExpired { quote_gen: gen2 });
+        assert!(app.drain_swap_async_events());
+        assert!(app.swap.ranked_routes.is_empty());
+        assert!(app.swap.status.as_deref().is_some_and(|s| s.contains("expired")));
+
+        // 4. Stale quoted_at_ms blocks ReviewSwap and ConfirmSwap.
+        app.swap.ranked_routes = vec![route];
+        app.swap.quoted_request = Some((MarketCoin::Bsv, MarketCoin::Btc, pay));
+        app.swap.quoted_at_ms =
+            Some(crate::state::now_ms() - handcash_machines::swap::SWAP_QUOTE_TTL_MS as i64 - 1_000);
+        assert!(app.apply_action(TreeAction::ReviewSwap));
+        assert!(!app.swap.reviewing);
+        assert!(app.swap.ranked_routes.is_empty());
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pure_aeon_tree_ipt_badges_and_issuer_actions() {
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        crate::brc100_native::cancel_all_pending_permissions();
+        let dir = temp_dir("ipt-aeon-badges");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (summary, _phrase) = svc.create_vault("alice", "StrongPass1234!", "main").unwrap();
+
+        // Seed a countersigned IPT asset in the durable ledger as issuer.
+        let deploy_txid = "33".repeat(32);
+        let bcn_op = format!("{}_0", "44".repeat(32));
+        let validated = crate::bnt_native::validate_issue_countersigned_args(
+            &serde_json::json!({
+                "kind": "token",
+                "sym": "GOLDIPT",
+                "supply": "500",
+                "bcn": bcn_op,
+            }),
+            &summary.identity_key,
+        )
+        .expect("valid IPT args");
+        let asset_id = crate::bnt_native::bnt_asset_id(&deploy_txid, 0).unwrap();
+        crate::bnt_native::update_ledger(&svc, &summary, |led| {
+            led.deploys.push(crate::bnt_native::StoredBntDeploy {
+                asset_id: asset_id.clone(),
+                txid: deploy_txid.clone(),
+                vout: 0,
+                fields: validated.fields.clone(),
+                supply: 500,
+                created_at_ms: crate::state::now_ms(),
+                countersigned: true,
+                phase: Some("active".to_string()),
+                release_custody: Some("issuer-only".to_string()),
+            });
+            led.rows.push(crate::bnt_native::StoredBntRow {
+                outpoint: format!("{deploy_txid}.0"),
+                txid: deploy_txid.clone(),
+                vout: 0,
+                satoshis: 1,
+                asset_id: asset_id.clone(),
+                basket: "iptft".to_string(),
+                form: "deploy".to_string(),
+                amount: 500,
+                authority: false,
+                issued: None,
+                locking_script_hex: "00".to_string(),
+                derivation_prefix: "p".to_string(),
+                derivation_suffix: "s".to_string(),
+                spent: false,
+            });
+            Ok(())
+        })
+        .unwrap();
+
+        let mut host = AeonTreeHost::new(HandCashTreeApp::with_services(svc.clone()), 1120.0, 760.0);
+        let collect_btn = find_button_by_text(&host, "Collect");
+        click_node(&mut host, collect_btn);
+
+        // IPT row must display `[IPT]`, `GOLDIPT`, `issuer-accepted`, and `beacon: live`.
+        assert!(tree_contains_text(&host, "[IPT] GOLDIPT"), "missing IPT badge row");
+        assert!(tree_contains_text(&host, "issuer-accepted"), "missing issuer-accepted badge");
+        assert!(tree_contains_text(&host, "beacon: live"), "missing beacon: live badge");
+
+        // Clicking the IPT row opens the composer with Send IPT, Renew beacon, and Retire IPT actions.
+        let ipt_btn = host
+            .session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| {
+                matches!(&n.kind, aeon_native::NodeKind::Element { tag } if tag == "button")
+                    && n.children.iter().any(|&cid| {
+                        matches!(
+                            host.session.tree.get(cid).map(|c| &c.kind),
+                            Some(aeon_native::NodeKind::Text { content }) if content.starts_with("[IPT] GOLDIPT")
+                        )
+                    })
+            })
+            .map(|n| n.id)
+            .expect("IPT row button");
+        click_node(&mut host, ipt_btn);
+        assert!(tree_contains_text(&host, "Transfer IPT: GOLDIPT"));
+        assert!(tree_contains_text(&host, "Send IPT"));
+        assert!(tree_contains_text(&host, "Renew beacon"));
+        assert!(tree_contains_text(&host, "Retire IPT"));
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_ui_recover_tx_and_resend_brc29_notice_ui() {
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("recover-resend");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (sum, _phrase) = svc.create_vault("alice", "StrongPass1234!", "main").unwrap();
+        crate::messagebox::save_brc29_payment_notice(
+            &svc,
+            &sum.chain,
+            &sum.identity_key,
+            crate::messagebox::StoredPeerBrc29Notice {
+                txid: "92f5b56c5fcab1e79c278ba089be80f02e332e8fa888dcd30b8fe0a53895815c".into(),
+                output_index: 3,
+                satoshis: 1_390_821,
+                recipient_identity_key: "03".to_string() + &"aa".repeat(32),
+                derivation_prefix: "p1".into(),
+                derivation_suffix: "s1".into(),
+                messagebox: None,
+                memo: String::new(),
+                status: "delivered".into(),
+                created_at_ms: 1_797_092_524_701,
+                delivered_at_ms: Some(1_797_164_647_395),
+            },
+        );
+        let mut host = AeonTreeHost::new(HandCashTreeApp::with_services(svc.clone()), 1120.0, 760.0);
+        let settings_btn = find_button_by_text(&host, "Settings");
+        click_node(&mut host, settings_btn);
+        let recover_nav = find_button_by_text(&host, "Recover from transaction");
+        click_node(&mut host, recover_nav);
+
+        assert!(tree_contains_text(&host, "Recover transaction"));
+        assert!(!tree_contains_text(&host, "Validate txid"));
+        assert!(tree_contains_text(&host, "Resend sent BRC-29 payment notice"));
+        assert!(tree_contains_text(&host, "1390821 sats"));
+        assert!(tree_contains_text(&host, "Resend notice"));
+
+        // Invalid txid still produces immediate validation feedback without crashing.
+        host.app.settings_sub.recover_tx_input = "not-a-txid".into();
+        let recover_btn = find_button_by_text(&host, "Recover transaction");
+        click_node(&mut host, recover_btn);
+        assert!(tree_contains_text(&host, "Enter a 64-character hexadecimal transaction ID."));
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);

@@ -699,6 +699,65 @@ impl Brc100Bridge {
         // while a scan-login or LAN device-pairing session holds a DevicePeerLease.
         *self.device_peer_port.lock().unwrap() = peer_port;
 
+        // Spawn a lightweight wake-from-sleep watchdog: when the OS suspends and resumes
+        // (wall-clock jump > 15s relative to the 5s poll cadence), probe the loopback HTTP
+        // listener and rebind automatically if the socket died across sleep.
+        {
+            let watch_running = Arc::clone(&running);
+            let watch_bridge = Arc::clone(self);
+            let watch_http = http_port;
+            let watch_https = https_port;
+            let watch_peer = peer_port;
+            let watch_v6 = bind_ipv6;
+            if let Ok(handle) = thread::Builder::new()
+                .name("brc100-wake-watchdog".into())
+                .spawn(move || {
+                    let mut last_wall = std::time::SystemTime::now();
+                    while watch_running.load(Ordering::Relaxed) {
+                        for _ in 0..50 {
+                            if !watch_running.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                        let now_wall = std::time::SystemTime::now();
+                        let wall_gap = now_wall
+                            .duration_since(last_wall)
+                            .unwrap_or_default();
+                        last_wall = now_wall;
+                        if wall_gap > Duration::from_secs(15)
+                            && !watch_bridge.probe_loopback_http()
+                        {
+                            watch_bridge.log.append(
+                                "warn",
+                                "brc100",
+                                &format!(
+                                    "Wake-from-sleep gap ({}s) left bridge unreachable; restarting listeners",
+                                    wall_gap.as_secs()
+                                ),
+                            );
+                            // Detach restart onto a fresh thread so `stop()` can join this watchdog.
+                            let restart_bridge = Arc::clone(&watch_bridge);
+                            let _ = thread::Builder::new()
+                                .name("brc100-wake-restart".into())
+                                .spawn(move || {
+                                    restart_bridge.stop();
+                                    restart_bridge.start_with_ports(
+                                        watch_http,
+                                        watch_https,
+                                        watch_peer,
+                                        watch_v6,
+                                    );
+                                });
+                            return;
+                        }
+                    }
+                })
+            {
+                threads.push(handle);
+            }
+        }
+
         *self.servers.lock().unwrap() = Some(RunningServers {
             running,
             addrs,
@@ -717,6 +776,32 @@ impl Brc100Bridge {
             s.error = None;
         }
         self.emit("bridge-status", self.status_snapshot());
+    }
+
+    /// Probe the currently bound loopback HTTP listener with a short TCP connect.
+    pub fn probe_loopback_http(&self) -> bool {
+        let port = self.bound_endpoints.lock().unwrap().http_port;
+        if port == 0 {
+            return false;
+        }
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+    }
+
+    /// Verify the local BRC-100 bridge is reachable (e.g. after OS wake-from-sleep),
+    /// restarting listeners on the default ports if the socket died. Returns `true` if online.
+    pub fn ensure_healthy_or_restart(self: &Arc<Self>) -> bool {
+        if self.probe_loopback_http() {
+            return true;
+        }
+        self.log.append(
+            "warn",
+            "brc100",
+            "Bridge loopback probe failed; restarting BRC-100 listeners",
+        );
+        self.stop();
+        self.start_if_needed();
+        self.probe_loopback_http()
     }
 
     pub fn stop(&self) {
@@ -1039,11 +1124,11 @@ impl Brc100Bridge {
             let write_res = if Self::is_brc185_path(&req.path) {
                 self.handle_brc185_request(reader.get_mut(), &req, is_https, local_port, keep_alive)
             } else {
-                // Legacy routes enforce loopback Host validation and strict exact-origin CORS reflection
-                // (never wildcard `*`, never opaque `Origin: null`).
+                // Legacy routes enforce loopback Host + exact bound port validation (DNS rebinding
+                // protection) and strict exact-origin CORS reflection (never wildcard `*`, never `null`).
                 if let Err(msg) = validate_loopback_host_header(
                     req.headers.get("host").map(String::as_str),
-                    0,
+                    local_port,
                     is_https,
                 ) {
                     let body = with_wallet_failure(
@@ -2045,14 +2130,16 @@ mod tests {
             .unwrap()
             .trim_start_matches("https://");
 
-        // 1. /health over HTTP
+        // 1. /health over HTTP (with RFC 9110 Host: <addr> matching bound port)
         let health = raw_http_request(
             http_addr,
-            "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            &format!("GET /health HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\n\r\n"),
         );
         assert!(health.contains("200 OK"), "{health}");
         assert!(health.contains("handcash-brc100"), "{health}");
         assert!(health.contains("Access-Control-Allow-Private-Network: true"), "{health}");
+        assert!(bridge.probe_loopback_http());
+        assert!(bridge.ensure_healthy_or_restart());
 
         // 2. /manifest.json over real TLS (HTTPS)
         let mat = tls_cert::load_or_create_cert(&dir).unwrap();
@@ -2069,8 +2156,11 @@ mod tests {
         tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let conn = ClientConnection::new(client_cfg, ServerName::try_from("localhost").unwrap()).unwrap();
         let mut tls = StreamOwned::new(conn, tcp);
-        tls.write_all(b"GET /manifest.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .unwrap();
+        tls.write_all(
+            format!("GET /manifest.json HTTP/1.1\r\nHost: {https_addr}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
         let mut tls_out = String::new();
         let _ = tls.read_to_string(&mut tls_out);
         assert!(tls_out.contains("200 OK"), "{tls_out}");
@@ -2079,16 +2169,16 @@ mod tests {
         // 3. Renderer round-trip for /getVersion
         let ver = raw_http_request(
             http_addr,
-            "POST /getVersion HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            &format!("POST /getVersion HTTP/1.1\r\nHost: {http_addr}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"),
         );
         assert!(ver.contains("200 OK"), "{ver}");
         assert!(ver.contains(r#""echoPath":"/getVersion""#), "{ver}");
 
         // 3b. OPTIONS CORS preflight reflects validated exact Origin (never wildcard `*`),
-        // rejects opaque Origin: null and non-loopback Host, and non-POST BRC-100 verbs return 405.
+        // rejects opaque Origin: null, non-loopback Host, and mismatched Host port, and non-POST BRC-100 verbs return 405.
         let preflight = raw_http_request(
             http_addr,
-            "OPTIONS /getVersion HTTP/1.1\r\nHost: localhost\r\nOrigin: https://app.example\r\nConnection: close\r\n\r\n",
+            &format!("OPTIONS /getVersion HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: https://app.example\r\nConnection: close\r\n\r\n"),
         );
         assert!(preflight.contains("200 OK"), "{preflight}");
         assert!(preflight.contains("Access-Control-Allow-Origin: https://app.example"), "{preflight}");
@@ -2096,14 +2186,14 @@ mod tests {
 
         let no_origin_preflight = raw_http_request(
             http_addr,
-            "OPTIONS /getVersion HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            &format!("OPTIONS /getVersion HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\n\r\n"),
         );
         assert!(no_origin_preflight.contains("200 OK"), "{no_origin_preflight}");
         assert!(!no_origin_preflight.contains("Access-Control-Allow-Origin:"), "{no_origin_preflight}");
 
         let null_origin = raw_http_request(
             http_addr,
-            "OPTIONS /getVersion HTTP/1.1\r\nHost: localhost\r\nOrigin: null\r\nConnection: close\r\n\r\n",
+            &format!("OPTIONS /getVersion HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: null\r\nConnection: close\r\n\r\n"),
         );
         assert!(null_origin.contains("403 Forbidden"), "{null_origin}");
         assert!(!null_origin.contains("Access-Control-Allow-Origin:"), "{null_origin}");
@@ -2115,9 +2205,16 @@ mod tests {
         assert!(evil_host.contains("403 Forbidden"), "{evil_host}");
         assert!(evil_host.contains("INVALID_HOST"), "{evil_host}");
 
+        let wrong_port_host = raw_http_request(
+            http_addr,
+            "POST /getVersion HTTP/1.1\r\nHost: localhost:9999\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        assert!(wrong_port_host.contains("403 Forbidden"), "{wrong_port_host}");
+        assert!(wrong_port_host.contains("INVALID_HOST"), "{wrong_port_host}");
+
         let bad_get = raw_http_request(
             http_addr,
-            "GET /getVersion HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            &format!("GET /getVersion HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\n\r\n"),
         );
         assert!(bad_get.contains("405 Method Not Allowed"), "{bad_get}");
         assert!(bad_get.contains("Allow: POST, OPTIONS"), "{bad_get}");
@@ -2125,7 +2222,7 @@ mod tests {
 
         let bad_put = raw_http_request(
             http_addr,
-            "PUT /createAction HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            &format!("PUT /createAction HTTP/1.1\r\nHost: {http_addr}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"),
         );
         assert!(bad_put.contains("405 Method Not Allowed"), "{bad_put}");
         assert!(bad_put.contains("METHOD_NOT_ALLOWED"), "{bad_put}");
@@ -2231,7 +2328,7 @@ mod tests {
         for i in 0..20 {
             let conn = if i == 19 { "close" } else { "keep-alive" };
             let req = format!(
-                "POST /getPublicKey HTTP/1.1\r\nHost: localhost\r\nConnection: {conn}\r\nContent-Length: 2\r\n\r\n{{}}"
+                "POST /getPublicKey HTTP/1.1\r\nHost: {http_addr}\r\nConnection: {conn}\r\nContent-Length: 2\r\n\r\n{{}}"
             );
             reader.get_mut().write_all(req.as_bytes()).unwrap();
             reader.get_mut().flush().unwrap();

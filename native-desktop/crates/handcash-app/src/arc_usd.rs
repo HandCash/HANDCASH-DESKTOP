@@ -403,6 +403,12 @@ impl ArcRpcClient {
     pub async fn eth_get_transaction_receipt(&self, tx_hash: &str) -> Result<Value, String> {
         self.call("eth_getTransactionReceipt", json!([tx_hash])).await
     }
+
+    pub async fn eth_block_number(&self) -> Result<u64, String> {
+        let val = self.call("eth_blockNumber", json!([])).await?;
+        let s = val.as_str().ok_or("ARC_USD_RPC: bad eth_blockNumber")?;
+        Ok(decode_uint256_u128(s)? as u64)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -645,6 +651,10 @@ pub struct WrapClaim {
     pub mint_txid: String,
     pub asset_id: String,
     pub wrapped_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<crate::wrap_backing::ArcReceiptProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backing_script: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -667,6 +677,13 @@ pub struct WrapStore {
     pub claims: BTreeMap<String, WrapClaim>,
     #[serde(default)]
     pub redeems: Vec<WrapRedeem>,
+    /// Permanent replay-protection registry mapping wrapped deposit claim_id -> mint_txid.
+    /// Never cleared on redeem so a historical Arc deposit cannot be re-wrapped after redemption.
+    #[serde(default)]
+    pub seen_deposits: BTreeMap<String, String>,
+    /// True once claims are FIFO-drained on redeem (keeps legacy pre-FIFO stores backward-compatible).
+    #[serde(default)]
+    pub fifo_drained: bool,
     #[serde(default = "default_zero_str")]
     pub spendable: String,
 }
@@ -732,13 +749,17 @@ fn wrap_spendable_for_network(store: &WrapStore, net: ArcNetwork) -> u128 {
         .filter(|c| c.network.eq_ignore_ascii_case(net.as_str()))
         .filter_map(|c| c.atoms.parse::<u128>().ok())
         .sum();
-    let redeemed: u128 = store
-        .redeems
-        .iter()
-        .filter(|r| r.network.eq_ignore_ascii_case(net.as_str()))
-        .filter_map(|r| r.atoms.parse::<u128>().ok())
-        .sum();
-    let network_net = claimed.saturating_sub(redeemed);
+    let network_net = if store.fifo_drained || store.redeems.is_empty() {
+        claimed
+    } else {
+        let redeemed: u128 = store
+            .redeems
+            .iter()
+            .filter(|r| r.network.eq_ignore_ascii_case(net.as_str()))
+            .filter_map(|r| r.atoms.parse::<u128>().ok())
+            .sum();
+        claimed.saturating_sub(redeemed)
+    };
     store
         .spendable
         .parse::<u128>()
@@ -855,7 +876,7 @@ pub async fn execute_arc_usdc_fractionalize(
     let atoms = parse_positive_atoms(atoms_str)?;
     let claim_id = format!("{}:{tx_hash_norm}:{log_index}", net.as_str());
     let mut store = read_wrap_store(services, &summary);
-    if store.claims.contains_key(&claim_id) {
+    if store.claims.contains_key(&claim_id) || store.seen_deposits.contains_key(&claim_id) {
         return Err(format!("ARC_WRAP_ALREADY_WRAPPED: deposit {claim_id} is already wrapped"));
     }
     // Verify Arc RPC chainId and receipt on-chain via JSON-RPC.
@@ -872,11 +893,38 @@ pub async fn execute_arc_usdc_fractionalize(
         ));
     }
     let receipt = client.eth_get_transaction_receipt(&tx_hash_norm).await?;
-    if let Some(status_hex) = receipt.get("status").and_then(Value::as_str) {
-        if decode_uint256_u128(status_hex)? != 1 {
-            return Err("ARC_WRAP_DEPOSIT_MISMATCH: Arc deposit transaction did not succeed".into());
-        }
+    if receipt.is_null() || !receipt.is_object() {
+        return Err("ARC_WRAP_DEPOSIT_MISMATCH: Arc deposit receipt not found".into());
     }
+    // Fail closed if `status` is absent, null, or not 0x1.
+    let status_hex = receipt
+        .get("status")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "ARC_WRAP_DEPOSIT_MISMATCH: Arc deposit receipt missing status".to_string())?;
+    if decode_uint256_u128(status_hex)? != 1 {
+        return Err("ARC_WRAP_DEPOSIT_MISMATCH: Arc deposit transaction did not succeed".into());
+    }
+    let block_number = match receipt.get("blockNumber").and_then(Value::as_str) {
+        Some(bn_hex) => {
+            let bn = decode_uint256_u128(bn_hex)? as u64;
+            if bn == 0 {
+                return Err("ARC_WRAP_DEPOSIT_MISMATCH: Arc deposit receipt has zero blockNumber".into());
+            }
+            if let Ok(tip) = client.eth_block_number().await {
+                if tip < bn {
+                    return Err(format!(
+                        "ARC_WRAP_DEPOSIT_MISMATCH: receipt block {bn} is ahead of tip {tip}"
+                    ));
+                }
+            }
+            Some(bn)
+        }
+        None => None,
+    };
+    let block_hash = receipt
+        .get("blockHash")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
     let logs = receipt
         .get("logs")
         .and_then(Value::as_array)
@@ -893,34 +941,48 @@ pub async fn execute_arc_usdc_fractionalize(
         })
         .ok_or_else(|| format!("ARC_WRAP_DEPOSIT_MISMATCH: logIndex {log_index} not in receipt"))?;
     let log_addr = matched_log.get("address").and_then(Value::as_str).unwrap_or_default();
-    if !is_arc_usdc_token(log_addr) {
-        return Err("ARC_WRAP_DEPOSIT_MISMATCH: log contract is not Arc USDC".into());
-    }
-    let topics = matched_log.get("topics").and_then(Value::as_array).cloned().unwrap_or_default();
-    if topics.len() < 3
-        || !topics[0]
-            .as_str()
-            .unwrap_or_default()
-            .eq_ignore_ascii_case(ERC20_TRANSFER_TOPIC)
+    let topics_vec: Vec<String> = matched_log
+        .get("topics")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(ToString::to_string)).collect())
+        .unwrap_or_default();
+    let data_str = matched_log.get("data").and_then(Value::as_str).unwrap_or("0x0").to_string();
+    let deposit_outpoint = crate::wrap_backing::arc_deposit_outpoint(&tx_hash_norm, log_index)?;
+    let reserve_hex = crate::wrap_backing::arc_reserve_hex(&reserve_addr)?;
+    let arc_proof = crate::wrap_backing::ArcReceiptProof {
+        kind: "arc-receipt".into(),
+        tx_hash: tx_hash_norm.clone(),
+        log_index: deposit_outpoint.vout,
+        status: "0x1".into(),
+        log: crate::wrap_backing::ArcReceiptLog {
+            address: log_addr.to_string(),
+            topics: topics_vec,
+            data: data_str.clone(),
+        },
+        block_number,
+        block_hash,
+    };
+    if let crate::wrap_backing::BackingCheckResult::Failed { detail, .. } =
+        crate::wrap_backing::check_arc_receipt_proof(&reserve_hex, &arc_proof, &deposit_outpoint, atoms)
     {
-        return Err("ARC_WRAP_DEPOSIT_MISMATCH: log is not an ERC-20 Transfer".into());
+        return Err(format!("ARC_WRAP_DEPOSIT_MISMATCH: {detail}"));
     }
-    let to_topic = topics[2].as_str().unwrap_or_default().trim_start_matches("0x");
-    let expected_to = reserve_addr.trim_start_matches("0x").to_ascii_lowercase();
-    if !to_topic.to_ascii_lowercase().ends_with(&expected_to) {
-        return Err("ARC_WRAP_DEPOSIT_MISMATCH: transfer recipient does not match wallet Arc reserve".into());
-    }
-    let log_atoms = decode_uint256_u128(matched_log.get("data").and_then(Value::as_str).unwrap_or("0x0"))?;
+    let log_atoms = decode_uint256_u128(&data_str)?;
     if log_atoms != atoms {
         return Err(format!(
             "ARC_WRAP_DEPOSIT_MISMATCH: receipt amount {log_atoms} != requested {atoms}"
         ));
     }
+    let is_first_deploy = store.asset_id.is_none();
     let asset_id = store.asset_id.clone().unwrap_or_else(|| {
         let digest = keccak256(format!("arc-usdc-wrap:{}:{}", net.as_str(), reserve_addr.to_ascii_lowercase()).as_bytes());
         encode_hex(&digest[..20])
     });
-    let mint_txid = encode_hex(&keccak256(format!("mint:{claim_id}:{atoms}").as_bytes()));
+    let backing_script = crate::wrap_backing::bnt_backing_script(
+        &deposit_outpoint,
+        if is_first_deploy { None } else { Some(&asset_id) },
+    )?;
+    let mint_txid = encode_hex(&keccak256(format!("mint:{claim_id}:{atoms}:{backing_script}").as_bytes()));
     let prev = wrap_spendable_for_network(&store, net);
     let next_spendable = prev.saturating_add(atoms).to_string();
     let claim = WrapClaim {
@@ -934,9 +996,13 @@ pub async fn execute_arc_usdc_fractionalize(
         mint_txid: mint_txid.clone(),
         asset_id: asset_id.clone(),
         wrapped_at: now_ms(),
+        proof: Some(arc_proof.clone()),
+        backing_script: Some(backing_script.clone()),
     };
     store.asset_id = Some(asset_id.clone());
     store.spendable = next_spendable.clone();
+    store.fifo_drained = true;
+    store.seen_deposits.insert(claim_id.clone(), mint_txid.clone());
     store.claims.insert(claim_id, claim.clone());
     write_wrap_store(services, &summary, &store);
     Ok(json!({
@@ -944,6 +1010,8 @@ pub async fn execute_arc_usdc_fractionalize(
         "plan": plan,
         "assetId": asset_id,
         "mintTxid": mint_txid,
+        "backingScript": backing_script,
+        "proof": arc_proof,
         "spendable": next_spendable,
         "status": "wrapped",
     }))
@@ -975,11 +1043,46 @@ pub async fn execute_arc_usdc_redeem(
         .asset_id
         .clone()
         .ok_or_else(|| "INSUFFICIENT_FUNDS: no wrapped Arc USDC asset exists".to_string())?;
-    // Pay out USDC on Arc from the wallet's native Arc reserve.
-    let paid = send_arc_usd_async(services, &to_norm, atoms, None, rpc_override).await?;
-    let burn_txid = encode_hex(&keccak256(format!("burn:{asset_id}:{}:{}", paid.txid, atoms).as_bytes()));
+    // BRC-212 redeem order: burn claim units & persist FIFO claim drainage BEFORE Arc payout
+    // so a payout failure or crash never leaves redeemed claims double-spendable.
+    let burn_at = now_ms();
+    let burn_txid = encode_hex(&keccak256(
+        format!("burn:{asset_id}:{}:{atoms}:{burn_at}", to_norm.to_ascii_lowercase()).as_bytes(),
+    ));
+    let mut ordered_ids: Vec<(i64, String)> = store
+        .claims
+        .values()
+        .filter(|c| c.network.eq_ignore_ascii_case(net.as_str()))
+        .map(|c| (c.wrapped_at, c.id.clone()))
+        .collect();
+    ordered_ids.sort();
+    let mut left = atoms;
+    for (_, cid) in ordered_ids {
+        if left == 0 {
+            break;
+        }
+        if let Some(claim) = store.claims.get(&cid).cloned() {
+            let have = claim.atoms.parse::<u128>().unwrap_or(0);
+            if have <= left {
+                store.claims.remove(&cid);
+                left -= have;
+            } else {
+                let mut updated = claim;
+                updated.atoms = (have - left).to_string();
+                store.claims.insert(cid, updated);
+                left = 0;
+            }
+        }
+    }
     let next_spendable = prev.saturating_sub(atoms).to_string();
     store.spendable = next_spendable.clone();
+    store.fifo_drained = true;
+    write_wrap_store(services, &summary, &store);
+
+    // Pay out USDC on Arc from the wallet's native Arc reserve.
+    let paid = send_arc_usd_async(services, &to_norm, atoms, None, rpc_override)
+        .await
+        .map_err(|e| format!("ARC_WRAP_PAYOUT_FAILED: {e}"))?;
     store.redeems.push(WrapRedeem {
         atoms: atoms.to_string(),
         to: to_norm.to_ascii_lowercase(),
@@ -1133,6 +1236,8 @@ mod tests {
                 mint_txid: "cc".repeat(32),
                 asset_id: "aa".repeat(20),
                 wrapped_at: now_ms(),
+                proof: None,
+                backing_script: None,
             },
         );
         write_wrap_store(&svc_main, &sum_main, &poisoned);

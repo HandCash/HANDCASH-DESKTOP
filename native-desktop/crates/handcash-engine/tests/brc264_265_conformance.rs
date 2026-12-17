@@ -630,8 +630,10 @@ fn policy_driven_batching_and_utxo_bloat_caps_and_deterministic_rfc6979_signing(
         };
         utxos.push((u, Some(script), 1000));
     }
-    let mut policy = BillPolicy::default();
-    policy.max_inputs_per_sweep = 10;
+    let policy = BillPolicy {
+        max_inputs_per_sweep: 10,
+        ..BillPolicy::default()
+    };
     let plan = plan_inbox_sweeps(&utxos, &HashMap::new(), None, &policy, DEFAULT_SAT_PER_KB, 5000);
     assert_eq!(plan.sweeps.len(), 1);
     assert_eq!(plan.sweeps[0].inputs.len(), 10, "batching must respect max_inputs_per_sweep");
@@ -676,7 +678,7 @@ fn policy_driven_batching_and_utxo_bloat_caps_and_deterministic_rfc6979_signing(
     let (_, _, key_rec) =
         build_brc265_bill_output(&bill_root, &store, BillRole::VaultBills, 0, 10_000, true, 1000)
             .unwrap();
-    store.retire_spending_keys(&[key_rec.pub_key_hash.clone()], 2000).unwrap();
+    store.retire_spending_keys(std::slice::from_ref(&key_rec.pub_key_hash), 2000).unwrap();
     let err = store.register_spending_key(&key_rec, 3000).unwrap_err();
     assert!(err.to_string().contains("BRC-264 violation"));
 }

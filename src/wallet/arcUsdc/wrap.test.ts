@@ -40,6 +40,7 @@ import {
   setWrapMintForTest,
   setWrapPayoutForTest,
   setWrapReserveForTest,
+  setWrapRpcForTest,
   setWrapVerifyForTest,
   sightingFromReceiptLog,
   transferTopic0,
@@ -115,6 +116,7 @@ describe('Arc USDC wrap → BNT link (lab execute)', () => {
     setWrapPayoutForTest(null)
     setWrapMintForTest(null)
     setWrapBurnForTest(null)
+    setWrapRpcForTest(null)
     setWrapReserveForTest(RESERVE)
     resetWrapStoreForTest()
   })
@@ -259,5 +261,50 @@ describe('Arc USDC wrap → BNT link (lab execute)', () => {
       executeRedeem({ chainId: ARC_MAIN, atoms: '1000000', to: RESERVE }),
     ).rejects.toMatchObject({ reason: 'payout-failed' })
     expect(getWrapSpendable()).toBe('0')
+  })
+
+  it('refuses re-wrapping a historical deposit after it has been redeemed', async () => {
+    setLabEnabled('arcUsdc', true)
+    setWrapVerifyForTest(okVerify)
+    setWrapMintForTest(labMint())
+    setWrapBurnForTest(async ({ atoms }) => {
+      const next = BigInt(getWrapSpendable()) - BigInt(atoms)
+      return { burnTxid: BURN_TX, spendable: next.toString() }
+    })
+    setWrapPayoutForTest(async () => ({ txHash: PAYOUT_TX }))
+    await executeFractionalize(DEPOSIT_A)
+    await executeRedeem({ chainId: ARC_MAIN, atoms: '1000000', to: RESERVE })
+    expect(listWrapClaims()).toHaveLength(0)
+    await expect(executeFractionalize(DEPOSIT_A)).rejects.toMatchObject({
+      reason: 'already-wrapped',
+    })
+  })
+
+  it('defaultVerifyDeposit rejects spoofed RPC chainId and pending/failed receipts', async () => {
+    setLabEnabled('arcUsdc', true)
+    setWrapMintForTest(labMint())
+    // Wrong chainId (Arc testnet 5042002 on mainnet deposit)
+    setWrapRpcForTest({
+      call: async <T>(method: string): Promise<T> => {
+        if (method === 'eth_chainId') return '0x4cef52' as T
+        throw new Error(`unexpected ${method}`)
+      },
+    })
+    await expect(executeFractionalize(DEPOSIT_A)).rejects.toMatchObject({
+      reason: 'deposit-mismatch',
+    })
+    // Pending receipt (blockNumber: null)
+    setWrapRpcForTest({
+      call: async <T>(method: string): Promise<T> => {
+        if (method === 'eth_chainId') return '0x13b2' as T
+        if (method === 'eth_getTransactionReceipt') {
+          return { status: '0x1', blockNumber: null, logs: [{ ...logFor(DEPOSIT_A), logIndex: 0 }] } as T
+        }
+        throw new Error(`unexpected ${method}`)
+      },
+    })
+    await expect(executeFractionalize(DEPOSIT_A)).rejects.toMatchObject({
+      reason: 'deposit-mismatch',
+    })
   })
 })

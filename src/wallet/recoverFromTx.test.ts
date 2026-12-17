@@ -14,6 +14,7 @@ const h = vi.hoisted(() => ({
   spent: new Set<string>(),
   classify: vi.fn(),
   importItems: vi.fn(),
+  importFunding: vi.fn(),
   address: '',
 }))
 
@@ -28,8 +29,11 @@ vi.mock('./oneSatImport', () => ({
 vi.mock('./staleOutputRelease', () => ({
   outpointProvenUnspent: async (_active: unknown, outpoint: string) => !h.spent.has(outpoint),
 }))
+vi.mock('./legacyScan', () => ({
+  importLegacyUtxos: (...args: unknown[]) => h.importFunding(...args),
+}))
 
-import { parseRecoverTxid, recoverFromTx } from './recoverFromTx'
+import { parseRecoverTxid, recoverAnyFromTx, recoverFromTx } from './recoverFromTx'
 
 function buildTx(): Transaction {
   const tx = new Transaction()
@@ -118,5 +122,24 @@ describe('recoverFromTx', () => {
   it('refuses anything but a txid', () => {
     expect(() => parseRecoverTxid('abc')).toThrow(/64-character/)
     expect(parseRecoverTxid(` ${'A'.repeat(64)} `)).toBe('a'.repeat(64))
+  })
+
+  it('recoverAnyFromTx also recovers unspent BSV funding outputs paying this wallet address', async () => {
+    h.importFunding.mockReset().mockResolvedValue({
+      imported: 1,
+      failed: 0,
+      errors: [],
+      skippedOneSats: 0,
+      skippedUneconomical: 0,
+      skippedKnown: 0,
+      skippedAssets: 0,
+      importedOutpoints: [`${txid}.4`],
+      importedReceipts: [{ outpoint: `${txid}.4`, satoshis: 5000, receiveTxid: txid }],
+    })
+    const result = await recoverAnyFromTx(txid)
+    expect(h.importFunding).toHaveBeenCalledTimes(1)
+    expect(result.funding).toBe(1)
+    expect(result.fundingSats).toBe(5000)
+    expect(result.items).toBe(1)
   })
 })

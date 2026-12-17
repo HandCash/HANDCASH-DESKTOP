@@ -160,7 +160,7 @@ impl UnlockState {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct UnlockContext {
     pub password: String,
     pub error: Option<String>,
@@ -171,6 +171,20 @@ pub struct UnlockContext {
     pub device_tried: bool,
     /// The holder chose a new wallet here although the host cannot record its holder.
     pub allow_unrecorded: bool,
+}
+
+impl std::fmt::Debug for UnlockContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnlockContext")
+            .field("password", &"[REDACTED]")
+            .field("error", &self.error)
+            .field("factor", &self.factor)
+            .field("reason", &self.reason)
+            .field("progress", &self.progress)
+            .field("device_tried", &self.device_tried)
+            .field("allow_unrecorded", &self.allow_unrecorded)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -810,5 +824,22 @@ mod tests {
         });
         assert_eq!(*actor.state(), UnlockState::Opening);
         assert_eq!(actor.context().factor, Some(UnlockFactor::Restore));
+    }
+
+    #[test]
+    fn debug_output_never_prints_password() {
+        let ctx = UnlockContext {
+            password: "hunter2-super-secret".into(),
+            ..UnlockContext::default()
+        };
+        let printed = format!("{ctx:?} {ctx:#?}");
+        assert!(!printed.contains("hunter2-super-secret"), "{printed}");
+        assert!(printed.contains("[REDACTED]"));
+
+        let wipe = crate::wipe::WipeContext {
+            password: "hunter2-super-secret".into(),
+            ..Default::default()
+        };
+        assert!(!format!("{wipe:?}").contains("hunter2-super-secret"));
     }
 }

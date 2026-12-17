@@ -48,6 +48,7 @@ pub mod state;
 pub mod support;
 pub mod theme;
 pub mod ui;
+pub mod wrap_backing;
 #[cfg(feature = "aeon")]
 pub mod ux_simulator;
 

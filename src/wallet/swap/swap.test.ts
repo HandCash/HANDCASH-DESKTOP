@@ -10,7 +10,7 @@ import { fetchExolixQuote, type ExolixQuote } from './exolix'
 import { fillOffer, MAX_OFFER_TTL_MS, signSwapOffer, swapOfferDigest, verifySwapOffer, type SwapOffer } from './offer'
 import { DIRECT_CLAIM_COST, interceptPrice, routeSwap } from './routing'
 import { quoteSwap, SWAP_QUOTE_TTL_MS } from './quote'
-import { createExolixExchange, isBsvAddress, readSwapRecords, refreshSwapRecords, SwapRefusal } from './exolixSwap'
+import { createExolixExchange, followedSwapRecords, isBsvAddress, isExolixPostDeposit, readSwapRecords, refreshSwapRecords, SwapRefusal, writeSwapRecord } from './exolixSwap'
 import { runSwap, type SwapWallet } from './runSwap'
 
 const NOW = 1_800_000_000_000
@@ -35,7 +35,7 @@ function offer(over: Partial<SwapOffer> = {}, key = maker): SwapOffer {
 }
 
 function exolix(receive: bigint, over: Partial<ExolixQuote> = {}): ExolixQuote {
-  return { from: 'ltc', to: 'bsv', pay: 100_000_000n, receive, min: 1_000_000n, max: 10_000_000_000n, fixed: true, fetchedAt: NOW, ...over }
+  return { from: 'ltc', to: 'bsv', pay: 100_000_000n, receive, min: 1_000_000n, max: 10_000_000_000n, fixed: true, fetchedAt: NOW, provider: 'exolix', ...over }
 }
 
 describe('swap amounts', () => {
@@ -52,20 +52,23 @@ describe('Exolix quote', () => {
   const respond = (status: number, body: unknown) => vi.fn(async () => new Response(JSON.stringify(body), { status }))
 
   it('reads a fixed-rate quote in smallest units', async () => {
-    const fetch = respond(200, { fromAmount: 1, toAmount: 3.24283075, rate: 3.24283075, message: null, minAmount: 0.05, maxAmount: 100 })
+    const fetch = respond(200, {
+      quotes: [{ provider: 'changenow', custodial: true, receiveAmount: '3.24283075', receiveUnits: '324283075', minAmount: '0.05', maxAmount: '100' }],
+    })
     const res = await fetchExolixQuote({ from: 'ltc', to: 'bsv', pay: 100_000_000n }, { fetch, now: () => NOW })
-    expect(res).toEqual({ ok: true, quote: exolix(324_283_075n, { min: 5_000_000n, max: 10_000_000_000n }) })
-    const url = new URL(fetch.mock.calls[0]![0] as unknown as string)
-    expect(Object.fromEntries(url.searchParams)).toMatchObject({ coinFrom: 'LTC', coinTo: 'BSV', amount: '1', rateType: 'fixed' })
+    expect(res).toEqual({ ok: true, quote: exolix(324_283_075n, { min: 5_000_000n, max: 10_000_000_000n, provider: 'changenow' }) })
+    const url = new URL(fetch.mock.calls[0]![0] as unknown as string, 'https://brc-cloud.invalid')
+    expect(url.pathname).toBe('/v1/swaps/quotes')
+    expect(Object.fromEntries(url.searchParams)).toMatchObject({ from: 'ltc', to: 'bsv', amount: '1', rateType: 'fixed', providers: 'exolix,changenow' })
   })
 
   it('names the minimum when the amount is below it', async () => {
-    const fetch = respond(422, { fromAmount: 0.01, toAmount: 0, message: 'Amount to exchange is below the possible min amount', minAmount: 0.05, maxAmount: 100 })
+    const fetch = respond(200, { quotes: [], providers: { exolix: { ok: false, code: 'below-min', minAmount: '0.05' }, changenow: { ok: false, code: 'below-min', minAmount: '0.05' } } })
     expect(await fetchExolixQuote({ from: 'ltc', to: 'bsv', pay: 1_000_000n }, { fetch })).toEqual({ ok: false, refusal: { kind: 'below-min', min: 5_000_000n } })
   })
 
   it('is unavailable on a server error or a network failure', async () => {
-    expect(await fetchExolixQuote({ from: 'ltc', to: 'bsv', pay: 1n }, { fetch: respond(503, {}) })).toEqual({ ok: false, refusal: { kind: 'unavailable', detail: 'Exolix 503' } })
+    expect(await fetchExolixQuote({ from: 'ltc', to: 'bsv', pay: 1n }, { fetch: respond(503, {}) })).toEqual({ ok: false, refusal: { kind: 'unavailable', detail: 'No custodial swap quote' } })
     const down = vi.fn(async () => {
       throw new Error('offline')
     })
@@ -126,8 +129,8 @@ describe('swap routing', () => {
     const backstop = exolix(324_000_000n)
     const { routes, chosen } = routeSwap(req, [worse, newer, best, older], backstop, { now: NOW })
     expect(routes.map((r) => (r.kind === 'direct' ? r.offer.nonce : 'exolix'))).toEqual([best.nonce, older.nonce, newer.nonce, 'exolix', worse.nonce])
-    // 0.5% of the maker's BSV leg comes off what lands.
-    expect(chosen).toMatchObject({ kind: 'direct', lock: 100_000_000n, fee: 1_700_000n, receive: 338_300_000n, net: 338_300_000n - DIRECT_CLAIM_COST.bsv })
+    // 0.33% of the maker's BSV leg comes off what lands.
+    expect(chosen).toMatchObject({ kind: 'direct', lock: 100_000_000n, fee: 1_122_000n, receive: 338_878_000n, net: 338_878_000n - DIRECT_CLAIM_COST.bsv })
   })
 
   it('defaults to Exolix, marked custodial, when no direct offer pays as much', () => {
@@ -216,7 +219,7 @@ const DEPOSIT = 'ltc1qexolixdepositaddressxxxxxxxxxxxxxxxxx'
 
 function exchangeFetch(over: Record<string, unknown> = {}, status = 200) {
   return vi.fn(async (_url: string, _init?: RequestInit) =>
-    new Response(JSON.stringify({ id: 'ex123', amount: 1, amountTo: 3.24, depositAddress: DEPOSIT, withdrawalAddress: BSV_ADDR, status: 'wait', ...over }), { status }),
+    new Response(JSON.stringify({ id: 'ex123', provider: 'exolix', payAmount: '1', receiveAmount: '3.24', depositAddress: DEPOSIT, withdrawalAddress: BSV_ADDR, status: 'wait', ...over }), { status }),
   )
 }
 
@@ -246,7 +249,8 @@ describe('Exolix exchange', () => {
     const fetch = exchangeFetch()
     const ex = await createExolixExchange(req, own, { fetch, validAddress })
     expect(ex).toMatchObject({ id: 'ex123', pay: 100_000_000n, receive: 324_000_000n, depositAddress: DEPOSIT })
-    expect(JSON.parse(fetch.mock.calls[0]![1]!.body as string)).toMatchObject({ coinFrom: 'LTC', coinTo: 'BSV', amount: '1', withdrawalAddress: BSV_ADDR, refundAddress: LTC_ADDR, rateType: 'fixed' })
+    expect(String(fetch.mock.calls[0]![0])).toContain('/v1/swaps')
+    expect(JSON.parse(fetch.mock.calls[0]![1]!.body as string)).toMatchObject({ provider: 'auto', from: 'ltc', to: 'bsv', amount: '1', withdrawalAddress: BSV_ADDR, refundAddress: LTC_ADDR, rateType: 'fixed' })
   })
 
   it('refuses an exchange that pays less, asks more, pays elsewhere, or names a bad deposit', async () => {
@@ -255,8 +259,8 @@ describe('Exolix exchange', () => {
         () => 'paid',
         (err: SwapRefusal) => err.reason,
       )
-    expect(await reason({ amountTo: 3.2 })).toBe('terms-changed')
-    expect(await reason({ amount: 1.1 })).toBe('terms-changed')
+    expect(await reason({ receiveAmount: '3.2' })).toBe('terms-changed')
+    expect(await reason({ payAmount: '1.1' })).toBe('terms-changed')
     expect(await reason({ withdrawalAddress: '1AttackerAddressxxxxxxxxxxxxxxxxxx' })).toBe('wrong-payout')
     expect(await reason({ depositAddress: BSV_ADDR })).toBe('bad-deposit')
     expect(await reason({ depositAddress: LTC_ADDR })).toBe('bad-deposit')
@@ -264,7 +268,7 @@ describe('Exolix exchange', () => {
   })
 
   it('names what Exolix refused', async () => {
-    const fetch = exchangeFetch({ message: 'Amount to exchange is below the possible min amount' }, 422)
+    const fetch = exchangeFetch({ error: { message: 'Amount to exchange is below the possible min amount' } }, 422)
     await expect(createExolixExchange(req, own, { fetch, validAddress })).rejects.toMatchObject({ reason: 'unavailable', message: 'Amount to exchange is below the possible min amount' })
   })
 
@@ -296,7 +300,7 @@ describe('runSwap', () => {
     await expect(runSwap(exolixRoute(), poor, { fetch })).rejects.toMatchObject({ reason: 'insufficient' })
     expect(fetch).not.toHaveBeenCalled()
     const wallet = fakeWallet()
-    await expect(runSwap(exolixRoute(), wallet, { fetch: exchangeFetch({ amountTo: 3 }) })).rejects.toMatchObject({ reason: 'terms-changed' })
+    await expect(runSwap(exolixRoute(), wallet, { fetch: exchangeFetch({ receiveAmount: '3' }) })).rejects.toMatchObject({ reason: 'terms-changed' })
     expect(wallet.paid).toEqual([])
   })
 
@@ -328,15 +332,15 @@ describe('runSwap', () => {
     const gross = fillOffer(intoBsv.offer, intoBsv.lock)!
     expect(intoBsv.lock).toBe(100_000_000n)
     expect(intoBsv.pay).toBe(100_000_000n)
-    expect(intoBsv.fee).toBe((gross * 50n) / 10_000n)
+    expect(intoBsv.fee).toBe((gross * 33n) / 10_000n)
     expect(intoBsv.receive).toBe(gross - intoBsv.fee)
 
     // BSV → LTC: the taker's leg is BSV, so the fee rides it and less goes into the offer.
     const ltcForBsv = signSwapOffer(offer({ give: 'ltc', get: 'bsv', price: { give: '28000000', get: '100000000' }, minGet: '1000000', maxGet: '100000000000' }), maker)
     const outOfBsv = routeSwap({ from: 'bsv', to: 'ltc', pay: 1_000_000_000n }, [ltcForBsv], null, { now: NOW }).chosen!
     if (outOfBsv.kind !== 'direct') throw new Error('expected a direct route')
-    expect(outOfBsv.lock).toBe((1_000_000_000n * 10_000n) / 10_050n)
-    expect(outOfBsv.fee).toBe((outOfBsv.lock * 50n) / 10_000n)
+    expect(outOfBsv.lock).toBe((1_000_000_000n * 10_000n) / 10_033n)
+    expect(outOfBsv.fee).toBe((outOfBsv.lock * 33n) / 10_000n)
     expect(outOfBsv.pay).toBe(outOfBsv.lock + outOfBsv.fee)
     expect(outOfBsv.pay <= 1_000_000_000n).toBe(true)
     expect(outOfBsv.receive).toBe(fillOffer(ltcForBsv, outOfBsv.lock))
@@ -346,7 +350,8 @@ describe('runSwap', () => {
     await runSwap(exolixRoute(), fakeWallet(), { fetch: exchangeFetch({ id: 'ex-follow' }), now: () => NOW })
     const status = vi.fn(async (url: string) => {
       expect(url.endsWith('/ex-follow') || !url.includes('ex-follow')).toBe(true)
-      return new Response(JSON.stringify({ id: url.split('/').pop(), amount: 1, amountTo: 3.24, depositAddress: DEPOSIT, withdrawalAddress: BSV_ADDR, status: 'success', hashOut: { hash: 'AB'.repeat(32), link: '' } }))
+      expect(url).toContain('/v1/swaps/exolix/')
+      return new Response(JSON.stringify({ id: url.split('/').pop(), provider: 'exolix', status: 'success', payoutTxid: 'AB'.repeat(32) }))
     })
     await refreshSwapRecords({ fetch: status as unknown as typeof fetch, now: () => NOW + 1 })
     expect(readSwapRecords().find((r) => r.id === 'ex-follow')).toMatchObject({ status: 'success', payoutTxid: 'ab'.repeat(32) })
@@ -357,7 +362,7 @@ describe('runSwap', () => {
 
   it('asks a finished exchange for its payout for two days, then stops', async () => {
     await runSwap(exolixRoute(), fakeWallet(), { fetch: exchangeFetch({ id: 'ex-payout' }), now: () => NOW })
-    const status = vi.fn(async (url: string) => new Response(JSON.stringify({ id: url.split('/').pop(), amount: 1, amountTo: 3.24, depositAddress: DEPOSIT, withdrawalAddress: BSV_ADDR, status: 'success', hashOut: { hash: null } })))
+    const status = vi.fn(async (url: string) => new Response(JSON.stringify({ id: url.split('/').pop(), provider: 'exolix', status: 'success' })))
     await refreshSwapRecords({ fetch: status as unknown as typeof fetch, now: () => NOW + 1 })
     const asked = () => status.mock.calls.some(([url]) => String(url).endsWith('/ex-payout'))
     status.mockClear()
@@ -581,5 +586,53 @@ describe('swapOffersMachine', () => {
     up = true
     actor.send({ type: 'REFRESH' })
     await waitFor(actor, (s) => s.matches('ready'))
+  })
+})
+
+describe('Exolix post-deposit status follow (HC-S24-02)', () => {
+  it('follows paid, paying, created, and pay-failed records across hold/confirmation/exchanging/sending and recovers txids', async () => {
+    const depTxid = '11'.repeat(32)
+    const outTxid = '22'.repeat(32)
+    writeSwapRecord({
+      id: 'ex-s24-1',
+      via: 'exolix',
+      from: 'bsv',
+      to: 'ltc',
+      pay: '100000',
+      receive: '50000',
+      depositAddress: '1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa',
+      payout: 'ltc1qtest',
+      stage: 'pay-failed',
+      status: 'wait',
+      error: 'timeout',
+      createdAt: NOW - 5_000,
+      updatedAt: NOW - 2_000,
+    })
+    expect(followedSwapRecords(NOW).some((r) => r.id === 'ex-s24-1')).toBe(true)
+    expect(isExolixPostDeposit('hold')).toBe(true)
+    expect(isExolixPostDeposit('confirmation')).toBe(true)
+    expect(isExolixPostDeposit('wait')).toBe(false)
+
+    const replies = [
+      { id: 'ex-s24-1', amount: '0.001', amountTo: '0.0005', depositAddress: '1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa', withdrawalAddress: 'ltc1qtest', status: 'hold', hashIn: { hash: depTxid } },
+      { id: 'ex-s24-1', amount: '0.001', amountTo: '0.0005', depositAddress: '1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa', withdrawalAddress: 'ltc1qtest', status: 'success', hashIn: { hash: depTxid }, hashOut: { hash: outTxid } },
+    ]
+    const fetcher = vi.fn(async (url: unknown) => {
+      if (String(url).endsWith('/ex-s24-1')) {
+        return new Response(JSON.stringify(replies.shift()), { status: 200 })
+      }
+      return new Response(JSON.stringify({ message: 'other test record' }), { status: 404 })
+    })
+
+    await refreshSwapRecords({ fetch: fetcher as unknown as typeof fetch, now: () => NOW })
+    const held = readSwapRecords().find((r) => r.id === 'ex-s24-1')
+    expect(held).toMatchObject({ stage: 'paid', status: 'hold', txid: depTxid })
+    expect(held?.error).toBeUndefined()
+    expect(followedSwapRecords(NOW).some((r) => r.id === 'ex-s24-1')).toBe(true)
+
+    await refreshSwapRecords({ fetch: fetcher as unknown as typeof fetch, now: () => NOW + 1_000 })
+    const done = readSwapRecords().find((r) => r.id === 'ex-s24-1')
+    expect(done).toMatchObject({ stage: 'paid', status: 'success', txid: depTxid, payoutTxid: outTxid })
+    expect(followedSwapRecords(NOW + 2_000).some((r) => r.id === 'ex-s24-1')).toBe(false)
   })
 })

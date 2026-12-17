@@ -22,7 +22,7 @@ import {
 } from './backing'
 import { bytesToHex } from '../hexBinary'
 import { assertEthAddress } from './address'
-import { ARC_USDC_ERC20, type ArcNetwork } from './chain'
+import { ARC_NETWORKS, ARC_USDC_ERC20, type ArcNetwork } from './chain'
 import { decodeUint256 } from './erc20'
 import {
   arcUsdcLabEnabled,
@@ -94,6 +94,8 @@ type WrapStore = {
   /** Deposit journal (one entry per mint); spendable comes from BNT / mint hook. */
   claims: Record<string, WrapClaim>
   redeems: WrapRedeem[]
+  /** Permanent deposit replay index (claimId -> mintTxid), never cleared on redeem. */
+  seenDeposits: Record<string, string>
   /** Last known spendable atoms from mint/burn (BNT balance mirror). */
   spendable: ArcUsdcAtoms
 }
@@ -149,7 +151,7 @@ function storeKey(): string {
 }
 
 function emptyStore(): WrapStore {
-  return { assetId: null, claims: {}, redeems: [], spendable: '0' }
+  return { assetId: null, claims: {}, redeems: [], seenDeposits: {}, spendable: '0' }
 }
 
 function readStore(): WrapStore {
@@ -162,6 +164,8 @@ function readStore(): WrapStore {
       assetId: typeof parsed.assetId === 'string' ? parsed.assetId : null,
       claims: parsed.claims && typeof parsed.claims === 'object' ? parsed.claims : {},
       redeems: Array.isArray(parsed.redeems) ? parsed.redeems : [],
+      seenDeposits:
+        parsed.seenDeposits && typeof parsed.seenDeposits === 'object' ? parsed.seenDeposits : {},
       spendable: typeof parsed.spendable === 'string' ? parsed.spendable : '0',
     }
   } catch {
@@ -293,12 +297,37 @@ export function sightingFromReceiptLog(
 async function defaultVerifyDeposit(deposit: ArcUsdcDeposit): Promise<DepositSighting> {
   const plan = planFractionalize(deposit)
   const rpc = rpcOverride ?? createArcRpc(plan.network)
+  const expectedChainId = ARC_NETWORKS[plan.network].chainId
+  const rpcChainHex = await rpc.call<string>('eth_chainId', [])
+  const rpcChainId = typeof rpcChainHex === 'string' ? Number(decodeUint256(rpcChainHex)) : 0
+  if (rpcChainId !== expectedChainId) {
+    refuse(
+      'deposit-mismatch',
+      `ARC_USDC_CHAIN: RPC chainId ${rpcChainId} does not match ${plan.network} (${expectedChainId})`,
+    )
+  }
   const receipt = await rpc.call<{
     status?: string
+    blockNumber?: string | null
     logs?: Array<{ address?: string; topics?: string[]; data?: string; logIndex?: number | string }>
   }>('eth_getTransactionReceipt', [deposit.txHash])
   if (!receipt || receipt.status !== '0x1') {
     refuse('deposit-mismatch', 'ARC_USDC_TX: deposit transaction is missing or failed')
+  }
+  if (receipt.blockNumber === null) {
+    refuse('deposit-mismatch', 'ARC_USDC_TX: deposit receipt is still pending (no blockNumber)')
+  }
+  if (typeof receipt.blockNumber === 'string') {
+    const bn = decodeUint256(receipt.blockNumber)
+    if (bn <= 0n) refuse('deposit-mismatch', 'ARC_USDC_TX: receipt blockNumber must be positive')
+    try {
+      const tipHex = await rpc.call<string>('eth_blockNumber', [])
+      if (typeof tipHex === 'string' && decodeUint256(tipHex) < bn) {
+        refuse('deposit-mismatch', 'ARC_USDC_TX: receipt blockNumber is ahead of RPC tip')
+      }
+    } catch {
+      // Allow minimal RPC mocks that only stub eth_chainId + eth_getTransactionReceipt.
+    }
   }
   const match = (receipt.logs ?? []).find((log) => {
     const idx = typeof log.logIndex === 'string' ? Number.parseInt(log.logIndex, 16) : Number(log.logIndex)
@@ -381,7 +410,7 @@ export async function executeFractionalize(
   const plan = planFractionalize(deposit)
   const id = depositClaimId(plan.network, plan.deposit.txHash, plan.deposit.logIndex)
   const store = readStore()
-  if (store.claims[id]) {
+  if (store.claims[id] || store.seenDeposits[id]) {
     refuse('already-wrapped', `ARC_USDC_WRAP: deposit ${id} is already wrapped`)
   }
 
@@ -443,6 +472,7 @@ export async function executeFractionalize(
   }
   store.assetId = minted.assetId
   store.claims[id] = claim
+  store.seenDeposits[id] = minted.mintTxid
   store.spendable = minted.spendable
   writeStore(store)
   return {

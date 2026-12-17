@@ -225,8 +225,8 @@ pub fn plan_inbox_sweeps(
 
     // Partition exposed keys (isolated per key) and TIER_1 inbox (grouped by privacy_context -> pubKeyHash).
     let mut exposed_groups: BTreeMap<String, Vec<&UtxoRecord>> = BTreeMap::new();
-    let mut tier1_by_context: BTreeMap<String, BTreeMap<String, Vec<(&UtxoRecord, i64)>>> =
-        BTreeMap::new();
+    type Tier1ContextBuckets<'a> = BTreeMap<String, BTreeMap<String, Vec<(&'a UtxoRecord, i64)>>>;
+    let mut tier1_by_context: Tier1ContextBuckets<'_> = BTreeMap::new();
 
     for (utxo, hyg, created_at_ms) in &classified {
         match hyg.tier {
@@ -403,6 +403,7 @@ impl WalletEngine {
     /// Runs through the compile-time-safe `DraftPlan -> HydratedPlan -> VerifiedPlan -> commit_signed`
     /// pipeline, producing fresh `UNUSED` `TIER_0_SELF_HASH_LOCKED` denominated `vault_bills` under
     /// `R_unexposed` with CSPRNG-shuffled output ordering and atomic key retirement BEFORE broadcast.
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_inbox_sweep_pass(
         &self,
         account_id: &str,
@@ -455,7 +456,7 @@ impl WalletEngine {
             generation,
             &store,
             &holding,
-            &self.scheduler(),
+            self.scheduler(),
             &self.fetcher,
             &self.broadcaster,
             &self.projector,
@@ -584,7 +585,7 @@ where
             let sweep_ts = now_ms();
             let intent_id = format!("sweep-{sweep_ts}-{sweep_idx}-{}", outpoints.len());
 
-            let draft = match DraftPlan::reserve(Arc::clone(&store), &intent_id, &outpoints, sweep_ts, 60_000) {
+            let draft = match DraftPlan::reserve(Arc::clone(store), &intent_id, &outpoints, sweep_ts, 60_000) {
                 Ok(d) => d,
                 Err(_) => continue,
             };
@@ -633,7 +634,7 @@ where
                     for utxo in &planned.inputs {
                         let tid_norm = utxo.txid.trim().to_ascii_lowercase();
                         if let Err(verr) =
-                            validate_beef_unproven_txs(&store, &beef, std::slice::from_ref(&tid_norm))
+                            validate_beef_unproven_txs(store, &beef, std::slice::from_ref(&tid_norm))
                         {
                             let _ = store.quarantine_invalid_cached_tx(&tid_norm, &verr.to_string(), sweep_ts);
                             ancestry_ok = false;
@@ -681,7 +682,7 @@ where
                     for (i, sats) in amounts.into_iter().enumerate() {
                         let (tx_out, spec, _key_rec) = build_brc265_bill_output(
                             bill_root,
-                            &store,
+                            store,
                             BillRole::VaultBills,
                             i as u32,
                             sats,
@@ -784,7 +785,7 @@ where
                         check_fence()?;
                         let verdict = broadcaster.post_beef(&atomic_beef).await;
                         let drain_ts = now_ms();
-                        crate::send::apply_immediate_broadcast_verdict(&store, &signed.txid, &verdict, drain_ts);
+                        crate::send::apply_immediate_broadcast_verdict(store, &signed.txid, &verdict, drain_ts);
                     }
 
                     Ok(Some((txid, planned.inputs.len(), bill_count, planned.estimated_fee_sats)))

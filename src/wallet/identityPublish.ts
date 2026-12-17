@@ -37,6 +37,7 @@ import {
   recordPublishedIdentity,
 } from './publicIdentities'
 import type { ActiveWallet } from './session'
+import { estimateBsvFeeSats } from './feeModel'
 import { runExclusiveSpend } from './spendGuard'
 import { completeSignableWithTipKeys } from './signableCompletion'
 import { runtimeIsCurrent, type WalletRuntime } from './walletRuntime'
@@ -66,8 +67,6 @@ type Signer = { master: PrivateKey; own: boolean; basket: string }
 
 const PROOF_FETCH_MS = 8_000
 
-/** Toolbox `defaultOptions().feeModel`; record transactions are funded at this rate. */
-const FEE_SAT_PER_KB = 100
 const TX_OVERHEAD_BYTES = 10
 const FUNDING_INPUT_BYTES = 148
 const CHANGE_OUTPUT_BYTES = 34
@@ -174,7 +173,7 @@ function outputBytes(lockingScript: string): number {
   return 8 + varIntBytes(length) + length
 }
 
-const feeFor = (bytes: number) => Math.ceil((bytes * FEE_SAT_PER_KB) / 1000)
+const feeFor = (bytes: number) => estimateBsvFeeSats(bytes)
 
 function sizedTx(
   purpose: IdentityRecordPurpose,

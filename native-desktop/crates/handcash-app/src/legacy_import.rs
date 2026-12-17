@@ -17,6 +17,7 @@ use handcash_bitcoin::signer::{
     p2pkh_locking_script_from_pubkey, SigningInputSpec,
 };
 use handcash_bitcoin::tx::TxOutput;
+use handcash_engine::send::DEFAULT_SAT_PER_KB;
 use handcash_primitives::encoding::encode_hex;
 use handcash_primitives::keys::{
     decode_p2pkh_address, decrypt_brc2, derive_mnemonic_hd_path, encrypt_brc2, hash160,
@@ -1567,12 +1568,12 @@ pub fn sweep_source_coins(
         });
     }
     let probe_outputs = vec![TxOutput { satoshis: total_in, locking_script: dest_script.clone() }];
-    let fee = estimate_p2pkh_fee(inputs.len(), &probe_outputs, 100);
+    let fee = estimate_p2pkh_fee(inputs.len(), &probe_outputs, DEFAULT_SAT_PER_KB);
     if total_in <= fee {
         return Err(format!("Balance ({total_in} sats) does not cover transaction fee ({fee} sats)."));
     }
     let send_sats = total_in - fee;
-    let (tx, _, _) = build_and_sign_p2pkh_tx(&inputs, vec![TxOutput { satoshis: send_sats, locking_script: dest_script }], None, 100)
+    let (tx, _, _) = build_and_sign_p2pkh_tx(&inputs, vec![TxOutput { satoshis: send_sats, locking_script: dest_script }], None, DEFAULT_SAT_PER_KB)
         .map_err(|e| format!("Could not sign sweep transaction: {e}"))?;
     let raw_bytes = tx.to_bytes().map_err(|e| format!("Could not serialize sweep tx: {e}"))?;
     let raw_hex = encode_hex(&raw_bytes);
@@ -1680,7 +1681,7 @@ pub fn sweep_source_items(
             privkey: dk.privkey.clone(),
         });
     }
-    let fee = estimate_p2pkh_fee(inputs.len(), &outputs, 100);
+    let fee = estimate_p2pkh_fee(inputs.len(), &outputs, DEFAULT_SAT_PER_KB);
     let item_sats = items.len() as u64;
     if total_in < item_sats.saturating_add(fee) {
         return Err(format!(
@@ -1696,7 +1697,7 @@ pub fn sweep_source_items(
             locking_script: dest_script.clone(),
         });
     }
-    let (tx, _, _) = build_and_sign_p2pkh_tx(&inputs, outputs, None, 100)
+    let (tx, _, _) = build_and_sign_p2pkh_tx(&inputs, outputs, None, DEFAULT_SAT_PER_KB)
         .map_err(|e| format!("Could not sign 1-sat item sweep tx: {e}"))?;
     let raw_bytes = tx.to_bytes().map_err(|e| format!("Could not serialize item sweep tx: {e}"))?;
     let raw_hex = encode_hex(&raw_bytes);

@@ -108,7 +108,7 @@ addresses entered:
   recipe) and replayed on unlock. A maker's wallet answers takes of its own
   published offers without asking; a taker confirms in Swap or Swap › Offers.
   `listSwapOffers` reads the book, so direct offers are executable routes.
-- Fee: 0.5% (`fee.ts`), success only, on the BSV leg when there is one, else
+- Fee: 0.33% (`fee.ts`), success only, on the BSV leg when there is one, else
   the maker's; a third output with the same hash, claimable by
   `HANDCASH_SWAP_FEE_PUB`, back to its payer after the lock time. No fee on
   Exolix routes.

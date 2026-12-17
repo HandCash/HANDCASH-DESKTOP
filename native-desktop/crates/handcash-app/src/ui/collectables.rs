@@ -3096,7 +3096,7 @@ fn estimate_burn_economics(
         gross_asset_sats: gross,
         protocol_output_sats: protocol,
         recoverable_sats: gross.saturating_sub(protocol),
-        estimated_fee_sats: (bytes * 100).div_ceil(1000),
+        estimated_fee_sats: bytes.saturating_mul(handcash_engine::send::DEFAULT_SAT_PER_KB).div_ceil(1000),
     }
 }
 

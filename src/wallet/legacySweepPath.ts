@@ -15,6 +15,7 @@
  * - satoshis >= MIN_SWEEPABLE_SATS → sweep
  * - anything else → hold (refuse closed)
  */
+import { estimateBsvFeeSats } from './feeModel'
 import { DUST_LIMIT_SATS } from './protocolValidate'
 import { isBareP2pkhScript } from './legacyAssetScript'
 
@@ -26,8 +27,6 @@ import { isBareP2pkhScript } from './legacyAssetScript'
 const SWEEP_INPUT_BYTES = 149
 /** Version + input/output counts + locktime, plus one P2PKH change output. */
 const SWEEP_OVERHEAD_BYTES = 44
-/** ARC's published `miningFee` (`GET /v1/policy`): 100 satoshis per 1000 bytes. */
-const SWEEP_FEE_SATS_PER_KB = 100
 
 /**
  * Smallest legacy output worth sweeping.
@@ -43,9 +42,7 @@ const SWEEP_FEE_SATS_PER_KB = 100
  * transaction that can move them alone.
  */
 export const MIN_SWEEPABLE_SATS =
-  Math.ceil(
-    ((SWEEP_INPUT_BYTES + SWEEP_OVERHEAD_BYTES) * SWEEP_FEE_SATS_PER_KB) / 1000,
-  ) + DUST_LIMIT_SATS
+  estimateBsvFeeSats(SWEEP_INPUT_BYTES + SWEEP_OVERHEAD_BYTES) + DUST_LIMIT_SATS
 
 export type LegacySweepHoldReason =
   | 'oneSat'

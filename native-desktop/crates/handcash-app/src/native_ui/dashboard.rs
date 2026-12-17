@@ -13,7 +13,7 @@ use crate::native_ui::panels::{
     MessagesState, SettingsSubState, SwapDraft,
 };
 use crate::native_ui::{project_text_overflow, ActionRegistry, InputField, TreeAction};
-use crate::state::{format_bsv, now_ms, AppServices, FxRates, SessionSummary, WalletSnapshot};
+use crate::state::{format_bsv, now_ms, AppServices, FxRates, LabFeature, SessionSummary, WalletSnapshot};
 use crate::theme::AppearancePreference;
 use aeon_native::{ImageAttr, NodeId, TreeBuilder};
 
@@ -384,7 +384,16 @@ fn project_child(
                 actions.on_click(submit_id, TreeAction::ReviewSend);
             }
             NavChild::Swap => project_swap_panel(b, panel, vm, actions),
-            NavChild::SwapOffers => project_swap_offers(b, panel, vm, actions),
+            NavChild::SwapOffers => {
+                if vm.services.lab_enabled(LabFeature::P2pAtomicSwaps) {
+                    project_swap_offers(b, panel, vm, actions);
+                } else {
+                    b.h2(panel).inline_style("margin:0;font-size:16px;").text("Swap offers book");
+                    b.p(panel)
+                        .inline_style("margin:0;font-size:13px;opacity:0.8;")
+                        .text("Enable P2P atomic swaps in Settings → Labs to browse peer offers.");
+                }
+            }
             NavChild::SwapDetail(id) => project_swap_detail(b, panel, id, vm, actions),
             NavChild::CollectableDetails(op) => project_collectable_detail(b, panel, op, vm, actions),
             NavChild::SendCollectable(op) => {
@@ -400,7 +409,14 @@ fn project_child(
                 project_burn_collectables(b, panel, ops, vm, actions);
             }
             NavChild::Messages(peer) => {
-                project_messages_panel(b, panel, peer.as_deref(), vm, actions);
+                if vm.services.lab_enabled(LabFeature::P2pChatCalls) {
+                    project_messages_panel(b, panel, peer.as_deref(), vm, actions);
+                } else {
+                    b.h2(panel).inline_style("margin:0;font-size:16px;").text("Messages");
+                    b.p(panel)
+                        .inline_style("margin:0;font-size:13px;opacity:0.8;")
+                        .text("Enable P2P chat & calls in Settings → Labs to use peer messaging.");
+                }
             }
             NavChild::DevKeys => project_dev_keys_panel(b, panel, vm, actions),
             NavChild::Setting(sub) => project_setting_subpage(b, panel, *sub, vm, actions),
@@ -533,17 +549,20 @@ fn project_section(
         NavSection::Collectables => project_collectables_section(b, panel, vm, actions),
         NavSection::Friends => {
             let friends = vm.services.list_friends();
+            let chat_enabled = vm.services.lab_enabled(LabFeature::P2pChatCalls);
             b.div(panel)
                 .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;")
                 .children(|b, head| {
                     b.h2(head).inline_style("margin:0;font-size:16px;").text("Friends");
-                    let msg_btn = b
-                        .button(head)
-                        .class("btn btn-ghost")
-                        .clickable()
-                        .text("Messages")
-                        .finish();
-                    actions.on_click(msg_btn, TreeAction::OpenChild(NavChild::Messages(None)));
+                    if chat_enabled {
+                        let msg_btn = b
+                            .button(head)
+                            .class("btn btn-ghost")
+                            .clickable()
+                            .text("Messages")
+                            .finish();
+                        actions.on_click(msg_btn, TreeAction::OpenChild(NavChild::Messages(None)));
+                    }
                 });
             if friends.is_empty() {
                 b.p(panel)
@@ -559,16 +578,18 @@ fn project_section(
                                 .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;min-width:0;")
                                 .children(|b, row| {
                                     project_text_overflow(b, row, "friend-name", &f.label, 24);
-                                    let chat_btn = b
-                                        .button(row)
-                                        .class("btn btn-ghost")
-                                        .clickable()
-                                        .text("Message")
-                                        .finish();
-                                    actions.on_click(
-                                        chat_btn,
-                                        TreeAction::OpenChild(NavChild::Messages(Some(f.id.clone()))),
-                                    );
+                                    if chat_enabled {
+                                        let chat_btn = b
+                                            .button(row)
+                                            .class("btn btn-ghost")
+                                            .clickable()
+                                            .text("Message")
+                                            .finish();
+                                        actions.on_click(
+                                            chat_btn,
+                                            TreeAction::OpenChild(NavChild::Messages(Some(f.id.clone()))),
+                                        );
+                                    }
                                 });
                         }
                     });

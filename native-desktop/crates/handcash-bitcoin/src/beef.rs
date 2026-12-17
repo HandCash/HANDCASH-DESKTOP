@@ -1505,11 +1505,11 @@ mod tests {
         let frontier_id = chain_ids.first().unwrap().clone();
 
         // Full closure lists all 10 unproven txs, but frontier lists ONLY the boundary tx.
-        let (all_unproven, all_missing) = beef.closure_unproven_and_missing(&[tip_id.clone()]);
+        let (all_unproven, all_missing) = beef.closure_unproven_and_missing(std::slice::from_ref(&tip_id));
         assert_eq!(all_unproven.len(), 10);
         assert_eq!(all_missing, vec![missing_base.clone()]);
 
-        let (frontier, missing) = beef.closure_frontier_and_missing(&[tip_id.clone()]);
+        let (frontier, missing) = beef.closure_frontier_and_missing(std::slice::from_ref(&tip_id));
         assert_eq!(frontier, vec![frontier_id.clone()]);
         assert_eq!(missing, vec![missing_base]);
 

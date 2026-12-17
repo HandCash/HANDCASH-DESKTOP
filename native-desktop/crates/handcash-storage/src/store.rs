@@ -47,6 +47,11 @@ impl From<std::io::Error> for StorageError {
     }
 }
 
+/// Spendable funding UTXO along with its optional raw locking script bytes and `created_at_ms`.
+pub type FundingUtxoWithScript = (UtxoRecord, Option<Vec<u8>>, i64);
+/// UTXO record paired with its optional raw locking script bytes.
+pub type UtxoWithScript = (UtxoRecord, Option<Vec<u8>>);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UtxoState {
@@ -562,10 +567,21 @@ impl AccountStore {
         })
     }
 
-    /// List spendable funding UTXOs (`is_change = 1`, `state IN ('spendable', 'unconfirmed_change')`),
-    /// preferring locally-hydrated confirmed UTXOs first, then locally-hydrated unconfirmed UTXOs,
-    /// then unhydrated UTXOs, ordered largest-first within each tier for deterministic coin selection.
+    /// List spendable funding UTXOs (`is_change = 1`, `basket = 'default'`, `satoshis > 1`,
+    /// `state IN ('spendable', 'unconfirmed_change')`), strictly quarantining 1-sat and non-default
+    /// basket UTXOs (ordinals/tokens) out of normal coin selection and fee funding.
     pub fn list_spendable_funding_utxos(&self) -> Result<Vec<UtxoRecord>, StorageError> {
+        self.list_spendable_default_basket_utxos(1)
+    }
+
+    /// List spendable `default`-basket UTXOs including 1-sat market ordinal pad UTXOs
+    /// (`basket = 'default'`, `satoshis > 0`). Only for ordinal-v2 market purchase pad pairing;
+    /// still strictly excludes `1sat`, `bnt*`, and all non-default baskets.
+    pub fn list_spendable_funding_utxos_including_market_pads(&self) -> Result<Vec<UtxoRecord>, StorageError> {
+        self.list_spendable_default_basket_utxos(0)
+    }
+
+    fn list_spendable_default_basket_utxos(&self, min_satoshis_exclusive: i64) -> Result<Vec<UtxoRecord>, StorageError> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT u.outpoint, u.txid, u.vout, u.satoshis, u.basket, u.state, u.is_change,
@@ -573,8 +589,9 @@ impl AccountStore {
                  FROM utxos u
                  LEFT JOIN transactions t ON t.txid = u.txid
                  WHERE u.is_change = 1
+                   AND u.basket = 'default'
                    AND u.state IN ('spendable', 'unconfirmed_change')
-                   AND u.satoshis > 0
+                   AND u.satoshis > ?1
                    AND COALESCE(t.status, 'mined') NOT IN ('proven_rejected', 'rejected', 'invalidated', 'abandoned', 'reorg_orphaned')
                  ORDER BY
                     CASE WHEN (t.raw_blob_hash IS NOT NULL OR t.beef_blob_hash IS NOT NULL) THEN 0 ELSE 1 END,
@@ -587,7 +604,7 @@ impl AccountStore {
                     u.satoshis DESC,
                     u.outpoint ASC",
             )?;
-            let rows = stmt.query_map([], |r| {
+            let rows = stmt.query_map([min_satoshis_exclusive], |r| {
                 let state_str: String = r.get(5)?;
                 let is_change_i: i64 = r.get(6)?;
                 Ok(UtxoRecord {
@@ -616,7 +633,7 @@ impl AccountStore {
     /// and inbox sweep planning.
     pub fn list_spendable_funding_utxos_with_scripts(
         &self,
-    ) -> Result<Vec<(UtxoRecord, Option<Vec<u8>>, i64)>, StorageError> {
+    ) -> Result<Vec<FundingUtxoWithScript>, StorageError> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT u.outpoint, u.txid, u.vout, u.satoshis, u.basket, u.state, u.is_change,
@@ -625,8 +642,9 @@ impl AccountStore {
                  LEFT JOIN transactions t ON t.txid = u.txid
                  LEFT JOIN blobs b ON b.sha256 = u.script_blob_hash
                  WHERE u.is_change = 1
+                   AND u.basket = 'default'
                    AND u.state IN ('spendable', 'unconfirmed_change')
-                   AND u.satoshis > 0
+                   AND u.satoshis > 1
                    AND COALESCE(t.status, 'mined') NOT IN ('proven_rejected', 'rejected', 'invalidated', 'abandoned', 'reorg_orphaned')
                  ORDER BY
                     CASE WHEN (t.raw_blob_hash IS NOT NULL OR t.beef_blob_hash IS NOT NULL) THEN 0 ELSE 1 END,
@@ -940,7 +958,7 @@ impl AccountStore {
     pub fn list_utxos_by_basket(
         &self,
         basket: &str,
-    ) -> Result<Vec<(UtxoRecord, Option<Vec<u8>>)>, StorageError> {
+    ) -> Result<Vec<UtxoWithScript>, StorageError> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT u.outpoint, u.txid, u.vout, u.satoshis, u.basket, u.state, u.is_change,
@@ -981,7 +999,7 @@ impl AccountStore {
     /// List all UTXOs (including spent deploy outputs) in BNT/IPT baskets along with
     /// their optional raw locking script bytes so BNT snapshot discovery can recover
     /// deploy metadata and avoid resurrecting spent outputs from legacy ToolboxDb.
-    pub fn list_all_bnt_basket_utxos(&self) -> Result<Vec<(UtxoRecord, Option<Vec<u8>>)>, StorageError> {
+    pub fn list_all_bnt_basket_utxos(&self) -> Result<Vec<UtxoWithScript>, StorageError> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT u.outpoint, u.txid, u.vout, u.satoshis, u.basket, u.state, u.is_change,
@@ -1881,7 +1899,8 @@ impl AccountStore {
                 if op_low.is_empty() || !sealed_outpoints.insert(op_low.clone()) {
                     continue;
                 }
-                let existing: Option<(String, String, Option<String>, Option<Vec<u8>>)> = tx
+                type ExistingUtxoRow = (String, String, Option<String>, Option<Vec<u8>>);
+                let existing: Option<ExistingUtxoRow> = tx
                     .query_row(
                         "SELECT u.outpoint, u.state, u.lock_owner, b.data
                          FROM utxos u
@@ -2441,8 +2460,8 @@ impl AccountStore {
                 "reorg branch must not be empty".into(),
             ));
         }
-        let mut normalized: Vec<(u64, String, u32, String, String, u32, u32, u32)> =
-            Vec::with_capacity(branch.len());
+        type NormalizedHeaderRow = (u64, String, u32, String, String, u32, u32, u32);
+        let mut normalized: Vec<NormalizedHeaderRow> = Vec::with_capacity(branch.len());
         let mut expected_height = fork_height.saturating_add(1);
         let mut expected_prev: Option<String> = None;
         for hdr in branch {
@@ -3047,7 +3066,7 @@ impl AccountStore {
         let low_reason = reason.to_ascii_lowercase();
         let mut norm_outpoints: Vec<String> = conflict_outpoints
             .iter()
-            .map(|op| op.trim().to_ascii_lowercase().replace(':', "_").replace('.', "_"))
+            .map(|op| op.trim().to_ascii_lowercase().replace([':', '.'], "_"))
             .filter(|op| {
                 let bytes = op.as_bytes();
                 bytes.len() >= 66
@@ -3163,7 +3182,7 @@ impl AccountStore {
                     // Release non-conflicting inputs that only this voided tx tried to spend.
                     for op in &spent_by_this {
                         let op_low = op.to_ascii_lowercase();
-                        let op_canon = op_low.replace('.', "_").replace(':', "_");
+                        let op_canon = op_low.replace(['.', ':'], "_");
                         if !conflict_set.contains(op_canon.as_str()) {
                             restored_non_conflicting += Self::restore_sealed_input_in_tx(&tx, &op_low, now_ms)?;
                         }
@@ -4575,7 +4594,7 @@ mod tests {
             3000,
         ).unwrap();
 
-        let after = store.list_tx_statuses_and_reasons(&[child.clone()]).unwrap();
+        let after = store.list_tx_statuses_and_reasons(std::slice::from_ref(&child)).unwrap();
         let (st, reason) = after.get(&child).unwrap();
         assert_eq!(st, "proven_rejected");
         assert!(reason.as_deref().unwrap_or("").contains("Blocked by rejected ancestor aaaaaaaaaaaa"));
@@ -4785,7 +4804,7 @@ mod tests {
             store.upsert_utxo(rec, 1_000).unwrap();
         }
         store
-            .reserve_utxos("intent-keep", &[reserved_rec.outpoint.clone()], 2_000, 60_000)
+            .reserve_utxos("intent-keep", std::slice::from_ref(&reserved_rec.outpoint), 2_000, 60_000)
             .unwrap();
 
         // Simulate chain sync attempting to upsert all of them back to Spendable with enriched derivation.
@@ -4824,7 +4843,7 @@ mod tests {
 
         // A competing reservation must still be rejected because the active lock stayed intact.
         assert!(store
-            .reserve_utxos("competing-intent", &[reserved_rec.outpoint.clone()], 4_000, 60_000)
+            .reserve_utxos("competing-intent", std::slice::from_ref(&reserved_rec.outpoint), 4_000, 60_000)
             .is_err());
 
         let _ = std::fs::remove_file(&path);
@@ -4898,7 +4917,7 @@ mod tests {
         assert!(store.list_recoverable_broadcast_txids(32).unwrap().is_empty());
 
         // HC-S11-06: Custom input was atomically sealed as spent in the same commit.
-        let rows = store.get_utxos_by_outpoints(&[custom_op.clone()]).unwrap();
+        let rows = store.get_utxos_by_outpoints(std::slice::from_ref(&custom_op)).unwrap();
         assert_eq!(rows[0].state, UtxoState::Spent);
         assert_eq!(rows[0].spent_by_txid.as_deref(), Some(nosend_txid.as_str()));
 
@@ -4999,7 +5018,7 @@ mod tests {
             "HC-S13-02: stale bump_blob_hash must be cleared on reorg orphan"
         );
         assert_eq!(
-            store.get_utxos_by_outpoints(&[chg_op.clone()]).unwrap()[0].state,
+            store.get_utxos_by_outpoints(std::slice::from_ref(&chg_op)).unwrap()[0].state,
             UtxoState::ReorgOrphaned,
             "HC-S06-03: orphaned tx change must be marked reorg_orphaned"
         );
@@ -5029,7 +5048,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            store.get_utxos_by_outpoints(&[chg_op.clone()]).unwrap()[0].state,
+            store.get_utxos_by_outpoints(std::slice::from_ref(&chg_op)).unwrap()[0].state,
             UtxoState::ReorgOrphaned
         );
 
@@ -5156,6 +5175,95 @@ mod tests {
             store.get_utxos_by_outpoints(&[bad_chg]).unwrap()[0].state,
             UtxoState::Quarantined
         );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn list_spendable_funding_utxos_quarantines_one_sat_and_non_default_baskets() {
+        let path = temp_db("funding-quarantine");
+        let store = AccountStore::open(&path, 2).unwrap();
+        let now = 1_700_000_000_000;
+
+        let tx_a = "a1".repeat(32);
+        let tx_b = "b2".repeat(32);
+        let tx_c = "c3".repeat(32);
+        let tx_d = "d4".repeat(32);
+
+        // 1-sat UTXO in default basket with is_change = true (accidental ordinal).
+        store
+            .upsert_utxo(&UtxoRecord {
+                outpoint: format!("{tx_a}.0"),
+                txid: tx_a,
+                vout: 0,
+                satoshis: 1,
+                basket: "default".into(),
+                state: UtxoState::Spendable,
+                is_change: true,
+                derivation_json: None,
+                script_blob_hash: None,
+                spent_by_txid: None,
+            }, now)
+            .unwrap();
+
+        // 1-sat ordinal in 1sat basket even if mistakenly flagged is_change = true.
+        store
+            .upsert_utxo(&UtxoRecord {
+                outpoint: format!("{tx_b}.0"),
+                txid: tx_b,
+                vout: 0,
+                satoshis: 1,
+                basket: "1sat".into(),
+                state: UtxoState::Spendable,
+                is_change: true,
+                derivation_json: None,
+                script_blob_hash: None,
+                spent_by_txid: None,
+            }, now)
+            .unwrap();
+
+        // Multi-sat token output in bntft basket even if mistakenly flagged is_change = true.
+        store
+            .upsert_utxo(&UtxoRecord {
+                outpoint: format!("{tx_c}.0"),
+                txid: tx_c,
+                vout: 0,
+                satoshis: 50_000,
+                basket: "bntft".into(),
+                state: UtxoState::Spendable,
+                is_change: true,
+                derivation_json: None,
+                script_blob_hash: None,
+                spent_by_txid: None,
+            }, now)
+            .unwrap();
+
+        // Valid funding UTXO (>1 sat, default basket, is_change = true).
+        let valid_op = format!("{tx_d}.0");
+        store
+            .upsert_utxo(&UtxoRecord {
+                outpoint: valid_op.clone(),
+                txid: tx_d,
+                vout: 0,
+                satoshis: 5_000,
+                basket: "default".into(),
+                state: UtxoState::Spendable,
+                is_change: true,
+                derivation_json: None,
+                script_blob_hash: None,
+                spent_by_txid: None,
+            }, now)
+            .unwrap();
+
+        let funding = store.list_spendable_funding_utxos().unwrap();
+        assert_eq!(funding.len(), 1);
+        assert_eq!(funding[0].outpoint, valid_op);
+
+        let funding_with_scripts = store.list_spendable_funding_utxos_with_scripts().unwrap();
+        assert_eq!(funding_with_scripts.len(), 1);
+        assert_eq!(funding_with_scripts[0].0.outpoint, valid_op);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

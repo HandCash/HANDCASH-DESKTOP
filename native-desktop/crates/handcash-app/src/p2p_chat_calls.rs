@@ -202,7 +202,7 @@ pub fn decrypt_peer_chat_envelope(
 /// Poll `handcash-chat` messagebox for encrypted peer messages, persist to durable chat
 /// threads via `AppServices::receive_chat_message`, and acknowledge processed message IDs.
 pub async fn poll_chat_inbox_once(services: &AppServices) -> Result<usize, String> {
-    if services.is_network_disabled() {
+    if services.is_network_disabled() || !services.lab_enabled(crate::state::LabFeature::P2pChatCalls) {
         return Ok(0);
     }
     let root = {
@@ -325,7 +325,7 @@ pub fn apply_authenticated_call_signal(
 /// Poll `handcash-call` messagebox for incoming BRC-33 call signals (`offer`/`answer`/`decline`/`hangup`)
 /// and update the live call snapshot.
 pub async fn poll_call_signals_once(services: &AppServices) -> Result<usize, String> {
-    if services.is_network_disabled() {
+    if services.is_network_disabled() || !services.lab_enabled(crate::state::LabFeature::P2pChatCalls) {
         return Ok(0);
     }
     let root = {

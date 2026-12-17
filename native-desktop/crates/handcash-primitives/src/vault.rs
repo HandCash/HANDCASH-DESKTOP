@@ -111,7 +111,7 @@ impl VaultRecord {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 struct VaultSecretJson {
     root_key_hex: String,
@@ -122,6 +122,17 @@ struct VaultSecretJson {
     entropy_length: Option<usize>,
 }
 
+impl fmt::Debug for VaultSecretJson {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultSecretJson")
+            .field("root_key_hex", &"[REDACTED]")
+            .field("mnemonic", &self.mnemonic.as_ref().map(|_| "[REDACTED]"))
+            .field("derivation", &self.derivation)
+            .field("entropy_length", &self.entropy_length)
+            .finish()
+    }
+}
+
 /// Decrypted vault material, automatically zeroized on drop.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct UnlockedVault {
@@ -129,6 +140,18 @@ pub struct UnlockedVault {
     pub mnemonic: Option<String>,
     #[zeroize(skip)]
     pub record: VaultRecord,
+}
+
+impl fmt::Debug for UnlockedVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnlockedVault")
+            .field("master", &"[REDACTED]")
+            .field("mnemonic", &self.mnemonic.as_ref().map(|_| "[REDACTED]"))
+            .field("handle", &self.record.handle)
+            .field("chain", &self.record.chain)
+            .field("identity_key", &self.record.identity_key)
+            .finish()
+    }
 }
 
 pub fn normalize_handle(input: &str) -> Result<String, VaultError> {
@@ -295,7 +318,7 @@ fn parse_secret(plain: &str) -> Result<(VaultMaster, Option<String>), VaultError
                 )));
             }
         };
-        Ok((master, parsed.mnemonic))
+        Ok((master, parsed.mnemonic.clone()))
     } else {
         let key = crate::keys::SecretKeyBytes::from_hex(trimmed)?;
         Ok((
@@ -578,5 +601,19 @@ mod tests {
         .unwrap();
         assert_eq!(restored.mnemonic, None);
         assert_eq!(restored.record.has_mnemonic, Some(false));
+    }
+
+    #[test]
+    fn vault_secret_json_debug_redacts_secrets() {
+        let secret = VaultSecretJson {
+            root_key_hex: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into(),
+            mnemonic: Some("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".into()),
+            derivation: Some("brc157".into()),
+            entropy_length: Some(128),
+        };
+        let dbg = format!("{secret:?}");
+        assert!(!dbg.contains("deadbeef"), "root_key_hex leaked in Debug: {dbg}");
+        assert!(!dbg.contains("abandon"), "mnemonic leaked in Debug: {dbg}");
+        assert!(dbg.contains("[REDACTED]"));
     }
 }

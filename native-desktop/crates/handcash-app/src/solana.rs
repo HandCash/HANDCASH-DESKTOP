@@ -663,11 +663,20 @@ pub fn solana_public_key_bytes(address: &str) -> Result<[u8; 32], String> {
 // Per-account Ed25519 key derivation (1:1 with src/wallet/solana/keys.ts)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SolanaKeypair {
     pub seed: [u8; 32],
     pub public_key: [u8; 32],
     pub address: String,
+}
+
+impl std::fmt::Debug for SolanaKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SolanaKeypair")
+            .field("seed", &"[REDACTED]")
+            .field("address", &self.address)
+            .finish()
+    }
 }
 
 /// Derive a standard SLIP-0010 Ed25519 Solana seed at `m/44'/501'/0'/index'` (zero BRC-42).

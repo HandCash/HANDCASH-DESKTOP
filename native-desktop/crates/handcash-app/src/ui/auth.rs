@@ -108,8 +108,8 @@ pub(crate) fn issue_brc140_set_from_mnemonic(mnemonic: &str) -> Result<Brc140Iss
     Ok(Brc140IssuedSet {
         threshold: split.threshold,
         total_shares: split.total_shares,
-        shares: split.shares,
-        integrity: split.integrity,
+        shares: split.shares.clone(),
+        integrity: split.integrity.clone(),
         issued_at: crate::state::now_ms(),
         origin: "issued".into(),
     })
@@ -129,13 +129,24 @@ const AUTH_ENTRY_TAGLINES: &[&str] = &[
 const ACCEPT_ALL_COINS: &[&str] = &["bsv", "ltc", "bch", "btc", "doge", "arc-usd"];
 const NO_KEYSTORE_TEXT: &str = "Needs a system keyring on this computer, or anyone who can read its files could open this wallet.";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct PendingOnboard {
     profile: SessionSummary,
     balance_sats: u64,
     wrap_password: String,
     mnemonic: Option<String>,
     step: OnboardStep,
+}
+
+impl std::fmt::Debug for PendingOnboard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingOnboard")
+            .field("balance_sats", &self.balance_sats)
+            .field("wrap_password", &"[REDACTED]")
+            .field("mnemonic", &self.mnemonic.as_ref().map(|_| "[REDACTED]"))
+            .field("step", &self.step)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PendingOnboard {
@@ -1506,9 +1517,9 @@ pub fn AuthFlow(
                                 match AppServices::preview_brc140_shares_recovery(&raw_shares) {
                                     Ok(rec) => {
                                         brc140_preview.set(Some((
-                                            rec.identity_key,
-                                            rec.address,
-                                            rec.integrity,
+                                            rec.identity_key.clone(),
+                                            rec.address.clone(),
+                                            rec.integrity.clone(),
                                             rec.shares_used.len(),
                                         )));
                                         unlock_chart.send(UnlockEvent::Fail {

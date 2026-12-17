@@ -144,6 +144,11 @@ impl DurableStore {
         Self::open(dir)
     }
 
+    /// Root directory backing this durable store (0700 on Unix).
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// True when a vault file already exists on disk (even if sealed or unreadable).
     pub fn has_vault_file(&self) -> bool {
         self.file_path(VAULT_KEY).exists()

@@ -588,7 +588,7 @@ fn is_compressed_pubkey_hex_str(raw: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn resolve_bnt_recipient_key(
+pub(crate) fn resolve_bnt_recipient_key(
     services: &crate::state::AppServices,
     summary: &crate::state::SessionSummary,
     raw: &str,

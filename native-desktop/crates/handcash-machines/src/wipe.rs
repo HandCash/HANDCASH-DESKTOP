@@ -73,7 +73,7 @@ pub enum WipeState {
     Failure,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct WipeContext {
     pub password: String,
     pub unlocked: bool,
@@ -82,6 +82,20 @@ pub struct WipeContext {
     pub error: Option<String>,
     pub gate: Option<WipeHistoryGate>,
     pub refusal: Option<WipeHistoryRefusal>,
+}
+
+impl std::fmt::Debug for WipeContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WipeContext")
+            .field("password", &"[REDACTED]")
+            .field("unlocked", &self.unlocked)
+            .field("recovery_acknowledged", &self.recovery_acknowledged)
+            .field("confirm_text", &self.confirm_text)
+            .field("error", &self.error)
+            .field("gate", &self.gate)
+            .field("refusal", &self.refusal)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

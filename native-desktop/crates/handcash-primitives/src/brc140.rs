@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const BRC140_DEFAULT_THRESHOLD: usize = 2;
 pub const BRC140_DEFAULT_TOTAL: usize = 3;
@@ -31,7 +32,7 @@ pub const BRC140_DESTINATION_HINTS: [&str; 3] = [
     "USB, paper, or another device",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 pub struct Brc140ShareSet {
     pub threshold: usize,
@@ -40,7 +41,18 @@ pub struct Brc140ShareSet {
     pub integrity: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Debug for Brc140ShareSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Brc140ShareSet")
+            .field("threshold", &self.threshold)
+            .field("total_shares", &self.total_shares)
+            .field("shares", &format!("[REDACTED; {} shares]", self.shares.len()))
+            .field("integrity", &self.integrity)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 pub struct Brc140IssuedSet {
     pub threshold: usize,
@@ -51,7 +63,20 @@ pub struct Brc140IssuedSet {
     pub origin: String, // "issued" | "restored"
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for Brc140IssuedSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Brc140IssuedSet")
+            .field("threshold", &self.threshold)
+            .field("total_shares", &self.total_shares)
+            .field("shares", &format!("[REDACTED; {} shares]", self.shares.len()))
+            .field("integrity", &self.integrity)
+            .field("issued_at", &self.issued_at)
+            .field("origin", &self.origin)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct Brc140RecoveredKey {
     pub root_key_hex: String,
     pub identity_key: String,
@@ -59,6 +84,19 @@ pub struct Brc140RecoveredKey {
     pub integrity: String,
     pub threshold: usize,
     pub shares_used: Vec<String>,
+}
+
+impl fmt::Debug for Brc140RecoveredKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Brc140RecoveredKey")
+            .field("root_key_hex", &"[REDACTED]")
+            .field("identity_key", &self.identity_key)
+            .field("address", &self.address)
+            .field("integrity", &self.integrity)
+            .field("threshold", &self.threshold)
+            .field("shares_used", &format!("[REDACTED; {} shares]", self.shares_used.len()))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,7 +211,7 @@ fn fe_from_base58(s: &str) -> Result<FieldElement, Brc140RecoveryError> {
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct ParsedShare {
     raw: String,
     x_str: String,
@@ -181,6 +219,22 @@ struct ParsedShare {
     y: FieldElement,
     threshold: usize,
     integrity: String,
+}
+
+impl Drop for ParsedShare {
+    fn drop(&mut self) {
+        self.raw.zeroize();
+        self.x_str.zeroize();
+    }
+}
+
+impl fmt::Debug for ParsedShare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedShare")
+            .field("threshold", &self.threshold)
+            .field("integrity", &self.integrity)
+            .finish()
+    }
 }
 
 fn parse_share(raw: &str) -> Result<ParsedShare, Brc140RecoveryError> {
@@ -532,7 +586,7 @@ pub fn extend_brc140_shares(
         threshold,
         total_shares: shares.len(),
         shares,
-        integrity: rec.integrity,
+        integrity: rec.integrity.clone(),
     })
 }
 
@@ -653,8 +707,8 @@ pub fn unseal_brc140_issued_set(root_key_hex: &str, raw_json: &str) -> Option<Br
     Some(Brc140IssuedSet {
         threshold: set.threshold,
         total_shares: set.total_shares,
-        shares: set.shares,
-        integrity: set.integrity,
+        shares: set.shares.clone(),
+        integrity: set.integrity.clone(),
         issued_at: rec.issued_at,
         origin: rec.origin,
     })
@@ -843,7 +897,7 @@ mod tests {
         assert!(unseal_brc140_issued_set(&root_a, &sealed_b).is_none());
 
         // 3. After a slice restore, adopting the holder's split extends on the same polynomial.
-        let held = create_brc140_shares(&root_a, 2, 3).unwrap().shares;
+        let held = create_brc140_shares(&root_a, 2, 3).unwrap().shares.clone();
         let recovered = recover_root_key_from_brc140_shares(&[held[0].clone(), held[1].clone()])
             .unwrap();
         let extended = extend_brc140_shares(&root_a, &recovered.shares_used, 3).unwrap();
@@ -865,5 +919,37 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(rec_cross.root_key_hex, root_a);
+    }
+
+    #[test]
+    fn brc140_debug_redacts_secret_material() {
+        let root = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let set = create_brc140_shares(root, 2, 3).unwrap();
+        let set_dbg = format!("{set:?}");
+        for share in &set.shares {
+            assert!(!set_dbg.contains(share), "Brc140ShareSet Debug leaked share");
+        }
+        assert!(set_dbg.contains("[REDACTED"));
+
+        let issued = Brc140IssuedSet {
+            threshold: set.threshold,
+            total_shares: set.total_shares,
+            shares: set.shares.clone(),
+            integrity: set.integrity.clone(),
+            issued_at: 1_700_000_000_000,
+            origin: "issued".into(),
+        };
+        let issued_dbg = format!("{issued:?}");
+        for share in &issued.shares {
+            assert!(!issued_dbg.contains(share), "Brc140IssuedSet Debug leaked share");
+        }
+
+        let rec = recover_root_key_from_brc140_shares(&set.shares[..2]).unwrap();
+        let rec_dbg = format!("{rec:?}");
+        assert!(!rec_dbg.contains(root), "Brc140RecoveredKey Debug leaked root_key_hex");
+        for share in &rec.shares_used {
+            assert!(!rec_dbg.contains(share), "Brc140RecoveredKey Debug leaked share");
+        }
+        assert!(rec_dbg.contains("[REDACTED]"));
     }
 }

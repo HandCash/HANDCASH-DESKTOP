@@ -333,7 +333,7 @@ pub fn verify_trust_root_signature(
         return None;
     }
     let trimmed_sig = sig_hex.trim();
-    if trimmed_sig.is_empty() || trimmed_sig.len() % 2 != 0 {
+    if trimmed_sig.is_empty() || !trimmed_sig.len().is_multiple_of(2) {
         return None;
     }
     let sig_bytes = hex::decode(trimmed_sig).ok()?;

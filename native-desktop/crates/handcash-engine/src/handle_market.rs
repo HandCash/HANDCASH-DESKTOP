@@ -279,7 +279,7 @@ pub struct HandleMarketError {
     pub code: HandleMarketErrorCode,
     pub message: String,
     /// Set once the price has been paid (or payment was started with unknown outcome).
-    pub purchase: Option<HandlePurchase>,
+    pub purchase: Option<Box<HandlePurchase>>,
 }
 
 impl HandleMarketError {
@@ -299,7 +299,7 @@ impl HandleMarketError {
         Self {
             code,
             message: message.into(),
-            purchase: Some(purchase),
+            purchase: Some(Box::new(purchase)),
         }
     }
 }
@@ -794,13 +794,17 @@ mod tests {
         format!("{n:064x}")
     }
 
+    type QuoteFn = Box<dyn FnMut(&HandleIssueScope, usize) -> Result<HandleMarketOrder, HandleMarketServerError> + Send>;
+    type ConfirmFn = Box<dyn FnMut(&HandleMarketOrder) -> Result<bool, String> + Send>;
+    type PayFn = Box<dyn FnMut(&str, u64, &str, usize) -> Result<String, String> + Send>;
+
     struct FakeProvider {
         enabled: bool,
         active_key: Mutex<Option<String>>,
         holder: Mutex<Result<Option<String>, HandleMarketServerError>>,
-        quote_fn: Mutex<Box<dyn FnMut(&HandleIssueScope, usize) -> Result<HandleMarketOrder, HandleMarketServerError> + Send>>,
-        confirm_fn: Mutex<Box<dyn FnMut(&HandleMarketOrder) -> Result<bool, String> + Send>>,
-        pay_fn: Mutex<Box<dyn FnMut(&str, u64, &str, usize) -> Result<String, String> + Send>>,
+        quote_fn: Mutex<QuoteFn>,
+        confirm_fn: Mutex<ConfirmFn>,
+        pay_fn: Mutex<PayFn>,
         fulfil_queue: Mutex<VecDeque<Result<HandleMarketFulfilment, HandleMarketServerError>>>,
         issue_queue: Mutex<VecDeque<Result<HandleIssueResult, HandleIssueError>>>,
         store: Arc<InMemoryHandlePurchaseStore>,
@@ -945,7 +949,7 @@ mod tests {
 
     #[tokio::test]
     async fn market_is_off_by_default_and_refuses_when_disabled() {
-        assert!(!HANDLE_MARKET_ENABLED);
+        const { assert!(!HANDLE_MARKET_ENABLED) };
         let mut p = FakeProvider::new();
         p.enabled = false;
         let err = buy_handle(ORIGIN, "abc", &key_a(), &p).await.unwrap_err();

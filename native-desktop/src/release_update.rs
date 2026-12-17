@@ -5,13 +5,12 @@
 //! SHA-256 checksum for the downloaded platform archive before offering or saving it.
 use crate::durable::DurableStore;
 use base64::Engine as _;
-use ring::constant_time;
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     io::Read,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
     time::Duration,
@@ -30,14 +29,31 @@ pub const MANIFEST_SIGNING_DOMAIN: &[u8] = b"handcash-release-manifest-v1\n";
 
 /// Pinned Ed25519 release-signing public key (32 bytes, hex).
 /// Provisioned with a nothing-up-my-sleeve digest (no known private key) so unsigned or
-/// unprovisioned builds fail closed until replaced with the offline release-signing public key.
+/// unprovisioned builds fail closed until replaced with the offline release-signing public key
+/// (either directly or via `HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX` at release build time).
 pub const DEFAULT_RELEASE_SIGNING_PUBLIC_KEY_HEX: &str =
     "6c9f4d8e2b71a035e4c8192f6b0d5a47f2e3819c4b5d6e7a8091a2b3c4d5e6f7";
+
+/// Returns the active default Ed25519 release-signing public key hex (compile-time override if
+/// provisioned in CI via `HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX`, else fail-closed NUMS key).
+pub fn active_default_signing_public_key_hex() -> &'static str {
+    match option_env!("HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX") {
+        Some(k) if !k.trim().is_empty() => k.trim(),
+        _ => DEFAULT_RELEASE_SIGNING_PUBLIC_KEY_HEX,
+    }
+}
+
+/// True when the provided key hex is the unprovisioned fail-closed NUMS placeholder.
+pub fn is_placeholder_signing_key_hex(hex_str: &str) -> bool {
+    hex_str
+        .trim()
+        .eq_ignore_ascii_case(DEFAULT_RELEASE_SIGNING_PUBLIC_KEY_HEX)
+}
 
 type Push = Arc<dyn Fn(Value) + Send + Sync>;
 type Fetch = Arc<dyn Fn() -> Result<Value, String> + Send + Sync>;
 type FetchBytes = Arc<dyn Fn(&str, u64) -> Result<Vec<u8>, String> + Send + Sync>;
-type OpenArtifact = Arc<dyn Fn(&PathBuf) -> Result<(), String> + Send + Sync>;
+type OpenArtifact = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ReleaseCandidate {
@@ -238,8 +254,13 @@ pub fn verify_artifact_sha256(
         out.extend_from_slice(&chunk[..n]);
     }
     let actual = hasher.finalize();
-    constant_time::verify_slices_are_equal(&actual, &expected)
-        .map_err(|_| "Release checksum mismatch — download rejected.".to_string())?;
+    let mut diff = actual.len() ^ expected.len();
+    for (&a, &b) in actual.iter().zip(expected.iter()) {
+        diff |= usize::from(a ^ b);
+    }
+    if diff != 0 {
+        return Err("Release checksum mismatch — download rejected.".to_string());
+    }
     Ok(out)
 }
 
@@ -400,10 +421,10 @@ fn fetch_pinned_bytes(url: &str, limit: u64) -> Result<Vec<u8>, String> {
     read_bounded(response, limit)
 }
 
-fn default_open_artifact(path: &PathBuf) -> Result<(), String> {
+fn default_open_artifact(path: &Path) -> Result<(), String> {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
-        let target = path.parent().unwrap_or(path.as_path());
+        let target = path.parent().unwrap_or(path);
         open::that(target).map_err(|_| "Verified download could not be opened.".to_string())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -413,7 +434,7 @@ fn default_open_artifact(path: &PathBuf) -> Result<(), String> {
     }
 }
 
-fn write_verified_artifact(dir: &PathBuf, asset_name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+fn write_verified_artifact(dir: &Path, asset_name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     if asset_name.is_empty()
         || asset_name.contains('/')
         || asset_name.contains('\\')
@@ -421,13 +442,30 @@ fn write_verified_artifact(dir: &PathBuf, asset_name: &str, bytes: &[u8]) -> Res
     {
         return Err("Invalid release artifact filename".into());
     }
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("Refusing to write verified update into unsafe download path".into());
+        }
+    }
     std::fs::create_dir_all(dir)
         .map_err(|_| "Could not prepare verified update folder".to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
     let dest = dir.join(asset_name);
     let tmp = dir.join(format!(".{asset_name}.tmp-verify"));
+    for p in [&tmp, &dest] {
+        if let Ok(meta) = std::fs::symlink_metadata(p) {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to overwrite symlinked update artifact".into());
+            }
+        }
+    }
     std::fs::write(&tmp, bytes)
         .map_err(|_| "Could not save verified release archive".to_string())?;
-    if let Err(_) = std::fs::rename(&tmp, &dest) {
+    if std::fs::rename(&tmp, &dest).is_err() {
         let _ = std::fs::remove_file(&tmp);
         return Err("Could not finalize verified release archive".into());
     }
@@ -440,8 +478,9 @@ impl ReleaseUpdater {
             .get(KEY)
             .filter(|m| m == "manual" || m == "none")
             .unwrap_or("default".into());
-        let signing_public_key = parse_signing_public_key(DEFAULT_RELEASE_SIGNING_PUBLIC_KEY_HEX)
+        let signing_public_key = parse_signing_public_key(active_default_signing_public_key_hex())
             .expect("pinned release signing public key must be valid 32-byte hex");
+        let download_dir = store.dir().join("verified-updates");
         Arc::new(Self {
             state: Mutex::new(State {
                 status: json!({
@@ -464,7 +503,7 @@ impl ReleaseUpdater {
             fetch_bytes: Arc::new(fetch_pinned_bytes),
             open_artifact: Arc::new(default_open_artifact),
             signing_public_key: Mutex::new(signing_public_key),
-            download_dir: std::env::temp_dir().join("handcash-verified-updates"),
+            download_dir,
             started: std::sync::atomic::AtomicBool::new(false),
             os: match platform {
                 "win32" => "win",
@@ -873,7 +912,7 @@ mod tests {
                     .ok_or_else(|| format!("missing fixture asset {url}"))
             });
             u.open_artifact = Arc::new(move |p| {
-                opened_capture.lock().unwrap().push(p.clone());
+                opened_capture.lock().unwrap().push(p.to_path_buf());
                 Ok(())
             });
         }
@@ -980,5 +1019,22 @@ mod tests {
         assert!(read_json(&b"["[..]).is_err());
         assert!(read_json(std::io::repeat(b' ').take(LIMIT + 1)).is_err());
         assert!(fetch_pinned_bytes("https://evil.example/a.zip", 1024).is_err());
+    }
+
+    #[test]
+    fn download_dir_is_store_scoped_and_rejects_symlinks() {
+        assert!(is_placeholder_signing_key_hex(DEFAULT_RELEASE_SIGNING_PUBLIC_KEY_HEX));
+        let (path, updater) = fixture("private-dir", Arc::new(|| Ok(json!([]))));
+        assert!(updater.download_dir.starts_with(&path));
+        #[cfg(unix)]
+        {
+            let target = path.join("real-dir");
+            std::fs::create_dir_all(&target).unwrap();
+            let sym = path.join("sym-updates");
+            std::os::unix::fs::symlink(&target, &sym).unwrap();
+            assert!(write_verified_artifact(&sym, "HandCash-1.0.0-x64-linux.zip", b"zip").is_err());
+        }
+        drop(updater);
+        std::fs::remove_dir_all(path).unwrap();
     }
 }

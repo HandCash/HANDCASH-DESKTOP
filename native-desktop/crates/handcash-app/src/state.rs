@@ -127,16 +127,32 @@ pub enum LabFeature {
     LocalHandCashHosts,
     ArcUsdc,
     Solana,
+    P2pChatCalls,
+    InAppBrowser,
+    P2pAtomicSwaps,
+    DeveloperTools,
 }
 
 impl LabFeature {
-    pub const ALL: [LabFeature; 3] = [Self::LocalHandCashHosts, Self::ArcUsdc, Self::Solana];
+    pub const ALL: [LabFeature; 7] = [
+        Self::LocalHandCashHosts,
+        Self::ArcUsdc,
+        Self::Solana,
+        Self::P2pChatCalls,
+        Self::InAppBrowser,
+        Self::P2pAtomicSwaps,
+        Self::DeveloperTools,
+    ];
 
     pub const fn key(self) -> &'static str {
         match self {
             Self::LocalHandCashHosts => "localHandCashHosts",
             Self::ArcUsdc => "arcUsdc",
             Self::Solana => "solana",
+            Self::P2pChatCalls => "p2pChatCalls",
+            Self::InAppBrowser => "inAppBrowser",
+            Self::P2pAtomicSwaps => "p2pAtomicSwaps",
+            Self::DeveloperTools => "developerTools",
         }
     }
 
@@ -145,6 +161,10 @@ impl LabFeature {
             Self::LocalHandCashHosts => "Local HandCash hosts",
             Self::ArcUsdc => "Wrap USDC (Arc)",
             Self::Solana => "Solana & SPL tokens",
+            Self::P2pChatCalls => "P2P chat & calls",
+            Self::InAppBrowser => "In-app browser",
+            Self::P2pAtomicSwaps => "P2P atomic swaps",
+            Self::DeveloperTools => "Developer tools",
         }
     }
 
@@ -153,6 +173,10 @@ impl LabFeature {
             Self::LocalHandCashHosts => "Treat pages on localhost as HandCash sites for migrate, handle claim and market listing. For local testing only.",
             Self::ArcUsdc => "Experimental: wrap USDC on Arc onto BSV claim units (not Ethereum or other networks). Holding, send and receive do not need this. Off by default; lab wrap credits a local claim ledger (live Arc payout still unfinished).",
             Self::Solana => "Experimental: hold, send and receive SOL and SPL tokens with per-account Ed25519 keys over a direct Solana RPC (never routed through HandCash servers).",
+            Self::P2pChatCalls => "Experimental: encrypted peer-to-peer messaging and call signaling over BRC-33/78. Off by default; Friends and peer payments stay in core.",
+            Self::InAppBrowser => "Experimental: open connected apps and web links inside HandCash’s isolated in-app browser instead of your system browser.",
+            Self::P2pAtomicSwaps => "Experimental: direct wallet-to-wallet HTLC swap offer book and standing offers. Standard Exolix swaps stay in core.",
+            Self::DeveloperTools => "Internal diagnostics: live statechart inspector and signed chart apps in Settings.",
         }
     }
 }
@@ -3865,10 +3889,14 @@ impl AppServices {
                         let _ = crate::messagebox::flush_pending_brc29_payment_notices(&svc).await;
                         let _ = crate::messagebox::poll_active_account_brc29_inbox(&svc).await;
                         let _ = crate::messagebox::poll_active_account_bnt_inbox(&svc).await;
-                        let _ = crate::p2p_chat_calls::poll_chat_inbox_once(&svc).await;
-                        let _ = crate::p2p_chat_calls::poll_call_signals_once(&svc).await;
+                        if svc.lab_enabled(LabFeature::P2pChatCalls) {
+                            let _ = crate::p2p_chat_calls::poll_chat_inbox_once(&svc).await;
+                            let _ = crate::p2p_chat_calls::poll_call_signals_once(&svc).await;
+                        }
                         let _ = crate::swap_service::refresh_exolix_swap_records(&svc).await;
-                        crate::swap_settle::serve_swap_settle(&svc, false).await;
+                        if svc.lab_enabled(LabFeature::P2pAtomicSwaps) {
+                            crate::swap_settle::serve_swap_settle(&svc, false).await;
+                        }
                     }
                     // Refresh live non-BSV UTXO/Arc USDC balances and BRC-213 §7 coin-payment inbox every ~60 s.
                     if tick % 12 == 0 {
@@ -7653,7 +7681,7 @@ impl AppServices {
             satoshis,
             locking_script: script,
         };
-        let fee = estimate_p2pkh_fee(1, &[out], 100);
+        let fee = estimate_p2pkh_fee(1, &[out], handcash_engine::send::DEFAULT_SAT_PER_KB);
         Ok((satoshis + fee, fee))
     }
 
@@ -8872,8 +8900,8 @@ impl AppServices {
         let issued = Brc140IssuedSet {
             threshold: split.threshold,
             total_shares: split.total_shares,
-            shares: split.shares,
-            integrity: split.integrity,
+            shares: split.shares.clone(),
+            integrity: split.integrity.clone(),
             issued_at: now_ms(),
             origin: "issued".into(),
         };
@@ -8950,8 +8978,8 @@ impl AppServices {
             let issued = Brc140IssuedSet {
                 threshold: extended.threshold,
                 total_shares: extended.total_shares,
-                shares: extended.shares,
-                integrity: extended.integrity,
+                shares: extended.shares.clone(),
+                integrity: extended.integrity.clone(),
                 issued_at: now_ms(),
                 origin: "restored".into(),
             };

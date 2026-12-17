@@ -111,12 +111,23 @@ pub fn ImportSourceIcon(
 }
 
 /// Fields submitted by `ImportSecretForm`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct SecretFields {
     pub primary: String,
     pub secondary: String,
     pub passphrase: String,
     pub label: String,
+}
+
+impl std::fmt::Debug for SecretFields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretFields")
+            .field("primary", &"[REDACTED]")
+            .field("secondary", &"[REDACTED]")
+            .field("passphrase", &"[REDACTED]")
+            .field("label", &self.label)
+            .finish()
+    }
 }
 
 pub fn secret_fields_ready(kind: ImportSourceKind, fields: &SecretFields) -> bool {

@@ -4,25 +4,27 @@ import { storageRegistry } from '../../storage/registry'
 import { accountLocalKey } from '../accountLocalKeys'
 import { durableGetItem, durableSetItem } from '../durableStorage'
 import { decimalToUnits, SWAP_ASSET_INFO, unitsToDecimal, type SwapAsset } from './assets'
+import { isCustodialProvider, swapCloudBase, type CustodialProvider } from './exolix'
 
 /**
- * Running a swap through Exolix, wallet to wallet on both ends: the wallet
- * names its own address on the coin it receives (payout) and on the coin it
- * pays (refund), then pays Exolix's deposit address from its own balance.
- * Nothing is pasted, and nothing is paid unless Exolix's exchange matches
- * the quote the user confirmed: the same amount in, at least the quoted
- * amount out, to this wallet's address.
+ * Running a custodial swap through BRC-CLOUD `/v1/swaps`: the wallet names
+ * its own payout and refund addresses, then pays the provider deposit from
+ * its own balance. Provider keys stay on the cloud. Nothing is paid unless
+ * the created swap matches the quote the user confirmed.
  *
- * Exolix holds the coins between the deposit and its payout. Each swap is
- * recorded before the deposit is paid, so a restart never loses one.
+ * Each swap is recorded before the deposit is paid, so a restart never loses one.
  */
 
-export const EXOLIX_TX_URL = 'https://exolix.com/api/v2/transactions'
+export const SWAP_CREATE_PATH = '/v1/swaps'
 const TIMEOUT_MS = 15_000
 
-export type ExolixStatus = 'wait' | 'confirmation' | 'confirmed' | 'exchanging' | 'sending' | 'success' | 'overdue' | 'refunded'
-const EXOLIX_STATUSES: readonly ExolixStatus[] = ['wait', 'confirmation', 'confirmed', 'exchanging', 'sending', 'success', 'overdue', 'refunded']
-export const EXOLIX_FINAL: readonly ExolixStatus[] = ['success', 'overdue', 'refunded']
+export type ExolixStatus = 'wait' | 'confirmation' | 'confirmed' | 'exchanging' | 'sending' | 'success' | 'overdue' | 'refunded' | 'hold' | 'failed'
+const EXOLIX_STATUSES: readonly ExolixStatus[] = ['wait', 'confirmation', 'confirmed', 'exchanging', 'sending', 'success', 'overdue', 'refunded', 'hold', 'failed']
+export const EXOLIX_FINAL: readonly ExolixStatus[] = ['success', 'overdue', 'refunded', 'failed']
+
+export function isExolixPostDeposit(status: ExolixStatus): boolean {
+  return status === 'confirmation' || status === 'confirmed' || status === 'exchanging' || status === 'sending' || status === 'success' || status === 'refunded' || status === 'hold'
+}
 
 export type ExolixExchange = {
   id: string
@@ -33,13 +35,14 @@ export type ExolixExchange = {
   depositAddress: string
   withdrawalAddress: string
   status: ExolixStatus
+  provider: CustodialProvider
 }
 
-export type SwapRecordStage = 'created' | 'paid' | 'pay-failed'
+export type SwapRecordStage = 'created' | 'paying' | 'paid' | 'pay-failed'
 
 export type SwapRecord = {
   id: string
-  via: 'exolix'
+  via: CustodialProvider
   from: SwapAsset
   to: SwapAsset
   pay: string
@@ -71,13 +74,20 @@ export class SwapRefusal extends Error {
 
 type ExchangeBody = {
   id?: unknown
+  provider?: unknown
   amount?: unknown
   amountTo?: unknown
+  payAmount?: unknown
+  receiveAmount?: unknown
   depositAddress?: unknown
   withdrawalAddress?: unknown
   status?: unknown
+  payinTxid?: unknown
+  payoutTxid?: unknown
+  hashIn?: { hash?: unknown } | null
   hashOut?: { hash?: unknown } | null
   message?: unknown
+  error?: unknown
   errors?: unknown
 }
 
@@ -88,7 +98,15 @@ async function exolixCall(url: string, init: RequestInit, fetcher: typeof fetch)
     const res = await fetcher(url, { ...init, signal: controller.signal })
     const body = (await res.json().catch(() => ({}))) as ExchangeBody
     if (!res.ok) {
-      const detail = typeof body.message === 'string' ? body.message : body.errors ? JSON.stringify(body.errors) : `Exolix ${res.status}`
+      const err = body.error && typeof body.error === 'object' ? (body.error as { message?: unknown }) : null
+      const detail =
+        typeof err?.message === 'string'
+          ? err.message
+          : typeof body.message === 'string'
+            ? body.message
+            : body.errors
+              ? JSON.stringify(body.errors)
+              : `BRC-CLOUD ${res.status}`
       throw new SwapRefusal('unavailable', detail)
     }
     return body
@@ -101,13 +119,16 @@ async function exolixCall(url: string, init: RequestInit, fetcher: typeof fetch)
 }
 
 function readExchange(body: ExchangeBody, from: SwapAsset, to: SwapAsset): ExolixExchange {
-  const pay = typeof body.amount === 'number' || typeof body.amount === 'string' ? decimalToUnits(from, body.amount) : null
-  const receive = typeof body.amountTo === 'number' || typeof body.amountTo === 'string' ? decimalToUnits(to, body.amountTo) : null
+  const payRaw = body.payAmount ?? body.amount
+  const receiveRaw = body.receiveAmount ?? body.amountTo
+  const pay = typeof payRaw === 'number' || typeof payRaw === 'string' ? decimalToUnits(from, payRaw) : null
+  const receive = typeof receiveRaw === 'number' || typeof receiveRaw === 'string' ? decimalToUnits(to, receiveRaw) : null
   const status = EXOLIX_STATUSES.find((s) => s === body.status)
+  const provider = isCustodialProvider(body.provider) ? body.provider : 'exolix'
   if (typeof body.id !== 'string' || !body.id || pay === null || receive === null || typeof body.depositAddress !== 'string' || typeof body.withdrawalAddress !== 'string' || !status) {
-    throw new SwapRefusal('unavailable', 'Exolix returned an exchange this wallet cannot read.')
+    throw new SwapRefusal('unavailable', 'The swap provider returned an exchange this wallet cannot read.')
   }
-  return { id: body.id, from, to, pay, receive, depositAddress: body.depositAddress.trim(), withdrawalAddress: body.withdrawalAddress.trim(), status }
+  return { id: body.id, from, to, pay, receive, depositAddress: body.depositAddress.trim(), withdrawalAddress: body.withdrawalAddress.trim(), status, provider }
 }
 
 /** Whether `address` is a mainnet address on `asset`'s chain. */
@@ -128,26 +149,27 @@ export function isBsvAddress(address: string): boolean {
  * confirmed quote before anything is paid.
  */
 export async function createExolixExchange(
-  req: { from: SwapAsset; to: SwapAsset; pay: bigint; receive: bigint },
+  req: { from: SwapAsset; to: SwapAsset; pay: bigint; receive: bigint; provider?: CustodialProvider; rateId?: string },
   own: { withdrawal: string; refund: string },
-  opts: { fetch?: typeof fetch; validAddress: AddressCheck },
+  opts: { fetch?: typeof fetch; validAddress: AddressCheck; baseUrl?: string },
 ): Promise<ExolixExchange> {
   const from = SWAP_ASSET_INFO[req.from]
   const to = SWAP_ASSET_INFO[req.to]
   const body = await exolixCall(
-    EXOLIX_TX_URL,
+    `${swapCloudBase(opts.baseUrl)}${SWAP_CREATE_PATH}`,
     {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        coinFrom: from.exolix.coin,
-        networkFrom: from.exolix.network,
-        coinTo: to.exolix.coin,
-        networkTo: to.exolix.network,
+        provider: req.provider ?? 'auto',
+        from: req.from,
+        to: req.to,
         amount: unitsToDecimal(req.from, req.pay),
         withdrawalAddress: own.withdrawal,
         refundAddress: own.refund,
         rateType: 'fixed',
+        minReceiveAmount: unitsToDecimal(req.to, req.receive),
+        ...(req.rateId ? { rateId: req.rateId } : {}),
       }),
     },
     opts.fetch ?? fetch,
@@ -168,24 +190,42 @@ export async function createExolixExchange(
   return exchange
 }
 
-/** Exolix's current status for an exchange, and its payout transaction once it names one. */
+/** Exolix's current status for an exchange, and its deposit/payout transactions once named. */
 export async function fetchExolixStatus(
-  exchange: { id: string; from: SwapAsset; to: SwapAsset },
-  opts: { fetch?: typeof fetch } = {},
-): Promise<{ status: ExolixStatus; payoutTxid?: string }> {
-  const body = await exolixCall(`${EXOLIX_TX_URL}/${encodeURIComponent(exchange.id)}`, { method: 'GET' }, opts.fetch ?? fetch)
-  const { status } = readExchange(body, exchange.from, exchange.to)
-  const hash = typeof body.hashOut?.hash === 'string' ? body.hashOut.hash.trim().toLowerCase() : ''
-  return /^[0-9a-f]{64}$/.test(hash) ? { status, payoutTxid: hash } : { status }
+  exchange: { id: string; from: SwapAsset; to: SwapAsset; via?: CustodialProvider },
+  opts: { fetch?: typeof fetch; baseUrl?: string } = {},
+): Promise<{ status: ExolixStatus; payoutTxid?: string; depositTxid?: string }> {
+  const provider = exchange.via ?? 'exolix'
+  const body = await exolixCall(
+    `${swapCloudBase(opts.baseUrl)}${SWAP_CREATE_PATH}/${encodeURIComponent(provider)}/${encodeURIComponent(exchange.id)}`,
+    { method: 'GET' },
+    opts.fetch ?? fetch,
+  )
+  const status = EXOLIX_STATUSES.find((s) => s === body.status)
+  if (!status) throw new SwapRefusal('unavailable', 'The swap provider returned an exchange this wallet cannot read.')
+  const hashOut = typeof body.payoutTxid === 'string' ? body.payoutTxid.trim().toLowerCase() : typeof body.hashOut?.hash === 'string' ? body.hashOut.hash.trim().toLowerCase() : ''
+  const hashIn = typeof body.payinTxid === 'string' ? body.payinTxid.trim().toLowerCase() : typeof body.hashIn?.hash === 'string' ? body.hashIn.hash.trim().toLowerCase() : ''
+  return {
+    status,
+    ...(/^[0-9a-f]{64}$/.test(hashOut) ? { payoutTxid: hashOut } : {}),
+    ...(/^[0-9a-f]{64}$/.test(hashIn) ? { depositTxid: hashIn } : {}),
+  }
 }
 
 /** How long a finished exchange is still asked for the payout transaction it has not named. */
 const PAYOUT_FOLLOW_MS = 2 * 24 * 3600_000
 
-/** Still worth asking Exolix about: not finished, or just finished without naming its payout yet. */
-const followed = (r: SwapRecord, now: number) =>
-  r.stage === 'paid' &&
-  (!EXOLIX_FINAL.includes(r.status) || (r.status !== 'overdue' && !r.payoutTxid && now - r.updatedAt < PAYOUT_FOLLOW_MS))
+/** Still worth asking Exolix about: paid/paying/recently-created/failed-broadcast across all post-deposit stages until terminal (`HC-S24-02`). */
+const followed = (r: SwapRecord, now: number) => {
+  const withinWindow = now - r.updatedAt < PAYOUT_FOLLOW_MS
+  const activeStage =
+    r.stage === 'paid' ||
+    r.stage === 'paying' ||
+    ((r.stage === 'created' || r.stage === 'pay-failed') && (Boolean(r.txid) || withinWindow))
+  if (!activeStage) return false
+  if (!EXOLIX_FINAL.includes(r.status)) return true
+  return (r.status === 'success' || r.status === 'refunded') && !r.payoutTxid && withinWindow
+}
 
 // ── Records ────────────────────────────────────────────────────────────────
 
@@ -223,11 +263,22 @@ export function followedSwapRecords(now = Date.now()): SwapRecord[] {
 export async function refreshSwapRecords(opts: { fetch?: typeof fetch; now?: () => number } = {}): Promise<void> {
   for (const record of followedSwapRecords((opts.now ?? Date.now)())) {
     try {
-      const { status, payoutTxid } = await fetchExolixStatus(record, opts)
-      if (status !== record.status || (payoutTxid && payoutTxid !== record.payoutTxid)) {
+      const { status, payoutTxid, depositTxid } = await fetchExolixStatus(record, opts)
+      const promotePaid = record.stage !== 'paid' && isExolixPostDeposit(status)
+      const recoveredDeposit = !record.txid && Boolean(depositTxid)
+      if (status !== record.status || (payoutTxid && payoutTxid !== record.payoutTxid) || promotePaid || recoveredDeposit) {
         if (status !== record.status) console.info(`[swap] exolix ${record.id} ${record.status} → ${status}`)
         if (payoutTxid && payoutTxid !== record.payoutTxid) console.info(`[swap] exolix ${record.id} payout ${payoutTxid.slice(0, 12)}`)
-        writeSwapRecord({ ...record, status, ...(payoutTxid ? { payoutTxid } : {}), updatedAt: (opts.now ?? Date.now)() })
+        const next: SwapRecord = {
+          ...record,
+          status,
+          ...(promotePaid ? { stage: 'paid' as const, error: undefined } : {}),
+          ...(payoutTxid ? { payoutTxid } : {}),
+          ...(recoveredDeposit && depositTxid ? { txid: depositTxid } : {}),
+          updatedAt: (opts.now ?? Date.now)(),
+        }
+        if (promotePaid) delete next.error
+        writeSwapRecord(next)
       }
     } catch (err) {
       console.warn(`[swap] exolix ${record.id} status unavailable — ${errorText(err)}`)

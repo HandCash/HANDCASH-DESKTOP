@@ -5,6 +5,27 @@ description: "The BRC wallet path to integrate today — auth, payments, items, 
 
 **Beta — BRC wallet only.** Integrate the four rows under **Ship this**. The tables below them are the full Connect map, including calls this release forwards but has not proven. Request and response shapes follow [BRC-100](https://brc.dev/100).
 
+## December 22 ship status (audited December 16, 2026)
+
+Desktop `rust` @ `3c2d85f1` (`v1.3.724`) plus the current dirty tree. Launch artifact is `handcash-aeon`. This table is completion status for the December 22 spec in [`dec-22-ship-spec.md`](./dec-22-ship-spec.md), not a new integrator contract.
+
+| Surface | Dec 22 intent | Status Dec 16 | Integrator note |
+| --- | --- | --- | --- |
+| Auth, payments, 1Sat items, open BNT reads/writes | Ship this | Core present; suites not re-run this pass | Keep using the four **Ship this** rows. |
+| Open BNT (`bntft` / `bntnft`) | In scope | Core present | `issueBntAsset`, `mintBntAsset`, `transferBntAsset`, `listBntAssets`. Apps never write `bntft` directly. |
+| IPT countersigned (`iptft` / `iptnft`) | In scope | Partial in dirty tree | Bridge methods `issueCountersignedAsset`, `transferCountersignedAsset`, `retireCountersignedAsset`, `listCountersignedAssets` and scoped `p iptft` reads exist. Remote issuer accept can still return `pending-issuer`. Do not treat IPT as a proven third-party integration until the live two-wallet path is shown. |
+| Native coins + Exolix swaps | In scope | Core present | Feature-detect `listAssetProfiles`. |
+| P2P chat & calls | Labs `p2pChatCalls` | Gated off by default | Not an integrator API. |
+| In-app browser | Labs `inAppBrowser` | Gated off by default | Default remains the system browser + BRC-100 bridge. |
+| P2P atomic swaps | Labs `p2pAtomicSwaps` | Gated off by default | Exolix swaps stay in core. |
+| Developer tools / statecharts | Labs `developerTools` | Gated off by default | Not an integrator API. |
+| Solana, Wrap USDC (Arc), local HandCash hosts | Existing Labs | Remain Labs | Native Arc USD hold/send/receive stays in core. |
+| Certificates, identity discovery, key linkage | Not this release | Unchanged | Still forwarded / unproven. |
+| Shared-wallet read-only viewing | M6 | Incomplete on `handcash-aeon` | TS + fallback Desktop chrome view; aeon `native_ui` does not yet project VIEW. |
+| Production hosts / signed updater | M4 | Open | Live defaults still include `brc-cloud.bcryderman.workers.dev`. |
+
+**December 22 go/no-go (Dec 16): NO-GO.** Remaining M1–M7 blockers are listed in the ship spec.
+
 ## Read these as markdown
 
 Each task page is published as markdown. Hand an agent the `.md` URL, or open it yourself.
@@ -167,6 +188,7 @@ Tokens are BNT ([BRC-255](https://github.com/bsv-blockchain/BRCs), draft): a 3-b
 | — | `issueBntAsset`, `mintBntAsset` | Fixed, open or capped supply, set at deploy. Each call prompts. |
 | — | `transferBntAsset` | Delivered to the recipient's identity over messagebox box `bnt` with the proof the recipient lacks. |
 | — | Provenance | The recipient walks every hop back to the deploy and trusts no one, not even the issuer. |
+| — | `listCountersignedAssets`, `issueCountersignedAsset`, `transferCountersignedAsset`, `retireCountersignedAsset`; `listOutputs` on `p iptft …` | IPT (BRC-253) is in December 22 Desktop scope. A remote issuer accept may return `pending-issuer` until the `ipt` messagebox finalizes. Treat as HandCash-wallet methods, not a proven third-party path, until a live two-wallet call is shown. |
 
 ## Signing and encryption
 
@@ -243,7 +265,7 @@ This is where features live. A payment, a collectable, and a fungible token are 
 | Transaction proofs | BRC-62 / BRC-95 Atomic BEEF | `inputBEEF` on `createAction`, `tx` on `internalizeAction` |
 | Silent spending cap | BRC-73 | `spendingAuthorization` in your web `manifest.json` |
 | Collectables | 1Sat ordinals: BRC-147 basket profile, BRC-150 provenance, BRC-164 held-row key, BRC-165 permission grammar | Basket `1sat`, tags `ordinal`, `origin:`, `name:`, `app:`, `collection:`, `creator:`, `id:`; read scope `p 1sat <scope>`; spend label `p 1sat input id <key>`. See [The 1Sat stack](#the-1sat-stack). |
-| Fungible tokens | BNT open & countersigned IPT modes (BRC-251–255) | Baskets `bntft`, `bntnft`, `iptft`, `iptnft`; tags `bnt`, `bntft:<assetId>`, `amt:`, `sym:`, `name:`, `creator:`; written by the wallet only |
+| Fungible tokens | BNT open mode is the proven path. Countersigned IPT (BRC-253) is in December 22 Desktop scope but not a proven third-party integration | Baskets `bntft`, `bntnft`, `iptft`, `iptnft`; tags `bnt`, `bntft:<assetId>`, `amt:`, `sym:`, `name:`, `creator:`; written by the wallet only. IPT methods: `listCountersignedAssets`, `issueCountersignedAsset`, `transferCountersignedAsset`, `retireCountersignedAsset` |
 | Portable evidence, order reconciliation & timed capabilities | BRC-3 / BRC-43 / BRC-100 / BRC-150 / Atomic BEEF | Triple-entry receipt & handover bundles, `OrderReconciliationLedger`, `TimedCapabilityDescriptor` with prepared `nLockTime` return txs, plus read-only `handcash evidence` CLI queries. See [`docs/wallet-evidence-capabilities.md`](./wallet-evidence-capabilities.md). |
 | Wallet exit & history portability | BRC-38 / BRC-39 / BRC-157 / BRC-208 | Canonical BRC-38 JSON sealed in BRC-39 `WDAT` (Argon2id + AES-256-GCM), verified end-to-end on independent stock Toolbox (`src/wallet/exitPortability.test.ts`). See [`docs/wallet-exit-portability.md`](./wallet-exit-portability.md). |
 | Multi-device account holding & direct sessions | BRC-249 (draft) / BRC-246 (draft) / BRC-33 / BRC-78 | Cooperative active-spender tracker with `v: 2` AES-256-GCM sealed `holder.json` records, automatic spend-triggered device switching over `webrtpay/1` vault links (with optional relay-only ICE privacy mode and BRC-33 fallback). |

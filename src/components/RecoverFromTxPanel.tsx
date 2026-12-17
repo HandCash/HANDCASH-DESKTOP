@@ -1,7 +1,7 @@
 import { Button, Field } from '@aeon-ui/react'
 import { useState } from "react";
 import { useAsyncAction } from "../hooks/useAsyncAction";
-import { recoverFromTx, type RecoverFromTxResult } from "../wallet/recoverFromTx";
+import { recoverAnyFromTx, type RecoverAnyFromTxResult } from "../wallet/recoverFromTx";
 import { playWalletSound } from "../wallet/soundService";
 import { toastError, toastSuccess } from "../wallet/toast";
 import { AsyncActionPrompt } from "./AsyncActionPrompt";
@@ -10,12 +10,16 @@ function count(n: number, noun: string): string {
   return `${n} ${noun}${n === 1 ? "" : "s"}`;
 }
 
-function summary(r: RecoverFromTxResult): { title: string; body?: string } {
-  if (r.items) return { title: `Recovered ${count(r.items, "item")}` };
+function summary(r: RecoverAnyFromTxResult): { title: string; body?: string } {
+  const found: string[] = [];
+  if (r.brc29) found.push(`${count(r.brc29, "same-vault payment")}`);
+  if (r.funding) found.push(`${count(r.funding, "BSV output")} (+${r.fundingSats.toLocaleString()} sats)`);
+  if (r.items) found.push(`${count(r.items, "item")}`);
+  if (found.length > 0) return { title: `Recovered ${found.join(" · ")}` };
   if (r.ours === 0) {
     return {
       title: "Nothing here for this wallet",
-      body: "No output of this transaction pays this wallet.",
+      body: "No output matches this account's receive addresses or local sibling notices. If this was a peer BRC-29 payment, ask the sender to resend the payment notice (a txid alone cannot derive a BRC-29 key).",
     };
   }
   if (r.spent === r.ours) {
@@ -42,9 +46,9 @@ export function RecoverFromTxPanel() {
   const ready = /^[0-9a-f]{64}$/i.test(txid.trim());
 
   const recover = async () => {
-    const done: { result?: RecoverFromTxResult } = {};
+    const done: { result?: RecoverAnyFromTxResult } = {};
     const outcome = await action.run("recover", async () => {
-      done.result = await recoverFromTx(txid);
+      done.result = await recoverAnyFromTx(txid);
     });
     if (!outcome.ok) {
       if (outcome.error) {
@@ -57,7 +61,7 @@ export function RecoverFromTxPanel() {
     const { title, body } = summary(done.result);
     playWalletSound("soft");
     toastSuccess(title, body);
-    if (done.result.items) setTxid("");
+    if (done.result.items || done.result.funding || done.result.brc29) setTxid("");
   };
 
   return (
@@ -76,9 +80,9 @@ export function RecoverFromTxPanel() {
       >
         <div className="confirm-password-copy">
           <p className="confirm-password-lede">
-            Tokens received peer to peer live only on this device and in your
-            history backup. If neither has them, ask the sender for the
-            transaction id and paste it here.
+            Scans a transaction for BSV payments to your receive addresses,
+            1Sat items, and same-vault BRC-29 transfers. For external peer
+            BRC-29 payments, ask the sender to resend the payment notice.
           </p>
         </div>
         <Field.Root className="field">

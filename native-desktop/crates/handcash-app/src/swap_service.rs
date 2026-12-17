@@ -2,7 +2,7 @@
 //! Pure-Rust Swaps engine with 1:1 parity to TypeScript (`src/wallet/swap/*`):
 //! - `assets.ts`: `SwapAsset` (`MarketCoin`), Exolix codes, decimal conversion
 //! - `offer.ts`: canonical signed swap offers (BRC-42 `(2, "swap order")`), verification, cancel & filled signatures
-//! - `fee.ts`: 0.5% success-only fee, claim cost floors, `fee_leg_of`, `taker_totals`, `lock_within`
+//! - `fee.ts`: 0.33% success-only fee, claim cost floors, `fee_leg_of`, `taker_totals`, `lock_within`
 //! - `routing.ts`: `route_swap` (direct >= Exolix best-then-oldest, then Exolix, then worse direct), `intercept_price`
 //! - `exolix.ts` & `exolixSwap.ts`: live Exolix v2 fixed-rate quotes, exchange creation & validation, durable `SwapRecord`
 //! - `offerBook.ts`: `draft_offer_at_market`, BRC-CLOUD `/v1/market/swap-offers` browse/publish/cancel
@@ -21,15 +21,15 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-pub const EXOLIX_RATE_URL: &str = "https://exolix.com/api/v2/rate";
-pub const EXOLIX_TX_URL: &str = "https://exolix.com/api/v2/transactions";
+pub const SWAP_QUOTES_PATH: &str = "/v1/swaps/quotes";
+pub const SWAP_CREATE_PATH: &str = "/v1/swaps";
 pub const SWAP_OFFER_PROTOCOL: (u8, &str) = (2, "swap order");
 pub const MAX_OFFER_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 pub const MAX_OFFER_SKEW_MS: i64 = 5 * 60 * 1000;
-pub const SWAP_FEE_BPS: u128 = 50;
+pub const SWAP_FEE_BPS: u128 = 33;
 pub const FEE_FLOOR_CLAIMS: u128 = 10;
 pub const HANDCASH_SWAP_FEE_PUB: &str =
-    "03a7844691b951beb4261441a53e5248fba582babb72ce189e8b21e8dfe8442487";
+    "03e89e3d48736fb60577fb7f19f5d7e78317cb5dad64ba5148bf4bff9938b409e1";
 pub const TAKER_LOCK_S: u64 = 72 * 3600;
 pub const MAKER_LOCK_S: u64 = 48 * 3600;
 pub const MAKER_FUND_WITHIN_S: u64 = 28 * 3600;
@@ -431,6 +431,8 @@ pub struct ExolixQuote {
     pub min: u128,
     pub max: u128,
     pub fetched_at_ms: i64,
+    pub provider: String,
+    pub rate_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -709,6 +711,9 @@ pub fn swap_record_status_label(status: &str, stage: &str) -> &'static str {
     if stage == "created" {
         return "Deposit not paid";
     }
+    if stage == "paying" {
+        return "Sending deposit";
+    }
     match status {
         "wait" => "Waiting for deposit",
         "confirmation" => "Confirming deposit",
@@ -718,6 +723,8 @@ pub fn swap_record_status_label(status: &str, stage: &str) -> &'static str {
         "success" => "Completed",
         "overdue" => "Expired",
         "refunded" => "Refunded",
+        "hold" => "Held for review",
+        "failed" => "Failed",
         _ => "In progress",
     }
 }
@@ -725,6 +732,9 @@ pub fn swap_record_status_label(status: &str, stage: &str) -> &'static str {
 pub fn exolix_status_text(record: &SwapRecord) -> String {
     if record.stage == "created" {
         return "Opened, deposit not paid".into();
+    }
+    if record.stage == "paying" {
+        return "Sending deposit to Exolix".into();
     }
     if record.stage == "pay-failed" {
         return match record.error {
@@ -760,7 +770,7 @@ pub fn is_exolix_post_deposit(status: &str) -> bool {
 /// Follow all paid, in-flight (`paying`), and recently created/failed-broadcast Exolix swaps
 /// across every post-deposit stage until terminal (`HC-S24-02`).
 pub fn should_follow_exolix_record(r: &SwapRecord, now_ms: i64) -> bool {
-    if r.via != "exolix" {
+    if r.via != "exolix" && r.via != "changenow" {
         return false;
     }
     let within_window = now_ms.saturating_sub(r.updated_at) < EXOLIX_PAYOUT_FOLLOW_MS;
@@ -785,8 +795,134 @@ fn http_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("HTTP client failed: {e}"))
 }
 
-/// Fetch a fixed-rate quote from Exolix v2 (`GET https://exolix.com/api/v2/rate`).
+fn swap_cloud_origin(base: Option<&str>) -> String {
+    base.unwrap_or(PUBLIC_BRC_CLOUD_ORIGIN)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn json_units(coin: MarketCoin, value: &Value) -> Option<u128> {
+    value
+        .as_str()
+        .and_then(|s| decimal_to_units(coin, s))
+        .or_else(|| value.as_f64().and_then(|f| decimal_f64_to_units(coin, f)))
+        .or_else(|| value.as_u64().map(u128::from))
+}
+
+fn json_smallest_units(value: &Value) -> Option<u128> {
+    value
+        .as_u64()
+        .map(u128::from)
+        .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+}
+
+fn cloud_error_detail(body: &Value, status: u16) -> String {
+    body.get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+        .or_else(|| body.get("message").and_then(Value::as_str))
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("BRC-CLOUD HTTP {status}"))
+}
+
+fn custodial_quote_from_value(
+    raw: &Value,
+    from: MarketCoin,
+    to: MarketCoin,
+    pay: u128,
+    now_ms: i64,
+) -> Option<ExolixQuote> {
+    let provider = raw.get("provider").and_then(Value::as_str)?;
+    if provider != "exolix" && provider != "changenow" {
+        return None;
+    }
+    if raw.get("custodial").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let receive = raw
+        .get("receiveUnits")
+        .and_then(json_smallest_units)
+        .or_else(|| raw.get("receiveAmount").and_then(|v| json_units(to, v)))?;
+    if receive == 0 {
+        return None;
+    }
+    let min = raw
+        .get("minUnits")
+        .and_then(json_smallest_units)
+        .or_else(|| raw.get("minAmount").and_then(|v| json_units(from, v)))
+        .unwrap_or(0);
+    let max = raw
+        .get("maxUnits")
+        .and_then(json_smallest_units)
+        .or_else(|| raw.get("maxAmount").and_then(|v| json_units(from, v)))
+        .unwrap_or(pay);
+    Some(ExolixQuote {
+        from,
+        to,
+        pay,
+        receive,
+        min,
+        max,
+        fetched_at_ms: now_ms,
+        provider: provider.to_string(),
+        rate_id: raw
+            .get("rateId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+    })
+}
+
+fn refusal_from_providers(body: &Value, from: MarketCoin) -> ExolixRefusal {
+    if let Some(providers) = body.get("providers").and_then(Value::as_object) {
+        for name in ["exolix", "changenow"] {
+            let Some(status) = providers.get(name) else { continue };
+            if status.get("ok").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            match status.get("code").and_then(Value::as_str) {
+                Some("below-min") => {
+                    if let Some(min) = status.get("minAmount").and_then(|v| json_units(from, v)) {
+                        return ExolixRefusal::BelowMin { min };
+                    }
+                }
+                Some("above-max") => {
+                    if let Some(max) = status.get("maxAmount").and_then(|v| json_units(from, v)) {
+                        return ExolixRefusal::AboveMax { max };
+                    }
+                }
+                _ => {}
+            }
+        }
+        for name in ["exolix", "changenow"] {
+            if let Some(msg) = providers
+                .get(name)
+                .and_then(|s| s.get("message"))
+                .and_then(Value::as_str)
+            {
+                return ExolixRefusal::Unavailable {
+                    detail: msg.to_string(),
+                };
+            }
+        }
+    }
+    ExolixRefusal::Unavailable {
+        detail: "No custodial swap quote.".into(),
+    }
+}
+
+/// Fetch a fixed-rate custodial quote from BRC-CLOUD (`GET /v1/swaps/quotes`).
 pub async fn fetch_exolix_quote(
+    from: MarketCoin,
+    to: MarketCoin,
+    pay: u128,
+    now_ms: i64,
+) -> Result<ExolixQuote, ExolixRefusal> {
+    fetch_exolix_quote_at(None, from, to, pay, now_ms).await
+}
+
+pub async fn fetch_exolix_quote_at(
+    base: Option<&str>,
     from: MarketCoin,
     to: MarketCoin,
     pay: u128,
@@ -797,22 +933,22 @@ pub async fn fetch_exolix_quote(
             detail: "Nothing to swap.".into(),
         });
     }
-    let (Some((fc, fn_net)), Some((tc, tn_net))) = (exolix_codes(from), exolix_codes(to)) else {
+    if exolix_codes(from).is_none() || exolix_codes(to).is_none() {
         return Err(ExolixRefusal::Unavailable {
-            detail: "Exolix does not support this coin pair; direct offers only.".into(),
+            detail: "This coin pair has no custodial route; direct offers only.".into(),
         });
-    };
+    }
     let client = http_client().map_err(|detail| ExolixRefusal::Unavailable { detail })?;
     let amount_str = units_to_decimal(from, pay);
+    let url = format!("{}{SWAP_QUOTES_PATH}", swap_cloud_origin(base));
     let res = client
-        .get(EXOLIX_RATE_URL)
+        .get(&url)
         .query(&[
-            ("coinFrom", fc),
-            ("networkFrom", fn_net),
-            ("coinTo", tc),
-            ("networkTo", tn_net),
+            ("from", from.as_str()),
+            ("to", to.as_str()),
             ("amount", amount_str.as_str()),
             ("rateType", "fixed"),
+            ("providers", "exolix,changenow"),
         ])
         .send()
         .await
@@ -821,50 +957,31 @@ pub async fn fetch_exolix_quote(
         })?;
     let status = res.status().as_u16();
     let body: Value = res.json().await.unwrap_or(Value::Null);
-    if status != 200 && status != 422 {
+    if let Some(quotes) = body.get("quotes").and_then(Value::as_array) {
+        for raw in quotes {
+            if let Some(quote) = custodial_quote_from_value(raw, from, to, pay, now_ms) {
+                if pay < quote.min {
+                    return Err(ExolixRefusal::BelowMin { min: quote.min });
+                }
+                if quote.max > 0 && pay > quote.max {
+                    return Err(ExolixRefusal::AboveMax { max: quote.max });
+                }
+                return Ok(quote);
+            }
+        }
+    }
+    if let Some(quote) = body
+        .get("best")
+        .and_then(|raw| custodial_quote_from_value(raw, from, to, pay, now_ms))
+    {
+        return Ok(quote);
+    }
+    if status != 200 && status != 422 && status != 503 {
         return Err(ExolixRefusal::Unavailable {
-            detail: format!("Exolix HTTP {status}"),
+            detail: cloud_error_detail(&body, status),
         });
     }
-    let min = body
-        .get("minAmount")
-        .and_then(Value::as_f64)
-        .and_then(|v| decimal_f64_to_units(from, v));
-    let max = body
-        .get("maxAmount")
-        .and_then(Value::as_f64)
-        .and_then(|v| decimal_f64_to_units(from, v));
-    if let Some(min_u) = min {
-        if pay < min_u {
-            return Err(ExolixRefusal::BelowMin { min: min_u });
-        }
-    }
-    if let Some(max_u) = max {
-        if pay > max_u {
-            return Err(ExolixRefusal::AboveMax { max: max_u });
-        }
-    }
-    let receive = body
-        .get("toAmount")
-        .and_then(Value::as_f64)
-        .and_then(|v| decimal_f64_to_units(to, v));
-    if body.get("message").is_some() || receive.is_none() || min.is_none() || max.is_none() {
-        let detail = body
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("No fixed-rate quote available.")
-            .to_string();
-        return Err(ExolixRefusal::Unavailable { detail });
-    }
-    Ok(ExolixQuote {
-        from,
-        to,
-        pay,
-        receive: receive.unwrap(),
-        min: min.unwrap(),
-        max: max.unwrap(),
-        fetched_at_ms: now_ms,
-    })
+    Err(refusal_from_providers(&body, from))
 }
 
 /// Create an Exolix fixed-rate exchange and verify payout, refund, deposit address, and amounts
@@ -879,7 +996,7 @@ pub async fn create_exolix_exchange(
     now_ms: i64,
 ) -> Result<SwapRecord, String> {
     create_exolix_exchange_at(
-        EXOLIX_TX_URL,
+        PUBLIC_BRC_CLOUD_ORIGIN,
         from,
         to,
         pay,
@@ -893,7 +1010,7 @@ pub async fn create_exolix_exchange(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn create_exolix_exchange_at(
-    tx_url: &str,
+    cloud_base: &str,
     from: MarketCoin,
     to: MarketCoin,
     pay: u128,
@@ -902,49 +1019,51 @@ pub async fn create_exolix_exchange_at(
     own_refund: &str,
     now_ms: i64,
 ) -> Result<SwapRecord, String> {
-    let (Some((fc, fn_net)), Some((tc, tn_net))) = (exolix_codes(from), exolix_codes(to)) else {
-        return Err("Exolix does not support this coin pair.".into());
-    };
+    if exolix_codes(from).is_none() || exolix_codes(to).is_none() {
+        return Err("This coin pair has no custodial route.".into());
+    }
     let client = http_client()?;
     let payload = json!({
-        "coinFrom": fc,
-        "networkFrom": fn_net,
-        "coinTo": tc,
-        "networkTo": tn_net,
+        "provider": "auto",
+        "from": from.as_str(),
+        "to": to.as_str(),
         "amount": units_to_decimal(from, pay),
         "withdrawalAddress": own_withdrawal,
         "refundAddress": own_refund,
         "rateType": "fixed",
+        "minReceiveAmount": units_to_decimal(to, quoted_receive),
     });
+    let url = format!("{}{SWAP_CREATE_PATH}", cloud_base.trim_end_matches('/'));
     let res = client
-        .post(tx_url)
+        .post(&url)
         .json(&payload)
         .send()
         .await
-        .map_err(|e| format!("Exolix request failed: {e}"))?;
+        .map_err(|e| format!("Swap create failed: {e}"))?;
     let status_code = res.status();
     let status = status_code.as_u16();
     let body: Value = res.json().await.unwrap_or(Value::Null);
     if !status_code.is_success() {
-        let detail = body
-            .get("message")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("Exolix HTTP {status}"));
-        return Err(detail);
+        return Err(cloud_error_detail(&body, status));
     }
     let id = body
         .get("id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Exolix returned an exchange without an id.".to_string())?
+        .ok_or_else(|| "The swap provider returned an exchange without an id.".to_string())?
+        .to_string();
+    let provider = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|s| *s == "exolix" || *s == "changenow")
+        .unwrap_or("exolix")
         .to_string();
     let deposit_address = body
         .get("depositAddress")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Exolix returned no deposit address.".to_string())?
+        .ok_or_else(|| "The swap provider returned no deposit address.".to_string())?
         .to_string();
     let withdrawal_address = body
         .get("withdrawalAddress")
@@ -952,32 +1071,29 @@ pub async fn create_exolix_exchange_at(
         .map(str::trim)
         .unwrap_or("");
     if !withdrawal_address.eq_ignore_ascii_case(own_withdrawal.trim()) {
-        return Err("Exolix payout address did not match this wallet; refused before paying.".into());
+        return Err("The payout address did not match this wallet; refused before paying.".into());
     }
     validate_coin_address(from, &deposit_address)
-        .map_err(|e| format!("Exolix deposit address invalid for {}: {e}", from.code()))?;
+        .map_err(|e| format!("Deposit address invalid for {}: {e}", from.code()))?;
     if deposit_address.eq_ignore_ascii_case(own_refund.trim()) {
-        return Err("Exolix deposit address matched this wallet's refund address; refused.".into());
+        return Err("Deposit address matched this wallet's refund address; refused.".into());
     }
-    if let Some(actual_pay) = body.get("amount").and_then(|v| {
-        v.as_f64()
-            .and_then(|f| decimal_f64_to_units(from, f))
-            .or_else(|| v.as_str().and_then(|s| decimal_to_units(from, s)))
-    }) {
+    if let Some(actual_pay) = body
+        .get("payAmount")
+        .or_else(|| body.get("amount"))
+        .and_then(|v| json_units(from, v))
+    {
         if actual_pay != pay {
-            return Err("Exolix deposit amount changed from the confirmed quote; refused before paying.".into());
+            return Err("Deposit amount changed from the confirmed quote; refused before paying.".into());
         }
     }
     let actual_receive = body
-        .get("amountTo")
-        .and_then(|v| {
-            v.as_f64()
-                .and_then(|f| decimal_f64_to_units(to, f))
-                .or_else(|| v.as_str().and_then(|s| decimal_to_units(to, s)))
-        })
-        .ok_or_else(|| "Exolix returned an unreadable payout amount.".to_string())?;
+        .get("receiveAmount")
+        .or_else(|| body.get("amountTo"))
+        .and_then(|v| json_units(to, v))
+        .ok_or_else(|| "The swap provider returned an unreadable payout amount.".to_string())?;
     if actual_receive < quoted_receive {
-        return Err("Exolix payout dropped below the confirmed quote; refused before paying.".into());
+        return Err("Payout dropped below the confirmed quote; refused before paying.".into());
     }
     let ex_status = body
         .get("status")
@@ -986,7 +1102,7 @@ pub async fn create_exolix_exchange_at(
         .to_string();
     Ok(SwapRecord {
         id,
-        via: "exolix".into(),
+        via: provider,
         from: from.as_str().into(),
         to: to.as_str().into(),
         pay: pay.to_string(),
@@ -1003,21 +1119,44 @@ pub async fn create_exolix_exchange_at(
     })
 }
 
-/// Poll Exolix for one exchange's latest status, optional payout txid, and optional deposit txid.
+fn json_txid(body: &Value, cloud_key: &str, nested: &str) -> Option<String> {
+    body.get(cloud_key)
+        .and_then(Value::as_str)
+        .or_else(|| {
+            body.get(nested)
+                .and_then(|h| h.get("hash"))
+                .and_then(Value::as_str)
+        })
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Poll BRC-CLOUD for one custodial swap's latest status, optional payout txid, and optional deposit txid.
 pub async fn fetch_exolix_status_detail(
     id: &str,
     tx_url_base: Option<&str>,
 ) -> Result<(String, Option<String>, Option<String>), String> {
+    fetch_custodial_status_detail("exolix", id, tx_url_base).await
+}
+
+pub async fn fetch_custodial_status_detail(
+    provider: &str,
+    id: &str,
+    tx_url_base: Option<&str>,
+) -> Result<(String, Option<String>, Option<String>), String> {
     let client = http_client()?;
-    let base = tx_url_base.unwrap_or(EXOLIX_TX_URL).trim_end_matches('/');
-    let url = format!("{base}/{id}");
+    let provider = if provider == "changenow" { "changenow" } else { "exolix" };
+    let url = format!(
+        "{}{SWAP_CREATE_PATH}/{provider}/{id}",
+        swap_cloud_origin(tx_url_base)
+    );
     let res = client
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("Exolix status failed: {e}"))?;
+        .map_err(|e| format!("Swap status failed: {e}"))?;
     if !res.status().is_success() {
-        return Err(format!("Exolix status HTTP {}", res.status().as_u16()));
+        return Err(format!("Swap status HTTP {}", res.status().as_u16()));
     }
     let body: Value = res.json().await.unwrap_or(Value::Null);
     let status = body
@@ -1038,21 +1177,13 @@ pub async fn fetch_exolix_status_detail(
                     | "failed"
             )
         })
-        .ok_or_else(|| "Exolix returned an unknown status.".to_string())?
+        .ok_or_else(|| "The swap provider returned an unknown status.".to_string())?
         .to_string();
-    let payout_txid = body
-        .get("hashOut")
-        .and_then(|h| h.get("hash"))
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-    let deposit_txid = body
-        .get("hashIn")
-        .and_then(|h| h.get("hash"))
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-    Ok((status, payout_txid, deposit_txid))
+    Ok((
+        status,
+        json_txid(&body, "payoutTxid", "hashOut"),
+        json_txid(&body, "payinTxid", "hashIn"),
+    ))
 }
 
 /// Poll Exolix for one exchange's latest status and optional payout txid (`fetchExolixStatus`).
@@ -1108,7 +1239,7 @@ pub async fn refresh_exolix_swap_records_at(
             continue;
         }
         if let Ok((status, payout_txid, deposit_txid)) =
-            fetch_exolix_status_detail(&rec.id, tx_url_base).await
+            fetch_custodial_status_detail(&rec.via, &rec.id, tx_url_base).await
         {
             let payout_changed = payout_txid.is_some() && payout_txid != rec.payout_txid;
             let deposit_recovered = rec.txid.is_none() && deposit_txid.is_some();
@@ -1218,7 +1349,7 @@ pub async fn execute_exolix_swap_with(
     let own_refund = services.derive_account_coin_address(from)?;
     let now = crate::state::now_ms();
     let mut rec = create_exolix_exchange_at(
-        exolix_tx_url.unwrap_or(EXOLIX_TX_URL),
+        exolix_tx_url.unwrap_or(PUBLIC_BRC_CLOUD_ORIGIN),
         from,
         to,
         pay_units,
@@ -1233,6 +1364,10 @@ pub async fn execute_exolix_swap_with(
 
     // Pay the deposit from own wallet balance.
     let pay_res: Result<String, String> = if from == MarketCoin::Bsv {
+        // Persist paying intent BEFORE broadcasting BSV deposit (`HC-S23-03`, `HC-S24-02`).
+        rec.stage = "paying".into();
+        rec.updated_at = crate::state::now_ms();
+        save_swap_record_atomic(services, rec.clone())?;
         services
             .send_bsv_async(&rec.deposit_address, pay_units as u64, "Exolix swap")
             .await
@@ -1654,6 +1789,8 @@ mod tests {
             min: 10_000_000,
             max: 500_000_000,
             fetched_at_ms: now,
+            provider: "exolix".into(),
+            rate_id: None,
         };
         let routes = route_swap(
             MarketCoin::Bsv,
@@ -1739,5 +1876,99 @@ mod tests {
         // Terminal overdue/failed stops polling.
         assert!(!should_follow_exolix_record(&mk("created", "overdue", None, now - 10_000), now));
         assert!(!should_follow_exolix_record(&mk("paid", "failed", None, now - 10_000), now));
+        assert_eq!(swap_record_status_label("wait", "paying"), "Sending deposit");
+        assert_eq!(swap_record_status_label("hold", "paid"), "Held for review");
+        assert_eq!(swap_record_status_label("failed", "paid"), "Failed");
+    }
+
+    #[test]
+    fn exolix_poller_promotes_post_deposit_stage_and_recovers_txids() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}");
+        let deposit_txid = "11".repeat(32);
+        let payout_txid = "22".repeat(32);
+        let dep_c = deposit_txid.clone();
+        let pay_c = payout_txid.clone();
+        let handle = std::thread::spawn(move || {
+            let responses = [
+                json!({"status": "confirmation", "payinTxid": dep_c, "provider": "exolix"}),
+                json!({"status": "exchanging", "payinTxid": dep_c, "provider": "exolix"}),
+                json!({"status": "success", "payinTxid": dep_c, "payoutTxid": pay_c, "provider": "exolix"}),
+            ];
+            for body in responses {
+                if let Ok(req) = server.recv() {
+                    let resp = tiny_http::Response::from_string(body.to_string())
+                        .with_header(
+                            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap(),
+                        );
+                    let _ = req.respond(resp);
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "hc-exolix-poll-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let svc = crate::state::AppServices::open_in(dir.clone(), false).unwrap();
+        let (phrase, _) = handcash_primitives::keys::generate_mnemonic_24().unwrap();
+        let _ = svc
+            .restore_vault(
+                "swapper",
+                &phrase,
+                "",
+                "Pass1234!",
+                "main",
+                handcash_primitives::keys::MnemonicScheme::Brc157,
+            )
+            .unwrap();
+        let now = crate::state::now_ms();
+        let rec = SwapRecord {
+            id: "ex-follow-1".into(),
+            via: "exolix".into(),
+            from: "bsv".into(),
+            to: "ltc".into(),
+            pay: "100000".into(),
+            receive: "50000".into(),
+            deposit_address: "1addr".into(),
+            payout: "ltc1addr".into(),
+            stage: "pay-failed".into(),
+            status: "wait".into(),
+            txid: None,
+            payout_txid: None,
+            error: Some("network timeout".into()),
+            created_at: now - 10_000,
+            updated_at: now - 5_000,
+        };
+        save_swap_record_atomic(&svc, rec).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // 1) Confirmation promotes pay-failed -> paid, clears error, recovers hashIn txid.
+        assert_eq!(rt.block_on(refresh_exolix_swap_records_at(&svc, Some(&base_url))), 1);
+        let r1 = svc.list_swap_records().into_iter().find(|r| r.id == "ex-follow-1").unwrap();
+        assert_eq!(r1.stage, "paid");
+        assert_eq!(r1.status, "confirmation");
+        assert_eq!(r1.txid.as_deref(), Some(deposit_txid.as_str()));
+        assert!(r1.error.is_none());
+
+        // 2) Exchanging continues following.
+        assert_eq!(rt.block_on(refresh_exolix_swap_records_at(&svc, Some(&base_url))), 1);
+        let r2 = svc.list_swap_records().into_iter().find(|r| r.id == "ex-follow-1").unwrap();
+        assert_eq!(r2.status, "exchanging");
+
+        // 3) Success records hashOut payout_txid and stops further polling.
+        assert_eq!(rt.block_on(refresh_exolix_swap_records_at(&svc, Some(&base_url))), 1);
+        let r3 = svc.list_swap_records().into_iter().find(|r| r.id == "ex-follow-1").unwrap();
+        assert_eq!(r3.status, "success");
+        assert_eq!(r3.payout_txid.as_deref(), Some(payout_txid.as_str()));
+        assert!(!should_follow_exolix_record(&r3, crate::state::now_ms()));
+
+        let _ = handle.join();
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

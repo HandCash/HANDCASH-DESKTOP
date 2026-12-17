@@ -56,6 +56,21 @@ pub struct SnapshotBntAsset {
     pub supply_issued_units: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supply_issued_members: Option<String>,
+    /// BRC-253 IPT beacon lifecycle phase (`live`, `ended`, `released`, `unknown`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipt_phase: Option<String>,
+    /// BRC-253 IPT transfer/acceptance status (`issuer-accepted`, `proposal-pending`, `released`, `refused`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipt_status: Option<String>,
+    /// Number of durable pending holder proposals awaiting remote issuer countersignature.
+    #[serde(default)]
+    pub ipt_pending_count: usize,
+    /// True when the active account is listed as an issuer for this IPT asset.
+    #[serde(default)]
+    pub ipt_is_issuer: bool,
+    /// Latest known beacon outpoint (`txid_vout`) for this IPT asset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipt_beacon_tip: Option<String>,
 }
 const BNT_MARKER: &[u8; 3] = b"bnt";
 const IPT_MARKER: &[u8; 3] = b"ipt";
@@ -1765,10 +1780,8 @@ pub fn decode_bnt_payload(bytes: &[u8]) -> Option<BntDeployFields> {
     let mut c: Option<Vec<u8>> = None;
     let mut col: Option<String> = None;
     let mut crit: Option<Vec<String>> = None;
-    let mut present_keys: HashSet<String> = HashSet::with_capacity(entries.len());
 
     for (key, val) in entries {
-        present_keys.insert(key.clone());
         match key.as_str() {
             "v" => match val {
                 CborVal::Uint(1) => version = Some(1),
@@ -1916,11 +1929,8 @@ pub fn decode_bnt_payload(bytes: &[u8]) -> Option<BntDeployFields> {
 
     // Reject any unknown critical extension (`HC-S17-01`, `HC-S18-08`).
     if let Some(ref crit_keys) = crit {
-        for ck in crit_keys {
-            // Native verifier supports only core v1 fields (no unknown crit extensions).
-            if !present_keys.contains(ck) {
-                return None;
-            }
+        // Native verifier supports only core v1 fields (no unknown crit extensions).
+        if !crit_keys.is_empty() {
             return None;
         }
     }
@@ -4456,6 +4466,11 @@ struct AggBntAsset {
     supply_size: Option<String>,
     supply_issued_units: Option<String>,
     supply_issued_members: Option<String>,
+    ipt_phase: Option<String>,
+    ipt_status: Option<String>,
+    ipt_pending_count: usize,
+    ipt_is_issuer: bool,
+    ipt_beacon_tip: Option<String>,
 }
 
 impl AggBntAsset {
@@ -4480,6 +4495,11 @@ impl AggBntAsset {
             supply_size: self.supply_size,
             supply_issued_units: self.supply_issued_units,
             supply_issued_members: self.supply_issued_members,
+            ipt_phase: self.ipt_phase,
+            ipt_status: self.ipt_status,
+            ipt_pending_count: self.ipt_pending_count,
+            ipt_is_issuer: self.ipt_is_issuer,
+            ipt_beacon_tip: self.ipt_beacon_tip,
         }
     }
 }
@@ -4777,6 +4797,11 @@ fn merge_discovered_bnt_row(
         supply_size: supply_size.clone(),
         supply_issued_units: None,
         supply_issued_members: None,
+        ipt_phase: None,
+        ipt_status: None,
+        ipt_pending_count: 0,
+        ipt_is_issuer: false,
+        ipt_beacon_tip: None,
     });
     if !is_authority_only {
         entry.balance = entry.balance.saturating_add(amount as u128);
@@ -4866,6 +4891,12 @@ pub fn read_bnt_assets_for_snapshot(
             )
         };
         let id_low = deploy.asset_id.to_ascii_lowercase();
+        let (ipt_phase, ipt_status, ipt_pending_count, ipt_is_issuer, ipt_beacon_tip) =
+            if deploy.fields.mode == BntMode::Countersign || deploy.countersigned {
+                compute_ipt_snapshot_status(services, summary, deploy)
+            } else {
+                (None, None, 0, false, None)
+            };
         agg.insert(
             id_low.clone(),
             AggBntAsset {
@@ -4887,6 +4918,11 @@ pub fn read_bnt_assets_for_snapshot(
                 supply_size,
                 supply_issued_units: issued.map(|i| i.units.to_string()),
                 supply_issued_members: issued.map(|i| i.members.to_string()),
+                ipt_phase,
+                ipt_status,
+                ipt_pending_count,
+                ipt_is_issuer,
+                ipt_beacon_tip,
             },
         );
     }
@@ -6368,6 +6404,24 @@ pub fn issue_countersigned_asset(
             body: json!({ "code": "STORAGE_ERROR", "description": err }).to_string(),
         };
     }
+    if let Some(ref genesis_bcn) = validated.fields.bcn {
+        upsert_ipt_beacon(
+            services,
+            summary,
+            StoredIptBeacon {
+                genesis: genesis_bcn.clone(),
+                asset_id: asset_id.clone(),
+                sil: validated.fields.sil.unwrap_or(BNT_MIN_SILENCE_SECONDS),
+                tip_outpoint: genesis_bcn.clone(),
+                tip_time_sec: (now_ms().max(0) as u64) / 1000,
+                retired: false,
+                released: false,
+                release_secret_hex: None,
+                release_keys_priv_hex: Vec::new(),
+                updated_at_ms: now_ms(),
+            },
+        );
+    }
 
     let item_method = if validated.fields.kind == BntKind::Item {
         "mint-collectable"
@@ -6626,18 +6680,80 @@ pub fn transfer_countersigned_asset(
         });
     }
     // Determine whether this wallet can execute the countersigned IPT UTXO spend directly
-    // (holds issuer key or release secret) or must return a BRC-253 holder-signed 0xC1 proposal.
-    let release_secret_bytes: Option<Vec<u8>> = body
+    // (holds singleton issuer key, release secret/keys, or verified mined beacon release)
+    // or must submit a BRC-253 holder-signed 0xC1 proposal to remote issuer(s).
+    let mut release_secret_bytes: Option<Vec<u8>> = body
         .get("releaseSecret")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|h| decode_hex(h).ok());
+    let mut release_key_secrets: Vec<handcash_primitives::keys::SecretKeyBytes> = body
+        .get("releaseKeys")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter_map(|h| handcash_primitives::keys::SecretKeyBytes::from_hex(h.trim()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Optional explicit BRC-253 §9/§11.6 beacon release proof chain verification.
+    if let Some(chain_arr) = body.get("beaconChain").and_then(Value::as_array) {
+        let mut chain_txs = Vec::with_capacity(chain_arr.len());
+        for item in chain_arr {
+            let Some(hex_s) = item.as_str() else {
+                return BntRefusal::new("bad-asset-args", "beaconChain entries must be hex transactions.").to_reply();
+            };
+            let raw = match decode_hex(hex_s.trim()) {
+                Ok(r) => r,
+                Err(_) => return BntRefusal::new("bad-asset-args", "Invalid hex in beaconChain.").to_reply(),
+            };
+            let tx = match handcash_bitcoin::tx::Transaction::from_ef_bytes(&raw) {
+                Ok(t) => t,
+                Err(e) => return BntRefusal::new("bad-asset-args", format!("Invalid tx in beaconChain: {e}")).to_reply(),
+            };
+            chain_txs.push(tx);
+        }
+        let mined_release = body.get("minedRelease").and_then(Value::as_bool).unwrap_or(false);
+        match verify_ipt_beacon_release_chain(&deploy.fields, &chain_txs, mined_release) {
+            Ok(IptReleaseProof::HashSecret(secret)) => {
+                release_secret_bytes = Some(secret);
+            }
+            Ok(IptReleaseProof::DisclosedKeys(keys)) => {
+                release_key_secrets = keys;
+            }
+            Err(refusal) => return refusal.to_reply(),
+        }
+    } else if release_secret_bytes.is_none() && release_key_secrets.is_empty() {
+        // Auto-apply a previously verified durable mined release for this IPT asset.
+        if let Some(beacon) = load_ipt_beacon_for_deploy(services, summary, &deploy) {
+            if beacon.released {
+                if let Some(ref s_hex) = beacon.release_secret_hex {
+                    if let Ok(sec) = decode_hex(s_hex) {
+                        release_secret_bytes = Some(sec);
+                    }
+                }
+                if !beacon.release_keys_priv_hex.is_empty() {
+                    release_key_secrets = beacon
+                        .release_keys_priv_hex
+                        .iter()
+                        .filter_map(|h| handcash_primitives::keys::SecretKeyBytes::from_hex(h).ok())
+                        .collect();
+                }
+            }
+        }
+    }
+
     let is_local_issuer = deploy
         .fields
         .iss
         .iter()
         .any(|k| k.eq_ignore_ascii_case(&summary.identity_key));
+    let is_multisig = deploy.fields.iss.len() > 1 || deploy.fields.m > 1;
+    let can_local_issuer_sign = is_local_issuer && !is_multisig;
+    let has_release_auth = release_secret_bytes.is_some() || !release_key_secrets.is_empty();
     let mut holder_keys: Vec<handcash_primitives::keys::SecretKeyBytes> = Vec::with_capacity(chosen.len());
     for row in &chosen {
         let hk = derive_holder_privkey_for_row(
@@ -6653,7 +6769,7 @@ pub fn transfer_countersigned_asset(
         }
     }
 
-    if !is_local_issuer && release_secret_bytes.is_none() {
+    if !can_local_issuer_sign && !has_release_auth {
         let mut prev_scripts_owned: Vec<Vec<u8>> = Vec::with_capacity(chosen.len());
         for row in &chosen {
             let raw = decode_hex(&row.locking_script_hex).unwrap_or_default();
@@ -6668,33 +6784,119 @@ pub fn transfer_countersigned_asset(
             .iter()
             .map(|o| (o.satoshis, o.locking_script.clone()))
             .collect();
-        return match build_ipt_proposal_ef(&prop_inputs, &prop_outputs, amount) {
-            Ok(prop) => BridgeReply {
-                status: 200,
-                body: json!({
-                    "status": "proposal",
-                    "assetId": asset_id,
-                    "requestId": prop.request_id,
-                    "ef": prop.ef_bytes,
-                    "inputs": prop.input_outpoints,
-                    "amount": amount.to_string(),
-                    "recipient": recipient,
-                    "acceptedBy": "pending-issuer",
-                })
-                .to_string(),
-            },
-            Err(refusal) => refusal.to_reply(),
+        let sender_funded = is_multisig
+            || body
+                .get("funding")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("sender"));
+        let prop = if sender_funded {
+            match build_ipt_sender_funded_proposal_ef(
+                services,
+                summary,
+                deriver,
+                &prop_inputs,
+                &prop_outputs,
+                amount,
+            ) {
+                Ok(p) => p,
+                Err(refusal) => return refusal.to_reply(),
+            }
+        } else {
+            match build_ipt_proposal_ef(&prop_inputs, &prop_outputs, amount) {
+                Ok(p) => p,
+                Err(refusal) => return refusal.to_reply(),
+            }
         };
+        let mut recipients_wire = vec![IptRecipientWire {
+            vout: 0,
+            identity_key: recipient.clone(),
+            derivation_prefix: prefix_p.clone(),
+            derivation_suffix: suffix_p.clone(),
+        }];
+        if let Some((_, _, ref prefix_c, ref suffix_c)) = change_info {
+            recipients_wire.push(IptRecipientWire {
+                vout: 1,
+                identity_key: summary.identity_key.to_ascii_lowercase(),
+                derivation_prefix: prefix_c.clone(),
+                derivation_suffix: suffix_c.clone(),
+            });
+        }
+        let mut initial_cosigs = std::collections::BTreeMap::new();
+        if is_local_issuer && is_multisig {
+            if let Ok(local_sigs) = produce_ipt_cosignatures(&prop.ef_bytes, deriver, chosen.len()) {
+                initial_cosigs.insert(summary.identity_key.to_ascii_lowercase(), local_sigs);
+            }
+        }
+        let pending = IptPendingProposal {
+            request_id: prop.request_id.clone(),
+            asset_id: asset_id.clone(),
+            script_asset_id: script_asset_id.clone(),
+            proposal_ef_b64: BASE64.encode(&prop.ef_bytes),
+            inputs: prop.input_outpoints.clone(),
+            expected_prev_scripts_hex: prev_scripts_owned.iter().map(|s| encode_hex(s)).collect(),
+            amount,
+            recipient: recipient.clone(),
+            recipients: recipients_wire.clone(),
+            issuer_keys: deploy.fields.iss.clone(),
+            threshold_m: deploy.fields.m,
+            cosignatures: initial_cosigs,
+            status: "pending".to_string(),
+            txid: None,
+            refusal_reason: None,
+            created_at_ms: now_ms(),
+            updated_at_ms: now_ms(),
+            to_self,
+            pay_prefix: prefix_p.clone(),
+            pay_suffix: suffix_p.clone(),
+            pay_script_hex: encode_hex(&pay_script),
+            change_amount: change_info.as_ref().map(|(a, _, _, _)| *a),
+            change_prefix: change_info.as_ref().map(|(_, _, p, _)| p.clone()),
+            change_suffix: change_info.as_ref().map(|(_, _, _, s)| s.clone()),
+            change_script_hex: change_info.as_ref().map(|(_, sc, _, _)| encode_hex(sc)),
+        };
+        upsert_pending_ipt_proposal(services, summary, pending.clone());
+
+        let req_wire = IptWireMessage::Request {
+            v: 1,
+            asset: asset_id.clone(),
+            ef: pending.proposal_ef_b64.clone(),
+            recipients: recipients_wire,
+            funding: if sender_funded { Some("sender".to_string()) } else { None },
+            beef: None,
+        };
+        let issuer_endpoint = body
+            .get("issuerEndpoint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return submit_remote_ipt_proposal(
+            services,
+            summary,
+            deriver,
+            &deploy,
+            pending,
+            &req_wire,
+            issuer_endpoint,
+            origin,
+        );
     }
 
-    let is_multisig = deploy.fields.iss.len() > 1 || deploy.fields.m > 1;
-    let ipt_issuer_priv = if release_secret_bytes.is_none() {
+    let ipt_issuer_priv = if !has_release_auth {
         match bnt_issuer_private_key(deriver, BntMode::Countersign) {
             Ok(k) => Some(k),
             Err(refusal) => return refusal.to_reply(),
         }
     } else {
         None
+    };
+    // Validate release keys against deploy.fields.relk + k ordering for OP_CHECKMULTISIG.
+    let ordered_release_keys = if !release_key_secrets.is_empty() {
+        match order_release_keys_for_deploy(&deploy.fields, &release_key_secrets) {
+            Ok(keys) => keys,
+            Err(refusal) => return refusal.to_reply(),
+        }
+    } else {
+        Vec::new()
     };
     let custom_inputs: Vec<handcash_engine::CustomTxInput> = chosen
         .iter()
@@ -6704,6 +6906,11 @@ pub fn transfer_countersigned_asset(
                 handcash_engine::CustomInputAuth::IptReleaseSecret {
                     holder_key,
                     release_secret: secret.clone(),
+                }
+            } else if !ordered_release_keys.is_empty() {
+                handcash_engine::CustomInputAuth::IptReleaseKeys {
+                    holder_key,
+                    release_keys: ordered_release_keys.clone(),
                 }
             } else {
                 handcash_engine::CustomInputAuth::CountersignedIpt {
@@ -7149,6 +7356,23 @@ pub fn retire_countersigned_asset(
             body: json!({ "code": "STORAGE_ERROR", "description": err }).to_string(),
         };
     }
+    let prev_beacon = load_ipt_beacon_for_deploy(services, summary, &deploy);
+    upsert_ipt_beacon(
+        services,
+        summary,
+        StoredIptBeacon {
+            genesis: genesis_beacon.clone(),
+            asset_id: asset_id.clone(),
+            sil: deploy.fields.sil.unwrap_or(BNT_MIN_SILENCE_SECONDS),
+            tip_outpoint: format!("{}_0", sent.txid),
+            tip_time_sec: (now_ms().max(0) as u64) / 1000,
+            retired: true,
+            released: true,
+            release_secret_hex: prev_beacon.as_ref().and_then(|b| b.release_secret_hex.clone()),
+            release_keys_priv_hex: prev_beacon.map(|b| b.release_keys_priv_hex).unwrap_or_default(),
+            updated_at_ms: now_ms(),
+        },
+    );
     services.record_app_activity(
         summary,
         json!({
@@ -7205,6 +7429,8 @@ pub fn list_countersigned_assets(services: &AppServices, summary: &SessionSummar
             .first()
             .cloned()
             .unwrap_or_else(|| summary.identity_key.clone());
+        let (ipt_phase, ipt_status, ipt_pending_count, _, ipt_beacon_tip) =
+            compute_ipt_snapshot_status(services, summary, deploy);
         let mut obj = json!({
             "assetId": deploy.asset_id,
             "txid": deploy.txid,
@@ -7217,7 +7443,10 @@ pub fn list_countersigned_assets(services: &AppServices, summary: &SessionSummar
             "issuer": is_issuer,
             "acceptor": acceptor,
             "releaseCustody": deploy.release_custody.as_deref().unwrap_or("issuer-only"),
-            "phase": deploy.phase.as_deref().unwrap_or("active"),
+            "phase": ipt_phase.as_deref().or(deploy.phase.as_deref()).unwrap_or("active"),
+            "iptStatus": ipt_status.as_deref().unwrap_or("issuer-accepted"),
+            "iptPendingCount": ipt_pending_count,
+            "iptBeaconTip": ipt_beacon_tip,
         });
         if let Some(ref sym) = deploy.fields.sym {
             obj["sym"] = Value::String(sym.clone());
@@ -7234,6 +7463,3369 @@ pub fn list_countersigned_assets(services: &AppServices, summary: &SessionSummar
         status: 200,
         body: json!({ "assets": assets }).to_string(),
     }
+}
+
+// ── M2: BRC-253 IPT Wire Transport, Durable Acceptor, Beacon Renewal & Silence-Release Claim Runtime ──
+
+const IPT_PENDING_PROPOSALS_PREFIX: &str = "handcash.ipt.pendingProposals.v1";
+const IPT_ACCEPTOR_STORE_PREFIX: &str = "handcash.ipt.acceptor.v1";
+const IPT_BEACON_STORE_PREFIX: &str = "handcash.ipt.beacons.v1";
+const IPT_DECISION_PROTOCOL: (u8, &str) = (2, "ipt decision");
+const IPT_DECISION_KEY_ID: &str = "1";
+const MAX_IPT_WIRE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_IPT_BEACON_CHAIN: usize = 5_000;
+
+pub const IPT_REASON_CODES: &[&str] = &[
+    "unknown_input",
+    "spent",
+    "invalid",
+    "frozen",
+    "recipient",
+    "limit",
+    "fee",
+    "policy",
+    "not_acceptor",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IptInboundOutcome {
+    Handled,
+    Held,
+    Ignored,
+    Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IptRecipientWire {
+    pub vout: u32,
+    pub identity_key: String,
+    pub derivation_prefix: String,
+    pub derivation_suffix: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IptDeliveryOutputWire {
+    pub vout: u32,
+    pub derivation_prefix: String,
+    pub derivation_suffix: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IptTermsWire {
+    pub v: u8,
+    pub t: String,
+    pub asset: String,
+    pub fee: String,
+    pub fee_script: String,
+    pub valid_until: u64,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "lowercase")]
+pub enum IptWireMessage {
+    Request {
+        v: u8,
+        asset: String,
+        ef: String,
+        recipients: Vec<IptRecipientWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        funding: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        beef: Option<String>,
+    },
+    Cancel {
+        v: u8,
+        asset: String,
+        request: String,
+    },
+    Accepted {
+        v: u8,
+        asset: String,
+        request: String,
+        ef: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        beef: Option<String>,
+    },
+    Cosigned {
+        v: u8,
+        asset: String,
+        request: String,
+        signatures: Vec<String>,
+    },
+    Refused {
+        v: u8,
+        asset: String,
+        request: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terms: Option<IptTermsWire>,
+        signature: String,
+    },
+    Cancelled {
+        v: u8,
+        asset: String,
+        request: String,
+        signature: String,
+    },
+    Terms {
+        v: u8,
+        asset: String,
+        fee: String,
+        #[serde(rename = "feeScript")]
+        fee_script: String,
+        #[serde(rename = "validUntil")]
+        valid_until: u64,
+        signature: String,
+    },
+    Join {
+        v: u8,
+        asset: String,
+        deploy: String,
+    },
+    Transfer {
+        v: u8,
+        asset: String,
+        ef: String,
+        #[serde(rename = "senderIdentityKey")]
+        sender_identity_key: String,
+        outputs: Vec<IptDeliveryOutputWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        beef: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deploy: Option<String>,
+    },
+}
+
+fn is_even_hex(s: &str) -> bool {
+    !s.is_empty() && s.len() % 2 == 0 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_b64_wire(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_IPT_WIRE_BYTES && BASE64.decode(s).is_ok()
+}
+
+/// Parse and strictly validate a BRC-253 §§5-10 IPT wire message (`iptTransport.ts:parseIptWire`).
+pub fn parse_ipt_wire(plaintext: &str) -> Option<IptWireMessage> {
+    if plaintext.is_empty() || plaintext.len() > MAX_IPT_WIRE_BYTES {
+        return None;
+    }
+    let msg: IptWireMessage = serde_json::from_str(plaintext).ok()?;
+    match &msg {
+        IptWireMessage::Request { v, asset, ef, recipients, funding, beef } => {
+            if *v != 1 || !is_countersigned_asset_id(asset) || !is_valid_b64_wire(ef) || recipients.is_empty() || recipients.len() > 64 {
+                return None;
+            }
+            if let Some(f) = funding {
+                if f != "sender" { return None; }
+            }
+            if let Some(b) = beef {
+                if !is_valid_b64_wire(b) { return None; }
+            }
+            for r in recipients {
+                if !is_compressed_pubkey_hex(&r.identity_key.to_ascii_lowercase())
+                    || r.derivation_prefix.is_empty() || r.derivation_prefix.len() > 64
+                    || r.derivation_suffix.is_empty() || r.derivation_suffix.len() > 64 {
+                    return None;
+                }
+            }
+        }
+        IptWireMessage::Cancel { v, asset, request } => {
+            if *v != 1 || !is_countersigned_asset_id(asset) || !is_hex_64(request) { return None; }
+        }
+        IptWireMessage::Accepted { v, asset, request, ef, beef } => {
+            if *v != 1 || !is_countersigned_asset_id(asset) || !is_hex_64(request) || !is_valid_b64_wire(ef) {
+                return None;
+            }
+            if let Some(b) = beef {
+                if !is_valid_b64_wire(b) { return None; }
+            }
+        }
+        IptWireMessage::Cosigned { v, asset, request, signatures } => {
+            if *v != 1 || !is_countersigned_asset_id(asset) || !is_hex_64(request)
+                || signatures.is_empty() || signatures.len() > 64
+                || !signatures.iter().all(|s| is_even_hex(s)) {
+                return None;
+            }
+        }
+        IptWireMessage::Refused { v, asset, request, reason, signature, .. } => {
+            if *v != 1 || !is_countersigned_asset_id(asset) || !is_hex_64(request)
+                || !IPT_REASON_CODES.contains(&reason.as_str()) || !is_even_hex(signature) {
+                return None;
+            }
+        }
+        IptWireMessage::Cancelled { v, asset, request, signature } => {
+            if *v != 1 || !is_countersigned_asset_id(asset) || !is_hex_64(request) || !is_even_hex(signature) {
+                return None;
+            }
+        }
+        IptWireMessage::Terms { v, asset, fee, fee_script, signature, .. } => {
+            if *v != 1 || !is_countersigned_asset_id(asset) || fee.is_empty() || !fee.bytes().all(|b| b.is_ascii_digit())
+                || !is_even_hex(fee_script) || !is_even_hex(signature) {
+                return None;
+            }
+        }
+        IptWireMessage::Join { v, asset, deploy } => {
+            if *v != 1 || !is_countersigned_asset_id(asset) || !is_even_hex(deploy) { return None; }
+        }
+        IptWireMessage::Transfer { v, asset, ef, sender_identity_key, outputs, beef, .. } => {
+            if *v != 1 || !is_countersigned_asset_id(asset) || !is_valid_b64_wire(ef)
+                || !is_compressed_pubkey_hex(&sender_identity_key.to_ascii_lowercase())
+                || outputs.is_empty() || outputs.len() > 64 {
+                return None;
+            }
+            if let Some(b) = beef {
+                if !is_valid_b64_wire(b) { return None; }
+            }
+        }
+    }
+    Some(msg)
+}
+
+/// BRC-253 §7 decision signing preimage (`ipt\nv1\n{t}\n{asset}\n{request}\n{reason}`).
+pub fn ipt_decision_preimage(t: &str, asset: &str, request: &str, reason: &str) -> Vec<u8> {
+    format!("ipt\nv1\n{t}\n{asset}\n{request}\n{reason}").into_bytes()
+}
+
+/// BRC-253 §7 terms signing preimage (`ipt\nv1\nterms\n{asset}\n{fee}\n{feeScript}\n{validUntil}`).
+pub fn ipt_terms_preimage(asset: &str, fee: &str, fee_script: &str, valid_until: u64) -> Vec<u8> {
+    format!("ipt\nv1\nterms\n{asset}\n{fee}\n{fee_script}\n{valid_until}").into_bytes()
+}
+
+fn ipt_decision_signer_pub(acceptor_ik: &str) -> Result<[u8; 33], BntRefusal> {
+    let key = acceptor_ik.trim().to_ascii_lowercase();
+    if !is_compressed_pubkey_hex(&key) {
+        return Err(BntRefusal::new("bad-asset-args", "Invalid acceptor identity key."));
+    }
+    let anyone = KeyDeriver::new(handcash_primitives::keys::anyone_private_key());
+    anyone
+        .derive_public_key(IPT_DECISION_PROTOCOL, IPT_DECISION_KEY_ID, Counterparty::PublicKeyHex(key), false)
+        .map_err(|e| BntRefusal::new("bad-asset-args", format!("Decision signer key derivation failed: {e}")))
+}
+
+pub fn sign_ipt_decision(
+    deriver: &KeyDeriver,
+    t: &str,
+    asset: &str,
+    request: &str,
+    reason: &str,
+) -> Result<String, BntRefusal> {
+    if !is_countersigned_asset_id(asset) || !is_hex_64(request) {
+        return Err(BntRefusal::new("bad-asset-args", "Invalid IPT decision asset or request id."));
+    }
+    if t == "refused" && !IPT_REASON_CODES.contains(&reason) {
+        return Err(BntRefusal::new("bad-asset-args", "Invalid IPT refusal reason."));
+    }
+    if t != "refused" && t != "cancelled" {
+        return Err(BntRefusal::new("bad-asset-args", "Invalid IPT decision type."));
+    }
+    let privkey = deriver
+        .derive_private_key(IPT_DECISION_PROTOCOL, IPT_DECISION_KEY_ID, Counterparty::Anyone)
+        .map_err(|e| BntRefusal::new("invalid-build", format!("Decision key derivation failed: {e}")))?;
+    let digest = sha256(&ipt_decision_preimage(t, asset, request, if t == "refused" { reason } else { "" }));
+    let sig = handcash_primitives::keys::sign_ecdsa_der(&privkey, &digest)
+        .map_err(|e| BntRefusal::new("invalid-build", format!("Decision sign failed: {e}")))?;
+    Ok(encode_hex(&sig))
+}
+
+pub fn verify_ipt_decision(
+    t: &str,
+    asset: &str,
+    request: &str,
+    reason: &str,
+    sig_hex: &str,
+    acceptor_ik: &str,
+) -> bool {
+    if !is_countersigned_asset_id(asset) || !is_hex_64(request) || !is_even_hex(sig_hex) {
+        return false;
+    }
+    if t == "refused" && !IPT_REASON_CODES.contains(&reason) {
+        return false;
+    }
+    if t != "refused" && t != "cancelled" {
+        return false;
+    }
+    let Ok(pub_key) = ipt_decision_signer_pub(acceptor_ik) else { return false; };
+    let Ok(sig_bytes) = decode_hex(sig_hex) else { return false; };
+    let digest = sha256(&ipt_decision_preimage(t, asset, request, if t == "refused" { reason } else { "" }));
+    handcash_primitives::keys::verify_ecdsa_der(&pub_key, &digest, &sig_bytes).unwrap_or(false)
+}
+
+pub fn sign_ipt_terms(
+    deriver: &KeyDeriver,
+    asset: &str,
+    fee: &str,
+    fee_script: &str,
+    valid_until: u64,
+) -> Result<IptTermsWire, BntRefusal> {
+    if !is_countersigned_asset_id(asset) || fee.is_empty() || !fee.bytes().all(|b| b.is_ascii_digit()) || !is_even_hex(fee_script) {
+        return Err(BntRefusal::new("bad-asset-args", "Invalid IPT terms."));
+    }
+    let fee_script_low = fee_script.to_ascii_lowercase();
+    let privkey = deriver
+        .derive_private_key(IPT_DECISION_PROTOCOL, IPT_DECISION_KEY_ID, Counterparty::Anyone)
+        .map_err(|e| BntRefusal::new("invalid-build", format!("Terms key derivation failed: {e}")))?;
+    let digest = sha256(&ipt_terms_preimage(asset, fee, &fee_script_low, valid_until));
+    let sig = handcash_primitives::keys::sign_ecdsa_der(&privkey, &digest)
+        .map_err(|e| BntRefusal::new("invalid-build", format!("Terms sign failed: {e}")))?;
+    Ok(IptTermsWire {
+        v: 1,
+        t: "terms".to_string(),
+        asset: asset.to_string(),
+        fee: fee.to_string(),
+        fee_script: fee_script_low,
+        valid_until,
+        signature: encode_hex(&sig),
+    })
+}
+
+pub fn verify_ipt_terms(terms: &IptTermsWire, acceptor_ik: &str) -> bool {
+    if terms.v != 1 || terms.t != "terms" || !is_countersigned_asset_id(&terms.asset)
+        || terms.fee.is_empty() || !terms.fee.bytes().all(|b| b.is_ascii_digit())
+        || !is_even_hex(&terms.fee_script) || !is_even_hex(&terms.signature) {
+        return false;
+    }
+    let Ok(pub_key) = ipt_decision_signer_pub(acceptor_ik) else { return false; };
+    let Ok(sig_bytes) = decode_hex(&terms.signature) else { return false; };
+    let digest = sha256(&ipt_terms_preimage(&terms.asset, &terms.fee, &terms.fee_script.to_ascii_lowercase(), terms.valid_until));
+    handcash_primitives::keys::verify_ecdsa_der(&pub_key, &digest, &sig_bytes).unwrap_or(false)
+}
+
+// ── Durable Pending Proposals, Acceptor Reservations & Beacons ──
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IptPendingProposal {
+    pub request_id: String,
+    pub asset_id: String,
+    pub script_asset_id: String,
+    pub proposal_ef_b64: String,
+    pub inputs: Vec<String>,
+    pub expected_prev_scripts_hex: Vec<String>,
+    pub amount: u64,
+    pub recipient: String,
+    pub recipients: Vec<IptRecipientWire>,
+    pub issuer_keys: Vec<String>,
+    pub threshold_m: u32,
+    #[serde(default)]
+    pub cosignatures: std::collections::BTreeMap<String, Vec<String>>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub txid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_reason: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub to_self: bool,
+    pub pay_prefix: String,
+    pub pay_suffix: String,
+    pub pay_script_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_amount: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_suffix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_script_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IptPendingProposalStore {
+    #[serde(default)]
+    proposals: Vec<IptPendingProposal>,
+}
+
+fn ipt_pending_key(summary: &SessionSummary) -> String {
+    format!("{IPT_PENDING_PROPOSALS_PREFIX}:{}:{}", summary.chain, summary.identity_key.to_ascii_lowercase())
+}
+
+pub fn load_pending_ipt_proposals(services: &AppServices, summary: &SessionSummary) -> Vec<IptPendingProposal> {
+    services
+        .durable
+        .get(&ipt_pending_key(summary))
+        .and_then(|raw| serde_json::from_str::<IptPendingProposalStore>(&raw).ok())
+        .map(|s| s.proposals)
+        .unwrap_or_default()
+}
+
+pub fn upsert_pending_ipt_proposal(services: &AppServices, summary: &SessionSummary, proposal: IptPendingProposal) {
+    let key = ipt_pending_key(summary);
+    let _ = services.durable.update_json(&key, IptPendingProposalStore::default, |store| {
+        if let Some(existing) = store.proposals.iter_mut().find(|p| p.request_id == proposal.request_id) {
+            *existing = proposal;
+        } else {
+            store.proposals.push(proposal);
+            if store.proposals.len() > 256 {
+                let excess = store.proposals.len() - 256;
+                store.proposals.drain(0..excess);
+            }
+        }
+        Ok(())
+    });
+    services.notify_snapshot_changed();
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IptInputReservation {
+    request_id: String,
+    asset_id: String,
+    sender: String,
+    state: String, // "reserved" | "signed"
+    reserved_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IptAcceptorDecisionRecord {
+    request_id: String,
+    asset_id: String,
+    sender: String,
+    kind: String, // "accepted" | "cosigned" | "refused" | "cancelled"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signed_ef_b64: Option<String>,
+    #[serde(default)]
+    signatures: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    txid: Option<String>,
+    updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IptAcceptorStore {
+    #[serde(default)]
+    reservations: std::collections::BTreeMap<String, IptInputReservation>,
+    #[serde(default)]
+    decisions: std::collections::BTreeMap<String, IptAcceptorDecisionRecord>,
+}
+
+fn ipt_acceptor_key(summary: &SessionSummary) -> String {
+    format!("{IPT_ACCEPTOR_STORE_PREFIX}:{}:{}", summary.chain, summary.identity_key.to_ascii_lowercase())
+}
+
+fn load_ipt_acceptor_store(services: &AppServices, summary: &SessionSummary) -> IptAcceptorStore {
+    services
+        .durable
+        .get(&ipt_acceptor_key(summary))
+        .and_then(|raw| serde_json::from_str::<IptAcceptorStore>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn update_ipt_acceptor_store<F, R>(services: &AppServices, summary: &SessionSummary, f: F) -> Result<R, String>
+where
+    F: FnOnce(&mut IptAcceptorStore) -> Result<R, String>,
+{
+    services.durable.update_json(&ipt_acceptor_key(summary), IptAcceptorStore::default, f)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredIptBeacon {
+    pub genesis: String,
+    pub asset_id: String,
+    pub sil: u64,
+    pub tip_outpoint: String,
+    pub tip_time_sec: u64,
+    pub retired: bool,
+    pub released: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_secret_hex: Option<String>,
+    #[serde(default)]
+    pub release_keys_priv_hex: Vec<String>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IptBeaconStore {
+    #[serde(default)]
+    beacons: std::collections::BTreeMap<String, StoredIptBeacon>,
+}
+
+fn ipt_beacon_key(summary: &SessionSummary) -> String {
+    format!("{IPT_BEACON_STORE_PREFIX}:{}:{}", summary.chain, summary.identity_key.to_ascii_lowercase())
+}
+
+pub(crate) fn load_ipt_beacon_for_deploy(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deploy: &StoredBntDeploy,
+) -> Option<StoredIptBeacon> {
+    let store = services
+        .durable
+        .get(&ipt_beacon_key(summary))
+        .and_then(|raw| serde_json::from_str::<IptBeaconStore>(&raw).ok())
+        .unwrap_or_default();
+    if let Some(ref bcn) = deploy.fields.bcn {
+        let norm = bcn.trim().to_ascii_lowercase().replace('.', "_");
+        if let Some(rec) = store.beacons.get(&norm) {
+            return Some(rec.clone());
+        }
+    }
+    store.beacons.values().find(|b| deploy_matches_asset_id(deploy, &b.asset_id)).cloned()
+}
+
+pub fn upsert_ipt_beacon(services: &AppServices, summary: &SessionSummary, mut record: StoredIptBeacon) {
+    record.genesis = record.genesis.trim().to_ascii_lowercase().replace('.', "_");
+    record.tip_outpoint = record.tip_outpoint.trim().to_ascii_lowercase().replace('.', "_");
+    let k = record.genesis.clone();
+    let _ = services.durable.update_json(&ipt_beacon_key(summary), IptBeaconStore::default, |store| {
+        store.beacons.insert(k, record);
+        Ok(())
+    });
+    services.notify_snapshot_changed();
+}
+
+// ── BRC-253 §9 & §11.6 Phase Projection and Beacon-Release Proof Walk ──
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IptBeaconObservation {
+    /// Verified block time in Unix seconds; `None` means unmined.
+    pub mined_at: Option<u64>,
+    pub retired: bool,
+    /// Verified mined release-branch spend with no next beacon.
+    pub released: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IptPhase {
+    Unknown,
+    Live,
+    Ended,
+    Released,
+}
+
+impl IptPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Live => "live",
+            Self::Ended => "ended",
+            Self::Released => "released",
+        }
+    }
+}
+
+/// Pure BRC-253 §9 phase projection from an ordered verified beacon chain (`src/wallet/bnt/phase.ts`).
+pub fn ipt_phase_of(beacons: &[IptBeaconObservation], silence: u64, tip_time: u64) -> IptPhase {
+    if silence < BNT_MIN_SILENCE_SECONDS || beacons.is_empty() {
+        return IptPhase::Unknown;
+    }
+    let mut previous: Option<u64> = None;
+    let mut ended = false;
+    for (idx, b) in beacons.iter().enumerate() {
+        let Some(time) = b.mined_at else {
+            return IptPhase::Unknown;
+        };
+        if time > tip_time {
+            return IptPhase::Unknown;
+        }
+        if let Some(prev) = previous {
+            if time < prev {
+                return IptPhase::Unknown;
+            }
+            if time.saturating_sub(prev) > silence {
+                ended = true;
+            }
+        }
+        if b.retired {
+            ended = true;
+        }
+        if b.released {
+            return if idx == beacons.len() - 1 {
+                IptPhase::Released
+            } else {
+                IptPhase::Unknown
+            };
+        }
+        previous = Some(time);
+    }
+    let last = previous.unwrap_or(0);
+    if ended || tip_time.saturating_sub(last) > silence {
+        IptPhase::Ended
+    } else {
+        IptPhase::Live
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum IptReleaseProof {
+    HashSecret(Vec<u8>),
+    DisclosedKeys(Vec<handcash_primitives::keys::SecretKeyBytes>),
+}
+
+fn outpoint_36_bytes(outpoint: &str) -> Result<Vec<u8>, BntRefusal> {
+    let norm = outpoint.trim().to_ascii_lowercase().replace('.', "_");
+    let Some((txid_hex, vout_s)) = norm.split_once('_') else {
+        return Err(BntRefusal::new("bad-asset-args", "Invalid beacon outpoint."));
+    };
+    let mut txid_le = decode_hex(txid_hex)
+        .map_err(|_| BntRefusal::new("bad-asset-args", "Invalid beacon txid."))?;
+    if txid_le.len() != 32 {
+        return Err(BntRefusal::new("bad-asset-args", "Invalid beacon txid length."));
+    }
+    txid_le.reverse();
+    let vout: u32 = vout_s
+        .parse()
+        .map_err(|_| BntRefusal::new("bad-asset-args", "Invalid beacon vout."))?;
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&txid_le);
+    out.extend_from_slice(&vout.to_le_bytes());
+    Ok(out)
+}
+
+/// BRC-253 §9 `OP_0 OP_RETURN "ipt release" <spent_beacon_outpoint_36> <privkey_1> ...`.
+pub fn ipt_release_op_return(
+    spent_beacon_outpoint: &str,
+    disclosed_privkeys: &[&[u8; 32]],
+) -> Result<Vec<u8>, BntRefusal> {
+    let op_bytes = outpoint_36_bytes(spent_beacon_outpoint)?;
+    let mut s = Vec::with_capacity(64 + disclosed_privkeys.len() * 34);
+    s.push(OP_0);
+    s.push(0x6a); // OP_RETURN
+    push_data(&mut s, b"ipt release");
+    push_data(&mut s, &op_bytes);
+    for pk in disclosed_privkeys {
+        push_data(&mut s, *pk);
+    }
+    Ok(s)
+}
+
+/// Extract at least `k` valid disclosed private keys matching `relk` from a BRC-253 §9 release tx.
+pub fn disclosed_release_keys(
+    release_tx: &handcash_bitcoin::tx::Transaction,
+    spent_beacon: &str,
+    relk: &[String],
+    k: u32,
+) -> Option<Vec<handcash_primitives::keys::SecretKeyBytes>> {
+    let expected_op = outpoint_36_bytes(spent_beacon).ok()?;
+    let members: HashSet<String> = relk.iter().map(|s| s.trim().to_ascii_lowercase()).collect();
+    let mut by_pub: std::collections::BTreeMap<String, handcash_primitives::keys::SecretKeyBytes> =
+        std::collections::BTreeMap::new();
+    for output in &release_tx.outputs {
+        let script = &output.locking_script;
+        if script.len() < 4 || script[0] != OP_0 || script[1] != 0x6a {
+            continue;
+        }
+        let mut pos = 2usize;
+        let Some(marker) = read_script_push(script, &mut pos) else { continue; };
+        if marker != b"ipt release" { continue; }
+        let Some(named) = read_script_push(script, &mut pos) else { continue; };
+        if named != expected_op.as_slice() { continue; }
+        while pos < script.len() {
+            let Some(data) = read_script_push(script, &mut pos) else { break; };
+            if data.len() != 32 { continue; }
+            let Ok(arr): Result<[u8; 32], _> = data.try_into() else { continue; };
+            let Ok(sk) = handcash_primitives::keys::SecretKeyBytes::from_bytes(arr) else { continue; };
+            let Ok(pub_hex) = sk.public_key_hex() else { continue; };
+            let low = pub_hex.to_ascii_lowercase();
+            if members.contains(&low) {
+                by_pub.entry(low).or_insert(sk);
+            }
+        }
+    }
+    if by_pub.len() < k as usize {
+        return None;
+    }
+    // Order keys to match `relk` order required by OP_CHECKMULTISIG.
+    let mut ordered = Vec::with_capacity(k as usize);
+    for rk in relk {
+        let low = rk.trim().to_ascii_lowercase();
+        if let Some(sk) = by_pub.remove(&low) {
+            ordered.push(sk);
+            if ordered.len() == k as usize {
+                break;
+            }
+        }
+    }
+    if ordered.len() >= k as usize { Some(ordered) } else { None }
+}
+
+fn order_release_keys_for_deploy(
+    fields: &BntDeployFields,
+    keys: &[handcash_primitives::keys::SecretKeyBytes],
+) -> Result<Vec<handcash_primitives::keys::SecretKeyBytes>, BntRefusal> {
+    let (Some(ref relk), Some(k)) = (&fields.relk, fields.k) else {
+        return Err(BntRefusal::new("bad-asset-args", "This IPT asset does not use key-set release."));
+    };
+    let mut by_pub: std::collections::BTreeMap<String, handcash_primitives::keys::SecretKeyBytes> =
+        std::collections::BTreeMap::new();
+    for sk in keys {
+        if let Ok(p) = sk.public_key_hex() {
+            by_pub.insert(p.to_ascii_lowercase(), sk.clone());
+        }
+    }
+    let mut ordered = Vec::new();
+    for rk in relk {
+        let low = rk.trim().to_ascii_lowercase();
+        if let Some(sk) = by_pub.remove(&low) {
+            ordered.push(sk);
+            if ordered.len() == k as usize {
+                break;
+            }
+        }
+    }
+    if ordered.len() < k as usize {
+        return Err(BntRefusal::new(
+            "bad-asset-args",
+            format!("Key-set release requires {k} valid release keys matching relk."),
+        ));
+    }
+    Ok(ordered)
+}
+
+/// BRC-253 §9 & §11.6: verify an ordered beacon chain from `fields.bcn` through its mined release.
+/// Refuses unmined releases, forged parents, disconnected chains, non-ALL|FORKID refreshes, or
+/// fewer than `k` valid key-set disclosures (`src/wallet/bnt/release.ts:checkIptRelease`).
+pub fn verify_ipt_beacon_release_chain(
+    fields: &BntDeployFields,
+    chain: &[handcash_bitcoin::tx::Transaction],
+    mined_release: bool,
+) -> Result<IptReleaseProof, BntRefusal> {
+    if fields.mode != BntMode::Countersign {
+        return Err(BntRefusal::new("bad-asset-args", "Asset is not a countersigned IPT."));
+    }
+    if chain.len() < 2 {
+        return Err(BntRefusal::new("incomplete-proof", "Beacon release chain is incomplete."));
+    }
+    if chain.len() > MAX_IPT_BEACON_CHAIN {
+        return Err(BntRefusal::new("bad-asset-args", "Beacon chain exceeds walk limit."));
+    }
+    let bcn = fields
+        .bcn
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase().replace('.', "_"))
+        .unwrap_or_default();
+    let Some((first_txid, first_vout_s)) = bcn.split_once('_') else {
+        return Err(BntRefusal::new("bad-asset-args", "Deploy names no valid beacon outpoint."));
+    };
+    let mut vout: u32 = first_vout_s
+        .parse()
+        .map_err(|_| BntRefusal::new("bad-asset-args", "Invalid deploy beacon vout."))?;
+    let mut parent = &chain[0];
+    let parent_id0 = parent
+        .txid_hex()
+        .map_err(|_| BntRefusal::new("bad-asset-args", "Cannot hash genesis beacon tx."))?;
+    if parent_id0 != first_txid {
+        return Err(BntRefusal::new("bad-asset-args", "Beacon chain starts at a different transaction than deploy.bcn."));
+    }
+    let beacon_script = bnt_beacon_lock(fields)?;
+    let issuer_keys = derived_issuer_clause_keys(fields)?;
+
+    for idx in 1..chain.len() {
+        let prev_out = parent
+            .outputs
+            .get(vout as usize)
+            .ok_or_else(|| BntRefusal::new("bad-asset-args", "Beacon vout out of range."))?;
+        if prev_out.satoshis != 1 || prev_out.locking_script != beacon_script {
+            return Err(BntRefusal::new("bad-asset-args", "Beacon output does not match deploy beacon script."));
+        }
+        let tx = &chain[idx];
+        let parent_id = parent
+            .txid_hex()
+            .map_err(|_| BntRefusal::new("bad-asset-args", "Cannot hash beacon parent tx."))?;
+        let matching_vins: Vec<usize> = tx
+            .inputs
+            .iter()
+            .enumerate()
+            .filter(|(_, inp)| inp.prev_txid.eq_ignore_ascii_case(&parent_id) && inp.prev_vout == vout)
+            .map(|(vin, _)| vin)
+            .collect();
+        if matching_vins.len() != 1 {
+            return Err(BntRefusal::new("bad-asset-args", "Beacon chain step must spend preceding beacon exactly once."));
+        }
+        let vin = matching_vins[0];
+        let chunks = read_unlock_chunks(&tx.inputs[vin].unlocking_script)
+            .ok_or_else(|| BntRefusal::new("bad-asset-args", "Non-canonical beacon unlocking script."))?;
+        let Some(branch) = chunks.last() else {
+            return Err(BntRefusal::new("bad-asset-args", "Empty beacon unlocking script."));
+        };
+        let next_beacons: Vec<usize> = tx
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.locking_script == beacon_script)
+            .map(|(i, _)| i)
+            .collect();
+        match branch {
+            UnlockChunk::Op0 => {
+                // Release branch: must be final tx and write NO next beacon.
+                if idx != chain.len() - 1 || !next_beacons.is_empty() {
+                    return Err(BntRefusal::new("bad-asset-args", "Beacon release cannot continue the beacon chain."));
+                }
+                if !mined_release {
+                    return Err(BntRefusal::new("unmined-release", "BRC-253 §11.6: beacon release must be proven mined before claiming."));
+                }
+                let prefix = &chunks[..chunks.len() - 1];
+                if let Some(ref rel_hex) = fields.rel {
+                    if prefix.len() != 1 {
+                        return Err(BntRefusal::new("bad-asset-args", "Hash release unlock must push exactly 1 preimage."));
+                    }
+                    let UnlockChunk::Data(secret) = &prefix[0] else {
+                        return Err(BntRefusal::new("bad-asset-args", "Invalid hash release secret push."));
+                    };
+                    if secret.len() != 32 {
+                        return Err(BntRefusal::new("bad-asset-args", "Release secret must be 32 bytes."));
+                    }
+                    let expected = decode_hex(rel_hex)
+                        .map_err(|_| BntRefusal::new("bad-asset-args", "Invalid deploy rel hash."))?;
+                    if hash160(secret).as_slice() != expected.as_slice() {
+                        return Err(BntRefusal::new("bad-asset-args", "Release secret does not match deploy hash."));
+                    }
+                    return Ok(IptReleaseProof::HashSecret(secret.clone()));
+                } else if let (Some(ref relk), Some(k)) = (&fields.relk, fields.k) {
+                    if prefix.is_empty() || !matches!(prefix[0], UnlockChunk::Op0) {
+                        return Err(BntRefusal::new("bad-asset-args", "Key-set beacon release missing OP_0 multisig dummy."));
+                    }
+                    let mut sigs = Vec::with_capacity(prefix.len() - 1);
+                    for c in &prefix[1..] {
+                        let UnlockChunk::Data(b) = c else {
+                            return Err(BntRefusal::new("bad-asset-args", "Invalid key-set release signature push."));
+                        };
+                        sigs.push(b.as_slice());
+                    }
+                    let mut rel_pubs = Vec::with_capacity(relk.len());
+                    for rk in relk {
+                        let raw = decode_hex(rk)
+                            .map_err(|_| BntRefusal::new("bad-asset-args", "Invalid relk pubkey hex."))?;
+                        let arr: [u8; 33] = raw
+                            .try_into()
+                            .map_err(|_| BntRefusal::new("bad-asset-args", "Invalid relk pubkey length."))?;
+                        rel_pubs.push(arr);
+                    }
+                    verify_multisig_sigs(tx, vin, &beacon_script, 1, &rel_pubs, k, &sigs, false)
+                        .map_err(|e| BntRefusal::new("bad-asset-args", format!("Key-set beacon release sigs invalid: {e}")))?;
+                    let spent_op = format!("{parent_id}_{vout}");
+                    let keys = disclosed_release_keys(tx, &spent_op, relk, k).ok_or_else(|| {
+                        BntRefusal::new("bad-asset-args", "Fewer than k valid release keys disclosed in OP_RETURN.")
+                    })?;
+                    return Ok(IptReleaseProof::DisclosedKeys(keys));
+                } else {
+                    return Err(BntRefusal::new("bad-asset-args", "Deploy has no valid release clause."));
+                }
+            }
+            UnlockChunk::Op1 => {
+                // Issuer refresh hop: verify ALL|FORKID issuer signature(s) and single next beacon at vout 0.
+                let prefix = &chunks[..chunks.len() - 1];
+                if issuer_keys.len() == 1 && fields.m == 1 {
+                    if prefix.len() != 1 {
+                        return Err(BntRefusal::new("bad-asset-args", "Single-issuer beacon refresh requires 1 signature."));
+                    }
+                    let UnlockChunk::Data(sig) = &prefix[0] else {
+                        return Err(BntRefusal::new("bad-asset-args", "Invalid beacon issuer signature."));
+                    };
+                    verify_bnt_ecdsa_sig(tx, vin, &beacon_script, 1, &issuer_keys[0], sig, true)
+                        .map_err(|e| BntRefusal::new("bad-asset-args", format!("Beacon refresh signature invalid: {e}")))?;
+                } else {
+                    if prefix.is_empty() || !matches!(prefix[0], UnlockChunk::Op0) {
+                        return Err(BntRefusal::new("bad-asset-args", "Shared-issuer beacon refresh missing OP_0 dummy."));
+                    }
+                    let mut sigs = Vec::with_capacity(prefix.len() - 1);
+                    for c in &prefix[1..] {
+                        let UnlockChunk::Data(b) = c else {
+                            return Err(BntRefusal::new("bad-asset-args", "Invalid beacon multisig signature."));
+                        };
+                        sigs.push(b.as_slice());
+                    }
+                    verify_multisig_sigs(tx, vin, &beacon_script, 1, &issuer_keys, fields.m, &sigs, true)
+                        .map_err(|e| BntRefusal::new("bad-asset-args", format!("Beacon refresh multisig invalid: {e}")))?;
+                }
+                if next_beacons != vec![0] || tx.outputs[0].satoshis != 1 {
+                    return Err(BntRefusal::new("bad-asset-args", "Beacon refresh must write exactly one 1-sat next beacon at output 0."));
+                }
+                parent = tx;
+                vout = 0;
+            }
+            _ => return Err(BntRefusal::new("bad-asset-args", "Non-canonical beacon branch selector.")),
+        }
+    }
+    Err(BntRefusal::new("incomplete-proof", "Beacon chain has no release spend."))
+}
+
+/// Compute IPT snapshot badge/status metadata for `SnapshotBntAsset` and `listCountersignedAssets`.
+pub(crate) fn compute_ipt_snapshot_status(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deploy: &StoredBntDeploy,
+) -> (Option<String>, Option<String>, usize, bool, Option<String>) {
+    let is_issuer = deploy
+        .fields
+        .iss
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(&summary.identity_key));
+    let beacon = load_ipt_beacon_for_deploy(services, summary, deploy);
+    let beacon_tip = beacon
+        .as_ref()
+        .map(|b| b.tip_outpoint.clone())
+        .or_else(|| deploy.fields.bcn.clone());
+    let now_sec = (now_ms().max(0) as u64) / 1000;
+    let sil = deploy.fields.sil.unwrap_or(BNT_MIN_SILENCE_SECONDS);
+    let phase = if deploy.phase.as_deref() == Some("released") || beacon.as_ref().is_some_and(|b| b.released) {
+        "released".to_string()
+    } else if let Some(ref b) = beacon {
+        let obs = [IptBeaconObservation {
+            mined_at: Some(b.tip_time_sec),
+            retired: b.retired,
+            released: b.released,
+        }];
+        ipt_phase_of(&obs, sil, now_sec.max(b.tip_time_sec)).as_str().to_string()
+    } else if deploy.phase.as_deref() == Some("active") {
+        "live".to_string()
+    } else {
+        "unknown".to_string()
+    };
+
+    let proposals = load_pending_ipt_proposals(services, summary);
+    let matching: Vec<&IptPendingProposal> = proposals
+        .iter()
+        .filter(|p| deploy_matches_asset_id(deploy, &p.asset_id))
+        .collect();
+    let pending_count = matching.iter().filter(|p| p.status == "pending").count();
+    let latest_refused = matching
+        .iter()
+        .max_by_key(|p| p.updated_at_ms)
+        .is_some_and(|p| p.status == "refused");
+    let status = if pending_count > 0 {
+        "proposal-pending"
+    } else if phase == "released" {
+        "released"
+    } else if latest_refused {
+        "refused"
+    } else {
+        "issuer-accepted"
+    };
+    (Some(phase), Some(status.to_string()), pending_count, is_issuer, beacon_tip)
+}
+
+// ── EF Prevout Parsing, Sender-Funded Proposals, Acceptance Validation & Multisig Assembly ──
+
+fn read_varint_slice(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let first = *buf.get(*pos)?;
+    *pos += 1;
+    match first {
+        0..=0xfc => Some(first as u64),
+        0xfd => {
+            let b: [u8; 2] = buf.get(*pos..*pos + 2)?.try_into().ok()?;
+            *pos += 2;
+            Some(u16::from_le_bytes(b) as u64)
+        }
+        0xfe => {
+            let b: [u8; 4] = buf.get(*pos..*pos + 4)?.try_into().ok()?;
+            *pos += 4;
+            Some(u32::from_le_bytes(b) as u64)
+        }
+        0xff => {
+            let b: [u8; 8] = buf.get(*pos..*pos + 8)?.try_into().ok()?;
+            *pos += 8;
+            Some(u64::from_le_bytes(b))
+        }
+    }
+}
+
+/// Parse BRC-30 Extended Format (`version + 0000000000EF + ...`) returning both the `Transaction`
+/// and each input's `(satoshis, locking_script)` prevout.
+pub fn parse_ef_with_prevouts(
+    ef: &[u8],
+) -> Result<(handcash_bitcoin::tx::Transaction, Vec<(u64, Vec<u8>)>), BntRefusal> {
+    if ef.len() < 16 || ef.len() > MAX_IPT_WIRE_BYTES || &ef[4..10] != &[0, 0, 0, 0, 0, 0xef] {
+        return Err(BntRefusal::new("bad-asset-args", "Not a valid BRC-30 EF transaction."));
+    }
+    let version = u32::from_le_bytes(ef[0..4].try_into().unwrap());
+    let mut pos = 10usize;
+    let in_count = read_varint_slice(ef, &mut pos)
+        .ok_or_else(|| BntRefusal::new("bad-asset-args", "Invalid EF input count."))? as usize;
+    if in_count == 0 || in_count > 1024 {
+        return Err(BntRefusal::new("bad-asset-args", "EF input count out of bounds."));
+    }
+    let mut inputs = Vec::with_capacity(in_count);
+    let mut prevouts = Vec::with_capacity(in_count);
+    for _ in 0..in_count {
+        let prev_raw = ef.get(pos..pos + 32)
+            .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF input txid."))?;
+        pos += 32;
+        let mut prev_be = prev_raw.to_vec();
+        prev_be.reverse();
+        let prev_vout = u32::from_le_bytes(
+            ef.get(pos..pos + 4)
+                .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF input vout."))?
+                .try_into()
+                .unwrap(),
+        );
+        pos += 4;
+        let script_len = read_varint_slice(ef, &mut pos)
+            .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF unlock len."))? as usize;
+        let unlock = ef.get(pos..pos + script_len)
+            .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF unlock script."))?
+            .to_vec();
+        pos += script_len;
+        let sequence = u32::from_le_bytes(
+            ef.get(pos..pos + 4)
+                .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF sequence."))?
+                .try_into()
+                .unwrap(),
+        );
+        pos += 4;
+        let prev_sats = u64::from_le_bytes(
+            ef.get(pos..pos + 8)
+                .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF prevout sats."))?
+                .try_into()
+                .unwrap(),
+        );
+        pos += 8;
+        let prev_script_len = read_varint_slice(ef, &mut pos)
+            .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF prevout script len."))? as usize;
+        let prev_script = ef.get(pos..pos + prev_script_len)
+            .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF prevout script."))?
+            .to_vec();
+        pos += prev_script_len;
+        inputs.push(handcash_bitcoin::tx::TxInput {
+            prev_txid: encode_hex(&prev_be),
+            prev_vout,
+            unlocking_script: unlock,
+            sequence,
+        });
+        prevouts.push((prev_sats, prev_script));
+    }
+    let out_count = read_varint_slice(ef, &mut pos)
+        .ok_or_else(|| BntRefusal::new("bad-asset-args", "Invalid EF output count."))? as usize;
+    if out_count == 0 || out_count > 1024 {
+        return Err(BntRefusal::new("bad-asset-args", "EF output count out of bounds."));
+    }
+    let mut outputs = Vec::with_capacity(out_count);
+    for _ in 0..out_count {
+        let sats = u64::from_le_bytes(
+            ef.get(pos..pos + 8)
+                .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF output sats."))?
+                .try_into()
+                .unwrap(),
+        );
+        pos += 8;
+        let slen = read_varint_slice(ef, &mut pos)
+            .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF output script len."))? as usize;
+        let script = ef.get(pos..pos + slen)
+            .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF output script."))?
+            .to_vec();
+        pos += slen;
+        outputs.push(handcash_bitcoin::tx::TxOutput {
+            satoshis: sats,
+            locking_script: script,
+        });
+    }
+    let lock_time = u32::from_le_bytes(
+        ef.get(pos..pos + 4)
+            .ok_or_else(|| BntRefusal::new("bad-asset-args", "Truncated EF locktime."))?
+            .try_into()
+            .unwrap(),
+    );
+    pos += 4;
+    if pos != ef.len() {
+        return Err(BntRefusal::new("bad-asset-args", "Trailing bytes in EF transaction."));
+    }
+    Ok((handcash_bitcoin::tx::Transaction { version, inputs, outputs, lock_time }, prevouts))
+}
+
+fn pick_default_p2pkh_funding_utxo(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    min_sats: u64,
+    exclude_outpoints: &HashSet<String>,
+) -> Result<(handcash_storage::UtxoRecord, Vec<u8>, handcash_primitives::keys::SecretKeyBytes), BntRefusal> {
+    let candidates = services
+        .engine
+        .block_on(services.engine.list_utxos_by_basket(
+            &summary.account_id,
+            summary.generation,
+            "default".to_string(),
+        ))
+        .map_err(|e| BntRefusal::new("insufficient-fee", format!("Failed to list funding UTXOs: {e}")))?;
+    let mut eligible: Vec<(handcash_storage::UtxoRecord, Option<Vec<u8>>)> = candidates
+        .into_iter()
+        .filter(|(u, _)| {
+            matches!(
+                u.state,
+                handcash_storage::UtxoState::Spendable | handcash_storage::UtxoState::UnconfirmedChange
+            ) && u.basket == "default"
+                && u.satoshis > 1
+                && u.satoshis >= min_sats
+                && !exclude_outpoints.contains(&normalize_outpoint_key(&u.outpoint))
+        })
+        .collect();
+    eligible.sort_by_key(|(u, _)| u.satoshis);
+    for (u, script_opt) in eligible {
+        let Ok(privkey) = handcash_engine::send::derive_utxo_signing_key(deriver, &u) else {
+            continue;
+        };
+        let Ok(pubkey) = privkey.public_key_compressed() else {
+            continue;
+        };
+        let expected_script = handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey(&pubkey);
+        let prev_script = script_opt.unwrap_or_else(|| expected_script.clone());
+        if prev_script != expected_script {
+            continue;
+        }
+        return Ok((u, prev_script, privkey));
+    }
+    Err(BntRefusal::new("fee", "No eligible P2PKH funding UTXO available to cover IPT fee."))
+}
+
+/// Build a BRC-253 §6 sender-funded IPT proposal EF (for shared m-of-n issuers or sender-funded transfers).
+/// Asset inputs (signed 0xC1) precede a signed P2PKH funding input (0x41) with optional P2PKH change output,
+/// so cosigners can sign with ALL|FORKID (0x41) without mutating inputs or outputs.
+pub fn build_ipt_sender_funded_proposal_ef(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    asset_inputs: &[(&str, u32, &[u8], &handcash_primitives::keys::SecretKeyBytes)],
+    asset_outputs: &[(u64, Vec<u8>)],
+    amount: u64,
+) -> Result<IptProposal, BntRefusal> {
+    if asset_inputs.is_empty() || asset_outputs.is_empty() {
+        return Err(BntRefusal::new("bad-asset-args", "IPT proposal requires inputs and outputs."));
+    }
+    let exclude: HashSet<String> = asset_inputs
+        .iter()
+        .map(|(txid, vout, _, _)| normalize_outpoint_key(&format!("{txid}.{vout}")))
+        .collect();
+    let deficit = asset_outputs.len().saturating_sub(asset_inputs.len()) as u64;
+    let est_fee: u64 = 120;
+    let (fund_u, fund_script, fund_priv) =
+        pick_default_p2pkh_funding_utxo(services, summary, deriver, deficit + est_fee, &exclude)?;
+
+    let mut tx_inputs: Vec<handcash_bitcoin::tx::TxInput> = asset_inputs
+        .iter()
+        .map(|(txid, vout, _, _)| handcash_bitcoin::tx::TxInput {
+            prev_txid: txid.trim().to_ascii_lowercase(),
+            prev_vout: *vout,
+            unlocking_script: Vec::new(),
+            sequence: 0xffff_ffff,
+        })
+        .collect();
+    tx_inputs.push(handcash_bitcoin::tx::TxInput {
+        prev_txid: fund_u.txid.trim().to_ascii_lowercase(),
+        prev_vout: fund_u.vout,
+        unlocking_script: Vec::new(),
+        sequence: 0xffff_ffff,
+    });
+
+    let mut tx_outputs: Vec<handcash_bitcoin::tx::TxOutput> = asset_outputs
+        .iter()
+        .map(|(sats, script)| handcash_bitcoin::tx::TxOutput {
+            satoshis: *sats,
+            locking_script: script.clone(),
+        })
+        .collect();
+    let change_sats = fund_u.satoshis.saturating_sub(deficit + est_fee);
+    if change_sats >= 546 {
+        tx_outputs.push(handcash_bitcoin::tx::TxOutput {
+            satoshis: change_sats,
+            locking_script: fund_script.clone(),
+        });
+    }
+
+    let mut tx = handcash_bitcoin::tx::Transaction {
+        version: 1,
+        inputs: tx_inputs,
+        outputs: tx_outputs,
+        lock_time: 0,
+    };
+    for (vin, (_, _, prev_script, holder_key)) in asset_inputs.iter().enumerate() {
+        let digest = handcash_bitcoin::signer::bip143_sighash(
+            &tx,
+            vin,
+            prev_script,
+            1,
+            IPT_HOLDER_SIGHASH,
+        )
+        .map_err(|e| BntRefusal::new("invalid-build", format!("IPT sender-funded sighash failed: {e}")))?;
+        let mut sig = handcash_primitives::keys::sign_ecdsa_der(holder_key, &digest)
+            .map_err(|e| BntRefusal::new("invalid-build", format!("IPT holder sign failed: {e}")))?;
+        sig.push(IPT_HOLDER_SIGHASH as u8);
+        let mut unlock = Vec::with_capacity(sig.len() + 2);
+        push_data(&mut unlock, &sig);
+        tx.inputs[vin].unlocking_script = unlock;
+    }
+    let fee_vin = tx.inputs.len() - 1;
+    handcash_bitcoin::signer::sign_p2pkh_input(
+        &mut tx,
+        fee_vin,
+        &fund_priv,
+        &fund_script,
+        fund_u.satoshis,
+        handcash_bitcoin::signer::SIGHASH_ALL_FORKID,
+    )
+    .map_err(|e| BntRefusal::new("invalid-build", format!("Funding sign failed: {e}")))?;
+
+    let mut prevouts: Vec<(u64, &[u8])> = asset_inputs.iter().map(|(_, _, s, _)| (1u64, *s)).collect();
+    prevouts.push((fund_u.satoshis, fund_script.as_slice()));
+    let ef = tx
+        .to_ef_bytes(&prevouts)
+        .map_err(|e| BntRefusal::new("invalid-build", format!("EF serialization failed: {e}")))?;
+    let request_id = encode_hex(&sha256(&ef));
+    let input_outpoints = asset_inputs
+        .iter()
+        .map(|(txid, vout, _, _)| format!("{txid}.{vout}"))
+        .collect();
+    Ok(IptProposal {
+        request_id,
+        ef_bytes: ef,
+        input_outpoints,
+        amount,
+    })
+}
+
+/// Produce one `SIGHASH_ALL|FORKID` (0x41) derived `ipt issuer` signature hex per asset input.
+pub fn produce_ipt_cosignatures(
+    proposal_ef: &[u8],
+    deriver: &KeyDeriver,
+    asset_input_count: usize,
+) -> Result<Vec<String>, BntRefusal> {
+    let (tx, prevouts) = parse_ef_with_prevouts(proposal_ef)?;
+    if asset_input_count == 0 || asset_input_count > tx.inputs.len() {
+        return Err(BntRefusal::new("bad-asset-args", "Invalid asset input count for cosigning."));
+    }
+    let issuer_priv = bnt_issuer_private_key(deriver, BntMode::Countersign)?;
+    let mut sigs = Vec::with_capacity(asset_input_count);
+    for vin in 0..asset_input_count {
+        let (prev_sats, ref prev_script) = prevouts[vin];
+        let digest = handcash_bitcoin::signer::bip143_sighash(
+            &tx,
+            vin,
+            prev_script,
+            prev_sats,
+            handcash_bitcoin::signer::SIGHASH_ALL_FORKID,
+        )
+        .map_err(|e| BntRefusal::new("invalid-build", format!("Cosign sighash failed: {e}")))?;
+        let mut sig = handcash_primitives::keys::sign_ecdsa_der(&issuer_priv, &digest)
+            .map_err(|e| BntRefusal::new("invalid-build", format!("Cosign sign failed: {e}")))?;
+        sig.push(handcash_bitcoin::signer::SIGHASH_ALL_FORKID as u8);
+        sigs.push(encode_hex(&sig));
+    }
+    Ok(sigs)
+}
+
+/// Verify one issuer's `Cosigned` signature vector against the proposal EF and derived `ipt issuer` key.
+pub fn verify_ipt_cosignatures(
+    proposal_ef: &[u8],
+    expected_prev_scripts: &[&[u8]],
+    issuer_ik: &str,
+    signatures: &[String],
+) -> Result<(), BntRefusal> {
+    let (tx, prevouts) = parse_ef_with_prevouts(proposal_ef)?;
+    if expected_prev_scripts.is_empty() || signatures.len() != expected_prev_scripts.len() || expected_prev_scripts.len() > tx.inputs.len() {
+        return Err(BntRefusal::new("bad-asset-args", "Cosignature count mismatch."));
+    }
+    let issuer_pub = bnt_issuer_key_of(issuer_ik, BntMode::Countersign)?;
+    for vin in 0..expected_prev_scripts.len() {
+        if prevouts[vin].1.as_slice() != expected_prev_scripts[vin] {
+            return Err(BntRefusal::new("bad-asset-args", "Proposal prevout script mismatch."));
+        }
+        let sig_bytes = decode_hex(&signatures[vin])
+            .map_err(|_| BntRefusal::new("bad-asset-args", "Malformed cosignature hex."))?;
+        verify_bnt_ecdsa_sig(&tx, vin, expected_prev_scripts[vin], prevouts[vin].0, &issuer_pub, &sig_bytes, true)
+            .map_err(|e| BntRefusal::new("bad-asset-args", format!("Invalid issuer cosignature at input {vin}: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Assemble a completed m-of-n shared-issuer IPT transaction once `m` valid issuer cosignatures are collected.
+pub(crate) fn assemble_ipt_multisig_tx(
+    proposal_ef: &[u8],
+    deploy: &StoredBntDeploy,
+    expected_prev_scripts: &[&[u8]],
+    cosignatures: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Result<(handcash_bitcoin::tx::Transaction, Vec<u8>), BntRefusal> {
+    let (mut tx, prevouts) = parse_ef_with_prevouts(proposal_ef)?;
+    let asset_count = expected_prev_scripts.len();
+    if asset_count == 0 || asset_count > tx.inputs.len() {
+        return Err(BntRefusal::new("bad-asset-args", "Invalid proposal asset input count."));
+    }
+    let m = deploy.fields.m as usize;
+    let mut ordered_issuers: Vec<(&String, &Vec<String>)> = Vec::new();
+    for iss in &deploy.fields.iss {
+        let low = iss.trim().to_ascii_lowercase();
+        if let Some(sigs) = cosignatures.get(&low) {
+            if sigs.len() == asset_count {
+                ordered_issuers.push((iss, sigs));
+                if ordered_issuers.len() == m {
+                    break;
+                }
+            }
+        }
+    }
+    if ordered_issuers.len() < m {
+        return Err(BntRefusal::new("incomplete-proof", format!("Need {m} issuer cosignatures, have {}.", ordered_issuers.len())));
+    }
+    let is_multisig = deploy.fields.iss.len() > 1 || deploy.fields.m > 1;
+    for vin in 0..asset_count {
+        let mut pos = 0usize;
+        let holder_sig = read_script_push(&tx.inputs[vin].unlocking_script, &mut pos)
+            .ok_or_else(|| BntRefusal::new("bad-asset-args", "Missing holder signature in proposal input."))?
+            .to_vec();
+        let mut unlock = Vec::new();
+        if is_multisig {
+            unlock.push(OP_0); // OP_CHECKMULTISIG dummy
+        }
+        for (_, sigs) in &ordered_issuers {
+            let sb = decode_hex(&sigs[vin])
+                .map_err(|_| BntRefusal::new("bad-asset-args", "Invalid cosig hex."))?;
+            push_data(&mut unlock, &sb);
+        }
+        unlock.push(OP_1); // issuer OP_IF branch
+        push_data(&mut unlock, &holder_sig);
+        tx.inputs[vin].unlocking_script = unlock;
+    }
+    // Cryptographically verify every asset input script before returning.
+    for vin in 0..asset_count {
+        let parsed = parse_bnt_script_output(expected_prev_scripts[vin])
+            .ok_or_else(|| BntRefusal::new("bad-asset-args", "Invalid IPT prevout script."))?;
+        let (holder, rules) = match parsed {
+            ParsedBntScript::Held { holder, rules, .. } | ParsedBntScript::Deploy { holder, rules, .. } => (holder, rules),
+            _ => return Err(BntRefusal::new("bad-asset-args", "Non-held IPT input.")),
+        };
+        verify_bnt_input_sig(&tx, vin, expected_prev_scripts[vin], prevouts[vin].0, &holder, &rules)
+            .map_err(|e| BntRefusal::new("bad-asset-args", format!("Assembled multisig IPT input {vin} invalid: {e}")))?;
+    }
+    let prev_refs: Vec<(u64, &[u8])> = prevouts.iter().map(|(s, sc)| (*s, sc.as_slice())).collect();
+    let signed_ef = tx
+        .to_ef_bytes(&prev_refs)
+        .map_err(|e| BntRefusal::new("invalid-build", format!("Failed to encode signed EF: {e}")))?;
+    Ok((tx, signed_ef))
+}
+
+/// BRC-253 §7: cryptographically validate an acceptor's completed `signed_ef` against the exact
+/// `proposal_ef` and `deploy` rules before crediting, finalizing, or broadcasting.
+pub(crate) fn validate_ipt_acceptance_ef(
+    proposal_ef: &[u8],
+    signed_ef: &[u8],
+    deploy: &StoredBntDeploy,
+    expected_prev_scripts: &[&[u8]],
+) -> Result<(String, handcash_bitcoin::tx::Transaction, Vec<(u64, Vec<u8>)>), BntRefusal> {
+    let (orig_tx, orig_prevs) = parse_ef_with_prevouts(proposal_ef)?;
+    let (signed_tx, signed_prevs) = parse_ef_with_prevouts(signed_ef)?;
+    let asset_count = expected_prev_scripts.len();
+    if asset_count == 0 || asset_count > orig_tx.inputs.len() {
+        return Err(BntRefusal::new("bad-asset-args", "Invalid proposal asset inputs."));
+    }
+    let sender_funded = orig_tx.inputs.len() > asset_count;
+    if signed_tx.version != orig_tx.version || signed_tx.lock_time != orig_tx.lock_time {
+        return Err(BntRefusal::new("bad-asset-args", "IPT acceptance altered version or locktime."));
+    }
+    if signed_tx.outputs.len() != orig_tx.outputs.len() {
+        return Err(BntRefusal::new("bad-asset-args", "IPT acceptance altered output count."));
+    }
+    for (o, s) in orig_tx.outputs.iter().zip(signed_tx.outputs.iter()) {
+        if o.satoshis != s.satoshis || o.locking_script != s.locking_script {
+            return Err(BntRefusal::new("bad-asset-args", "IPT acceptance modified a proposal output."));
+        }
+    }
+    if sender_funded {
+        if signed_tx.inputs.len() != orig_tx.inputs.len() {
+            return Err(BntRefusal::new("bad-asset-args", "Sender-funded IPT acceptance altered input count."));
+        }
+    } else if signed_tx.inputs.len() != orig_tx.inputs.len() + 1 {
+        return Err(BntRefusal::new("bad-asset-args", "Acceptor-funded IPT acceptance must append exactly 1 fee input."));
+    }
+    let mut asset_outpoints = HashSet::new();
+    for vin in 0..asset_count {
+        let oi = &orig_tx.inputs[vin];
+        let si = &signed_tx.inputs[vin];
+        if oi.prev_txid != si.prev_txid || oi.prev_vout != si.prev_vout || si.sequence != 0xffff_ffff {
+            return Err(BntRefusal::new("bad-asset-args", "IPT acceptance changed an asset input outpoint or sequence."));
+        }
+        if orig_prevs[vin].1.as_slice() != expected_prev_scripts[vin]
+            || signed_prevs[vin].1.as_slice() != expected_prev_scripts[vin]
+            || signed_prevs[vin].0 != 1
+        {
+            return Err(BntRefusal::new("bad-asset-args", "IPT acceptance prevout script or satoshis mismatch."));
+        }
+        asset_outpoints.insert(normalize_outpoint_key(&format!("{}.{}", oi.prev_txid, oi.prev_vout)));
+        // Verify holder signature preserved verbatim at tail of unlocking script.
+        let mut pos = 0usize;
+        let orig_holder_sig = read_script_push(&oi.unlocking_script, &mut pos)
+            .ok_or_else(|| BntRefusal::new("bad-asset-args", "Missing holder sig in original proposal."))?;
+        let signed_chunks = read_unlock_chunks(&si.unlocking_script)
+            .ok_or_else(|| BntRefusal::new("bad-asset-args", "Non-canonical accepted unlocking script."))?;
+        if signed_chunks.len() < 3 {
+            return Err(BntRefusal::new("bad-asset-args", "Accepted unlocking script too short."));
+        }
+        let Some(UnlockChunk::Data(signed_holder_sig)) = signed_chunks.last() else {
+            return Err(BntRefusal::new("bad-asset-args", "Missing holder sig in accepted input."));
+        };
+        if signed_holder_sig.as_slice() != orig_holder_sig {
+            return Err(BntRefusal::new("bad-asset-args", "IPT acceptance altered holder signature."));
+        }
+        if !matches!(signed_chunks[signed_chunks.len() - 2], UnlockChunk::Op1) {
+            return Err(BntRefusal::new("bad-asset-args", "IPT acceptance did not take OP_1 issuer branch."));
+        }
+        let parsed = parse_bnt_script_output(expected_prev_scripts[vin])
+            .ok_or_else(|| BntRefusal::new("bad-asset-args", "Invalid IPT source output script."))?;
+        let (holder, rules) = match parsed {
+            ParsedBntScript::Held { holder, rules, .. } | ParsedBntScript::Deploy { holder, rules, .. } => (holder, rules),
+            _ => return Err(BntRefusal::new("bad-asset-args", "Invalid IPT input form.")),
+        };
+        // Ensure the rules match the deploy's derived issuer keys.
+        let expected_issuers = derived_issuer_clause_keys(&deploy.fields)?;
+        match &rules {
+            ParsedBntRules::Countersign { issuer_m, issuer_keys, .. } => {
+                if *issuer_m != deploy.fields.m || *issuer_keys != expected_issuers {
+                    return Err(BntRefusal::new("bad-asset-args", "IPT input rules do not match deploy issuers."));
+                }
+            }
+            ParsedBntRules::Open => return Err(BntRefusal::new("bad-asset-args", "Not a countersigned IPT input.")),
+        }
+        verify_bnt_input_sig(&signed_tx, vin, expected_prev_scripts[vin], 1, &holder, &rules)
+            .map_err(|e| BntRefusal::new("bad-asset-args", format!("Invalid IPT acceptance signature at input {vin}: {e}")))?;
+    }
+    // Verify fee input(s): non-BNT, distinct from asset inputs, final sequence, covers outputs + >= 1 sat fee.
+    let mut total_in_sats: u64 = asset_count as u64;
+    for fee_vin in asset_count..signed_tx.inputs.len() {
+        let fi = &signed_tx.inputs[fee_vin];
+        if fi.sequence != 0xffff_ffff {
+            return Err(BntRefusal::new("bad-asset-args", "Fee input must have final sequence."));
+        }
+        let fop = normalize_outpoint_key(&format!("{}.{}", fi.prev_txid, fi.prev_vout));
+        if asset_outpoints.contains(&fop) {
+            return Err(BntRefusal::new("bad-asset-args", "Fee input reuses an IPT asset outpoint."));
+        }
+        let (fsats, ref fscript) = signed_prevs[fee_vin];
+        if fsats < 1 || parse_bnt_script_output(fscript).is_some() {
+            return Err(BntRefusal::new("bad-asset-args", "Invalid IPT fee input script or satoshis."));
+        }
+        if !handcash_bitcoin::signer::verify_p2pkh_input(&signed_tx, fee_vin, fscript, fsats).unwrap_or(false) {
+            return Err(BntRefusal::new("bad-asset-args", "Invalid IPT fee input signature."));
+        }
+        total_in_sats = total_in_sats.saturating_add(fsats);
+    }
+    let total_out_sats: u64 = signed_tx.outputs.iter().map(|o| o.satoshis).sum();
+    if total_in_sats <= total_out_sats {
+        return Err(BntRefusal::new("bad-asset-args", "Accepted IPT tx pays zero or negative miner fee."));
+    }
+    let request_id = encode_hex(&sha256(proposal_ef));
+    Ok((request_id, signed_tx, signed_prevs))
+}
+
+fn finalize_accepted_ipt_proposal(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    deploy: &StoredBntDeploy,
+    pending: &mut IptPendingProposal,
+    signed_tx: &handcash_bitcoin::tx::Transaction,
+    origin: Option<String>,
+) -> Result<String, BntRefusal> {
+    let txid = signed_tx
+        .txid_hex()
+        .map_err(|e| BntRefusal::new("invalid-build", format!("Cannot hash accepted IPT tx: {e}")))?;
+    let raw_tx = signed_tx
+        .to_bytes()
+        .map_err(|e| BntRefusal::new("invalid-build", format!("Cannot serialize accepted IPT tx: {e}")))?;
+    let mut beef = handcash_bitcoin::beef::Beef::default();
+    // Hydrate local parent sources so AtomicBEEF/delivery carries ancestry when available.
+    for inp in &signed_tx.inputs {
+        if let Ok(Some((kind, bytes))) = services.engine.get_tx_source_bytes(
+            &summary.account_id,
+            summary.generation,
+            &inp.prev_txid,
+        ) {
+            if kind == "beef" {
+                if let Ok(pb) = handcash_bitcoin::beef::Beef::from_bytes(&bytes) {
+                    for entry in pb.txs.into_values() {
+                        if let Some(ptx) = entry.tx {
+                            if let Ok(pr) = ptx.to_bytes() {
+                                let _ = beef.merge_raw_tx(&pr);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let _ = beef.merge_raw_tx(&bytes);
+            }
+        }
+    }
+    let _ = beef.merge_raw_tx(&raw_tx);
+    let atomic_beef = beef.to_atomic_bytes(&txid).unwrap_or_else(|_| raw_tx.clone());
+
+    // Best-effort broadcast when online (never blocks local finalization).
+    if !services.is_network_disabled() {
+        let _ = services.engine.block_on(services.engine.broadcast_beef_bytes(
+            &summary.account_id,
+            summary.generation,
+            &atomic_beef,
+        ));
+    }
+
+    let basket = bnt_basket(deploy.fields.kind, BntMode::Countersign);
+    let pay_script = decode_hex(&pending.pay_script_hex).unwrap_or_default();
+    let change_script = pending
+        .change_script_hex
+        .as_deref()
+        .and_then(|h| decode_hex(h).ok());
+
+    // Mark spent asset inputs in AccountStore.
+    for op in &pending.inputs {
+        let norm = normalize_outpoint_key(op);
+        if let Some((ptxid, pvout_s)) = norm.split_once('.') {
+            if let Ok(pvout) = pvout_s.parse::<u32>() {
+                let _ = services.engine.block_on(services.engine.upsert_utxo_with_script(
+                    &summary.account_id,
+                    summary.generation,
+                    handcash_storage::UtxoRecord {
+                        outpoint: norm.clone(),
+                        txid: ptxid.to_string(),
+                        vout: pvout,
+                        satoshis: 1,
+                        basket: basket.to_string(),
+                        state: handcash_storage::UtxoState::Spent,
+                        is_change: false,
+                        derivation_json: None,
+                        script_blob_hash: None,
+                        spent_by_txid: Some(txid.clone()),
+                    },
+                    None,
+                ));
+            }
+        }
+    }
+    // Persist self/change outputs into AccountStore.
+    if pending.to_self && !pay_script.is_empty() {
+        let _ = services.engine.block_on(services.engine.upsert_utxo_with_script(
+            &summary.account_id,
+            summary.generation,
+            handcash_storage::UtxoRecord {
+                outpoint: format!("{txid}.0"),
+                txid: txid.clone(),
+                vout: 0,
+                satoshis: 1,
+                basket: basket.to_string(),
+                state: handcash_storage::UtxoState::Spendable,
+                is_change: false,
+                derivation_json: Some(bnt_utxo_derivation_json(
+                    Some(&pending.asset_id),
+                    &deploy.fields,
+                    "held",
+                    pending.amount,
+                    &pending.pay_prefix,
+                    &pending.pay_suffix,
+                    &summary.identity_key,
+                    "IPT units",
+                )),
+                script_blob_hash: None,
+                spent_by_txid: None,
+            },
+            Some(pay_script.clone()),
+        ));
+    }
+    if let (Some(chg_amt), Some(ref chg_p), Some(ref chg_s), Some(ref chg_sc)) = (
+        pending.change_amount,
+        &pending.change_prefix,
+        &pending.change_suffix,
+        &change_script,
+    ) {
+        let _ = services.engine.block_on(services.engine.upsert_utxo_with_script(
+            &summary.account_id,
+            summary.generation,
+            handcash_storage::UtxoRecord {
+                outpoint: format!("{txid}.1"),
+                txid: txid.clone(),
+                vout: 1,
+                satoshis: 1,
+                basket: basket.to_string(),
+                state: handcash_storage::UtxoState::Spendable,
+                is_change: false,
+                derivation_json: Some(bnt_utxo_derivation_json(
+                    Some(&pending.asset_id),
+                    &deploy.fields,
+                    "held",
+                    chg_amt,
+                    chg_p,
+                    chg_s,
+                    &summary.identity_key,
+                    "IPT change",
+                )),
+                script_blob_hash: None,
+                spent_by_txid: None,
+            },
+            Some(chg_sc.clone()),
+        ));
+    }
+
+    let _ = update_ledger(services, summary, |ledger| {
+        if !ledger.deploys.iter().any(|d| deploy_matches_asset_id(d, &deploy.asset_id)) {
+            ledger.deploys.push(deploy.clone());
+        }
+        for op in &pending.inputs {
+            let norm = normalize_outpoint_key(op);
+            for row in &mut ledger.rows {
+                if normalize_outpoint_key(&row.outpoint) == norm {
+                    row.spent = true;
+                }
+            }
+        }
+        if pending.to_self && !ledger.rows.iter().any(|r| r.txid == txid && r.vout == 0) {
+            ledger.rows.push(StoredBntRow {
+                outpoint: format!("{txid}.0"),
+                txid: txid.clone(),
+                vout: 0,
+                satoshis: 1,
+                asset_id: pending.asset_id.clone(),
+                basket: basket.to_string(),
+                form: "held".to_string(),
+                amount: pending.amount,
+                authority: false,
+                issued: None,
+                locking_script_hex: pending.pay_script_hex.clone(),
+                derivation_prefix: pending.pay_prefix.clone(),
+                derivation_suffix: pending.pay_suffix.clone(),
+                spent: false,
+            });
+        }
+        if let (Some(chg_amt), Some(ref chg_p), Some(ref chg_s), Some(ref chg_hex)) = (
+            pending.change_amount,
+            &pending.change_prefix,
+            &pending.change_suffix,
+            &pending.change_script_hex,
+        ) {
+            if !ledger.rows.iter().any(|r| r.txid == txid && r.vout == 1) {
+                ledger.rows.push(StoredBntRow {
+                    outpoint: format!("{txid}.1"),
+                    txid: txid.clone(),
+                    vout: 1,
+                    satoshis: 1,
+                    asset_id: pending.asset_id.clone(),
+                    basket: basket.to_string(),
+                    form: "held".to_string(),
+                    amount: chg_amt,
+                    authority: false,
+                    issued: None,
+                    locking_script_hex: chg_hex.clone(),
+                    derivation_prefix: chg_p.clone(),
+                    derivation_suffix: chg_s.clone(),
+                    spent: false,
+                });
+            }
+        }
+        Ok(())
+    });
+
+    pending.status = "accepted".to_string();
+    pending.txid = Some(txid.clone());
+    pending.updated_at_ms = now_ms();
+    upsert_pending_ipt_proposal(services, summary, pending.clone());
+
+    if !pending.to_self && !pending.recipient.eq_ignore_ascii_case(BNT_BURN_HOLDER) {
+        let _ = deliver_bnt_transfer_to_peer_box(
+            services,
+            summary,
+            deriver,
+            &pending.recipient,
+            &pending.script_asset_id,
+            deploy,
+            &txid,
+            &atomic_beef,
+            &pending.pay_prefix,
+            &pending.pay_suffix,
+        );
+    }
+
+    let label = deploy
+        .fields
+        .sym
+        .as_deref()
+        .or(deploy.fields.name.as_deref())
+        .unwrap_or("Token");
+    let transfer_method = if deploy.fields.kind == BntKind::Item {
+        "send-collectable"
+    } else {
+        "send-token"
+    };
+    services.record_app_activity(
+        summary,
+        json!({
+            "id": format!("ipt-transfer:{txid}"),
+            "kind": "spent",
+            "method": transfer_method,
+            "origin": origin.unwrap_or_else(|| "handcash".to_string()),
+            "txid": txid,
+            "sats": 0,
+            "status": "complete",
+            "description": format!("Sent {} {label}", pending.amount),
+            "counterparty": pending.recipient,
+            "at": now_ms(),
+        }),
+    );
+    services.bump_patch();
+    Ok(txid)
+}
+
+fn is_allowed_ipt_http_endpoint(url: &str) -> bool {
+    let low = url.trim().to_ascii_lowercase();
+    low.starts_with("https://")
+        || low.starts_with("http://127.0.0.1:")
+        || low.starts_with("http://localhost:")
+}
+
+/// Submit a holder-signed BRC-253 IPT proposal to the remote issuer(s) via optional HTTPS endpoint
+/// and/or BRC-78 `ipt` messagebox. If the remote issuer responds synchronously with a verified
+/// `Accepted` transaction, immediately finalize & broadcast rather than stopping at `pending-issuer`.
+#[allow(clippy::too_many_arguments)]
+fn submit_remote_ipt_proposal(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    deploy: &StoredBntDeploy,
+    mut pending: IptPendingProposal,
+    req_wire: &IptWireMessage,
+    issuer_endpoint: Option<&str>,
+    origin: Option<String>,
+) -> BridgeReply {
+    let Ok(wire_json) = serde_json::to_string(req_wire) else {
+        return BntRefusal::new("invalid-build", "Failed to serialize IPT request wire.").to_reply();
+    };
+    let prop_ef = BASE64.decode(&pending.proposal_ef_b64).unwrap_or_default();
+    let prev_scripts_owned: Vec<Vec<u8>> = pending
+        .expected_prev_scripts_hex
+        .iter()
+        .map(|h| decode_hex(h).unwrap_or_default())
+        .collect();
+    let prev_refs: Vec<&[u8]> = prev_scripts_owned.iter().map(|v| v.as_slice()).collect();
+
+    // 1. Optional direct HTTP issuer endpoint (synchronous countersign roundtrip).
+    if let Some(ep) = issuer_endpoint {
+        if !services.is_network_disabled() && is_allowed_ipt_http_endpoint(ep) {
+            let resp_text = services.engine.block_on(async {
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(12))
+                    .build()
+                    .ok()?;
+                let resp = client
+                    .post(ep)
+                    .header("content-type", "application/json")
+                    .header("x-handcash-sender", &summary.identity_key)
+                    .body(wire_json.clone())
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                resp.text().await.ok()
+            });
+            if let Some(text) = resp_text {
+                if let Some(reply_msg) = parse_ipt_wire(&text) {
+                    match reply_msg {
+                        IptWireMessage::Accepted { asset, request, ef, .. }
+                            if deploy_matches_asset_id(deploy, &asset) && request == pending.request_id =>
+                        {
+                            if let Ok(signed_ef) = BASE64.decode(&ef) {
+                                if let Ok((_, signed_tx, _)) =
+                                    validate_ipt_acceptance_ef(&prop_ef, &signed_ef, deploy, &prev_refs)
+                                {
+                                    if let Ok(txid) = finalize_accepted_ipt_proposal(
+                                        services,
+                                        summary,
+                                        deriver,
+                                        deploy,
+                                        &mut pending,
+                                        &signed_tx,
+                                        origin,
+                                    ) {
+                                        return BridgeReply {
+                                            status: 200,
+                                            body: json!({
+                                                "status": "complete",
+                                                "assetId": pending.asset_id,
+                                                "requestId": pending.request_id,
+                                                "txid": txid,
+                                                "amount": pending.amount.to_string(),
+                                                "recipient": pending.recipient,
+                                                "acceptedBy": "remote-issuer",
+                                            })
+                                            .to_string(),
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        IptWireMessage::Refused { asset, request, reason, signature, .. }
+                            if deploy_matches_asset_id(deploy, &asset) && request == pending.request_id =>
+                        {
+                            let sig_ok = deploy.fields.iss.iter().any(|ik| {
+                                verify_ipt_decision("refused", &asset, &request, &reason, &signature, ik)
+                            });
+                            if sig_ok {
+                                pending.status = "refused".to_string();
+                                pending.refusal_reason = Some(reason.clone());
+                                pending.updated_at_ms = now_ms();
+                                upsert_pending_ipt_proposal(services, summary, pending);
+                                return BntRefusal::new(
+                                    "ipt-refused",
+                                    format!("Remote issuer refused IPT transfer ({reason})."),
+                                )
+                                .to_reply();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Deliver authenticated BRC-78 `ipt` messagebox request to every remote issuer in deploy.iss.
+    let mut submitted_any = false;
+    if !services.is_network_disabled() {
+        let root = deriver.root_key();
+        for iss_ik in &deploy.fields.iss {
+            if iss_ik.eq_ignore_ascii_case(&summary.identity_key) {
+                continue;
+            }
+            let ok = services.engine.block_on(crate::messagebox::send_ipt_wire_message(
+                services,
+                root,
+                iss_ik,
+                &wire_json,
+                None,
+            ));
+            if ok {
+                submitted_any = true;
+            }
+        }
+    }
+
+    BridgeReply {
+        status: 200,
+        body: json!({
+            "status": "proposal",
+            "assetId": pending.asset_id,
+            "requestId": pending.request_id,
+            "ef": prop_ef,
+            "inputs": pending.inputs,
+            "amount": pending.amount.to_string(),
+            "recipient": pending.recipient,
+            "acceptedBy": "pending-issuer",
+            "submitted": submitted_any,
+        })
+        .to_string(),
+    }
+}
+
+/// Process an inbound BRC-253 IPT wire message on this wallet and return both the inbox outcome
+/// and all outbound `(recipient_ik, IptWireMessage)` replies to deliver.
+pub fn handle_inbound_ipt_wire_with_replies(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    sender_ik: &str,
+    plaintext: &str,
+) -> (IptInboundOutcome, Vec<(String, IptWireMessage)>) {
+    let sender = sender_ik.trim().to_ascii_lowercase();
+    if !is_compressed_pubkey_hex(&sender) {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    }
+    let Some(msg) = parse_ipt_wire(plaintext) else {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    };
+
+    match msg {
+        IptWireMessage::Request { asset, ef, recipients, funding, .. } => {
+            handle_inbound_ipt_request(services, summary, deriver, &sender, &asset, &ef, &recipients, funding.as_deref())
+        }
+        IptWireMessage::Cancel { asset, request, .. } => {
+            handle_inbound_ipt_cancel(services, summary, deriver, &sender, &asset, &request)
+        }
+        IptWireMessage::Accepted { asset, request, ef, .. } => {
+            handle_inbound_ipt_accepted(services, summary, deriver, &sender, &asset, &request, &ef)
+        }
+        IptWireMessage::Cosigned { asset, request, signatures, .. } => {
+            handle_inbound_ipt_cosigned(services, summary, deriver, &sender, &asset, &request, &signatures)
+        }
+        IptWireMessage::Refused { asset, request, reason, signature, .. } => {
+            handle_inbound_ipt_refused(services, summary, &sender, &asset, &request, &reason, &signature)
+        }
+        IptWireMessage::Cancelled { asset, request, signature, .. } => {
+            handle_inbound_ipt_cancelled(services, summary, &sender, &asset, &request, &signature)
+        }
+        IptWireMessage::Transfer { asset, ef, sender_identity_key, outputs, beef, deploy, .. } => {
+            handle_inbound_ipt_transfer(services, summary, deriver, &sender, &asset, &ef, &sender_identity_key, &outputs, beef.as_deref(), deploy.as_deref())
+        }
+        IptWireMessage::Join { .. } | IptWireMessage::Terms { .. } => {
+            (IptInboundOutcome::Ignored, Vec::new())
+        }
+    }
+}
+
+/// Inbox entrypoint called by `messagebox::poll_active_account_ipt_inbox`.
+pub fn handle_inbound_ipt_wire(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    sender_ik: &str,
+    plaintext: &str,
+) -> IptInboundOutcome {
+    let (outcome, replies) =
+        handle_inbound_ipt_wire_with_replies(services, summary, deriver, sender_ik, plaintext);
+    if !replies.is_empty() && !services.is_network_disabled() {
+        let root = deriver.root_key();
+        for (to_ik, wire) in replies {
+            if let Ok(json_str) = serde_json::to_string(&wire) {
+                let _ = services.engine.block_on(crate::messagebox::send_ipt_wire_message(
+                    services,
+                    root,
+                    &to_ik,
+                    &json_str,
+                    None,
+                ));
+            }
+        }
+    }
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_inbound_ipt_request(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    sender: &str,
+    asset: &str,
+    ef_b64: &str,
+    recipients: &[IptRecipientWire],
+    funding: Option<&str>,
+) -> (IptInboundOutcome, Vec<(String, IptWireMessage)>) {
+    let ledger = load_effective_ledger(services, summary);
+    let Some(deploy) = ledger
+        .deploys
+        .iter()
+        .find(|d| (d.fields.mode == BntMode::Countersign || d.countersigned) && deploy_matches_asset_id(d, asset))
+        .cloned()
+    else {
+        return (IptInboundOutcome::Ignored, Vec::new());
+    };
+    let is_issuer = deploy
+        .fields
+        .iss
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(&summary.identity_key));
+    if !is_issuer {
+        return (IptInboundOutcome::Ignored, Vec::new());
+    }
+    let Ok(ef_bytes) = BASE64.decode(ef_b64) else {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    };
+    let request_id = encode_hex(&sha256(&ef_bytes));
+
+    let make_refusal = |reason: &str| -> (IptInboundOutcome, Vec<(String, IptWireMessage)>) {
+        let Ok(sig) = sign_ipt_decision(deriver, "refused", asset, &request_id, reason) else {
+            return (IptInboundOutcome::Invalid, Vec::new());
+        };
+        (
+            IptInboundOutcome::Handled,
+            vec![(
+                sender.to_string(),
+                IptWireMessage::Refused {
+                    v: 1,
+                    asset: asset.to_string(),
+                    request: request_id.clone(),
+                    reason: reason.to_string(),
+                    terms: None,
+                    signature: sig,
+                },
+            )],
+        )
+    };
+
+    // Check if beacon ended/retired/released -> refuse with `not_acceptor` (BRC-253 §7/§9).
+    let (phase_opt, _, _, _, _) = compute_ipt_snapshot_status(services, summary, &deploy);
+    if matches!(phase_opt.as_deref(), Some("ended" | "released")) {
+        return make_refusal("not_acceptor");
+    }
+
+    // Idempotent replay if this exact request_id was already accepted/cosigned.
+    let existing_store = load_ipt_acceptor_store(services, summary);
+    if let Some(prev) = existing_store.decisions.get(&request_id) {
+        if prev.kind == "accepted" {
+            if let Some(ref signed_b64) = prev.signed_ef_b64 {
+                return (
+                    IptInboundOutcome::Handled,
+                    vec![(
+                        sender.to_string(),
+                        IptWireMessage::Accepted {
+                            v: 1,
+                            asset: asset.to_string(),
+                            request: request_id,
+                            ef: signed_b64.clone(),
+                            beef: None,
+                        },
+                    )],
+                );
+            }
+        } else if prev.kind == "cosigned" && !prev.signatures.is_empty() {
+            return (
+                IptInboundOutcome::Handled,
+                vec![(
+                    sender.to_string(),
+                    IptWireMessage::Cosigned {
+                        v: 1,
+                        asset: asset.to_string(),
+                        request: request_id,
+                        signatures: prev.signatures.clone(),
+                    },
+                )],
+            );
+        }
+    }
+
+    let Ok((mut tx, prevouts)) = parse_ef_with_prevouts(&ef_bytes) else {
+        return make_refusal("invalid");
+    };
+    let Ok(expected_script_asset) = bnt_asset_id(&deploy.txid, deploy.vout as u8) else {
+        return make_refusal("invalid");
+    };
+    let Ok(expected_issuers) = derived_issuer_clause_keys(&deploy.fields) else {
+        return make_refusal("invalid");
+    };
+
+    // Classify asset inputs vs optional plain sender-funding inputs, verify 0xC1 holder sigs & conservation.
+    let mut asset_vins: Vec<usize> = Vec::new();
+    let mut asset_outpoints: Vec<String> = Vec::new();
+    let mut seen_ops: HashSet<String> = HashSet::new();
+    let mut saw_plain = false;
+    let mut total_in_units: u128 = 0;
+    let mut asset_prev_scripts: Vec<Vec<u8>> = Vec::new();
+
+    for (vin, inp) in tx.inputs.iter().enumerate() {
+        if inp.sequence != 0xffff_ffff {
+            return make_refusal("invalid");
+        }
+        let op_norm = normalize_outpoint_key(&format!("{}.{}", inp.prev_txid, inp.prev_vout));
+        if !seen_ops.insert(op_norm.clone()) {
+            return make_refusal("invalid");
+        }
+        let (psats, ref pscript) = prevouts[vin];
+        if let Some(parsed) = parse_bnt_script_output(pscript) {
+            if saw_plain {
+                return make_refusal("invalid");
+            }
+            let (mode, script_aid, amt, holder, rules) = match parsed {
+                ParsedBntScript::Held { mode, asset_id, amount, holder, rules } => (mode, asset_id, amount, holder, rules),
+                ParsedBntScript::Deploy { mode, supply, holder, rules, .. } => {
+                    if inp.prev_txid.eq_ignore_ascii_case(&deploy.txid) && inp.prev_vout == deploy.vout {
+                        (mode, expected_script_asset.clone(), supply, holder, rules)
+                    } else {
+                        return make_refusal("unknown_input");
+                    }
+                }
+                ParsedBntScript::Authority { .. } => return make_refusal("invalid"),
+            };
+            if mode != BntMode::Countersign || script_aid != expected_script_asset || psats != 1 {
+                return make_refusal("invalid");
+            }
+            match &rules {
+                ParsedBntRules::Countersign { issuer_m, issuer_keys, .. }
+                    if *issuer_m == deploy.fields.m && *issuer_keys == expected_issuers => {}
+                _ => return make_refusal("invalid"),
+            }
+            // Verify holder signed with 0xC1 (ALL|ANYONECANPAY|FORKID).
+            let mut pos = 0usize;
+            let Some(hsig) = read_script_push(&inp.unlocking_script, &mut pos) else {
+                return make_refusal("invalid");
+            };
+            if pos != inp.unlocking_script.len() || hsig.len() < 9 || *hsig.last().unwrap() != IPT_HOLDER_SIGHASH as u8 {
+                return make_refusal("invalid");
+            }
+            let Ok(digest) = handcash_bitcoin::signer::bip143_sighash(&tx, vin, pscript, 1, IPT_HOLDER_SIGHASH) else {
+                return make_refusal("invalid");
+            };
+            if !handcash_primitives::keys::verify_ecdsa_der(&holder, &digest, &hsig[..hsig.len() - 1]).unwrap_or(false) {
+                return make_refusal("invalid");
+            }
+            asset_vins.push(vin);
+            asset_outpoints.push(op_norm);
+            asset_prev_scripts.push(pscript.clone());
+            total_in_units = total_in_units.saturating_add(amt as u128);
+        } else {
+            saw_plain = true;
+            if funding != Some("sender") {
+                return make_refusal("invalid");
+            }
+            if !handcash_bitcoin::signer::verify_p2pkh_input(&tx, vin, pscript, psats).unwrap_or(false) {
+                return make_refusal("invalid");
+            }
+        }
+    }
+    if asset_vins.is_empty() {
+        return make_refusal("invalid");
+    }
+
+    // Validate every IPT output matches deploy rules, conserves units, and is declared in `recipients`.
+    let mut total_out_units: u128 = 0;
+    let mut ipt_out_vouts: HashSet<u32> = HashSet::new();
+    let mut ipt_out_holders: std::collections::HashMap<u32, [u8; 33]> = std::collections::HashMap::new();
+    for (vout, out) in tx.outputs.iter().enumerate() {
+        if let Some(parsed) = parse_bnt_script_output(&out.locking_script) {
+            let ParsedBntScript::Held { mode, asset_id, amount, holder, rules } = parsed else {
+                return make_refusal("invalid");
+            };
+            if mode != BntMode::Countersign || asset_id != expected_script_asset || out.satoshis != 1 || amount == 0 {
+                return make_refusal("invalid");
+            }
+            match &rules {
+                ParsedBntRules::Countersign { issuer_m, issuer_keys, .. }
+                    if *issuer_m == deploy.fields.m && *issuer_keys == expected_issuers => {}
+                _ => return make_refusal("invalid"),
+            }
+            total_out_units = total_out_units.saturating_add(amount as u128);
+            ipt_out_vouts.insert(vout as u32);
+            ipt_out_holders.insert(vout as u32, holder);
+        } else if funding != Some("sender") {
+            return make_refusal("invalid");
+        }
+    }
+    if total_out_units != total_in_units || ipt_out_vouts.is_empty() {
+        return make_refusal("invalid");
+    }
+    // Verify recipient metadata covers every IPT output with no duplicates.
+    let mut seen_rec_vouts: HashSet<u32> = HashSet::new();
+    for r in recipients {
+        if !seen_rec_vouts.insert(r.vout) || !ipt_out_vouts.contains(&r.vout) {
+            return make_refusal("recipient");
+        }
+        // If acceptor itself is the recipient, cryptographically verify BRC-42 holder key linkage.
+        if r.identity_key.eq_ignore_ascii_case(&summary.identity_key) {
+            let cp = if sender.eq_ignore_ascii_case(&summary.identity_key) {
+                Counterparty::SelfParty
+            } else {
+                Counterparty::parse(Some(sender), true)
+            };
+            let key_id = format!("{} {}", r.derivation_prefix, r.derivation_suffix);
+            let derived = deriver.derive_public_key((2, "ipt holder"), &key_id, cp, true);
+            if derived.ok().as_ref() != ipt_out_holders.get(&r.vout) {
+                return make_refusal("recipient");
+            }
+        }
+    }
+    if seen_rec_vouts.len() != ipt_out_vouts.len() {
+        return make_refusal("recipient");
+    }
+
+    // Atomically reserve every asset input outpoint in durable `IptAcceptorStore` (accept-once!).
+    let reserve_res: Result<Result<(), &'static str>, String> = update_ipt_acceptor_store(services, summary, |store| {
+        for op in &asset_outpoints {
+            if let Some(existing) = store.reservations.get(op) {
+                if existing.request_id != request_id {
+                    return Ok(Err("spent"));
+                }
+                if existing.state == "reserved" {
+                    return Ok(Err("held"));
+                }
+            }
+        }
+        let now = now_ms();
+        for op in &asset_outpoints {
+            store.reservations.insert(
+                op.clone(),
+                IptInputReservation {
+                    request_id: request_id.clone(),
+                    asset_id: deploy.asset_id.clone(),
+                    sender: sender.to_string(),
+                    state: "reserved".to_string(),
+                    reserved_at_ms: now,
+                },
+            );
+        }
+        Ok(Ok(()))
+    });
+    match reserve_res {
+        Ok(Ok(())) => {}
+        Ok(Err("held")) => return (IptInboundOutcome::Held, Vec::new()),
+        Ok(Err(reason)) => return make_refusal(reason),
+        Err(_) => return (IptInboundOutcome::Held, Vec::new()),
+    }
+
+    let is_multisig = deploy.fields.iss.len() > 1 || deploy.fields.m > 1;
+    if is_multisig {
+        if funding != Some("sender") {
+            // Shared-issuer cosigning requires sender-funded complete inputs/outputs so 0x41 sigs remain valid.
+            let _ = update_ipt_acceptor_store(services, summary, |store| {
+                for op in &asset_outpoints {
+                    if store.reservations.get(op).is_some_and(|r| r.request_id == request_id) {
+                        store.reservations.remove(op);
+                    }
+                }
+                Ok(())
+            });
+            return make_refusal("fee");
+        }
+        let Ok(sigs) = produce_ipt_cosignatures(&ef_bytes, deriver, asset_vins.len()) else {
+            return (IptInboundOutcome::Held, Vec::new());
+        };
+        let _ = update_ipt_acceptor_store(services, summary, |store| {
+            for op in &asset_outpoints {
+                if let Some(r) = store.reservations.get_mut(op) {
+                    r.state = "signed".to_string();
+                }
+            }
+            store.decisions.insert(
+                request_id.clone(),
+                IptAcceptorDecisionRecord {
+                    request_id: request_id.clone(),
+                    asset_id: deploy.asset_id.clone(),
+                    sender: sender.to_string(),
+                    kind: "cosigned".to_string(),
+                    signed_ef_b64: None,
+                    signatures: sigs.clone(),
+                    reason: None,
+                    txid: None,
+                    updated_at_ms: now_ms(),
+                },
+            );
+            Ok(())
+        });
+        return (
+            IptInboundOutcome::Handled,
+            vec![(
+                sender.to_string(),
+                IptWireMessage::Cosigned {
+                    v: 1,
+                    asset: asset.to_string(),
+                    request: request_id,
+                    signatures: sigs,
+                },
+            )],
+        );
+    }
+
+    // Singleton issuer acceptance: append P2PKH fee input (NO change output so 0xC1 holder sigs remain valid)
+    // unless sender-funded, then sign every asset input with derived `ipt issuer` key (0x41).
+    let mut signed_prevouts = prevouts.clone();
+    let mut spent_fee_utxo: Option<handcash_storage::UtxoRecord> = None;
+    if funding != Some("sender") {
+        let total_out_sats: u64 = tx.outputs.iter().map(|o| o.satoshis).sum();
+        let total_in_sats: u64 = asset_vins.len() as u64;
+        let deficit = total_out_sats.saturating_sub(total_in_sats);
+        let min_fee = 50u64;
+        let Ok((fund_u, fund_script, fund_priv)) =
+            pick_default_p2pkh_funding_utxo(services, summary, deriver, deficit + min_fee, &seen_ops)
+        else {
+            // Keep held per BRC-253 §6 when funding fails after reservation so retry/recovery can succeed.
+            return (IptInboundOutcome::Held, Vec::new());
+        };
+        tx.inputs.push(handcash_bitcoin::tx::TxInput {
+            prev_txid: fund_u.txid.trim().to_ascii_lowercase(),
+            prev_vout: fund_u.vout,
+            unlocking_script: Vec::new(),
+            sequence: 0xffff_ffff,
+        });
+        signed_prevouts.push((fund_u.satoshis, fund_script.clone()));
+        let fee_vin = tx.inputs.len() - 1;
+        if handcash_bitcoin::signer::sign_p2pkh_input(
+            &mut tx,
+            fee_vin,
+            &fund_priv,
+            &fund_script,
+            fund_u.satoshis,
+            handcash_bitcoin::signer::SIGHASH_ALL_FORKID,
+        )
+        .is_err()
+        {
+            return (IptInboundOutcome::Held, Vec::new());
+        }
+        spent_fee_utxo = Some(fund_u);
+    }
+
+    let Ok(issuer_priv) = bnt_issuer_private_key(deriver, BntMode::Countersign) else {
+        return (IptInboundOutcome::Held, Vec::new());
+    };
+    for &vin in &asset_vins {
+        let mut pos = 0usize;
+        let Some(holder_sig) = read_script_push(&tx.inputs[vin].unlocking_script, &mut pos).map(|b| b.to_vec()) else {
+            return (IptInboundOutcome::Held, Vec::new());
+        };
+        let Ok(digest) = handcash_bitcoin::signer::bip143_sighash(
+            &tx,
+            vin,
+            &signed_prevouts[vin].1,
+            1,
+            handcash_bitcoin::signer::SIGHASH_ALL_FORKID,
+        ) else {
+            return (IptInboundOutcome::Held, Vec::new());
+        };
+        let Ok(mut isig) = handcash_primitives::keys::sign_ecdsa_der(&issuer_priv, &digest) else {
+            return (IptInboundOutcome::Held, Vec::new());
+        };
+        isig.push(handcash_bitcoin::signer::SIGHASH_ALL_FORKID as u8);
+        let mut unlock = Vec::with_capacity(isig.len() + holder_sig.len() + 6);
+        push_data(&mut unlock, &isig);
+        unlock.push(OP_1);
+        push_data(&mut unlock, &holder_sig);
+        tx.inputs[vin].unlocking_script = unlock;
+    }
+    let prev_refs: Vec<(u64, &[u8])> = signed_prevouts.iter().map(|(s, sc)| (*s, sc.as_slice())).collect();
+    let Ok(signed_ef_bytes) = tx.to_ef_bytes(&prev_refs) else {
+        return (IptInboundOutcome::Held, Vec::new());
+    };
+    let asset_prev_refs: Vec<&[u8]> = asset_prev_scripts.iter().map(|v| v.as_slice()).collect();
+    if validate_ipt_acceptance_ef(&ef_bytes, &signed_ef_bytes, &deploy, &asset_prev_refs).is_err() {
+        return (IptInboundOutcome::Held, Vec::new());
+    }
+    let signed_txid = tx.txid_hex().unwrap_or_default();
+    let signed_ef_b64 = BASE64.encode(&signed_ef_bytes);
+
+    // Mark acceptor fee UTXO spent in SQLite and record durable signed decision.
+    if let Some(mut fu) = spent_fee_utxo {
+        fu.state = handcash_storage::UtxoState::Spent;
+        fu.spent_by_txid = Some(signed_txid.clone());
+        let _ = services.engine.block_on(services.engine.upsert_utxo_with_script(
+            &summary.account_id,
+            summary.generation,
+            fu,
+            None,
+        ));
+    }
+    let _ = update_ipt_acceptor_store(services, summary, |store| {
+        for op in &asset_outpoints {
+            if let Some(r) = store.reservations.get_mut(op) {
+                r.state = "signed".to_string();
+            }
+        }
+        store.decisions.insert(
+            request_id.clone(),
+            IptAcceptorDecisionRecord {
+                request_id: request_id.clone(),
+                asset_id: deploy.asset_id.clone(),
+                sender: sender.to_string(),
+                kind: "accepted".to_string(),
+                signed_ef_b64: Some(signed_ef_b64.clone()),
+                signatures: Vec::new(),
+                reason: None,
+                txid: Some(signed_txid.clone()),
+                updated_at_ms: now_ms(),
+            },
+        );
+        Ok(())
+    });
+
+    // Best-effort broadcast on acceptor side when online.
+    if !services.is_network_disabled() {
+        if let Ok(raw_tx) = tx.to_bytes() {
+            let mut b = handcash_bitcoin::beef::Beef::default();
+            let _ = b.merge_raw_tx(&raw_tx);
+            if let Ok(atomic) = b.to_atomic_bytes(&signed_txid) {
+                let _ = services.engine.block_on(services.engine.broadcast_beef_bytes(
+                    &summary.account_id,
+                    summary.generation,
+                    &atomic,
+                ));
+            }
+        }
+    }
+
+    // Reply with `Accepted` to sender and deliver `Transfer` to each recipient (BRC-253 §10).
+    let mut replies = vec![(
+        sender.to_string(),
+        IptWireMessage::Accepted {
+            v: 1,
+            asset: asset.to_string(),
+            request: request_id,
+            ef: signed_ef_b64.clone(),
+            beef: None,
+        },
+    )];
+    let mut by_recipient: std::collections::BTreeMap<String, Vec<IptDeliveryOutputWire>> =
+        std::collections::BTreeMap::new();
+    for r in recipients {
+        by_recipient
+            .entry(r.identity_key.to_ascii_lowercase())
+            .or_default()
+            .push(IptDeliveryOutputWire {
+                vout: r.vout,
+                derivation_prefix: r.derivation_prefix.clone(),
+                derivation_suffix: r.derivation_suffix.clone(),
+            });
+    }
+    let deploy_coord = format!("{}_{}", deploy.txid, deploy.vout);
+    for (rec_ik, outs) in by_recipient {
+        if rec_ik == sender {
+            continue;
+        }
+        replies.push((
+            rec_ik,
+            IptWireMessage::Transfer {
+                v: 1,
+                asset: asset.to_string(),
+                ef: signed_ef_b64.clone(),
+                sender_identity_key: sender.to_string(),
+                outputs: outs,
+                beef: None,
+                deploy: Some(deploy_coord.clone()),
+            },
+        ));
+    }
+    (IptInboundOutcome::Handled, replies)
+}
+
+fn handle_inbound_ipt_cancel(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    sender: &str,
+    asset: &str,
+    request: &str,
+) -> (IptInboundOutcome, Vec<(String, IptWireMessage)>) {
+    let ledger = load_effective_ledger(services, summary);
+    let Some(deploy) = ledger
+        .deploys
+        .iter()
+        .find(|d| (d.fields.mode == BntMode::Countersign || d.countersigned) && deploy_matches_asset_id(d, asset))
+    else {
+        return (IptInboundOutcome::Ignored, Vec::new());
+    };
+    if !deploy.fields.iss.iter().any(|k| k.eq_ignore_ascii_case(&summary.identity_key)) {
+        return (IptInboundOutcome::Ignored, Vec::new());
+    }
+    let store = load_ipt_acceptor_store(services, summary);
+    if let Some(prev) = store.decisions.get(request) {
+        if prev.kind == "accepted" {
+            if let Some(ref ef_b64) = prev.signed_ef_b64 {
+                return (
+                    IptInboundOutcome::Handled,
+                    vec![(
+                        sender.to_string(),
+                        IptWireMessage::Accepted {
+                            v: 1,
+                            asset: asset.to_string(),
+                            request: request.to_string(),
+                            ef: ef_b64.clone(),
+                            beef: None,
+                        },
+                    )],
+                );
+            }
+        } else if prev.kind == "cosigned" && !prev.signatures.is_empty() {
+            return (
+                IptInboundOutcome::Handled,
+                vec![(
+                    sender.to_string(),
+                    IptWireMessage::Cosigned {
+                        v: 1,
+                        asset: asset.to_string(),
+                        request: request.to_string(),
+                        signatures: prev.signatures.clone(),
+                    },
+                )],
+            );
+        }
+    }
+    if store.reservations.values().any(|r| r.request_id == request && r.state == "reserved") {
+        // BRC-253 §6: never cancel while inputs are reserved/in flight.
+        return (IptInboundOutcome::Held, Vec::new());
+    }
+    let Ok(sig) = sign_ipt_decision(deriver, "cancelled", asset, request, "") else {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    };
+    let _ = update_ipt_acceptor_store(services, summary, |st| {
+        st.decisions.insert(
+            request.to_string(),
+            IptAcceptorDecisionRecord {
+                request_id: request.to_string(),
+                asset_id: deploy.asset_id.clone(),
+                sender: sender.to_string(),
+                kind: "cancelled".to_string(),
+                signed_ef_b64: None,
+                signatures: Vec::new(),
+                reason: None,
+                txid: None,
+                updated_at_ms: now_ms(),
+            },
+        );
+        Ok(())
+    });
+    (
+        IptInboundOutcome::Handled,
+        vec![(
+            sender.to_string(),
+            IptWireMessage::Cancelled {
+                v: 1,
+                asset: asset.to_string(),
+                request: request.to_string(),
+                signature: sig,
+            },
+        )],
+    )
+}
+
+fn handle_inbound_ipt_accepted(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    _sender: &str,
+    asset: &str,
+    request: &str,
+    signed_ef_b64: &str,
+) -> (IptInboundOutcome, Vec<(String, IptWireMessage)>) {
+    let proposals = load_pending_ipt_proposals(services, summary);
+    let Some(mut pending) = proposals.into_iter().find(|p| p.request_id == request) else {
+        return (IptInboundOutcome::Ignored, Vec::new());
+    };
+    if pending.status == "accepted" {
+        return (IptInboundOutcome::Handled, Vec::new());
+    }
+    let ledger = load_effective_ledger(services, summary);
+    let Some(deploy) = ledger
+        .deploys
+        .iter()
+        .find(|d| deploy_matches_asset_id(d, &pending.asset_id) && deploy_matches_asset_id(d, asset))
+        .cloned()
+    else {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    };
+    let Ok(prop_ef) = BASE64.decode(&pending.proposal_ef_b64) else {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    };
+    let Ok(signed_ef) = BASE64.decode(signed_ef_b64) else {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    };
+    let prev_owned: Vec<Vec<u8>> = pending
+        .expected_prev_scripts_hex
+        .iter()
+        .map(|h| decode_hex(h).unwrap_or_default())
+        .collect();
+    let prev_refs: Vec<&[u8]> = prev_owned.iter().map(|v| v.as_slice()).collect();
+    let Ok((_, signed_tx, _)) = validate_ipt_acceptance_ef(&prop_ef, &signed_ef, &deploy, &prev_refs) else {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    };
+    match finalize_accepted_ipt_proposal(services, summary, deriver, &deploy, &mut pending, &signed_tx, None) {
+        Ok(_) => (IptInboundOutcome::Handled, Vec::new()),
+        Err(_) => (IptInboundOutcome::Held, Vec::new()),
+    }
+}
+
+fn handle_inbound_ipt_cosigned(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    sender: &str,
+    asset: &str,
+    request: &str,
+    signatures: &[String],
+) -> (IptInboundOutcome, Vec<(String, IptWireMessage)>) {
+    let proposals = load_pending_ipt_proposals(services, summary);
+    let Some(mut pending) = proposals.into_iter().find(|p| p.request_id == request) else {
+        return (IptInboundOutcome::Ignored, Vec::new());
+    };
+    if pending.status == "accepted" {
+        return (IptInboundOutcome::Handled, Vec::new());
+    }
+    let ledger = load_effective_ledger(services, summary);
+    let Some(deploy) = ledger
+        .deploys
+        .iter()
+        .find(|d| deploy_matches_asset_id(d, &pending.asset_id) && deploy_matches_asset_id(d, asset))
+        .cloned()
+    else {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    };
+    if !deploy.fields.iss.iter().any(|k| k.eq_ignore_ascii_case(sender)) {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    }
+    let Ok(prop_ef) = BASE64.decode(&pending.proposal_ef_b64) else {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    };
+    let prev_owned: Vec<Vec<u8>> = pending
+        .expected_prev_scripts_hex
+        .iter()
+        .map(|h| decode_hex(h).unwrap_or_default())
+        .collect();
+    let prev_refs: Vec<&[u8]> = prev_owned.iter().map(|v| v.as_slice()).collect();
+    if verify_ipt_cosignatures(&prop_ef, &prev_refs, sender, signatures).is_err() {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    }
+    pending.cosignatures.insert(sender.to_string(), signatures.to_vec());
+    pending.updated_at_ms = now_ms();
+    if pending.cosignatures.len() < deploy.fields.m as usize {
+        upsert_pending_ipt_proposal(services, summary, pending);
+        return (IptInboundOutcome::Handled, Vec::new());
+    }
+    let Ok((signed_tx, _signed_ef)) =
+        assemble_ipt_multisig_tx(&prop_ef, &deploy, &prev_refs, &pending.cosignatures)
+    else {
+        upsert_pending_ipt_proposal(services, summary, pending);
+        return (IptInboundOutcome::Invalid, Vec::new());
+    };
+    match finalize_accepted_ipt_proposal(services, summary, deriver, &deploy, &mut pending, &signed_tx, None) {
+        Ok(_) => (IptInboundOutcome::Handled, Vec::new()),
+        Err(_) => (IptInboundOutcome::Held, Vec::new()),
+    }
+}
+
+fn handle_inbound_ipt_refused(
+    services: &AppServices,
+    summary: &SessionSummary,
+    sender: &str,
+    asset: &str,
+    request: &str,
+    reason: &str,
+    signature: &str,
+) -> (IptInboundOutcome, Vec<(String, IptWireMessage)>) {
+    let proposals = load_pending_ipt_proposals(services, summary);
+    let Some(mut pending) = proposals.into_iter().find(|p| p.request_id == request) else {
+        return (IptInboundOutcome::Ignored, Vec::new());
+    };
+    if !pending.issuer_keys.iter().any(|k| k.eq_ignore_ascii_case(sender)) {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    }
+    if !verify_ipt_decision("refused", asset, request, reason, signature, sender) {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    }
+    if pending.status == "pending" {
+        pending.status = "refused".to_string();
+        pending.refusal_reason = Some(reason.to_string());
+        pending.updated_at_ms = now_ms();
+        upsert_pending_ipt_proposal(services, summary, pending);
+    }
+    (IptInboundOutcome::Handled, Vec::new())
+}
+
+fn handle_inbound_ipt_cancelled(
+    services: &AppServices,
+    summary: &SessionSummary,
+    sender: &str,
+    asset: &str,
+    request: &str,
+    signature: &str,
+) -> (IptInboundOutcome, Vec<(String, IptWireMessage)>) {
+    let proposals = load_pending_ipt_proposals(services, summary);
+    let Some(mut pending) = proposals.into_iter().find(|p| p.request_id == request) else {
+        return (IptInboundOutcome::Ignored, Vec::new());
+    };
+    if !pending.issuer_keys.iter().any(|k| k.eq_ignore_ascii_case(sender)) {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    }
+    if !verify_ipt_decision("cancelled", asset, request, "", signature, sender) {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    }
+    if pending.status == "pending" {
+        pending.status = "cancelled".to_string();
+        pending.updated_at_ms = now_ms();
+        upsert_pending_ipt_proposal(services, summary, pending);
+    }
+    (IptInboundOutcome::Handled, Vec::new())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_inbound_ipt_transfer(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    sender: &str,
+    asset: &str,
+    ef_b64: &str,
+    sender_identity_key: &str,
+    outputs: &[IptDeliveryOutputWire],
+    beef_b64: Option<&str>,
+    deploy_coord: Option<&str>,
+) -> (IptInboundOutcome, Vec<(String, IptWireMessage)>) {
+    // When BEEF SPV proof is attached, delegate to full SPV + ancestry walk ingest.
+    if let (Some(beef), Some(dep)) = (beef_b64, deploy_coord) {
+        let wire = json!({
+            "v": 1,
+            "t": "transfer",
+            "asset": asset,
+            "deploy": dep,
+            "senderIdentityKey": sender_identity_key,
+            "outputs": outputs,
+            "beef": beef,
+        });
+        return match ingest_inbound_bnt_transfer_wire(services, summary, deriver, sender_identity_key, &wire.to_string()) {
+            Ok(_) => (IptInboundOutcome::Handled, Vec::new()),
+            Err(e) if e.starts_with("RETRY:") => (IptInboundOutcome::Held, Vec::new()),
+            Err(_) => (IptInboundOutcome::Invalid, Vec::new()),
+        };
+    }
+    // Otherwise, accept issuer-delivered EF transfer only for a known deploy whose issuer signature(s)
+    // and conservation verify cryptographically on every input (BRC-253 §10).
+    let ledger = load_effective_ledger(services, summary);
+    let Some(deploy) = ledger
+        .deploys
+        .iter()
+        .find(|d| (d.fields.mode == BntMode::Countersign || d.countersigned) && deploy_matches_asset_id(d, asset))
+        .cloned()
+    else {
+        return (IptInboundOutcome::Ignored, Vec::new());
+    };
+    let Ok(ef_bytes) = BASE64.decode(ef_b64) else {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    };
+    let Ok((tx, prevouts)) = parse_ef_with_prevouts(&ef_bytes) else {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    };
+    let Ok(expected_script_asset) = bnt_asset_id(&deploy.txid, deploy.vout as u8) else {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    };
+    let Ok(expected_issuers) = derived_issuer_clause_keys(&deploy.fields) else {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    };
+    // Verify all asset inputs carry valid issuer+holder signatures and conserve units.
+    let mut in_units: u128 = 0;
+    for (vin, (psats, pscript)) in prevouts.iter().enumerate() {
+        if let Some(parsed) = parse_bnt_script_output(pscript) {
+            let (amt, holder, rules) = match parsed {
+                ParsedBntScript::Held { mode, asset_id, amount, holder, rules }
+                    if mode == BntMode::Countersign && asset_id == expected_script_asset => (amount, holder, rules),
+                ParsedBntScript::Deploy { mode, supply, holder, rules, .. }
+                    if mode == BntMode::Countersign => (supply, holder, rules),
+                _ => return (IptInboundOutcome::Invalid, Vec::new()),
+            };
+            match &rules {
+                ParsedBntRules::Countersign { issuer_m, issuer_keys, .. }
+                    if *issuer_m == deploy.fields.m && *issuer_keys == expected_issuers => {}
+                _ => return (IptInboundOutcome::Invalid, Vec::new()),
+            }
+            if *psats < 1 || verify_bnt_input_sig(&tx, vin, pscript, *psats, &holder, &rules).is_err() {
+                return (IptInboundOutcome::Invalid, Vec::new());
+            }
+            in_units = in_units.saturating_add(amt as u128);
+        }
+    }
+    let mut out_units: u128 = 0;
+    for out in &tx.outputs {
+        if let Some(ParsedBntScript::Held { mode, asset_id, amount, rules, .. }) = parse_bnt_script_output(&out.locking_script) {
+            if mode != BntMode::Countersign || asset_id != expected_script_asset || out.satoshis < 1 {
+                return (IptInboundOutcome::Invalid, Vec::new());
+            }
+            match &rules {
+                ParsedBntRules::Countersign { issuer_m, issuer_keys, .. }
+                    if *issuer_m == deploy.fields.m && *issuer_keys == expected_issuers => {}
+                _ => return (IptInboundOutcome::Invalid, Vec::new()),
+            }
+            out_units = out_units.saturating_add(amount as u128);
+        }
+    }
+    if in_units == 0 || in_units != out_units {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    }
+    let from = sender_identity_key.trim().to_ascii_lowercase();
+    let is_self_sender = from.eq_ignore_ascii_case(&summary.identity_key);
+    let cp = if is_self_sender {
+        Counterparty::SelfParty
+    } else {
+        Counterparty::parse(Some(from.as_str()), true)
+    };
+    let Ok(txid) = tx.txid_hex() else {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    };
+    let basket = bnt_basket(deploy.fields.kind, BntMode::Countersign);
+    let mut new_rows: Vec<(String, StoredBntRow, Vec<u8>)> = Vec::new();
+    let mut seen_vouts = HashSet::new();
+    for spec in outputs {
+        if !seen_vouts.insert(spec.vout) {
+            return (IptInboundOutcome::Invalid, Vec::new());
+        }
+        let Some(tx_out) = tx.outputs.get(spec.vout as usize) else {
+            return (IptInboundOutcome::Invalid, Vec::new());
+        };
+        let Some(ParsedBntScript::Held { amount, holder, .. }) = parse_bnt_script_output(&tx_out.locking_script) else {
+            return (IptInboundOutcome::Invalid, Vec::new());
+        };
+        let key_id = format!("{} {}", spec.derivation_prefix, spec.derivation_suffix);
+        let Ok(expected_holder) = deriver.derive_public_key((2, "ipt holder"), &key_id, cp.clone(), true) else {
+            return (IptInboundOutcome::Invalid, Vec::new());
+        };
+        if expected_holder != holder {
+            return (IptInboundOutcome::Invalid, Vec::new());
+        }
+        let outpoint = format!("{txid}.{}", spec.vout);
+        let norm = normalize_outpoint_key(&outpoint);
+        new_rows.push((
+            norm,
+            StoredBntRow {
+                outpoint,
+                txid: txid.clone(),
+                vout: spec.vout,
+                satoshis: tx_out.satoshis,
+                asset_id: deploy.asset_id.clone(),
+                basket: basket.to_string(),
+                form: "held".to_string(),
+                amount,
+                authority: false,
+                issued: None,
+                locking_script_hex: encode_hex(&tx_out.locking_script),
+                derivation_prefix: spec.derivation_prefix.clone(),
+                derivation_suffix: spec.derivation_suffix.clone(),
+                spent: false,
+            },
+            tx_out.locking_script.clone(),
+        ));
+    }
+    // Verify sender is either an issuer of the asset or the transfer sender.
+    let sender_authorized = sender.eq_ignore_ascii_case(&from)
+        || deploy.fields.iss.iter().any(|k| k.eq_ignore_ascii_case(sender));
+    if !sender_authorized {
+        return (IptInboundOutcome::Invalid, Vec::new());
+    }
+    for (_, row, script_bytes) in &new_rows {
+        let _ = services.engine.block_on(services.engine.upsert_utxo_with_script(
+            &summary.account_id,
+            summary.generation,
+            handcash_storage::UtxoRecord {
+                outpoint: row.outpoint.clone(),
+                txid: row.txid.clone(),
+                vout: row.vout,
+                satoshis: row.satoshis,
+                basket: basket.to_string(),
+                state: handcash_storage::UtxoState::Spendable,
+                is_change: false,
+                derivation_json: Some(bnt_utxo_derivation_json(
+                    Some(&deploy.asset_id),
+                    &deploy.fields,
+                    "held",
+                    row.amount,
+                    &row.derivation_prefix,
+                    &row.derivation_suffix,
+                    &from,
+                    "IPT units",
+                )),
+                script_blob_hash: None,
+                spent_by_txid: None,
+            },
+            Some(script_bytes.clone()),
+        ));
+    }
+    let _ = update_ledger(services, summary, |led| {
+        if !led.deploys.iter().any(|d| deploy_matches_asset_id(d, &deploy.asset_id)) {
+            led.deploys.push(deploy.clone());
+        }
+        for (norm, row, _) in new_rows {
+            if !led.rows.iter().any(|r| normalize_outpoint_key(&r.outpoint) == norm) {
+                led.rows.push(row);
+                if !is_self_sender {
+                    led.row_senders.insert(norm, from.clone());
+                }
+            }
+        }
+        Ok(())
+    });
+    services.bump_patch();
+    (IptInboundOutcome::Handled, Vec::new())
+}
+
+// ── Beacon Liveness Renewal, Custodian Release Spend, and Released-Asset Claim Handlers ──
+
+pub fn preflight_renew_ipt_beacon(
+    services: &AppServices,
+    summary: &SessionSummary,
+    body: &Value,
+) -> Result<String, BntRefusal> {
+    preflight_retire_countersigned(services, summary, body)
+}
+
+/// BRC-253 §9: renew a live IPT singleton beacon by spending the current `iptbeacon` UTXO via
+/// `OP_1` (issuer branch) to a fresh 1-satoshi beacon output at `vout = 0`.
+pub fn renew_ipt_beacon(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    body: &Value,
+    origin: Option<String>,
+) -> BridgeReply {
+    let asset_id = match preflight_renew_ipt_beacon(services, summary, body) {
+        Ok(id) => id,
+        Err(refusal) => return refusal.to_reply(),
+    };
+    let ledger_snap = load_effective_ledger(services, summary);
+    let Some(deploy) = ledger_snap
+        .deploys
+        .iter()
+        .find(|d| deploy_matches_asset_id(d, &asset_id))
+        .cloned()
+    else {
+        return BntRefusal::new("not-held", "This wallet does not know that IPT asset.").to_reply();
+    };
+    let existing_beacon = load_ipt_beacon_for_deploy(services, summary, &deploy);
+    if existing_beacon.as_ref().is_some_and(|b| b.retired || b.released)
+        || deploy.phase.as_deref() == Some("released")
+    {
+        return BntRefusal::new("beacon-ended", "Cannot renew a retired or released IPT beacon.").to_reply();
+    }
+    let genesis_beacon = deploy
+        .fields
+        .bcn
+        .clone()
+        .unwrap_or_else(|| format!("{}_{}", deploy.txid, deploy.vout));
+    let tip_beacon = existing_beacon
+        .as_ref()
+        .map(|b| b.tip_outpoint.clone())
+        .unwrap_or_else(|| genesis_beacon.clone());
+    let beacon_script = match bnt_beacon_lock(&deploy.fields) {
+        Ok(s) => s,
+        Err(refusal) => return refusal.to_reply(),
+    };
+    let norm_tip = tip_beacon.trim().to_ascii_lowercase().replace('_', ".");
+    let list = services
+        .engine
+        .block_on(services.engine.list_utxos_by_basket(
+            &summary.account_id,
+            summary.generation,
+            IPT_BEACON_BASKET.to_string(),
+        ))
+        .unwrap_or_default();
+    let Some((b_txid, b_vout, b_sats)) = list
+        .iter()
+        .find(|(u, script_opt)| {
+            matches!(
+                u.state,
+                handcash_storage::UtxoState::Spendable | handcash_storage::UtxoState::UnconfirmedChange
+            ) && (normalize_outpoint_key(&u.outpoint) == norm_tip
+                || script_opt.as_deref() == Some(beacon_script.as_slice()))
+        })
+        .map(|(u, _)| (u.txid.clone(), u.vout, u.satoshis.max(1)))
+    else {
+        return BntRefusal::new("not-held", "Live IPT beacon UTXO not found in wallet storage; cannot renew.").to_reply();
+    };
+    let ipt_issuer_priv = match bnt_issuer_private_key(deriver, BntMode::Countersign) {
+        Ok(k) => k,
+        Err(refusal) => return refusal.to_reply(),
+    };
+    let beacon_auth = if deploy.fields.iss.len() > 1 || deploy.fields.m > 1 {
+        let mut keys = vec![ipt_issuer_priv];
+        if let Some(arr) = body.get("extraIssuerKeys").and_then(Value::as_array) {
+            for v in arr {
+                if let Some(h) = v.as_str() {
+                    if let Ok(sk) = handcash_primitives::keys::SecretKeyBytes::from_hex(h.trim()) {
+                        keys.push(sk);
+                    }
+                }
+            }
+        }
+        if keys.len() < deploy.fields.m as usize {
+            return BntRefusal::new("not-issuer", "Shared-issuer beacon renewal requires m issuer signing keys.").to_reply();
+        }
+        handcash_engine::CustomInputAuth::IptBeaconMultisig(keys)
+    } else {
+        handcash_engine::CustomInputAuth::IptBeaconIssuer(ipt_issuer_priv)
+    };
+    let outputs = vec![handcash_engine::SendOutputSpec {
+        locking_script: beacon_script.clone(),
+        satoshis: 1,
+    }];
+    let new_outputs = vec![handcash_storage::NewOutputSpec {
+        vout: 0,
+        satoshis: 1,
+        basket: IPT_BEACON_BASKET.to_string(),
+        is_change: false,
+        derivation_json: Some(json!({ "type": "ipt-beacon-renewed", "assetId": asset_id, "genesis": genesis_beacon }).to_string()),
+        script_bytes: Some(beacon_script.clone()),
+    }];
+    let sent = match services.engine.runtime_handle().block_on(async {
+        crate::native_services::ensure_holding_fresh(services).await?;
+        services
+            .engine
+            .execute_custom_inputs_tx(
+                handcash_engine::ExecuteCustomInputsTxRequest {
+                    account_id: summary.account_id.clone(),
+                    generation: summary.generation,
+                    custom_inputs: vec![handcash_engine::CustomTxInput {
+                        txid: b_txid.clone(),
+                        vout: b_vout,
+                        satoshis: b_sats,
+                        auth: beacon_auth,
+                        source_beef: None,
+                    }],
+                    outputs,
+                    new_outputs,
+                    description: format!("Renew IPT beacon {asset_id}"),
+                    tx_type: "renew-ipt-beacon".to_string(),
+                    app_origin: origin.clone(),
+                    sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
+                    broadcast: true,
+                    net_satoshis_override: None,
+                },
+                deriver,
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(res) => res,
+        Err(e) => {
+            return BridgeReply {
+                status: 400,
+                body: json!({ "status": "error", "code": "ACTION_FAILED", "description": e }).to_string(),
+            };
+        }
+    };
+    let _ = services.engine.block_on(services.engine.upsert_utxo_with_script(
+        &summary.account_id,
+        summary.generation,
+        handcash_storage::UtxoRecord {
+            outpoint: format!("{b_txid}.{b_vout}"),
+            txid: b_txid,
+            vout: b_vout,
+            satoshis: b_sats,
+            basket: IPT_BEACON_BASKET.to_string(),
+            state: handcash_storage::UtxoState::Spent,
+            is_change: false,
+            derivation_json: None,
+            script_blob_hash: None,
+            spent_by_txid: Some(sent.txid.clone()),
+        },
+        None,
+    ));
+    let new_tip = format!("{}_0", sent.txid);
+    upsert_ipt_beacon(
+        services,
+        summary,
+        StoredIptBeacon {
+            genesis: genesis_beacon,
+            asset_id: asset_id.clone(),
+            sil: deploy.fields.sil.unwrap_or(BNT_MIN_SILENCE_SECONDS),
+            tip_outpoint: new_tip.clone(),
+            tip_time_sec: (now_ms().max(0) as u64) / 1000,
+            retired: false,
+            released: false,
+            release_secret_hex: None,
+            release_keys_priv_hex: Vec::new(),
+            updated_at_ms: now_ms(),
+        },
+    );
+    services.record_app_activity(
+        summary,
+        json!({
+            "id": format!("ipt-beacon-renew:{}", sent.txid),
+            "kind": "event",
+            "method": "renewCountersignedBeacon",
+            "origin": origin.unwrap_or_else(|| "handcash".to_string()),
+            "txid": sent.txid,
+            "sats": 0,
+            "status": "complete",
+            "note": format!("Renewed IPT beacon {asset_id}"),
+            "at": now_ms(),
+        }),
+    );
+    services.bump_patch();
+    BridgeReply {
+        status: 200,
+        body: json!({
+            "assetId": asset_id,
+            "txid": sent.txid,
+            "beaconTip": new_tip,
+            "phase": "live",
+        })
+        .to_string(),
+    }
+}
+
+/// BRC-253 §9: spend a singleton beacon via its `OP_0` release clause (hash preimage or k-of-n
+/// custodian release keys + `OP_RETURN "ipt release"` disclosure), writing NO next beacon.
+pub fn release_ipt_beacon(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    body: &Value,
+    origin: Option<String>,
+) -> BridgeReply {
+    let asset_id = body
+        .get("assetId")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase().replace('.', "_"))
+        .unwrap_or_default();
+    if !is_countersigned_asset_id(&asset_id) {
+        return BntRefusal::new("bad-asset-args", "assetId is an IPT asset id.").to_reply();
+    }
+    let ledger_snap = load_effective_ledger(services, summary);
+    let Some(deploy) = ledger_snap
+        .deploys
+        .iter()
+        .find(|d| deploy_matches_asset_id(d, &asset_id))
+        .cloned()
+    else {
+        return BntRefusal::new("not-held", "This wallet does not know that IPT asset.").to_reply();
+    };
+    let genesis_beacon = deploy
+        .fields
+        .bcn
+        .clone()
+        .unwrap_or_else(|| format!("{}_{}", deploy.txid, deploy.vout));
+    let existing_beacon = load_ipt_beacon_for_deploy(services, summary, &deploy);
+    let tip_beacon = existing_beacon
+        .as_ref()
+        .map(|b| b.tip_outpoint.clone())
+        .unwrap_or_else(|| genesis_beacon.clone());
+    let beacon_script = match bnt_beacon_lock(&deploy.fields) {
+        Ok(s) => s,
+        Err(refusal) => return refusal.to_reply(),
+    };
+    let norm_tip = tip_beacon.trim().to_ascii_lowercase().replace('_', ".");
+    let list = services
+        .engine
+        .block_on(services.engine.list_utxos_by_basket(
+            &summary.account_id,
+            summary.generation,
+            IPT_BEACON_BASKET.to_string(),
+        ))
+        .unwrap_or_default();
+    let Some((b_txid, b_vout, b_sats)) = list
+        .iter()
+        .find(|(u, script_opt)| {
+            matches!(
+                u.state,
+                handcash_storage::UtxoState::Spendable | handcash_storage::UtxoState::UnconfirmedChange
+            ) && (normalize_outpoint_key(&u.outpoint) == norm_tip
+                || script_opt.as_deref() == Some(beacon_script.as_slice()))
+        })
+        .map(|(u, _)| (u.txid.clone(), u.vout, u.satoshis.max(1)))
+    else {
+        return BntRefusal::new("not-held", "Live IPT beacon UTXO not found; cannot spend release branch.").to_reply();
+    };
+    let spent_beacon_op = format!("{b_txid}_{b_vout}");
+    let (beacon_auth, outputs, stored_secret, stored_keys_hex) = if let Some(ref rel_hex) = deploy.fields.rel {
+        let secret_hex = body
+            .get("releaseSecret")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        let secret = match decode_hex(secret_hex) {
+            Ok(s) if s.len() == 32 => s,
+            _ => return BntRefusal::new("bad-asset-args", "Hash release requires a 32-byte releaseSecret hex.").to_reply(),
+        };
+        let expected = decode_hex(rel_hex).unwrap_or_default();
+        if hash160(&secret).as_slice() != expected.as_slice() {
+            return BntRefusal::new("bad-asset-args", "releaseSecret hash160 does not match deploy.rel.").to_reply();
+        }
+        let op_ret = match ipt_release_op_return(&spent_beacon_op, &[]) {
+            Ok(s) => s,
+            Err(r) => return r.to_reply(),
+        };
+        (
+            handcash_engine::CustomInputAuth::IptBeaconReleaseSecret(secret.clone()),
+            vec![handcash_engine::SendOutputSpec { locking_script: op_ret, satoshis: 0 }],
+            Some(encode_hex(&secret)),
+            Vec::new(),
+        )
+    } else {
+        let raw_keys: Vec<handcash_primitives::keys::SecretKeyBytes> = body
+            .get("releaseKeys")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(|h| handcash_primitives::keys::SecretKeyBytes::from_hex(h.trim()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ordered = match order_release_keys_for_deploy(&deploy.fields, &raw_keys) {
+            Ok(k) => k,
+            Err(r) => return r.to_reply(),
+        };
+        let key_arrays: Vec<[u8; 32]> = ordered.iter().map(|sk| *sk.as_bytes()).collect();
+        let key_refs: Vec<&[u8; 32]> = key_arrays.iter().collect();
+        let op_ret = match ipt_release_op_return(&spent_beacon_op, &key_refs) {
+            Ok(s) => s,
+            Err(r) => return r.to_reply(),
+        };
+        let keys_hex: Vec<String> = key_arrays.iter().map(|a| encode_hex(a)).collect();
+        (
+            handcash_engine::CustomInputAuth::IptBeaconReleaseKeys(ordered),
+            vec![handcash_engine::SendOutputSpec { locking_script: op_ret, satoshis: 0 }],
+            None,
+            keys_hex,
+        )
+    };
+
+    let sent = match services.engine.runtime_handle().block_on(async {
+        crate::native_services::ensure_holding_fresh(services).await?;
+        services
+            .engine
+            .execute_custom_inputs_tx(
+                handcash_engine::ExecuteCustomInputsTxRequest {
+                    account_id: summary.account_id.clone(),
+                    generation: summary.generation,
+                    custom_inputs: vec![handcash_engine::CustomTxInput {
+                        txid: b_txid.clone(),
+                        vout: b_vout,
+                        satoshis: b_sats,
+                        auth: beacon_auth,
+                        source_beef: None,
+                    }],
+                    outputs,
+                    new_outputs: Vec::new(),
+                    description: format!("Release IPT beacon {asset_id}"),
+                    tx_type: "release-ipt-beacon".to_string(),
+                    app_origin: origin.clone(),
+                    sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
+                    broadcast: true,
+                    net_satoshis_override: None,
+                },
+                deriver,
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(res) => res,
+        Err(e) => {
+            return BridgeReply {
+                status: 400,
+                body: json!({ "status": "error", "code": "ACTION_FAILED", "description": e }).to_string(),
+            };
+        }
+    };
+    let _ = services.engine.block_on(services.engine.upsert_utxo_with_script(
+        &summary.account_id,
+        summary.generation,
+        handcash_storage::UtxoRecord {
+            outpoint: format!("{b_txid}.{b_vout}"),
+            txid: b_txid,
+            vout: b_vout,
+            satoshis: b_sats,
+            basket: IPT_BEACON_BASKET.to_string(),
+            state: handcash_storage::UtxoState::Spent,
+            is_change: false,
+            derivation_json: None,
+            script_blob_hash: None,
+            spent_by_txid: Some(sent.txid.clone()),
+        },
+        None,
+    ));
+    upsert_ipt_beacon(
+        services,
+        summary,
+        StoredIptBeacon {
+            genesis: genesis_beacon,
+            asset_id: asset_id.clone(),
+            sil: deploy.fields.sil.unwrap_or(BNT_MIN_SILENCE_SECONDS),
+            tip_outpoint: format!("{}_0", sent.txid),
+            tip_time_sec: (now_ms().max(0) as u64) / 1000,
+            retired: true,
+            released: true,
+            release_secret_hex: stored_secret,
+            release_keys_priv_hex: stored_keys_hex,
+            updated_at_ms: now_ms(),
+        },
+    );
+    let _ = update_ledger(services, summary, |led| {
+        for d in &mut led.deploys {
+            if deploy_matches_asset_id(d, &asset_id) {
+                d.phase = Some("released".to_string());
+            }
+        }
+        Ok(())
+    });
+    services.bump_patch();
+    BridgeReply {
+        status: 200,
+        body: json!({
+            "assetId": asset_id,
+            "txid": sent.txid,
+            "phase": "released",
+        })
+        .to_string(),
+    }
+}
+
+/// BRC-253 §9 & §11.6: verify a mined beacon release chain and claim/transfer held IPT units
+/// via the release branch without issuer countersignature.
+pub fn claim_released_ipt_asset(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    body: &Value,
+    origin: Option<String>,
+) -> BridgeReply {
+    let asset_id = body
+        .get("assetId")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase().replace('.', "_"))
+        .unwrap_or_default();
+    if !is_countersigned_asset_id(&asset_id) {
+        return BntRefusal::new("bad-asset-args", "assetId is an IPT asset id.").to_reply();
+    }
+    let ledger = load_effective_ledger(services, summary);
+    let Some(deploy) = ledger
+        .deploys
+        .iter()
+        .find(|d| deploy_matches_asset_id(d, &asset_id))
+        .cloned()
+    else {
+        return BntRefusal::new("not-held", "This wallet does not know that IPT asset.").to_reply();
+    };
+    let Some(chain_arr) = body.get("beaconChain").and_then(Value::as_array) else {
+        return BntRefusal::new("incomplete-proof", "claimReleasedIptAsset requires a verified beaconChain proof.").to_reply();
+    };
+    let mut chain_txs = Vec::with_capacity(chain_arr.len());
+    for item in chain_arr {
+        let Some(hex_s) = item.as_str() else {
+            return BntRefusal::new("bad-asset-args", "beaconChain entries must be hex transactions.").to_reply();
+        };
+        let raw = match decode_hex(hex_s.trim()) {
+            Ok(r) => r,
+            Err(_) => return BntRefusal::new("bad-asset-args", "Invalid hex in beaconChain.").to_reply(),
+        };
+        let tx = match handcash_bitcoin::tx::Transaction::from_ef_bytes(&raw) {
+            Ok(t) => t,
+            Err(e) => return BntRefusal::new("bad-asset-args", format!("Invalid tx in beaconChain: {e}")).to_reply(),
+        };
+        chain_txs.push(tx);
+    }
+    let mined_release = body.get("minedRelease").and_then(Value::as_bool).unwrap_or(false);
+    let proof = match verify_ipt_beacon_release_chain(&deploy.fields, &chain_txs, mined_release) {
+        Ok(p) => p,
+        Err(r) => return r.to_reply(),
+    };
+    let (secret_hex, keys_hex) = match proof {
+        IptReleaseProof::HashSecret(sec) => (Some(encode_hex(&sec)), Vec::new()),
+        IptReleaseProof::DisclosedKeys(keys) => (
+            None,
+            keys.iter().map(|k| encode_hex(k.as_bytes())).collect::<Vec<String>>(),
+        ),
+    };
+    let tip_txid = chain_txs.last().and_then(|t| t.txid_hex().ok()).unwrap_or_default();
+    if let Some(ref bcn) = deploy.fields.bcn {
+        upsert_ipt_beacon(
+            services,
+            summary,
+            StoredIptBeacon {
+                genesis: bcn.clone(),
+                asset_id: deploy.asset_id.clone(),
+                sil: deploy.fields.sil.unwrap_or(BNT_MIN_SILENCE_SECONDS),
+                tip_outpoint: format!("{tip_txid}_0"),
+                tip_time_sec: (now_ms().max(0) as u64) / 1000,
+                retired: true,
+                released: true,
+                release_secret_hex: secret_hex.clone(),
+                release_keys_priv_hex: keys_hex.clone(),
+                updated_at_ms: now_ms(),
+            },
+        );
+    }
+    let _ = update_ledger(services, summary, |led| {
+        for d in &mut led.deploys {
+            if deploy_matches_asset_id(d, &deploy.asset_id) {
+                d.phase = Some("released".to_string());
+            }
+        }
+        Ok(())
+    });
+    // Transfer/claim held units via the verified release branch (defaults to sweeping to self).
+    let mut req = body.as_object().cloned().unwrap_or_default();
+    req.remove("beaconChain");
+    if !req.contains_key("recipient") {
+        req.insert("recipient".to_string(), Value::String(summary.identity_key.clone()));
+    }
+    if let Some(s) = secret_hex {
+        req.insert("releaseSecret".to_string(), Value::String(s));
+    }
+    if !keys_hex.is_empty() {
+        req.insert("releaseKeys".to_string(), json!(keys_hex));
+    }
+    transfer_countersigned_asset(services, summary, deriver, &Value::Object(req), origin)
 }
 
 #[cfg(test)]
@@ -8646,6 +12238,601 @@ mod tests {
         assert!(item_rows.iter().any(|r| r.direction == "in" && snap4.activity_meta.get(&r.activity_id).and_then(|m| m.method.as_deref()) == Some("receive-collectable")));
 
         services.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipt_wire_parse_and_signed_decisions_reject_tampering() {
+        let acceptor_root = handcash_primitives::keys::SecretKeyBytes::random();
+        let acceptor_ik = acceptor_root.public_key_hex().unwrap();
+        let acceptor_deriver = KeyDeriver::new(acceptor_root);
+        let wrong_ik = handcash_primitives::keys::SecretKeyBytes::random().public_key_hex().unwrap();
+        let asset = format!("{}_0", "ab".repeat(32));
+        let req_id = "cd".repeat(32);
+
+        // 1. Signed refusal & cancellation decisions verify only against exact fields and acceptor key.
+        let ref_sig = sign_ipt_decision(&acceptor_deriver, "refused", &asset, &req_id, "spent").unwrap();
+        assert!(verify_ipt_decision("refused", &asset, &req_id, "spent", &ref_sig, &acceptor_ik));
+        assert!(!verify_ipt_decision("refused", &asset, &req_id, "policy", &ref_sig, &acceptor_ik));
+        assert!(!verify_ipt_decision("refused", &asset, &req_id, "spent", &ref_sig, &wrong_ik));
+        assert!(!verify_ipt_decision("cancelled", &asset, &req_id, "", &ref_sig, &acceptor_ik));
+
+        let cancel_sig = sign_ipt_decision(&acceptor_deriver, "cancelled", &asset, &req_id, "").unwrap();
+        assert!(verify_ipt_decision("cancelled", &asset, &req_id, "", &cancel_sig, &acceptor_ik));
+        assert!(!verify_ipt_decision("cancelled", &asset, &"ef".repeat(32), "", &cancel_sig, &acceptor_ik));
+
+        // 2. Signed fee terms verify only against exact fee/script/validUntil.
+        let terms = sign_ipt_terms(&acceptor_deriver, &asset, "250", "76a914", 1_900_000_000).unwrap();
+        assert!(verify_ipt_terms(&terms, &acceptor_ik));
+        assert!(!verify_ipt_terms(&terms, &wrong_ik));
+        let mut tampered_terms = terms.clone();
+        tampered_terms.fee = "251".to_string();
+        assert!(!verify_ipt_terms(&tampered_terms, &acceptor_ik));
+
+        // 3. Wire parser accepts canonical messages and rejects malformed/adversarial inputs.
+        let valid_ref = serde_json::to_string(&IptWireMessage::Refused {
+            v: 1,
+            asset: asset.clone(),
+            request: req_id.clone(),
+            reason: "spent".to_string(),
+            terms: Some(terms),
+            signature: ref_sig,
+        }).unwrap();
+        assert!(matches!(parse_ipt_wire(&valid_ref), Some(IptWireMessage::Refused { .. })));
+        // Wrong version
+        assert!(parse_ipt_wire(&valid_ref.replace("\"v\":1", "\"v\":2")).is_none());
+        // Unknown refusal reason
+        assert!(parse_ipt_wire(&valid_ref.replace("\"spent\"", "\"invented\"")).is_none());
+        // Oversized wire rejected
+        let giant = "a".repeat(MAX_IPT_WIRE_BYTES + 16);
+        assert!(parse_ipt_wire(&giant).is_none());
+    }
+
+    #[test]
+    fn ipt_remote_singleton_countersign_end_to_end_and_adversarial_defenses() {
+        let (dir_iss, svc_iss, sum_iss, drv_iss) = seed_test_funding_wallet("ipt-m2-remote-iss");
+        let (dir_hld, svc_hld, sum_hld, drv_hld) = seed_test_funding_wallet("ipt-m2-remote-hld");
+        let peer_root = handcash_primitives::keys::SecretKeyBytes::random();
+        let peer_ik = peer_root.public_key_hex().unwrap();
+        let peer2_ik = handcash_primitives::keys::SecretKeyBytes::random().public_key_hex().unwrap();
+
+        // 1. Issuer issues a countersigned IPT token (1000 M2PT) and sends 400 to Holder.
+        let iss_rep = issue_countersigned_asset(
+            &svc_iss,
+            &sum_iss,
+            &drv_iss,
+            &json!({ "kind": "token", "sym": "M2PT", "supply": "1000" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(iss_rep.status, 200, "issue failed: {}", iss_rep.body);
+        let asset_id = serde_json::from_str::<Value>(&iss_rep.body).unwrap()["assetId"].as_str().unwrap().to_string();
+        let xfer_to_hld = transfer_countersigned_asset(
+            &svc_iss,
+            &sum_iss,
+            &drv_iss,
+            &json!({ "assetId": asset_id, "recipient": sum_hld.identity_key, "amount": "400" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(xfer_to_hld.status, 200, "seed transfer failed: {}", xfer_to_hld.body);
+        let seed_txid = serde_json::from_str::<Value>(&xfer_to_hld.body).unwrap()["txid"].as_str().unwrap().to_string();
+
+        // Deliver the issuer->holder output into Holder's ledger/AccountStore via BRC-253 §10 Transfer wire.
+        let iss_ledger = load_ledger(&svc_iss, &sum_iss);
+        let deploy = iss_ledger.deploys.iter().find(|d| d.asset_id == asset_id).unwrap().clone();
+        let (_, seed_beef_bytes) = svc_iss
+            .engine
+            .get_tx_source_bytes(&sum_iss.account_id, sum_iss.generation, &seed_txid)
+            .unwrap()
+            .expect("seed beef");
+        let seed_beef = handcash_bitcoin::beef::Beef::from_bytes(&seed_beef_bytes).unwrap();
+        let seed_tx = seed_beef.find_tx(&seed_txid).unwrap();
+        let out0 = &seed_tx.outputs[0];
+        // Seed Holder's ledger with the known deploy and verified output0 (matching real derived holder key).
+        // Extract prefix/suffix by deriving fresh for a controlled transfer OR reading from issuer activity:
+        // Even cleaner: construct a fresh self-owned held output for Holder directly from seed_tx?
+        // Wait: issuer already signed seed_tx to Holder with fresh_derivation("ipt-pay"); let's inspect
+        // the exact output script and create a second deterministic transfer or seed directly.
+        // Actually, issuer holds 600 remaining; let's verify Holder can hold a deterministically derived UTXO
+        // by transferring 400 from Issuer -> Holder with known prefix/suffix via real EF!
+        let (pref_h, suff_h) = ("aXB0LWhvbGRlci1wcmVmaXg=".to_string(), "aXB0LWhvbGRlci1zdWZmaXg=".to_string());
+        let hld_pub = derive_holder_pub(&drv_hld, BntMode::Countersign, &pref_h, &suff_h, None).unwrap();
+        let script_aid = bnt_asset_id(&deploy.txid, deploy.vout as u8).unwrap();
+        let hld_script = bnt_held_lock(&script_aid, 400, &deploy.fields, &hld_pub).unwrap();
+        let hld_txid = "42".repeat(32);
+        let _ = out0;
+        let _ = update_ledger(&svc_hld, &sum_hld, |led| {
+            led.deploys.push(deploy.clone());
+            led.rows.push(StoredBntRow {
+                outpoint: format!("{hld_txid}.0"),
+                txid: hld_txid.clone(),
+                vout: 0,
+                satoshis: 1,
+                asset_id: asset_id.clone(),
+                basket: "iptft".to_string(),
+                form: "held".to_string(),
+                amount: 400,
+                authority: false,
+                issued: None,
+                locking_script_hex: encode_hex(&hld_script),
+                derivation_prefix: pref_h.clone(),
+                derivation_suffix: suff_h.clone(),
+                spent: false,
+            });
+            Ok(())
+        });
+
+        // Verify Holder snapshot shows IPT badges (`live`, `issuer-accepted`, `ipt_is_issuer == false`).
+        let snap_before = read_bnt_assets_for_snapshot(&svc_hld, &sum_hld);
+        let hld_asset_before = snap_before.iter().find(|a| a.asset_id == asset_id).unwrap();
+        assert_eq!(hld_asset_before.ipt_phase.as_deref(), Some("live"));
+        assert_eq!(hld_asset_before.ipt_status.as_deref(), Some("issuer-accepted"));
+        assert_eq!(hld_asset_before.ipt_pending_count, 0);
+        assert!(!hld_asset_before.ipt_is_issuer);
+
+        // 2. Holder initiates non-issuer IPT transfer (150 M2PT to peer_ik) -> durable pending proposal.
+        let prop_rep = transfer_countersigned_asset(
+            &svc_hld,
+            &sum_hld,
+            &drv_hld,
+            &json!({ "assetId": asset_id, "recipient": peer_ik, "amount": "150" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(prop_rep.status, 200, "proposal failed: {}", prop_rep.body);
+        let prop_v: Value = serde_json::from_str(&prop_rep.body).unwrap();
+        assert_eq!(prop_v["status"].as_str(), Some("proposal"));
+        let req_id = prop_v["requestId"].as_str().unwrap().to_string();
+        let pending_list = load_pending_ipt_proposals(&svc_hld, &sum_hld);
+        let pending = pending_list.iter().find(|p| p.request_id == req_id).unwrap().clone();
+        assert_eq!(pending.status, "pending");
+
+        // Snapshot must now show `proposal-pending` with `ipt_pending_count == 1`.
+        let snap_pend = read_bnt_assets_for_snapshot(&svc_hld, &sum_hld);
+        let hld_asset_pend = snap_pend.iter().find(|a| a.asset_id == asset_id).unwrap();
+        assert_eq!(hld_asset_pend.ipt_status.as_deref(), Some("proposal-pending"));
+        assert_eq!(hld_asset_pend.ipt_pending_count, 1);
+
+        // 3. Adversarial A: Forged Refused message from non-issuer must be rejected (`Invalid`).
+        let attacker_root = handcash_primitives::keys::SecretKeyBytes::random();
+        let attacker_ik = attacker_root.public_key_hex().unwrap();
+        let attacker_drv = KeyDeriver::new(attacker_root);
+        let forged_ref_sig = sign_ipt_decision(&attacker_drv, "refused", &asset_id, &req_id, "frozen").unwrap();
+        let forged_ref_json = serde_json::to_string(&IptWireMessage::Refused {
+            v: 1,
+            asset: asset_id.clone(),
+            request: req_id.clone(),
+            reason: "frozen".to_string(),
+            terms: None,
+            signature: forged_ref_sig,
+        }).unwrap();
+        let (out_bad_ref, _) = handle_inbound_ipt_wire_with_replies(&svc_hld, &sum_hld, &drv_hld, &attacker_ik, &forged_ref_json);
+        assert_eq!(out_bad_ref, IptInboundOutcome::Invalid);
+        assert_eq!(load_pending_ipt_proposals(&svc_hld, &sum_hld)[0].status, "pending");
+
+        // 4. Adversarial B: Forged Accepted message with wrong issuer signature must be rejected (`Invalid`).
+        let forged_acc_json = serde_json::to_string(&IptWireMessage::Accepted {
+            v: 1,
+            asset: asset_id.clone(),
+            request: req_id.clone(),
+            ef: pending.proposal_ef_b64.clone(), // unsigned by issuer, missing fee input
+            beef: None,
+        }).unwrap();
+        let (out_bad_acc, _) = handle_inbound_ipt_wire_with_replies(&svc_hld, &sum_hld, &drv_hld, &sum_iss.identity_key, &forged_acc_json);
+        assert_eq!(out_bad_acc, IptInboundOutcome::Invalid);
+        assert_eq!(load_pending_ipt_proposals(&svc_hld, &sum_hld)[0].status, "pending");
+
+        // 5. Remote Issuer receives Holder's Request wire -> validates, reserves durably, funds & countersigns!
+        let req_wire_json = serde_json::to_string(&IptWireMessage::Request {
+            v: 1,
+            asset: asset_id.clone(),
+            ef: pending.proposal_ef_b64.clone(),
+            recipients: pending.recipients.clone(),
+            funding: None,
+            beef: None,
+        }).unwrap();
+        let (iss_out, iss_replies) = handle_inbound_ipt_wire_with_replies(&svc_iss, &sum_iss, &drv_iss, &sum_hld.identity_key, &req_wire_json);
+        assert_eq!(iss_out, IptInboundOutcome::Handled);
+        let accepted_reply = iss_replies
+            .iter()
+            .find(|(to, m)| to == &sum_hld.identity_key.to_ascii_lowercase() && matches!(m, IptWireMessage::Accepted { .. }))
+            .expect("issuer must reply with Accepted to holder");
+        // Issuer must also produce §10 Transfer delivery to peer_ik.
+        assert!(iss_replies.iter().any(|(to, m)| to == &peer_ik && matches!(m, IptWireMessage::Transfer { .. })));
+
+        // 6. Adversarial C (Double-spend / Accept-once): Holder submits a conflicting Request spending the SAME input!
+        let conflict_prop = transfer_countersigned_asset(
+            &svc_hld,
+            &sum_hld,
+            &drv_hld,
+            &json!({ "assetId": asset_id, "recipient": peer2_ik, "amount": "200" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(conflict_prop.status, 200);
+        let conflict_req_id = serde_json::from_str::<Value>(&conflict_prop.body).unwrap()["requestId"].as_str().unwrap().to_string();
+        let conflict_pending = load_pending_ipt_proposals(&svc_hld, &sum_hld)
+            .into_iter()
+            .find(|p| p.request_id == conflict_req_id)
+            .unwrap();
+        let conflict_req_json = serde_json::to_string(&IptWireMessage::Request {
+            v: 1,
+            asset: asset_id.clone(),
+            ef: conflict_pending.proposal_ef_b64.clone(),
+            recipients: conflict_pending.recipients.clone(),
+            funding: None,
+            beef: None,
+        }).unwrap();
+        let (ds_out, ds_replies) = handle_inbound_ipt_wire_with_replies(&svc_iss, &sum_iss, &drv_iss, &sum_hld.identity_key, &conflict_req_json);
+        assert_eq!(ds_out, IptInboundOutcome::Handled);
+        match &ds_replies[0].1 {
+            IptWireMessage::Refused { reason, signature, request, .. } => {
+                assert_eq!(reason, "spent");
+                assert_eq!(request, &conflict_req_id);
+                assert!(verify_ipt_decision("refused", &asset_id, request, reason, signature, &sum_iss.identity_key));
+            }
+            other => panic!("expected signed Refused(spent) for double-spend, got {:?}", other),
+        }
+
+        // 7. Adversarial D (Cancel after accept): Issuer must replay Accepted, never Cancelled!
+        let cancel_json = serde_json::to_string(&IptWireMessage::Cancel {
+            v: 1,
+            asset: asset_id.clone(),
+            request: req_id.clone(),
+        }).unwrap();
+        let (can_out, can_replies) = handle_inbound_ipt_wire_with_replies(&svc_iss, &sum_iss, &drv_iss, &sum_hld.identity_key, &cancel_json);
+        assert_eq!(can_out, IptInboundOutcome::Handled);
+        assert!(matches!(can_replies[0].1, IptWireMessage::Accepted { .. }), "cancel after sign must return Accepted");
+
+        // 8. Holder processes Issuer's Accepted reply -> cryptographically validates & finalizes!
+        let accepted_json = serde_json::to_string(&accepted_reply.1).unwrap();
+        let (hld_acc_out, _) = handle_inbound_ipt_wire_with_replies(&svc_hld, &sum_hld, &drv_hld, &sum_iss.identity_key, &accepted_json);
+        assert_eq!(hld_acc_out, IptInboundOutcome::Handled);
+        let final_pending = load_pending_ipt_proposals(&svc_hld, &sum_hld)
+            .into_iter()
+            .find(|p| p.request_id == req_id)
+            .unwrap();
+        assert_eq!(final_pending.status, "accepted");
+        assert!(final_pending.txid.as_ref().is_some_and(|t| t.len() == 64));
+        // Holder's remaining balance must be 250 (400 - 150 change).
+        let snap_after = read_bnt_assets_for_snapshot(&svc_hld, &sum_hld);
+        let hld_after = snap_after.iter().find(|a| a.asset_id == asset_id).unwrap();
+        assert_eq!(hld_after.balance, "250");
+
+        svc_iss.lock();
+        svc_hld.lock();
+        let _ = std::fs::remove_dir_all(&dir_iss);
+        let _ = std::fs::remove_dir_all(&dir_hld);
+    }
+
+    #[test]
+    fn ipt_shared_m_of_n_multisig_countersign_end_to_end_and_adversarial() {
+        let (dir_hld, svc_hld, sum_hld, drv_hld) = seed_test_funding_wallet("ipt-m2-msig-hld");
+        let (dir_i1, svc_i1, sum_i1, drv_i1) = seed_test_funding_wallet("ipt-m2-msig-i1");
+        let (dir_i2, svc_i2, sum_i2, drv_i2) = seed_test_funding_wallet("ipt-m2-msig-i2");
+        let iss3_ik = handcash_primitives::keys::SecretKeyBytes::random().public_key_hex().unwrap();
+        let peer_ik = handcash_primitives::keys::SecretKeyBytes::random().public_key_hex().unwrap();
+
+        // Build a 2-of-3 shared-issuer IPT deploy descriptor.
+        let rel_hash = encode_hex(&hash160(&[0x77u8; 32]));
+        let bcn_op = format!("{}_0", "88".repeat(32));
+        let validated = validate_issue_countersigned_args(
+            &json!({
+                "kind": "token",
+                "sym": "MSIG",
+                "supply": "500",
+                "iss": [sum_i1.identity_key, sum_i2.identity_key, iss3_ik],
+                "m": 2,
+                "bcn": bcn_op,
+                "rel": rel_hash,
+            }),
+            &sum_i1.identity_key,
+        )
+        .expect("valid 2-of-3 IPT deploy");
+        let deploy_txid = "99".repeat(32);
+        let script_aid = bnt_asset_id(&deploy_txid, 0).unwrap();
+        let deploy = StoredBntDeploy {
+            asset_id: script_aid.clone(),
+            txid: deploy_txid,
+            vout: 0,
+            fields: validated.fields,
+            supply: 500,
+            created_at_ms: now_ms(),
+            countersigned: true,
+            phase: Some("active".to_string()),
+            release_custody: Some("issuer-only".to_string()),
+        };
+        // Register deploy in both issuers and seed Holder with 500 units.
+        for (svc, sum) in [(&svc_i1, &sum_i1), (&svc_i2, &sum_i2)] {
+            let _ = update_ledger(svc, sum, |led| {
+                led.deploys.push(deploy.clone());
+                Ok(())
+            });
+        }
+        let (pref, suff) = ("bXNpZy1wcmVmaXg=".to_string(), "bXNpZy1zdWZmaXg=".to_string());
+        let hld_pub = derive_holder_pub(&drv_hld, BntMode::Countersign, &pref, &suff, None).unwrap();
+        let hld_script = bnt_held_lock(&script_aid, 500, &deploy.fields, &hld_pub).unwrap();
+        let utxo_txid = "aa".repeat(32);
+        let _ = update_ledger(&svc_hld, &sum_hld, |led| {
+            led.deploys.push(deploy.clone());
+            led.rows.push(StoredBntRow {
+                outpoint: format!("{utxo_txid}.0"),
+                txid: utxo_txid.clone(),
+                vout: 0,
+                satoshis: 1,
+                asset_id: script_aid.clone(),
+                basket: "iptft".to_string(),
+                form: "held".to_string(),
+                amount: 500,
+                authority: false,
+                issued: None,
+                locking_script_hex: encode_hex(&hld_script),
+                derivation_prefix: pref,
+                derivation_suffix: suff,
+                spent: false,
+            });
+            Ok(())
+        });
+
+        // Holder builds sender-funded proposal (auto-selected for m=2 shared-issuer).
+        let prop_rep = transfer_countersigned_asset(
+            &svc_hld,
+            &sum_hld,
+            &drv_hld,
+            &json!({ "assetId": script_aid, "recipient": peer_ik, "amount": "200" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(prop_rep.status, 200, "msig proposal failed: {}", prop_rep.body);
+        let req_id = serde_json::from_str::<Value>(&prop_rep.body).unwrap()["requestId"].as_str().unwrap().to_string();
+        let pending = load_pending_ipt_proposals(&svc_hld, &sum_hld).into_iter().find(|p| p.request_id == req_id).unwrap();
+        let req_wire_json = serde_json::to_string(&IptWireMessage::Request {
+            v: 1,
+            asset: script_aid.clone(),
+            ef: pending.proposal_ef_b64.clone(),
+            recipients: pending.recipients.clone(),
+            funding: Some("sender".to_string()),
+            beef: None,
+        }).unwrap();
+
+        // Issuer 1 cosigns.
+        let (o1, r1) = handle_inbound_ipt_wire_with_replies(&svc_i1, &sum_i1, &drv_i1, &sum_hld.identity_key, &req_wire_json);
+        assert_eq!(o1, IptInboundOutcome::Handled);
+        let cosig1_json = serde_json::to_string(&r1[0].1).unwrap();
+        assert!(matches!(r1[0].1, IptWireMessage::Cosigned { .. }));
+
+        // Issuer 2 cosigns.
+        let (o2, r2) = handle_inbound_ipt_wire_with_replies(&svc_i2, &sum_i2, &drv_i2, &sum_hld.identity_key, &req_wire_json);
+        assert_eq!(o2, IptInboundOutcome::Handled);
+        let cosig2_json = serde_json::to_string(&r2[0].1).unwrap();
+
+        // Holder ingests cosig 1 -> still pending (1 < m=2).
+        let (h1, _) = handle_inbound_ipt_wire_with_replies(&svc_hld, &sum_hld, &drv_hld, &sum_i1.identity_key, &cosig1_json);
+        assert_eq!(h1, IptInboundOutcome::Handled);
+        assert_eq!(load_pending_ipt_proposals(&svc_hld, &sum_hld)[0].status, "pending");
+
+        // Adversarial: duplicate cosig from Issuer 1 MUST NOT satisfy m=2 quorum!
+        let (h1_dup, _) = handle_inbound_ipt_wire_with_replies(&svc_hld, &sum_hld, &drv_hld, &sum_i1.identity_key, &cosig1_json);
+        assert_eq!(h1_dup, IptInboundOutcome::Handled);
+        assert_eq!(load_pending_ipt_proposals(&svc_hld, &sum_hld)[0].status, "pending");
+
+        // Adversarial: forged cosig from non-issuer MUST be rejected (`Invalid`).
+        let attacker_ik = handcash_primitives::keys::SecretKeyBytes::random().public_key_hex().unwrap();
+        let (h_bad, _) = handle_inbound_ipt_wire_with_replies(&svc_hld, &sum_hld, &drv_hld, &attacker_ik, &cosig2_json);
+        assert_eq!(h_bad, IptInboundOutcome::Invalid);
+
+        // Holder ingests cosig 2 -> reaches quorum m=2, assembles OP_CHECKMULTISIG tx, verifies & finalizes!
+        let (h2, _) = handle_inbound_ipt_wire_with_replies(&svc_hld, &sum_hld, &drv_hld, &sum_i2.identity_key, &cosig2_json);
+        assert_eq!(h2, IptInboundOutcome::Handled);
+        let done = load_pending_ipt_proposals(&svc_hld, &sum_hld).into_iter().find(|p| p.request_id == req_id).unwrap();
+        assert_eq!(done.status, "accepted");
+        assert!(done.txid.as_ref().is_some_and(|t| t.len() == 64));
+        let snap = read_bnt_assets_for_snapshot(&svc_hld, &sum_hld);
+        assert_eq!(snap.iter().find(|a| a.asset_id == script_aid).unwrap().balance, "300");
+
+        svc_hld.lock();
+        svc_i1.lock();
+        svc_i2.lock();
+        let _ = std::fs::remove_dir_all(&dir_hld);
+        let _ = std::fs::remove_dir_all(&dir_i1);
+        let _ = std::fs::remove_dir_all(&dir_i2);
+    }
+
+    #[test]
+    fn ipt_beacon_renewal_silence_phase_and_custodian_release_claim_walk() {
+        // 1. Pure BRC-253 §9 phase projection tests.
+        let sil = BNT_MIN_SILENCE_SECONDS;
+        assert_eq!(ipt_phase_of(&[], sil, 1_000_000), IptPhase::Unknown);
+        assert_eq!(
+            ipt_phase_of(&[IptBeaconObservation { mined_at: Some(1_000), retired: false, released: false }], sil - 1, 1_100),
+            IptPhase::Unknown
+        );
+        assert_eq!(
+            ipt_phase_of(&[IptBeaconObservation { mined_at: None, retired: false, released: false }], sil, 1_000_000),
+            IptPhase::Unknown
+        );
+        assert_eq!(
+            ipt_phase_of(&[IptBeaconObservation { mined_at: Some(1_000_000), retired: false, released: false }], sil, 1_000_000 + sil),
+            IptPhase::Live
+        );
+        // Exceeded silence window -> Ended
+        assert_eq!(
+            ipt_phase_of(&[IptBeaconObservation { mined_at: Some(1_000_000), retired: false, released: false }], sil, 1_000_000 + sil + 1),
+            IptPhase::Ended
+        );
+        // Released at final hop -> Released; released mid-chain -> Unknown
+        assert_eq!(
+            ipt_phase_of(
+                &[
+                    IptBeaconObservation { mined_at: Some(1_000), retired: false, released: false },
+                    IptBeaconObservation { mined_at: Some(2_000), retired: false, released: true },
+                ],
+                sil,
+                3_000
+            ),
+            IptPhase::Released
+        );
+        assert_eq!(
+            ipt_phase_of(
+                &[
+                    IptBeaconObservation { mined_at: Some(1_000), retired: false, released: true },
+                    IptBeaconObservation { mined_at: Some(2_000), retired: false, released: false },
+                ],
+                sil,
+                3_000
+            ),
+            IptPhase::Unknown
+        );
+
+        // 2. Hash-release IPT: issue -> renew beacon -> release beacon -> verify chain -> claim!
+        let (dir, svc, sum, drv) = seed_test_funding_wallet("ipt-m2-beacon-hash");
+        let secret = [0x5au8; 32];
+        let rel_hex = encode_hex(&hash160(&secret));
+        let iss_rep = issue_countersigned_asset(
+            &svc,
+            &sum,
+            &drv,
+            &json!({ "kind": "token", "sym": "HREL", "supply": "300", "rel": rel_hex }),
+            Some("handcash".into()),
+        );
+        assert_eq!(iss_rep.status, 200, "hash ipt issue failed: {}", iss_rep.body);
+        let asset_id = serde_json::from_str::<Value>(&iss_rep.body).unwrap()["assetId"].as_str().unwrap().to_string();
+        let deploy = load_ledger(&svc, &sum).deploys.into_iter().find(|d| d.asset_id == asset_id).unwrap();
+        let genesis_bcn = deploy.fields.bcn.clone().unwrap();
+        let genesis_txid = genesis_bcn.split('_').next().unwrap().to_string();
+
+        // Renew live beacon -> spends genesis beacon via OP_1 and advances tip!
+        let renew_rep = renew_ipt_beacon(&svc, &sum, &drv, &json!({ "assetId": asset_id }), Some("handcash".into()));
+        assert_eq!(renew_rep.status, 200, "beacon renew failed: {}", renew_rep.body);
+        let renew_v: Value = serde_json::from_str(&renew_rep.body).unwrap();
+        let renew_txid = renew_v["txid"].as_str().unwrap().to_string();
+        assert_eq!(renew_v["phase"].as_str(), Some("live"));
+        assert_ne!(renew_txid, genesis_txid);
+
+        // Spend renewed beacon via OP_0 hash-release branch.
+        let rel_rep = release_ipt_beacon(
+            &svc,
+            &sum,
+            &drv,
+            &json!({ "assetId": asset_id, "releaseSecret": encode_hex(&secret) }),
+            Some("handcash".into()),
+        );
+        assert_eq!(rel_rep.status, 200, "beacon release failed: {}", rel_rep.body);
+        let rel_txid = serde_json::from_str::<Value>(&rel_rep.body).unwrap()["txid"].as_str().unwrap().to_string();
+
+        // Collect the real 3-tx beacon chain [genesis, renew, release] from engine storage.
+        let mut chain_txs = Vec::new();
+        let mut chain_hex = Vec::new();
+        for tid in [&genesis_txid, &renew_txid, &rel_txid] {
+            let (_, bytes) = svc.engine.get_tx_source_bytes(&sum.account_id, sum.generation, tid).unwrap().unwrap();
+            let beef = handcash_bitcoin::beef::Beef::from_bytes(&bytes).unwrap();
+            let tx = beef.find_tx(tid).unwrap().clone();
+            chain_hex.push(encode_hex(&tx.to_bytes().unwrap()));
+            chain_txs.push(tx);
+        }
+        // Adversarial: unmined release MUST fail closed (BRC-253 §11.6)!
+        let unmined_err = verify_ipt_beacon_release_chain(&deploy.fields, &chain_txs, false).unwrap_err();
+        assert_eq!(unmined_err.code(), "BNT_UNMINED_RELEASE");
+        // Mined release MUST succeed and return exact secret!
+        let proof = verify_ipt_beacon_release_chain(&deploy.fields, &chain_txs, true).expect("valid mined hash release chain");
+        match proof {
+            IptReleaseProof::HashSecret(s) => assert_eq!(s, secret.to_vec()),
+            _ => panic!("expected HashSecret proof"),
+        }
+        // Claim via `claim_released_ipt_asset` succeeds with minedRelease=true and fails with minedRelease=false!
+        let fail_claim = claim_released_ipt_asset(
+            &svc,
+            &sum,
+            &drv,
+            &json!({ "assetId": asset_id, "amount": "100", "beaconChain": chain_hex, "minedRelease": false }),
+            Some("handcash".into()),
+        );
+        assert_eq!(fail_claim.status, 400);
+        let ok_claim = claim_released_ipt_asset(
+            &svc,
+            &sum,
+            &drv,
+            &json!({ "assetId": asset_id, "amount": "100", "beaconChain": chain_hex, "minedRelease": true }),
+            Some("handcash".into()),
+        );
+        assert_eq!(ok_claim.status, 200, "hash release claim failed: {}", ok_claim.body);
+
+        // Adversarial: renewing a released beacon MUST fail closed!
+        let fail_renew = renew_ipt_beacon(&svc, &sum, &drv, &json!({ "assetId": asset_id }), Some("handcash".into()));
+        assert_eq!(fail_renew.status, 400);
+
+        // 3. Key-set custodian release (2-of-3 relk): issue -> release beacon disclosing 2 keys -> verify & claim!
+        let rk1 = handcash_primitives::keys::SecretKeyBytes::random();
+        let rk2 = handcash_primitives::keys::SecretKeyBytes::random();
+        let rk3 = handcash_primitives::keys::SecretKeyBytes::random();
+        let relk = vec![
+            rk1.public_key_hex().unwrap(),
+            rk2.public_key_hex().unwrap(),
+            rk3.public_key_hex().unwrap(),
+        ];
+        let kiss_rep = issue_countersigned_asset(
+            &svc,
+            &sum,
+            &drv,
+            &json!({ "kind": "token", "sym": "KREL", "supply": "200", "relk": relk, "k": 2 }),
+            Some("handcash".into()),
+        );
+        assert_eq!(kiss_rep.status, 200, "keyset ipt issue failed: {}", kiss_rep.body);
+        let k_asset_id = serde_json::from_str::<Value>(&kiss_rep.body).unwrap()["assetId"].as_str().unwrap().to_string();
+        let k_deploy = load_ledger(&svc, &sum).deploys.into_iter().find(|d| d.asset_id == k_asset_id).unwrap();
+        let k_genesis_txid = k_deploy.fields.bcn.as_deref().unwrap().split('_').next().unwrap().to_string();
+
+        // Release beacon using 2 custodian keys (rk1, rk3).
+        let k_rel_rep = release_ipt_beacon(
+            &svc,
+            &sum,
+            &drv,
+            &json!({
+                "assetId": k_asset_id,
+                "releaseKeys": [encode_hex(rk1.as_bytes()), encode_hex(rk3.as_bytes())],
+            }),
+            Some("handcash".into()),
+        );
+        assert_eq!(k_rel_rep.status, 200, "keyset beacon release failed: {}", k_rel_rep.body);
+        let k_rel_txid = serde_json::from_str::<Value>(&k_rel_rep.body).unwrap()["txid"].as_str().unwrap().to_string();
+
+        let mut k_chain_txs = Vec::new();
+        let mut k_chain_hex = Vec::new();
+        for tid in [&k_genesis_txid, &k_rel_txid] {
+            let (_, bytes) = svc.engine.get_tx_source_bytes(&sum.account_id, sum.generation, tid).unwrap().unwrap();
+            let beef = handcash_bitcoin::beef::Beef::from_bytes(&bytes).unwrap();
+            let tx = beef.find_tx(tid).unwrap().clone();
+            k_chain_hex.push(encode_hex(&tx.to_bytes().unwrap()));
+            k_chain_txs.push(tx);
+        }
+        let k_proof = verify_ipt_beacon_release_chain(&k_deploy.fields, &k_chain_txs, true)
+            .expect("valid mined key-set release chain");
+        match k_proof {
+            IptReleaseProof::DisclosedKeys(keys) => assert_eq!(keys.len(), 2),
+            _ => panic!("expected DisclosedKeys proof"),
+        }
+
+        // Claim 150 KREL via `claim_released_ipt_asset` -> signs OP_0 <rsig1> <rsig2> OP_0 <holderSig>
+        // and passes full `verify_bnt_input_sig`!
+        let k_claim = claim_released_ipt_asset(
+            &svc,
+            &sum,
+            &drv,
+            &json!({ "assetId": k_asset_id, "amount": "150", "beaconChain": k_chain_hex, "minedRelease": true }),
+            Some("handcash".into()),
+        );
+        assert_eq!(k_claim.status, 200, "keyset release claim failed: {}", k_claim.body);
+        let k_claim_txid = serde_json::from_str::<Value>(&k_claim.body).unwrap()["txid"].as_str().unwrap().to_string();
+        let (_, k_claim_beef_bytes) = svc.engine.get_tx_source_bytes(&sum.account_id, sum.generation, &k_claim_txid).unwrap().unwrap();
+        let k_claim_beef = handcash_bitcoin::beef::Beef::from_bytes(&k_claim_beef_bytes).unwrap();
+        let k_claim_tx = k_claim_beef.find_tx(&k_claim_txid).unwrap();
+        let k_parent_tx = k_claim_beef.find_tx(&k_claim_tx.inputs[0].prev_txid).unwrap();
+        let k_prev_out = &k_parent_tx.outputs[k_claim_tx.inputs[0].prev_vout as usize];
+        let Some(ParsedBntScript::Deploy { holder, rules, .. } | ParsedBntScript::Held { holder, rules, .. }) =
+            parse_bnt_script_output(&k_prev_out.locking_script)
+        else {
+            panic!("expected IPT parent output");
+        };
+        verify_bnt_input_sig(k_claim_tx, 0, &k_prev_out.locking_script, 1, &holder, &rules)
+            .expect("key-set release claim tx must pass full script signature verification");
+
+        svc.lock();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

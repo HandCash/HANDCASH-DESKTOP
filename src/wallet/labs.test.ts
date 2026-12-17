@@ -17,7 +17,17 @@ afterEach(() => {
 })
 
 describe('labs', () => {
-  it('starts with every feature off', () => {
+  it('starts with every feature off including M3 cut-list labs', () => {
+    const ids = LAB_FEATURES.map((f) => f.id)
+    expect(ids).toEqual([
+      'localHandCashHosts',
+      'arcUsdc',
+      'solana',
+      'p2pChatCalls',
+      'inAppBrowser',
+      'p2pAtomicSwaps',
+      'developerTools',
+    ])
     for (const { id } of LAB_FEATURES) expect(isLabEnabled(id)).toBe(false)
   })
 

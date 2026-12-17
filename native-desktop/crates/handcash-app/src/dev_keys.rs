@@ -42,7 +42,6 @@ pub const LEGACY_RUST_DEV_KEYS_KEY: &str = "handcash.devKeys.v1";
 pub const DEV_SERVER_NULL_OUTPOINT: &str =
     "0000000000000000000000000000000000000000000000000000000000000000.0";
 
-const FEE_SAT_PER_KB: u64 = 100;
 const PAGE_SIZE: u64 = 1000;
 const ITEM_STORAGE_BASKET: &str = "1sat";
 const TOKEN_BASKET: &str = "bntft";
@@ -1061,7 +1060,7 @@ pub fn recover_fee(money_outputs: usize) -> u64 {
     let bytes = 10u64
         .saturating_add(148u64.saturating_mul(money_outputs as u64))
         .saturating_add(34u64 * 2);
-    bytes.saturating_mul(FEE_SAT_PER_KB).div_ceil(1000)
+    bytes.saturating_mul(DEFAULT_SAT_PER_KB).div_ceil(1000)
 }
 
 pub fn plan_dev_wallet_recover(

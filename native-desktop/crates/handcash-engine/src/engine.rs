@@ -413,6 +413,7 @@ impl WalletEngine {
     }
 
     /// Record incoming funding to a `pubKeyHash` in `spending_keys` (BRC-264 §1 & §4.3).
+    #[allow(clippy::too_many_arguments)]
     pub fn record_incoming_key_funding(
         &self,
         account_id: &str,
@@ -1905,6 +1906,36 @@ impl WalletEngine {
             })
             .await
             .map_err(EngineError::InvalidParam)
+    }
+
+    /// Ingest one discovered BSV funding output (`satoshis > 1`) from an already-fetched BEEF or
+    /// raw transaction for `address` (legacy root or rotating BSV receive address).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ingest_tx_address_output_with_derivation(
+        &self,
+        account_id: &str,
+        generation: u64,
+        address: &str,
+        txid: &str,
+        vout: u32,
+        expected_satoshis: u64,
+        source_kind: handcash_net::TxSourceKind,
+        source_bytes: &[u8],
+        derivation_json: Option<String>,
+    ) -> Result<bool, EngineError> {
+        let ctx = self.fenced_context(account_id, generation)?;
+        crate::background::ingest_single_tx_address_output_with_context(
+            &ctx,
+            address,
+            txid,
+            vout,
+            expected_satoshis,
+            source_kind,
+            source_bytes,
+            derivation_json,
+        )
+        .await
+        .map_err(EngineError::InvalidParam)
     }
 
     /// Phase 2: Run one Lane 3 idle BRC-150 pass on demand.

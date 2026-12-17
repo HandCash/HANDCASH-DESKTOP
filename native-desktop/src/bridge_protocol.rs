@@ -535,7 +535,6 @@ pub fn manifest_json() -> String {
                 "name": "HandCash",
                 "note": "Official HandCash Desktop — keys stay on your machine",
                 "icon": "https://localhost:2121/favicon.ico",
-                "publicKey": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
             },
             "oneSat": one_sat_app_capabilities(),
         }
@@ -553,24 +552,34 @@ pub fn health_json() -> String {
     .to_string()
 }
 
-const WALLET_ORIGINS: &[&str] = &[
-    "http://localhost:5173",
+const WALLET_ORIGINS_PROD: &[&str] = &[
     "https://localhost",
     "capacitor://localhost",
 ];
 
-pub fn device_peer_origin_allowed(origin: Option<&str>) -> bool {
+const WALLET_ORIGINS_DEV: &[&str] = &["http://localhost:5173"];
+
+const ALLOW_DEV_ORIGINS: bool = cfg!(any(debug_assertions, feature = "dev-origins"));
+
+pub fn device_peer_origin_allowed_with_dev(origin: Option<&str>, allow_dev: bool) -> bool {
     match origin {
         None => true,
-        Some(o) => WALLET_ORIGINS.contains(&o),
+        Some(o) => {
+            WALLET_ORIGINS_PROD.contains(&o)
+                || (allow_dev && WALLET_ORIGINS_DEV.contains(&o))
+        }
     }
+}
+
+pub fn device_peer_origin_allowed(origin: Option<&str>) -> bool {
+    device_peer_origin_allowed_with_dev(origin, ALLOW_DEV_ORIGINS)
 }
 
 pub fn device_peer_cors_headers(origin: Option<&str>) -> Vec<(&'static str, String)> {
     let Some(o) = origin else {
         return vec![];
     };
-    if !WALLET_ORIGINS.contains(&o) {
+    if !device_peer_origin_allowed(Some(o)) {
         return vec![];
     }
     vec![
@@ -659,14 +668,23 @@ mod tests {
     #[test]
     fn enforces_device_peer_origin_allowlist() {
         assert!(device_peer_origin_allowed(None));
-        assert!(device_peer_origin_allowed(Some("http://localhost:5173")));
         assert!(device_peer_origin_allowed(Some("https://localhost")));
         assert!(device_peer_origin_allowed(Some("capacitor://localhost")));
         assert!(!device_peer_origin_allowed(Some("null")));
         assert!(device_peer_cors_headers(Some("null")).is_empty());
         assert!(!device_peer_origin_allowed(Some("https://evil.example")));
         assert!(device_peer_cors_headers(Some("https://evil.example")).is_empty());
-        assert!(!device_peer_cors_headers(Some("http://localhost:5173")).is_empty());
+        // Dev Vite origin is only allowed when debug_assertions or dev-origins feature is active.
+        assert!(device_peer_origin_allowed_with_dev(Some("http://localhost:5173"), true));
+        assert!(!device_peer_origin_allowed_with_dev(Some("http://localhost:5173"), false));
+        assert!(device_peer_origin_allowed_with_dev(Some("https://localhost"), false));
+        if ALLOW_DEV_ORIGINS {
+            assert!(device_peer_origin_allowed(Some("http://localhost:5173")));
+            assert!(!device_peer_cors_headers(Some("http://localhost:5173")).is_empty());
+        } else {
+            assert!(!device_peer_origin_allowed(Some("http://localhost:5173")));
+            assert!(device_peer_cors_headers(Some("http://localhost:5173")).is_empty());
+        }
     }
 
     #[test]
@@ -738,5 +756,13 @@ mod tests {
         assert_eq!(wallet_failure_for(Some("IMPORT_ALREADY_USED"), 409, "/completeHandCashImport"), INVALID);
         assert_eq!(wallet_failure_for(Some("MIGRATION_PENDING_REVIEW_UNAVAILABLE"), 403, "/refreshLegacyAddress"), NOT_HERE);
         assert_eq!(wallet_failure_for(Some("IMPORT_SAVE_FAILED"), 400, "/completeHandCashImport"), LATER);
+    }
+
+    #[test]
+    fn manifest_json_never_embeds_secp256k1_generator_point() {
+        let body = manifest_json();
+        assert!(!body.contains("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"));
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert!(parsed["babbage"]["trust"].get("publicKey").is_none());
     }
 }

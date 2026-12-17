@@ -23,7 +23,7 @@ pub const SIGHASH_ALL: u32 = 0x01;
 pub const SIGHASH_ALL_FORKID: u32 = 0x41;
 pub const LOCKTIME_THRESHOLD: u32 = 500_000_000;
 pub const SECRET_BYTES: usize = 32;
-pub const BSV_FEE_PER_BYTE: f64 = 0.1;
+pub const BSV_FEE_PER_BYTE: f64 = handcash_engine::send::DEFAULT_SAT_PER_KB as f64 / 1000.0;
 
 /// Required block confirmations (burial depth) matching `COIN_INFO` in `coinChains.ts`.
 pub const fn coin_confirmations(coin: MarketCoin) -> u32 {
@@ -1887,6 +1887,126 @@ impl CoinChainClient {
         Err(last_err)
     }
 
+    /// Fetch Esplora Merkle inclusion proof (`GET /tx/{txid}/merkle-proof`) with Electrum failover.
+    pub async fn merkle_proof(&self, coin: MarketCoin, txid: &str) -> Result<CoinMerkleProof, String> {
+        let id = txid.trim().to_ascii_lowercase();
+        let mut last_err = format!("no explorer configured for {}", coin.code());
+        for base in self.esplora_bases(coin) {
+            let url = format!("{base}/tx/{id}/merkle-proof");
+            match self.client.get(&url).send().await {
+                Ok(res) if res.status().is_success() => {
+                    let body: Value = res.json().await.map_err(|e| e.to_string())?;
+                    let block_height = body
+                        .get("block_height")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| "merkle-proof missing block_height".to_string())?;
+                    let pos = body
+                        .get("pos")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| "merkle-proof missing pos".to_string())? as usize;
+                    let merkle = body
+                        .get("merkle")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| "merkle-proof missing merkle array".to_string())?
+                        .iter()
+                        .map(|v| {
+                            v.as_str()
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .ok_or_else(|| "merkle sibling is not a string".to_string())
+                        })
+                        .collect::<Result<Vec<String>, String>>()?;
+                    return Ok(CoinMerkleProof {
+                        block_height,
+                        merkle,
+                        pos,
+                    });
+                }
+                Ok(res) => last_err = format!("{url} HTTP {}", res.status().as_u16()),
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        if let Ok(st) = self.tx_status(coin, &id).await {
+            if let Some(height) = st.block_height {
+                if let Ok(v) = self
+                    .electrum_failover(
+                        coin,
+                        "blockchain.transaction.get_merkle",
+                        serde_json::json!([id, height]),
+                    )
+                    .await
+                {
+                    let pos = v.get("pos").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    if let Some(arr) = v.get("merkle").and_then(Value::as_array) {
+                        let merkle: Vec<String> = arr
+                            .iter()
+                            .filter_map(|x| x.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                            .collect();
+                        return Ok(CoinMerkleProof {
+                            block_height: height,
+                            merkle,
+                            pos,
+                        });
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Fetch raw tx, Merkle proof, and block header, then cryptographically verify SPV burial
+    /// against the caller's locally validated [`CoinHeaderChain`].
+    pub async fn prove_burial(
+        &self,
+        coin: MarketCoin,
+        txid: &str,
+        vout: u32,
+        expected_script: &[u8],
+        min_value: u64,
+        anchor: &CoinHeaderChain,
+    ) -> Result<VerifiedBurial, BurialRefusal> {
+        let id = txid.trim().to_ascii_lowercase();
+        let raw_hex = self
+            .tx_hex(coin, &id)
+            .await
+            .map_err(|e| BurialRefusal::Unanchored(e))?
+            .ok_or_else(|| BurialRefusal::Unanchored(format!("tx {id} not found")))?;
+        let status = self
+            .tx_status(coin, &id)
+            .await
+            .map_err(|e| BurialRefusal::Unanchored(e))?;
+        if !status.confirmed {
+            return Err(BurialRefusal::Shallow {
+                confirmations: 0,
+                required: coin_confirmations(coin),
+            });
+        }
+        let mp = self
+            .merkle_proof(coin, &id)
+            .await
+            .map_err(|e| BurialRefusal::Unanchored(e))?;
+        let hdr = self
+            .fetch_verified_header(coin, mp.block_height)
+            .await
+            .map_err(|e| BurialRefusal::Unanchored(e))?;
+        let proof = CoinBurialProof {
+            tx: raw_hex,
+            path: mp.merkle,
+            pos: mp.pos,
+            height: mp.block_height,
+            header: encode_hex(&hdr.raw),
+        };
+        verify_coin_burial_proof(
+            coin,
+            &proof,
+            &id,
+            vout,
+            expected_script,
+            min_value,
+            anchor,
+            coin_confirmations(coin),
+        )
+    }
+
     pub async fn fee_rate(&self, coin: MarketCoin) -> f64 {
         let (min_r, max_r, default_r) = match coin {
             MarketCoin::Bsv => (BSV_FEE_PER_BYTE, 1.0, BSV_FEE_PER_BYTE),
@@ -2156,6 +2276,278 @@ pub fn verify_coin_header_chain(coin: MarketCoin, headers: &[CoinBlockHeader]) -
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// UTXO SPV Merkle-Proof & Burial-Depth Verifier (1:1 parity with `ltc/verify.ts`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoinMerkleProof {
+    pub block_height: u64,
+    pub merkle: Vec<String>,
+    pub pos: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoinBurialProof {
+    /// Raw transaction hex.
+    pub tx: String,
+    /// Display-order lowercase 64-hex sibling hashes from leaf to root.
+    pub path: Vec<String>,
+    /// 0-based transaction index in block.
+    pub pos: usize,
+    pub height: u64,
+    /// 80-byte raw block header hex (160 hex chars).
+    pub header: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnchorVerdict {
+    Buried { confirmations: u32, block_time: u32 },
+    Shallow { confirmations: u32 },
+    OffChain,
+    Unavailable(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedBurial {
+    pub value: u64,
+    pub height: u64,
+    pub confirmations: u32,
+    pub block_time: u32,
+    pub block_hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BurialRefusal {
+    Malformed(String),
+    TxMismatch(String),
+    Coinbase,
+    NoOutput(u32),
+    WrongScript,
+    UnderBacked { got: u64, need: u64 },
+    Merkle(String),
+    HeaderPow(String),
+    Shallow { confirmations: u32, required: u32 },
+    OffChain(u64),
+    Unanchored(String),
+}
+
+impl std::fmt::Display for BurialRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Malformed(m) => write!(f, "malformed: {m}"),
+            Self::TxMismatch(m) => write!(f, "tx-mismatch: {m}"),
+            Self::Coinbase => write!(f, "coinbase: coinbase outputs are not deposits"),
+            Self::NoOutput(v) => write!(f, "no-output: transaction has no output {v}"),
+            Self::WrongScript => write!(f, "wrong-script: output does not pay expected script"),
+            Self::UnderBacked { got, need } => write!(f, "under-backed: output has {got}, need {need}"),
+            Self::Merkle(m) => write!(f, "merkle: {m}"),
+            Self::HeaderPow(m) => write!(f, "header-pow: {m}"),
+            Self::Shallow { confirmations, required } => {
+                write!(f, "shallow: {confirmations} of {required} confirmations")
+            }
+            Self::OffChain(h) => write!(f, "off-chain: block {h} does not match anchored header chain"),
+            Self::Unanchored(m) => write!(f, "unanchored: {m}"),
+        }
+    }
+}
+
+/// Local anchored header chain for non-BSV UTXO chains (`BTC`, `LTC`, `BCH`, `DOGE`).
+#[derive(Clone, Debug)]
+pub struct CoinHeaderChain {
+    pub coin: MarketCoin,
+    by_height: std::collections::BTreeMap<u64, CoinBlockHeader>,
+    base_height: u64,
+    tip_height: u64,
+}
+
+impl CoinHeaderChain {
+    pub fn from_checkpoint(coin: MarketCoin, checkpoint: CoinBlockHeader) -> Result<Self, String> {
+        verify_coin_header_pow(coin, &checkpoint)?;
+        let h = checkpoint.height;
+        let mut by_height = std::collections::BTreeMap::new();
+        by_height.insert(h, checkpoint);
+        Ok(Self {
+            coin,
+            by_height,
+            base_height: h,
+            tip_height: h,
+        })
+    }
+
+    pub fn tip_height(&self) -> u64 {
+        self.tip_height
+    }
+
+    pub fn tip(&self) -> &CoinBlockHeader {
+        self.by_height.get(&self.tip_height).expect("header chain always has tip")
+    }
+
+    pub fn get(&self, height: u64) -> Option<&CoinBlockHeader> {
+        self.by_height.get(&height)
+    }
+
+    pub fn append_header(&mut self, hdr: CoinBlockHeader) -> Result<(), String> {
+        if hdr.height != self.tip_height.saturating_add(1) {
+            return Err(format!(
+                "non-contiguous header height {} after tip {}",
+                hdr.height, self.tip_height
+            ));
+        }
+        let prev = self.tip();
+        if hdr.prev_hash != prev.hash_le() {
+            return Err(format!("broken prev_hash link at height {}", hdr.height));
+        }
+        verify_coin_header_pow(self.coin, &hdr)?;
+        let h = hdr.height;
+        self.by_height.insert(h, hdr);
+        self.tip_height = h;
+        Ok(())
+    }
+
+    pub fn verify_burial_anchor(&self, height: u64, header_hash_le: [u8; 32], required_depth: u32) -> AnchorVerdict {
+        if height < self.base_height || height > self.tip_height {
+            return AnchorVerdict::Unavailable(format!(
+                "height {height} outside anchored range {}..={}",
+                self.base_height, self.tip_height
+            ));
+        }
+        let Some(anchored) = self.by_height.get(&height) else {
+            return AnchorVerdict::Unavailable(format!("missing header at height {height}"));
+        };
+        if anchored.hash_le() != header_hash_le {
+            return AnchorVerdict::OffChain;
+        }
+        let confirmations = (self.tip_height - height + 1).min(u32::MAX as u64) as u32;
+        if confirmations >= required_depth {
+            AnchorVerdict::Buried {
+                confirmations,
+                block_time: anchored.time,
+            }
+        } else {
+            AnchorVerdict::Shallow { confirmations }
+        }
+    }
+}
+
+/// Compute internal-order (little-endian) Merkle root from a display-order txid and sibling path.
+pub fn merkle_root_from_proof(txid_hex: &str, siblings: &[String], pos: usize) -> Result<[u8; 32], String> {
+    if siblings.len() > 32 {
+        return Err("merkle path exceeds 32 levels".into());
+    }
+    let tx_bytes = decode_hex(txid_hex.trim()).map_err(|_| "invalid txid hex".to_string())?;
+    if tx_bytes.len() != 32 {
+        return Err("txid must be 32 bytes".into());
+    }
+    let mut cur = [0u8; 32];
+    cur.copy_from_slice(&tx_bytes);
+    cur.reverse();
+    let mut idx = pos;
+    for sib_hex in siblings {
+        let sb = decode_hex(sib_hex.trim()).map_err(|_| "invalid merkle sibling hex".to_string())?;
+        if sb.len() != 32 {
+            return Err("merkle sibling must be 32 bytes".into());
+        }
+        let mut sib = [0u8; 32];
+        sib.copy_from_slice(&sb);
+        sib.reverse();
+        let mut pair = [0u8; 64];
+        if idx & 1 == 0 {
+            pair[..32].copy_from_slice(&cur);
+            pair[32..].copy_from_slice(&sib);
+        } else {
+            pair[..32].copy_from_slice(&sib);
+            pair[32..].copy_from_slice(&cur);
+        }
+        cur = double_sha256(&pair);
+        idx >>= 1;
+    }
+    if idx != 0 {
+        return Err("merkle proof pos exceeds path height".into());
+    }
+    Ok(cur)
+}
+
+/// True when `tx` is a coinbase transaction.
+pub fn is_coinbase_tx(tx: &CoinTx) -> bool {
+    tx.inputs.len() == 1
+        && tx.inputs[0].vout == 0xffff_ffff
+        && tx.inputs[0].txid == "00".repeat(32)
+}
+
+/// Cryptographically verify a UTXO deposit/lock burial proof (tx bytes, CVE-2017-12842 64-byte guard,
+/// non-coinbase, output script & value, Merkle inclusion against 80-byte PoW header, and burial depth
+/// on the local anchored [`CoinHeaderChain`]).
+pub fn verify_coin_burial_proof(
+    coin: MarketCoin,
+    proof: &CoinBurialProof,
+    outpoint_txid: &str,
+    outpoint_vout: u32,
+    expected_script: &[u8],
+    min_value: u64,
+    anchor: &CoinHeaderChain,
+    required_depth: u32,
+) -> Result<VerifiedBurial, BurialRefusal> {
+    let tx = CoinTx::from_hex(&proof.tx).map_err(BurialRefusal::Malformed)?;
+    let actual_txid = tx.txid().map_err(BurialRefusal::Malformed)?;
+    if !actual_txid.eq_ignore_ascii_case(outpoint_txid.trim()) {
+        return Err(BurialRefusal::TxMismatch(format!(
+            "expected {outpoint_txid}, got {actual_txid}"
+        )));
+    }
+    // CVE-2017-12842: a 64-byte stripped transaction can pose as an internal Merkle node.
+    let stripped = tx.serialize_no_witness().map_err(BurialRefusal::Malformed)?;
+    if stripped.len() == 64 {
+        return Err(BurialRefusal::Malformed(
+            "a 64-byte transaction cannot be proven by merkle path".into(),
+        ));
+    }
+    if is_coinbase_tx(&tx) {
+        return Err(BurialRefusal::Coinbase);
+    }
+    let out = tx
+        .outputs
+        .get(outpoint_vout as usize)
+        .ok_or(BurialRefusal::NoOutput(outpoint_vout))?;
+    if out.script_pub_key != expected_script {
+        return Err(BurialRefusal::WrongScript);
+    }
+    if out.value < min_value {
+        return Err(BurialRefusal::UnderBacked {
+            got: out.value,
+            need: min_value,
+        });
+    }
+    let hdr = CoinBlockHeader::from_hex(&proof.header, proof.height)
+        .map_err(BurialRefusal::Malformed)?;
+    verify_coin_header_pow(coin, &hdr).map_err(BurialRefusal::HeaderPow)?;
+    let computed_root = merkle_root_from_proof(&actual_txid, &proof.path, proof.pos)
+        .map_err(BurialRefusal::Merkle)?;
+    if computed_root != hdr.merkle_root {
+        return Err(BurialRefusal::Merkle(
+            "merkle path does not reach block header merkle root".into(),
+        ));
+    }
+    match anchor.verify_burial_anchor(proof.height, hdr.hash_le(), required_depth) {
+        AnchorVerdict::Buried {
+            confirmations,
+            block_time,
+        } => Ok(VerifiedBurial {
+            value: out.value,
+            height: proof.height,
+            confirmations,
+            block_time,
+            block_hash: hdr.hash_be_hex(),
+        }),
+        AnchorVerdict::Shallow { confirmations } => Err(BurialRefusal::Shallow {
+            confirmations,
+            required: required_depth,
+        }),
+        AnchorVerdict::OffChain => Err(BurialRefusal::OffChain(proof.height)),
+        AnchorVerdict::Unavailable(d) => Err(BurialRefusal::Unanchored(d)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2218,7 +2610,7 @@ mod tests {
                 &claim_key,
                 &HtlcSpendPath::Claim { preimage: secret },
                 None,
-                if coin == MarketCoin::Bsv { 0.1 } else { 2.0 },
+                if coin == MarketCoin::Bsv { BSV_FEE_PER_BYTE } else { 2.0 },
             )
             .unwrap();
             let parsed = CoinTx::from_hex(&claim.hex).unwrap();
@@ -2231,7 +2623,7 @@ mod tests {
                 &utxo,
                 &to_script,
                 &claim_key,
-                if coin == MarketCoin::Bsv { 0.1 } else { 2.0 },
+                if coin == MarketCoin::Bsv { BSV_FEE_PER_BYTE } else { 2.0 },
             )
             .unwrap();
             let (filled_hex, filled_txid, filled_val) =

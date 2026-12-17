@@ -8,7 +8,7 @@
 use crate::icons::{CopyIcon, MessagesIcon, PersonAddIcon};
 use crate::machines::{classify_recipient, CollectionView, NavChild, ToastNotice};
 use crate::state::{
-    copy_to_clipboard, truncate_mid, AppServices, FriendRecord,
+    copy_to_clipboard, truncate_mid, AppServices, FriendRecord, LabFeature,
 };
 use crate::ui::chrome::{ActionIcon, ActionTone, DockActionSpec, DockSpec, DockTrigger};
 use crate::ui::collectables::CollectionViewToggle;
@@ -130,6 +130,10 @@ pub fn FriendsPanel(
                             menu_key: Some("friends-search"),
                         }
                     }
+                    if try_use_context::<Arc<AppServices>>()
+                        .map(|s| s.lab_enabled(LabFeature::P2pChatCalls))
+                        .unwrap_or(false)
+                    {
                     button {
                         r#type: "button",
                         class: "wallet-nav-chrome-btn",
@@ -137,6 +141,7 @@ pub fn FriendsPanel(
                         title: "Messages",
                         onclick: move |_| nav_child.set(Some(NavChild::Messages(None))),
                         MessagesIcon { size: 16 }
+                    }
                     }
                     button {
                         r#type: "button",
@@ -814,6 +819,10 @@ pub fn FriendDetailsPanel(
                 }
             }
 
+            if try_use_context::<Arc<AppServices>>()
+                .map(|s| s.lab_enabled(LabFeature::P2pChatCalls))
+                .unwrap_or(false)
+            {
             div { class: "actions friend-details-actions",
                 button::Root {
                     variant: button::ButtonVariant::Solid,
@@ -825,6 +834,7 @@ pub fn FriendDetailsPanel(
                     MessagesIcon { size: 16 }
                     button::Label { "Message" }
                 }
+            }
             }
 
             if is_confirming_remove {

@@ -335,10 +335,19 @@ impl StealthMetaAddress {
 }
 
 /// Receiver's private scan + spend keys, derived from standard BIP-32 (`.../account'/2'/0'` and `.../2'/1'`).
-#[derive(Clone)]
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct StealthKeyPair {
     pub scan_priv: SecretKeyBytes,
     pub spend_priv: SecretKeyBytes,
+}
+
+impl std::fmt::Debug for StealthKeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StealthKeyPair")
+            .field("scan_priv", &"[REDACTED]")
+            .field("spend_priv", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Sender output for a single private UTXO payment: lock funds to `one_time_pub`,
@@ -425,7 +434,7 @@ impl StealthKeyPair {
             .derive_child(coin.coin_type() | HARDENED_OFFSET)?
             .derive_child(account | HARDENED_OFFSET)?
             .derive_child(2 | HARDENED_OFFSET)?;
-        let scan_priv = branch.derive_child(0 | HARDENED_OFFSET)?.private_key()?;
+        let scan_priv = branch.derive_child(HARDENED_OFFSET)?.private_key()?;
         let spend_priv = branch.derive_child(1 | HARDENED_OFFSET)?.private_key()?;
         Ok(Self {
             scan_priv,

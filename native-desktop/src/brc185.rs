@@ -794,40 +794,40 @@ pub fn encode_pairing_invitation(offer: &PairingOffer) -> Result<String, String>
 }
 
 /// Parse and validate a BRC-185 Section 8.2 `brc-wallet://pair#...` invitation URI.
-pub fn parse_pairing_invitation(uri: &str, now_unix_secs: u64) -> Result<PairingOffer, ConnectionError> {
+pub fn parse_pairing_invitation(uri: &str, now_unix_secs: u64) -> Result<PairingOffer, Box<ConnectionError>> {
     let Some(fragment) = uri.strip_prefix("brc-wallet://pair#") else {
-        return Err(ConnectionError::protocol_error("Invalid brc-wallet://pair# invitation URI", None));
+        return Err(Box::new(ConnectionError::protocol_error("Invalid brc-wallet://pair# invitation URI", None)));
     };
     if fragment.is_empty() || fragment.contains('=') || fragment.contains('#') || fragment.contains('?') {
-        return Err(ConnectionError::protocol_error("Invalid pairing invitation fragment", None));
+        return Err(Box::new(ConnectionError::protocol_error("Invalid pairing invitation fragment", None)));
     }
     let decoded = URL_SAFE_NO_PAD
         .decode(fragment.as_bytes())
-        .map_err(|_| ConnectionError::protocol_error("Invalid base64url in pairing invitation", None))?;
+        .map_err(|_| Box::new(ConnectionError::protocol_error("Invalid base64url in pairing invitation", None)))?;
     if decoded.len() > BRC185_MAX_PAIRING_OFFER_BYTES {
-        return Err(ConnectionError::protocol_error("Pairing offer exceeds 4096-byte limit", None));
+        return Err(Box::new(ConnectionError::protocol_error("Pairing offer exceeds 4096-byte limit", None)));
     }
     let val = parse_strict_json(&decoded)
-        .map_err(|e| ConnectionError::protocol_error(e, None))?;
+        .map_err(|e| Box::new(ConnectionError::protocol_error(e, None)))?;
     let Value::Object(map) = val else {
-        return Err(ConnectionError::protocol_error("Pairing offer must be a JSON object", None));
+        return Err(Box::new(ConnectionError::protocol_error("Pairing offer must be a JSON object", None)));
     };
     const REQUIRED: [&str; 12] = [
         "version", "topic", "relay", "walletToken", "psk", "challenge",
         "origin", "originator", "mode", "expires", "returnUrl", "returnState",
     ];
     if map.len() != REQUIRED.len() || !REQUIRED.iter().all(|k| map.contains_key(*k)) {
-        return Err(ConnectionError::protocol_error("Pairing offer must contain exactly the 12 BRC-185 fields", None));
+        return Err(Box::new(ConnectionError::protocol_error("Pairing offer must contain exactly the 12 BRC-185 fields", None)));
     }
-    let version = map.get("version").and_then(Value::as_u64).ok_or_else(|| ConnectionError::protocol_error("Invalid version", None))?;
+    let version = map.get("version").and_then(Value::as_u64).ok_or_else(|| Box::new(ConnectionError::protocol_error("Invalid version", None)))?;
     if version != 1 {
-        return Err(ConnectionError::protocol_error("Unsupported pairing offer version", None));
+        return Err(Box::new(ConnectionError::protocol_error("Unsupported pairing offer version", None)));
     }
-    let get_str = |k: &str| -> Result<String, ConnectionError> {
+    let get_str = |k: &str| -> Result<String, Box<ConnectionError>> {
         map.get(k)
             .and_then(Value::as_str)
             .map(ToString::to_string)
-            .ok_or_else(|| ConnectionError::protocol_error(format!("Field {k} must be a string"), None))
+            .ok_or_else(|| Box::new(ConnectionError::protocol_error(format!("Field {k} must be a string"), None)))
     };
     let topic = get_str("topic")?;
     let relay = get_str("relay")?;
@@ -841,64 +841,64 @@ pub fn parse_pairing_invitation(uri: &str, now_unix_secs: u64) -> Result<Pairing
     let expires = map
         .get("expires")
         .and_then(Value::as_u64)
-        .ok_or_else(|| ConnectionError::protocol_error("expires must be an integer Unix timestamp", None))?;
+        .ok_or_else(|| Box::new(ConnectionError::protocol_error("expires must be an integer Unix timestamp", None)))?;
     let return_url = match map.get("returnUrl") {
         Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
-        _ => return Err(ConnectionError::protocol_error("returnUrl must be null or string", None)),
+        _ => return Err(Box::new(ConnectionError::protocol_error("returnUrl must be null or string", None))),
     };
 
-    decode_b64url_exact(&topic, 16).map_err(|e| ConnectionError::protocol_error(e, None))?;
-    decode_b64url_exact(&wallet_token, 32).map_err(|e| ConnectionError::protocol_error(e, None))?;
-    decode_b64url_exact(&psk, 32).map_err(|e| ConnectionError::protocol_error(e, None))?;
-    decode_b64url_exact(&challenge, 32).map_err(|e| ConnectionError::protocol_error(e, None))?;
-    decode_b64url_exact(&return_state, 16).map_err(|e| ConnectionError::protocol_error(e, None))?;
+    decode_b64url_exact(&topic, 16).map_err(|e| Box::new(ConnectionError::protocol_error(e, None)))?;
+    decode_b64url_exact(&wallet_token, 32).map_err(|e| Box::new(ConnectionError::protocol_error(e, None)))?;
+    decode_b64url_exact(&psk, 32).map_err(|e| Box::new(ConnectionError::protocol_error(e, None)))?;
+    decode_b64url_exact(&challenge, 32).map_err(|e| Box::new(ConnectionError::protocol_error(e, None)))?;
+    decode_b64url_exact(&return_state, 16).map_err(|e| Box::new(ConnectionError::protocol_error(e, None)))?;
 
     if relay.len() > 2048 {
-        return Err(ConnectionError::protocol_error("relay exceeds 2048 bytes", None));
+        return Err(Box::new(ConnectionError::protocol_error("relay exceeds 2048 bytes", None)));
     }
-    let relay_url = Url::parse(&relay).map_err(|_| ConnectionError::protocol_error("Invalid relay URL", None))?;
+    let relay_url = Url::parse(&relay).map_err(|_| Box::new(ConnectionError::protocol_error("Invalid relay URL", None)))?;
     if relay_url.scheme() != "wss"
         || !relay_url.username().is_empty()
         || relay_url.password().is_some()
         || relay_url.query().is_some()
         || relay_url.fragment().is_some()
     {
-        return Err(ConnectionError::protocol_error("relay must be a clean wss: URL", None));
+        return Err(Box::new(ConnectionError::protocol_error("relay must be a clean wss: URL", None)));
     }
 
     let Some(valid_origin) = validate_web_origin(&origin) else {
-        return Err(ConnectionError::protocol_error("Invalid pairing origin", None));
+        return Err(Box::new(ConnectionError::protocol_error("Invalid pairing origin", None)));
     };
-    let origin_url = Url::parse(&valid_origin).map_err(|_| ConnectionError::protocol_error("Invalid pairing origin", None))?;
+    let origin_url = Url::parse(&valid_origin).map_err(|_| Box::new(ConnectionError::protocol_error("Invalid pairing origin", None)))?;
     let origin_host = origin_url.host_str().unwrap_or("");
     if origin_url.scheme() == "http" && !is_loopback_host(origin_host) {
-        return Err(ConnectionError::protocol_error("HTTP pairing origin must be loopback", None));
+        return Err(Box::new(ConnectionError::protocol_error("HTTP pairing origin must be loopback", None)));
     }
     if originator.is_empty() || originator.len() > 250 || !originator.is_ascii() || originator != origin_host {
-        return Err(ConnectionError::protocol_error("originator must match ASCII hostname of origin", None));
+        return Err(Box::new(ConnectionError::protocol_error("originator must match ASCII hostname of origin", None)));
     }
     if mode != "client" && mode != "backend" {
-        return Err(ConnectionError::protocol_error("mode must be client or backend", None));
+        return Err(Box::new(ConnectionError::protocol_error("mode must be client or backend", None)));
     }
     if expires <= now_unix_secs {
-        return Err(ConnectionError::pairing_expired("Pairing invitation has expired"));
+        return Err(Box::new(ConnectionError::pairing_expired("Pairing invitation has expired")));
     }
     if expires > now_unix_secs.saturating_add(BRC185_PAIRING_MAX_FUTURE_SECS) {
-        return Err(ConnectionError::protocol_error("Pairing invitation expiry exceeds 330-second bound", None));
+        return Err(Box::new(ConnectionError::protocol_error("Pairing invitation expiry exceeds 330-second bound", None)));
     }
     if let Some(ref ret) = return_url {
         if ret.len() > 2048 {
-            return Err(ConnectionError::protocol_error("returnUrl exceeds 2048 bytes", None));
+            return Err(Box::new(ConnectionError::protocol_error("returnUrl exceeds 2048 bytes", None)));
         }
-        let ret_url = Url::parse(ret).map_err(|_| ConnectionError::protocol_error("Invalid returnUrl", None))?;
+        let ret_url = Url::parse(ret).map_err(|_| Box::new(ConnectionError::protocol_error("Invalid returnUrl", None)))?;
         if ret_url.scheme() != "https"
             || !ret_url.username().is_empty()
             || ret_url.password().is_some()
             || ret_url.fragment().is_some()
             || ret_url.origin().ascii_serialization() != valid_origin
         {
-            return Err(ConnectionError::protocol_error("returnUrl must be an HTTPS URL matching origin with no credentials or fragment", None));
+            return Err(Box::new(ConnectionError::protocol_error("returnUrl must be an HTTPS URL matching origin with no credentials or fragment", None)));
         }
     }
 
@@ -918,17 +918,36 @@ pub fn parse_pairing_invitation(uri: &str, now_unix_secs: u64) -> Result<Pairing
     })
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct PersistedIdentity {
     instance_id: String,
     seed_hex: String,
 }
 
-#[derive(Clone, Debug)]
+impl std::fmt::Debug for PersistedIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistedIdentity")
+            .field("instance_id", &self.instance_id)
+            .field("seed_hex", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct ContinuityIdentity {
     pub instance_id: String,
     pub continuity_key: String,
     pub seed: [u8; 32],
+}
+
+impl std::fmt::Debug for ContinuityIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContinuityIdentity")
+            .field("instance_id", &self.instance_id)
+            .field("continuity_key", &self.continuity_key)
+            .field("seed", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1070,28 +1089,28 @@ impl Brc185State {
         epoch: &str,
         instance_id: &str,
         continuity_key: &str,
-    ) -> Result<ContinuityIdentity, ConnectionError> {
+    ) -> Result<ContinuityIdentity, Box<ConnectionError>> {
         if !is_valid_lowercase_uuid_v4(epoch) {
-            return Err(ConnectionError::protocol_error(
+            return Err(Box::new(ConnectionError::protocol_error(
                 "epoch must be a lowercase UUIDv4",
                 Some(epoch.to_string()),
-            ));
+            )));
         }
         let identity = self.identity_for_context(origin);
         if identity.instance_id != instance_id || identity.continuity_key != continuity_key {
-            return Err(ConnectionError::provider_changed(
+            return Err(Box::new(ConnectionError::provider_changed(
                 "Descriptor identity does not match this wallet instance",
                 Some(epoch.to_string()),
                 None,
-            ));
+            )));
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.live_bindings.contains_key(epoch) || guard.retired_epochs.contains_key(epoch) {
-            return Err(ConnectionError::provider_changed(
+            return Err(Box::new(ConnectionError::provider_changed(
                 "Epoch is already bound or retired and cannot be rebound",
                 Some(epoch.to_string()),
                 None,
-            ));
+            )));
         }
         let account_context = guard.current_account_context.clone();
         guard.live_bindings.insert(
@@ -1113,7 +1132,7 @@ impl Brc185State {
         epoch: &str,
         instance_id: &str,
         continuity_key: &str,
-    ) -> Result<(), ConnectionError> {
+    ) -> Result<(), Box<ConnectionError>> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(binding) = guard.live_bindings.get(epoch) {
             if binding.origin == origin
@@ -1128,18 +1147,18 @@ impl Brc185State {
             } else {
                 None
             };
-            return Err(ConnectionError::provider_changed(
+            return Err(Box::new(ConnectionError::provider_changed(
                 "BRC-185 binding does not match active session or caller context",
                 Some(epoch.to_string()),
                 cause,
-            ));
+            )));
         }
         let cause = guard.retired_epochs.get(epoch).cloned().flatten();
-        Err(ConnectionError::provider_changed(
+        Err(Box::new(ConnectionError::provider_changed(
             "BRC-185 binding is unknown or retired",
             Some(epoch.to_string()),
             cause,
-        ))
+        )))
     }
 
     /// Close a live binding via `DELETE /.well-known/brc-wallet/connect/<epoch>`.
@@ -1149,7 +1168,7 @@ impl Brc185State {
         epoch: &str,
         instance_id: &str,
         continuity_key: &str,
-    ) -> Result<(), ConnectionError> {
+    ) -> Result<(), Box<ConnectionError>> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let matches = guard.live_bindings.get(epoch).is_some_and(|b| {
             b.origin == origin
@@ -1158,11 +1177,11 @@ impl Brc185State {
         });
         if !matches {
             let cause = guard.retired_epochs.get(epoch).cloned().flatten();
-            return Err(ConnectionError::provider_changed(
+            return Err(Box::new(ConnectionError::provider_changed(
                 "BRC-185 binding not found or mismatched",
                 Some(epoch.to_string()),
                 cause,
-            ));
+            )));
         }
         guard.live_bindings.remove(epoch);
         retire_epoch(&mut guard, epoch.to_string(), None);

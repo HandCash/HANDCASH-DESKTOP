@@ -96,7 +96,7 @@ invent a second partition.
 `DurableStorePrompt` implements `runOpenPanelWith` (and guest tabs use
 `GuestFileChooser`). Windows WebView2 hosts the dialog itself.
 
-See `native-desktop/README.md`, `native-windows/`, `native-linux/`.
+See `native-desktop/README.md`.
 
 ## Run (dev)
 

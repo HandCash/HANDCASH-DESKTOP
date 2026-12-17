@@ -3,12 +3,23 @@
 
 use crate::{HandCashChart, Snapshot, StateValue, Statechart};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PairingAuthChallenge {
     pub secret_hex: String,
     pub approver_key: String,
     pub nonce: String,
     pub presented_proof: String,
+}
+
+impl std::fmt::Debug for PairingAuthChallenge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingAuthChallenge")
+            .field("secret_hex", &"[REDACTED]")
+            .field("approver_key", &self.approver_key)
+            .field("nonce", &self.nonce)
+            .field("presented_proof", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,14 +180,14 @@ fn sha256_bytes(msg: &[u8]) -> [u8; 32] {
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ];
     let bit_len = (msg.len() as u64).wrapping_mul(8);
-    let mut buf = Vec::with_capacity(((msg.len() + 9 + 63) / 64) * 64);
+    let mut buf = Vec::with_capacity((msg.len() + 9).div_ceil(64) * 64);
     buf.extend_from_slice(msg);
     buf.push(0x80);
     while buf.len() % 64 != 56 {
         buf.push(0);
     }
     buf.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in buf.chunks_exact(64) {
+    for chunk in buf.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
@@ -231,7 +242,7 @@ fn hmac_sha256_bytes(key: &[u8], msg: &[u8]) -> [u8; 32] {
 
 fn decode_hex_strict(hex: &str) -> Option<Vec<u8>> {
     let s = hex.trim();
-    if s.is_empty() || s.len() % 2 != 0 {
+    if s.is_empty() || !s.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -244,7 +255,7 @@ fn decode_hex_strict(hex: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     };
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
     }
     Some(out)

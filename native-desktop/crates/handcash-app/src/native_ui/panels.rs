@@ -118,6 +118,7 @@ pub struct CollectablesState {
     pub bnt_composing_id: Option<String>,
     pub bnt_recipient: String,
     pub bnt_amount: String,
+    pub bnt_busy: bool,
     pub bnt_status: Option<String>,
 }
 
@@ -164,7 +165,7 @@ pub struct DevicesState {
     pub status: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SettingsSubState {
     pub reveal_secret: bool,
     pub reveal_password_draft: String,
@@ -172,12 +173,37 @@ pub struct SettingsSubState {
     pub history_url_draft: String,
     pub history_status: Option<String>,
     pub recover_tx_input: String,
+    pub recover_busy: bool,
     pub recover_status: Option<String>,
+    pub resend_busy: bool,
+    pub resend_status: Option<String>,
     pub wipe_confirm_input: String,
     pub wipe_recovery_acknowledged: bool,
     pub wipe_status: Option<String>,
     pub heal_busy: bool,
     pub heal_status: Option<String>,
+}
+
+impl std::fmt::Debug for SettingsSubState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SettingsSubState")
+            .field("reveal_secret", &self.reveal_secret)
+            .field("reveal_password_draft", &"[REDACTED]")
+            .field("reveal_error", &self.reveal_error)
+            .field("history_url_draft", &self.history_url_draft)
+            .field("history_status", &self.history_status)
+            .field("recover_tx_input", &self.recover_tx_input)
+            .field("recover_busy", &self.recover_busy)
+            .field("recover_status", &self.recover_status)
+            .field("resend_busy", &self.resend_busy)
+            .field("resend_status", &self.resend_status)
+            .field("wipe_confirm_input", &self.wipe_confirm_input)
+            .field("wipe_recovery_acknowledged", &self.wipe_recovery_acknowledged)
+            .field("wipe_status", &self.wipe_status)
+            .field("heal_busy", &self.heal_busy)
+            .field("heal_status", &self.heal_status)
+            .finish()
+    }
 }
 
 impl SettingsSubState {
@@ -194,8 +220,14 @@ pub struct BntHoldingSummary {
     pub label: String,
     pub kind: String,
     pub mode: String,
+    pub dec: u8,
     pub balance: String,
     pub policy: String,
+    pub ipt_phase: Option<String>,
+    pub ipt_status: Option<String>,
+    pub ipt_pending_count: usize,
+    pub ipt_is_issuer: bool,
+    pub ipt_beacon_tip: Option<String>,
 }
 
 pub fn read_bnt_holdings(vm: &DashboardViewModel<'_>) -> Vec<BntHoldingSummary> {
@@ -220,8 +252,14 @@ pub fn read_bnt_holdings(vm: &DashboardViewModel<'_>) -> Vec<BntHoldingSummary> 
                 label,
                 kind: a.kind.clone(),
                 mode: a.mode.clone(),
+                dec: a.dec,
                 balance,
                 policy: a.supply_policy.clone(),
+                ipt_phase: a.ipt_phase.clone(),
+                ipt_status: a.ipt_status.clone(),
+                ipt_pending_count: a.ipt_pending_count,
+                ipt_is_issuer: a.ipt_is_issuer,
+                ipt_beacon_tip: a.ipt_beacon_tip.clone(),
             }
         })
         .collect()
@@ -385,31 +423,65 @@ fn project_bnt_shelf(
                     .text("No BNT tokens or items held yet.");
             } else {
                 for asset in &holdings {
+                    let row_label = if asset.mode == "countersign" {
+                        let status_badge = match (asset.ipt_status.as_deref(), asset.ipt_pending_count) {
+                            (Some("proposal-pending"), n) if n > 0 => format!("proposal-pending ({n})"),
+                            (Some(s), _) => s.to_string(),
+                            (None, _) => "issuer-accepted".to_string(),
+                        };
+                        let phase_badge = asset.ipt_phase.as_deref().unwrap_or("unknown");
+                        format!(
+                            "[IPT] {} · {} · {} · beacon: {}",
+                            asset.label, asset.balance, status_badge, phase_badge
+                        )
+                    } else {
+                        format!(
+                            "{} · {} ({} · {} · {})",
+                            asset.label, asset.balance, asset.kind, asset.mode, asset.policy
+                        )
+                    };
                     let id_btn = b
                         .button(sec)
                         .class("btn btn-ghost")
                         .clickable()
-                        .text(format!(
-                            "{} · {} ({} · {} · {})",
-                            asset.label, asset.balance, asset.kind, asset.mode, asset.policy
-                        ))
+                        .text(row_label)
                         .finish();
                     actions.on_click(id_btn, TreeAction::OpenBntComposer(asset.asset_id.clone()));
                 }
             }
             if let Some(ref open_id) = st.bnt_composing_id {
-                let open_label = holdings
-                    .iter()
-                    .find(|a| &a.asset_id == open_id)
+                let open_asset = holdings.iter().find(|a| &a.asset_id == open_id);
+                let open_label = open_asset
                     .map(|a| a.label.as_str())
                     .unwrap_or(open_id.as_str());
+                let is_ipt = open_asset.is_some_and(|a| a.mode == "countersign");
                 b.div(sec)
                     .class("settings-form")
                     .inline_style("padding:10px;border-radius:10px;display:flex;flex-direction:column;gap:6px;")
                     .children(|b, form| {
                         b.h2(form)
                             .inline_style("margin:0;font-size:13px;")
-                            .text(format!("Transfer BNT: {open_label}"));
+                            .text(if is_ipt {
+                                format!("Transfer IPT: {open_label}")
+                            } else {
+                                format!("Transfer BNT: {open_label}")
+                            });
+                        if let Some(a) = open_asset.filter(|a| a.mode == "countersign") {
+                            let status_s = a.ipt_status.as_deref().unwrap_or("issuer-accepted");
+                            let phase_s = a.ipt_phase.as_deref().unwrap_or("unknown");
+                            let role_s = if a.ipt_is_issuer { "Issuer" } else { "Holder" };
+                            let tip_s = a
+                                .ipt_beacon_tip
+                                .as_deref()
+                                .map(|t| if t.len() > 14 { format!("{}…{}", &t[..8], &t[t.len() - 4..]) } else { t.to_string() })
+                                .unwrap_or_else(|| "—".to_string());
+                            b.p(form)
+                                .inline_style("margin:0;font-size:11px;opacity:0.8;")
+                                .text(format!(
+                                    "IPT ({role_s}) · status: {status_s} · beacon: {phase_s} ({tip_s}) · pending: {}",
+                                    a.ipt_pending_count
+                                ));
+                        }
                         let rec_id = b
                             .input(form)
                             .class("field-input")
@@ -436,22 +508,49 @@ fn project_bnt_shelf(
                                 .text(msg.clone());
                         }
                         b.div(form)
-                            .inline_style("display:flex;gap:6px;")
+                            .inline_style("display:flex;flex-wrap:wrap;gap:6px;")
                             .children(|b, row| {
                                 let cancel_id = b
                                     .button(row)
                                     .class("btn btn-ghost")
                                     .clickable()
-                                    .text("Cancel BNT")
+                                    .text("Cancel")
                                     .finish();
                                 actions.on_click(cancel_id, TreeAction::CloseBntComposer);
+                                let send_label = if st.bnt_busy {
+                                    "Working…"
+                                } else if is_ipt {
+                                    "Send IPT"
+                                } else {
+                                    "Send BNT"
+                                };
                                 let send_id = b
                                     .button(row)
                                     .class("btn btn-primary")
                                     .clickable()
-                                    .text("Review BNT send")
+                                    .text(send_label)
                                     .finish();
                                 actions.on_click(send_id, TreeAction::ReviewBntSend);
+                                if let Some(a) = open_asset.filter(|a| {
+                                    a.mode == "countersign"
+                                        && a.ipt_is_issuer
+                                        && a.ipt_phase.as_deref() != Some("released")
+                                }) {
+                                    let renew_id = b
+                                        .button(row)
+                                        .class("btn btn-ghost")
+                                        .clickable()
+                                        .text("Renew beacon")
+                                        .finish();
+                                    actions.on_click(renew_id, TreeAction::RenewIptBeacon(a.asset_id.clone()));
+                                    let retire_id = b
+                                        .button(row)
+                                        .class("btn btn-ghost")
+                                        .clickable()
+                                        .text("Retire IPT")
+                                        .finish();
+                                    actions.on_click(retire_id, TreeAction::RetireIptAsset(a.asset_id.clone()));
+                                }
                             });
                     });
             }
@@ -690,13 +789,15 @@ pub fn project_swap_panel(
                         .text("Refresh")
                         .finish();
                     actions.on_click(refresh_btn, TreeAction::RefreshSwapStatus);
-                    let offers_btn = b
-                        .button(btns)
-                        .class("btn btn-ghost")
-                        .clickable()
-                        .text("Offers book")
-                        .finish();
-                    actions.on_click(offers_btn, TreeAction::OpenChild(NavChild::SwapOffers));
+                    if vm.services.lab_enabled(LabFeature::P2pAtomicSwaps) {
+                        let offers_btn = b
+                            .button(btns)
+                            .class("btn btn-ghost")
+                            .clickable()
+                            .text("Offers book")
+                            .finish();
+                        actions.on_click(offers_btn, TreeAction::OpenChild(NavChild::SwapOffers));
+                    }
                 });
         });
 
@@ -718,7 +819,7 @@ pub fn project_swap_panel(
                 .inline_style("margin:0;font-size:12px;opacity:0.85;")
                 .text(if is_direct {
                     format!(
-                        "Route: {} (Wallet to wallet HTLC · 0.5% success-only fee · locks {}h/{}h, maker funds within {}h)",
+                        "Route: {} (Wallet to wallet HTLC · 0.33% success-only fee · locks {}h/{}h, maker funds within {}h)",
                         route.label(),
                         TAKER_LOCK_S / 3600,
                         MAKER_LOCK_S / 3600,
@@ -856,7 +957,7 @@ pub fn project_swap_panel(
                 None => "Est. direct fee: 0 (below floor)".to_string(),
             }
         } else {
-            "Direct fee: 0.5% on payout leg (0 on Exolix)".to_string()
+            "Direct fee: 0.33% on payout leg (0 on custodial)".to_string()
         };
         builder
             .p(panel)
@@ -924,6 +1025,7 @@ pub fn project_swap_panel(
             }
         });
 
+    if vm.services.lab_enabled(LabFeature::P2pAtomicSwaps) {
     if let Some(ref od) = draft.no_route_draft {
         let allow_parts = od.min_want < od.want;
         let can_split = od.part_want < od.want;
@@ -961,6 +1063,7 @@ pub fn project_swap_panel(
                     actions.on_click(pub_btn, TreeAction::PublishSwapOffer);
                 }
             });
+    }
     }
 
     builder
@@ -1623,14 +1726,16 @@ pub fn project_settings_section(
                 .finish();
             actions.on_click(sfx_btn, TreeAction::ToggleSfx);
 
-            let in_app_on = crate::embedded_webview::is_in_app_browser_enabled(vm.services);
-            let browser_btn = b
-                .button(row)
-                .class("btn btn-ghost")
-                .clickable()
-                .text(if in_app_on { "Browser: In-app" } else { "Browser: System" })
-                .finish();
-            actions.on_click(browser_btn, TreeAction::ToggleInAppBrowser);
+            if vm.services.lab_enabled(LabFeature::InAppBrowser) {
+                let in_app_on = crate::embedded_webview::is_in_app_browser_enabled(vm.services);
+                let browser_btn = b
+                    .button(row)
+                    .class("btn btn-ghost")
+                    .clickable()
+                    .text(if in_app_on { "Browser: In-app" } else { "Browser: System" })
+                    .finish();
+                actions.on_click(browser_btn, TreeAction::ToggleInAppBrowser);
+            }
         });
 
     let subpages: &[SettingSubpage] = &[
@@ -1651,11 +1756,17 @@ pub fn project_settings_section(
         SettingSubpage::WipeWallet,
     ];
 
+    let dev_tools_on = vm.services.lab_enabled(LabFeature::DeveloperTools);
     builder
         .div(panel)
         .inline_style("display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;")
         .children(|b, grid| {
             for &sub in subpages {
+                if !dev_tools_on
+                    && matches!(sub, SettingSubpage::ChartApps | SettingSubpage::Statecharts)
+                {
+                    continue;
+                }
                 let id = b
                     .button(grid)
                     .class("btn btn-ghost")
@@ -1901,6 +2012,9 @@ pub fn project_setting_subpage(
                 .h2(panel)
                 .inline_style("margin:0;font-size:16px;")
                 .text("Recover from transaction");
+            builder
+                .p(panel)
+                .text("Scans a transaction for BSV payments to your receive addresses, 1Sat items, and same-vault BRC-29 transfers. For external peer BRC-29 payments, ask the sender to resend the payment notice.");
             let in_id = builder
                 .input(panel)
                 .class("field-input")
@@ -1914,13 +2028,63 @@ pub fn project_setting_subpage(
             if let Some(ref msg) = vm.settings_sub.recover_status {
                 builder.p(panel).text(msg.clone());
             }
-            let btn = builder
+            let mut btn = builder
                 .button(panel)
                 .class("btn btn-primary")
                 .clickable()
-                .text("Validate txid")
-                .finish();
-            actions.on_click(btn, TreeAction::CheckRecoverTx);
+                .text(if vm.settings_sub.recover_busy {
+                    "Recovering…"
+                } else {
+                    "Recover transaction"
+                });
+            if vm.settings_sub.recover_busy {
+                btn = btn.attr("disabled", "true");
+            }
+            let btn_id = btn.finish();
+            actions.on_click(btn_id, TreeAction::CheckRecoverTx);
+
+            let notices = vm.services.list_outbound_brc29_notices();
+            if !notices.is_empty() {
+                builder
+                    .h3(panel)
+                    .inline_style("margin:16px 0 6px;font-size:14px;")
+                    .text("Resend sent BRC-29 payment notice");
+                builder
+                    .p(panel)
+                    .text("Re-delivers the BRC-29 derivation info and transaction proof to the recipient's messagebox so they can receive a missed payment.");
+                if let Some(ref msg) = vm.settings_sub.resend_status {
+                    builder.p(panel).text(msg.clone());
+                }
+                for notice in notices.into_iter().take(8) {
+                    let row = builder
+                        .div(panel)
+                        .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;")
+                        .finish();
+                    let short_tx = if notice.txid.len() > 14 {
+                        format!("{}…{}", &notice.txid[..8], &notice.txid[notice.txid.len() - 6..])
+                    } else {
+                        notice.txid.clone()
+                    };
+                    builder.span(row).text(format!(
+                        "{} sats · {} · {}",
+                        notice.satoshis, short_tx, notice.status
+                    ));
+                    let mut resend_btn = builder
+                        .button(row)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text(if vm.settings_sub.resend_busy {
+                            "Sending…"
+                        } else {
+                            "Resend notice"
+                        });
+                    if vm.settings_sub.resend_busy {
+                        resend_btn = resend_btn.attr("disabled", "true");
+                    }
+                    let resend_id = resend_btn.finish();
+                    actions.on_click(resend_id, TreeAction::ResendBrc29Notice(notice.txid));
+                }
+            }
         }
         SettingSubpage::Logs => {
             builder
@@ -1932,6 +2096,16 @@ pub fn project_setting_subpage(
                 .text("Logs are privacy-scrubbed (pseudonymised hex ids, redacted amounts, no identity keys).");
         }
         SettingSubpage::ChartApps => {
+            if !vm.services.lab_enabled(LabFeature::DeveloperTools) {
+                builder
+                    .h2(panel)
+                    .inline_style("margin:0;font-size:16px;")
+                    .text("Signed chart apps");
+                builder
+                    .p(panel)
+                    .text("Enable Developer tools in Settings → Labs to inspect signed chart apps.");
+                return;
+            }
             let apps = crate::state::load_builtin_chart_apps();
             builder
                 .h2(panel)
@@ -1973,6 +2147,16 @@ pub fn project_setting_subpage(
                 .text(format!("BRC-100 bridge: {}", vm.snap.bridge_http_url));
         }
         SettingSubpage::Statecharts => {
+            if !vm.services.lab_enabled(LabFeature::DeveloperTools) {
+                builder
+                    .h2(panel)
+                    .inline_style("margin:0;font-size:16px;")
+                    .text("Live statecharts");
+                builder
+                    .p(panel)
+                    .text("Enable Developer tools in Settings → Labs to inspect live statecharts.");
+                return;
+            }
             builder
                 .h2(panel)
                 .inline_style("margin:0;font-size:16px;")

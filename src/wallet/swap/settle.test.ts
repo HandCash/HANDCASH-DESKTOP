@@ -68,10 +68,10 @@ describe('swap fee', () => {
     expect(feeLegOf({ give: 'doge', get: 'btc' })).toBe('maker')
   })
 
-  it('is 0.5% of the fee leg, none below ten claim transactions', () => {
-    expect(swapFee({ give: 'ltc', get: 'bsv' }, 1_000_000n, 1n)).toEqual({ leg: 'taker', amount: '5000' })
+  it('is 0.33% of the fee leg, none below ten claim transactions', () => {
+    expect(swapFee({ give: 'ltc', get: 'bsv' }, 1_000_000n, 1n)).toEqual({ leg: 'taker', amount: '3300' })
     expect(swapFee({ give: 'ltc', get: 'bsv' }, 100_000n, 1n)).toBeNull()
-    expect(swapFee({ give: 'bsv', get: 'btc' }, 1n, 4_000_000n)).toEqual({ leg: 'maker', amount: '20000' })
+    expect(swapFee({ give: 'bsv', get: 'btc' }, 1n, 4_000_000n)).toEqual({ leg: 'maker', amount: '13200' })
   })
 
   it('the taker bears it on either leg', () => {
@@ -84,7 +84,7 @@ describe('take', () => {
   it('the maker accepts exactly what the taker proposed', () => {
     const t = take(offer('ltc', 'bsv'))
     expect(t.receive).toBe('500000000')
-    expect(t.fee).toEqual({ leg: 'taker', amount: '5000000' })
+    expect(t.fee).toEqual({ leg: 'taker', amount: '3300000' })
     expect(t.hash).toBe(secretHash(swapSecret(takerRoot, swapId)))
     expect(checkTake(JSON.parse(JSON.stringify(t)), maker, now + 1000)).toEqual({ ok: true, terms: t })
     expect(checkTake(t, maker, now + 1000, makerRoot)).toEqual({ ok: true, terms: t })
@@ -191,7 +191,7 @@ describe('legs', () => {
   it('the taker locks pay (and the fee) on the wanted chain for T1, the maker the rest on the given chain for T2', () => {
     const t = take(offer('ltc', 'bsv'))
     const legs = swapLegs(t)
-    expect(legs.taker).toMatchObject({ chain: 'bsv', amount: 1_000_000_000n, fee: 5_000_000n, locktime: t.t1 })
+    expect(legs.taker).toMatchObject({ chain: 'bsv', amount: 1_000_000_000n, fee: 3_300_000n, locktime: t.t1 })
     expect(legs.maker).toMatchObject({ chain: 'ltc', amount: 500_000_000n, fee: 0n, locktime: t.t2 })
     expect(t.t1 - t.t2).toBe(24 * 3600)
     expect(t.t2 - Math.floor(now / 1000)).toBe(48 * 3600)
@@ -214,7 +214,7 @@ describe('legs', () => {
     expect(own.main.address).toBeNull()
     expect(own.main.amount + own.fee!.amount).toBe(BigInt(t.receive))
     expect(toHex(own.fee!.script)).toContain(t.hash)
-    expect(toHex(own.fee!.script)).toContain('03a7844691b951beb4261441a53e5248fba582babb72ce189e8b21e8dfe8442487')
+    expect(toHex(own.fee!.script)).toContain('03e89e3d48736fb60577fb7f19f5d7e78317cb5dad64ba5148bf4bff9938b409e1')
     const theirs = legOutputs(t, 'taker')
     expect(theirs.fee).toBeNull()
     expect(theirs.main.address).toMatch(/^ltc1q/)

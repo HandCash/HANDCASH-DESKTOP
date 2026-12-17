@@ -4,7 +4,7 @@
 //! - AcceptedCoins (bitcoin vs all) enforcement across Dashboard, Ticker, Receive, Send, Swap
 //! - Multi-coin ReceivePanel & SendPanel SSR + preview/execute guards
 //! - SwapPanel (SwapMachine), SwapOffersPanel (SwapOffersMachine), SwapDetailPanel SSR
-//! - Signed swap offers, 0.5% fee math, route ranking, durable SwapRecords, HTLC scripts
+//! - Signed swap offers, 0.33% fee math, route ranking, durable SwapRecords, HTLC scripts
 
 use dioxus::prelude::*;
 use handcash_app::machines::{FiatCode, MarketCoin, NavChild, ToastNotice};
@@ -261,9 +261,9 @@ fn swap_offer_signing_fees_routing_draft_and_htlc_scripts_match_ts() {
     tampered.offer.max_get = "999999999".into();
     assert_eq!(verify_swap_offer(&tampered, now), Err(OfferRefusal::Signature));
 
-    // 0.5% fee on BSV leg
+    // 0.33% fee on BSV leg
     let fee = swap_fee(MarketCoin::Btc, MarketCoin::Bsv, 100_000_000, 100_000).unwrap();
-    assert_eq!(fee.amount, 500_000);
+    assert_eq!(fee.amount, 330_000);
 
     // Route ranking vs Exolix
     let exo = ExolixQuote {
@@ -274,6 +274,8 @@ fn swap_offer_signing_fees_routing_draft_and_htlc_scripts_match_ts() {
         min: 10_000_000,
         max: 500_000_000,
         fetched_at_ms: now,
+        provider: "exolix".into(),
+        rate_id: None,
     };
     let routes = route_swap(
         MarketCoin::Bsv,
@@ -352,29 +354,32 @@ fn exolix_swap_executes_deposit_and_polls_status_end_to_end() {
             let mut body = String::new();
             let _ = req.as_reader().read_to_string(&mut body);
 
-            let (status, resp_body) = if method == "POST" && url == "/exolix/transactions" {
+            let (status, resp_body) = if method == "POST" && url == "/v1/swaps" {
                 let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 assert_eq!(v["withdrawalAddress"].as_str(), Some(own_btc_srv.as_str()));
                 assert_eq!(v["refundAddress"].as_str(), Some(own_ltc_srv.as_str()));
+                assert_eq!(v["provider"].as_str(), Some("auto"));
                 (
-                    200,
+                    201,
                     json!({
                         "id": "exo-swap-001",
-                        "amount": "0.5",
-                        "amountTo": "0.01",
+                        "provider": "exolix",
+                        "payAmount": "0.5",
+                        "receiveAmount": "0.01",
                         "depositAddress": exolix_ltc_srv,
                         "withdrawalAddress": own_btc_srv,
                         "status": "wait"
                     })
                     .to_string(),
                 )
-            } else if method == "GET" && url == "/exolix/transactions/exo-swap-001" {
+            } else if method == "GET" && url == "/v1/swaps/exolix/exo-swap-001" {
                 (
                     200,
                     json!({
                         "id": "exo-swap-001",
+                        "provider": "exolix",
                         "status": "success",
-                        "hashOut": { "hash": payout_srv }
+                        "payoutTxid": payout_srv
                     })
                     .to_string(),
                 )
@@ -404,7 +409,7 @@ fn exolix_swap_executes_deposit_and_polls_status_end_to_end() {
         }
     });
 
-    let exolix_url = format!("{base}/exolix/transactions");
+    let exolix_url = base.clone();
     let esplora_url = format!("{base}/esplora");
     let rec = svc
         .engine

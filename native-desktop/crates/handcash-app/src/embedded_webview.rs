@@ -180,7 +180,8 @@ pub fn origin_and_host_for_url(raw: &str) -> Option<(String, String, String)> {
 }
 
 pub fn is_in_app_browser_enabled(services: &crate::state::AppServices) -> bool {
-    services.durable.get(IN_APP_BROWSER_PREF_KEY).as_deref() == Some("1")
+    services.lab_enabled(crate::state::LabFeature::InAppBrowser)
+        && services.durable.get(IN_APP_BROWSER_PREF_KEY).as_deref() == Some("1")
 }
 
 pub fn set_in_app_browser_enabled(services: &crate::state::AppServices, enabled: bool) {
@@ -608,7 +609,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let services = crate::state::AppServices::open_in(dir.clone(), false).expect("open services");
         assert!(!is_in_app_browser_enabled(&services));
+        // Even if the raw preference is set, in-app browser stays off while LabFeature::InAppBrowser is disabled.
         set_in_app_browser_enabled(&services, true);
+        assert!(!is_in_app_browser_enabled(&services));
+        assert_eq!(preferred_browser_mode(&services), EmbeddedWebviewMode::External);
+        services.set_lab_enabled(crate::state::LabFeature::InAppBrowser, true);
         assert!(is_in_app_browser_enabled(&services));
         set_in_app_browser_enabled(&services, false);
         assert!(!is_in_app_browser_enabled(&services));

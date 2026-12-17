@@ -2373,6 +2373,7 @@ pub fn SettingsPanel(
                             }
                         }
 
+                        if services.lab_enabled(LabFeature::InAppBrowser) {
                         crate::ui::primitives::SettingsControlRow {
                             icon: Some(rsx! { GlobeIcon { size: 20 } }),
                             label: "Browser".to_string(),
@@ -2413,6 +2414,7 @@ pub fn SettingsPanel(
                                     },
                                 ],
                             }
+                        }
                         }
 
                         crate::ui::primitives::SettingsControlRow {
@@ -2507,7 +2509,8 @@ pub fn SettingsPanel(
                     }
                 }
 
-                // Apps section
+                // Apps section (gated behind DeveloperTools lab)
+                if services.lab_enabled(LabFeature::DeveloperTools) {
                 section { class: "settings-group", "data-aeon-part": "chart-apps",
                     h3 { class: "settings-group-title", "Apps" }
                     ul { class: "settings-list",
@@ -2518,6 +2521,7 @@ pub fn SettingsPanel(
                             onclick: move |_| open(SettingSubpage::ChartApps),
                         }
                     }
+                }
                 }
 
                 // Support section
@@ -3818,6 +3822,9 @@ fn UnlockSettingsPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
 /// 1:1 port of `src/components/AboutHandCashPanel.tsx`.
 #[component]
 fn AboutHandCashPanel(mut nav_child: Signal<Option<NavChild>>) -> Element {
+    let dev_tools_enabled = try_use_context::<Arc<AppServices>>()
+        .map(|s| s.lab_enabled(LabFeature::DeveloperTools))
+        .unwrap_or(false);
     rsx! {
         div {
             class: "nav-section-body settings-scroll about-handcash",
@@ -3844,11 +3851,13 @@ fn AboutHandCashPanel(mut nav_child: Signal<Option<NavChild>>) -> Element {
                             }
                         }
                     }
+                    if dev_tools_enabled {
                     SettingsNavRow {
                         label: "Statecharts",
                         description: "The state machines behind each flow",
                         icon: setting_icon(SettingSubpage::Statecharts),
                         onclick: move |_| nav_child.set(Some(NavChild::Setting(SettingSubpage::Statecharts))),
+                    }
                     }
                 }
             }

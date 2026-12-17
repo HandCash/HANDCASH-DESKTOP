@@ -18,8 +18,9 @@ import { signedIdentityFetch } from './identityRequestAuth'
 
 const REQUEST_TIMEOUT_MS = 8_000
 
-export function holderObjectUrl(identityKey: string): string | null {
-  const base = resolveHistoryBackupBaseUrl()
+/** `baseUrl`: a resolved host to read instead of the saved one (checking a host before switching to it). */
+export function holderObjectUrl(identityKey: string, baseUrl?: string): string | null {
+  const base = baseUrl ?? resolveHistoryBackupBaseUrl()
   return base ? `${base}/v1/wallets/${encodeURIComponent(identityKey.trim())}/holder.json` : null
 }
 
@@ -27,8 +28,8 @@ function messageOf(error: unknown): string {
   return errorText(error)
 }
 
-export async function readHolderRecord(account: AccountKeys): Promise<HolderRead> {
-  const url = holderObjectUrl(account.identityKey)
+export async function readHolderRecord(account: AccountKeys, baseUrl?: string): Promise<HolderRead> {
+  const url = holderObjectUrl(account.identityKey, baseUrl)
   if (!url) return { kind: 'unsupported' }
   let res: Response
   try {

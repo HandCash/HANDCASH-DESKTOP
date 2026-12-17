@@ -1761,8 +1761,9 @@ async function askFor(active: ActiveWallet, peer: string, wire: Extract<Wire, { 
  * File the outputs of a delivered transfer that pay this wallet (§8): the
  * sender must be the box sender, each named output must read as this asset
  * locked to the holder key its remittance derives, and the walk must reach
- * the deploy. A deploy is never credited by a transfer, and a countersigned
- * asset is left in the box until this wallet can file it.
+ * the deploy. A deploy is never credited by a transfer; a countersigned
+ * asset files in `iptft` / `iptnft` once its walk (with any beacon release
+ * package, BRC-253 §9) checks.
  */
 async function ingestTransfer(
   active: ActiveWallet,

@@ -215,7 +215,7 @@ pub async fn upgrade_unproven_beef_from_network(
                 let eligible = is_bloated
                     || meta_map
                         .get(&id)
-                        .map_or(true, |m| now_ms.saturating_sub(m.created_at_ms) >= FRESH_TX_SKIP_MS);
+                        .is_none_or(|m| now_ms.saturating_sub(m.created_at_ms) >= FRESH_TX_SKIP_MS);
                 if !eligible {
                     continue;
                 }
@@ -1469,7 +1469,7 @@ mod tests {
         if payload_len > 0 {
             script.push(0x4d); // OP_PUSHDATA2
             script.extend_from_slice(&(payload_len as u16).to_le_bytes());
-            script.extend(std::iter::repeat(0xab).take(payload_len));
+            script.extend(std::iter::repeat_n(0xab, payload_len));
         }
         let tx = handcash_bitcoin::tx::Transaction {
             version: 1,

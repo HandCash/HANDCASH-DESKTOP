@@ -1,10 +1,8 @@
 import { Button, Field } from '@aeon-ui/react'
 import { Switch } from '@aeon-ui/ui'
 import { useEffect, useState } from 'react'
-import {
-  getHistoryBackupPrefs,
-  setHistoryBackupPrefs,
-} from '../../wallet/historyBackupPrefs'
+import { getHistoryBackupPrefs } from '../../wallet/historyBackupPrefs'
+import { changeHistoryHost } from '../../wallet/historyHostChange'
 import { getWalletConfigPrefs } from '../../wallet/walletConfig'
 import {
   HANDCASH_HISTORY_HOST_LABEL,
@@ -12,7 +10,7 @@ import {
   handCashHistoryUrl,
 } from '../../wallet/walletSetupApply'
 import { playWalletSound } from '../../wallet/soundService'
-import { toastSuccess } from '../../wallet/toast'
+import { toastError, toastSuccess } from '../../wallet/toast'
 import { CloudUploadIcon } from '../icons'
 import { SettingsControlRow } from './SettingsControlRow'
 
@@ -63,18 +61,36 @@ export function HistoryBackupUrlField({
     }
   }, [optedOut])
 
-  const save = (url: string) => {
-    const next = setHistoryBackupPrefs({ baseUrl: url })
-    setDraft(next.baseUrl || handCashHistoryUrl())
-    playWalletSound('soft')
-    toastSuccess(
-      next.baseUrl
-        ? isHandCashUrl(next.baseUrl)
-          ? 'Using HandCash history'
-          : 'Custom history host saved'
-        : 'History host cleared',
-    )
-    onSaved?.(next.baseUrl)
+  const [busy, setBusy] = useState(false)
+
+  const save = async (url: string) => {
+    if (busy) return
+    setBusy(true)
+    try {
+      const result = await changeHistoryHost(url)
+      // Show what is saved, whatever the outcome: a refused change leaves the old host.
+      const saved = getHistoryBackupPrefs().baseUrl
+      setDraft(saved || handCashHistoryUrl())
+      setCustomHost(Boolean(saved.trim()) && !isHandCashUrl(saved))
+      if (result.kind === 'changed') {
+        playWalletSound('soft')
+        toastSuccess(
+          saved
+            ? isHandCashUrl(saved)
+              ? 'Using HandCash history'
+              : 'Custom history host saved'
+            : 'History host cleared',
+        )
+      } else {
+        toastError(
+          result.kind === 'displaced' ? 'Backup host changed' : 'Backup host not changed',
+          result.message,
+        )
+      }
+      if (result.kind === 'changed' || result.kind === 'displaced') onSaved?.(saved)
+    } finally {
+      setBusy(false)
+    }
   }
 
   return (
@@ -96,7 +112,7 @@ export function HistoryBackupUrlField({
             aria-label="Custom history host"
             onCheckedChange={(on) => {
               setCustomHost(on)
-              if (!on && !optedOut) save(handCashHistoryUrl())
+              if (!on && !optedOut) void save(handCashHistoryUrl())
             }}
           />
         </SettingsControlRow>
@@ -119,14 +135,14 @@ export function HistoryBackupUrlField({
 
       {showActions && customHost ? (
         <div className="actions">
-          <Button.Root variant="solid" className="btn btn-primary" onClick={() => save(draft)}>
+          <Button.Root variant="solid" className="btn btn-primary" onClick={() => void save(draft)} disabled={busy}>
             <Button.Label>Save URL</Button.Label>
           </Button.Root>
           <Button.Root variant="ghost"
             className="btn btn-ghost"
             onClick={() => {
               setCustomHost(false)
-              save(handCashHistoryUrl())
+              void save(handCashHistoryUrl())
             }}
           >
             <Button.Label>Use HandCash</Button.Label>

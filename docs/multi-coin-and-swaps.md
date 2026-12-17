@@ -65,15 +65,15 @@ Swaps run directly between coins the wallet holds — **BSV, LTC, BCH, BTC, DOGE
 
 ### Route ranking (`src/wallet/swap/routing.ts`, Rust `swap_service.rs`)
 
-1. **Best direct wallet-to-wallet atomic offers** that pay the taker at least as much net (after claim cost and fee) as Exolix, ordered best-first then oldest-first.
-2. **Exolix fixed-rate backstop** (for `bsv`, `ltc`, `bch`, `btc`, and `doge`; **Arc USD is direct wallet-to-wallet only** because Exolix does not list Arc). Exolix is custodial between deposit and payout (disclosed in the UI); payout and refund go strictly to this wallet's own addresses and quotes are verified before depositing.
-3. **Lower-paying direct offers** below the Exolix quote.
+1. **Best direct wallet-to-wallet atomic offers** that pay the taker at least as much net (after claim cost and fee) as the custodial backstop, ordered best-first then oldest-first. Taking still ranks these offers when Labs maker UX is off.
+2. **Custodial fixed-rate backstop** from BRC-CLOUD `/v1/swaps` covering Exolix and ChangeNOW (for `bsv`, `ltc`, `bch`, `btc`, and `doge`; **Arc USD is direct wallet-to-wallet only**). The provider is custodial between deposit and payout (disclosed in the UI); payout and refund go strictly to this wallet's own addresses and quotes are verified before depositing. Provider API keys stay on BRC-CLOUD.
+3. **Lower-paying direct offers** below the custodial quote.
 
 ### Direct P2P atomic HTLC settlement (BRC-256)
 
 - **Signed offers & offer book:** Makers sign offers under the wallet-only `swap order` protocol (`offer.ts`, `offerBook.ts`), priced to intercept halfway between the market rate and Exolix's quote (`interceptPrice`).
 - **Atomic HTLC legs:** UTXO legs use Bitcoin-family HTLC scripts (`htlc.ts`, Rust `coin_tx.rs`); Arc USD uses a canonical ERC-20 HTLC encoding. BSV refund transactions are pre-signed before locking, and a claim watchtower (`claimTower.ts`, Rust `swap_settle.rs`) monitors locked swaps.
-- **Success-only 0.5% fee (`fee.ts`):** Direct swaps include a `50 bps` (0.5%) hash-locked fee output on one leg (the BSV leg when present, otherwise the maker's leg; waived below `10×` the chain's claim-cost floor). Because it shares the swap hash lock, HandCash collects nothing if a swap aborts or refunds.
+- **Success-only 0.33% fee (`fee.ts`):** Direct swaps include a `33 bps` (0.33%) hash-locked fee output on one leg (the BSV leg when present, otherwise the maker's leg; waived below `10×` the chain's claim-cost floor). Because it shares the swap hash lock, HandCash collects nothing if a swap aborts or refunds.
 
 ---
 

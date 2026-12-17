@@ -313,7 +313,7 @@ function TakeReview({
         <dt>Fee</dt>
         <dd>
           {shown.fee > 0n
-            ? `${fmt(feeAsset, shown.fee)} (0.5%), ${shown.feeLeg === 'taker' ? 'included in what you lock' : 'taken from what you receive'}; charged only if the swap completes`
+            ? `${fmt(feeAsset, shown.fee)} (0.33%), ${shown.feeLeg === 'taker' ? 'included in what you lock' : 'taken from what you receive'}; charged only if the swap completes`
             : 'None on a swap this small'}
         </dd>
         <dt>Timing</dt>

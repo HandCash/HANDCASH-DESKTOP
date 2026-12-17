@@ -28,6 +28,7 @@ import {
 import { appDisplayName, getPermissionScope } from '../wallet/appIdentity'
 import { activityNavLabel, getActivityById } from '../wallet/appActivity'
 import { getFriendById } from '../wallet/friends'
+import { isLabEnabled } from '../wallet/labs'
 import { useCompactShell } from '../wallet/isCompactShell'
 import { setAutoPaySettings } from '../wallet/autoPay'
 import {
@@ -810,7 +811,12 @@ export const WalletNav = memo(function WalletNav({
               {stageChild.type === 'swap' && (
                 <SwapPanel address={profile.address} identityKey={profile.identityKey} chain={profile.chain} onFail={onFail} />
               )}
-              {stageChild.type === 'swap-offers' && <SwapOffersPanel identityKey={profile.identityKey} />}
+              {stageChild.type === 'swap-offers' &&
+                (isLabEnabled('p2pAtomicSwaps') ? (
+                  <SwapOffersPanel identityKey={profile.identityKey} />
+                ) : (
+                  <SwapPanel address={profile.address} identityKey={profile.identityKey} chain={profile.chain} onFail={onFail} />
+                ))}
               {stageChild.type === 'swap-detail' && <SwapDetailPanel swapId={stageChild.swapId} chain={profile.chain} />}
               {stageChild.type === 'payment' && (
                 <PaymentDetailsPanel entryId={stageChild.entryId} chain={profile.chain} />

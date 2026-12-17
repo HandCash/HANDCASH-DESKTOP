@@ -13,7 +13,7 @@ use crate::icons::{CheckIcon, CoinGlyphIcon, FriendsIcon, SwapIcon, TickerCoinMa
 use crate::machines::{FiatCode, MarketCoin, NavChild, ToastNotice};
 use crate::multicoin::{coin_picker_detail, format_coin_units, parse_coin_decimal};
 use crate::state::{
-    format_coin_short, now_ms, AcceptedCoins, AppServices, FxRates, WalletSnapshot,
+    format_coin_short, now_ms, AcceptedCoins, AppServices, FxRates, LabFeature, WalletSnapshot,
 };
 use crate::swap_service::{
     browse_swap_offer_book, draft_offer_at_market, execute_exolix_swap, fetch_exolix_quote,
@@ -563,7 +563,8 @@ pub fn SwapPanel(
         .as_ref()
         .and_then(|r| fx_rates.format_coin_fiat(to, r.receive as u64, fiat_code));
 
-    let offer_draft = if state == SwapState::Refused && pay_units > 0 && !over_balance {
+    let p2p_swaps_enabled = services.lab_enabled(LabFeature::P2pAtomicSwaps);
+    let offer_draft = if p2p_swaps_enabled && state == SwapState::Refused && pay_units > 0 && !over_balance {
         draft_offer_at_market(
             from,
             to,
@@ -861,13 +862,21 @@ pub fn SwapPanel(
                 )
                 .short_label("Price")
             };
-            DockSpec::three(
-                "Swap actions",
-                DockActionSpec::new("cancel", "Cancel", ActionTone::Danger, ActionIcon::Close),
-                DockActionSpec::new("offers", "Browse swap offers", ActionTone::Secondary, ActionIcon::Swap)
-                    .short_label("Offers"),
-                primary,
-            )
+            if p2p_swaps_enabled {
+                DockSpec::three(
+                    "Swap actions",
+                    DockActionSpec::new("cancel", "Cancel", ActionTone::Danger, ActionIcon::Close),
+                    DockActionSpec::new("offers", "Browse swap offers", ActionTone::Secondary, ActionIcon::Swap)
+                        .short_label("Offers"),
+                    primary,
+                )
+            } else {
+                DockSpec {
+                    aria_label: "Swap actions",
+                    secondary: Some(DockActionSpec::new("cancel", "Cancel", ActionTone::Danger, ActionIcon::Close)),
+                    primary,
+                }
+            }
         }
     };
 
@@ -1254,7 +1263,7 @@ pub fn SwapPanel(
                                                 div { class: "settings-row-copy",
                                                     strong { "{r.label}" }
                                                     span { class: "settings-row-desc",
-                                                        if r.kind == "direct" { "Wallet to wallet · 0.5% fee" } else { "Fixed rate · Exolix" }
+                                                        if r.kind == "direct" { "Wallet to wallet · 0.33% fee" } else { "Fixed rate · custodial" }
                                                     }
                                                 }
                                                 span { class: "mono", {format!("{} {}", units_to_decimal(to, r.receive), to.code())} }
@@ -1334,7 +1343,7 @@ pub fn SwapPanel(
                                         span { "Fee" }
                                         span { class: "wallet-detail-value",
                                             if fee_units > 0 {
-                                                {format!("0.5% success-only fee ({fee_units} units)")}
+                                                {format!("0.33% success-only fee ({fee_units} units)")}
                                             } else {
                                                 "None on a swap this small"
                                             }
@@ -1546,7 +1555,7 @@ pub fn SwapOffersPanel(
 
     // Load live offer book from BRC-CLOUD when mounted with AppServices and no static preview offers.
     if offers.is_empty() {
-        if let Some(svc_opt) = services.clone() {
+        if let Some(svc_opt) = services.clone().filter(|s| s.lab_enabled(LabFeature::P2pAtomicSwaps)) {
             let signed_offers_write = signed_offers_write.clone();
             use_future(move || {
                 let svc = Arc::clone(&svc_opt);

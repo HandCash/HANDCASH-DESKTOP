@@ -18,6 +18,7 @@ import type { SpendVerifierInterface } from '@bsv/sdk'
 import { KeyPairAddress, SetupClientWalletArgs, SetupWallet, SetupWalletClient } from './SetupWallet'
 import { fundWalletFromP2PKHOutpoints as _fundWalletFromP2PKHOutpoints } from './fundWalletP2PKH'
 import { StorageIdb } from './storage/StorageIdb'
+import { StorageProvider } from './storage/StorageProvider'
 import {
   StorageRustSqlite,
   getGlobalToolboxDbBridge,
@@ -294,7 +295,7 @@ export abstract class SetupClient {
         chain: args.chain,
         commissionSatoshis: 0,
         commissionPubKeyHex: undefined,
-        feeModel: { model: 'sat/kb', value: 100 },
+        feeModel: StorageProvider.defaultOptions().feeModel,
         managedChangePolicy: args.managedChangePolicy,
         scriptVerifier: args.scriptVerifier,
         bridge: nativeBridge
@@ -308,7 +309,7 @@ export abstract class SetupClient {
       chain: args.chain,
       commissionSatoshis: 0,
       commissionPubKeyHex: undefined,
-      feeModel: { model: 'sat/kb', value: 100 },
+      feeModel: StorageProvider.defaultOptions().feeModel,
       managedChangePolicy: args.managedChangePolicy,
       scriptVerifier: args.scriptVerifier
     })

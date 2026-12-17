@@ -15,7 +15,7 @@ use crate::machines::{
 };
 use crate::state::{
     copy_to_clipboard, format_bsv, format_coin, format_fiat_value, AcceptedCoins, AppServices,
-    FxRates, SessionSummary, WalletSnapshot,
+    FxRates, LabFeature, SessionSummary, WalletSnapshot,
 };
 use crate::theme::AppearancePreference;
 use crate::ui::chrome::{WalletActionBarFooter, WalletActionBarNav};
@@ -951,6 +951,7 @@ pub fn Dashboard(
                                                         menu_key: Some("titlebar-friends-search"),
                                                     }
                                                 }
+                                                if services.lab_enabled(LabFeature::P2pChatCalls) {
                                                 button {
                                                     r#type: "button",
                                                     class: "wallet-nav-chrome-btn",
@@ -958,6 +959,7 @@ pub fn Dashboard(
                                                     title: "Messages",
                                                     onclick: move |_| nav_child.set(Some(NavChild::Messages(None))),
                                                     MessagesIcon { size: 16 }
+                                                }
                                                 }
                                                 button {
                                                     r#type: "button",

@@ -919,6 +919,9 @@ fn is_holding_guarded_method(endpoint: &str) -> bool {
             | "transferBntAsset"
             | "transferCountersignedAsset"
             | "retireCountersignedAsset"
+            | "renewCountersignedBeacon"
+            | "releaseCountersignedBeacon"
+            | "claimReleasedIptAsset"
             | "purchaseMarketListing"
             | "createDirectOffer"
             | "buyDirectOffer"
@@ -1852,6 +1855,11 @@ fn pre_dispatch_refusal(
         }
         "retireCountersignedAsset" => {
             if let Err(refusal) = crate::bnt_native::preflight_retire_countersigned(services, summary, body) {
+                return Some(refusal.to_reply());
+            }
+        }
+        "renewCountersignedBeacon" => {
+            if let Err(refusal) = crate::bnt_native::preflight_renew_ipt_beacon(services, summary, body) {
                 return Some(refusal.to_reply());
             }
         }
@@ -3581,6 +3589,18 @@ fn dispatch_brc100_request_with_caller(
             let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
             crate::bnt_native::retire_countersigned_asset(services, &summary, &deriver, &body, origin)
         }
+        "renewCountersignedBeacon" => {
+            let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
+            crate::bnt_native::renew_ipt_beacon(services, &summary, &deriver, &body, origin)
+        }
+        "releaseCountersignedBeacon" => {
+            let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
+            crate::bnt_native::release_ipt_beacon(services, &summary, &deriver, &body, origin)
+        }
+        "claimReleasedIptAsset" => {
+            let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
+            crate::bnt_native::claim_released_ipt_asset(services, &summary, &deriver, &body, origin)
+        }
         "listBntAssets" => crate::bnt_native::list_bnt_assets(services, &summary),
         "listCountersignedAssets" => crate::bnt_native::list_countersigned_assets(services, &summary),
         "createMarketListingAdvert" => crate::market_native::create_market_listing_advert(services, &summary, &deriver, &body),
@@ -4718,6 +4738,9 @@ fn build_prompt_view(
         | "transferBntAsset"
         | "transferCountersignedAsset"
         | "retireCountersignedAsset"
+        | "renewCountersignedBeacon"
+        | "releaseCountersignedBeacon"
+        | "claimReleasedIptAsset"
         | "purchaseMarketListing"
         | "createDirectOffer"
         | "buyDirectOffer"
@@ -4801,6 +4824,9 @@ fn build_prompt_view(
             format!("Send {amt} units")
         }
         "retireCountersignedAsset" => "Retire IPT asset".into(),
+        "renewCountersignedBeacon" => "Renew IPT beacon".into(),
+        "releaseCountersignedBeacon" => "Release IPT beacon".into(),
+        "claimReleasedIptAsset" => "Claim released IPT asset".into(),
         "createMarketListingAdvert" => "List collectable".into(),
         "createCancelMarketListingAdvert" => "Cancel listing".into(),
         "createMarketPurchaseIntent" => "Sign purchase intent".into(),
@@ -5325,11 +5351,17 @@ pub fn revoke_pending_handcash_imports(host: Option<&str>) {
 }
 
 /// Origins allowed to call BRC-100 migration methods (1:1 with `isMigrationOrigin` in `src/wallet/migration.ts`).
-fn is_migration_origin(services: &AppServices, origin: &str) -> bool {
+/// Localhost and preprod hosts are strictly gated to debug builds or the non-default `dev-origins` feature.
+const ALLOW_DEV_MIGRATION_HOSTS: bool = cfg!(any(debug_assertions, feature = "dev-origins"));
+
+fn is_migration_origin_with_dev(services: &AppServices, origin: &str, allow_dev_hosts: bool) -> bool {
     let host = normalize_origin_host(origin);
     let bare = host.split(':').next().unwrap_or(&host).to_ascii_lowercase();
     if bare == "localhost" || bare == "127.0.0.1" {
-        return services.lab_enabled(LabFeature::LocalHandCashHosts);
+        return allow_dev_hosts && services.lab_enabled(LabFeature::LocalHandCashHosts);
+    }
+    if bare == "preprod-market.handcash.io" {
+        return allow_dev_hosts;
     }
     matches!(
         bare.as_str(),
@@ -5338,8 +5370,11 @@ fn is_migration_origin(services: &AppServices, origin: &str) -> bool {
             | "app.handcash.io"
             | "iae-app.handcash.io"
             | "market.handcash.io"
-            | "preprod-market.handcash.io"
     )
+}
+
+fn is_migration_origin(services: &AppServices, origin: &str) -> bool {
+    is_migration_origin_with_dev(services, origin, ALLOW_DEV_MIGRATION_HOSTS)
 }
 
 fn migration_origin_denied_reply(origin: &str) -> BridgeReply {
@@ -5370,40 +5405,6 @@ fn read_migration_txids(
         .filter(|s| !s.trim().is_empty())
         .take(MIGRATION_MAX_TXIDS)
         .collect()
-}
-
-/// Prepend unique migration/sweep txids (newest first, capped at `MIGRATION_MAX_TXIDS`),
-/// 1:1 with `recordMigrationTxids` in `src/wallet/migration.ts`.
-pub(crate) fn record_migration_txids(
-    services: &AppServices,
-    scope: &crate::legacy_import::AccountScope,
-    txids: &[String],
-) -> Vec<String> {
-    let key = format!(
-        "{MIGRATION_TXIDS_KEY_PREFIX}::{}:{}",
-        scope.identity_key, scope.chain
-    );
-    let existing: Vec<String> = services
-        .durable
-        .get(&key)
-        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-        .unwrap_or_default();
-    let mut seen = std::collections::HashSet::new();
-    let mut merged = Vec::new();
-    for txid in txids.iter().chain(existing.iter()) {
-        let t = txid.trim().to_ascii_lowercase();
-        if t.is_empty() || !seen.insert(t.clone()) {
-            continue;
-        }
-        merged.push(t);
-        if merged.len() >= MIGRATION_MAX_TXIDS {
-            break;
-        }
-    }
-    if let Ok(encoded) = serde_json::to_string(&merged) {
-        let _ = services.durable.try_set(&key, &encoded, false);
-    }
-    merged
 }
 
 fn parse_recovery_hints(raw: Option<&Value>) -> Option<crate::legacy_import::RecoveryHints> {
@@ -5959,7 +5960,7 @@ pub const HOME_HANDLE_DOMAIN: &str = "brc-cloud.bcryderman.workers.dev";
 pub const BRC169_HANDLE_CERT_TYPE: &str = "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=";
 /// Pinned certifier public key for `HOME_HANDLE_DOMAIN`.
 pub const HOME_HANDLE_CERTIFIER_PUB: &str =
-    "027bf8f661e41618907329e78a0460ffe4a9b3c59dbc9fda49ccb4e08317b7de55";
+    "03e89e3d48736fb60577fb7f19f5d7e78317cb5dad64ba5148bf4bff9938b409e1";
 const CLAIMED_HANDLE_STORAGE_KEY: &str = "handcash.brc169.claimedHandle.v1";
 const LEGACY_CLAIMED_HANDLE_KEY_BASE: &str = "handcash.brc100.claimedHandle";
 /// Single-use handle-issuance grant lifetime (`src/wallet/handleIssuance.ts`).
@@ -7442,6 +7443,21 @@ mod brc100_extended_tests {
             assert!(sensitive_method(method), "{method}");
         }
         assert!(!sensitive_method("verifySignature"));
+    }
+
+    #[test]
+    fn ipt_beacon_spends_are_holding_guarded_and_consented() {
+        for method in [
+            "issueCountersignedAsset",
+            "transferCountersignedAsset",
+            "retireCountersignedAsset",
+            "renewCountersignedBeacon",
+            "releaseCountersignedBeacon",
+            "claimReleasedIptAsset",
+        ] {
+            assert!(is_holding_guarded_method(method), "{method} must be holding-guarded");
+            assert!(sensitive_method(method), "{method} must require consent");
+        }
     }
 
     #[test]
@@ -9255,11 +9271,17 @@ mod brc100_extended_tests {
         assert!(is_migration_origin(&svc, "https://app.handcash.io"));
         assert!(is_migration_origin(&svc, "https://iae-app.handcash.io"));
         assert!(is_migration_origin(&svc, "https://market.handcash.io"));
-        assert!(is_migration_origin(&svc, "https://preprod-market.handcash.io"));
 
-        // Enabling Labs -> LocalHandCashHosts allows localhost for testing.
+        // Release mode (allow_dev_hosts = false) strictly rejects preprod and localhost even if Labs is toggled.
+        assert!(!is_migration_origin_with_dev(&svc, "https://preprod-market.handcash.io", false));
+        assert!(is_migration_origin_with_dev(&svc, "https://preprod-market.handcash.io", true));
+
+        // Enabling Labs -> LocalHandCashHosts allows localhost only in debug / dev-origins builds.
         svc.set_lab_enabled(LabFeature::LocalHandCashHosts, true);
-        assert!(is_migration_origin(&svc, "http://localhost:5173"));
+        assert!(!is_migration_origin_with_dev(&svc, "http://localhost:5173", false));
+        assert!(is_migration_origin_with_dev(&svc, "http://localhost:5173", true));
+        assert_eq!(is_migration_origin(&svc, "http://localhost:5173"), ALLOW_DEV_MIGRATION_HOSTS);
+        assert_eq!(is_migration_origin(&svc, "https://preprod-market.handcash.io"), ALLOW_DEV_MIGRATION_HOSTS);
 
         // completeHandCashImport requires explicit user consent.
         assert!(sensitive_method("completeHandCashImport"));

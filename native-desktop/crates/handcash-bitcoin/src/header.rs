@@ -315,18 +315,17 @@ pub fn verify_checkpoint_consistency(
     network: Network,
 ) -> Result<(), BitcoinError> {
     for cp in checkpoints_for_network(network) {
-        if header.height == cp.height {
-            if !header.hash.trim().eq_ignore_ascii_case(&cp.hash)
+        if header.height == cp.height
+            && (!header.hash.trim().eq_ignore_ascii_case(&cp.hash)
                 || !header
                     .merkle_root
                     .trim()
-                    .eq_ignore_ascii_case(&cp.merkle_root)
-            {
-                return Err(BitcoinError::InvalidHeader(format!(
-                    "header at checkpoint height {} does not match hardcoded checkpoint",
-                    cp.height
-                )));
-            }
+                    .eq_ignore_ascii_case(&cp.merkle_root))
+        {
+            return Err(BitcoinError::InvalidHeader(format!(
+                "header at checkpoint height {} does not match hardcoded checkpoint",
+                cp.height
+            )));
         }
     }
     Ok(())
@@ -829,7 +828,7 @@ mod tests {
         // Competing equal-work fork (1 block from 101) MUST be rejected.
         let equal_fork_102 = mine_test_header(102, &b101.hash, &"44".repeat(32), base_time + 1201, 0x207f_ffff);
         let err = chain
-            .submit_branch(&[equal_fork_102.clone()], Some(base_time as u64 + 3600))
+            .submit_branch(std::slice::from_ref(&equal_fork_102), Some(base_time as u64 + 3600))
             .unwrap_err();
         assert!(err.to_string().contains("chainwork"));
         assert_eq!(chain.get_header(102).unwrap().hash, b102.hash);

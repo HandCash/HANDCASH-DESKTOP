@@ -12,7 +12,7 @@ import { fillOffer, verifySwapOffer, type OfferRefusal, type SignedSwapOffer } f
  * direct swap is the default whenever one is as good as the backstop, and the
  * taker is never defaulted into a worse price to keep a swap direct.
  *
- * A direct route carries HandCash's 0.5% fee (`fee.ts`): with the fee on the
+ * A direct route carries HandCash's 0.33% fee (`fee.ts`): with the fee on the
  * taker's leg, less goes into the offer so the wallet still spends no more
  * than asked; with it on the maker's, it comes off what lands. Ranking is on
  * what lands, so the fee is always counted against Exolix.

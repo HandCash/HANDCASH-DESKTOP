@@ -18,14 +18,14 @@
  * start moving coins on a bare `count > N` test, and it can never touch assets.
  */
 
+import { estimateBsvFeeSats } from './feeModel'
+
 /** Managed-change input bytes: 32 txid + 4 vout + 1 len + 107 unlock + 4 seq. */
 const CONSOLIDATE_INPUT_BYTES = 148
 /** Transaction header (version + vin/vout varints + locktime). */
 const CONSOLIDATE_TX_HEADER_BYTES = 10
 /** Single P2PKH output bytes: 8 value + 1 len + 25 script. */
 const CONSOLIDATE_OUTPUT_BYTES = 34
-/** ARC's published `miningFee` (`GET /v1/policy`): 100 satoshis per 1000 bytes. */
-const CONSOLIDATE_FEE_SATS_PER_KB = 100
 
 /**
  * Opt-in aggressive-mode threshold: below this the toolbox's own gradual pool
@@ -129,7 +129,7 @@ export function estimateConsolidationFeeSats(fragments: number, outputs = 1): nu
     inputs * CONSOLIDATE_INPUT_BYTES +
     CONSOLIDATE_TX_HEADER_BYTES +
     outCount * CONSOLIDATE_OUTPUT_BYTES
-  return Math.ceil((bytes * CONSOLIDATE_FEE_SATS_PER_KB) / 1000)
+  return estimateBsvFeeSats(bytes)
 }
 
 /**

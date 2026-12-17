@@ -17,7 +17,7 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "Apache-2.0"
 publish = false
 
@@ -98,6 +98,10 @@ publish.workspace = true
 name = "handcash-sidecar"
 path = "src/bin/handcash-sidecar.rs"
 
+[features]
+# Opt-in non-default feature allowing localhost/preprod dev origins in release builds.
+dev-origins = []
+
 [dependencies]
 aes-gcm.workspace = true
 base64.workspace = true
@@ -113,6 +117,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tiny_http.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 ctrlc.workspace = true

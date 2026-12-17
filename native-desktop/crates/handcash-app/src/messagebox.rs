@@ -30,6 +30,7 @@ pub const IDENTITY_CARD_PREFIX: &str = "handcash-identity-card:";
 pub const IDENTITY_CARD_REQUEST: &str = "handcash-identity-card-request:v1";
 pub const VAULT_IDENTITIES_BOX: &str = "vault-identities";
 pub const BNT_BOX: &str = "bnt";
+pub const IPT_BOX: &str = "ipt";
 pub const WIRE_MESSAGE_PREFIX: &str = "handcash-message:";
 const BRC29_NOTICES_KEY_PREFIX: &str = "handcash.brc29.notices.v1";
 const BRC29_ITEM_NOTICES_KEY_PREFIX: &str = "handcash.brc29.item-notices.v1";
@@ -39,7 +40,10 @@ const PEER_ENVELOPE_VERSION: &str = "1.0";
 const MAX_CARD_WIRE_CHARS: usize = 240_000;
 const MAX_OWN_BOX_BUNDLE_BYTES: usize = 180_000;
 const FUTURE_SKEW_MS: i64 = 10 * 60 * 1000;
-const CARD_REQUEST_COOLDOWN_MS: i64 = 10 * 60 * 1000;
+const CARD_REQUEST_COOLDOWN_MS: i64 = 6 * 60 * 60 * 1000;
+const MANUAL_CARD_REQUEST_COOLDOWN_MS: i64 = 60 * 1000;
+const CARD_REQUEST_CACHE_KEY: &str = "handcash.identityCardReq.v1";
+const MAX_INBOX_DRAIN_PAGES: usize = 10;
 const OWN_BOX_STALE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const PROTOCOL_CARD_V1: (u8, &str) = (2, "bap identity card");
 const PROTOCOL_CARD_V2: (u8, &str) = (2, "identity card");
@@ -1511,8 +1515,45 @@ pub(crate) fn listed_sender(msg: &Value) -> Option<String> {
 
 /// Poll `inbox` of one locally held account for identity cards, card requests,
 /// and passive `meta.identities` inside payment messages. Never ACKs non-card messages.
+fn should_send_card_request(services: &AppServices, sender_ik: &str, peer_ik: &str, manual: bool, now: i64) -> bool {
+    let cooldown = if manual {
+        MANUAL_CARD_REQUEST_COOLDOWN_MS
+    } else {
+        CARD_REQUEST_COOLDOWN_MS
+    };
+    let key = format!("{sender_ik}:{peer_ik}");
+    let map = LAST_CARD_REQUESTED.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    let mut persisted: HashMap<String, i64> = services
+        .durable
+        .get(CARD_REQUEST_CACHE_KEY)
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let prev = g
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+        .max(persisted.get(&key).copied().unwrap_or(0));
+    if prev > 0 && now.saturating_sub(prev) < cooldown {
+        g.insert(key, prev);
+        return false;
+    }
+    g.insert(key.clone(), now);
+    persisted.insert(key, now);
+    if persisted.len() > 256 {
+        let mut items: Vec<(String, i64)> = persisted.into_iter().collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1));
+        items.truncate(256);
+        persisted = items.into_iter().collect();
+    }
+    if let Ok(json_str) = serde_json::to_string(&persisted) {
+        let _ = services.durable.set(CARD_REQUEST_CACHE_KEY, &json_str, false);
+    }
+    true
+}
+
 async fn poll_account_inbox_cards(
-    services: &Arc<AppServices>,
+    services: &AppServices,
     client: &reqwest::Client,
     base_url: &str,
     account_root: &SecretKeyBytes,
@@ -1521,74 +1562,81 @@ async fn poll_account_inbox_cards(
     known_peers: &HashSet<String>,
 ) -> IdentityMergeStats {
     let mut stats = IdentityMergeStats::default();
-    let Some(messages) = list_messages(client, base_url, account_root, "inbox").await else {
-        return stats;
-    };
-    let mut ack_ids: Vec<String> = Vec::new();
-    for m in messages {
-        let msg_id = m
-            .get("messageId")
-            .and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_i64().map(|n| n.to_string())));
-        let Some(body) = m.get("body").and_then(Value::as_str) else {
-            continue;
+    let mut replied_peers: HashSet<String> = HashSet::new();
+    for _page in 0..MAX_INBOX_DRAIN_PAGES {
+        let Some(messages) = list_messages(client, base_url, account_root, "inbox").await else {
+            break;
         };
-        let sender = listed_sender(&m);
-        let Some((inner, _sealed)) = open_peer_message(account_root, body, sender.as_deref()) else {
-            continue;
-        };
-        if inner == IDENTITY_CARD_REQUEST {
-            if let Some(ref peer_ik) = sender {
-                if known_peers.contains(peer_ik) {
-                    if let Some(card) =
-                        build_account_identity_card_v2(services, account_root, chain, account_index)
-                    {
-                        let wire = format!("{IDENTITY_CARD_PREFIX}{card}");
-                        if let Ok(sealed) = seal_peer_message(
-                            account_root,
-                            peer_ik,
-                            &wire,
-                            &iso_utc_from_ms(now_ms()),
-                        ) {
-                            let _ = send_message(client, base_url, account_root, peer_ik, "inbox", &sealed).await;
+        if messages.is_empty() {
+            break;
+        }
+        let mut ack_ids: Vec<String> = Vec::new();
+        for m in messages {
+            let msg_id = m
+                .get("messageId")
+                .and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_i64().map(|n| n.to_string())));
+            let Some(body) = m.get("body").and_then(Value::as_str) else {
+                continue;
+            };
+            let sender = listed_sender(&m);
+            let Some((inner, _sealed)) = open_peer_message(account_root, body, sender.as_deref()) else {
+                continue;
+            };
+            if inner == IDENTITY_CARD_REQUEST {
+                if let Some(ref peer_ik) = sender {
+                    if known_peers.contains(peer_ik) && replied_peers.insert(peer_ik.clone()) {
+                        if let Some(card) =
+                            build_account_identity_card_v2(services, account_root, chain, account_index)
+                        {
+                            let wire = format!("{IDENTITY_CARD_PREFIX}{card}");
+                            if let Ok(sealed) = seal_peer_message(
+                                account_root,
+                                peer_ik,
+                                &wire,
+                                &iso_utc_from_ms(now_ms()),
+                            ) {
+                                let _ = send_message(client, base_url, account_root, peer_ik, "inbox", &sealed).await;
+                            }
+                        }
+                    }
+                }
+                if let Some(id) = msg_id {
+                    ack_ids.push(id);
+                }
+                continue;
+            }
+            if let Some(card_json) = inner.strip_prefix(IDENTITY_CARD_PREFIX) {
+                if inner.len() <= MAX_CARD_WIRE_CHARS {
+                    if let Ok(card_val) = serde_json::from_str::<Value>(card_json) {
+                        let merged =
+                            ingest_identity_card(services, chain, &card_val, sender.as_deref());
+                        stats.profiles_added += merged.profiles_added;
+                        stats.bap_packages_added += merged.bap_packages_added;
+                        stats.cards_added += merged.cards_added;
+                    }
+                }
+                if let Some(id) = msg_id {
+                    ack_ids.push(id);
+                }
+                continue;
+            }
+            // Passively extract `meta.identities` from `handcash-message:` without ACKing the message.
+            if let Some(payload_json) = inner.strip_prefix("handcash-message:") {
+                if let Ok(payload) = serde_json::from_str::<Value>(payload_json) {
+                    if let Some(ids) = payload.get("identities").and_then(Value::as_array) {
+                        let now = now_ms();
+                        for entry in ids {
+                            let merged = ingest_delivered_identity_package(services, chain, entry, now);
+                            stats.profiles_added += merged.profiles_added;
+                            stats.bap_packages_added += merged.bap_packages_added;
                         }
                     }
                 }
             }
-            if let Some(id) = msg_id {
-                ack_ids.push(id);
-            }
-            continue;
         }
-        if let Some(card_json) = inner.strip_prefix(IDENTITY_CARD_PREFIX) {
-            if inner.len() <= MAX_CARD_WIRE_CHARS {
-                if let Ok(card_val) = serde_json::from_str::<Value>(card_json) {
-                    let merged =
-                        ingest_identity_card(services, chain, &card_val, sender.as_deref());
-                    stats.profiles_added += merged.profiles_added;
-                    stats.bap_packages_added += merged.bap_packages_added;
-                    stats.cards_added += merged.cards_added;
-                }
-            }
-            if let Some(id) = msg_id {
-                ack_ids.push(id);
-            }
-            continue;
+        if ack_ids.is_empty() {
+            break;
         }
-        // Passively extract `meta.identities` from `handcash-message:` without ACKing the message.
-        if let Some(payload_json) = inner.strip_prefix("handcash-message:") {
-            if let Ok(payload) = serde_json::from_str::<Value>(payload_json) {
-                if let Some(ids) = payload.get("identities").and_then(Value::as_array) {
-                    let now = now_ms();
-                    for entry in ids {
-                        let merged = ingest_delivered_identity_package(services, chain, entry, now);
-                        stats.profiles_added += merged.profiles_added;
-                        stats.bap_packages_added += merged.bap_packages_added;
-                    }
-                }
-            }
-        }
-    }
-    if !ack_ids.is_empty() {
         acknowledge_messages(client, base_url, account_root, "inbox", &ack_ids).await;
     }
     stats
@@ -1704,19 +1752,7 @@ pub async fn sync_messagebox_identities(
             if peer_ik == sender_ik {
                 continue;
             }
-            let should_send = {
-                let map = LAST_CARD_REQUESTED.get_or_init(|| Mutex::new(HashMap::new()));
-                let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
-                let key = format!("{sender_ik}:{peer_ik}");
-                let prev = g.get(&key).copied().unwrap_or(0);
-                if manual || now.saturating_sub(prev) >= CARD_REQUEST_COOLDOWN_MS {
-                    g.insert(key, now);
-                    true
-                } else {
-                    false
-                }
-            };
-            if !should_send {
+            if !should_send_card_request(services, sender_ik, peer_ik, manual, now) {
                 continue;
             }
             if let Ok(sealed) = seal_peer_message(
@@ -1986,6 +2022,341 @@ pub fn load_brc29_payment_notice(
 ) -> Option<StoredPeerBrc29Notice> {
     let needle = txid.trim().to_ascii_lowercase();
     load_notice_map(services, chain, own_ik).remove(&needle)
+}
+
+/// List all saved outbound BRC-29 payment notices for an account, newest first.
+pub fn list_brc29_payment_notices(
+    services: &AppServices,
+    chain: &str,
+    own_ik: &str,
+) -> Vec<StoredPeerBrc29Notice> {
+    let mut list: Vec<StoredPeerBrc29Notice> =
+        load_notice_map(services, chain, own_ik).into_values().collect();
+    list.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+    list
+}
+
+/// Re-deliver a stored outbound BRC-29 payment notice (even if previously marked `delivered`)
+/// so a recipient who missed the original inbox message can receive the remittance + AtomicBEEF.
+pub async fn resend_brc29_payment_notice(
+    services: &AppServices,
+    raw_txid: &str,
+) -> Result<String, String> {
+    if let Some(refusal) = services.active_account_spend_refusal() {
+        return Err(refusal);
+    }
+    let txid = raw_txid.trim().to_ascii_lowercase();
+    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Enter a 64-character hexadecimal transaction ID.".into());
+    }
+    let (summary, deriver) = {
+        let guard = services.session.lock().map_err(|_| "Session lock error".to_string())?;
+        let active = guard
+            .as_ref()
+            .ok_or_else(|| "Unlock the wallet first.".to_string())?;
+        (active.summary.clone(), active.deriver.clone())
+    };
+    let notice = load_brc29_payment_notice(services, &summary.chain, &summary.identity_key, &txid)
+        .ok_or_else(|| {
+            "No outbound BRC-29 payment notice found for this transaction in the active account.".to_string()
+        })?;
+    if let Ok(map) = services
+        .engine
+        .read_tx_lifecycle_map_for_account(&summary.account_id, std::slice::from_ref(&txid))
+    {
+        if let Some(lc) = map.get(&txid) {
+            if handcash_net::is_permanent_rejection_reason(&lc.status, lc.failure_reason.as_deref()) {
+                return Err("Transaction was permanently rejected on chain; cannot resend notice.".into());
+            }
+        }
+    }
+    let mut atomic_beef = services
+        .engine
+        .get_tx_source_bytes(&summary.account_id, summary.generation, &txid)
+        .ok()
+        .flatten()
+        .map(|(_, b)| b)
+        .filter(|b| !b.is_empty());
+    if atomic_beef.is_none() {
+        atomic_beef = journal_beef_for_txid(services, &summary.chain, &summary.identity_key, &txid);
+    }
+    if atomic_beef.is_none() {
+        if let Ok(Some((_, bytes))) = services
+            .engine
+            .fetch_tx_bytes_for_ingest(&summary.account_id, summary.generation, &txid)
+            .await
+        {
+            if !bytes.is_empty() {
+                atomic_beef = Some(bytes);
+            }
+        }
+    }
+    let ok = deliver_brc29_payment_notice(
+        services,
+        deriver.root_key(),
+        &summary.chain,
+        &summary.identity_key,
+        &notice,
+        atomic_beef.as_deref(),
+    )
+    .await;
+    if !ok {
+        return Err("Failed to deliver payment notice to recipient messagebox (network or auth error).".into());
+    }
+    let short_tx = &txid[..12];
+    Ok(format!(
+        "Resent BRC-29 payment notice for {short_tx}… ({} sats).",
+        notice.satoshis
+    ))
+}
+
+/// Targeted same-vault BRC-29 recovery for a specific `txid`: scans sibling accounts' local
+/// durable notice maps & journals (read-only on siblings held elsewhere per BRC-249) for
+/// notices addressed to the active locally held account and ingests them immediately.
+pub async fn ingest_same_vault_brc29_notice_by_txid(
+    services: &AppServices,
+    raw_txid: &str,
+) -> Result<usize, String> {
+    if let Some(refusal) = services.active_account_spend_refusal() {
+        return Err(refusal);
+    }
+    let target_txid = raw_txid.trim().to_ascii_lowercase();
+    let (summary, deriver) = {
+        let guard = services.session.lock().map_err(|_| "Session lock error".to_string())?;
+        let active = guard
+            .as_ref()
+            .ok_or_else(|| "Unlock the wallet first.".to_string())?;
+        (active.summary.clone(), active.deriver.clone())
+    };
+    let active_ik = summary.identity_key.trim().to_ascii_lowercase();
+    let accounts = services.list_vault_accounts();
+    let mut ingested = 0usize;
+    for sibling in &accounts {
+        let sibling_ik = sibling.identity_key.trim().to_ascii_lowercase();
+        if sibling_ik.is_empty() || sibling_ik == active_ik {
+            continue;
+        }
+        let sibling_account_id = format!("{}:{sibling_ik}", summary.chain);
+        if let Some(notice) = load_brc29_payment_notice(services, &summary.chain, &sibling_ik, &target_txid) {
+            if notice.recipient_identity_key.trim().eq_ignore_ascii_case(&active_ik) {
+                if let Ok(map) = services
+                    .engine
+                    .read_tx_lifecycle_map_for_account(&sibling_account_id, std::slice::from_ref(&target_txid))
+                {
+                    if let Some(lc) = map.get(&target_txid) {
+                        if handcash_net::is_permanent_rejection_reason(&lc.status, lc.failure_reason.as_deref()) {
+                            continue;
+                        }
+                    }
+                }
+                let beef_bytes = services
+                    .engine
+                    .get_tx_source_bytes_for_account(&sibling_account_id, &target_txid)
+                    .ok()
+                    .flatten()
+                    .map(|(_, b)| b)
+                    .filter(|b| !b.is_empty())
+                    .or_else(|| journal_beef_for_txid(services, &summary.chain, &sibling_ik, &target_txid));
+                let payment = InboundBrc29Payment {
+                    txid: target_txid.clone(),
+                    satoshis: (notice.satoshis > 0).then_some(notice.satoshis),
+                    derivation_prefix: notice.derivation_prefix.clone(),
+                    derivation_suffix: notice.derivation_suffix.clone(),
+                    output_index: notice.output_index,
+                    beef_bytes,
+                    memo: (!notice.memo.trim().is_empty()).then_some(notice.memo.clone()),
+                };
+                if let Ok(true) = ingest_inbound_brc29_payment(services, &summary, &deriver, &sibling_ik, &payment, true).await {
+                    ingested += 1;
+                }
+            }
+        }
+    }
+    if ingested > 0 {
+        if let Ok(bal) = services.engine.read_balance(&summary.account_id, summary.generation).await {
+            services.persist_last_trusted_balance(&summary, bal.displayed_sats);
+        }
+        services.bump_patch();
+    }
+    Ok(ingested)
+}
+
+impl AppServices {
+    /// List saved outbound BRC-29 payment notices for the active account, newest first.
+    pub fn list_outbound_brc29_notices(&self) -> Vec<StoredPeerBrc29Notice> {
+        let Some(summary) = self.current_session_summary() else {
+            return Vec::new();
+        };
+        list_brc29_payment_notices(self, &summary.chain, &summary.identity_key)
+    }
+
+    /// Re-deliver an already-sent BRC-29 payment notice (derivation prefix/suffix + AtomicBEEF)
+    /// to the recipient's BRC-33 messagebox inbox.
+    pub async fn resend_brc29_payment_notice_async(&self, raw_txid: &str) -> Result<String, String> {
+        resend_brc29_payment_notice(self, raw_txid).await
+    }
+
+    /// Full transaction recovery for the active locally held account:
+    /// 1. Checks same-vault sibling BRC-29 notices for `raw_txid` (read-only on siblings).
+    /// 2. Scans `raw_txid` on-chain for BSV funding outputs (>1 sat) paying either the legacy
+    ///    root P2PKH address or any issued rotating BSV receive address (`[2, "bsv receive address"]`).
+    /// 3. Claims any 1-sat outputs on the root address into the `1sat` basket + BRC-150 pass.
+    /// 4. Returns clear guidance when no output matches (e.g. external BRC-29 requiring sender resend).
+    pub async fn recover_from_tx_async(&self, raw_txid: &str) -> Result<String, String> {
+        let txid = handcash_bitcoin::recover::parse_recover_txid(raw_txid)?;
+        let summary = self
+            .current_session_summary()
+            .ok_or_else(|| "Unlock the wallet first.".to_string())?;
+        if let Some(refusal) = self.active_account_spend_refusal() {
+            return Err(refusal);
+        }
+
+        let mut parts: Vec<String> = Vec::new();
+
+        // 1. Check same-vault sibling BRC-29 notices first.
+        let brc29_ingested = ingest_same_vault_brc29_notice_by_txid(self, &txid)
+            .await
+            .unwrap_or(0);
+        if brc29_ingested > 0 {
+            parts.push(format!("{brc29_ingested} same-vault BRC-29 payment(s)"));
+        }
+
+        // 2. Fetch transaction bytes (local store first, then rate-limited chain fetchers).
+        let hydrated = self
+            .engine
+            .hydrate_input_txids(&summary.account_id, summary.generation, vec![txid.clone()], true)
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some(entry) = hydrated.found.get(&txid) else {
+            if !parts.is_empty() {
+                return Ok(format!("Recovered {}.", parts.join(", ")));
+            }
+            return Err("Transaction not found on chain.".into());
+        };
+        let raw_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&entry.bytes_base64)
+            .map_err(|e| e.to_string())?;
+        let source_kind = if entry.kind == "beef" {
+            handcash_net::TxSourceKind::Beef
+        } else {
+            handcash_net::TxSourceKind::RawTx
+        };
+        let tx = if source_kind == handcash_net::TxSourceKind::Beef {
+            handcash_bitcoin::beef::Beef::from_bytes(&raw_bytes)
+                .map_err(|e| e.to_string())?
+                .find_tx(&txid)
+                .cloned()
+                .ok_or_else(|| "Transaction missing from its BEEF.".to_string())?
+        } else {
+            handcash_bitcoin::tx::Transaction::from_bytes(&raw_bytes)
+                .map_err(|e| e.to_string())?
+        };
+        if tx.txid_hex().map_err(|e| e.to_string())? != txid {
+            return Err("Fetched transaction does not match the txid.".into());
+        }
+
+        // 3. Collect all own BSV receive targets: root legacy P2PKH + issued rotating receive addresses.
+        let root_lock = handcash_bitcoin::signer::address_to_locking_script(&summary.address)
+            .map_err(|e| e.to_string())?;
+        let mut targets: Vec<(String, Vec<u8>, Option<String>)> =
+            vec![(summary.address.clone(), root_lock.clone(), None)];
+        if let Ok(issued) = crate::coin_wallet::list_issued_bsv_receive_addresses(
+            self,
+            crate::coin_wallet::BSV_RECEIVE_LOOKAHEAD,
+        ) {
+            for (idx, addr, _) in issued {
+                if let Ok(script) = handcash_bitcoin::signer::address_to_locking_script(&addr) {
+                    targets.push((
+                        addr,
+                        script,
+                        Some(handcash_engine::background::bsv_receive_derivation_json(idx)),
+                    ));
+                }
+            }
+        }
+
+        let mut funding_matched = 0usize;
+        let mut funding_imported = 0usize;
+        let mut funding_sats = 0u64;
+        let mut one_sat_matches = 0usize;
+
+        for (vout, out) in tx.outputs.iter().enumerate() {
+            if out.satoshis == 1
+                && handcash_bitcoin::recover::script_pays_lock(&out.locking_script, &root_lock)
+            {
+                one_sat_matches += 1;
+                continue;
+            }
+            if out.satoshis <= 1 {
+                continue;
+            }
+            if let Some((addr, _, deriv)) =
+                targets.iter().find(|(_, script, _)| *script == out.locking_script)
+            {
+                funding_matched += 1;
+                match self
+                    .engine
+                    .ingest_tx_address_output_with_derivation(
+                        &summary.account_id,
+                        summary.generation,
+                        addr,
+                        &txid,
+                        vout as u32,
+                        out.satoshis,
+                        source_kind,
+                        &raw_bytes,
+                        deriv.clone(),
+                    )
+                    .await
+                {
+                    Ok(true) => {
+                        funding_imported += 1;
+                        funding_sats = funding_sats.saturating_add(out.satoshis);
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        self.host_log.append(
+                            "warn",
+                            "recover-tx",
+                            &format!("funding ingest failed for {}:{vout}: {e}", &txid[..12]),
+                        );
+                    }
+                }
+            }
+        }
+
+        if funding_imported > 0 {
+            let _ = self
+                .engine
+                .probe_and_reconcile_spent_utxos(&summary.account_id, summary.generation, 32)
+                .await;
+            if let Ok(bal) = self
+                .engine
+                .read_balance(&summary.account_id, summary.generation)
+                .await
+            {
+                self.persist_last_trusted_balance(&summary, bal.displayed_sats);
+            }
+            self.bump_patch();
+            parts.push(format!("{funding_imported} BSV output(s) (+{funding_sats} sats)"));
+        }
+
+        if one_sat_matches > 0 {
+            if let Ok(item_msg) = self.claim_recover_tx(&txid).await {
+                parts.push(item_msg);
+            }
+        }
+
+        if !parts.is_empty() {
+            return Ok(format!("Recovered {}.", parts.join(" · ")));
+        }
+        if funding_matched > 0 {
+            return Ok(
+                "This wallet already holds the matching BSV output(s) from this transaction.".into(),
+            );
+        }
+        Ok("Transaction found on chain, but no output matches this account's receive addresses or local sibling notices. If this was a peer BRC-29 payment, ask the sender to resend the payment notice (a txid alone cannot derive a BRC-29 key).".into())
+    }
 }
 
 pub fn mark_brc29_payment_notice_status(
@@ -3060,6 +3431,14 @@ pub async fn poll_active_account_brc29_inbox_with_options(
     services: &AppServices,
     include_unrejected_voids: bool,
 ) -> usize {
+    poll_active_account_brc29_inbox_inner(services, include_unrejected_voids, true).await
+}
+
+async fn poll_active_account_brc29_inbox_inner(
+    services: &AppServices,
+    include_unrejected_voids: bool,
+    broadcast_unconfirmed: bool,
+) -> usize {
     let mut ingested =
         ingest_same_vault_pending_brc29_notices_with_options(services, include_unrejected_voids)
             .await;
@@ -3092,73 +3471,128 @@ pub async fn poll_active_account_brc29_inbox_with_options(
         return ingested;
     };
     let root = deriver.root_key();
-    let Some(messages) = list_messages(&client, &base_url, root, "inbox").await else {
-        return ingested;
-    };
-    let mut ack_ids: Vec<String> = Vec::new();
-    let mut remote_ingested = 0usize;
-    for m in messages {
-        let msg_id = m.get("messageId").and_then(|v| {
-            v.as_str()
-                .map(ToString::to_string)
-                .or_else(|| v.as_i64().map(|n| n.to_string()))
-        });
-        let Some(body) = m.get("body").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(sender) = listed_sender(&m) else {
-            continue;
-        };
-        let Some((inner, _sealed)) = open_peer_message(root, body, Some(&sender)) else {
-            continue;
-        };
-        if let Some(payment) = parse_inbound_brc29_payment(&inner) {
-            match ingest_inbound_brc29_payment(services, &summary, &deriver, &sender, &payment, true)
-                .await
-            {
-                Ok(newly_added) => {
-                    if newly_added {
-                        remote_ingested += 1;
-                    }
-                    if let Some(id) = msg_id {
-                        ack_ids.push(id);
-                    }
-                }
-                Err(e) if e.starts_with("PERMANENT_REJECTED:") => {
-                    if let Some(id) = msg_id {
-                        ack_ids.push(id);
-                    }
-                }
-                Err(_) => {
-                    // Keep un-ACKed so transient network/fetch issues retry on the next tick.
-                }
-            }
-            continue;
-        }
-        if let Some(item_tx) = parse_inbound_brc29_item(&inner) {
-            match ingest_inbound_brc29_item(services, &summary, &deriver, &sender, &item_tx, true)
-                .await
-            {
-                Ok(newly_added) => {
-                    if newly_added > 0 {
-                        remote_ingested += newly_added;
-                    }
-                    if let Some(id) = msg_id {
-                        ack_ids.push(id);
-                    }
-                }
-                Err(e) if e.starts_with("PERMANENT_REJECTED:") => {
-                    if let Some(id) = msg_id {
-                        ack_ids.push(id);
-                    }
-                }
-                Err(_) => {
-                    // Keep un-ACKed so transient network/fetch issues retry on the next tick.
-                }
-            }
+    let mut known_peers: HashSet<String> = accounts
+        .iter()
+        .map(|a| a.identity_key.trim().to_ascii_lowercase())
+        .filter(|ik| !ik.is_empty())
+        .collect();
+    for friend in services.list_friends() {
+        let norm = friend.identity_key.trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            known_peers.insert(norm);
         }
     }
-    if !ack_ids.is_empty() {
+    let mut replied_peers: HashSet<String> = HashSet::new();
+    let mut remote_ingested = 0usize;
+    // Drain up to MAX_INBOX_DRAIN_PAGES pages so older identity-card control messages
+    // can never head-of-line block newer BRC-29 payments past BRC-CLOUD's LIMIT 100.
+    for _page in 0..MAX_INBOX_DRAIN_PAGES {
+        let Some(messages) = list_messages(&client, &base_url, root, "inbox").await else {
+            break;
+        };
+        if messages.is_empty() {
+            break;
+        }
+        let mut ack_ids: Vec<String> = Vec::new();
+        for m in messages {
+            let msg_id = m.get("messageId").and_then(|v| {
+                v.as_str()
+                    .map(ToString::to_string)
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            });
+            let Some(body) = m.get("body").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(sender) = listed_sender(&m) else {
+                continue;
+            };
+            let Some((inner, _sealed)) = open_peer_message(root, body, Some(&sender)) else {
+                continue;
+            };
+            if inner == IDENTITY_CARD_REQUEST {
+                if known_peers.contains(&sender) && replied_peers.insert(sender.clone()) {
+                    if let Some(card) = build_account_identity_card_v2(
+                        services,
+                        root,
+                        &summary.chain,
+                        summary.account_index,
+                    ) {
+                        let wire = format!("{IDENTITY_CARD_PREFIX}{card}");
+                        if let Ok(sealed) = seal_peer_message(
+                            root,
+                            &sender,
+                            &wire,
+                            &iso_utc_from_ms(now_ms()),
+                        ) {
+                            let _ = send_message(&client, &base_url, root, &sender, "inbox", &sealed).await;
+                        }
+                    }
+                }
+                if let Some(id) = msg_id {
+                    ack_ids.push(id);
+                }
+                continue;
+            }
+            if let Some(card_json) = inner.strip_prefix(IDENTITY_CARD_PREFIX) {
+                if inner.len() <= MAX_CARD_WIRE_CHARS {
+                    if let Ok(card_val) = serde_json::from_str::<Value>(card_json) {
+                        let _ = ingest_identity_card(services, &summary.chain, &card_val, Some(&sender));
+                    }
+                }
+                if let Some(id) = msg_id {
+                    ack_ids.push(id);
+                }
+                continue;
+            }
+            if let Some(payment) = parse_inbound_brc29_payment(&inner) {
+                match ingest_inbound_brc29_payment(services, &summary, &deriver, &sender, &payment, broadcast_unconfirmed)
+                    .await
+                {
+                    Ok(newly_added) => {
+                        if newly_added {
+                            remote_ingested += 1;
+                        }
+                        if let Some(id) = msg_id {
+                            ack_ids.push(id);
+                        }
+                    }
+                    Err(e) if e.starts_with("PERMANENT_REJECTED:") => {
+                        if let Some(id) = msg_id {
+                            ack_ids.push(id);
+                        }
+                    }
+                    Err(_) => {
+                        // Keep un-ACKed so transient network/fetch issues retry on the next tick.
+                    }
+                }
+                continue;
+            }
+            if let Some(item_tx) = parse_inbound_brc29_item(&inner) {
+                match ingest_inbound_brc29_item(services, &summary, &deriver, &sender, &item_tx, broadcast_unconfirmed)
+                    .await
+                {
+                    Ok(newly_added) => {
+                        if newly_added > 0 {
+                            remote_ingested += newly_added;
+                        }
+                        if let Some(id) = msg_id {
+                            ack_ids.push(id);
+                        }
+                    }
+                    Err(e) if e.starts_with("PERMANENT_REJECTED:") => {
+                        if let Some(id) = msg_id {
+                            ack_ids.push(id);
+                        }
+                    }
+                    Err(_) => {
+                        // Keep un-ACKed so transient network/fetch issues retry on the next tick.
+                    }
+                }
+            }
+        }
+        if ack_ids.is_empty() {
+            break;
+        }
         acknowledge_messages(&client, &base_url, root, "inbox", &ack_ids).await;
     }
     ingested += remote_ingested;
@@ -3256,10 +3690,121 @@ pub async fn poll_active_account_bnt_inbox(services: &AppServices) -> usize {
     if !ack_ids.is_empty() {
         acknowledge_messages(&client, &base_url, root, BNT_BOX, &ack_ids).await;
     }
-    if ingested > 0 {
+    let ipt_handled = poll_active_account_ipt_inbox(services).await;
+    if ingested > 0 || ipt_handled > 0 {
         services.bump_patch();
     }
-    ingested
+    ingested + ipt_handled
+}
+
+/// Send an authenticated BRC-78 IPT wire message to a peer's `ipt` messagebox (`BRC-253 §§5-10`).
+pub async fn send_ipt_wire_message(
+    services: &AppServices,
+    root: &SecretKeyBytes,
+    recipient_ik: &str,
+    plaintext_json: &str,
+    override_base_url: Option<&str>,
+) -> bool {
+    if services.is_network_disabled() {
+        return false;
+    }
+    let base_url = override_base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| default_messagebox_base(services));
+    let Ok(sealed) = seal_peer_message(root, recipient_ik, plaintext_json, &iso_utc_from_ms(now_ms())) else {
+        return false;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    else {
+        return false;
+    };
+    send_message(&client, &base_url, root, recipient_ik, IPT_BOX, &sealed).await
+}
+
+/// Poll the active account's `ipt` messagebox (`BRC-253 §§5-10`) for countersign requests,
+/// acceptances, cosignatures, refusals, cancellations, and recipient transfer deliveries.
+pub async fn poll_active_account_ipt_inbox(services: &AppServices) -> usize {
+    if services.is_network_disabled() {
+        return 0;
+    }
+    let (summary, deriver) = {
+        let Ok(guard) = services.session.lock() else {
+            return 0;
+        };
+        let Some(ref active) = *guard else {
+            return 0;
+        };
+        (active.summary.clone(), active.deriver.clone())
+    };
+    let accounts = services.list_vault_accounts();
+    let held_here = accounts
+        .iter()
+        .find(|a| a.index == summary.account_index)
+        .map(|a| a.held_here)
+        .unwrap_or(true);
+    if !held_here {
+        return 0;
+    }
+    let base_url = default_messagebox_base(services);
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    else {
+        return 0;
+    };
+    let root = deriver.root_key();
+    let Some(messages) = list_messages(&client, &base_url, root, IPT_BOX).await else {
+        return 0;
+    };
+    let mut ack_ids: Vec<String> = Vec::new();
+    let mut handled = 0usize;
+    for m in messages {
+        let msg_id = m.get("messageId").and_then(|v| {
+            v.as_str()
+                .map(ToString::to_string)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        });
+        let Some(body) = m.get("body").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(sender) = listed_sender(&m) else {
+            continue;
+        };
+        let Some((inner, _sealed)) = open_peer_message(root, body, Some(&sender)) else {
+            continue;
+        };
+        match crate::bnt_native::handle_inbound_ipt_wire(
+            services,
+            &summary,
+            &deriver,
+            &sender,
+            &inner,
+        ) {
+            crate::bnt_native::IptInboundOutcome::Handled => {
+                handled += 1;
+                if let Some(id) = msg_id {
+                    ack_ids.push(id);
+                }
+            }
+            crate::bnt_native::IptInboundOutcome::Ignored
+            | crate::bnt_native::IptInboundOutcome::Invalid => {
+                if let Some(id) = msg_id {
+                    ack_ids.push(id);
+                }
+            }
+            crate::bnt_native::IptInboundOutcome::Held => {
+                // Keep un-ACKed so reserved/pending requests can replay on the next tick.
+            }
+        }
+    }
+    if !ack_ids.is_empty() {
+        acknowledge_messages(&client, &base_url, root, IPT_BOX, &ack_ids).await;
+    }
+    handled
 }
 
 // ---------------------------------------------------------------------------
@@ -4581,5 +5126,240 @@ mod tests {
         ];
         assert!(verify_brc104_response_headers(&client_sk, &session, &req_nonce, &req_id, 200, &headers, resp_body).is_ok());
         assert!(verify_brc104_response_headers(&client_sk, &session, &req_nonce, &req_id, 200, &headers, b"{\"messages\":[1]}").is_err());
+    }
+
+    #[test]
+    fn card_request_cooldown_persists_across_in_memory_reset() {
+        let dir = temp_dir("card-req-cooldown");
+        let svc = AppServices::open_in(dir, true).unwrap();
+        let sender_ik = "02".to_string() + &"aa".repeat(32);
+        let peer_ik = "03".to_string() + &"bb".repeat(32);
+        let t0 = 1_700_000_000_000i64;
+        assert!(should_send_card_request(&svc, &sender_ik, &peer_ik, false, t0));
+        // 10 minutes later: blocked under 6-hour auto cooldown.
+        assert!(!should_send_card_request(&svc, &sender_ik, &peer_ik, false, t0 + 10 * 60 * 1000));
+        // Simulate process restart by clearing in-memory cache: durable cache still blocks flood.
+        if let Some(m) = LAST_CARD_REQUESTED.get() {
+            m.lock().unwrap().clear();
+        }
+        assert!(!should_send_card_request(&svc, &sender_ik, &peer_ik, false, t0 + 30 * 60 * 1000));
+        // After full 6-hour cooldown: allowed again.
+        assert!(should_send_card_request(&svc, &sender_ik, &peer_ik, false, t0 + CARD_REQUEST_COOLDOWN_MS + 1));
+    }
+
+    #[test]
+    fn poll_brc29_inbox_drains_past_100_identity_card_messages_and_ingests_payment() {
+        use handcash_bitcoin::beef::Beef;
+        use handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey;
+        use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir_a = temp_dir("inbox-drain-a");
+        let dir_b = temp_dir("inbox-drain-b");
+        let svc_a = AppServices::open_in(dir_a, false).unwrap();
+        let svc_b = AppServices::open_in(dir_b, false).unwrap();
+        let phrase = "absurd avoid scissors anxiety gather lottery category door army half long cage bachelor another expect people blade school educate curtain scrub monitor lady beyond";
+        let sum_a = svc_a
+            .restore_vault(
+                "alice",
+                phrase,
+                "",
+                "Pass1234!",
+                "main",
+                handcash_primitives::keys::MnemonicScheme::Brc157,
+            )
+            .unwrap();
+        let _sum_b0 = svc_b
+            .restore_vault(
+                "bob",
+                phrase,
+                "",
+                "Pass1234!",
+                "main",
+                handcash_primitives::keys::MnemonicScheme::Brc157,
+            )
+            .unwrap();
+        let (_acc_b1, sum_b) = svc_b.create_vault_account().unwrap();
+
+        let deriver_a = svc_a.session.lock().unwrap().as_ref().unwrap().deriver.clone();
+        let (script, _, _, remit_opt) = svc_a
+            .resolve_send_recipient_detailed(&sum_b.identity_key, 139_082, &sum_a, &deriver_a)
+            .unwrap();
+        let remit = remit_opt.unwrap();
+
+        // Build a synthetic SPV-valid tx anchored on genesis.
+        let genesis_hex = concat!(
+            "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d",
+            "04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73",
+            "ffffffff0100f2052a0100000043",
+            "4104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000"
+        );
+        let genesis_raw = decode_hex(genesis_hex).unwrap();
+        let genesis_tx = Transaction::from_bytes(&genesis_raw).unwrap();
+        let genesis_txid = genesis_tx.txid_hex().unwrap();
+        let genesis_bump = handcash_bitcoin::bump::Bump {
+            block_height: 0,
+            path: vec![vec![handcash_bitcoin::bump::BumpLeaf {
+                offset: 0,
+                hash: Some(genesis_tx.txid_internal_bytes().unwrap()),
+                txid: true,
+                duplicate: false,
+            }]],
+        };
+        let dummy_pk = decode_hex(&deriver_a.root_key().public_key_hex().unwrap()).unwrap();
+        let tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: genesis_txid,
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![
+                TxOutput { satoshis: 10_000, locking_script: p2pkh_locking_script_from_pubkey(&dummy_pk) },
+                TxOutput { satoshis: 139_082, locking_script: script },
+            ],
+            lock_time: 0,
+        };
+        let mut beef = Beef::default();
+        beef.merge_raw_tx(&genesis_raw).unwrap();
+        beef.bumps.push(genesis_bump);
+        let txid = beef.merge_raw_tx(&tx.to_bytes().unwrap()).unwrap();
+        beef.link_matching_bumps();
+        let atomic = beef.to_atomic_bytes(&txid).unwrap();
+
+        // Seed 105 identity-card spam messages BEFORE the BRC-29 payment notice (row #106, past LIMIT 100).
+        let mut seeded: Vec<Value> = Vec::new();
+        let card_req_sealed = seal_peer_message(
+            deriver_a.root_key(),
+            &sum_b.identity_key,
+            IDENTITY_CARD_REQUEST,
+            "2026-12-17T10:00:00.000Z",
+        )
+        .unwrap();
+        for i in 0..105 {
+            seeded.push(json!({
+                "messageId": format!("spam-{i}"),
+                "sender": sum_a.identity_key,
+                "body": card_req_sealed,
+                "createdAt": 1_797_000_000_000i64 + i,
+            }));
+        }
+        let notice = StoredPeerBrc29Notice {
+            txid: txid.clone(),
+            output_index: 1,
+            satoshis: 139_082,
+            recipient_identity_key: sum_b.identity_key.clone(),
+            derivation_prefix: remit.derivation_prefix.clone(),
+            derivation_suffix: remit.derivation_suffix.clone(),
+            messagebox: None,
+            memo: "Past-100 payment".into(),
+            status: "delivered".into(),
+            created_at_ms: now_ms(),
+            delivered_at_ms: Some(now_ms()),
+        };
+        let pay_wire = build_brc29_payment_wire_body(&notice, Some(&atomic));
+        let pay_sealed = seal_peer_message(
+            deriver_a.root_key(),
+            &sum_b.identity_key,
+            &pay_wire,
+            "2026-12-17T10:05:00.000Z",
+        )
+        .unwrap();
+        seeded.push(json!({
+            "messageId": "pay-106",
+            "sender": sum_a.identity_key,
+            "body": pay_sealed,
+            "createdAt": 1_797_500_000_000i64,
+        }));
+
+        let inbox_state = Arc::new(Mutex::new(seeded));
+        let send_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inbox_srv = Arc::clone(&inbox_state);
+        let sends_srv = Arc::clone(&send_count);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let inbox = Arc::clone(&inbox_srv);
+                    let sends = Arc::clone(&sends_srv);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 65_536];
+                        let mut total = 0usize;
+                        loop {
+                            let Ok(n) = sock.read(&mut buf[total..]).await else { return };
+                            if n == 0 { break; }
+                            total += n;
+                            let text = String::from_utf8_lossy(&buf[..total]);
+                            if let Some(hdr_end) = text.find("\r\n\r\n") {
+                                let cl: usize = text[..hdr_end]
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if total >= hdr_end + 4 + cl {
+                                    break;
+                                }
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&buf[..total]);
+                        let first_line = req.lines().next().unwrap_or("");
+                        let body_str = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                        let (status, resp_body) = if first_line.contains("/v1/messagebox/listMessages") {
+                            let g = inbox.lock().unwrap();
+                            let page: Vec<Value> = g.iter().take(100).cloned().collect();
+                            ("200 OK", json!({ "status": "success", "messages": page }).to_string())
+                        } else if first_line.contains("/v1/messagebox/acknowledgeMessage") {
+                            let parsed: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                            let ids: HashSet<String> = parsed
+                                .get("messageIds")
+                                .and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(|v| v.as_str().map(ToString::to_string)).collect())
+                                .unwrap_or_default();
+                            let mut g = inbox.lock().unwrap();
+                            g.retain(|m| !m.get("messageId").and_then(Value::as_str).is_some_and(|id| ids.contains(id)));
+                            ("200 OK", json!({ "status": "success" }).to_string())
+                        } else if first_line.contains("/v1/messagebox/sendMessage") {
+                            sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            ("200 OK", json!({ "status": "success", "messageId": "sent-1" }).to_string())
+                        } else {
+                            ("404 Not Found", json!({ "error": "not-found" }).to_string())
+                        };
+                        let http = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = sock.write_all(http.as_bytes()).await;
+                    });
+                }
+            });
+
+            let base = format!("http://127.0.0.1:{port}");
+            let _ = svc_b.durable.set(WALLET_CONFIG_KEY, &json!({ "historyBaseUrl": base }).to_string(), false);
+            let _ = svc_a.durable.set(WALLET_CONFIG_KEY, &json!({ "historyBaseUrl": base }).to_string(), false);
+
+            // 1. Poll Bob's inbox: must drain all 105 identity-card messages AND ingest row #106!
+            let ingested = poll_active_account_brc29_inbox_inner(&svc_b, false, false).await;
+            assert_eq!(ingested, 1, "BRC-29 payment at row #106 must be ingested past 100 card requests");
+            assert!(inbox_state.lock().unwrap().is_empty(), "all 106 inbox messages must be ACKed");
+            assert!(send_count.load(std::sync::atomic::Ordering::SeqCst) <= 1, "duplicate card requests must trigger at most 1 reply");
+            let bal = svc_b.engine.read_balance(&sum_b.account_id, sum_b.generation).await.unwrap();
+            assert_eq!(bal.spendable_sats, 139_082);
+
+            // 2. Resend an already-delivered outbound BRC-29 notice from Alice.
+            let before_sends = send_count.load(std::sync::atomic::Ordering::SeqCst);
+            save_brc29_payment_notice(&svc_a, &sum_a.chain, &sum_a.identity_key, notice);
+            let resend_msg = resend_brc29_payment_notice(&svc_a, &txid).await.unwrap();
+            assert!(resend_msg.contains("139082 sats"));
+            assert_eq!(send_count.load(std::sync::atomic::Ordering::SeqCst), before_sends + 1);
+
+            server.abort();
+        });
     }
 }

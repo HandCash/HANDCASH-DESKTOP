@@ -74,14 +74,13 @@ import { isInsufficientFundsError } from './insufficientFunds'
 import { refreshFromChain } from './chainIngest'
 import { scheduleHistoryBackupPush } from './deviceSync'
 import { clearWalletProgress, getWalletProgress } from './walletProgress'
+import { defaultBsvFeeSatPerKb, estimateBsvFeeSats } from './feeModel'
 
 const ITEM_CURSOR_KEY = storageRegistry.phraseSweepCursor.key
 const GP_PAGE = 50
 /** Soft preview cap — full count continues during migrate. */
 const PREVIEW_ITEM_CAP = 5_000
 
-/** Toolbox `defaultOptions().feeModel` — mirror it so estimates match reality. */
-const DEFAULT_FEE_SAT_PER_KB = 100
 const P2PKH_INPUT_BYTES = 148
 const P2PKH_OUTPUT_BYTES = 34
 const TX_OVERHEAD_BYTES = 10
@@ -112,7 +111,7 @@ export function estimateItemMigrateCost(args: {
     1,
     Math.min(args.itemsPerTx ?? MAX_ITEMS_PER_MIGRATE_TX, MAX_ITEMS_PER_MIGRATE_TX),
   )
-  const rate = Math.max(0, args.feeRateSatPerKb ?? DEFAULT_FEE_SAT_PER_KB)
+  const rate = Math.max(0, args.feeRateSatPerKb ?? defaultBsvFeeSatPerKb())
   const fullTransactions = Math.floor(items / perTx)
   const remainder = items % perTx
   const transactionFee = (tipCount: number) => {
@@ -120,7 +119,7 @@ export function estimateItemMigrateCost(args: {
       (tipCount + 1) * P2PKH_INPUT_BYTES +
       (tipCount + 1) * P2PKH_OUTPUT_BYTES +
       TX_OVERHEAD_BYTES
-    return Math.ceil((bytes / 1000) * rate)
+    return estimateBsvFeeSats(bytes, rate)
   }
   const transactions = fullTransactions + (remainder > 0 ? 1 : 0)
   const feeSats =

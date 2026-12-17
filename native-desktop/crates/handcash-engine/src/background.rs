@@ -300,13 +300,12 @@ pub fn detect_reorg_orphans_for_header(
         if height != verified_header.height || stored_mr.trim().is_empty() {
             continue;
         }
-        if !stored_mr.eq_ignore_ascii_case(&verified_header.merkle_root) {
-            if store
+        if !stored_mr.eq_ignore_ascii_case(&verified_header.merkle_root)
+            && store
                 .mark_tx_orphaned(&txid, "Block replaced by a heavier chain", now_ms)
                 .unwrap_or(false)
-            {
-                orphaned += 1;
-            }
+        {
+            orphaned += 1;
         }
     }
     orphaned
@@ -419,13 +418,12 @@ pub(crate) fn apply_verified_reorg_branch_with_limit(
                 if height != hdr.height || stored_mr.trim().is_empty() {
                     continue;
                 }
-                if !stored_mr.eq_ignore_ascii_case(&hdr.merkle_root) {
-                    if store
+                if !stored_mr.eq_ignore_ascii_case(&hdr.merkle_root)
+                    && store
                         .mark_tx_orphaned(&txid, "Block replaced by a heavier chain", now_ms)
                         .unwrap_or(false)
-                    {
-                        orphaned += 1;
-                    }
+                {
+                    orphaned += 1;
                 }
             }
         }
@@ -941,7 +939,7 @@ pub fn ingest_discovered_address_output_with_derivation(
     }
     let outpoint = format!("{txid_low}.{vout}");
     if !store
-        .get_utxos_by_outpoints(&[outpoint.clone()])
+        .get_utxos_by_outpoints(std::slice::from_ref(&outpoint))
         .map_err(|e| e.to_string())?
         .is_empty()
     {
@@ -1062,6 +1060,120 @@ pub fn ingest_discovered_address_output_with_derivation(
     Ok(true)
 }
 
+/// Ingest a discovered receive-address output with safe `TxSourceKind::RawTx` fallback when
+/// a fetched BEEF fails SPV verification (e.g. missing historical header or pruned parent).
+/// Preserves `HC-S13-04`: the fallback never credits `mined`; it verifies txid/script/satoshis,
+/// stores the output as unconfirmed, and enqueues BUMP proof settlement.
+#[allow(clippy::too_many_arguments)]
+pub fn ingest_discovered_address_output_with_fallback(
+    store: &AccountStore,
+    address: &str,
+    expected_script: &[u8],
+    txid: &str,
+    vout: u32,
+    expected_satoshis: u64,
+    source_kind: TxSourceKind,
+    source_bytes: &[u8],
+    derivation_json: Option<String>,
+    now_ms: i64,
+) -> Result<bool, String> {
+    match ingest_discovered_address_output_with_derivation(
+        store,
+        address,
+        expected_script,
+        txid,
+        vout,
+        expected_satoshis,
+        false,
+        source_kind,
+        source_bytes,
+        derivation_json.clone(),
+        now_ms,
+    ) {
+        Ok(inserted) => Ok(inserted),
+        Err(err) if source_kind == TxSourceKind::Beef => {
+            eprintln!(
+                "[address-scan] BEEF ingest failed for {} ({err}); falling back to unconfirmed raw tx + proof poll",
+                &txid[..txid.len().min(12)]
+            );
+            let Some(raw_bytes) = Beef::from_bytes(source_bytes)
+                .ok()
+                .and_then(|b| b.find_tx(txid).cloned())
+                .and_then(|tx| tx.to_bytes().ok())
+            else {
+                return Err(err);
+            };
+            ingest_discovered_address_output_with_derivation(
+                store,
+                address,
+                expected_script,
+                txid,
+                vout,
+                expected_satoshis,
+                false,
+                TxSourceKind::RawTx,
+                &raw_bytes,
+                derivation_json,
+                now_ms,
+            )
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Ingest one known receive-address funding output (`satoshis > 1`) from an already-fetched
+/// BEEF or raw transaction, pre-fetching any BUMP headers and falling back to unconfirmed
+/// raw-tx ingest + proof polling if BEEF verification cannot yet complete.
+#[allow(clippy::too_many_arguments)]
+pub async fn ingest_single_tx_address_output_with_context(
+    ctx: &BackgroundContext,
+    address: &str,
+    txid: &str,
+    vout: u32,
+    expected_satoshis: u64,
+    source_kind: TxSourceKind,
+    source_bytes: &[u8],
+    derivation_json: Option<String>,
+) -> Result<bool, String> {
+    let addr = address.trim();
+    let expected_script = handcash_bitcoin::signer::address_to_locking_script(addr)
+        .map_err(|e| format!("invalid receive address {addr}: {e}"))?;
+    if source_kind == TxSourceKind::Beef {
+        if let Ok(parsed) = Beef::from_bytes(source_bytes) {
+            for bump in &parsed.bumps {
+                let _ = load_or_fetch_verified_header(ctx, bump.block_height).await;
+            }
+        }
+    }
+    let inserted = ingest_discovered_address_output_with_fallback(
+        &ctx.store,
+        addr,
+        &expected_script,
+        txid,
+        vout,
+        expected_satoshis,
+        source_kind,
+        source_bytes,
+        derivation_json,
+        now_ms(),
+    )?;
+    if inserted {
+        let bal = ctx.store.balance_summary().ok();
+        ctx.projector.mark_dirty(
+            &ctx.account_id,
+            ctx.generation,
+            DirtySlices {
+                balance: true,
+                items: false,
+                activity: true,
+                sync: true,
+            },
+            bal,
+        );
+    }
+    Ok(inserted)
+}
+
 /// Scan `address` for unspent BSV funding UTXOs (`satoshis > 1`) not yet in local SQLite,
 /// hydrate each from BEEF/raw tx, verify its script and value, and ingest into `AccountStore`.
 pub async fn ingest_receive_address_utxos_with_context(
@@ -1127,6 +1239,7 @@ pub async fn ingest_receive_address_utxos_with_derivation(
             break;
         }
         let Ok(src) = fetcher.fetch_tx_source(&row.txid, true).await else {
+            eprintln!("[address-scan] failed to fetch tx source for {}", &row.txid[..row.txid.len().min(12)]);
             continue;
         };
         // Pre-fetch verified headers for any BUMPs in the fetched BEEF so SPV verification
@@ -1138,21 +1251,26 @@ pub async fn ingest_receive_address_utxos_with_derivation(
                 }
             }
         }
-        if let Ok(true) = ingest_discovered_address_output_with_derivation(
+        match ingest_discovered_address_output_with_fallback(
             &ctx.store,
             addr,
             &expected_script,
             &row.txid,
             row.vout,
             row.satoshis,
-            false,
             src.kind,
             &src.bytes,
             derivation_json.clone(),
             now,
         ) {
-            summary.imported += 1;
-            summary.imported_sats = summary.imported_sats.saturating_add(row.satoshis);
+            Ok(true) => {
+                summary.imported += 1;
+                summary.imported_sats = summary.imported_sats.saturating_add(row.satoshis);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!("[address-scan] output ingest failed for {}: {err}", &row.txid[..row.txid.len().min(12)]);
+            }
         }
     }
 
@@ -1694,7 +1812,7 @@ fn drain_closure_from_local_store(
     for _ in 0..MAX_LOCAL_CLOSURE_TXS {
         let (unproven, missing) = beef.closure_unproven_and_missing(required);
         let mut candidates: Vec<String> = Vec::new();
-        for id in unproven.into_iter().chain(missing.into_iter()) {
+        for id in unproven.into_iter().chain(missing) {
             if local_checked.insert(id.clone()) {
                 candidates.push(id);
             }
@@ -2377,7 +2495,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("hc-addr-ingest-test-{}", now_ms()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        let store = AccountStore::open(&tmp.join("wallet.sqlite3"), 2).unwrap();
+        let store = AccountStore::open(tmp.join("wallet.sqlite3"), 2).unwrap();
         let sk = handcash_primitives::keys::SecretKeyBytes::from_bytes([0x42u8; 32]).unwrap();
         let addr = sk.p2pkh_address(false).unwrap();
         let expected_script = handcash_bitcoin::signer::address_to_locking_script(&addr).unwrap();
@@ -2411,22 +2529,19 @@ mod tests {
         let txid = tx.txid_hex().unwrap();
 
         // 1. Valid funding output (>1 sat, matching script & value) ingests cleanly.
-        assert_eq!(
-            ingest_discovered_address_output(
-                &store,
-                &addr,
-                &expected_script,
-                &txid,
-                0,
-                12_345,
-                true,
-                TxSourceKind::RawTx,
-                &raw,
-                1_000,
-            )
-            .unwrap(),
-            true
-        );
+        assert!(ingest_discovered_address_output(
+            &store,
+            &addr,
+            &expected_script,
+            &txid,
+            0,
+            12_345,
+            true,
+            TxSourceKind::RawTx,
+            &raw,
+            1_000,
+        )
+        .unwrap());
         let bal = store.balance_summary().unwrap();
         assert_eq!(bal.spendable_sats, 12_345);
         assert_eq!(bal.displayed_sats, 12_345);
@@ -2441,40 +2556,34 @@ mod tests {
         assert!(due_proofs.iter().any(|p| p.txid == txid));
 
         // 2. Duplicate scan is a no-op.
-        assert_eq!(
-            ingest_discovered_address_output(
-                &store,
-                &addr,
-                &expected_script,
-                &txid,
-                0,
-                12_345,
-                true,
-                TxSourceKind::RawTx,
-                &raw,
-                2_000,
-            )
-            .unwrap(),
-            false
-        );
+        assert!(!ingest_discovered_address_output(
+            &store,
+            &addr,
+            &expected_script,
+            &txid,
+            0,
+            12_345,
+            true,
+            TxSourceKind::RawTx,
+            &raw,
+            2_000,
+        )
+        .unwrap());
 
         // 3. 1-sat output is skipped (not funding).
-        assert_eq!(
-            ingest_discovered_address_output(
-                &store,
-                &addr,
-                &expected_script,
-                &txid,
-                1,
-                1,
-                true,
-                TxSourceKind::RawTx,
-                &raw,
-                2_000,
-            )
-            .unwrap(),
-            false
-        );
+        assert!(!ingest_discovered_address_output(
+            &store,
+            &addr,
+            &expected_script,
+            &txid,
+            1,
+            1,
+            true,
+            TxSourceKind::RawTx,
+            &raw,
+            2_000,
+        )
+        .unwrap());
 
         // 4. Mismatched locking script fails closed.
         assert!(ingest_discovered_address_output(
@@ -2495,22 +2604,19 @@ mod tests {
         let op = format!("{txid}.0");
         assert!(store.mark_outpoint_spent(&op, Some(&"22".repeat(32)), 3_000).unwrap());
         assert_eq!(store.balance_summary().unwrap().displayed_sats, 0);
-        assert_eq!(
-            ingest_discovered_address_output(
-                &store,
-                &addr,
-                &expected_script,
-                &txid,
-                0,
-                12_345,
-                true,
-                TxSourceKind::RawTx,
-                &raw,
-                4_000,
-            )
-            .unwrap(),
-            false
-        );
+        assert!(!ingest_discovered_address_output(
+            &store,
+            &addr,
+            &expected_script,
+            &txid,
+            0,
+            12_345,
+            true,
+            TxSourceKind::RawTx,
+            &raw,
+            4_000,
+        )
+        .unwrap());
         assert_eq!(store.balance_summary().unwrap().displayed_sats, 0);
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -2528,7 +2634,7 @@ mod tests {
             now_ms()
         ));
         let _ = std::fs::create_dir_all(&tmp);
-        let store = AccountStore::open(&tmp.join("w.sqlite3"), 2).unwrap();
+        let store = AccountStore::open(tmp.join("w.sqlite3"), 2).unwrap();
         let sk = SecretKeyBytes::from_bytes([0x42u8; 32]).unwrap();
         let deriver = KeyDeriver::new(sk);
         let own_ik = deriver.root_key().public_key_hex().unwrap().to_ascii_lowercase();
@@ -2621,7 +2727,7 @@ mod tests {
 
         // Verify the recovered UTXO's derivation_json derives the exact signing key for self_script.
         let op = format!("{txid}.1");
-        let utxo = store.get_utxos_by_outpoints(&[op.clone()]).unwrap().remove(0);
+        let utxo = store.get_utxos_by_outpoints(std::slice::from_ref(&op)).unwrap().remove(0);
         let signing_sk = crate::send::derive_utxo_signing_key(&deriver, &utxo).unwrap();
         let signing_pk = signing_sk.public_key_compressed().unwrap();
         assert_eq!(p2pkh_locking_script_from_pubkey(&signing_pk), self_script);
@@ -2671,7 +2777,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("hc-reorg-guard-test-{}", now_ms()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        let store = AccountStore::open(&tmp.join("w.sqlite3"), 2).unwrap();
+        let store = AccountStore::open(tmp.join("w.sqlite3"), 2).unwrap();
         let base_t = 1_700_000_000u32;
         let test_limit = [0xffu8; 32];
 
@@ -2758,7 +2864,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("hc_bsv_recv_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        let store = AccountStore::open(&tmp.join("wallet.sqlite"), 3).unwrap();
+        let store = AccountStore::open(tmp.join("wallet.sqlite"), 3).unwrap();
 
         let root_sk = handcash_primitives::keys::SecretKeyBytes::from_bytes([0x33u8; 32]).unwrap();
         let deriver = handcash_primitives::keys::KeyDeriver::new(root_sk);
@@ -2814,6 +2920,69 @@ mod tests {
         assert_eq!(utxos.len(), 1);
         assert_eq!(utxos[0].satoshis, 12_345);
         assert_eq!(utxos[0].derivation_json.as_deref(), Some(deriv.as_str()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn beef_ingest_failure_falls_back_to_unconfirmed_raw_tx_and_enqueues_proof() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hc-bg-beef-fallback-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let store = AccountStore::open(&tmp.join("w.sqlite3"), 2).unwrap();
+        let root = handcash_primitives::keys::SecretKeyBytes::from_hex(&"55".repeat(32)).unwrap();
+        let addr = root.p2pkh_address(false).unwrap();
+        let script = handcash_bitcoin::signer::address_to_locking_script(&addr).unwrap();
+
+        // Build a BEEF with an unverified parent (no BUMP / no parent body), which fails strict
+        // verify_beef_spv_in_store. Fallback must still verify txid/script/sats and record as
+        // unconfirmed with a queued proof request (never mined).
+        let tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "cc".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 213_068,
+                locking_script: script.clone(),
+            }],
+            lock_time: 0,
+        };
+        let txid = tx.txid_hex().unwrap();
+        let mut beef = Beef::default();
+        beef.merge_raw_tx(&tx.to_bytes().unwrap()).unwrap();
+        let beef_bytes = beef.to_bytes().unwrap();
+
+        let inserted = ingest_discovered_address_output_with_fallback(
+            &store,
+            &addr,
+            &script,
+            &txid,
+            0,
+            213_068,
+            TxSourceKind::Beef,
+            &beef_bytes,
+            None,
+            9_000,
+        )
+        .unwrap();
+        assert!(inserted);
+
+        let utxos = store.list_spendable_funding_utxos().unwrap();
+        assert_eq!(utxos.len(), 1);
+        assert_eq!(utxos[0].txid, txid);
+        assert_eq!(utxos[0].satoshis, 213_068);
+        // Proof request queued; tx is NOT falsely marked mined (`HC-S13-04`).
+        let pending = store.list_due_proof_requests(9_001, 10).unwrap();
+        assert!(pending.iter().any(|p| p.txid == txid));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

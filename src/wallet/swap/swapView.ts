@@ -59,6 +59,7 @@ const TONES: Record<string, SwapTone> = {
   created: 'stopped',
   'pay-failed': 'stopped',
   overdue: 'stopped',
+  failed: 'stopped',
   declined: 'stopped',
   expired: 'stopped',
   missed: 'stopped',
@@ -91,6 +92,7 @@ const title = (from: SwapAsset, pay: bigint, to: SwapAsset, receive: bigint) => 
 /** Where an Exolix exchange stands, in words. */
 export function exolixStatusText(record: SwapRecord): string {
   if (record.stage === 'created') return 'Opened, deposit not paid'
+  if (record.stage === 'paying') return 'Sending deposit to Exolix'
   if (record.stage === 'pay-failed') return `Deposit not paid${record.error ? ` — ${record.error}` : ''}`
   switch (record.status) {
     case 'wait':
@@ -108,6 +110,10 @@ export function exolixStatusText(record: SwapRecord): string {
       return 'Expired at Exolix'
     case 'refunded':
       return 'Refunded to this wallet'
+    case 'hold':
+      return 'Held by Exolix for review'
+    case 'failed':
+      return 'Exchange failed at Exolix'
   }
 }
 

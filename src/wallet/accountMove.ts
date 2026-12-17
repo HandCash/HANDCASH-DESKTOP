@@ -30,6 +30,7 @@ import {
 import { accountMoveMachine, type AccountMovePhase, type MoveFailure, type RecordView } from './accountMoveMachine'
 import { appendAppLog } from './appLog'
 import { createDirectHandover } from './directHandover'
+import { beginHoldingTransition } from './historyHostGuard'
 import { isHoldingFresh, noteHoldingGap, noteHoldingServed } from './holdingFreshness'
 import type { ListedMessage } from './messageTransport'
 import {
@@ -118,7 +119,7 @@ const FAILURE_COPY: Record<MoveFailure, string> = {
   'host-unreachable':
     'HandCash could not reach your backup host to move this wallet. Check your connection or Settings → History backup and try again.',
   'host-unsupported':
-    'Your backup host cannot record which device holds a wallet, so it cannot move. Update your backup host in Settings → History backup.',
+    'Backup is off, or your backup host cannot record which device holds a wallet, so this wallet cannot move. Turn on HandCash history, or use a host that supports holder records, in Settings → History backup on both devices.',
   'channel-unreachable':
     'HandCash could not ask your other device for this wallet. Check the connection and try again.',
   'take-unavailable': 'HandCash could not move this wallet here. Check the connection and try again.',
@@ -164,7 +165,17 @@ function poll(every: number, tick: () => Promise<boolean | void>): () => void {
  * caller then opens the account with `arrived`, which merges its history
  * backup before anything spends.
  */
-export async function moveAccountHere(args: {
+export async function moveAccountHere(args: MoveArgs): Promise<MoveResult> {
+  // The backup host must not change under a running move (`historyHostGuard.ts`).
+  const endTransition = beginHoldingTransition()
+  try {
+    return await runMoveAccountHere(args)
+  } finally {
+    endTransition()
+  }
+}
+
+type MoveArgs = {
   master: VaultMaster
   index: number
   onPhase?: (phase: AccountMovePhase) => void
@@ -172,7 +183,9 @@ export async function moveAccountHere(args: {
   channel?: HoldingChannel
   link?: DirectLink | null
   pollMs?: number
-}): Promise<MoveResult> {
+}
+
+async function runMoveAccountHere(args: MoveArgs): Promise<MoveResult> {
   const started = Date.now()
   const { master, index } = args
   const io = args.io ?? (await defaultHolderIo())
@@ -330,18 +343,23 @@ async function acceptAndRelease(
   request: { nonce: string; deviceId: string; via: 'direct' | 'box' },
   reply: (body: string) => Promise<'direct' | 'box'>,
 ): Promise<ServeOutcome> {
-  const accept = signReleaseAccept(target.rootKeyHex, { deviceId: target.deviceId, nonce: request.nonce })
-  const answered = await reply(JSON.stringify(accept))
-  appendAppLog(
-    'info',
-    `[account-holding] a${target.index} release requested by ${request.deviceId.slice(0, 8)} (${request.via}) — accepted (${answered})`,
-  )
+  const endTransition = beginHoldingTransition()
   try {
-    await target.release(request.deviceId)
-    return { kind: 'released', to: request.deviceId }
-  } catch (error) {
-    appendAppLog('warn', `[account-holding] a${target.index} release after accept failed: ${messageOf(error)}`)
-    return { kind: 'release-failed', reason: messageOf(error) }
+    const accept = signReleaseAccept(target.rootKeyHex, { deviceId: target.deviceId, nonce: request.nonce })
+    const answered = await reply(JSON.stringify(accept))
+    appendAppLog(
+      'info',
+      `[account-holding] a${target.index} release requested by ${request.deviceId.slice(0, 8)} (${request.via}) — accepted (${answered})`,
+    )
+    try {
+      await target.release(request.deviceId)
+      return { kind: 'released', to: request.deviceId }
+    } catch (error) {
+      appendAppLog('warn', `[account-holding] a${target.index} release after accept failed: ${messageOf(error)}`)
+      return { kind: 'release-failed', reason: messageOf(error) }
+    }
+  } finally {
+    endTransition()
   }
 }
 

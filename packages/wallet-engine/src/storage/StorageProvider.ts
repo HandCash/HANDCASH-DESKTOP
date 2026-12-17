@@ -174,7 +174,7 @@ export abstract class StorageProvider extends StorageReaderWriter implements Wal
     managedChangePolicy: ManagedChangePolicy
   } {
     const opts = {
-      feeModel: { model: 'sat/kb' as const, value: 100 },
+      feeModel: { ...DEFAULT_STORAGE_FEE_MODEL },
       commissionSatoshis: 0,
       commissionPubKeyHex: undefined,
       actionBatchMaxReservedOutputs: 256,
@@ -1975,10 +1975,14 @@ export interface StorageProviderOptions extends StorageReaderWriterOptions {
   managedChangePolicy?: ManagedChangePolicyOptions
 }
 
+export const DEFAULT_STORAGE_FEE_MODEL: Readonly<StorageFeeModel> = Object.freeze({
+  model: 'sat/kb',
+  value: 100
+})
+
 export function validateStorageFeeModel(v?: StorageFeeModel): StorageFeeModel {
   const r: StorageFeeModel = {
-    model: 'sat/kb',
-    value: 100
+    ...DEFAULT_STORAGE_FEE_MODEL
   }
   if (typeof v === 'object') {
     if (v.model !== 'sat/kb') throw new WERR_INVALID_PARAMETER('StorageFeeModel.model', '"sat/kb"')

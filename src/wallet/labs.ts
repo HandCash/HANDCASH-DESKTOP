@@ -6,7 +6,14 @@ import { durableGetItem, durableSetItem } from './durableStorage'
  * turns them on on this device. Unknown or unreadable state reads as off, and
  * a wallet wipe clears the record, so every flag returns to off.
  */
-export type LabFeatureId = 'localHandCashHosts' | 'arcUsdc' | 'solana'
+export type LabFeatureId =
+  | 'localHandCashHosts'
+  | 'arcUsdc'
+  | 'solana'
+  | 'p2pChatCalls'
+  | 'inAppBrowser'
+  | 'p2pAtomicSwaps'
+  | 'developerTools'
 
 export type LabFeature = {
   id: LabFeatureId
@@ -32,6 +39,30 @@ export const LAB_FEATURES: readonly LabFeature[] = [
     label: 'Solana & SPL tokens',
     description:
       'Experimental: hold, send and receive SOL and SPL tokens with per-account Ed25519 keys over a direct Solana RPC (never routed through HandCash servers).',
+  },
+  {
+    id: 'p2pChatCalls',
+    label: 'P2P chat & calls',
+    description:
+      'Experimental: encrypted peer-to-peer messaging and call signaling over BRC-33/78. Off by default; Friends and peer payments stay in core.',
+  },
+  {
+    id: 'inAppBrowser',
+    label: 'In-app browser',
+    description:
+      'Experimental: open connected apps and web links inside HandCash’s isolated in-app browser instead of your system browser.',
+  },
+  {
+    id: 'p2pAtomicSwaps',
+    label: 'P2P atomic swaps',
+    description:
+      'Experimental: direct wallet-to-wallet HTLC swap offer book and standing offers. Standard Exolix swaps stay in core.',
+  },
+  {
+    id: 'developerTools',
+    label: 'Developer tools',
+    description:
+      'Internal diagnostics: live statechart inspector and signed chart apps in Settings.',
   },
 ]
 

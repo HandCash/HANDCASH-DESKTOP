@@ -53,6 +53,11 @@ fn sample_bnt_snapshot() -> WalletSnapshot {
         supply_size: None,
         supply_issued_units: None,
         supply_issued_members: None,
+        ipt_phase: None,
+        ipt_status: None,
+        ipt_pending_count: 0,
+        ipt_is_issuer: false,
+        ipt_beacon_tip: None,
     }]);
     snap
 }

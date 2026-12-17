@@ -10,6 +10,9 @@ import {
   resolveHandCashHistoryBackupUrl,
 } from './serviceDirectory'
 import { HANDCASH_BACKUP_SERVICE_IDENTITY_KEY } from './handcashTrustRoot'
+import { HistoryHostChangeBlockedError, historyHostChangeRefusal } from './historyHostGuard'
+
+export { HistoryHostChangeBlockedError }
 
 const KEY = storageRegistry.historyBackup.key
 
@@ -167,8 +170,7 @@ export function getHistoryBackupPrefs(): HistoryBackupPrefs {
   }
 }
 
-export function setHistoryBackupPrefs(patch: Partial<HistoryBackupPrefs>): HistoryBackupPrefs {
-  const current = getHistoryBackupPrefs()
+function prefsAfter(current: HistoryBackupPrefs, patch: Partial<HistoryBackupPrefs>): HistoryBackupPrefs {
   const nextBaseUrl =
     patch.baseUrl !== undefined ? normalizeBaseUrl(patch.baseUrl) : current.baseUrl
   let nextServiceKey = current.serviceIdentityKey ?? null
@@ -180,11 +182,38 @@ export function setHistoryBackupPrefs(patch: Partial<HistoryBackupPrefs>): Histo
         ? activeHandCashBackupServiceIdentityKey()
         : null
   }
-  const next: HistoryBackupPrefs = {
+  return {
     ...current,
     ...patch,
     baseUrl: nextBaseUrl,
     serviceIdentityKey: nextServiceKey,
+  }
+}
+
+/** The prefs a write of `patch` would produce, without writing anything. */
+export function previewHistoryBackupPrefs(patch: Partial<HistoryBackupPrefs>): HistoryBackupPrefs {
+  return prefsAfter(getHistoryBackupPrefs(), patch)
+}
+
+/**
+ * Write prefs. Changing or clearing the backup host throws
+ * {@link HistoryHostChangeBlockedError} while another install holds one of the
+ * vault's wallets or a move is running (`historyHostGuard.ts`); use
+ * `changeHistoryHost` for the full, checked change. `skipHostGuard` is for
+ * putting a host back after a failed change.
+ */
+export function setHistoryBackupPrefs(
+  patch: Partial<HistoryBackupPrefs>,
+  opts: { skipHostGuard?: boolean } = {},
+): HistoryBackupPrefs {
+  const current = getHistoryBackupPrefs()
+  const next = prefsAfter(current, patch)
+  if (!opts.skipHostGuard && (patch.baseUrl !== undefined || patch.serviceIdentityKey !== undefined)) {
+    const refusal = historyHostChangeRefusal(
+      resolveHistoryBackupBaseUrl(current),
+      resolveHistoryBackupBaseUrl(next),
+    )
+    if (refusal) throw new HistoryHostChangeBlockedError(refusal)
   }
   const ownKey = accountLocalKey(KEY)
   const vaultKey = vaultLocalKey(KEY)

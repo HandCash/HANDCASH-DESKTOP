@@ -972,6 +972,8 @@ pub struct OwnLeg {
     pub funding: Option<FundingRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_raw_tx: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_broadcast: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub funding_started_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2123,6 +2125,7 @@ async fn fund_own_leg(
         }
         update_swap(services, &r.terms.swap_id, |x| {
             x.own.funding = Some(f_ref.clone());
+            x.own.pending_broadcast = true;
             x.own.funding_started_at = Some(now_ms());
             true
         });
@@ -2133,7 +2136,12 @@ async fn fund_own_leg(
             .map_err(|e| e.to_string())?
         {
             handcash_engine::RebroadcastResult::Accepted { .. }
-            | handcash_engine::RebroadcastResult::Queued { .. } => {}
+            | handcash_engine::RebroadcastResult::Queued { .. } => {
+                update_swap(services, &r.terms.swap_id, |x| {
+                    x.own.pending_broadcast = false;
+                    true
+                });
+            }
             handcash_engine::RebroadcastResult::Rejected { reason, .. }
             | handcash_engine::RebroadcastResult::Unavailable { reason, .. } => {
                 return Err(format!("Prepared BSV swap lock failed to broadcast: {reason}"));
@@ -2227,6 +2235,7 @@ async fn fund_own_leg(
             update_swap(services, &r.terms.swap_id, |x| {
                 x.own.funding = Some(f_ref.clone());
                 x.own.pending_raw_tx = Some(raw_hex.clone());
+                x.own.pending_broadcast = true;
                 x.own.funding_started_at = Some(now_ms());
                 true
             });
@@ -2243,6 +2252,7 @@ async fn fund_own_leg(
         );
         update_swap(services, &r.terms.swap_id, |x| {
             x.own.pending_raw_tx = None;
+            x.own.pending_broadcast = false;
             true
         });
         (f_ref, None)
@@ -3598,6 +3608,13 @@ async fn serve_settle_box(
 // Advance One Swap & Background Service Runner (`settleRunner.ts`)
 // ---------------------------------------------------------------------------
 
+/// True only once the pre-persisted own lock tx has actually been broadcast (`HC-S23-03`).
+/// While `pending_raw_tx` is present or `pending_broadcast` is true, the swap remains unfunded so
+/// `next_settle_step` retries `SettleStep::Fund` using the persisted tx without double-spending.
+pub fn own_funding_broadcast(own: &OwnLeg) -> bool {
+    own.funding.is_some() && own.pending_raw_tx.is_none() && !own.pending_broadcast
+}
+
 async fn advance_one_swap(
     services: &Arc<AppServices>,
     summary: &SessionSummary,
@@ -3606,8 +3623,9 @@ async fn advance_one_swap(
     endpoints: &SettleEndpoints,
 ) {
     let swap_id = record.terms.swap_id.clone();
+    let own_funded = own_funding_broadcast(&record.own);
     let mut snap = SwapSettleMachine::resolve_state(phase_from_str(record.phase.as_deref()));
-    if snap.value == SwapSettleState::Locking && record.own.funding.is_some() {
+    if snap.value == SwapSettleState::Locking && own_funded {
         snap = SwapSettleMachine::transition(&snap, SwapSettleEvent::Ok);
     }
     if matches!(
@@ -3636,7 +3654,7 @@ async fn advance_one_swap(
     if let Some(ref ag) = agreed {
         if record.peer.funding.is_none()
             && record.declined.is_none()
-            && (record.role == SwapRole::Maker || record.own.funding.is_some())
+            && (record.role == SwapRole::Maker || own_funded)
         {
             if let Ok((pm, pf)) = leg_outputs(ag, peer_leg_id(record.role)) {
                 if let Some(found) =
@@ -3673,7 +3691,7 @@ async fn advance_one_swap(
     let mut peer_sighting: Option<LockSighting> = None;
     let mut own_sighting: Option<LockSighting> = None;
 
-    if let (Some(ref ag), Some(ref of)) = (&agreed, &record.own.funding) {
+    if let (Some(ref ag), Some(ref of)) = (&agreed, own_funded.then_some(record.own.funding.as_ref()).flatten()) {
         if let Ok((om, ofee)) = leg_outputs(ag, own_leg_id(record.role)) {
             if !record.own.buried && !record.own.refunded {
                 own_sighting = Some(
@@ -3895,7 +3913,7 @@ async fn advance_one_swap(
         own_on_bsv: own_leg.chain == MarketCoin::Bsv,
         peer_chain_time,
         own: LegFacts {
-            funded: record.own.funding.is_some(),
+            funded: own_funded,
             buried: record.own.buried,
             claimed: false,
             refunded: record.own.refunded,
@@ -3906,7 +3924,7 @@ async fn advance_one_swap(
                 .is_some_and(|rfs| !rfs.is_empty() && rfs.iter().all(|x| x.cosig.is_some())),
             fee_unspent: matches!(fee_spend, Some(LegSpend::Unspent)),
             unsent: false,
-            started: record.own.funding.is_none() && record.own.funding_started_at.is_some(),
+            started: !own_funded && record.own.funding_started_at.is_some(),
         },
         peer: LegFacts {
             funded: record.peer.funding.is_some() && record.peer.refused.is_none(),
@@ -3925,7 +3943,7 @@ async fn advance_one_swap(
             x.last_error = None;
             true
         });
-        if for_what == SettleWait::PeerFunding {
+        if for_what == SettleWait::PeerFunding && own_funded {
             if let Some(ref f) = record.own.funding {
                 let stale = record
                     .own
@@ -4255,7 +4273,7 @@ pub fn swap_tone(state: &str) -> &'static str {
     match state {
         "success" | "swapped" => "done",
         "refunded" => "returned",
-        "created" | "pay-failed" | "overdue" | "declined" | "expired" | "missed" | "unsent"
+        "created" | "pay-failed" | "overdue" | "failed" | "declined" | "expired" | "missed" | "unsent"
         | "refused" => "stopped",
         _ => "moving",
     }
@@ -5074,5 +5092,98 @@ mod tests {
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hc_s23_03_unbroadcast_pre_persisted_lock_retries_fund_instead_of_marking_funded() {
+        let mut own = OwnLeg::default();
+        assert!(!own_funding_broadcast(&own));
+        own.funding = Some(FundingRef {
+            txid: "aa".repeat(32),
+            main: 0,
+            fee: None,
+            beef: None,
+        });
+        // Non-BSV pre-broadcast crash leaves pending_raw_tx + pending_broadcast set.
+        own.pending_raw_tx = Some("02000000".into());
+        own.pending_broadcast = true;
+        assert!(!own_funding_broadcast(&own));
+
+        // BSV pre-broadcast crash leaves pending_broadcast set without pending_raw_tx.
+        own.pending_raw_tx = None;
+        assert!(!own_funding_broadcast(&own));
+
+        // SwapSettleMachine stays in Locking and accepts Fund retry while unbroadcast.
+        let snap = SwapSettleMachine::resolve_state(SwapSettleState::Locking);
+        assert!(SwapSettleMachine::can(&snap, &SwapSettleEvent::Fund));
+
+        // Clearing both after broadcast marks the lock funded.
+        own.pending_broadcast = false;
+        assert!(own_funding_broadcast(&own));
+        assert_eq!(swap_tone("failed"), "stopped");
+    }
+
+    #[test]
+    fn hc_s23_04_v1_bsv_refund_cosig_roundtrip_and_tamper_rejection() {
+        let refund_key = SecretKeyBytes::from_bytes([0x31u8; 32]).unwrap();
+        let cosign_key = SecretKeyBytes::from_bytes([0x42u8; 32]).unwrap();
+        let claim_key = SecretKeyBytes::from_bytes([0x53u8; 32]).unwrap();
+        let refund_pub: [u8; 33] = decode_hex(&refund_key.public_key_hex().unwrap()).unwrap().try_into().unwrap();
+        let cosign_pub: [u8; 33] = decode_hex(&cosign_key.public_key_hex().unwrap()).unwrap().try_into().unwrap();
+        let claim_pub: [u8; 33] = decode_hex(&claim_key.public_key_hex().unwrap()).unwrap().try_into().unwrap();
+        let locktime = 1_800_100_000u32;
+        let script = htlc_script(
+            MarketCoin::Bsv,
+            &HtlcTerms {
+                hash: [0x99u8; 32],
+                claim_pub,
+                refund_pub,
+                locktime,
+                cosign_pub: Some(cosign_pub),
+            },
+        )
+        .unwrap();
+        let coin = HtlcCoin {
+            txid: "ab".repeat(32),
+            vout: 0,
+            amount: 100_000,
+            script,
+        };
+        let to_script = p2pkh_locking_script_from_pubkey(&refund_pub);
+        let val = bsv_refund_value(coin.amount);
+        assert!(val > 0 && val < coin.amount);
+
+        let cosig_hex = cosign_bsv_refund(&coin, &to_script, val, locktime, &cosign_key).unwrap();
+        assert!(bsv_cosign_valid(&coin, &to_script, val, locktime, &cosign_pub, &cosig_hex));
+
+        // Tampering with funded outpoint, value, locktime, or cosigner must fail verification (`HC-S23-04`).
+        let mut wrong_txid = coin.clone();
+        wrong_txid.txid = "cd".repeat(32);
+        assert!(!bsv_cosign_valid(&wrong_txid, &to_script, val, locktime, &cosign_pub, &cosig_hex));
+        let mut wrong_vout = coin.clone();
+        wrong_vout.vout = 1;
+        assert!(!bsv_cosign_valid(&wrong_vout, &to_script, val, locktime, &cosign_pub, &cosig_hex));
+        assert!(!bsv_cosign_valid(&coin, &to_script, val - 1, locktime, &cosign_pub, &cosig_hex));
+        assert!(!bsv_cosign_valid(&coin, &to_script, val, locktime + 1, &cosign_pub, &cosig_hex));
+        assert!(!bsv_cosign_valid(&coin, &to_script, val, locktime, &claim_pub, &cosig_hex));
+
+        // Building the v1 BSV refund spend binds the exact fixed value, locktime, and cosig.
+        let cosig_bytes = decode_hex(&cosig_hex).unwrap();
+        let signed = sign_htlc_spend(
+            MarketCoin::Bsv,
+            std::slice::from_ref(&coin),
+            &to_script,
+            &refund_key,
+            &HtlcSpendPath::Refund {
+                locktime,
+                cosigs: Some(vec![cosig_bytes]),
+            },
+            Some(val),
+            BSV_FEE_PER_BYTE,
+        )
+        .unwrap();
+        assert_eq!(signed.value, val);
+        assert_eq!(signed.tx.locktime, locktime);
+        assert_eq!(*signed.tx.inputs[0].script_sig.last().unwrap(), 0x00); // OP_0 selects OP_ELSE refund branch
     }
 }

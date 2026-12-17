@@ -23,6 +23,7 @@ import {
   type LtcTx,
 } from '../ltc/litecoin'
 import { legacySighash } from '../doge/dogecoin'
+import { DEFAULT_BSV_FEE_SAT_PER_BYTE } from '../feeModel'
 import type { SwapAsset } from './assets'
 
 /**
@@ -332,8 +333,8 @@ export function htlcSpendTx(chain: SwapAsset, coins: readonly HtlcCoin[], to: By
   }
 }
 
-/** BSV miners take 100 satoshis per kB, as the wallet's own builds pay. */
-export const BSV_FEE_PER_BYTE = 0.1
+/** BSV miners take the Toolbox default fee rate (100 sat/kB = 0.1 sat/byte). */
+export const BSV_FEE_PER_BYTE = DEFAULT_BSV_FEE_SAT_PER_BYTE
 
 /**
  * Sign and complete a spend of HTLC `coins` to `to`, paying `feeRate` per

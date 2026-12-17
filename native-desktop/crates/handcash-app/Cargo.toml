@@ -18,6 +18,8 @@ aeon = ["dep:aeon-native", "dep:aeon-servo", "dep:png", "dep:image", "dep:resvg"
 servo = ["aeon", "aeon-servo/servo"]
 # Mobile runtime/platform opt-in for Android and iOS builds.
 mobile = []
+# Opt-in non-default feature allowing localhost/preprod dev origins in release builds.
+dev-origins = ["handcash-shell/dev-origins"]
 
 [[bin]]
 name = "handcash-desktop"

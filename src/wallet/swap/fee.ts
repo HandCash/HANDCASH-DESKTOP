@@ -2,7 +2,7 @@ import type { SwapAsset } from './assets'
 import type { SignedSwapOffer } from './offer'
 
 /**
- * HandCash's cut of a direct swap, success only: 0.5% of one leg, paid by a
+ * HandCash's cut of a direct swap, success only: 0.33% of one leg, paid by a
  * third hash-locked output on that leg (`settle.ts`). The BSV leg carries it
  * when there is one, else the maker's; the taker bears it either way.
  */
@@ -23,10 +23,10 @@ export const DIRECT_CLAIM_COST: Record<SwapAsset, bigint> = {
 }
 
 /** HandCash's swap fee key: claims fee outputs once their swap has happened (BRC-CLOUD `swapFees.js`). */
-export const HANDCASH_SWAP_FEE_PUB = '03a7844691b951beb4261441a53e5248fba582babb72ce189e8b21e8dfe8442487'
+export const HANDCASH_SWAP_FEE_PUB = '03e89e3d48736fb60577fb7f19f5d7e78317cb5dad64ba5148bf4bff9938b409e1'
 
 /** HandCash's cut of a direct swap, in basis points of the fee leg. */
-export const SWAP_FEE_BPS = 50n
+export const SWAP_FEE_BPS = 33n
 /** No fee output smaller than this many of its own claim transactions. */
 const FEE_FLOOR_CLAIMS = 10n
 
@@ -35,7 +35,7 @@ export function feeLegOf(offer: Pick<SignedSwapOffer, 'give' | 'get'>): SwapLegI
   return offer.get === 'bsv' ? 'taker' : 'maker'
 }
 
-/** The cut on a swap of `pay` for `receive`: 0.5% of the fee leg, or none below the floor. */
+/** The cut on a swap of `pay` for `receive`: 0.33% of the fee leg, or none below the floor. */
 export function swapFee(offer: Pick<SignedSwapOffer, 'give' | 'get'>, pay: bigint, receive: bigint): SwapFee | null {
   const leg = feeLegOf(offer)
   const chain = leg === 'taker' ? offer.get : offer.give

@@ -1,4 +1,5 @@
 import { errorText } from '../errorText'
+import { isLabEnabled } from '../labs'
 import { createActor } from 'xstate'
 import { swapSettleMachine, type SwapSettleEvent, type SwapSettlePhase } from '../../machines/swapSettleMachine'
 import { SWAP_ASSET_INFO, unitsToDecimal } from './assets'
@@ -302,7 +303,10 @@ export async function serveSwapSettle(opts?: { force?: boolean }): Promise<void>
   serving = true
   const startedAt = now
   try {
-    if (box) {
+    // Settlement runs for any swap in flight or offer still open, even with the Labs maker UX off;
+    // an idle wallet with neither stays off the box.
+    const serveNeeded = isLabEnabled('p2pAtomicSwaps') || Object.values(readSettleState().offers).some((o) => o.state === 'open') || activeSwaps().length > 0
+    if (box && serveNeeded) {
       boxPolledAt = now
       await serveBox(active, (swapId) => {
         if (swapId) checkAt.delete(swapId)
@@ -310,10 +314,12 @@ export async function serveSwapSettle(opts?: { force?: boolean }): Promise<void>
     }
     if (tick) {
       tickedAt = now
-      for (const record of activeSwaps()) {
-        if (!opts?.force && (checkAt.get(record.terms.swapId) ?? 0) > Date.now()) continue
-        const step = await advance(active, record)
-        checkAt.set(record.terms.swapId, Date.now() + recheckAfter(step))
+      if (serveNeeded) {
+        for (const record of activeSwaps()) {
+          if (!opts?.force && (checkAt.get(record.terms.swapId) ?? 0) > Date.now()) continue
+          const step = await advance(active, record)
+          checkAt.set(record.terms.swapId, Date.now() + recheckAfter(step))
+        }
       }
       if (followedSwapRecords().length > 0) await refreshSwapRecords()
     }

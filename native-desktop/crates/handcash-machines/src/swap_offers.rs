@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use crate::bnt_holdings::{CacheState, CacheView};
 use crate::{HandCashChart, Snapshot, StateValue, Statechart};
 
-pub const SWAP_FEE_BPS: u128 = 50;
+pub const SWAP_FEE_BPS: u128 = 33;
 const FEE_FLOOR_CLAIMS: u128 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

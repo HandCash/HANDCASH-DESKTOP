@@ -11,7 +11,7 @@ use crate::scan_login::{
 use crate::state::SessionSummary;
 use aeon_native::{ImageAttr, NodeId, TreeBuilder};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthFormState {
     pub mode: AuthFormMode,
     pub handle: String,
@@ -22,6 +22,21 @@ pub struct AuthFormState {
     pub pending_backup_phrase: Option<String>,
     pub pending_backup_summary: Option<SessionSummary>,
     pub pending_backup_copied: bool,
+}
+
+impl std::fmt::Debug for AuthFormState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthFormState")
+            .field("mode", &self.mode)
+            .field("handle", &self.handle)
+            .field("password", &"[REDACTED]")
+            .field("mnemonic", &"[REDACTED]")
+            .field("error", &self.error)
+            .field("pending_backup_phrase", &self.pending_backup_phrase.as_ref().map(|_| "[REDACTED]"))
+            .field("pending_backup_summary", &self.pending_backup_summary)
+            .field("pending_backup_copied", &self.pending_backup_copied)
+            .finish()
+    }
 }
 
 impl Default for AuthFormState {

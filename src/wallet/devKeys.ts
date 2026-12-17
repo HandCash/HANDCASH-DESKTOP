@@ -51,9 +51,9 @@ import {
   type WalletRuntime,
 } from './walletRuntime'
 
+import { estimateBsvFeeSats } from './feeModel'
+
 export const DEV_KEY_PROTOCOL: WalletProtocol = [2, 'handcash server wallet']
-/** Toolbox `defaultOptions().feeModel`. */
-const FEE_SAT_PER_KB = 100
 const PAGE = 1000
 
 const KEY = storageRegistry.devKeys.key
@@ -746,7 +746,7 @@ export async function fundDevWallet(n: number, satoshis: number): Promise<{ txid
 
 /** Fee the server's funding needs: every money input plus payment and change. */
 function recoverFee(moneyOutputs: number): number {
-  return Math.ceil(((10 + 148 * moneyOutputs + 34 * 2) * FEE_SAT_PER_KB) / 1000)
+  return estimateBsvFeeSats(10 + 148 * moneyOutputs + 34 * 2)
 }
 
 export function planDevWalletRecover(

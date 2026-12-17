@@ -404,6 +404,11 @@ fn bnt_nfts_render_as_cards_and_bnt_tokens_are_selectable_and_openable() {
             supply_size: None,
             supply_issued_units: None,
             supply_issued_members: None,
+            ipt_phase: None,
+            ipt_status: None,
+            ipt_pending_count: 0,
+            ipt_is_issuer: false,
+            ipt_beacon_tip: None,
         },
         handcash_app::bnt_native::SnapshotBntAsset {
             asset_id: tok_id.clone(),
@@ -425,6 +430,11 @@ fn bnt_nfts_render_as_cards_and_bnt_tokens_are_selectable_and_openable() {
             supply_size: None,
             supply_issued_units: None,
             supply_issued_members: None,
+            ipt_phase: None,
+            ipt_status: None,
+            ipt_pending_count: 0,
+            ipt_is_issuer: false,
+            ipt_beacon_tip: None,
         },
     ]);
 
@@ -677,6 +687,11 @@ fn item_details_has_open_in_market_and_no_in_app_listing_and_send_defaults_to_us
         supply_size: None,
         supply_issued_units: None,
         supply_issued_members: None,
+        ipt_phase: None,
+        ipt_status: None,
+        ipt_pending_count: 0,
+        ipt_is_issuer: false,
+        ipt_beacon_tip: None,
     });
     bnt_snap.bnt_assets = Arc::new(bnt_assets);
     let dom_bnt = VirtualDom::new_with_props(BntDockHarness, BntDockHarnessProps { snap: bnt_snap });

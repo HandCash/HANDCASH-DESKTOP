@@ -10,6 +10,7 @@ import { getActiveWallet } from './session'
  */
 import { appendAppLog } from './appLog'
 import {
+  HistoryHostChangeBlockedError,
   getHistoryBackupPrefs,
   historyBackupObjectUrl,
   resolveHistoryBackupBaseUrl,
@@ -86,7 +87,12 @@ export function ensureHistoryBackupUrlFromConfig(): string {
   // Explicit "no backup" — do not promote a leftover / setup URL into active sync.
   if (cfg.mode === 'none') return ''
   if (cfg.historyBaseUrl.trim()) {
-    setHistoryBackupPrefs({ baseUrl: cfg.historyBaseUrl.trim(), lastError: null })
+    try {
+      setHistoryBackupPrefs({ baseUrl: cfg.historyBaseUrl.trim(), lastError: null })
+    } catch (error) {
+      // The host is held in place by another device's wallet; keep using it.
+      if (!(error instanceof HistoryHostChangeBlockedError)) throw error
+    }
     return resolveHistoryBackupBaseUrl()
   }
   return ''

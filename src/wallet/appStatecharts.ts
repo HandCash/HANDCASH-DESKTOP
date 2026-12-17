@@ -630,7 +630,7 @@ const SWAP = `stateDiagram-v2
   quoting --> quoted : routes ranked (direct offers paying ≥ Exolix, best then oldest · Exolix, custodial · worse direct); default = first
   quoting --> refused : bad-request | no-route (no verified offer covers it; Exolix below-min / above-max / unavailable) | failed
   quoted --> quoted : PICK (another ranked route)
-  quoted --> reviewing : REVIEW (any ranked route; direct shows the 0.5% fee and lock times)
+  quoted --> reviewing : REVIEW (any ranked route; direct shows the 0.33% fee and lock times)
   reviewing --> quoted : BACK
   quoted --> stale : after 60 s
   reviewing --> stale : after 60 s
@@ -720,7 +720,7 @@ const SWAP_SETTLE = `stateDiagram-v2
     nLockTime (push-tx), no co-signer and
     no accept wait; v1 swaps still presign.
     A take is judged by its signed time; a
-    lock buried too late is refused. 0.5%
+    lock buried too late is refused. 0.33%
     fee output on the fee leg, same hash;
     paid only on success.
   end note
@@ -1914,7 +1914,7 @@ export const APP_STATECHART_PAGES: AppStatechartPage[] = [
     id: 'swapSettle',
     label: 'Swap settlement',
     caption:
-      'swapSettleMachine — one wallet-to-wallet swap (settleRunner). Each pass reads box swap-settle and the chain, asks nextSettleStep, and runs the step only if this chart takes its event; the phase is kept on the swap record. FUND leaves negotiating for good, so a leg is locked at most once; CLAIM and REFUND only after this wallet locked. Both legs are hash-locked to the taker\'s secret: both complete or each payer refunds. No custodian; HandCash\'s 0.5% fee output shares the hash and returns to the payer if unclaimed.',
+      'swapSettleMachine — one wallet-to-wallet swap (settleRunner). Each pass reads box swap-settle and the chain, asks nextSettleStep, and runs the step only if this chart takes its event; the phase is kept on the swap record. FUND leaves negotiating for good, so a leg is locked at most once; CLAIM and REFUND only after this wallet locked. Both legs are hash-locked to the taker\'s secret: both complete or each payer refunds. No custodian; HandCash\'s 0.33% fee output shares the hash and returns to the payer if unclaimed.',
     source: SWAP_SETTLE,
   },
   {

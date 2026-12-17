@@ -1,3 +1,5 @@
+import { defaultBsvFeeSatPerKb, estimateBsvFeeSats } from './feeModel'
+
 export type BurnEconomics = {
   grossAssetSats: number
   protocolOutputSats: number
@@ -29,8 +31,8 @@ export function estimateBurnEconomics(args: {
   const recoverableSats = Math.max(0, grossAssetSats - protocolOutputSats)
   const outputCount = protocolOutputCount + (args.recoveryOutput ? 1 : 0)
   const bytes = 10 + inputCount * 148 + outputCount * 180
-  const rate = Math.max(0, args.feeRateSatPerKb ?? 100)
-  const estimatedFeeSats = Math.ceil((bytes * rate) / 1000)
+  const rate = Math.max(0, args.feeRateSatPerKb ?? defaultBsvFeeSatPerKb())
+  const estimatedFeeSats = estimateBsvFeeSats(bytes, rate)
   return {
     grossAssetSats,
     protocolOutputSats,

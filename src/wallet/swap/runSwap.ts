@@ -50,13 +50,13 @@ async function runExolix(route: Extract<SwapRoute, { kind: 'exolix' }>, wallet: 
   await wallet.canPay(from, route.pay)
   const own = { withdrawal: await wallet.ownAddress(to), refund: await wallet.ownAddress(from) }
   const exchange = await createExolixExchange(
-    { from, to, pay: route.pay, receive: route.receive },
+    { from, to, pay: route.pay, receive: route.receive, provider: route.quote.provider, ...(route.quote.rateId ? { rateId: route.quote.rateId } : {}) },
     own,
     { validAddress: wallet.validAddress, ...(opts.fetch ? { fetch: opts.fetch } : {}) },
   )
   const record: SwapRecord = {
     id: exchange.id,
-    via: 'exolix',
+    via: exchange.provider,
     from,
     to,
     pay: exchange.pay.toString(),

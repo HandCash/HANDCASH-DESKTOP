@@ -31,7 +31,7 @@ const OP_RETURN: u8 = 0x6a;
 
 /// Pinned HandCash certifier public key (`HANDLE_CERTIFIERS[HOME_HANDLE_DOMAIN]`).
 pub const HANDCASH_VERIFIED_ISSUERS_CERTIFIER: &str =
-    "027bf8f661e41618907329e78a0460ffe4a9b3c59dbc9fda49ccb4e08317b7de55";
+    "03e89e3d48736fb60577fb7f19f5d7e78317cb5dad64ba5148bf4bff9938b409e1";
 
 /// Lowercase compressed 33-byte secp256k1 public key on the curve, or `None`.
 pub fn normalize_issuer_identity_key(value: &str) -> Option<String> {

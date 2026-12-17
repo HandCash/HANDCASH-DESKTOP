@@ -25,6 +25,12 @@ pub struct Brc38ImportStats {
     pub skipped_unverified_outputs: usize,
 }
 
+/// Optional SPV verifier callback `(txid, raw_tx_opt, merkle_path_opt, height_opt) -> bool`.
+pub type VerifyProvenTxFn<'a> = &'a dyn Fn(&str, Option<&[u8]>, Option<&[u8]>, Option<i64>) -> bool;
+/// Optional output ownership verifier callback `(txid, vout, satoshis, locking_script_opt, derivation_json_opt) -> bool`.
+pub type VerifyOutputOwnershipFn<'a> =
+    &'a dyn Fn(&str, u32, i64, Option<&[u8]>, Option<&str>) -> bool;
+
 /// Authentication and verification policy for BRC-38 imports (`HC-S07-01`, `HC-S31-06`).
 #[derive(Default)]
 pub struct Brc38ImportPolicy<'a> {
@@ -40,12 +46,10 @@ pub struct Brc38ImportPolicy<'a> {
     /// `signed` (`unproven`) so chain sync must verify SPV.
     pub require_spv_for_mined: bool,
     /// Optional SPV verifier `(txid, raw_tx_opt, merkle_path_opt, height_opt) -> bool`.
-    pub verify_proven_tx:
-        Option<&'a dyn Fn(&str, Option<&[u8]>, Option<&[u8]>, Option<i64>) -> bool>,
+    pub verify_proven_tx: Option<VerifyProvenTxFn<'a>>,
     /// Optional output ownership verifier `(txid, vout, satoshis, locking_script_opt, derivation_json_opt) -> bool`.
     /// Spendable outputs failing ownership verification are skipped.
-    pub verify_output_ownership:
-        Option<&'a dyn Fn(&str, u32, i64, Option<&[u8]>, Option<&str>) -> bool>,
+    pub verify_output_ownership: Option<VerifyOutputOwnershipFn<'a>>,
 }
 
 fn decode_b64(val: Option<&Value>) -> Option<Vec<u8>> {

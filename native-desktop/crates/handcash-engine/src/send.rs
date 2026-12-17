@@ -67,9 +67,10 @@ pub(crate) fn tx_is_locally_valid_in_store(store: &AccountStore, txid: &str) -> 
 /// Signed transactions whose initial broadcast hit a retryable outage or non-double-spend
 /// policy delay remain durably committed and queued in the outbox (`QueuedForRetry`) rather
 /// than returning a plain `Err` or releasing signed inputs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SendDeliveryState {
+    #[default]
     NotBroadcast,
     Accepted {
         provider: String,
@@ -83,12 +84,6 @@ pub enum SendDeliveryState {
         conflict_txid: Option<String>,
         confirmed_double_spend: bool,
     },
-}
-
-impl Default for SendDeliveryState {
-    fn default() -> Self {
-        Self::NotBroadcast
-    }
 }
 
 pub(crate) fn apply_immediate_broadcast_verdict(
@@ -313,8 +308,19 @@ pub enum CustomInputAuth {
         holder_key: SecretKeyBytes,
         release_secret: Vec<u8>,
     },
+    /// BRC-253 IPT key-set release unlock (`OP_0 <k release sigs> OP_0 <holderSig>`).
+    IptReleaseKeys {
+        holder_key: SecretKeyBytes,
+        release_keys: Vec<SecretKeyBytes>,
+    },
     /// BRC-253 §9 singleton IPT beacon refresh/retirement unlock (`<issuerSig(0x41)> OP_1`).
     IptBeaconIssuer(SecretKeyBytes),
+    /// BRC-253 §9 shared m-of-n IPT beacon refresh/retirement unlock (`OP_0 <m issuerSigs(0x41)> OP_1`).
+    IptBeaconMultisig(Vec<SecretKeyBytes>),
+    /// BRC-253 §9 hash-release beacon spend (`<releaseSecret> OP_0`).
+    IptBeaconReleaseSecret(Vec<u8>),
+    /// BRC-253 §9 key-set release beacon spend (`OP_0 <k releaseSigs(0x41)> OP_0`).
+    IptBeaconReleaseKeys(Vec<SecretKeyBytes>),
 }
 
 #[derive(Debug, Clone)]
@@ -482,7 +488,8 @@ pub fn select_coins_with_extra_inputs(
     }
 
     for utxo in candidates {
-        if utxo.satoshis == 0 || !seen_outpoints.insert(utxo.outpoint.clone()) {
+        // Defense-in-depth 1-sat/ordinal quarantine: never spend 1-sat or non-default basket UTXOs as funding.
+        if utxo.satoshis <= 1 || utxo.basket != "default" || !seen_outpoints.insert(utxo.outpoint.clone()) {
             continue;
         }
         selected.push(utxo.clone());
@@ -587,7 +594,8 @@ pub fn select_coins_brc265_with_tx_meta(
 
     let mut groups_map: BTreeMap<String, KeyGroup> = BTreeMap::new();
     for (u, script) in candidates {
-        if u.satoshis == 0 {
+        // Defense-in-depth 1-sat/ordinal quarantine: never spend 1-sat or non-default basket UTXOs as funding.
+        if u.satoshis <= 1 || u.basket != "default" {
             continue;
         }
         let pkh_hex = script.as_deref().and_then(extract_p2pkh_hash).map(|h| encode_hex(&h));
@@ -597,7 +605,7 @@ pub fn select_coins_brc265_with_tx_meta(
         let txid_low = u.txid.trim().to_ascii_lowercase();
         let meta = tx_meta.get(&txid_low);
         let utxo_confirmed = u.state == handcash_storage::UtxoState::Spendable
-            && meta.map_or(true, |m| m.is_mined);
+            && meta.is_none_or(|m| m.is_mined);
         let utxo_beef_bytes = meta.map_or(0, |m| if m.is_mined { 0 } else { m.beef_byte_len });
         let entry = groups_map.entry(gid.clone()).or_insert_with(|| KeyGroup {
             group_id: gid,
@@ -706,7 +714,7 @@ pub fn select_coins_brc265_with_tx_meta(
             }
             if let Some(sel) = check_ready(&trial, trial_in) {
                 if sel.change_sats.is_none()
-                    && best_exact.as_ref().map_or(true, |(b_bytes, b_sel)| {
+                    && best_exact.as_ref().is_none_or(|(b_bytes, b_sel)| {
                         (kg.estimated_beef_bytes, sel.fee_sats) < (*b_bytes, b_sel.fee_sats)
                     })
                 {
@@ -737,7 +745,7 @@ pub fn select_coins_brc265_with_tx_meta(
                             .saturating_add(pool[j].estimated_beef_bytes);
                         if best_pair
                             .as_ref()
-                            .map_or(true, |(b_bytes, b_sel)| (pair_bytes, sel.fee_sats) < (*b_bytes, b_sel.fee_sats))
+                            .is_none_or(|(b_bytes, b_sel)| (pair_bytes, sel.fee_sats) < (*b_bytes, b_sel.fee_sats))
                         {
                             best_pair = Some((pair_bytes, sel));
                         }
@@ -763,7 +771,7 @@ pub fn select_coins_brc265_with_tx_meta(
                 let chg = sel.change_sats.unwrap_or(0);
                 if best_single
                     .as_ref()
-                    .map_or(true, |(b_bytes, b_chg, _)| (kg.estimated_beef_bytes, chg) < (*b_bytes, *b_chg))
+                    .is_none_or(|(b_bytes, b_chg, _)| (kg.estimated_beef_bytes, chg) < (*b_bytes, *b_chg))
                 {
                     best_single = Some((kg.estimated_beef_bytes, chg, sel));
                 }
@@ -799,7 +807,7 @@ pub fn select_coins_brc265_with_tx_meta(
             .then_with(|| a.group_id.cmp(&b.group_id))
     });
 
-    for kg in tier0_groups.into_iter().chain(tier1_groups.into_iter()) {
+    for kg in tier0_groups.into_iter().chain(tier1_groups) {
         for u in kg.utxos {
             if seen_outpoints.insert(u.outpoint.clone()) {
                 total_in = total_in.saturating_add(u.satoshis);
@@ -1088,6 +1096,7 @@ impl WalletEngine {
     /// (if registered via `set_active_keys`, otherwise a deterministic fallback).
     /// Atomically select and reserve funding UTXOs for an unsigned two-step BRC-100 action
     /// (`createAction` with `signAndProcess: false`).
+    #[allow(clippy::too_many_arguments)]
     pub fn reserve_action_utxos(
         &self,
         account_id: &str,
@@ -1567,7 +1576,7 @@ impl WalletEngine {
 
         let is_standard_bsv_payment = req.extra_inputs.is_empty()
             && req.extra_new_outputs.is_empty()
-            && req.tx_type.as_deref().map_or(true, |t| t == "send");
+            && req.tx_type.as_deref().is_none_or(|t| t == "send");
         let mut actual_fee_sats = selection.fee_sats;
         let mut actual_change_sats = selection.change_sats;
         if let Some(change_sats) = selection.change_sats {
@@ -1943,7 +1952,7 @@ impl WalletEngine {
         let fetcher = self.fetcher.with_testnet(is_testnet);
         let broadcaster = self.broadcaster.with_testnet(is_testnet);
 
-        let mut all_candidates = store.list_spendable_funding_utxos()?;
+        let mut all_candidates = store.list_spendable_funding_utxos_including_market_pads()?;
         let mut excluded_funding_txids: HashSet<String> = HashSet::new();
         let mut excluded_funding_outpoints: HashSet<String> = HashSet::new();
         excluded_funding_outpoints.insert(format!("{}.{}", req.item_txid, req.item_vout));
@@ -2021,7 +2030,7 @@ impl WalletEngine {
                                 None,
                             )
                             .await?;
-                        all_candidates = store.list_spendable_funding_utxos()?;
+                        all_candidates = store.list_spendable_funding_utxos_including_market_pads()?;
                         continue;
                     }
                     if let Some(key_err) = last_key_mismatch_err {
@@ -2475,10 +2484,10 @@ impl WalletEngine {
                     total_in = total_in.saturating_add(u.satoshis);
                     let n_inputs = selected.len() + 2;
                     let est_bytes_no_chg = 10 + n_inputs * 150 + 3 * 40 + req.buyer_token_locking_script.len();
-                    let fee_no_chg = ((est_bytes_no_chg as u64).saturating_mul(req.sat_per_kb) + 999) / 1000;
+                    let fee_no_chg = (est_bytes_no_chg as u64).saturating_mul(req.sat_per_kb).div_ceil(1000);
                     let fee_no_chg = fee_no_chg.max(1);
                     let est_bytes_chg = est_bytes_no_chg + 34;
-                    let fee_with_chg = ((est_bytes_chg as u64).saturating_mul(req.sat_per_kb) + 999) / 1000;
+                    let fee_with_chg = (est_bytes_chg as u64).saturating_mul(req.sat_per_kb).div_ceil(1000);
                     let fee_with_chg = fee_with_chg.max(1);
                     let needed_with_chg = req.price_sats.saturating_add(fee_with_chg).saturating_add(1);
                     if total_in >= needed_with_chg {
@@ -2792,9 +2801,9 @@ impl WalletEngine {
                     total_in = total_in.saturating_add(u.satoshis);
                     let n_inputs = selected.len() + 2;
                     let est_bytes_no_chg = 10 + n_inputs * 150 + 40 + req.return_locking_script.len();
-                    let fee_no_chg = (((est_bytes_no_chg as u64).saturating_mul(req.sat_per_kb) + 999) / 1000).max(1);
+                    let fee_no_chg = (est_bytes_no_chg as u64).saturating_mul(req.sat_per_kb).div_ceil(1000).max(1);
                     let est_bytes_chg = est_bytes_no_chg + 34;
-                    let fee_with_chg = (((est_bytes_chg as u64).saturating_mul(req.sat_per_kb) + 999) / 1000).max(1);
+                    let fee_with_chg = (est_bytes_chg as u64).saturating_mul(req.sat_per_kb).div_ceil(1000).max(1);
                     if total_in >= fee_with_chg.saturating_add(1) {
                         final_fee = fee_with_chg;
                         final_change = Some(total_in - fee_with_chg);
@@ -3271,9 +3280,9 @@ impl WalletEngine {
                     total_in = total_in.saturating_add(u.satoshis);
                     let n_inputs = selected.len() + req.custom_inputs.len();
                     let est_bytes_no_chg = 10 + n_inputs * 150 + fixed_out_bytes;
-                    let fee_no_chg = (((est_bytes_no_chg as u64).saturating_mul(sat_per_kb) + 999) / 1000).max(1);
+                    let fee_no_chg = (est_bytes_no_chg as u64).saturating_mul(sat_per_kb).div_ceil(1000).max(1);
                     let est_bytes_chg = est_bytes_no_chg + 34;
-                    let fee_with_chg = (((est_bytes_chg as u64).saturating_mul(sat_per_kb) + 999) / 1000).max(1);
+                    let fee_with_chg = (est_bytes_chg as u64).saturating_mul(sat_per_kb).div_ceil(1000).max(1);
                     let needed_with_chg = fixed_out_sats.saturating_add(fee_with_chg).saturating_add(1);
                     if total_in >= needed_with_chg {
                         final_fee = fee_with_chg;
@@ -3406,7 +3415,11 @@ impl WalletEngine {
                 CustomInputAuth::ChecksigAllForkid(_)
                 | CustomInputAuth::CountersignedIpt { .. }
                 | CustomInputAuth::IptReleaseSecret { .. }
-                | CustomInputAuth::IptBeaconIssuer(_) => Vec::new(),
+                | CustomInputAuth::IptReleaseKeys { .. }
+                | CustomInputAuth::IptBeaconIssuer(_)
+                | CustomInputAuth::IptBeaconMultisig(_)
+                | CustomInputAuth::IptBeaconReleaseSecret(_)
+                | CustomInputAuth::IptBeaconReleaseKeys(_) => Vec::new(),
             };
             tx_inputs.push(TxInput {
                 prev_txid: ci.txid.trim().to_ascii_lowercase(),
@@ -3515,6 +3528,37 @@ impl WalletEngine {
                     handcash_bitcoin::signer::push_script_data(&mut unlock, &hsig);
                     tx.inputs[vin].unlocking_script = unlock;
                 }
+                CustomInputAuth::IptReleaseKeys { holder_key, release_keys } => {
+                    let tid = ci.txid.trim().to_ascii_lowercase();
+                    let parent = beef.find_tx(&tid).ok_or_else(|| {
+                        EngineError::InvalidParam(format!("IPT input parent tx {tid} missing from BEEF"))
+                    })?;
+                    let prev_out = parent.outputs.get(ci.vout as usize).ok_or_else(|| {
+                        EngineError::InvalidParam(format!("IPT input output {tid}:{} out of range", ci.vout))
+                    })?;
+                    let digest = handcash_bitcoin::signer::bip143_sighash(
+                        &tx,
+                        vin,
+                        &prev_out.locking_script,
+                        prev_out.satoshis,
+                        SIGHASH_ALL_FORKID,
+                    )
+                    .map_err(|e| EngineError::InvalidParam(format!("IPT release keys sighash failed: {e}")))?;
+                    let mut unlock = Vec::new();
+                    unlock.push(0x00); // OP_0 dummy for OP_CHECKMULTISIG
+                    for rk in release_keys {
+                        let mut rsig = handcash_primitives::keys::sign_ecdsa_der(rk, &digest)
+                            .map_err(|e| EngineError::InvalidParam(format!("IPT release key sign failed: {e}")))?;
+                        rsig.push(SIGHASH_ALL_FORKID as u8);
+                        handcash_bitcoin::signer::push_script_data(&mut unlock, &rsig);
+                    }
+                    unlock.push(0x00); // OP_0 selects release OP_ELSE branch
+                    let mut hsig = handcash_primitives::keys::sign_ecdsa_der(holder_key, &digest)
+                        .map_err(|e| EngineError::InvalidParam(format!("IPT holder sign failed: {e}")))?;
+                    hsig.push(SIGHASH_ALL_FORKID as u8);
+                    handcash_bitcoin::signer::push_script_data(&mut unlock, &hsig);
+                    tx.inputs[vin].unlocking_script = unlock;
+                }
                 CustomInputAuth::IptBeaconIssuer(issuer_key) => {
                     let tid = ci.txid.trim().to_ascii_lowercase();
                     let parent = beef.find_tx(&tid).ok_or_else(|| {
@@ -3537,6 +3581,66 @@ impl WalletEngine {
                     let mut unlock = Vec::with_capacity(isig.len() + 3);
                     handcash_bitcoin::signer::push_script_data(&mut unlock, &isig);
                     unlock.push(0x51); // OP_1
+                    tx.inputs[vin].unlocking_script = unlock;
+                }
+                CustomInputAuth::IptBeaconMultisig(issuer_keys) => {
+                    let tid = ci.txid.trim().to_ascii_lowercase();
+                    let parent = beef.find_tx(&tid).ok_or_else(|| {
+                        EngineError::InvalidParam(format!("Beacon input parent tx {tid} missing from BEEF"))
+                    })?;
+                    let prev_out = parent.outputs.get(ci.vout as usize).ok_or_else(|| {
+                        EngineError::InvalidParam(format!("Beacon input output {tid}:{} out of range", ci.vout))
+                    })?;
+                    let digest = handcash_bitcoin::signer::bip143_sighash(
+                        &tx,
+                        vin,
+                        &prev_out.locking_script,
+                        prev_out.satoshis,
+                        SIGHASH_ALL_FORKID,
+                    )
+                    .map_err(|e| EngineError::InvalidParam(format!("Beacon multisig sighash failed: {e}")))?;
+                    let mut unlock = Vec::new();
+                    unlock.push(0x00); // OP_0 dummy for OP_CHECKMULTISIG
+                    for ik in issuer_keys {
+                        let mut isig = handcash_primitives::keys::sign_ecdsa_der(ik, &digest)
+                            .map_err(|e| EngineError::InvalidParam(format!("Beacon issuer sign failed: {e}")))?;
+                        isig.push(SIGHASH_ALL_FORKID as u8);
+                        handcash_bitcoin::signer::push_script_data(&mut unlock, &isig);
+                    }
+                    unlock.push(0x51); // OP_1
+                    tx.inputs[vin].unlocking_script = unlock;
+                }
+                CustomInputAuth::IptBeaconReleaseSecret(secret) => {
+                    let mut unlock = Vec::with_capacity(secret.len() + 4);
+                    handcash_bitcoin::signer::push_script_data(&mut unlock, secret);
+                    unlock.push(0x00); // OP_0 selects release OP_ELSE branch
+                    tx.inputs[vin].unlocking_script = unlock;
+                }
+                CustomInputAuth::IptBeaconReleaseKeys(release_keys) => {
+                    let tid = ci.txid.trim().to_ascii_lowercase();
+                    let parent = beef.find_tx(&tid).ok_or_else(|| {
+                        EngineError::InvalidParam(format!("Beacon input parent tx {tid} missing from BEEF"))
+                    })?;
+                    let prev_out = parent.outputs.get(ci.vout as usize).ok_or_else(|| {
+                        EngineError::InvalidParam(format!("Beacon input output {tid}:{} out of range", ci.vout))
+                    })?;
+                    let digest = handcash_bitcoin::signer::bip143_sighash(
+                        &tx,
+                        vin,
+                        &prev_out.locking_script,
+                        prev_out.satoshis,
+                        SIGHASH_ALL_FORKID,
+                    )
+                    .map_err(|e| EngineError::InvalidParam(format!("Beacon release sighash failed: {e}")))?;
+                    let mut unlock = Vec::new();
+                    unlock.push(0x00); // OP_0 dummy for OP_CHECKMULTISIG
+                    for rk in release_keys {
+                        let mut rsig = handcash_primitives::keys::sign_ecdsa_der(rk, &digest)
+                            .map_err(|e| EngineError::InvalidParam(format!("Beacon release key sign failed: {e}")))?;
+                        rsig.push(SIGHASH_ALL_FORKID as u8);
+                        handcash_bitcoin::signer::push_script_data(&mut unlock, &rsig);
+                    }
+                    unlock.push(0x00); // OP_0 selects release OP_ELSE branch
                     tx.inputs[vin].unlocking_script = unlock;
                 }
             }
@@ -3744,6 +3848,46 @@ mod tests {
         // Insufficient funds fails cleanly
         let u_small = make_utxo(&"55".repeat(32), 0, 5_000, None);
         assert!(select_coins_for_outputs(&[u_small], &out, 100).is_err());
+    }
+
+    #[test]
+    fn coin_selection_quarantines_one_sat_and_non_default_basket_utxos() {
+        let dest_script = p2pkh_locking_script_from_pubkey(&[2u8; 33]);
+        let out = vec![SendOutputSpec {
+            locking_script: dest_script.clone(),
+            satoshis: 1_000,
+        }];
+
+        // 1-sat UTXO in default basket (accidental ordinal) and multi-sat UTXO in 1sat/bntft baskets.
+        let mut one_sat_default = make_utxo(&"a1".repeat(32), 0, 1, None);
+        one_sat_default.basket = "default".into();
+        let mut ordinal_1sat = make_utxo(&"a2".repeat(32), 0, 1, None);
+        ordinal_1sat.basket = "1sat".into();
+        let mut token_bnt = make_utxo(&"a3".repeat(32), 0, 50_000, None);
+        token_bnt.basket = "bntft".into();
+        let valid_funding = make_utxo(&"a4".repeat(32), 0, 5_000, None);
+
+        // Without valid funding, coin selection must refuse rather than touch 1-sat or token baskets.
+        let quarantined_only = vec![one_sat_default.clone(), ordinal_1sat.clone(), token_bnt.clone()];
+        assert!(select_coins_for_outputs(&quarantined_only, &out, 100).is_err());
+
+        // With valid funding present, only the valid default-basket >1-sat UTXO is chosen.
+        let mixed = vec![one_sat_default.clone(), ordinal_1sat.clone(), token_bnt.clone(), valid_funding.clone()];
+        let sel = select_coins_for_outputs(&mixed, &out, 100).unwrap();
+        assert_eq!(sel.selected.len(), 1);
+        assert_eq!(sel.selected[0].outpoint, valid_funding.outpoint);
+
+        // BRC-265 selector must enforce the same quarantine.
+        let mixed_with_scripts: Vec<_> = mixed.iter().cloned().map(|u| (u, None)).collect();
+        let sel_265 = select_coins_brc265(&[], &mixed_with_scripts, &HashMap::new(), None, &out, 100).unwrap();
+        assert_eq!(sel_265.selected.len(), 1);
+        assert_eq!(sel_265.selected[0].outpoint, valid_funding.outpoint);
+
+        // Explicit extra_inputs (intentional 1-sat item transfer) remain allowed.
+        let sel_with_item = select_coins_with_extra_inputs(&[ordinal_1sat.clone()], &mixed, &out, 100).unwrap();
+        assert_eq!(sel_with_item.selected.len(), 2);
+        assert_eq!(sel_with_item.selected[0].outpoint, ordinal_1sat.outpoint);
+        assert_eq!(sel_with_item.selected[1].outpoint, valid_funding.outpoint);
     }
 
     #[test]
@@ -5122,7 +5266,7 @@ mod tests {
         {
             let guard = engine.active.lock().unwrap();
             let rt = guard.as_ref().unwrap();
-            let row = rt.store.get_utxos_by_outpoints(&[custom_op.clone()]).unwrap();
+            let row = rt.store.get_utxos_by_outpoints(std::slice::from_ref(&custom_op)).unwrap();
             assert_eq!(row[0].state, UtxoState::Spent);
             assert_eq!(row[0].spent_by_txid.as_deref(), Some(ok.txid.as_str()));
         }

@@ -284,7 +284,10 @@ pub fn render_glb_wireframe_svg(bytes: &[u8], label: &str) -> Result<(GlbSummary
         let projected: Vec<(f32, f32)> = parsed
             .vertices
             .iter()
-            .map(|&[x, y, z]| ((x - z) * 0.7071, (x + z) * 0.4082 - y * 0.8165))
+            .map(|&[x, y, z]| (
+                (x - z) * std::f32::consts::FRAC_1_SQRT_2,
+                (x + z) * 0.4082 - y * 0.8165,
+            ))
             .collect();
         let mut min_x = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
