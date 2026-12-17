@@ -26,6 +26,12 @@ export type OwnLeg = {
   fundedSentAt?: number
   /** The lock is in a block deep enough for the counterparty to act on; until then `confirmations` counts toward it. */
   buried?: true
+  /** Verified block header Unix timestamp (seconds) when this lock was buried. */
+  buriedBlockTime?: number
+  /** Verified block height when this lock was buried. */
+  buriedBlockHeight?: number
+  /** Local observation timestamp (ms) when burial was first verified. */
+  buriedAt?: number
   confirmations?: { have: number; need: number }
   refund?: { txid: string; hex: string }
   refunded?: true
@@ -36,9 +42,17 @@ export type OwnLeg = {
 
 export type PeerLeg = {
   funding?: { txid: string; main: number; fee?: number; beef?: string }
+  /** Local observation timestamp (ms) when the counterparty lock first appeared (funded message or chain scan). */
+  seenAt?: number
   /** The announced lock does not match the terms; never claimed, never waited on. */
   refused?: string
   buried?: true
+  /** Verified block header Unix timestamp (seconds) when the counterparty lock was buried. */
+  buriedBlockTime?: number
+  /** Verified block height when the counterparty lock was buried. */
+  buriedBlockHeight?: number
+  /** Local observation timestamp (ms) when burial was first verified. */
+  buriedAt?: number
   confirmations?: { have: number; need: number }
   claim?: { txid: string; hex: string }
   claimed?: true
@@ -66,6 +80,8 @@ export type SettleRecord = {
   /** What the swap waits on now, for the UI. */
   waiting?: { for: SettleWait; until?: number }
   outcome?: SettleOutcome
+  /** Unix ms when the swap reached its final outcome (e.g. settled claim observed). */
+  settledAt?: number
   /** HandCash's fee claimer has the fee leg's lock. */
   feeReportedAt?: number
   lastError?: string

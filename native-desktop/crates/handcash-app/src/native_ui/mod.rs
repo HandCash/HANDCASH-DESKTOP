@@ -44,7 +44,8 @@ use crate::startup::StartupPhase;
 use crate::state::{AppServices, FxRates, LabFeature, SessionSummary, WalletSnapshot};
 use crate::swap_service::{
     browse_swap_offer_book, decimal_to_units, draft_offer_at_market, execute_exolix_swap,
-    fetch_exolix_quote, fill_offer, parse_swap_asset, route_swap, units_to_decimal, ExolixRefusal,
+    fetch_exolix_quote, fill_offer, parse_swap_asset, route_swap_with_records, units_to_decimal,
+    ExolixRefusal, MakerTrackRecord,
     RankedSwapRoute, SignedSwapOffer,
 };
 use crate::swap_settle::{
@@ -408,6 +409,7 @@ enum SwapAsyncEvent {
         ranked: Vec<RankedSwapRoute>,
         refusal_detail: Option<String>,
         offer_draft: Option<handcash_machines::swap::SwapOfferDraft>,
+        maker_records: HashMap<String, MakerTrackRecord>,
     },
     QuoteExpired {
         quote_gen: u64,
@@ -422,6 +424,7 @@ enum SwapAsyncEvent {
     OffersLoaded {
         offers: Vec<SignedSwapOffer>,
         filled: HashMap<String, u128>,
+        maker_records: HashMap<String, MakerTrackRecord>,
     },
     OffersLoadFailed(String),
     OfferTaken(String),
@@ -821,6 +824,7 @@ impl HandCashTreeApp {
                     ranked,
                     refusal_detail,
                     offer_draft,
+                    maker_records,
                 } => {
                     // Drop stale async quote completions after pair/amount edits (`HC-S39-01`).
                     let cur_pay = decimal_to_units(self.swap.from, self.swap.amount.trim()).unwrap_or(0);
@@ -832,6 +836,7 @@ impl HandCashTreeApp {
                     self.swap.quoting = false;
                     self.swap.picked = 0;
                     self.swap.ranked_routes = ranked;
+                    self.swap.maker_records.extend(maker_records);
                     self.swap.no_route_draft = offer_draft;
                     if self.swap.ranked_routes.is_empty() {
                         self.swap.quoted_at_ms = None;
@@ -894,11 +899,12 @@ impl HandCashTreeApp {
                     self.swap.publishing_offer = false;
                     self.swap.status = Some(msg);
                 }
-                SwapAsyncEvent::OffersLoaded { offers, filled } => {
+                SwapAsyncEvent::OffersLoaded { offers, filled, maker_records } => {
                     self.swap.offers_loading = false;
                     self.swap.offers_error = None;
                     self.swap.live_offers = offers;
                     self.swap.offers_filled = filled;
+                    self.swap.maker_records.extend(maker_records);
                 }
                 SwapAsyncEvent::OffersLoadFailed(err) => {
                     self.swap.offers_loading = false;
@@ -1129,6 +1135,7 @@ impl HandCashTreeApp {
             .map(|s| s.identity_key.to_ascii_lowercase());
         let own_takes = own_taken_of(&svc);
         let p2p_swaps_on = svc.lab_enabled(LabFeature::P2pAtomicSwaps);
+        let svc_run = Arc::clone(&svc);
         svc.engine.runtime_handle().spawn(async move {
             let now = crate::state::now_ms();
             let (book_res, exo_res) = tokio::join!(
@@ -1142,11 +1149,15 @@ impl HandCashTreeApp {
                     *entry = taken;
                 }
             }
+            let makers: Vec<String> = book.offers.iter().map(|o| o.offer.maker.clone()).collect();
+            let (maker_records, _) =
+                crate::maker_track_record::load_verified_maker_track_records(&svc_run, &makers)
+                    .await;
             let (exo_quote, exo_refusal) = match exo_res {
                 Ok(q) => (Some(q), None),
                 Err(r) => (None, Some(r)),
             };
-            let ranked = route_swap(
+            let ranked = route_swap_with_records(
                 from,
                 to,
                 pay_units,
@@ -1155,6 +1166,7 @@ impl HandCashTreeApp {
                 now,
                 self_ik.as_deref(),
                 &book.filled,
+                &maker_records,
             );
             let refusal_detail = if ranked.is_empty() {
                 match exo_refusal {
@@ -1194,6 +1206,7 @@ impl HandCashTreeApp {
                 ranked,
                 refusal_detail,
                 offer_draft,
+                maker_records,
             });
             if let Some(w) = wake {
                 w.wake();
@@ -1302,6 +1315,7 @@ impl HandCashTreeApp {
         let tx = self.swap_async_tx.clone();
         let wake = self.wake_handle.clone();
         let own_takes = own_taken_of(&svc);
+        let svc_run = Arc::clone(&svc);
         svc.engine.runtime_handle().spawn(async move {
             let now = crate::state::now_ms();
             let ev = match browse_swap_offer_book(None, None, now).await {
@@ -1312,9 +1326,14 @@ impl HandCashTreeApp {
                             *entry = taken;
                         }
                     }
+                    let makers: Vec<String> = page.offers.iter().map(|o| o.offer.maker.clone()).collect();
+                    let (maker_records, _) =
+                        crate::maker_track_record::load_verified_maker_track_records(&svc_run, &makers)
+                            .await;
                     SwapAsyncEvent::OffersLoaded {
                         offers: page.offers,
                         filled: page.filled,
+                        maker_records,
                     }
                 }
                 Err(e) => SwapAsyncEvent::OffersLoadFailed(e),
@@ -4118,6 +4137,7 @@ mod tests {
             ranked: vec![route.clone()],
             refusal_detail: None,
             offer_draft: None,
+            maker_records: HashMap::new(),
         });
         assert!(app.drain_swap_async_events());
         assert_eq!(app.swap.ranked_routes.len(), 1);
@@ -4135,6 +4155,7 @@ mod tests {
             ranked: vec![route.clone()],
             refusal_detail: None,
             offer_draft: None,
+            maker_records: HashMap::new(),
         });
         assert!(app.drain_swap_async_events());
         assert!(app.swap.ranked_routes.is_empty());
@@ -4147,6 +4168,7 @@ mod tests {
             ranked: vec![route.clone()],
             refusal_detail: None,
             offer_draft: None,
+            maker_records: HashMap::new(),
         });
         assert!(app.drain_swap_async_events());
         assert_eq!(app.swap.ranked_routes.len(), 1);

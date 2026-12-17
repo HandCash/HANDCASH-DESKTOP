@@ -12,6 +12,7 @@ import { coinMachine } from './coinMachine'
 import { swapMachine } from './swapMachine'
 import { swapOffersMachine } from './swapOffersMachine'
 import { swapSettleMachine } from './swapSettleMachine'
+import { makerTrackRecordMachine } from './makerTrackRecordMachine'
 import { marketPurchaseMachine } from './marketPurchaseMachine'
 import { marketSellerSettlementMachine } from './marketSellerSettlementMachine'
 import { appBrowserMachine } from './appBrowserMachine'
@@ -73,6 +74,7 @@ export const machineManifest = Object.freeze({
   swap: swapMachine,
   swapOffers: swapOffersMachine,
   swapSettle: swapSettleMachine,
+  makerTrackRecord: makerTrackRecordMachine,
   marketPurchase: marketPurchaseMachine,
   marketSellerSettlement: marketSellerSettlementMachine,
   appBrowser: appBrowserMachine,

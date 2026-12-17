@@ -86,7 +86,7 @@ describe('vaultAccounts (BRC-208)', () => {
   })
 
   it('refuses keys and signatures under asset custody protocols', () => {
-    for (const name of ['3241645161d8', ' 3241645161D8 ', 'certificate signature', 'Certificate  Field  Encryption', 'bnt holder', 'BNT  Holder ', 'bnt issuer', 'bnt fee', 'countersign release', 'countersign decision', 'wltc reserve', 'BCH Coin', 'btc coin', 'doge coin', 'ltc coin payment', 'BTC Coin Payment', 'bch coin payment', 'doge coin payment', 'arc usd', 'swap order', 'swap settle', 'swap secret']) {
+    for (const name of ['3241645161d8', ' 3241645161D8 ', 'certificate signature', 'Certificate  Field  Encryption', 'bnt holder', 'BNT  Holder ', 'bnt issuer', 'bnt fee', 'countersign release', 'countersign decision', 'wltc reserve', 'BCH Coin', 'btc coin', 'doge coin', 'ltc coin payment', 'BTC Coin Payment', 'bch coin payment', 'doge coin payment', 'arc usd', 'swap order', 'swap settle', 'swap secret', 'swap record']) {
       for (const method of ['createSignature', 'getPublicKey', 'createHmac', 'revealSpecificKeyLinkage', 'encrypt', 'decrypt']) {
         for (const level of [0, 1, 2]) {
           expect(reservedKeyRefusal(method, { protocolID: [level, name], keyID: 'a b', counterparty: 'self' }, undefined)).toBe(

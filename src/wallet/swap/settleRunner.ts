@@ -311,6 +311,9 @@ export async function serveSwapSettle(opts?: { force?: boolean }): Promise<void>
       await serveBox(active, (swapId) => {
         if (swapId) checkAt.delete(swapId)
       })
+      void import('./makerTrackRecordStore')
+        .then(({ flushPendingTrackRecords }) => flushPendingTrackRecords(active))
+        .catch(() => {})
     }
     if (tick) {
       tickedAt = now

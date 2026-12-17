@@ -96,6 +96,7 @@ pub const RUST_STORAGE_REGISTRY: &[RustStorageEntry] = &[
     entry("handcash.swap.custody.v1", Account, LocalState, Replicated(AccountMeta)),
     entry("handcash.swap.exolix.v1", Account, LocalState, Replicated(AccountMeta)),
     entry("handcash.swap.settle.v1", Account, LocalState, Replicated(AccountMeta)),
+    entry("handcash.swapTrackRecord.v1", Account, LocalState, Rederivable("Local observations derive from swapSettle; peer attestations and maker bundles re-fetch from offer-book relays and box swap-record")),
     entry("handcash.arcUsdcWrap.v1", Account, LocalState, Replicated(AccountMeta)),
     entry("handcash.brc100.walletConfig.v1", Account, HistoryReplica, Replicated(AccountMeta)),
     entry("handcash.walletConfig.v1", Account, HistoryReplica, Replicated(AccountMeta)),

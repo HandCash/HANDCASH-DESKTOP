@@ -171,6 +171,7 @@ fn swap_panel_offers_and_detail_ssr_and_durable_records_roundtrip() {
     let dir = temp_dir("swaps");
     let svc = AppServices::open_in(dir.clone(), false).unwrap();
     let _ = svc.create_vault("swapper", "passphrase123", "main").unwrap();
+    svc.set_lab_enabled(handcash_app::state::LabFeature::P2pAtomicSwaps, true);
 
     let rec = SwapRecord {
         id: "exo-swap-999".into(),
@@ -850,6 +851,7 @@ fn direct_p2p_htlc_refund_after_locktime_and_aeon_swap_projection() {
         phase: Some("locked".into()),
         waiting: None,
         outcome: None,
+        settled_at: None,
         fee_reported_at: None,
         last_error: None,
         created_at: past_taken_ms,
@@ -1003,6 +1005,7 @@ fn doge_watchtower_claim_uses_live_chain_fee_rate_and_custody_replays() {
         phase: Some("locked".into()),
         waiting: None,
         outcome: None,
+        settled_at: None,
         fee_reported_at: None,
         last_error: None,
         created_at: now_ms,

@@ -39,7 +39,14 @@ export const bntHoldingsCache = createChartCache<BntAssetSummary[]>({
 /** The swap offer book, every offer verified, with this account's own takes. Cancelling or taking invalidates it. */
 export const swapOfferBookCache = createChartCache<OfferBookPage>({
   id: 'swap-offer-book',
-  load: forOpenWallet(async () => withOwnTakes(await browseSwapOfferBook(), ownTakenOf())),
+  load: forOpenWallet(async () => {
+    const page = withOwnTakes(await browseSwapOfferBook(), ownTakenOf())
+    const makers = [...new Set(page.offers.map((o) => o.maker.toLowerCase()))]
+    if (makers.length === 0) return { ...page, makerRecords: new Map() }
+    const { loadVerifiedMakerTrackRecords } = await import('./swap/makerTrackRecordStore')
+    const { records } = await loadVerifiedMakerTrackRecords(makers)
+    return { ...page, makerRecords: records }
+  }),
   ttl: 60_000,
   tags: walletTags,
   maxEntries: 8,

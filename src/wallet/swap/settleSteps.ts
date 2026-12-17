@@ -357,6 +357,16 @@ export async function finish(active: ActiveWallet, r: SettleRecord, step: Extrac
   if (step.outcome === 'unsent' && !r.declined) {
     await sendSettle(active, r.counterparty, { t: 'abort', swapId: r.terms.swapId, reason: 'lock never reached the chain' }).catch(() => {})
   }
-  updateSwap(r.terms.swapId, (x) => ({ ...x, outcome: step.outcome, waiting: undefined }))
+  const finalized = updateSwap(r.terms.swapId, (x) => ({
+    ...x,
+    outcome: step.outcome,
+    settledAt: x.settledAt ?? Date.now(),
+    waiting: undefined,
+  }))
   log(r.terms.swapId, `done: ${step.outcome}`)
+  if (finalized) {
+    void import('./makerTrackRecordStore')
+      .then(({ publishFinalizedSwapTrackRecord }) => publishFinalizedSwapTrackRecord(active, finalized))
+      .catch((err: unknown) => warn(r.terms.swapId, `track record publish deferred — ${errorText(err)}`))
+  }
 }

@@ -20065,6 +20065,55 @@ html[data-aeon-mode='light']:not(.platform-mobile):not(.layout-compact)
   --tone: var(--hc-danger);
 }
 
+/* Maker fill-time track record (BRC-258): compact pill in offer/route rows and structured detail in review. */
+[data-aeon-scope='maker-record'][data-aeon-part='badge'] {
+  --tone: var(--hc-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--tone) 12%, transparent);
+  color: var(--tone);
+  font-size: var(--hc-text-2xs);
+  font-weight: 600;
+  line-height: 1.3;
+  max-width: 100%;
+}
+
+[data-aeon-scope='maker-record'][data-tone='fast'] {
+  --tone: var(--hc-accent);
+}
+
+[data-aeon-scope='maker-record'][data-tone='normal'] {
+  --tone: var(--hc-info);
+}
+
+[data-aeon-scope='maker-record'][data-tone='caution'] {
+  --tone: var(--hc-warn);
+}
+
+[data-aeon-scope='maker-record'][data-tone='new'] {
+  --tone: var(--hc-muted);
+}
+
+[data-aeon-scope='maker-record'][data-aeon-part='detail'] {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+[data-aeon-scope='maker-record'][data-aeon-part='detail'] [data-aeon-part='counts'] {
+  font-weight: 600;
+  color: var(--tone, inherit);
+}
+
+[data-aeon-scope='maker-record'][data-aeon-part='detail'] [data-aeon-part='verification'] {
+  font-size: var(--hc-text-2xs);
+  color: var(--hc-muted);
+}
+
 @keyframes swap-status-pulse {
   50% {
     opacity: 0.3;

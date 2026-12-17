@@ -3,6 +3,7 @@ import { and, assign, fromCallback, fromPromise, sendTo, setup, stateIn } from '
 import type { CacheCommand, CacheState, CacheUpdate } from '@aeon-ui/primitives'
 import { offerRoom, type SignedSwapOffer } from '../wallet/swap/offer'
 import type { OfferBookPage } from '../wallet/swap/offerBook'
+import type { MakerTrackRecord } from '../wallet/swap/makerTrackRecord'
 import { previewTake } from '../wallet/swap/settle'
 
 type Context = {
@@ -17,6 +18,8 @@ type Context = {
   offers: SignedSwapOffer[]
   /** What the book says is taken of each part-fillable offer, by nonce. */
   filled: ReadonlyMap<string, bigint>
+  /** Verified per-maker fill-time track records (BRC-258), keyed by lowercase maker identity key. */
+  makerRecords: ReadonlyMap<string, MakerTrackRecord>
   /** How much of the reviewed offer's `get` to pay: all that is left unless the taker chose a part. */
   pay: bigint | null
   /** The offer being withdrawn. */
@@ -99,7 +102,13 @@ export const swapOffersMachine = setup({
   actions: {
     take: assign(({ event }) => {
       const view = update(event)!.view
-      return { offers: view.data!.offers, filled: view.data!.filled, book: view.data!, cache: view.state }
+      return {
+        offers: view.data!.offers,
+        filled: view.data!.filled,
+        makerRecords: view.data!.makerRecords ?? new Map(),
+        book: view.data!,
+        cache: view.state,
+      }
     }),
     note: assign(({ event }) => ({ cache: update(event)!.view.state })),
     revalidate: sendTo('book', { type: 'CACHE.INVALIDATE' }),
@@ -114,6 +123,7 @@ export const swapOffersMachine = setup({
     book: null,
     offers: [],
     filled: new Map(),
+    makerRecords: new Map(),
     pay: null,
     cancelling: null,
     taking: null,

@@ -2,6 +2,7 @@ import type { SwapAsset } from './assets'
 import type { ExolixQuote } from './exolix'
 import { DIRECT_CLAIM_COST, lockWithin, swapFee, takerTotals } from './fee'
 import { fillOffer, verifySwapOffer, type OfferRefusal, type SignedSwapOffer } from './offer'
+import { compareMakerTrackRecord, type MakerTrackRecord } from './makerTrackRecord'
 
 /**
  * Which way a swap goes, and at what price.
@@ -40,6 +41,8 @@ export type SwapRoute =
       fee: bigint
       /** `receive` less the taker's claim transaction: what lands, compared across routes. */
       net: bigint
+      /** Verified maker fill-time track record (BRC-258), when known. */
+      makerRecord?: MakerTrackRecord
     }
   | {
       kind: 'exolix'
@@ -57,13 +60,21 @@ export type SwapRouting = { routes: SwapRoute[]; chosen: SwapRoute | null; skipp
 
 const byBest = (a: SwapRoute, b: SwapRoute) => (b.net > a.net ? 1 : b.net < a.net ? -1 : 0)
 const createdAt = (r: SwapRoute) => (r.kind === 'direct' ? r.offer.createdAt : Number.MAX_SAFE_INTEGER)
+const byMakerRecord = (a: SwapRoute, b: SwapRoute) =>
+  a.kind === 'direct' && b.kind === 'direct' ? compareMakerTrackRecord(a.makerRecord, b.makerRecord) : 0
 
 /** Rank every way to swap `req`: verified direct offers and the Exolix quote, the default first. */
 export function routeSwap(
   req: SwapRequest,
   offers: readonly unknown[],
   exolix: ExolixQuote | null,
-  opts: { now: number; self?: string; claimCost?: Record<SwapAsset, bigint>; filled?: ReadonlyMap<string, bigint> },
+  opts: {
+    now: number
+    self?: string
+    claimCost?: Record<SwapAsset, bigint>
+    filled?: ReadonlyMap<string, bigint>
+    makerRecords?: ReadonlyMap<string, MakerTrackRecord>
+  },
 ): SwapRouting {
   const claimCost = opts.claimCost ?? DIRECT_CLAIM_COST
   const skipped: SkippedOffer[] = []
@@ -99,9 +110,19 @@ export function routeSwap(
       skipped.push({ nonce, reason: 'out-of-bounds' })
       continue
     }
-    direct.push({ kind: 'direct', offer, pay: totals.pays, lock, receive: totals.receives, fee: totals.fee, net: totals.receives - claimCost[req.to] })
+    const makerRecord = opts.makerRecords?.get(offer.maker.toLowerCase())
+    direct.push({
+      kind: 'direct',
+      offer,
+      pay: totals.pays,
+      lock,
+      receive: totals.receives,
+      fee: totals.fee,
+      net: totals.receives - claimCost[req.to],
+      ...(makerRecord ? { makerRecord } : {}),
+    })
   }
-  const sorted = direct.sort((a, b) => byBest(a, b) || createdAt(a) - createdAt(b))
+  const sorted = direct.sort((a, b) => byBest(a, b) || byMakerRecord(a, b) || createdAt(a) - createdAt(b))
   const backstop: SwapRoute | null =
     exolix && exolix.from === req.from && exolix.to === req.to && exolix.pay === req.pay
       ? { kind: 'exolix', quote: exolix, pay: req.pay, receive: exolix.receive, net: exolix.receive, custodial: true }

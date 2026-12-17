@@ -153,7 +153,7 @@ async function intakeMessage(active: ActiveWallet, sender: string, m: SettleMess
       return intakePresigned(r, m)
     case 'funded':
       if (m.leg !== peerLegId(r) || r.peer.funding) return
-      updateSwap(m.swapId, (rec) => ({ ...rec, peer: { ...rec.peer, funding: { txid: m.txid, main: m.main, ...(m.fee !== undefined ? { fee: m.fee } : {}), ...(m.beef ? { beef: m.beef } : {}) } } }))
+      updateSwap(m.swapId, (rec) => ({ ...rec, peer: { ...rec.peer, seenAt: rec.peer.seenAt ?? Date.now(), funding: { txid: m.txid, main: m.main, ...(m.fee !== undefined ? { fee: m.fee } : {}), ...(m.beef ? { beef: m.beef } : {}) } } }))
       log(m.swapId, `counterparty locked ${m.txid.slice(0, 12)}`)
       return
     case 'secret':

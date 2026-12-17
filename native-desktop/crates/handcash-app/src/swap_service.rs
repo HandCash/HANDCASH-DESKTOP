@@ -508,6 +508,202 @@ impl RankedSwapRoute {
     }
 }
 
+/// Verifiable maker fill-time track record (BRC-258), mirroring `src/wallet/swap/makerTrackRecord.ts`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MakerTrackRecord {
+    pub maker: String,
+    pub fills: u32,
+    pub misses: u32,
+    pub declines: u32,
+    pub refunded: u32,
+    pub total_tracked: u32,
+    pub settled_count: u32,
+    pub unconfirmed_count: u32,
+    pub distinct_takers: u32,
+    pub fill_time_median_sec: Option<u64>,
+    pub fill_time_p90_sec: Option<u64>,
+    pub settle_time_median_sec: Option<u64>,
+    pub settle_time_p90_sec: Option<u64>,
+    pub suppression_detected: bool,
+    pub suppression_reason: Option<String>,
+    /// "settled" | "unconfirmed" | "none"
+    pub evidence_class: String,
+}
+
+/// Standard statistical median of non-negative integer durations (seconds).
+pub fn compute_median(values: &[u64]) -> Option<u64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        Some(sorted[mid])
+    } else {
+        Some((sorted[mid - 1].saturating_add(sorted[mid]) + 1) / 2)
+    }
+}
+
+/// Nearest-rank 90th percentile of non-negative integer durations (seconds).
+pub fn compute_p90(values: &[u64]) -> Option<u64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    // ceil(0.9 * n) - 1 using integer arithmetic: ((9 * n + 9) / 10).saturating_sub(1)
+    let idx = ((9 * sorted.len() + 9) / 10).saturating_sub(1).min(sorted.len() - 1);
+    Some(sorted[idx])
+}
+
+fn maker_reliability_tier(r: Option<&MakerTrackRecord>) -> u8 {
+    let Some(r) = r else {
+        return 1;
+    };
+    if r.total_tracked == 0 {
+        return 1;
+    }
+    if r.suppression_detected {
+        return 2;
+    }
+    let decided = r.fills.saturating_add(r.misses);
+    if decided == 0 {
+        return 1;
+    }
+    if r.fills == 0 && r.misses > 0 {
+        return 2;
+    }
+    if r.evidence_class == "settled" && u64::from(r.misses) * 4 < u64::from(decided) {
+        return 0;
+    }
+    if u64::from(r.misses) * 4 >= u64::from(decided) {
+        return 2;
+    }
+    1
+}
+
+fn cmp_opt_asc(a: Option<u64>, b: Option<u64>) -> std::cmp::Ordering {
+    match (a, b) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(x), Some(y)) => x.cmp(&y),
+    }
+}
+
+/// Deterministic tiebreaker for equal-net direct offers (BRC-258).
+/// Never overrides strictly higher net payout or the `net >= exolix` rule.
+pub fn compare_maker_track_record(
+    a: Option<&MakerTrackRecord>,
+    b: Option<&MakerTrackRecord>,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let ta = maker_reliability_tier(a);
+    let tb = maker_reliability_tier(b);
+    if ta != tb {
+        return ta.cmp(&tb);
+    }
+    let (Some(a), Some(b)) = (a, b) else {
+        return match (a, b) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            _ => Ordering::Equal,
+        };
+    };
+    if a.suppression_detected != b.suppression_detected {
+        return if a.suppression_detected { Ordering::Greater } else { Ordering::Less };
+    }
+    let dec_a = u64::from(a.fills) + u64::from(a.misses);
+    let dec_b = u64::from(b.fills) + u64::from(b.misses);
+    if dec_a > 0 && dec_b > 0 {
+        let lhs = u64::from(a.misses) * dec_b;
+        let rhs = u64::from(b.misses) * dec_a;
+        if lhs != rhs {
+            return lhs.cmp(&rhs);
+        }
+    }
+    cmp_opt_asc(a.fill_time_median_sec, b.fill_time_median_sec)
+        .then_with(|| cmp_opt_asc(a.fill_time_p90_sec, b.fill_time_p90_sec))
+        .then_with(|| b.distinct_takers.cmp(&a.distinct_takers))
+        .then_with(|| b.fills.cmp(&a.fills))
+}
+
+pub fn format_fill_duration(seconds: Option<u64>) -> String {
+    let Some(s) = seconds else {
+        return "—".to_string();
+    };
+    if s < 60 {
+        "< 1m".to_string()
+    } else if s < 3600 {
+        format!("{}m", (s + 30) / 60)
+    } else {
+        let hours = s as f64 / 3600.0;
+        if hours < 10.0 {
+            format!("{hours:.1}h")
+        } else {
+            format!("{}h", hours.round() as u64)
+        }
+    }
+}
+
+pub fn format_maker_track_compact(record: Option<&MakerTrackRecord>) -> String {
+    let Some(r) = record.filter(|r| r.total_tracked > 0) else {
+        return "New maker · no verified fills yet".to_string();
+    };
+    let mut parts = Vec::new();
+    if r.fill_time_median_sec.is_some() {
+        parts.push(format!("~{} fill", format_fill_duration(r.fill_time_median_sec)));
+    }
+    let mut counts = vec![format!("{} {}", r.fills, if r.fills == 1 { "fill" } else { "fills" })];
+    if r.misses > 0 {
+        counts.push(format!("{} missed", r.misses));
+    }
+    if r.declines > 0 {
+        counts.push(format!("{} declined", r.declines));
+    }
+    parts.push(counts.join(" · "));
+    if r.suppression_detected {
+        parts.push("Unreported miss".to_string());
+    } else if r.evidence_class == "unconfirmed" {
+        parts.push("Unconfirmed".to_string());
+    }
+    parts.join(" · ")
+}
+
+pub fn format_maker_track_detail(record: Option<&MakerTrackRecord>) -> String {
+    let Some(r) = record.filter(|r| r.total_tracked > 0) else {
+        return "Maker record: new maker · no chain-verified fills yet.".to_string();
+    };
+    let fill_speed = match (r.fill_time_median_sec, r.fill_time_p90_sec) {
+        (Some(m), Some(p)) => format!("median {}, p90 {}", format_fill_duration(Some(m)), format_fill_duration(Some(p))),
+        (Some(m), None) => format!("median {}", format_fill_duration(Some(m))),
+        _ => "no fill-time samples".to_string(),
+    };
+    let settle_part = match (r.settle_time_median_sec, r.settle_time_p90_sec) {
+        (Some(m), Some(p)) => format!(" · settle median {}, p90 {}", format_fill_duration(Some(m)), format_fill_duration(Some(p))),
+        _ => String::new(),
+    };
+    let verify = if r.evidence_class == "settled" {
+        format!("chain-verified ({} settled, {} takers)", r.settled_count, r.distinct_takers)
+    } else {
+        format!("unconfirmed only ({})", r.unconfirmed_count)
+    };
+    let warn = if r.suppression_detected {
+        " · WARNING: maker bundle omitted verified miss(es)"
+    } else if r.misses > 0 {
+        " · caution: missed fills on record"
+    } else {
+        ""
+    };
+    format!(
+        "Maker record: {} fills · {} missed · {} declined · fill time {}{} · {}{}",
+        r.fills, r.misses, r.declines, fill_speed, settle_part, verify, warn
+    )
+}
+
 /// Rank verified direct offers + Exolix quote matching `routeSwap` in `src/wallet/swap/routing.ts`.
 pub fn route_swap(
     from: MarketCoin,
@@ -518,6 +714,32 @@ pub fn route_swap(
     now_ms: i64,
     self_identity_key: Option<&str>,
     filled_map: &HashMap<String, u128>,
+) -> Vec<RankedSwapRoute> {
+    route_swap_with_records(
+        from,
+        to,
+        pay,
+        offers,
+        exolix,
+        now_ms,
+        self_identity_key,
+        filled_map,
+        &HashMap::new(),
+    )
+}
+
+/// Rank verified direct offers + Exolix quote with verified maker track record tiebreaking (BRC-258).
+#[allow(clippy::too_many_arguments)]
+pub fn route_swap_with_records(
+    from: MarketCoin,
+    to: MarketCoin,
+    pay: u128,
+    offers: &[SignedSwapOffer],
+    exolix: Option<&ExolixQuote>,
+    now_ms: i64,
+    self_identity_key: Option<&str>,
+    filled_map: &HashMap<String, u128>,
+    maker_records: &HashMap<String, MakerTrackRecord>,
 ) -> Vec<RankedSwapRoute> {
     let mut seen = HashSet::new();
     let mut direct: Vec<RankedSwapRoute> = Vec::new();
@@ -565,17 +787,34 @@ pub fn route_swap(
     }
 
     direct.sort_by(|a, b| {
-        b.net().cmp(&a.net()).then_with(|| {
-            let ca = match a {
-                RankedSwapRoute::Direct { offer, .. } => offer.offer.created_at,
-                _ => i64::MAX,
-            };
-            let cb = match b {
-                RankedSwapRoute::Direct { offer, .. } => offer.offer.created_at,
-                _ => i64::MAX,
-            };
-            ca.cmp(&cb)
-        })
+        b.net()
+            .cmp(&a.net())
+            .then_with(|| {
+                let ra = match a {
+                    RankedSwapRoute::Direct { offer, .. } => {
+                        maker_records.get(&offer.offer.maker.to_ascii_lowercase())
+                    }
+                    _ => None,
+                };
+                let rb = match b {
+                    RankedSwapRoute::Direct { offer, .. } => {
+                        maker_records.get(&offer.offer.maker.to_ascii_lowercase())
+                    }
+                    _ => None,
+                };
+                compare_maker_track_record(ra, rb)
+            })
+            .then_with(|| {
+                let ca = match a {
+                    RankedSwapRoute::Direct { offer, .. } => offer.offer.created_at,
+                    _ => i64::MAX,
+                };
+                let cb = match b {
+                    RankedSwapRoute::Direct { offer, .. } => offer.offer.created_at,
+                    _ => i64::MAX,
+                };
+                ca.cmp(&cb)
+            })
     });
 
     let backstop = exolix.and_then(|q| {
@@ -1970,5 +2209,130 @@ mod tests {
         let _ = handle.join();
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maker_track_record_tiebreaks_equal_net_without_overriding_higher_net_or_exolix() {
+        assert_eq!(compute_median(&[60, 120, 180, 240, 300, 360, 420, 480, 540, 3600]), Some(330));
+        assert_eq!(compute_p90(&[60, 120, 180, 240, 300, 360, 420, 480, 540, 3600]), Some(540));
+
+        let slow_sk = [0x11u8; 32];
+        let fast_sk = [0x22u8; 32];
+        let better_sk = [0x33u8; 32];
+        let now = 1_800_000_001_000i64;
+        let mk_offer = |sk_raw: [u8; 32], created_at: i64, nonce_b: u8, give_p: &str| {
+            let sk = SecretKeyBytes::from_bytes(sk_raw).unwrap();
+            let pub_hex = sk.public_key_hex().unwrap();
+            let offer = SwapOffer {
+                v: 1,
+                maker: pub_hex,
+                give: "ltc".into(),
+                get: "bsv".into(),
+                price: OfferPrice { give: give_p.into(), get: "100000000".into() },
+                min_get: "1000000".into(),
+                max_get: "50000000".into(),
+                created_at,
+                expires_at: created_at + MAX_OFFER_TTL_MS,
+                nonce: encode_hex(&[nonce_b; 32]),
+                messagebox: None,
+            };
+            sign_swap_offer(offer, &sk).unwrap()
+        };
+
+        let slow_older = mk_offer(slow_sk, now - 1000, 0x01, "28000000");
+        let fast_newer = mk_offer(fast_sk, now - 500, 0x02, "28000000");
+        let higher_net = mk_offer(better_sk, now - 100, 0x03, "29000000");
+
+        let mut records = HashMap::new();
+        records.insert(
+            fast_newer.offer.maker.to_ascii_lowercase(),
+            MakerTrackRecord {
+                maker: fast_newer.offer.maker.to_ascii_lowercase(),
+                fills: 8,
+                misses: 0,
+                total_tracked: 8,
+                settled_count: 8,
+                distinct_takers: 5,
+                fill_time_median_sec: Some(300),
+                fill_time_p90_sec: Some(600),
+                evidence_class: "settled".into(),
+                ..Default::default()
+            },
+        );
+        records.insert(
+            slow_older.offer.maker.to_ascii_lowercase(),
+            MakerTrackRecord {
+                maker: slow_older.offer.maker.to_ascii_lowercase(),
+                fills: 4,
+                misses: 2,
+                total_tracked: 6,
+                settled_count: 6,
+                distinct_takers: 3,
+                fill_time_median_sec: Some(7200),
+                fill_time_p90_sec: Some(14400),
+                evidence_class: "settled".into(),
+                ..Default::default()
+            },
+        );
+
+        // 1. Equal net: fast reliable maker beats older slow/miss-prone maker
+        let ranked = route_swap_with_records(
+            MarketCoin::Bsv,
+            MarketCoin::Ltc,
+            10_000_000,
+            &[slow_older.clone(), fast_newer.clone()],
+            None,
+            now,
+            None,
+            &HashMap::new(),
+            &records,
+        );
+        assert_eq!(ranked.len(), 2);
+        match &ranked[0] {
+            RankedSwapRoute::Direct { offer, .. } => assert_eq!(offer.offer.maker, fast_newer.offer.maker),
+            _ => panic!("expected fast maker first"),
+        }
+
+        // 2. Strictly higher net ALWAYS wins even over faster maker
+        let ranked_net = route_swap_with_records(
+            MarketCoin::Bsv,
+            MarketCoin::Ltc,
+            10_000_000,
+            &[fast_newer.clone(), higher_net.clone()],
+            None,
+            now,
+            None,
+            &HashMap::new(),
+            &records,
+        );
+        match &ranked_net[0] {
+            RankedSwapRoute::Direct { offer, .. } => assert_eq!(offer.offer.maker, higher_net.offer.maker),
+            _ => panic!("expected higher net first"),
+        }
+
+        // 3. Exolix backstop paying more still beats fast direct maker
+        let exo = ExolixQuote {
+            from: MarketCoin::Bsv,
+            to: MarketCoin::Ltc,
+            pay: 10_000_000,
+            receive: 3_500_000,
+            min: 1_000_000,
+            max: 100_000_000,
+            fetched_at_ms: now,
+            provider: "exolix".into(),
+            rate_id: None,
+        };
+        let ranked_exo = route_swap_with_records(
+            MarketCoin::Bsv,
+            MarketCoin::Ltc,
+            10_000_000,
+            &[fast_newer],
+            Some(&exo),
+            now,
+            None,
+            &HashMap::new(),
+            &records,
+        );
+        assert_eq!(ranked_exo[0].kind(), "exolix");
     }
 }

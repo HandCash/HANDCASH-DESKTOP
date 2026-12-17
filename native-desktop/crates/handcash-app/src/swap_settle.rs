@@ -980,6 +980,12 @@ pub struct OwnLeg {
     pub funded_sent_at: Option<i64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub buried: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buried_block_time: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buried_block_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buried_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirmations: Option<ConfirmCount>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -997,10 +1003,18 @@ pub struct OwnLeg {
 pub struct PeerLeg {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub funding: Option<FundingRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub buried: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buried_block_time: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buried_block_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buried_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirmations: Option<ConfirmCount>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1051,6 +1065,8 @@ pub struct SettleRecord {
     pub waiting: Option<WaitingInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<SettleOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fee_reported_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1508,6 +1524,7 @@ pub async fn take_swap_offer(
             until: Some((terms.t2 - swap_windows(terms.v).maker_fund_before_t2) * 1000),
         }),
         outcome: None,
+        settled_at: None,
         fee_reported_at: None,
         last_error: None,
         created_at: now,
@@ -1581,7 +1598,7 @@ pub async fn cancel_own_swap_offer(
 enum LockSighting {
     Unconfirmed,
     Confirming { have: u32, need: u32 },
-    Buried { block_time: Option<u64> },
+    Buried { block_time: Option<u64>, block_height: Option<u32> },
     Refused { reason: String },
     Unchecked,
 }
@@ -1671,7 +1688,10 @@ fn verify_bsv_lock_beef_with_chain<H: handcash_bitcoin::header::HeaderChainView 
                 let block_time = header_chain
                     .verified_header(height)
                     .map(|h| h.time as u64);
-                LockSighting::Buried { block_time }
+                LockSighting::Buried {
+                    block_time,
+                    block_height: u32::try_from(height).ok(),
+                }
             } else {
                 LockSighting::Unconfirmed
             }
@@ -1733,8 +1753,11 @@ async fn bsv_prove_lock(
         .await
     {
         Ok((verified, block_time)) => {
-            if verified.mined_block_height.is_some() {
-                LockSighting::Buried { block_time }
+            if let Some(height) = verified.mined_block_height {
+                LockSighting::Buried {
+                    block_time,
+                    block_height: u32::try_from(height).ok(),
+                }
             } else {
                 LockSighting::Unconfirmed
             }
@@ -1812,6 +1835,7 @@ async fn prove_lock(
     if have >= need {
         LockSighting::Buried {
             block_time: st.block_time,
+            block_height: st.block_height.and_then(|h| u32::try_from(h).ok()),
         }
     } else {
         LockSighting::Confirming { have, need }
@@ -2457,6 +2481,7 @@ pub fn replay_swap_custody(services: &AppServices) -> usize {
                     phase: Some("locked".into()),
                     waiting: None,
                     outcome: None,
+                    settled_at: None,
                     fee_reported_at: None,
                     last_error: None,
                     created_at: now,
@@ -3203,6 +3228,7 @@ async fn intake_take(
             until: Some(taker_lock_seen_by(&terms) * 1000),
         }),
         outcome: None,
+        settled_at: None,
         fee_reported_at: None,
         last_error: None,
         created_at: now,
@@ -3523,6 +3549,9 @@ async fn intake_message(
                     fee,
                     beef,
                 });
+                if r.peer.seen_at.is_none() {
+                    r.peer.seen_at = Some(now_ms());
+                }
                 true
             });
         }
@@ -3665,6 +3694,9 @@ async fn advance_one_swap(
                             return false;
                         }
                         x.peer.funding = Some(found.clone());
+                        if x.peer.seen_at.is_none() {
+                            x.peer.seen_at = Some(now_ms());
+                        }
                         true
                     }) {
                         record = upd;
@@ -3753,7 +3785,7 @@ async fn advance_one_swap(
                         endpoints,
                     )
                     .await;
-                    if let LockSighting::Buried { block_time } = s {
+                    if let LockSighting::Buried { block_time, .. } = s {
                         if record.role == SwapRole::Maker
                             && record.own.funding.is_none()
                             && taker_lock_too_late(&record.terms, block_time)
@@ -3814,9 +3846,12 @@ async fn advance_one_swap(
                     rec.peer.refused = Some(reason.clone());
                     changed = true;
                 }
-                LockSighting::Buried { .. } => {
+                LockSighting::Buried { block_time, block_height } => {
                     if !rec.peer.buried {
                         rec.peer.buried = true;
+                        rec.peer.buried_block_time = *block_time;
+                        rec.peer.buried_block_height = *block_height;
+                        rec.peer.buried_at = Some(now_ms());
                         rec.peer.confirmations = None;
                         changed = true;
                     }
@@ -3833,9 +3868,12 @@ async fn advance_one_swap(
         }
         if let Some(ref o) = own_sighting {
             match o {
-                LockSighting::Buried { .. } => {
+                LockSighting::Buried { block_time, block_height } => {
                     if !rec.own.buried {
                         rec.own.buried = true;
+                        rec.own.buried_block_time = *block_time;
+                        rec.own.buried_block_height = *block_height;
+                        rec.own.buried_at = Some(now_ms());
                         rec.own.confirmations = None;
                         changed = true;
                     }
@@ -4116,6 +4154,9 @@ async fn advance_one_swap(
         SettleStep::Done { outcome } => {
             update_swap(services, &swap_id, |x| {
                 x.outcome = Some(outcome);
+                if x.settled_at.is_none() {
+                    x.settled_at = Some(now_ms());
+                }
                 x.waiting = None;
                 x.last_error = None;
                 true
@@ -4699,6 +4740,7 @@ mod tests {
             phase: None,
             waiting: None,
             outcome: None,
+            settled_at: None,
             fee_reported_at: None,
             last_error: None,
             created_at: now,

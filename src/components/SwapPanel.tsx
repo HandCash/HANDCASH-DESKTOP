@@ -20,14 +20,14 @@ import { feeLegOf } from '../wallet/swap/fee'
 import { MAKER_FUND_WITHIN_S, MAKER_LOCK_S, TAKER_LOCK_S } from '../wallet/swap/settle'
 import { publishOwnSwapOffer } from '../wallet/swap/settleRunner'
 import { fillOffer } from '../wallet/swap/offer'
-import { listSwapOffers, quoteSwap, type SwapQuoteRefusal } from '../wallet/swap/quote'
+import { listMakerTrackRecords, listSwapOffers, quoteSwap, type SwapQuoteRefusal } from '../wallet/swap/quote'
 import type { SwapRoute } from '../wallet/swap/routing'
 import { runSwap, walletSwapPorts, type SwapStart } from '../wallet/swap/runSwap'
 import type { Chain } from '../wallet/vault'
 import { CoinSelect } from './NetworkPicker'
 import { SwapIcon } from './icons'
 import { AmountPad, amountInputProps, useAmountPad } from './AmountPad'
-import { SwapPairMark, SwapRouteBadge, SwapStatusPill, SwapSummary } from './SwapVisuals'
+import { MakerTrackRecordBadge, MakerTrackRecordReviewRows, MakerTrackRecordWarning, SwapPairMark, SwapRouteBadge, SwapStatusPill, SwapSummary } from './SwapVisuals'
 
 type Props = {
   /** This wallet's BSV payment address: where a swap into BSV pays out. */
@@ -130,6 +130,7 @@ export function SwapPanel({ address, identityKey, chain, onFail }: Props) {
           quote: fromPromise(({ input }) =>
             quoteSwap(input, {
               listOffers: listSwapOffers,
+              loadMakerRecords: listMakerTrackRecords,
               self: identityKey,
             }),
           ),
@@ -319,7 +320,10 @@ export function SwapPanel({ address, identityKey, chain, onFail }: Props) {
                         <SwapRouteBadge kind={route.kind} />
                       </ListRow.Leading>
                       <ListRow.Label>{routeName(route)}</ListRow.Label>
-                      <ListRow.Description>{routeNote(route)}</ListRow.Description>
+                      <ListRow.Description>
+                        <span>{routeNote(route)}</span>
+                        {route.kind === 'direct' ? <MakerTrackRecordBadge record={route.makerRecord} /> : null}
+                      </ListRow.Description>
                       <ListRow.Trailing>{fmt(to, route.receive)}</ListRow.Trailing>
                     </ListRow.Root>
                   </li>
@@ -473,6 +477,7 @@ function ReviewStep({
         <dd>{route.kind === 'exolix' ? 'Exolix. If it cannot finish, it refunds this wallet.' : routeName(route)}</dd>
         {route.kind === 'direct' ? (
           <>
+            <MakerTrackRecordReviewRows record={route.makerRecord} />
             <dt>Fee</dt>
             <dd>
               {route.fee > 0n
@@ -486,6 +491,7 @@ function ReviewStep({
           </>
         ) : null}
       </dl>
+      {route.kind === 'direct' ? <MakerTrackRecordWarning record={route.makerRecord} /> : null}
       {route.kind === 'exolix' ? (
         <StatusBanner.Root tone="warning" status="custodial">
           <StatusBanner.Copy>

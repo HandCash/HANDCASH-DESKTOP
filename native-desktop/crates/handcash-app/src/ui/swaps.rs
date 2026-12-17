@@ -17,9 +17,10 @@ use crate::state::{
 };
 use crate::swap_service::{
     browse_swap_offer_book, draft_offer_at_market, execute_exolix_swap, fetch_exolix_quote,
-    parse_swap_asset, route_swap, swap_record_status_label, swap_record_tone, units_to_decimal,
-    ExolixRefusal, RankedSwapRoute, SignedSwapOffer, SwapRecord, MAKER_FUND_WITHIN_S,
-    MAKER_LOCK_S, TAKER_LOCK_S,
+    format_maker_track_compact, format_maker_track_detail, parse_swap_asset,
+    route_swap_with_records, swap_record_status_label, swap_record_tone, units_to_decimal,
+    ExolixRefusal, MakerTrackRecord, RankedSwapRoute, SignedSwapOffer, SwapRecord,
+    MAKER_FUND_WITHIN_S, MAKER_LOCK_S, TAKER_LOCK_S,
 };
 use crate::swap_settle::{
     cancel_own_swap_offer, list_recent_swap_views, own_taken_of, publish_own_swap_offer,
@@ -34,6 +35,9 @@ use aeon_dioxus::{use_aeon_machine, use_aeon_machine_with};
 use aeon_ui::{button, select, status_banner};
 use dioxus::prelude::*;
 use handcash_machines::bnt_holdings::{CacheState, CacheView};
+use handcash_machines::maker_track_record::{
+    MakerTrackRecordEvent, MakerTrackRecordMachine, MakerTrackRecordSummary,
+};
 use handcash_machines::swap::{
     PublishedSwapOffer, SwapEffect, SwapEvent, SwapMachine, SwapQuote, SwapQuoteResult,
     SwapRefusal, SwapRequest, SwapRoute, SwapStart, SwapState,
@@ -44,7 +48,7 @@ use handcash_machines::swap_offers::{
     SwapAsset as MachineSwapAsset, SwapOffersEvent, SwapOffersInput, SwapOffersMachine,
     SwapOffersState,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 pub fn swap_asset_ticker(asset: &str) -> &'static str {
@@ -441,6 +445,7 @@ struct SwapFormDraft {
     amount: String,
     fiat_mode: bool,
     ranked_routes: Vec<RankedSwapRoute>,
+    maker_records: HashMap<String, MakerTrackRecord>,
     quote_gen: u64,
 }
 
@@ -452,6 +457,7 @@ impl Default for SwapFormDraft {
             amount: String::new(),
             fiat_mode: true,
             ranked_routes: Vec::new(),
+            maker_records: HashMap::new(),
             quote_gen: 0,
         }
     }
@@ -510,6 +516,7 @@ pub fn SwapPanel(
             amount: String::new(),
             fiat_mode: true,
             ranked_routes: Vec::new(),
+            maker_records: HashMap::new(),
             quote_gen: 0,
         }
     });
@@ -672,6 +679,7 @@ pub fn SwapPanel(
                     .current_session_summary()
                     .map(|s| s.identity_key.to_ascii_lowercase());
                 let own_takes = own_taken_of(&svc);
+                let svc_rec = Arc::clone(&svc);
                 let res = svc
                     .engine
                     .runtime_handle()
@@ -687,11 +695,15 @@ pub fn SwapPanel(
                                 *entry = taken;
                             }
                         }
+                        let makers: Vec<String> = book.offers.iter().map(|o| o.offer.maker.clone()).collect();
+                        let (maker_records, _) =
+                            crate::maker_track_record::load_verified_maker_track_records(&svc_rec, &makers)
+                                .await;
                         let (exo_quote, exo_refusal) = match exo_res {
                             Ok(q) => (Some(q), None),
                             Err(r) => (None, Some(r)),
                         };
-                        let ranked = route_swap(
+                        let ranked = route_swap_with_records(
                             q_from,
                             q_to,
                             q_pay,
@@ -700,8 +712,9 @@ pub fn SwapPanel(
                             now,
                             self_ik.as_deref(),
                             &book.filled,
+                            &maker_records,
                         );
-                        (ranked, exo_refusal)
+                        (ranked, exo_refusal, maker_records)
                     })
                     .await;
                 // Ignore stale quote completions after any pair/amount edit (`HC-S39-01`).
@@ -709,7 +722,8 @@ pub fn SwapPanel(
                     return;
                 }
                 match res {
-                    Ok((ranked, exo_refusal)) => {
+                    Ok((ranked, exo_refusal, maker_records)) => {
+                        draft.write().maker_records.extend(maker_records);
                         if ranked.is_empty() {
                             let detail = match exo_refusal {
                                 Some(ExolixRefusal::BelowMin { min }) => Some(format!(
@@ -1355,6 +1369,14 @@ pub fn SwapPanel(
                                             {format!("Maker has {}h to lock ({}h lock); your lock stands {}h.", MAKER_FUND_WITHIN_S / 3600, MAKER_LOCK_S / 3600, TAKER_LOCK_S / 3600)}
                                         }
                                     }
+                                    if let Some(RankedSwapRoute::Direct { offer, .. }) = chosen_ranked.as_ref() {
+                                        div { class: "wallet-detail",
+                                            span { "Maker record" }
+                                            span { class: "wallet-detail-value",
+                                                {format_maker_track_detail(d.maker_records.get(&offer.offer.maker.to_ascii_lowercase()))}
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             if is_direct {
@@ -1550,27 +1572,72 @@ pub fn SwapOffersPanel(
         self_key: self_key.clone(),
         key: "swap-offers".into(),
     });
+    let track_chart = use_aeon_machine::<MakerTrackRecordMachine>();
     let signed_offers_ref = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Vec::<SignedSwapOffer>::new())));
     let signed_offers_write = signed_offers_ref.clone();
+    let offer_maker_records_ref = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(HashMap::<String, MakerTrackRecord>::new())));
+    let offer_maker_records_write = offer_maker_records_ref.clone();
 
     // Load live offer book from BRC-CLOUD when mounted with AppServices and no static preview offers.
     if offers.is_empty() {
         if let Some(svc_opt) = services.clone().filter(|s| s.lab_enabled(LabFeature::P2pAtomicSwaps)) {
             let signed_offers_write = signed_offers_write.clone();
+            let offer_maker_records_write = offer_maker_records_write.clone();
             use_future(move || {
                 let svc = Arc::clone(&svc_opt);
                 let signed_offers_write = signed_offers_write.clone();
+                let offer_maker_records_write = offer_maker_records_write.clone();
                 async move {
                     let now = now_ms();
                     let own_takes = own_taken_of(&svc);
+                    let svc_rec = Arc::clone(&svc);
                     let res = svc
                         .engine
                         .runtime_handle()
-                        .spawn(async move { browse_swap_offer_book(None, None, now).await })
+                        .spawn(async move {
+                            let page = browse_swap_offer_book(None, None, now).await?;
+                            let makers: Vec<String> = page.offers.iter().map(|o| o.offer.maker.clone()).collect();
+                            let (records, degraded) = crate::maker_track_record::load_verified_maker_track_records(&svc_rec, &makers).await;
+                            Ok::<_, String>((page, makers, records, degraded))
+                        })
                         .await
                         .unwrap_or_else(|e| Err(e.to_string()));
                     match res {
-                        Ok(mut page) => {
+                        Ok((mut page, makers, records, degraded)) => {
+                            track_chart.send(MakerTrackRecordEvent::Load { makers });
+                            let summaries: BTreeMap<String, MakerTrackRecordSummary> = records
+                                .iter()
+                                .map(|(k, r)| {
+                                    (
+                                        k.clone(),
+                                        MakerTrackRecordSummary {
+                                            maker: r.maker.clone(),
+                                            fills: r.fills,
+                                            misses: r.misses,
+                                            declines: r.declines,
+                                            refunded: r.refunded,
+                                            distinct_takers: r.distinct_takers,
+                                            fill_time_median_sec: r.fill_time_median_sec,
+                                            fill_time_p90_sec: r.fill_time_p90_sec,
+                                            settle_time_median_sec: r.settle_time_median_sec,
+                                            settle_time_p90_sec: r.settle_time_p90_sec,
+                                            suppression_detected: r.suppression_detected,
+                                            settled_evidence: r.evidence_class == "settled",
+                                            compact_label: format_maker_track_compact(Some(r)),
+                                            warning: if r.suppression_detected {
+                                                Some("Unreported misses detected".into())
+                                            } else {
+                                                None
+                                            },
+                                        },
+                                    )
+                                })
+                                .collect();
+                            offer_maker_records_write.borrow_mut().extend(records);
+                            track_chart.send(MakerTrackRecordEvent::LoadDone {
+                                records: summaries,
+                                degraded,
+                            });
                             for (nonce, taken) in own_takes {
                                 let entry = page.filled.entry(nonce).or_insert(0);
                                 if taken > *entry {
@@ -1778,7 +1845,13 @@ pub fn SwapOffersPanel(
                     status_banner::Root { tone: status_banner::StatusTone::Info, status: Some("trustless".to_string()),
                         status_banner::Copy {
                             status_banner::Title { "Both sides complete, or both are refunded" }
-                            status_banner::Body { "Coins are locked on their own chains, never held by anyone." }
+                            status_banner::Body {
+                                {
+                                    let _track_state = track_chart.state();
+                                    format_maker_track_detail(offer_maker_records_ref.borrow().get(&offer.maker.to_ascii_lowercase()))
+                                }
+                                " Coins are locked on their own chains, never held by anyone."
+                            }
                         }
                     }
                     if dock.is_none() {
@@ -1847,7 +1920,16 @@ pub fn SwapOffersPanel(
                                     SwapPairMark { from: from_coin.as_str().to_string(), to: to_coin.as_str().to_string(), size: 22 }
                                     div { class: "settings-row-copy",
                                         strong { {format!("{} {} → {} {}", units_to_decimal(from_coin, max_pay), from_coin.code(), units_to_decimal(to_coin, recv), to_coin.code())} }
-                                        span { class: "settings-row-desc", if is_own { "Your standing offer" } else { "Peer direct offer" } }
+                                        span { class: "settings-row-desc",
+                                            if is_own {
+                                                "Your standing offer"
+                                            } else {
+                                                {
+                                                    let _track_state = track_chart.state();
+                                                    format_maker_track_compact(offer_maker_records_ref.borrow().get(&offer.maker.to_ascii_lowercase()))
+                                                }
+                                            }
+                                        }
                                     }
                                     if is_own {
                                         button::Root {

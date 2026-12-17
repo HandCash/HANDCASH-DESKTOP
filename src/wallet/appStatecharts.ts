@@ -687,6 +687,31 @@ const SWAP_OFFERS = `stateDiagram-v2
   end note
 `
 
+const MAKER_TRACK_RECORD = `stateDiagram-v2
+  direction LR
+  [*] --> idle
+  idle --> loading : LOAD (makers non-empty)
+  idle --> publishing : PUBLISH_PENDING
+  loading --> ready : verified (local + relayed attestations + selective reputation bundles)
+  loading --> degraded : relay unavailable (locally verified records kept; unverified data rejected)
+  loading --> idle : RESET | LOAD empty
+  ready --> loading : LOAD | REFRESH
+  ready --> publishing : PUBLISH_PENDING (flush taker attestations & swap-record box)
+  ready --> idle : RESET
+  degraded --> loading : LOAD | REFRESH
+  degraded --> publishing : PUBLISH_PENDING
+  degraded --> idle : RESET
+  publishing --> loading : flushed (makers tracked)
+  publishing --> idle : flushed (no active makers)
+  publishing --> degraded : publish failed
+  note right of ready
+    BRC-258: every stat derives from signed
+    offers, verified lock burial blockTime/height,
+    and terminal outcomes. Self-trades excluded;
+    maker bundles cannot hide verified misses.
+  end note
+`
+
 const SWAP_SETTLE = `stateDiagram-v2
   direction LR
   [*] --> negotiating
@@ -1909,6 +1934,13 @@ export const APP_STATECHART_PAGES: AppStatechartPage[] = [
     caption:
       'swapOffersMachine — browse the market engine\'s swap offer book (BRC-CLOUD hosts, never trusted: every offer is verified in the wallet). CANCEL withdraws this wallet\'s own offer with a signed withdrawal. REVIEW shows what taking someone else\'s offer locks, returns and costs, for all that is left of it (the maker\'s signed fills); AMOUNT takes a part of an offer that allows it. Only CONFIRM sends the take, after a balance check; the wallet then locks at once, and the maker need not be online.',
     source: SWAP_OFFERS,
+  },
+  {
+    id: 'makerTrackRecord',
+    label: 'Maker track record',
+    caption:
+      'makerTrackRecordMachine — verifiable maker fill-time tracking and track records (BRC-258): derives fill latency (taker lock buried → maker lock), time to settle, and fill/miss/decline counts (median & p90) solely from verified chain burial proofs, taker-signed attestations, and selective reputation bundles (evidenceBundle.ts). Never trusts the offer-book host; flags miss suppression and tiebreaks equal-net direct offers.',
+    source: MAKER_TRACK_RECORD,
   },
   {
     id: 'swapSettle',

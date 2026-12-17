@@ -30,6 +30,7 @@ pub mod multicoin;
 pub mod native_media_auth;
 #[cfg(feature = "aeon")]
 pub mod native_ui;
+pub mod maker_track_record;
 pub mod swap_service;
 pub mod swap_settle;
 pub mod native_services;
@@ -475,6 +476,7 @@ mod tests {
         assert!(!html_ltc.contains("receive-mode-toggle"));
 
         // 4. SwapRecord durable roundtrip + SwapPanel / SwapOffersPanel / SwapDetailPanel SSR
+        svc.set_lab_enabled(crate::state::LabFeature::P2pAtomicSwaps, true);
         let rec = SwapRecord {
             id: "exo-e2e-1".into(),
             via: "exolix".into(),

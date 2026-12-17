@@ -909,6 +909,17 @@ export const storageRegistry = Object.freeze({
     layer: 'localState',
     replication: rep('account-meta'),
   }),
+  /** Verified peer swap fill-time attestations, maker selective reputation bundles, and pending outbound attestations (BRC-258). */
+  swapTrackRecord: defineStorage({
+    key: 'handcash.swapTrackRecord.v1',
+    owner: 'balance',
+    scope: 'wallet',
+    version: 1,
+    persistenceScope: 'account',
+    layer: 'localState',
+    replication: deriv('Local observations derive from swapSettle; peer attestations and maker bundles re-fetch from offer-book relays and box swap-record'),
+    retention: 'rebuildable',
+  }),
   importItems: defineStorage({
     key: 'handcash.import-items',
     owner: 'legacy-import',

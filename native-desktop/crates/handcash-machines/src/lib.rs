@@ -44,6 +44,7 @@ pub mod import_write_grant;
 pub mod ipt_accept_request;
 pub mod item_send;
 pub mod legacy_import;
+pub mod maker_track_record;
 pub mod manifest;
 pub mod market_purchase;
 pub mod market_seller_settlement;

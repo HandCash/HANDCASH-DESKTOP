@@ -243,7 +243,7 @@ export const bsvLegChain: SwapLegChain = {
     const final = await verifyBumpFinality(outpoint.txid)
     if (final.ok) {
       const blockTime = await bsvBlockTime(final.height)
-      return blockTime === undefined ? { kind: 'buried' } : { kind: 'buried', blockTime }
+      return { kind: 'buried', blockHeight: final.height, ...(blockTime !== undefined ? { blockTime } : {}) }
     }
     if (final.reason === 'invalid') return { kind: 'refused', reason: 'merkle', detail: 'the merkle path does not verify' }
     if (final.reason === 'no_proof') return { kind: 'unconfirmed' }

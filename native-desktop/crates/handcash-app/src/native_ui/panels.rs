@@ -54,6 +54,7 @@ pub struct SwapDraft {
     pub offers_error: Option<String>,
     pub live_offers: Vec<SignedSwapOffer>,
     pub offers_filled: HashMap<String, u128>,
+    pub maker_records: HashMap<String, crate::swap_service::MakerTrackRecord>,
     pub reviewing_offer_nonce: Option<String>,
     pub take_offer_amount: String,
     pub taking_offer: bool,
@@ -81,6 +82,7 @@ impl Default for SwapDraft {
             offers_error: None,
             live_offers: Vec::new(),
             offers_filled: HashMap::new(),
+            maker_records: HashMap::new(),
             reviewing_offer_nonce: None,
             take_offer_amount: String::new(),
             taking_offer: false,
@@ -828,6 +830,13 @@ pub fn project_swap_panel(
                 } else {
                     "Route: Exolix fixed-rate (custodial while swapping; refunds this wallet on failure).".into()
                 });
+            if let RankedSwapRoute::Direct { offer, .. } = route {
+                let maker_rec = draft.maker_records.get(&offer.offer.maker.to_ascii_lowercase());
+                builder
+                    .p(panel)
+                    .inline_style("margin:0;font-size:12px;opacity:0.88;")
+                    .text(crate::swap_service::format_maker_track_detail(maker_rec));
+            }
             if let Some(ref msg) = draft.status {
                 builder
                     .p(panel)
@@ -1217,6 +1226,12 @@ pub fn project_swap_offers(
             }
             builder
                 .p(panel)
+                .inline_style("margin:0;font-size:12px;opacity:0.88;")
+                .text(crate::swap_service::format_maker_track_detail(
+                    draft.maker_records.get(&offer.offer.maker.to_ascii_lowercase()),
+                ));
+            builder
+                .p(panel)
                 .inline_style("margin:0;font-size:12px;opacity:0.8;")
                 .text("Both sides lock on their own chains (HTLC) — nobody holds your coins.");
             builder
@@ -1262,13 +1277,21 @@ pub fn project_swap_offers(
             let pay = max_g.saturating_sub(filled);
             let recv = fill_offer(&offer.offer, pay, filled).unwrap_or(0);
             let is_own = offer.offer.maker.eq_ignore_ascii_case(&self_ik);
+            let track_note = if is_own {
+                "Your offer (Cancel)".to_string()
+            } else {
+                let compact = crate::swap_service::format_maker_track_compact(
+                    draft.maker_records.get(&offer.offer.maker.to_ascii_lowercase()),
+                );
+                format!("{compact} · Take offer")
+            };
             let label = format!(
                 "{} {} -> {} {} · {}",
                 units_to_decimal(from_c, pay),
                 from_c.code(),
                 units_to_decimal(to_c, recv),
                 to_c.code(),
-                if is_own { "Your offer (Cancel)" } else { "Take offer" }
+                track_note
             );
             let row = builder
                 .button(panel)

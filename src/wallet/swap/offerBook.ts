@@ -5,6 +5,7 @@ import { DEFAULT_BRC_CLOUD_BASE_URL, PUBLIC_BRC_CLOUD_ORIGIN } from '../walletCo
 import { SWAP_ASSET_INFO, type SwapAsset } from './assets'
 import { DIRECT_CLAIM_COST } from './fee'
 import { MAX_OFFER_TTL_MS, signSwapOffer, signSwapOfferCancel, signSwapOfferFilled, verifySwapOffer, type SignedSwapOffer, type SwapOffer } from './offer'
+import type { MakerTrackRecord } from './makerTrackRecord'
 
 /**
  * The offer book: signed swap offers hosted by the market engine
@@ -120,6 +121,8 @@ export type OfferBookPage = {
   offers: SignedSwapOffer[]
   /** What each maker reports taken on of its part-fillable offers, by nonce: advice, signed by the maker. */
   filled: ReadonlyMap<string, bigint>
+  /** Verified per-maker fill-time track records (BRC-258), keyed by lowercase maker identity key. */
+  makerRecords?: ReadonlyMap<string, MakerTrackRecord>
 }
 
 /**
@@ -148,7 +151,7 @@ export async function browseSwapOfferBook(
   for (const [k, v] of Object.entries(filter)) if (v) query.set(k, v)
   const res = await (deps.fetch ?? fetch)(swapOfferBookUrl(`?${query}`), { headers: { Accept: 'application/json' }, cache: 'no-store', signal: timeoutSignal(REQUEST_TIMEOUT_MS) })
   if (!res.ok) throw new Error(`offer book unavailable: ${await failure(res)}`)
-  const body = (await res.json().catch(() => null)) as { offers?: unknown; filled?: unknown } | null
+  const body = (await res.json().catch(() => null)) as { offers?: unknown; filled?: unknown; attestations?: unknown; records?: unknown; reputationBundles?: unknown } | null
   const now = (deps.now ?? Date.now)()
   const offers: SignedSwapOffer[] = []
   let dropped = 0
@@ -163,6 +166,15 @@ export async function browseSwapOfferBook(
   for (const offer of offers) {
     const units = reported[offer.nonce]
     if (typeof units === 'string' && /^[1-9]\d{0,17}$/.test(units)) filled.set(offer.nonce, BigInt(units))
+  }
+  const relayedItems = Array.isArray(body?.attestations) ? body.attestations : Array.isArray(body?.records) ? body.records : []
+  const relayedBundles = Array.isArray(body?.reputationBundles) ? body.reputationBundles : []
+  if (relayedItems.length > 0 || relayedBundles.length > 0) {
+    const { ingestVerifiedAttestation, ingestVerifiedMakerBundle } = await import('./makerTrackRecordStore')
+    for (const item of relayedItems) ingestVerifiedAttestation(item)
+    for (const bundle of relayedBundles) {
+      if (bundle && typeof bundle === 'object') ingestVerifiedMakerBundle(bundle as Parameters<typeof ingestVerifiedMakerBundle>[0])
+    }
   }
   return { offers: offers.sort((a, b) => b.createdAt - a.createdAt), filled }
 }

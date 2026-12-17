@@ -13,7 +13,8 @@ import { MAKER_FUND_WITHIN_S, previewTake } from '../wallet/swap/settle'
 import { cancelOwnSwapOffer, takeSwapOffer } from '../wallet/swap/settleRunner'
 import { openWalletCacheKey, swapOfferBookCache } from '../wallet/walletCaches'
 import { useRecentSwaps } from '../features/swap'
-import { SwapPairMark, SwapStatusPill, SwapSummary } from './SwapVisuals'
+import type { MakerTrackRecord } from '../wallet/swap/makerTrackRecord'
+import { MakerTrackRecordBadge, MakerTrackRecordReviewRows, MakerTrackRecordWarning, SwapPairMark, SwapStatusPill, SwapSummary } from './SwapVisuals'
 import { AmountPad, amountInputProps, useAmountPad } from './AmountPad'
 
 const fmt = (asset: SwapAsset, units: bigint) => `${unitsToDecimal(asset, units)} ${SWAP_ASSET_INFO[asset].ticker}`
@@ -65,7 +66,7 @@ export function SwapOffersPanel({ identityKey }: { identityKey: string }) {
     [],
   )
   const [snap, send] = useMachine(machine, { input: { self: identityKey, key: openWalletCacheKey() } })
-  const { offers, cancelling, taking, failure, cache } = snap.context
+  const { offers, makerRecords, cancelling, taking, failure, cache } = snap.context
   const reading = snap.matches('loading') || cache === 'refreshing'
   const swaps = useRecentSwaps('direct')
   const now = Date.now()
@@ -126,6 +127,7 @@ export function SwapOffersPanel({ identityKey }: { identityKey: string }) {
       {reviewing && chosen ? (
         <TakeReview
           offer={chosen}
+          makerRecord={makerRecords.get(chosen.maker.toLowerCase()) ?? null}
           room={roomOf(snap.context, chosen)}
           pay={snap.context.pay}
           fits={amountFits(snap.context)}
@@ -209,7 +211,8 @@ export function SwapOffersPanel({ identityKey }: { identityKey: string }) {
                           {fmt(offer.give, receive)} for {fmt(offer.get, pay)}
                         </ListRow.Label>
                         <ListRow.Description>
-                          {[parts && left ? `from ${fmt(offer.get, left.min)}` : null, market, timeLeft(offer.expiresAt, now), `${offer.maker.slice(0, 10)}…`].filter(Boolean).join(' · ')}
+                          <span>{[parts && left ? `from ${fmt(offer.get, left.min)}` : null, market, timeLeft(offer.expiresAt, now), `${offer.maker.slice(0, 10)}…`].filter(Boolean).join(' · ')}</span>
+                          <MakerTrackRecordBadge record={makerRecords.get(offer.maker.toLowerCase())} />
                         </ListRow.Description>
                         <ListRow.Trailing>
                           <Button.Root
@@ -252,6 +255,7 @@ export function SwapOffersPanel({ identityKey }: { identityKey: string }) {
 
 function TakeReview({
   offer,
+  makerRecord,
   room,
   pay,
   fits,
@@ -263,6 +267,7 @@ function TakeReview({
   onDone,
 }: {
   offer: SignedSwapOffer
+  makerRecord: MakerTrackRecord | null
   room: { min: bigint; max: bigint } | null
   pay: bigint | null
   fits: boolean
@@ -310,6 +315,7 @@ function TakeReview({
         receive={{ asset: offer.give, units: preview ? shown.receives : fillOffer(offer, room.max) ?? 0n, caption: 'You receive' }}
       />
       <dl>
+        <MakerTrackRecordReviewRows record={makerRecord} />
         <dt>Fee</dt>
         <dd>
           {shown.fee > 0n
@@ -321,6 +327,7 @@ function TakeReview({
           You lock now. The maker need not be online: it has up to {hours(MAKER_FUND_WITHIN_S)} to lock its side, and this wallet claims once that lock confirms. Its lock stands for {hours(shown.makerLockS)}, yours for {days(shown.takerLockS)}; network fees are paid on top.
         </dd>
       </dl>
+      {!taken ? <MakerTrackRecordWarning record={makerRecord} /> : null}
       {taken ? (
         <StatusBanner.Root tone="success" status="taken">
           <StatusBanner.Copy>

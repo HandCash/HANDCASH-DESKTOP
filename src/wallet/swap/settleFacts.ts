@@ -53,7 +53,7 @@ type Gathered = {
  * buried. One read per pass until it is; the step does not depend on it.
  */
 const ownBurialUnknown = (r: SettleRecord) =>
-  !!r.own.funding && !r.own.buried && !r.outcome && !r.own.refunded && (r.waiting?.for === 'peer-funding' || r.waiting?.for === 'secret')
+  !!r.own.funding && (!r.own.buried || r.own.buriedBlockHeight === undefined) && !r.outcome && !r.own.refunded
 
 export async function gather(active: ActiveWallet, r: SettleRecord): Promise<Gathered> {
   const agreed = agreedOf(r)
@@ -86,7 +86,7 @@ export async function gather(active: ActiveWallet, r: SettleRecord): Promise<Gat
     const outs = legOutputs(agreed, peerLegId(r))
     const chain = await legChainOf(peer.chain)
     const outpoint = { txid: r.peer.funding.txid, vout: r.peer.funding.main }
-    if (!r.peer.buried) peerSighting = await chain.proveLock(outpoint, outs.main, r.peer.funding.beef)
+    if (!r.peer.buried || r.peer.buriedBlockHeight === undefined) peerSighting = await chain.proveLock(outpoint, outs.main, r.peer.funding.beef)
     if (peerSighting?.kind === 'buried' && r.role === 'maker' && !r.own.funding && takerLockTooLate(r.terms, peerSighting.blockTime)) {
       peerSighting = { kind: 'refused', reason: 'late', detail: `the lock landed at ${peerSighting.blockTime}, long after the take` }
     }
@@ -158,7 +158,7 @@ export async function findPeerLock(r: SettleRecord): Promise<SettleRecord> {
   })
   if (!found) return r
   log(r.terms.swapId, `counterparty lock found on chain ${found.txid.slice(0, 12)}`)
-  return updateSwap(r.terms.swapId, (rec) => (rec.peer.funding ? null : { ...rec, peer: { ...rec.peer, funding: found } })) ?? r
+  return updateSwap(r.terms.swapId, (rec) => (rec.peer.funding ? null : { ...rec, peer: { ...rec.peer, funding: found, seenAt: rec.peer.seenAt ?? Date.now() } })) ?? r
 }
 
 /** What the chain showed, written back before any step acts on it. */
@@ -169,6 +169,9 @@ export function recordFacts(r: SettleRecord, g: Gathered): SettleRecord {
       if (s?.kind === 'refused') rec.peer.refused = `${s.reason}: ${s.detail}`
       if (s?.kind === 'buried') {
         rec.peer.buried = true
+        rec.peer.buriedAt ??= Date.now()
+        if (typeof s.blockTime === 'number' && Number.isFinite(s.blockTime)) rec.peer.buriedBlockTime ??= s.blockTime
+        if (typeof s.blockHeight === 'number' && Number.isInteger(s.blockHeight) && s.blockHeight > 0) rec.peer.buriedBlockHeight ??= s.blockHeight
         delete rec.peer.confirmations
       }
       if (s?.kind === 'confirming') rec.peer.confirmations = { have: s.confirmations, need: s.needed }
@@ -181,6 +184,9 @@ export function recordFacts(r: SettleRecord, g: Gathered): SettleRecord {
       if (o?.kind === 'buried') {
         if (!rec.own.buried) log(r.terms.swapId, 'own lock buried')
         rec.own.buried = true
+        rec.own.buriedAt ??= Date.now()
+        if (typeof o.blockTime === 'number' && Number.isFinite(o.blockTime)) rec.own.buriedBlockTime ??= o.blockTime
+        if (typeof o.blockHeight === 'number' && Number.isInteger(o.blockHeight) && o.blockHeight > 0) rec.own.buriedBlockHeight ??= o.blockHeight
         delete rec.own.confirmations
       }
       if (o?.kind === 'confirming') rec.own.confirmations = { have: o.confirmations, need: o.needed }
