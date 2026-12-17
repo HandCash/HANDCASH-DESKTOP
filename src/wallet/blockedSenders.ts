@@ -1,4 +1,5 @@
-import { accountLocalKey } from './accountLocalKeys'
+import { accountLocalKey, peekAccountLocalKeyScope } from './accountLocalKeys'
+import { recordAccountTombstone, scheduleAccountMetadataSync } from './accountMetadata'
 import { durableGetItem, durableSetItem } from './durableStorage'
 import { storageRegistry } from '../storage/registry'
 
@@ -39,6 +40,7 @@ export function isSenderBlocked(identityKey: string): boolean {
 function write(next: BlockedSender[]): void {
   durableSetItem(storageKey(), JSON.stringify(next))
   for (const listener of listeners) listener()
+  scheduleAccountMetadataSync('blocked-senders')
 }
 
 export function blockSender(identityKey: string, name: string): void {
@@ -51,6 +53,14 @@ export function blockSender(identityKey: string, name: string): void {
 export function unblockSender(identityKey: string): void {
   const key = normalize(identityKey)
   write(listBlockedSenders().filter((b) => b.identityKey !== key))
+  if (key) {
+    const s = peekAccountLocalKeyScope()
+    recordAccountTombstone(
+      { identityKey: s.identityKey ?? 'vitest-primary-identity', accountIndex: s.accountIndex, chain: s.chain },
+      'blockedSenders',
+      key,
+    )
+  }
 }
 
 export function subscribeBlockedSenders(listener: () => void): () => void {

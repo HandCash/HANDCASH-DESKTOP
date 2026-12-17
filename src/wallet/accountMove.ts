@@ -310,7 +310,7 @@ export type ServeTarget = {
   /** Release the account (flush history, write `released`). */
   release: (to: string) => Promise<void>
   /** Merge a complete handover document (history, or custody entries); null while the account is not open here. */
-  merge: ((json: string, kind?: 'custody') => Promise<void>) | null
+  merge: ((json: string, kind?: 'custody' | 'metadata') => Promise<void>) | null
   /** Read the record again: a request named a newer seq than we know. */
   recheck: () => void
   open: (body: string) => string | null
@@ -495,6 +495,14 @@ async function serveContext() {
               if (!appended.ok) throw new Error('custody journal write refused')
               const { scheduleCustodyJournalSync } = await import('./custodyJournalBackup')
               scheduleCustodyJournalSync('handover')
+              return
+            }
+            if (kind === 'metadata') {
+              const doc = JSON.parse(json) as import('./accountMetadata').AccountMetadataDocument
+              const { importAccountMetadata, scheduleAccountMetadataSync } = await import('./accountMetadata')
+              const { identityKey, accountIndex, chain } = runtime.instance
+              importAccountMetadata({ identityKey, accountIndex, chain }, doc)
+              scheduleAccountMetadataSync('handover')
               return
             }
             await history.mergeHandoverDocument(runtime, json)

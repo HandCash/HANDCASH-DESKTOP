@@ -17,15 +17,15 @@ export function createDirectHandover(io: {
   /** Null unless this install currently holds and has opened the named account. */
   inbox: (identityKey: string) => {
     open: (sealed: string) => string | null
-    merge: (json: string, kind?: 'custody') => Promise<void>
+    merge: (json: string, kind?: 'custody' | 'metadata') => Promise<void>
   } | null | Promise<{
     open: (sealed: string) => string | null
-    merge: (json: string, kind?: 'custody') => Promise<void>
+    merge: (json: string, kind?: 'custody' | 'metadata') => Promise<void>
   } | null>
 }) {
   const waiting = new Map<string, { device: string; resolve: (merged: boolean) => void }>()
   const groups = new Map<string, {
-    at: number; total: number; parts: Map<number, string>; merging: boolean; kind?: 'custody'
+    at: number; total: number; parts: Map<number, string>; merging: boolean; kind?: 'custody' | 'metadata'
   }>()
   const keyOf = (identity: string, id: string) => JSON.stringify([identity, id])
   return {

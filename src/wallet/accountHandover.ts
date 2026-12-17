@@ -49,15 +49,15 @@ export type HandoverPart = {
   part: number
   parts: number
   data: string
-  /** Absent: a BRC-38 history delta. `custody`: the account's custody journal entries (JSON array). */
-  kind?: 'custody'
+  /** Absent: a BRC-38 history delta. `custody`: custody journal entries. `metadata`: AccountMetadataDocument. */
+  kind?: 'custody' | 'metadata'
 }
 
 /** A release whose cloud backup failed keeps trying the link this long before the box. */
 export const CUSTODY_DIRECT_MS = 10 * 60_000
 const DIRECT_RETRY_MS = 15_000
 const lastDirectTry = new Map<string, number>()
-const directDelivered = new Map<string, Set<'delta' | 'custody'>>()
+const directDelivered = new Map<string, Set<'delta' | 'custody' | 'metadata'>>()
 
 type PendingHandover = {
   masterIdentityKey: string
@@ -87,6 +87,8 @@ export type HandoverIo = {
   sendDirect?: (master: VaultMaster, index: number, rootKeyHex: string, parts: HandoverPart[], to?: string) => Promise<boolean>
   /** The account's custody journal entries (spend recipes for managed change and BRC-29). */
   custody?: (owner: { identityKey: string; accountIndex: number; chain: 'main' | 'test' }) => readonly unknown[]
+  /** The account's replicated metadata snapshot (`AccountMetadataDocument`). */
+  metadata?: (owner: { identityKey: string; accountIndex: number; chain: 'main' | 'test' }) => unknown | null
   dropMinerRetry: (txid: string, owner: { identityKey: string; accountIndex: number; chain: 'main' | 'test' }) => void
   stopMonitor: (identityKey: string) => void
   /**
@@ -125,7 +127,7 @@ function lastUploadedAt(owner: { identityKey: string; accountIndex: number; chai
 }
 
 async function defaultIo(): Promise<HandoverIo> {
-  const [{ getOrCreateDeviceId }, { getWalletRuntime }, { SetupClient }, transport, outbox, pool, { custodyEntries }] = await Promise.all([
+  const [{ getOrCreateDeviceId }, { getWalletRuntime }, { SetupClient }, transport, outbox, pool, { custodyEntries }, { exportAccountMetadata }] = await Promise.all([
     import('./deviceWallets'),
     import('./walletRuntime'),
     import('@handcash/wallet-engine'),
@@ -133,6 +135,7 @@ async function defaultIo(): Promise<HandoverIo> {
     import('./pendingMinerOutbox'),
     import('./walletPool'),
     import('./custodyJournal'),
+    import('./accountMetadata'),
   ])
   return {
     deviceId: getOrCreateDeviceId,
@@ -164,6 +167,7 @@ async function defaultIo(): Promise<HandoverIo> {
         parts.map(part => transport.sealToSelf(rootKeyHex, JSON.stringify(part))))
     },
     custody: custodyEntries,
+    metadata: (owner) => exportAccountMetadata(owner),
     dropMinerRetry: (txid, owner) => outbox.removePendingMinerSubmit(txid, owner),
     stopMonitor: pool.dropWarmAccount,
     settleVoidedNotices: async ({ rootKeyHex, owner, txids }) => {
@@ -249,7 +253,7 @@ export async function unbroadcastCount(master: VaultMaster, index: number, io?: 
 function partsOf(
   json: string,
   base: Omit<HandoverPart, 'part' | 'parts' | 'data' | 'kind'>,
-  kind?: 'custody',
+  kind?: 'custody' | 'metadata',
 ): HandoverPart[] | null {
   const parts = Math.ceil(json.length / HANDOVER_PART_CHARS)
   if (parts > HANDOVER_MAX_PARTS) return null
@@ -305,16 +309,26 @@ async function handOver(master: VaultMaster, entry: PendingHandover, io: Handove
       appendAppLog('error', `[account-holding] handover a${entry.index} custody kept here: ${json.length} chars is over ${HANDOVER_MAX_PARTS} parts`)
     }
   }
-  if (!deltaBodies.length && !custodyBodies.length) {
+  // Account metadata bucket (dev keys, sealed notes, contacts, app permissions, receive counters, tombstones).
+  const metadataDoc = io.metadata?.(owner) ?? null
+  let metadataBodies: HandoverPart[] = []
+  if (metadataDoc) {
+    const json = JSON.stringify(metadataDoc)
+    metadataBodies = partsOf(json, { ...base, handoverId: `${handoverId}-metadata` }, 'metadata') ?? []
+    if (!metadataBodies.length) {
+      appendAppLog('error', `[account-holding] handover a${entry.index} metadata kept here: ${json.length} chars is over ${HANDOVER_MAX_PARTS} parts`)
+    }
+  }
+  if (!deltaBodies.length && !custodyBodies.length && !metadataBodies.length) {
     appendAppLog('info', `[account-holding] handover a${entry.index}: nothing since last upload · voided ${voided.length}`)
     directDelivered.delete(handoverId)
     return true
   }
   // Draft BRC-249: a live holder merges over the vault link before acknowledging.
   // A missing application receipt leaves the durable box path authoritative.
-  const delivered = directDelivered.get(handoverId) ?? new Set<'delta' | 'custody'>()
+  const delivered = directDelivered.get(handoverId) ?? new Set<'delta' | 'custody' | 'metadata'>()
   directDelivered.set(handoverId, delivered)
-  for (const [what, bodies] of [['delta', deltaBodies], ['custody', custodyBodies]] as const) {
+  for (const [what, bodies] of [['delta', deltaBodies], ['custody', custodyBodies], ['metadata', metadataBodies]] as const) {
     if (!bodies.length || delivered.has(what)) continue
     const ok = await io.sendDirect?.(master, entry.index, rootKeyHex, bodies, entry.to).catch(() => false)
     if (ok) delivered.add(what)
@@ -322,6 +336,7 @@ async function handOver(master: VaultMaster, entry: PendingHandover, io: Handove
   const boxed = [
     ...(delivered.has('delta') ? [] : deltaBodies),
     ...(delivered.has('custody') ? [] : custodyBodies),
+    ...(delivered.has('metadata') ? [] : metadataBodies),
   ]
   if (boxed.length && entry.custodyDirect && Date.now() - entry.until < CUSTODY_DIRECT_MS) {
     // No cloud copy was written for this release: keep it peer to peer while the new holder may still connect.
@@ -384,7 +399,7 @@ export function parseHandoverPart(plaintext: string, identityKey: string): Hando
   }
   const p = raw as Partial<HandoverPart> | null
   if (!p || p.v !== 1 || p.type !== 'handover') return null
-  if (p.kind !== undefined && p.kind !== 'custody') return null
+  if (p.kind !== undefined && p.kind !== 'custody' && p.kind !== 'metadata') return null
   if (p.identityKey !== identityKey.trim().toLowerCase()) return null
   if (typeof p.deviceId !== 'string' || typeof p.handoverId !== 'string' || typeof p.data !== 'string') return null
   if (!Number.isSafeInteger(p.parts) || (p.parts as number) < 1 || (p.parts as number) > HANDOVER_MAX_PARTS) return null
@@ -396,7 +411,7 @@ export type HandoverInbox = {
   /** Open a sealed body; null when it is not sealed by the account. */
   open: (body: string) => string | null
   /** Null while the account is not open here: complete handovers wait in the box. */
-  merge: ((json: string, kind?: 'custody') => Promise<void>) | null
+  merge: ((json: string, kind?: 'custody' | 'metadata') => Promise<void>) | null
   acknowledge: (messageIds: string[]) => Promise<void>
 }
 
@@ -427,7 +442,7 @@ export async function receiveHandovers(args: {
   const seen = new Set<string>()
   const groups = new Map<
     string,
-    { parts: Map<number, string>; total: number; ids: string[]; newest: number; kind?: 'custody' }
+    { parts: Map<number, string>; total: number; ids: string[]; newest: number; kind?: 'custody' | 'metadata' }
   >()
   const stale: string[] = []
   const known = openedParts.get(identityKey)

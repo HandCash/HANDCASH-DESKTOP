@@ -11,7 +11,8 @@ import { storageRegistry } from '../storage/registry'
 import { normalizeAppHost } from './appIdentity'
 import { getSpentSatsSince } from './appActivity'
 import { durableGetItem, durableSetItem } from './durableStorage.js'
-import { accountLocalKey } from './accountLocalKeys'
+import { accountLocalKey, peekAccountLocalKeyScope } from './accountLocalKeys'
+import { recordAccountTombstone, scheduleAccountMetadataSync } from './accountMetadata'
 
 const STORAGE_KEY = storageRegistry.spendingAuthorization.key
 /** Keep short — Connect must never wait on this (see requestOriginPermission). */
@@ -57,6 +58,7 @@ function readStore(): Store {
 
 function writeStore(store: Store): void {
   durableSetItem(accountLocalKey(STORAGE_KEY), JSON.stringify(store))
+  scheduleAccountMetadataSync('spending-authorization')
 }
 
 /** Parse spendingAuthorization from a web app manifest body. */
@@ -146,13 +148,20 @@ export function grantSpendingAuthorization(
 }
 
 export function clearSpendingAuthorization(origin?: string): void {
+  const s = peekAccountLocalKeyScope()
+  const owner = { identityKey: s.identityKey ?? 'vitest-primary-identity', accountIndex: s.accountIndex, chain: s.chain }
   if (!origin) {
+    for (const host of Object.keys(readStore())) {
+      recordAccountTombstone(owner, 'spendingAuthorization', host)
+    }
     writeStore({})
     return
   }
+  const host = normalizeAppHost(origin)
   const store = readStore()
-  delete store[normalizeAppHost(origin)]
+  delete store[host]
   writeStore(store)
+  recordAccountTombstone(owner, 'spendingAuthorization', host)
 }
 
 /** Start of the current UTC calendar month (BRC monthly window). */

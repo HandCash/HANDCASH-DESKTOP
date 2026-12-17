@@ -87,6 +87,7 @@ function markGifted(vaultIdentityKey: string, accountIdentityKey: string): void 
   list.add(account)
   store.byVault[vault] = [...list]
   writeGifted(store)
+  void import('./vaultMetadata').then(({ scheduleVaultMetadataSync }) => scheduleVaultMetadataSync('account-gift'))
 }
 
 /** True when this install already sealed that account away. */

@@ -568,6 +568,15 @@ export async function autoPushHistoryBackupIfConfigured(
           result.pulled = true
           await downloadAndMergeFriendsBackup().catch(() => 0)
           await downloadAndMergeActivityBackup().catch(() => 0)
+          const activeAfterPull = getActiveWallet()
+          if (activeAfterPull) {
+            const [{ syncAccountMetadata }, { syncVaultMetadata }] = await Promise.all([
+              import('./accountMetadata'),
+              import('./vaultMetadata'),
+            ])
+            await syncAccountMetadata(activeAfterPull, 'restore').catch(() => undefined)
+            await syncVaultMetadata(activeAfterPull, 'restore').catch(() => undefined)
+          }
         } catch (err) {
           const msg = errorText(err)
           result.pullError = msg
@@ -646,6 +655,15 @@ export async function autoPushHistoryBackupIfConfigured(
           appendAppLog('info', `[cloud-backup] skip push — ${gate.reason}`)
           await uploadFriendsBackup().catch(() => undefined)
           await uploadActivityBackup().catch(() => undefined)
+          const activeForMeta = getActiveWallet()
+          if (activeForMeta) {
+            const [{ syncAccountMetadata }, { syncVaultMetadata }] = await Promise.all([
+              import('./accountMetadata'),
+              import('./vaultMetadata'),
+            ])
+            await syncAccountMetadata(activeForMeta, reason).catch(() => undefined)
+            await syncVaultMetadata(activeForMeta, reason).catch(() => undefined)
+          }
           return
         }
 
@@ -676,6 +694,15 @@ export async function autoPushHistoryBackupIfConfigured(
         attemptOpen = false
         await uploadFriendsBackup()
         await uploadActivityBackup().catch(() => undefined)
+        const activeSynced = getActiveWallet()
+        if (activeSynced) {
+          const [{ syncAccountMetadata }, { syncVaultMetadata }] = await Promise.all([
+            import('./accountMetadata'),
+            import('./vaultMetadata'),
+          ])
+          await syncAccountMetadata(activeSynced, reason).catch(() => undefined)
+          await syncVaultMetadata(activeSynced, reason).catch(() => undefined)
+        }
         historyDirty = false
       })(),
       workTimeout,
@@ -750,6 +777,15 @@ export async function mergeArrivedAccountHistory(
     result.pulled = true
     await downloadAndMergeFriendsBackup().catch(() => 0)
     await downloadAndMergeActivityBackup().catch(() => 0)
+    const arrivedActive = getActiveWallet()
+    if (arrivedActive) {
+      const [{ syncAccountMetadata }, { syncVaultMetadata }] = await Promise.all([
+        import('./accountMetadata'),
+        import('./vaultMetadata'),
+      ])
+      await syncAccountMetadata(arrivedActive, 'arrived').catch(() => undefined)
+      await syncVaultMetadata(arrivedActive, 'arrived').catch(() => undefined)
+    }
     appendAppLog('info', `[cloud-backup] arrived-account merge done ${Date.now() - started}ms`)
   } catch (err) {
     result.pullError = errorText(err)

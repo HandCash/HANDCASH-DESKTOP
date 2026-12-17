@@ -698,6 +698,14 @@ export function revokeOrigin(origin: string, reason: 'disconnect' | 'lapsed' = '
   const key = normalizeOrigin(origin)
   const name = appDisplayName(key)
   writeConnected(readConnected().filter((a) => a.origin !== key))
+  void import('./accountMetadata').then(({ recordAccountTombstone }) => {
+    const s = peekAccountLocalKeyScope()
+    recordAccountTombstone(
+      { identityKey: s.identityKey ?? 'vitest-primary-identity', accountIndex: s.accountIndex, chain: s.chain },
+      'connectedApps',
+      key,
+    )
+  })
   clearAutoPaySettings(key)
   revokeAppAuthSessions(key)
   // Pending app writes die with the connection (Packet F).
@@ -719,7 +727,15 @@ export function revokeOrigin(origin: string, reason: 'disconnect' | 'lapsed' = '
 }
 
 export function revokeAllOrigins(): void {
+  const prior = readConnected()
   writeConnected([])
+  if (prior.length > 0) {
+    void import('./accountMetadata').then(({ recordAccountTombstone }) => {
+      const s = peekAccountLocalKeyScope()
+      const owner = { identityKey: s.identityKey ?? 'vitest-primary-identity', accountIndex: s.accountIndex, chain: s.chain }
+      for (const app of prior) recordAccountTombstone(owner, 'connectedApps', app.origin)
+    })
+  }
   clearAutoPaySettings()
   revokeAppAuthSessions()
   void import('./import/encryptedImport').then(({ revokeEncryptedImports }) => {

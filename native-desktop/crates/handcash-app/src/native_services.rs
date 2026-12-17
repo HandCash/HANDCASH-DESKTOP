@@ -856,13 +856,22 @@ pub async fn merge_arrived_for_spend_with_base(
     if services.is_network_disabled() {
         return Err("Network access is disabled; cannot load remote history.".into());
     }
-    let (root, identity_key, account_id) = {
+    let (root, identity_key, account_id, account_index, chain, master_ik, master_root) = {
         let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
         let active = guard.as_ref().ok_or("Wallet is locked.")?;
+        let master_key = active
+            .vault
+            .master
+            .account_private_key(0)
+            .unwrap_or_else(|_| active.deriver.root_key().clone());
         (
             active.deriver.root_key().clone(),
             active.summary.identity_key.clone(),
             active.summary.account_id.clone(),
+            active.summary.account_index,
+            active.summary.chain.clone(),
+            active.vault.record.identity_key.clone(),
+            master_key,
         )
     };
     let validated_base = validate_history_backup_url(base)?;
@@ -884,6 +893,12 @@ pub async fn merge_arrived_for_spend_with_base(
     })?;
     let status = resp.status().as_u16();
     if status == 404 {
+        let _ = crate::account_metadata::sync_account_metadata_with_base(
+            &services.durable, &validated_base, &chain, account_index, &root, &identity_key,
+        ).await;
+        let _ = crate::account_metadata::sync_vault_metadata_with_base(
+            &services.durable, &validated_base, &chain, &master_root, &master_ik,
+        ).await;
         // Even with no prior BRC-39 backup, drain the newly held account's BRC-29 inbox
         // and ingest on-chain / same-vault UTXOs (1:1 with TS spendArrival -> recomposeWallet).
         let _ = crate::messagebox::poll_active_account_brc29_inbox(services).await;
@@ -909,6 +924,12 @@ pub async fn merge_arrived_for_spend_with_base(
             format!("This wallet moved here but its history could not be merged ({e}), so it was not spent.")
         })?;
     services.mark_account_hydrated(&account_id);
+    let _ = crate::account_metadata::sync_account_metadata_with_base(
+        &services.durable, &validated_base, &chain, account_index, &root, &identity_key,
+    ).await;
+    let _ = crate::account_metadata::sync_vault_metadata_with_base(
+        &services.durable, &validated_base, &chain, &master_root, &master_ik,
+    ).await;
     // After history merge, drain queued BRC-29 inbox notices and ingest chain/same-vault UTXOs
     // that arrived after the previous holder's last BRC-39 upload.
     let _ = crate::messagebox::poll_active_account_brc29_inbox(services).await;
@@ -1334,6 +1355,34 @@ pub async fn recompose_wallet(services: &AppServices) -> Result<String, String> 
         Some(a) => format!("{a}; {cloud_note}"),
         None => cloud_note,
     };
+    if let Some(base) = resolved_history_base_url(services) {
+        let meta_ctx = {
+            let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|a| {
+                let master_key = a
+                    .vault
+                    .master
+                    .account_private_key(0)
+                    .unwrap_or_else(|_| a.deriver.root_key().clone());
+                (
+                    a.summary.chain.clone(),
+                    a.summary.account_index,
+                    a.deriver.root_key().clone(),
+                    a.summary.identity_key.clone(),
+                    master_key,
+                    a.vault.record.identity_key.clone(),
+                )
+            })
+        };
+        if let Some((chain, acct_idx, root_k, ik, master_k, master_ik)) = meta_ctx {
+            let _ = crate::account_metadata::sync_account_metadata_with_base(
+                &services.durable, &base, &chain, acct_idx, &root_k, &ik,
+            ).await;
+            let _ = crate::account_metadata::sync_vault_metadata_with_base(
+                &services.durable, &base, &chain, &master_k, &master_ik,
+            ).await;
+        }
+    }
     let _ = crate::messagebox::poll_active_account_brc29_inbox(services).await;
     let chain_note = services.sync_now_async().await?;
     services.notify_snapshot_changed();
@@ -3327,8 +3376,7 @@ async fn complete_accepted_release_with_client(
             &bytes,
             true,
             false,
-        )
-        .await
+        )        .await
         {
             services.host_log.append(
                 "warn",
@@ -3337,6 +3385,9 @@ async fn complete_accepted_release_with_client(
             );
             return;
         }
+        let _ = crate::account_metadata::sync_account_metadata_with_base(
+            &services.durable, history_base, &chain, index, key, ik,
+        ).await;
     }
     match release_account_record(client, history_base, key, device_id, local_seq).await {
         Ok(next_holding) => {
@@ -4218,7 +4269,7 @@ fn parse_handover_part(plaintext: &str, identity_key: &str) -> Option<HandoverPa
         return None;
     }
     if let Some(ref k) = p.kind {
-        if k != "custody" {
+        if k != "custody" && k != "metadata" {
             return None;
         }
     }
@@ -4350,6 +4401,40 @@ pub async fn flush_pending_handovers_with_urls(
                 continue;
             };
             parts_to_send.extend(parts);
+        }
+        match crate::account_metadata::export_handover_metadata_json(
+            &services.durable,
+            &chain,
+            entry.index,
+            &entry.identity_key,
+        ) {
+            Ok(Some(meta_json)) => {
+                let meta_id = format!("{handover_id}-metadata");
+                let Some(parts) = split_handover_parts(
+                    &meta_json,
+                    &entry.identity_key,
+                    &device_id,
+                    &meta_id,
+                    Some("metadata"),
+                ) else {
+                    services.host_log.append(
+                        "warn",
+                        "account-holding",
+                        &format!("handover a{} deferred (metadata exceeded max parts); not voiding", entry.index),
+                    );
+                    continue;
+                };
+                parts_to_send.extend(parts);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                services.host_log.append(
+                    "warn",
+                    "account-holding",
+                    &format!("handover a{} deferred (metadata export failed): {err}", entry.index),
+                );
+                continue;
+            }
         }
         let mut sealed_parts: Vec<String> = Vec::with_capacity(parts_to_send.len());
         let mut seal_ok = true;
@@ -4513,10 +4598,11 @@ async fn receive_handovers_for_account(
         guard.as_ref().map(|a| (
             a.summary.chain.clone(),
             a.summary.account_id.clone(),
+            a.summary.account_index,
             a.summary.generation,
         ))
     };
-    let Some((chain, active_account_id, active_generation)) = active_ctx else {
+    let Some((chain, active_account_id, active_account_index, active_generation)) = active_ctx else {
         return seen_ids;
     };
     for (handover_id, g) in groups {
@@ -4533,6 +4619,19 @@ async fn receive_handovers_for_account(
                     Ok(())
                 }
                 Err(e) => Err(format!("invalid custody handover json: {e}")),
+            }
+        } else if g.kind.as_deref() == Some("metadata") {
+            if is_active {
+                crate::account_metadata::merge_handover_metadata_json(
+                    &services.durable,
+                    &chain,
+                    active_account_index,
+                    ik,
+                    &assembled,
+                )
+                .map(|_| ())
+            } else {
+                continue;
             }
         } else if is_active {
             // Bind handover BRC-38 document to owning identity `ik` (`HC-S07-01`).

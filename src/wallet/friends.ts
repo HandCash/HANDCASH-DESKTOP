@@ -1,6 +1,7 @@
 import { P2PKH, PublicKey } from '@bsv/sdk'
 import type { Chain } from './vault'
-import { accountLocalKey } from './accountLocalKeys'
+import { accountLocalKey, peekAccountLocalKeyScope } from './accountLocalKeys'
+import { recordAccountTombstone, scheduleAccountMetadataSync } from './accountMetadata'
 import { durableGetItem, durableSetItem } from './durableStorage'
 import { formatHandCashHandle } from './handleFormat'
 import { tryParsePeerPayUri } from './peerPayUri'
@@ -108,6 +109,7 @@ function readRaw(): Friend[] {
 function writeAll(friends: Friend[]) {
   durableSetItem(friendsStorageKey(), JSON.stringify(friends))
   notify(friends)
+  scheduleAccountMetadataSync('friends')
 }
 
 export function rebindFriendsForAccount(): void {
@@ -562,7 +564,17 @@ export function updateFriend(
 }
 
 export function removeFriend(id: string) {
-  writeAll(readRaw().filter((f) => f.id !== id))
+  const existing = readRaw()
+  const removed = existing.find((f) => f.id === id)
+  writeAll(existing.filter((f) => f.id !== id))
+  if (removed?.identityKey) {
+    const s = peekAccountLocalKeyScope()
+    recordAccountTombstone(
+      { identityKey: s.identityKey ?? 'vitest-primary-identity', accountIndex: s.accountIndex, chain: s.chain },
+      'friends',
+      removed.identityKey,
+    )
+  }
 }
 
 export function searchFriends(query: string, friends = listFriends()): Friend[] {

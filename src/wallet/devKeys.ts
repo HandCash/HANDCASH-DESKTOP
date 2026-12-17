@@ -34,12 +34,14 @@ import {
   type BoundAccountKeyScope,
 } from './accountLocalKeys'
 import { durableGetItem, durableSetItem } from './durableStorage'
+import { onAccountMetadataImported, recordAccountTombstone, scheduleAccountMetadataSync } from './accountMetadata'
 import { approveWalletPayment } from './permissions'
 import {
   issueDevServerCertificate,
   serializeDevServerCertificate,
   type DevServerCertificate,
 } from './devServerCertificate'
+import { issuerIdentityFor } from './issuerIdentities'
 import { presentedBapMaterial, presentedIdentityKeyAt } from './publicIdentities'
 import { BRC29_PROTOCOL_ID } from './sendBrc29Payment'
 import type { ActiveWallet } from './session'
@@ -111,7 +113,14 @@ export type DevKeyRecord = {
   revokedAt?: number | null
 }
 
-export type DevKeyLedger = { v: 3; next: number; keys: DevKeyRecord[] }
+export type DevKeyLedger = {
+  v: 3
+  next: number
+  keys: DevKeyRecord[]
+  removed?: Record<string, number>
+  settledFunds?: Record<string, number>
+  settledRecovers?: Record<string, number>
+}
 
 export type DevWalletSummary = {
   /** Spendable sats in the server's `default` basket. */
@@ -236,6 +245,10 @@ function notify(): void {
   for (const listener of listeners) listener()
 }
 
+onAccountMetadataImported((_owner, doc) => {
+  if (doc.devKeys !== undefined) notify()
+})
+
 type V1Ledger = {
   v: 1
   generation: number
@@ -328,6 +341,7 @@ function writeLedger(owner: BoundAccountKeyScope, ledger: DevKeyLedger): void {
     throw new Error('Could not save developer keys')
   }
   notify()
+  scheduleAccountMetadataSync('dev-keys')
 }
 
 function requireRecord(active: ActiveWallet, n: number): DevKeyRecord {
@@ -377,13 +391,16 @@ function requireKey(runtime: WalletRuntime, record: DevKeyRecord): PrivateKey {
 
 function signOf(runtime: WalletRuntime, material: Extract<DevKeyMaterial, { kind: 'bap' }>) {
   const presented = presentedBapMaterial(runtime)
-  const identity = presented.kind !== 'none' && presented.identity.bapId === material.bapId ? presented.identity : null
+  const presentedMatch =
+    presented.kind !== 'none' && presented.identity.bapId === material.bapId ? presented.identity : null
+  const identity = presentedMatch ?? issuerIdentityFor(runtime.instance.chain, material.bapId)
   const active = !!identity && !identity.revoked && identity.keys.at(-1)?.seq === material.seq
   return {
     bapId: material.bapId,
     seq: material.seq,
     name: identity?.name ?? null,
     state: active ? ('active' as const) : ('retired' as const),
+    known: identity !== null,
   }
 }
 
@@ -399,6 +416,7 @@ export async function generateDevKey(runtime: WalletRuntime): Promise<number> {
     pendingRecover: null,
   }
   writeLedger(accountKeyScopeFor(active), {
+    ...ledger,
     v: 3,
     next: n + 1,
     keys: [
@@ -458,8 +476,14 @@ export function revokeDevKeyCertificate(runtime: WalletRuntime, n: number): void
 export async function removeDevKey(runtime: WalletRuntime, n: number): Promise<void> {
   const active = runtime.instance
   const record = requireRecord(active, n)
-  if (record.material.kind === 'bap' && signOf(runtime, record.material).state === 'active') {
-    refuse('still-signing', `Key ${n} still signs. Rotate the identity key to retire it first.`)
+  if (record.material.kind === 'bap') {
+    const sign = signOf(runtime, record.material)
+    if (sign.state === 'active') {
+      refuse('still-signing', `Key ${n} still signs. Rotate the identity key to retire it first.`)
+    }
+    if (!sign.known) {
+      refuse('unreachable', `Present the identity Key ${n} signs as to verify it is retired before removing it.`)
+    }
   }
   if (record.wallet) {
     if (record.wallet.pendingFunds.length > 0 || record.wallet.pendingRecover) {
@@ -471,7 +495,14 @@ export async function removeDevKey(runtime: WalletRuntime, n: number): Promise<v
     }
   }
   const ledger = readDevKeyLedger(active)
-  writeLedger(accountKeyScopeFor(active), { ...ledger, keys: ledger.keys.filter((k) => k.n !== n) })
+  const owner = accountKeyScopeFor(active)
+  const removedAt = Date.now()
+  writeLedger(owner, {
+    ...ledger,
+    keys: ledger.keys.filter((k) => k.n !== n),
+    removed: { ...(ledger.removed ?? {}), [String(n)]: removedAt },
+  })
+  recordAccountTombstone(owner, 'devKeys', String(n), removedAt)
   console.info(`[dev-key] removed key=${n}`)
 }
 
@@ -504,7 +535,7 @@ function registerLifecycle(): void {
   registerWalletRuntimeLifecycle({
     name: 'dev-keys',
     dispose: (_runtime, reason) => {
-      if (reason !== 'locked' && reason !== 'test') return
+      if (reason !== 'locked' && reason !== 'test' && reason !== 'account-changed' && reason !== 'replaced') return
       opened.clear()
       summaries.clear()
     },
@@ -600,7 +631,12 @@ export function listDevKeys(runtime: WalletRuntime): DevKeyView[] {
       n: record.n,
       publicKey: privateKeyOf(runtime, record)?.toPublicKey().toString() ?? null,
       createdAt: record.createdAt,
-      sign: record.material.kind === 'bap' ? signOf(runtime, record.material) : null,
+      sign:
+        record.material.kind === 'bap'
+          ? (({ bapId, seq, name, state }) => ({ bapId, seq, name, state }))(
+              signOf(runtime, record.material),
+            )
+          : null,
       certificate: record.certificate
         ? {
             serialNumber: record.certificate.serialNumber,
@@ -682,10 +718,17 @@ async function internalizeFund(
       },
     ],
   })
-  updateWallet(active, n, (current) => ({
-    ...current,
-    pendingFunds: current.pendingFunds.filter((p) => !same(p)),
-  }))
+  const ledger = readDevKeyLedger(active)
+  const settledKey = `${fund.txid.toLowerCase()}:${fund.outputIndex}`
+  writeLedger(accountKeyScopeFor(active), {
+    ...ledger,
+    keys: ledger.keys.map((k) =>
+      k.n === n && k.wallet
+        ? { ...k, wallet: { ...k.wallet, pendingFunds: k.wallet.pendingFunds.filter((p) => !same(p)) } }
+        : k,
+    ),
+    settledFunds: { ...(ledger.settledFunds ?? {}), [settledKey]: Date.now() },
+  })
   console.info(`[dev-key] fund ${fund.txid.slice(0, 12)} internalized ${fund.satoshis} sats key=${n}`)
 }
 
@@ -884,7 +927,14 @@ async function recoverExclusive(
         seekPermission: false,
       }),
     )
-    updateWallet(active, n, (current) => ({ ...current, pendingRecover: null }))
+    const ledger = readDevKeyLedger(active)
+    writeLedger(accountKeyScopeFor(active), {
+      ...ledger,
+      keys: ledger.keys.map((k) =>
+        k.n === n && k.wallet ? { ...k, wallet: { ...k.wallet, pendingRecover: null } } : k,
+      ),
+      settledRecovers: { ...(ledger.settledRecovers ?? {}), [pending.txid.toLowerCase()]: Date.now() },
+    })
     chart.send({ type: 'INTERNALIZED' })
     console.info(`[dev-key] recovered ${pending.satoshis} sats txid=${pending.txid.slice(0, 12)} key=${n}`)
     const { refreshSpendableBalance } = await import('./spendGuard')

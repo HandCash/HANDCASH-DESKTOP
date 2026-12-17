@@ -1,12 +1,14 @@
 /**
  * Private notes for the open account. Only sealed bodies are written
- * (`noteCrypto.ts`); opening unseals them here, in memory. Notes stay on this
- * device: they are not part of the BRC-39 history backup and never leave it.
+ * (`noteCrypto.ts`); opening unseals them here, in memory. Notes replicate
+ * only in sealed form inside the encrypted `account-meta` bucket and never
+ * leave the device in plaintext.
  */
 
 import { PrivateKey, ProtoWallet, Utils } from '@bsv/sdk'
 import { storageRegistry } from '../../storage/registry'
-import { accountLocalKey } from '../accountLocalKeys'
+import { accountKeyScopeFor, accountLocalKey } from '../accountLocalKeys'
+import { recordAccountTombstone, scheduleAccountMetadataSync } from '../accountMetadata'
 import { durableGetItem, durableSetItem } from '../durableStorage'
 import { getActiveWallet } from '../session'
 import { newNoteId, noteKey, openNote, sealNote } from './noteCrypto'
@@ -63,6 +65,7 @@ function write(key: string, notes: SealedNote[]): void {
   if (!durableSetItem(key, JSON.stringify(record))) {
     throw new Error('Could not save the note on this device')
   }
+  scheduleAccountMetadataSync('notes')
 }
 
 /** Every note of the open account, newest first. A note this account can't open is counted, never dropped. */
@@ -96,7 +99,11 @@ export async function openNotes(): Promise<OpenedNotes> {
 export async function saveNote(id: string | null, body: string): Promise<Note | null> {
   const key = storageKey()
   if (!body.trim()) {
-    if (id) write(key, read(key).filter((n) => n.id !== id))
+    if (id) {
+      write(key, read(key).filter((n) => n.id !== id))
+      const active = getActiveWallet()
+      if (active) recordAccountTombstone(accountKeyScopeFor(active), 'notes', id)
+    }
     return null
   }
   const noteId = id ?? newNoteId()
@@ -110,6 +117,8 @@ export async function saveNote(id: string | null, body: string): Promise<Note | 
 export async function deleteNote(id: string): Promise<void> {
   const key = storageKey()
   write(key, read(key).filter((n) => n.id !== id))
+  const active = getActiveWallet()
+  if (active) recordAccountTombstone(accountKeyScopeFor(active), 'notes', id)
 }
 
 /** First line, for lists and titles. */

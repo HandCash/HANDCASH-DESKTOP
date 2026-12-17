@@ -447,6 +447,14 @@ function scheduleDerivedChangePass(runtime: WalletRuntime, localStateWasReplaced
       const { syncCustodyJournal } = await import('./custodyJournalBackup')
       await inUiPhase('derived-journal', () => syncCustodyJournal(runtime.instance, 'recompose'))
       if (!runtimeIsCurrent(runtime)) return
+      const [{ syncAccountMetadata }, { syncVaultMetadata }] = await Promise.all([
+        import('./accountMetadata'),
+        import('./vaultMetadata'),
+      ])
+      await inUiPhase('account-metadata', () => syncAccountMetadata(runtime.instance, 'recompose'))
+      if (!runtimeIsCurrent(runtime)) return
+      await inUiPhase('vault-metadata', () => syncVaultMetadata(runtime.instance, 'recompose'))
+      if (!runtimeIsCurrent(runtime)) return
       // Action wrappers journal every new output at write time. A full
       // spent+unspent output sweep is only needed after localState was
       // replaced; doing it after every ordinary unlock made maintenance scale

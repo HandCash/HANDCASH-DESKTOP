@@ -1,0 +1,2011 @@
+// Copyright HandCash. Licensed under the Apache License, Version 2.0.
+//! Account metadata (`account-meta.json`) and vault metadata (`vault-meta.json`)
+//! replication buckets — wire-compatible with TS `src/wallet/accountMetadata.ts`
+//! and `src/wallet/vaultMetadata.ts`.
+//!
+//! Wire format: AES-256-GCM sealed under HKDF-SHA256(root_key, salt = identity_key,
+//! info = "handcash account metadata v1" | "handcash vault metadata v1"), CAS via
+//! `If-Match`, plus BRC-249 handover parts (`kind = "metadata"`).
+
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use handcash_primitives::encoding::{encode_hex, sha256};
+use handcash_primitives::keys::SecretKeyBytes;
+use handcash_shell::durable::DurableStore;
+use hkdf::Hkdf;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sha2::Sha256;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::native_services::{
+    signed_identity_request_headers, signed_identity_request_headers_with_if_match,
+};
+
+pub const ACCOUNT_META_OBJECT: &str = "account-meta.json";
+pub const ACCOUNT_META_HKDF_INFO: &str = "handcash account metadata v1";
+pub const VAULT_META_OBJECT: &str = "vault-meta.json";
+pub const VAULT_META_HKDF_INFO: &str = "handcash vault metadata v1";
+const META_MEDIA: &str = "application/json";
+const CAS_ATTEMPTS: usize = 3;
+const MAX_CALL_RECORDS: usize = 200;
+
+// Durable key constants (shared with `storage_registry.rs`).
+pub const KEY_DEV_KEYS: &str = "handcash.serverWallet.ledger.v1";
+pub const KEY_LEGACY_DEV_KEYS: &str = "handcash.devKeys.v1";
+pub const KEY_ACCOUNT_TOMBSTONES: &str = "handcash.accountMeta.tombstones.v1";
+pub const KEY_VAULT_TOMBSTONES: &str = "handcash.vaultMeta.tombstones.v1";
+pub const KEY_PRIVATE_NOTES: &str = "handcash.notes.v1";
+pub const KEY_FRIENDS: &str = "handcash.brc100.friends";
+pub const KEY_BLOCKED_SENDERS: &str = "handcash.blockedSenders.v1";
+pub const KEY_ACTIVITY: &str = "handcash.brc100.appActivity";
+pub const KEY_CONNECTED_APPS: &str = "handcash.brc100.connectedApps";
+pub const KEY_AUTO_PAY: &str = "handcash.brc100.autoPay";
+pub const KEY_SPENDING_AUTH_PREFIX: &str = "handcash.spendingAuthorization.v1:wallet:";
+pub const KEY_PUBLIC_IDENTITIES: &str = "handcash.publicIdentities.v1";
+pub const KEY_PUBLIC_IDENTITIES_PREFIX: &str = "handcash.publicIdentities.v1:wallet:";
+pub const KEY_CLAIMED_HANDLE: &str = "handcash.brc169.claimedHandle.v1";
+pub const KEY_LEGACY_CLAIMED_HANDLE: &str = "handcash.brc100.claimedHandle";
+pub const KEY_HANDLE_PURCHASES: &str = "handcash.handleMarket.purchases.v1";
+pub const KEY_MESSAGES: &str = "handcash.messages.v1";
+pub const KEY_MESSAGES_PREFIX: &str = "handcash.messages.v1:wallet:";
+pub const KEY_CALL_HISTORY: &str = "handcash.calls.history.v1";
+pub const KEY_BSV_RECEIVE_ADDRESSES: &str = "handcash.bsvReceiveAddresses.v1";
+pub const KEY_IMPORT_SOURCES: &str = "handcash.import.sources.v1";
+pub const KEY_LEGACY_IMPORTS: &str = "handcash.brc100.vault.legacy_imports";
+pub const KEY_MARKET_LISTING_AUTHS: &str = "handcash.market.listingAuths.v1";
+pub const KEY_MARKET_RECEIPTS: &str = "handcash.market.settlementReceipts.v1";
+pub const KEY_DIRECT_OFFERS: &str = "handcash.directOffers.v1";
+pub const KEY_SWAP_CUSTODY: &str = "handcash.swap.custody.v1";
+pub const KEY_SWAP_EXOLIX: &str = "handcash.swap.exolix.v1";
+pub const KEY_SWAP_SETTLE: &str = "handcash.swap.settle.v1";
+pub const KEY_ARC_USDC_WRAP: &str = "handcash.arcUsdcWrap.v1";
+pub const KEY_WALLET_CONFIG: &str = "handcash.brc100.walletConfig.v1";
+pub const KEY_WALLET_CONFIG_SHORT: &str = "handcash.walletConfig.v1";
+pub const KEY_CERTIFICATES_PREFIX: &str = "handcash.brc100.certificates.v1.";
+pub const KEY_RELINQUISHED_PREFIX: &str = "handcash.brc100.relinquished.";
+pub const KEY_CLOUD_HANDLE: &str = "handcash.cloudHandle.v1";
+
+pub const KEY_VAULT_ACCOUNTS_PREFIX: &str = "handcash.vault-accounts.v1:";
+pub const KEY_ACCOUNT_SEND_GIFTED: &str = "handcash.account-send.gifted.v1";
+pub const KEY_BACKUP_CONFIRMED: &str = "handcash.brc100.backupConfirmed";
+pub const KEY_HISTORY_BACKUP_CONFIRMED: &str = "handcash.brc100.historyBackupConfirmed";
+pub const KEY_BACKUP_FORMATS_SAVED: &str = "handcash.backup.formatsSaved.v1";
+pub const KEY_BACKUP_DEFERRED: &str = "handcash.brc100.backupDeferred";
+pub const KEY_EMAIL_RECOVERY: &str = "handcash.brc250.emailRecovery.v1";
+pub const KEY_EMAIL_ENROLLMENT: &str = "handcash.brc250.enrollment.v1";
+pub const KEY_ACCEPTED_COINS: &str = "handcash.acceptedCoins.v1";
+
+/// Exact set of Rust durable keys owned by the `account-meta` replication bucket.
+/// Enforced by `storage_registry.rs` ratchet tests.
+pub const RUST_ACCOUNT_META_KEYS: &[&str] = &[
+    KEY_DEV_KEYS,
+    KEY_LEGACY_DEV_KEYS,
+    KEY_ACCOUNT_TOMBSTONES,
+    KEY_PRIVATE_NOTES,
+    KEY_FRIENDS,
+    KEY_BLOCKED_SENDERS,
+    KEY_ACTIVITY,
+    KEY_CONNECTED_APPS,
+    KEY_AUTO_PAY,
+    KEY_SPENDING_AUTH_PREFIX,
+    KEY_PUBLIC_IDENTITIES,
+    KEY_CLAIMED_HANDLE,
+    KEY_LEGACY_CLAIMED_HANDLE,
+    KEY_HANDLE_PURCHASES,
+    KEY_MESSAGES,
+    KEY_CALL_HISTORY,
+    KEY_BSV_RECEIVE_ADDRESSES,
+    KEY_IMPORT_SOURCES,
+    KEY_LEGACY_IMPORTS,
+    KEY_MARKET_LISTING_AUTHS,
+    KEY_MARKET_RECEIPTS,
+    KEY_DIRECT_OFFERS,
+    KEY_SWAP_CUSTODY,
+    KEY_SWAP_EXOLIX,
+    KEY_SWAP_SETTLE,
+    KEY_ARC_USDC_WRAP,
+    KEY_WALLET_CONFIG,
+    KEY_WALLET_CONFIG_SHORT,
+    KEY_CERTIFICATES_PREFIX,
+    KEY_RELINQUISHED_PREFIX,
+    KEY_CLOUD_HANDLE,
+];
+
+/// Exact set of Rust durable keys owned by the `vault-meta` replication bucket.
+/// Enforced by `storage_registry.rs` ratchet tests.
+pub const RUST_VAULT_META_KEYS: &[&str] = &[
+    KEY_VAULT_ACCOUNTS_PREFIX,
+    KEY_ACCOUNT_SEND_GIFTED,
+    KEY_BACKUP_CONFIRMED,
+    KEY_HISTORY_BACKUP_CONFIRMED,
+    KEY_BACKUP_FORMATS_SAVED,
+    KEY_BACKUP_DEFERRED,
+    KEY_EMAIL_RECOVERY,
+    KEY_EMAIL_ENROLLMENT,
+    KEY_ACCEPTED_COINS,
+    KEY_VAULT_TOMBSTONES,
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountMetaTombstones {
+    #[serde(default = "default_v1")]
+    pub v: u8,
+    #[serde(default)]
+    pub dev_keys: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub notes: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub friends: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub blocked_senders: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub connected_apps: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub spending_authorization: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub messages: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub imported_sources: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub handle_purchases: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub listing_authorizations: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub market_pending: BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_handle_cleared_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultMetaTombstones {
+    #[serde(default = "default_v1")]
+    pub v: u8,
+    #[serde(default)]
+    pub added_devices: BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_recovery_revoked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_coins_updated_at: Option<i64>,
+}
+
+fn default_v1() -> u8 {
+    1
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountMetadataDocument {
+    pub v: u8,
+    pub identity_key: String,
+    pub chain: String,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub tombstones: AccountMetaTombstones,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_keys: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_dev_keys: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_notes: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friends: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_senders: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_apps: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_pay: Option<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spending_authorization: Option<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_identities: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_handle: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_handle: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle_purchases: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_history: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bsv_receive_addresses: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_sources: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_imports: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_listing_auths: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_receipts: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_offers: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_custody: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_exolix: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_settle: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arc_usdc_wrap: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet_config: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificates: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relinquished: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultAccountDirectoryEntry {
+    pub index: u32,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_updated_at: Option<i64>,
+    pub identity_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultMetadataDocument {
+    pub v: u8,
+    pub master_identity_key: String,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub tombstones: VaultMetaTombstones,
+    #[serde(default)]
+    pub accounts: Vec<VaultAccountDirectoryEntry>,
+    #[serde(default)]
+    pub gifted_accounts: Vec<String>,
+    #[serde(default)]
+    pub backup_confirmed: bool,
+    #[serde(default)]
+    pub history_backup_confirmed: bool,
+    #[serde(default)]
+    pub backup_deferred: bool,
+    #[serde(default)]
+    pub backup_formats_saved: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_recovery: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_enrollment: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_coins: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SealedMetadataEnvelope {
+    pub v: u8,
+    pub identity_key: String,
+    pub root: String,
+    pub iv: String,
+    pub ciphertext: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MetadataSyncOutcome {
+    Synced { pulled: bool, pushed: bool, root: String },
+    Unsupported(String),
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn account_scoped_key(base: &str, chain: &str, account_index: u32, identity_key: &str) -> String {
+    let ik = identity_key.trim().to_ascii_lowercase();
+    let ch = if chain.trim().eq_ignore_ascii_case("test") { "test" } else { "main" };
+    format!("{base}:wallet:{ch}:{account_index}:{ik}")
+}
+
+fn vault_scoped_key(base: &str, chain: &str, master_ik: &str) -> String {
+    account_scoped_key(base, chain, 0, master_ik)
+}
+
+/// Canonical deterministic JSON serialization (sorted object keys).
+pub fn canonical_json(val: &Value) -> String {
+    match val {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = String::from("{");
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push(':');
+                out.push_str(&canonical_json(&map[*k]));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json(item));
+            }
+            out.push(']');
+            out
+        }
+        other => serde_json::to_string(other).unwrap_or_else(|_| "null".into()),
+    }
+}
+
+pub fn account_metadata_root(doc: &AccountMetadataDocument) -> String {
+    let mut val = serde_json::to_value(doc).unwrap_or(Value::Null);
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("updatedAt");
+    }
+    encode_hex(&sha256(canonical_json(&val).as_bytes()))
+}
+
+pub fn vault_metadata_root(doc: &VaultMetadataDocument) -> String {
+    let mut val = serde_json::to_value(doc).unwrap_or(Value::Null);
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("updatedAt");
+    }
+    encode_hex(&sha256(canonical_json(&val).as_bytes()))
+}
+
+fn merge_ts_map(a: &BTreeMap<String, i64>, b: &BTreeMap<String, i64>) -> BTreeMap<String, i64> {
+    let mut out = BTreeMap::new();
+    for (k, &v) in a.iter().chain(b.iter()) {
+        if v > 0 {
+            out.entry(k.clone()).and_modify(|e: &mut i64| *e = (*e).max(v)).or_insert(v);
+        }
+    }
+    out
+}
+
+pub fn merge_account_tombstones(
+    a: &AccountMetaTombstones,
+    b: &AccountMetaTombstones,
+) -> AccountMetaTombstones {
+    AccountMetaTombstones {
+        v: 1,
+        dev_keys: merge_ts_map(&a.dev_keys, &b.dev_keys),
+        notes: merge_ts_map(&a.notes, &b.notes),
+        friends: merge_ts_map(&a.friends, &b.friends),
+        blocked_senders: merge_ts_map(&a.blocked_senders, &b.blocked_senders),
+        connected_apps: merge_ts_map(&a.connected_apps, &b.connected_apps),
+        spending_authorization: merge_ts_map(&a.spending_authorization, &b.spending_authorization),
+        messages: merge_ts_map(&a.messages, &b.messages),
+        imported_sources: merge_ts_map(&a.imported_sources, &b.imported_sources),
+        handle_purchases: merge_ts_map(&a.handle_purchases, &b.handle_purchases),
+        listing_authorizations: merge_ts_map(&a.listing_authorizations, &b.listing_authorizations),
+        market_pending: merge_ts_map(&a.market_pending, &b.market_pending),
+        claimed_handle_cleared_at: match (a.claimed_handle_cleared_at, b.claimed_handle_cleared_at) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (x, y) => x.or(y),
+        },
+    }
+}
+
+/// Merge two DevKeyLedger v3 JSON values:
+/// - `next` is a create-only monotonic counter (`max(a.next, b.next, max_n + 1)`).
+/// - `revokedAt` is irreversible (earliest non-null wins).
+/// - `removed` tombstones are irreversible (removed keys never resurrect).
+/// - `settledFunds` and `settledRecovers` tombstones prevent settled pending ops resurrecting.
+pub fn merge_dev_key_ledger_values(
+    a: Option<&Value>,
+    b: Option<&Value>,
+    external_removed: &BTreeMap<String, i64>,
+) -> Option<Value> {
+    if a.is_none() && b.is_none() && external_removed.is_empty() {
+        return None;
+    }
+    let mut removed: BTreeMap<String, i64> = external_removed.clone();
+    let mut settled_funds: BTreeMap<String, i64> = BTreeMap::new();
+    let mut settled_recovers: BTreeMap<String, i64> = BTreeMap::new();
+    for src in [a, b].into_iter().flatten() {
+        if let Some(m) = src.get("removed").and_then(Value::as_object) {
+            for (k, v) in m {
+                if let Some(ts) = v.as_i64().filter(|&x| x > 0) {
+                    removed.entry(k.clone()).and_modify(|e| *e = (*e).max(ts)).or_insert(ts);
+                }
+            }
+        }
+        if let Some(m) = src.get("settledFunds").and_then(Value::as_object) {
+            for (k, v) in m {
+                if let Some(ts) = v.as_i64().filter(|&x| x > 0) {
+                    let norm = k.trim().to_ascii_lowercase();
+                    settled_funds.entry(norm).and_modify(|e| *e = (*e).max(ts)).or_insert(ts);
+                }
+            }
+        }
+        if let Some(m) = src.get("settledRecovers").and_then(Value::as_object) {
+            for (k, v) in m {
+                if let Some(ts) = v.as_i64().filter(|&x| x > 0) {
+                    let norm = k.trim().to_ascii_lowercase();
+                    settled_recovers.entry(norm).and_modify(|e| *e = (*e).max(ts)).or_insert(ts);
+                }
+            }
+        }
+    }
+
+    let scrub_wallet = |w: &Value| -> Value {
+        let Some(obj) = w.as_object() else {
+            return Value::Null;
+        };
+        let mut out = obj.clone();
+        if let Some(funds) = obj.get("pendingFunds").and_then(Value::as_array) {
+            let kept: Vec<Value> = funds
+                .iter()
+                .filter(|f| {
+                    let txid = f.get("txid").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                    let vout = f.get("outputIndex").and_then(Value::as_u64).unwrap_or(0);
+                    !settled_funds.contains_key(&format!("{txid}:{vout}"))
+                })
+                .cloned()
+                .collect();
+            out.insert("pendingFunds".into(), Value::Array(kept));
+        }
+        if let Some(pr) = obj.get("pendingRecover").filter(|v| !v.is_null()) {
+            let txid = pr.get("txid").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+            if settled_recovers.contains_key(&txid) {
+                out.insert("pendingRecover".into(), Value::Null);
+            }
+        }
+        Value::Object(out)
+    };
+
+    let mut by_n: BTreeMap<u64, Value> = BTreeMap::new();
+    for src in [a, b].into_iter().flatten() {
+        let Some(keys) = src.get("keys").and_then(Value::as_array) else {
+            continue;
+        };
+        for rec in keys {
+            let Some(n) = rec.get("n").and_then(Value::as_u64).filter(|&n| n >= 1) else {
+                continue;
+            };
+            if removed.contains_key(&n.to_string()) {
+                continue;
+            }
+            let mut clean = rec.clone();
+            if let Some(w) = rec.get("wallet") {
+                if !w.is_null() {
+                    if let Some(obj) = clean.as_object_mut() {
+                        obj.insert("wallet".into(), scrub_wallet(w));
+                    }
+                }
+            }
+            if let Some(existing) = by_n.get_mut(&n) {
+                let rev_a = existing.get("revokedAt").and_then(Value::as_i64).filter(|&v| v > 0);
+                let rev_b = clean.get("revokedAt").and_then(Value::as_i64).filter(|&v| v > 0);
+                let revoked_at = match (rev_a, rev_b) {
+                    (Some(x), Some(y)) => Some(x.min(y)),
+                    (x, y) => x.or(y),
+                };
+                let created_a = existing.get("createdAt").and_then(Value::as_i64).unwrap_or(0);
+                let created_b = clean.get("createdAt").and_then(Value::as_i64).unwrap_or(0);
+                let created_at = if created_a > 0 && created_b > 0 {
+                    created_a.min(created_b)
+                } else {
+                    created_a.max(created_b)
+                };
+                let cert = existing
+                    .get("certificate")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| clean.get("certificate").filter(|v| !v.is_null()))
+                    .cloned();
+                // Merge wallets
+                let merged_wallet = match (
+                    existing.get("wallet").filter(|v| !v.is_null()),
+                    clean.get("wallet").filter(|v| !v.is_null()),
+                ) {
+                    (Some(wa), Some(wb)) => {
+                        let mut funds_by_key: BTreeMap<String, Value> = BTreeMap::new();
+                        for w in [wa, wb] {
+                            if let Some(arr) = w.get("pendingFunds").and_then(Value::as_array) {
+                                for f in arr {
+                                    let txid = f.get("txid").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                                    let vout = f.get("outputIndex").and_then(Value::as_u64).unwrap_or(0);
+                                    let fk = format!("{txid}:{vout}");
+                                    if !settled_funds.contains_key(&fk) {
+                                        funds_by_key.entry(fk).or_insert_with(|| f.clone());
+                                    }
+                                }
+                            }
+                        }
+                        let pr = wa
+                            .get("pendingRecover")
+                            .filter(|v| !v.is_null())
+                            .or_else(|| wb.get("pendingRecover").filter(|v| !v.is_null()))
+                            .filter(|v| {
+                                let txid = v.get("txid").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                                !settled_recovers.contains_key(&txid)
+                            })
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let storage_url = wa
+                            .get("storageUrl")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| wb.get("storageUrl").and_then(Value::as_str))
+                            .unwrap_or("");
+                        json!({
+                            "storageUrl": storage_url,
+                            "pendingFunds": funds_by_key.into_values().collect::<Vec<_>>(),
+                            "pendingRecover": pr,
+                        })
+                    }
+                    (Some(w), None) | (None, Some(w)) => scrub_wallet(w),
+                    (None, None) => Value::Null,
+                };
+                if let Some(obj) = existing.as_object_mut() {
+                    obj.insert("createdAt".into(), json!(created_at));
+                    obj.insert("revokedAt".into(), match revoked_at { Some(t) => json!(t), None => Value::Null });
+                    if let Some(c) = cert {
+                        obj.insert("certificate".into(), c);
+                    }
+                    obj.insert("wallet".into(), merged_wallet);
+                }
+            } else {
+                by_n.insert(n, clean);
+            }
+        }
+    }
+
+    let max_live = by_n.keys().copied().max().unwrap_or(0);
+    let max_removed = removed.keys().filter_map(|k| k.parse::<u64>().ok()).max().unwrap_or(0);
+    let next_a = a.and_then(|v| v.get("next")).and_then(Value::as_u64).unwrap_or(1);
+    let next_b = b.and_then(|v| v.get("next")).and_then(Value::as_u64).unwrap_or(1);
+    let next = next_a.max(next_b).max(max_live.max(max_removed) + 1);
+
+    let mut out = Map::new();
+    out.insert("v".into(), json!(3));
+    out.insert("next".into(), json!(next));
+    out.insert("keys".into(), Value::Array(by_n.into_values().collect()));
+    if !removed.is_empty() {
+        out.insert("removed".into(), json!(removed));
+    }
+    if !settled_funds.is_empty() {
+        out.insert("settledFunds".into(), json!(settled_funds));
+    }
+    if !settled_recovers.is_empty() {
+        out.insert("settledRecovers".into(), json!(settled_recovers));
+    }
+    Some(Value::Object(out))
+}
+
+fn merge_private_notes(a: Option<&Value>, b: Option<&Value>, deleted: &BTreeMap<String, i64>) -> Option<Value> {
+    if a.is_none() && b.is_none() {
+        return None;
+    }
+    let mut by_id: BTreeMap<String, Value> = BTreeMap::new();
+    for src in [a, b].into_iter().flatten() {
+        let Some(arr) = src.get("notes").and_then(Value::as_array) else {
+            continue;
+        };
+        for note in arr {
+            let Some(id) = note.get("id").and_then(Value::as_str) else { continue };
+            let saved_at = note.get("savedAt").and_then(Value::as_i64).unwrap_or(0);
+            if deleted.get(id).copied().unwrap_or(0) >= saved_at && deleted.contains_key(id) {
+                continue;
+            }
+            let replace = match by_id.get(id) {
+                None => true,
+                Some(prev) => {
+                    let prev_at = prev.get("savedAt").and_then(Value::as_i64).unwrap_or(0);
+                    saved_at > prev_at
+                        || (saved_at == prev_at
+                            && note.get("sealed").and_then(Value::as_str).unwrap_or("")
+                                > prev.get("sealed").and_then(Value::as_str).unwrap_or(""))
+                }
+            };
+            if replace {
+                by_id.insert(id.to_string(), note.clone());
+            }
+        }
+    }
+    let mut notes: Vec<Value> = by_id.into_values().collect();
+    notes.sort_by(|x, y| {
+        let tx = x.get("savedAt").and_then(Value::as_i64).unwrap_or(0);
+        let ty = y.get("savedAt").and_then(Value::as_i64).unwrap_or(0);
+        ty.cmp(&tx).then_with(|| {
+            x.get("id").and_then(Value::as_str).unwrap_or("")
+                .cmp(y.get("id").and_then(Value::as_str).unwrap_or(""))
+        })
+    });
+    Some(json!({ "v": 1, "notes": notes }))
+}
+
+fn friend_handle_key(v: &Value) -> Option<String> {
+    if let Some(h) = v.get("handle").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(h.to_ascii_lowercase());
+    }
+    let label = v.get("label").and_then(Value::as_str).map(str::trim)?;
+    if label.starts_with('$') || label.starts_with('@') {
+        Some(label.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn merge_friends(
+    local: Option<&[Value]>,
+    remote: Option<&[Value]>,
+    removed: &BTreeMap<String, i64>,
+) -> Option<Vec<Value>> {
+    if local.is_none() && remote.is_none() {
+        return None;
+    }
+    let mut by_ik: BTreeMap<String, Value> = BTreeMap::new();
+    let mut pins: BTreeMap<String, String> = BTreeMap::new();
+    let mut accept = |friend: &Value, is_local: bool| {
+        let Some(ik_raw) = friend.get("identityKey").and_then(Value::as_str) else { return };
+        let ik = ik_raw.trim().to_ascii_lowercase();
+        if ik.is_empty() { return; }
+        let ts = friend.get("updatedAt").and_then(Value::as_i64).unwrap_or(0)
+            .max(friend.get("createdAt").and_then(Value::as_i64).unwrap_or(0));
+        if let Some(&rem_at) = removed.get(&ik) {
+            if rem_at >= ts && rem_at > 0 { return; }
+        }
+        if let Some(h) = friend_handle_key(friend) {
+            if let Some(pinned) = pins.get(&h) {
+                if pinned != &ik && !is_local {
+                    return;
+                }
+            } else {
+                pins.insert(h, ik.clone());
+            }
+        }
+        let mut norm = friend.clone();
+        if let Some(obj) = norm.as_object_mut() {
+            obj.insert("identityKey".into(), Value::String(ik.clone()));
+        }
+        match by_ik.get(&ik) {
+            None => { by_ik.insert(ik, norm); }
+            Some(prev) => {
+                let prev_ts = prev.get("updatedAt").and_then(Value::as_i64).unwrap_or(0)
+                    .max(prev.get("createdAt").and_then(Value::as_i64).unwrap_or(0));
+                if ts > prev_ts {
+                    by_ik.insert(ik, norm);
+                }
+            }
+        }
+    };
+    for f in local.unwrap_or(&[]) { accept(f, true); }
+    for f in remote.unwrap_or(&[]) { accept(f, false); }
+    Some(by_ik.into_values().collect())
+}
+
+fn merge_blocked_senders(
+    a: Option<&[Value]>,
+    b: Option<&[Value]>,
+    unblocked: &BTreeMap<String, i64>,
+) -> Option<Vec<Value>> {
+    if a.is_none() && b.is_none() { return None; }
+    let mut by_ik: BTreeMap<String, Value> = BTreeMap::new();
+    for row in a.unwrap_or(&[]).iter().chain(b.unwrap_or(&[]).iter()) {
+        let Some(ik) = row.get("identityKey").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()) else { continue };
+        let at = row.get("at").and_then(Value::as_i64).unwrap_or(0);
+        if unblocked.get(&ik).copied().unwrap_or(0) >= at && unblocked.contains_key(&ik) {
+            continue;
+        }
+        let replace = by_ik.get(&ik).is_none_or(|p| at > p.get("at").and_then(Value::as_i64).unwrap_or(0));
+        if replace {
+            by_ik.insert(ik, row.clone());
+        }
+    }
+    Some(by_ik.into_values().collect())
+}
+
+fn status_rank(s: &str) -> u8 {
+    match s.to_ascii_lowercase().as_str() {
+        "pending" | "open" | "active" => 1,
+        "sending" | "locked" => 2,
+        "sent" | "claiming" => 3,
+        "complete" | "completed" | "failed" | "claimed" | "settled" | "refunded" | "cancelled" | "canceled" | "declined" | "accepted" | "expired" => 4,
+        _ => 0,
+    }
+}
+
+fn merge_activity(a: Option<&[Value]>, b: Option<&[Value]>) -> Option<Vec<Value>> {
+    if a.is_none() && b.is_none() { return None; }
+    let mut by_id: BTreeMap<String, Value> = BTreeMap::new();
+    for row in a.unwrap_or(&[]).iter().chain(b.unwrap_or(&[]).iter()) {
+        let Some(id) = row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
+        match by_id.get(id) {
+            None => { by_id.insert(id.to_string(), row.clone()); }
+            Some(prev) => {
+                let rp = status_rank(prev.get("status").and_then(Value::as_str).unwrap_or("complete"));
+                let rn = status_rank(row.get("status").and_then(Value::as_str).unwrap_or("complete"));
+                let mut merged = if rn > rp { row.clone() } else { prev.clone() };
+                let arch_a = prev.get("archivedAt").and_then(Value::as_i64).filter(|&x| x > 0);
+                let arch_b = row.get("archivedAt").and_then(Value::as_i64).filter(|&x| x > 0);
+                if let Some(arch) = match (arch_a, arch_b) { (Some(x), Some(y)) => Some(x.min(y)), (x, y) => x.or(y) } {
+                    if let Some(obj) = merged.as_object_mut() {
+                        obj.insert("archivedAt".into(), json!(arch));
+                    }
+                }
+                by_id.insert(id.to_string(), merged);
+            }
+        }
+    }
+    let mut out: Vec<Value> = by_id.into_values().collect();
+    out.sort_by(|x, y| {
+        let ax = x.get("at").and_then(Value::as_i64).unwrap_or(0);
+        let ay = y.get("at").and_then(Value::as_i64).unwrap_or(0);
+        ay.cmp(&ax).then_with(|| {
+            x.get("id").and_then(Value::as_str).unwrap_or("")
+                .cmp(y.get("id").and_then(Value::as_str).unwrap_or(""))
+        })
+    });
+    Some(out)
+}
+
+fn merge_connected_apps(
+    a: Option<&[Value]>,
+    b: Option<&[Value]>,
+    revoked: &BTreeMap<String, i64>,
+) -> Option<Vec<Value>> {
+    if a.is_none() && b.is_none() { return None; }
+    let mut by_origin: BTreeMap<String, Value> = BTreeMap::new();
+    for app in a.unwrap_or(&[]).iter().chain(b.unwrap_or(&[]).iter()) {
+        let Some(origin) = app.get("origin").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) else { continue };
+        let granted_at = app.get("connectedAt").or_else(|| app.get("approvedAt")).or_else(|| app.get("updatedAt")).and_then(Value::as_i64).unwrap_or(0);
+        if let Some(&rev_at) = revoked.get(&origin) {
+            if rev_at > 0 && rev_at >= granted_at { continue; }
+        }
+        let replace = by_origin.get(&origin).is_none_or(|p| {
+            let pa = p.get("connectedAt").or_else(|| p.get("approvedAt")).or_else(|| p.get("updatedAt")).and_then(Value::as_i64).unwrap_or(0);
+            granted_at > pa
+        });
+        if replace {
+            let mut norm = app.clone();
+            if let Some(obj) = norm.as_object_mut() {
+                obj.insert("origin".into(), Value::String(origin.clone()));
+            }
+            by_origin.insert(origin, norm);
+        }
+    }
+    Some(by_origin.into_values().collect())
+}
+
+fn merge_auto_pay(
+    a: Option<&Map<String, Value>>,
+    b: Option<&Map<String, Value>>,
+) -> Option<Map<String, Value>> {
+    if a.is_none() && b.is_none() { return None; }
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    if let Some(m) = a { keys.extend(m.keys().cloned()); }
+    if let Some(m) = b { keys.extend(m.keys().cloned()); }
+    let mut out = Map::new();
+    for k in keys {
+        match (a.and_then(|m| m.get(&k)), b.and_then(|m| m.get(&k))) {
+            (Some(va), None) => { out.insert(k, va.clone()); }
+            (None, Some(vb)) => { out.insert(k, vb.clone()); }
+            (Some(va), Some(vb)) => {
+                let ta = va.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
+                let tb = vb.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
+                let pick = if ta > tb { va } else if tb > ta { vb } else if va.get("enabled") == Some(&Value::Bool(false)) { va } else if vb.get("enabled") == Some(&Value::Bool(false)) { vb } else { va };
+                out.insert(k, pick.clone());
+            }
+            (None, None) => {}
+        }
+    }
+    Some(out)
+}
+
+fn merge_spending_auth(
+    a: Option<&Map<String, Value>>,
+    b: Option<&Map<String, Value>>,
+    revoked: &BTreeMap<String, i64>,
+) -> Option<Map<String, Value>> {
+    if a.is_none() && b.is_none() { return None; }
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    if let Some(m) = a { keys.extend(m.keys().cloned()); }
+    if let Some(m) = b { keys.extend(m.keys().cloned()); }
+    let mut out = Map::new();
+    for k in keys {
+        let chosen = match (a.and_then(|m| m.get(&k)), b.and_then(|m| m.get(&k))) {
+            (Some(va), None) => va,
+            (None, Some(vb)) => vb,
+            (Some(va), Some(vb)) => {
+                let ta = va.get("grantedAt").and_then(Value::as_i64).unwrap_or(0);
+                let tb = vb.get("grantedAt").and_then(Value::as_i64).unwrap_or(0);
+                if tb > ta { vb } else { va }
+            }
+            (None, None) => continue,
+        };
+        let gt = chosen.get("grantedAt").and_then(Value::as_i64).unwrap_or(0);
+        if let Some(&rev_at) = revoked.get(&k) {
+            if rev_at > 0 && rev_at >= gt { continue; }
+        }
+        out.insert(k, chosen.clone());
+    }
+    Some(out)
+}
+
+fn merge_bsv_receive_addresses(a: Option<&Value>, b: Option<&Value>) -> Option<Value> {
+    if a.is_none() && b.is_none() { return None; }
+    let na = a.and_then(|v| v.get("nextIndex")).and_then(Value::as_u64).unwrap_or(0);
+    let nb = b.and_then(|v| v.get("nextIndex")).and_then(Value::as_u64).unwrap_or(0);
+    let ia = a.and_then(|v| v.get("issuedCount")).and_then(Value::as_u64).unwrap_or(1);
+    let ib = b.and_then(|v| v.get("issuedCount")).and_then(Value::as_u64).unwrap_or(1);
+    let next_index = na.max(nb);
+    let issued_count = ia.max(ib).max(next_index + 1);
+    Some(json!({ "nextIndex": next_index, "issuedCount": issued_count }))
+}
+
+fn merge_records_by_id(
+    a: Option<&[Value]>,
+    b: Option<&[Value]>,
+    id_fields: &[&str],
+    tombstones: Option<&BTreeMap<String, i64>>,
+) -> Option<Vec<Value>> {
+    if a.is_none() && b.is_none() { return None; }
+    let id_of = |v: &Value| -> Option<String> {
+        for f in id_fields {
+            if let Some(s) = v.get(*f).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(s.to_string());
+            }
+        }
+        None
+    };
+    let mut by_id: BTreeMap<String, Value> = BTreeMap::new();
+    for rec in a.unwrap_or(&[]).iter().chain(b.unwrap_or(&[]).iter()) {
+        let Some(id) = id_of(rec) else { continue };
+        if tombstones.is_some_and(|t| t.contains_key(&id)) { continue; }
+        match by_id.get(&id) {
+            None => { by_id.insert(id, rec.clone()); }
+            Some(prev) => {
+                let rp = status_rank(prev.get("status").or_else(|| prev.get("state")).and_then(Value::as_str).unwrap_or(""));
+                let rn = status_rank(rec.get("status").or_else(|| rec.get("state")).and_then(Value::as_str).unwrap_or(""));
+                let tp = prev.get("updatedAt").or_else(|| prev.get("at")).or_else(|| prev.get("createdAt")).and_then(Value::as_i64).unwrap_or(0);
+                let tn = rec.get("updatedAt").or_else(|| rec.get("at")).or_else(|| rec.get("createdAt")).and_then(Value::as_i64).unwrap_or(0);
+                if rn > rp || (rn == rp && tn > tp) {
+                    by_id.insert(id, rec.clone());
+                }
+            }
+        }
+    }
+    Some(by_id.into_values().collect())
+}
+
+fn merge_public_identities(a: Option<&Value>, b: Option<&Value>) -> Option<Value> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(x), None) | (None, Some(x)) => Some(x.clone()),
+        (Some(va), Some(vb)) => {
+            let mut by_ik: BTreeMap<String, Value> = BTreeMap::new();
+            for src in [va, vb] {
+                if let Some(arr) = src.get("identities").and_then(Value::as_array) {
+                    for item in arr {
+                        let Some(ik) = item.get("identityKey").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) else { continue };
+                        by_ik.entry(ik).and_modify(|prev| {
+                            if let (Some(po), Some(no)) = (prev.as_object_mut(), item.as_object()) {
+                                for (k, v) in no {
+                                    if (k == "sealedKey" || k == "published") && po.contains_key(k) && !po[k].is_null() {
+                                        continue;
+                                    }
+                                    po.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }).or_insert_with(|| item.clone());
+                    }
+                }
+            }
+            let pa = va.get("presentedAt").and_then(Value::as_str).unwrap_or("");
+            let pb = vb.get("presentedAt").and_then(Value::as_str).unwrap_or("");
+            let mut out = if pb > pa { vb.clone() } else { va.clone() };
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("identities".into(), Value::Array(by_ik.into_values().collect()));
+            }
+            Some(out)
+        }
+    }
+}
+
+fn merge_lww_value(a: Option<&Value>, b: Option<&Value>, ts_field: &str) -> Option<Value> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(x), None) | (None, Some(x)) => Some(x.clone()),
+        (Some(va), Some(vb)) => {
+            let ta = va.get(ts_field).and_then(Value::as_i64).unwrap_or(0);
+            let tb = vb.get(ts_field).and_then(Value::as_i64).unwrap_or(0);
+            Some(if tb > ta { vb.clone() } else { va.clone() })
+        }
+    }
+}
+
+fn merge_string_vecs(a: Option<&[String]>, b: Option<&[String]>) -> Option<Vec<String>> {
+    if a.is_none() && b.is_none() { return None; }
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    for s in a.unwrap_or(&[]).iter().chain(b.unwrap_or(&[]).iter()) {
+        let t = s.trim();
+        if !t.is_empty() { set.insert(t.to_string()); }
+    }
+    Some(set.into_iter().collect())
+}
+
+/// Deterministic CRDT merge of two `AccountMetadataDocument` snapshots.
+pub fn merge_account_metadata_documents(
+    local: &AccountMetadataDocument,
+    remote: &AccountMetadataDocument,
+) -> AccountMetadataDocument {
+    let mut tombstones = merge_account_tombstones(&local.tombstones, &remote.tombstones);
+    let dev_keys = merge_dev_key_ledger_values(
+        local.dev_keys.as_ref(),
+        remote.dev_keys.as_ref(),
+        &tombstones.dev_keys,
+    );
+    if let Some(rem) = dev_keys.as_ref().and_then(|v| v.get("removed")).and_then(Value::as_object) {
+        for (k, v) in rem {
+            if let Some(ts) = v.as_i64().filter(|&x| x > 0) {
+                tombstones.dev_keys.entry(k.clone()).and_modify(|e| *e = (*e).max(ts)).or_insert(ts);
+            }
+        }
+    }
+    let claimed_handle = merge_lww_value(local.claimed_handle.as_ref(), remote.claimed_handle.as_ref(), "claimedAt")
+        .and_then(|v| {
+            let ts = v.get("claimedAt").and_then(Value::as_i64).unwrap_or(0);
+            if tombstones.claimed_handle_cleared_at.is_some_and(|c| c >= ts) {
+                Some(Value::Null)
+            } else {
+                Some(v)
+            }
+        });
+    let mut call_history = merge_records_by_id(local.call_history.as_deref(), remote.call_history.as_deref(), &["id"], None);
+    if let Some(ref mut calls) = call_history {
+        calls.sort_by(|x, y| {
+            let sx = x.get("startedAt").and_then(Value::as_i64).unwrap_or(0);
+            let sy = y.get("startedAt").and_then(Value::as_i64).unwrap_or(0);
+            sy.cmp(&sx)
+        });
+        calls.truncate(MAX_CALL_RECORDS);
+    }
+    AccountMetadataDocument {
+        v: 1,
+        identity_key: local.identity_key.trim().to_ascii_lowercase(),
+        chain: local.chain.clone(),
+        updated_at: local.updated_at.max(remote.updated_at),
+        dev_keys,
+        legacy_dev_keys: merge_records_by_id(local.legacy_dev_keys.as_deref(), remote.legacy_dev_keys.as_deref(), &["id"], None),
+        private_notes: merge_private_notes(local.private_notes.as_ref(), remote.private_notes.as_ref(), &tombstones.notes),
+        friends: merge_friends(local.friends.as_deref(), remote.friends.as_deref(), &tombstones.friends),
+        blocked_senders: merge_blocked_senders(local.blocked_senders.as_deref(), remote.blocked_senders.as_deref(), &tombstones.blocked_senders),
+        activity: merge_activity(local.activity.as_deref(), remote.activity.as_deref()),
+        connected_apps: merge_connected_apps(local.connected_apps.as_deref(), remote.connected_apps.as_deref(), &tombstones.connected_apps),
+        auto_pay: merge_auto_pay(local.auto_pay.as_ref(), remote.auto_pay.as_ref()),
+        spending_authorization: merge_spending_auth(local.spending_authorization.as_ref(), remote.spending_authorization.as_ref(), &tombstones.spending_authorization),
+        public_identities: merge_public_identities(local.public_identities.as_ref(), remote.public_identities.as_ref()),
+        claimed_handle,
+        cloud_handle: merge_lww_value(local.cloud_handle.as_ref(), remote.cloud_handle.as_ref(), "claimedAt"),
+        handle_purchases: merge_records_by_id(local.handle_purchases.as_deref(), remote.handle_purchases.as_deref(), &["orderId", "id"], Some(&tombstones.handle_purchases)),
+        messages: merge_records_by_id(local.messages.as_deref(), remote.messages.as_deref(), &["id"], Some(&tombstones.messages)),
+        call_history,
+        bsv_receive_addresses: merge_bsv_receive_addresses(local.bsv_receive_addresses.as_ref(), remote.bsv_receive_addresses.as_ref()),
+        imported_sources: merge_records_by_id(local.imported_sources.as_deref(), remote.imported_sources.as_deref(), &["id"], Some(&tombstones.imported_sources)),
+        legacy_imports: merge_lww_value(local.legacy_imports.as_ref(), remote.legacy_imports.as_ref(), "updatedAt"),
+        market_listing_auths: merge_records_by_id(local.market_listing_auths.as_deref(), remote.market_listing_auths.as_deref(), &["offerOutpoint", "outpoint", "nonce", "id"], Some(&tombstones.listing_authorizations)),
+        market_receipts: merge_records_by_id(local.market_receipts.as_deref(), remote.market_receipts.as_deref(), &["id", "txid", "outpoint"], None),
+        direct_offers: merge_records_by_id(local.direct_offers.as_deref(), remote.direct_offers.as_deref(), &["id", "offerId", "outpoint"], None),
+        swap_custody: merge_lww_value(local.swap_custody.as_ref(), remote.swap_custody.as_ref(), "updatedAt"),
+        swap_exolix: merge_lww_value(local.swap_exolix.as_ref(), remote.swap_exolix.as_ref(), "updatedAt"),
+        swap_settle: merge_lww_value(local.swap_settle.as_ref(), remote.swap_settle.as_ref(), "updatedAt"),
+        arc_usdc_wrap: merge_lww_value(local.arc_usdc_wrap.as_ref(), remote.arc_usdc_wrap.as_ref(), "updatedAt"),
+        wallet_config: merge_lww_value(local.wallet_config.as_ref(), remote.wallet_config.as_ref(), "updatedAt"),
+        certificates: merge_records_by_id(local.certificates.as_deref(), remote.certificates.as_deref(), &["serialNumber", "id"], None),
+        relinquished: merge_string_vecs(local.relinquished.as_deref(), remote.relinquished.as_deref()),
+        tombstones,
+    }
+}
+
+/// Deterministic CRDT merge of two `VaultMetadataDocument` snapshots.
+pub fn merge_vault_metadata_documents(
+    local: &VaultMetadataDocument,
+    remote: &VaultMetadataDocument,
+) -> VaultMetadataDocument {
+    let tombstones = VaultMetaTombstones {
+        v: 1,
+        added_devices: merge_ts_map(&local.tombstones.added_devices, &remote.tombstones.added_devices),
+        email_recovery_revoked_at: match (local.tombstones.email_recovery_revoked_at, remote.tombstones.email_recovery_revoked_at) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (x, y) => x.or(y),
+        },
+        accepted_coins_updated_at: match (local.tombstones.accepted_coins_updated_at, remote.tombstones.accepted_coins_updated_at) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (x, y) => x.or(y),
+        },
+    };
+
+    let mut by_idx: BTreeMap<u32, VaultAccountDirectoryEntry> = BTreeMap::new();
+    for acc in local.accounts.iter().chain(remote.accounts.iter()) {
+        let ik = acc.identity_key.trim().to_ascii_lowercase();
+        if ik.is_empty() { continue; }
+        by_idx
+            .entry(acc.index)
+            .and_modify(|prev| {
+                let pt = prev.name_updated_at.unwrap_or(0);
+                let nt = acc.name_updated_at.unwrap_or(0);
+                if nt > pt || (nt == pt && acc.name > prev.name) {
+                    prev.name = acc.name.clone();
+                    prev.name_updated_at = Some(nt.max(pt)).filter(|&v| v > 0);
+                }
+            })
+            .or_insert_with(|| VaultAccountDirectoryEntry {
+                index: acc.index,
+                name: acc.name.clone(),
+                name_updated_at: acc.name_updated_at,
+                identity_key: ik,
+            });
+    }
+
+    let gifted_accounts: Vec<String> = local
+        .gifted_accounts
+        .iter()
+        .chain(remote.gifted_accounts.iter())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let backup_confirmed = local.backup_confirmed || remote.backup_confirmed;
+    let history_backup_confirmed = local.history_backup_confirmed || remote.history_backup_confirmed;
+    let backup_deferred = !backup_confirmed && (local.backup_deferred || remote.backup_deferred);
+    let backup_formats_saved: Vec<String> = local
+        .backup_formats_saved
+        .iter()
+        .chain(remote.backup_formats_saved.iter())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let email_recovery = merge_lww_value(local.email_recovery.as_ref(), remote.email_recovery.as_ref(), "enrolledAt")
+        .map(|v| {
+            let ts = v.get("enrolledAt").and_then(Value::as_i64).unwrap_or(0);
+            if tombstones.email_recovery_revoked_at.is_some_and(|r| r >= ts) { Value::Null } else { v }
+        });
+    let email_enrollment = merge_lww_value(local.email_enrollment.as_ref(), remote.email_enrollment.as_ref(), "enrolledAt");
+
+    let accepted_coins = match (&local.accepted_coins, &remote.accepted_coins) {
+        (None, None) => None,
+        (Some(a), None) => Some(a.clone()),
+        (None, Some(b)) => Some(b.clone()),
+        (Some(a), Some(b)) => {
+            let ta = local.tombstones.accepted_coins_updated_at.unwrap_or(0);
+            let tb = remote.tombstones.accepted_coins_updated_at.unwrap_or(0);
+            if tb > ta { Some(b.clone()) }
+            else if ta > tb { Some(a.clone()) }
+            else if a == "all" || b == "all" { Some("all".into()) }
+            else { Some(a.clone()) }
+        }
+    };
+
+    VaultMetadataDocument {
+        v: 1,
+        master_identity_key: local.master_identity_key.trim().to_ascii_lowercase(),
+        updated_at: local.updated_at.max(remote.updated_at),
+        tombstones,
+        accounts: by_idx.into_values().collect(),
+        gifted_accounts,
+        backup_confirmed,
+        history_backup_confirmed,
+        backup_deferred,
+        backup_formats_saved,
+        email_recovery,
+        email_enrollment,
+        accepted_coins,
+    }
+}
+
+// ── Export / Import against Rust DurableStore ───────────────────────────────
+
+fn read_json_value(durable: &DurableStore, key: &str) -> Option<Value> {
+    durable.get(key).and_then(|s| serde_json::from_str(&s).ok())
+}
+
+fn read_json_vec(durable: &DurableStore, key: &str) -> Option<Vec<Value>> {
+    read_json_value(durable, key).and_then(|v| match v {
+        Value::Array(arr) => Some(arr),
+        Value::Object(mut obj) => obj.remove("data").and_then(|d| d.as_array().cloned()),
+        _ => None,
+    })
+}
+
+fn read_json_map(durable: &DurableStore, key: &str) -> Option<Map<String, Value>> {
+    read_json_value(durable, key).and_then(|v| v.as_object().cloned())
+}
+
+pub fn export_account_metadata(
+    durable: &DurableStore,
+    chain: &str,
+    account_index: u32,
+    identity_key: &str,
+) -> AccountMetadataDocument {
+    let ik = identity_key.trim().to_ascii_lowercase();
+    let ch = if chain.trim().eq_ignore_ascii_case("test") { "test" } else { "main" };
+    let k = |base: &str| account_scoped_key(base, ch, account_index, &ik);
+    let mut tombstones: AccountMetaTombstones = read_json_value(durable, &k(KEY_ACCOUNT_TOMBSTONES))
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    tombstones.v = 1;
+    let dev_keys = read_json_value(durable, &k(KEY_DEV_KEYS));
+    if let Some(rem) = dev_keys.as_ref().and_then(|v| v.get("removed")).and_then(Value::as_object) {
+        for (n, ts) in rem {
+            if let Some(t) = ts.as_i64().filter(|&x| x > 0) {
+                tombstones.dev_keys.entry(n.clone()).and_modify(|e| *e = (*e).max(t)).or_insert(t);
+            }
+        }
+    }
+    let bsv_recv_key = format!("{KEY_BSV_RECEIVE_ADDRESSES}:{ch}:{ik}");
+    let spending_key = format!("{KEY_SPENDING_AUTH_PREFIX}{ch}:{account_index}:{ik}");
+    let pub_id_key = format!("{KEY_PUBLIC_IDENTITIES_PREFIX}{ch}:{account_index}:{ik}");
+    let msg_key = format!("{KEY_MESSAGES_PREFIX}{ch}:{account_index}:{ik}");
+    let cert_key = format!("{KEY_CERTIFICATES_PREFIX}{ik}");
+    let relinq_key = format!("{KEY_RELINQUISHED_PREFIX}{ik}");
+    let relinquished = read_json_value(durable, &relinq_key)
+        .and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(ToString::to_string)).collect()));
+    let claimed = read_json_value(durable, &k(KEY_CLAIMED_HANDLE))
+        .or_else(|| read_json_value(durable, &k(KEY_LEGACY_CLAIMED_HANDLE)));
+    let wallet_config = read_json_value(durable, &k(KEY_WALLET_CONFIG))
+        .or_else(|| read_json_value(durable, &k(KEY_WALLET_CONFIG_SHORT)));
+
+    AccountMetadataDocument {
+        v: 1,
+        identity_key: ik.clone(),
+        chain: ch.to_string(),
+        updated_at: now_ms(),
+        tombstones,
+        dev_keys,
+        legacy_dev_keys: read_json_vec(durable, &k(KEY_LEGACY_DEV_KEYS)),
+        private_notes: read_json_value(durable, &k(KEY_PRIVATE_NOTES)),
+        friends: read_json_vec(durable, &k(KEY_FRIENDS)),
+        blocked_senders: read_json_vec(durable, &k(KEY_BLOCKED_SENDERS)),
+        activity: read_json_vec(durable, &k(KEY_ACTIVITY)),
+        connected_apps: read_json_vec(durable, &k(KEY_CONNECTED_APPS)),
+        auto_pay: read_json_map(durable, &k(KEY_AUTO_PAY)),
+        spending_authorization: read_json_map(durable, &spending_key),
+        public_identities: read_json_value(durable, &pub_id_key),
+        claimed_handle: claimed,
+        cloud_handle: read_json_value(durable, &k(KEY_CLOUD_HANDLE)),
+        handle_purchases: read_json_vec(durable, &k(KEY_HANDLE_PURCHASES)),
+        messages: read_json_vec(durable, &msg_key),
+        call_history: read_json_vec(durable, &k(KEY_CALL_HISTORY)),
+        bsv_receive_addresses: read_json_value(durable, &bsv_recv_key),
+        imported_sources: read_json_vec(durable, &k(KEY_IMPORT_SOURCES)),
+        legacy_imports: read_json_value(durable, &k(KEY_LEGACY_IMPORTS)),
+        market_listing_auths: read_json_vec(durable, &k(KEY_MARKET_LISTING_AUTHS)),
+        market_receipts: read_json_vec(durable, &k(KEY_MARKET_RECEIPTS)),
+        direct_offers: read_json_vec(durable, &k(KEY_DIRECT_OFFERS)),
+        swap_custody: read_json_value(durable, &k(KEY_SWAP_CUSTODY)),
+        swap_exolix: read_json_value(durable, &k(KEY_SWAP_EXOLIX)),
+        swap_settle: read_json_value(durable, &k(KEY_SWAP_SETTLE)),
+        arc_usdc_wrap: read_json_value(durable, &k(KEY_ARC_USDC_WRAP)),
+        wallet_config,
+        certificates: read_json_vec(durable, &cert_key),
+        relinquished,
+    }
+}
+
+pub fn import_account_metadata(
+    durable: &DurableStore,
+    chain: &str,
+    account_index: u32,
+    identity_key: &str,
+    incoming: &AccountMetadataDocument,
+) -> Result<(AccountMetadataDocument, bool), String> {
+    let ik = identity_key.trim().to_ascii_lowercase();
+    let ch = if chain.trim().eq_ignore_ascii_case("test") { "test" } else { "main" };
+    if incoming.v != 1 {
+        return Err("unsupported account metadata version".into());
+    }
+    if !incoming.identity_key.trim().eq_ignore_ascii_case(&ik) {
+        return Err("account metadata belongs to another identity".into());
+    }
+    if !incoming.chain.trim().eq_ignore_ascii_case(ch) {
+        return Err("account metadata belongs to another chain".into());
+    }
+    let local = export_account_metadata(durable, ch, account_index, &ik);
+    let before = account_metadata_root(&local);
+    let merged = merge_account_metadata_documents(&local, incoming);
+    let after = account_metadata_root(&merged);
+    if before == after {
+        return Ok((merged, false));
+    }
+
+    let k = |base: &str| account_scoped_key(base, ch, account_index, &ik);
+    let write_val = |key: &str, v: &Value| {
+        if let Ok(s) = serde_json::to_string(v) {
+            let _ = durable.try_set(key, &s, false);
+        }
+    };
+    if let Ok(ts_json) = serde_json::to_string(&merged.tombstones) {
+        let _ = durable.try_set(&k(KEY_ACCOUNT_TOMBSTONES), &ts_json, false);
+    }
+    if let Some(ref v) = merged.dev_keys { write_val(&k(KEY_DEV_KEYS), v); }
+    if let Some(ref v) = merged.legacy_dev_keys { write_val(&k(KEY_LEGACY_DEV_KEYS), &Value::Array(v.clone())); }
+    if let Some(ref v) = merged.private_notes { write_val(&k(KEY_PRIVATE_NOTES), v); }
+    if let Some(ref v) = merged.friends { write_val(&k(KEY_FRIENDS), &Value::Array(v.clone())); }
+    if let Some(ref v) = merged.blocked_senders { write_val(&k(KEY_BLOCKED_SENDERS), &Value::Array(v.clone())); }
+    if let Some(ref v) = merged.activity { write_val(&k(KEY_ACTIVITY), &Value::Array(v.clone())); }
+    if let Some(ref v) = merged.connected_apps { write_val(&k(KEY_CONNECTED_APPS), &Value::Array(v.clone())); }
+    if let Some(ref v) = merged.auto_pay { write_val(&k(KEY_AUTO_PAY), &Value::Object(v.clone())); }
+    if let Some(ref v) = merged.spending_authorization {
+        write_val(&format!("{KEY_SPENDING_AUTH_PREFIX}{ch}:{account_index}:{ik}"), &Value::Object(v.clone()));
+    }
+    if let Some(ref v) = merged.public_identities {
+        write_val(&format!("{KEY_PUBLIC_IDENTITIES_PREFIX}{ch}:{account_index}:{ik}"), v);
+    }
+    if let Some(ref v) = merged.claimed_handle { write_val(&k(KEY_CLAIMED_HANDLE), v); }
+    if let Some(ref v) = merged.cloud_handle { write_val(&k(KEY_CLOUD_HANDLE), v); }
+    if let Some(ref v) = merged.handle_purchases { write_val(&k(KEY_HANDLE_PURCHASES), &Value::Array(v.clone())); }
+    if let Some(ref v) = merged.messages {
+        write_val(&format!("{KEY_MESSAGES_PREFIX}{ch}:{account_index}:{ik}"), &json!({ "v": 1, "data": v }));
+    }
+    if let Some(ref v) = merged.call_history { write_val(&k(KEY_CALL_HISTORY), &Value::Array(v.clone())); }
+    if let Some(ref v) = merged.bsv_receive_addresses {
+        write_val(&format!("{KEY_BSV_RECEIVE_ADDRESSES}:{ch}:{ik}"), v);
+    }
+    if let Some(ref v) = merged.imported_sources { write_val(&k(KEY_IMPORT_SOURCES), &Value::Array(v.clone())); }
+    if let Some(ref v) = merged.legacy_imports { write_val(&k(KEY_LEGACY_IMPORTS), v); }
+    if let Some(ref v) = merged.market_listing_auths { write_val(&k(KEY_MARKET_LISTING_AUTHS), &Value::Array(v.clone())); }
+    if let Some(ref v) = merged.market_receipts { write_val(&k(KEY_MARKET_RECEIPTS), &Value::Array(v.clone())); }
+    if let Some(ref v) = merged.direct_offers { write_val(&k(KEY_DIRECT_OFFERS), &Value::Array(v.clone())); }
+    if let Some(ref v) = merged.swap_custody { write_val(&k(KEY_SWAP_CUSTODY), v); }
+    if let Some(ref v) = merged.swap_exolix { write_val(&k(KEY_SWAP_EXOLIX), v); }
+    if let Some(ref v) = merged.swap_settle { write_val(&k(KEY_SWAP_SETTLE), v); }
+    if let Some(ref v) = merged.arc_usdc_wrap { write_val(&k(KEY_ARC_USDC_WRAP), v); }
+    if let Some(ref v) = merged.wallet_config { write_val(&k(KEY_WALLET_CONFIG), v); }
+    if let Some(ref v) = merged.certificates {
+        write_val(&format!("{KEY_CERTIFICATES_PREFIX}{ik}"), &Value::Array(v.clone()));
+    }
+    if let Some(ref v) = merged.relinquished {
+        write_val(&format!("{KEY_RELINQUISHED_PREFIX}{ik}"), &json!(v));
+    }
+    Ok((merged, true))
+}
+
+pub fn export_vault_metadata(
+    durable: &DurableStore,
+    master_identity_key: &str,
+    chain: &str,
+) -> VaultMetadataDocument {
+    let master = master_identity_key.trim().to_ascii_lowercase();
+    let ch = if chain.trim().eq_ignore_ascii_case("test") { "test" } else { "main" };
+    let vk = |base: &str| vault_scoped_key(base, ch, &master);
+    let mut tombstones: VaultMetaTombstones = read_json_value(durable, &vk(KEY_VAULT_TOMBSTONES))
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    tombstones.v = 1;
+
+    let va_key = format!("{KEY_VAULT_ACCOUNTS_PREFIX}{master}");
+    let accounts: Vec<VaultAccountDirectoryEntry> = read_json_value(durable, &va_key)
+        .and_then(|v| v.get("accounts").and_then(Value::as_array).cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|a| {
+            let index = a.get("index").and_then(Value::as_u64)? as u32;
+            let name = a.get("name").and_then(Value::as_str)?.to_string();
+            let identity_key = a.get("identityKey").and_then(Value::as_str)?.trim().to_ascii_lowercase();
+            let name_updated_at = a.get("nameUpdatedAt").and_then(Value::as_i64);
+            Some(VaultAccountDirectoryEntry { index, name, name_updated_at, identity_key })
+        })
+        .collect();
+
+    let gifted_accounts: Vec<String> = read_json_value(durable, KEY_ACCOUNT_SEND_GIFTED)
+        .and_then(|v| v.get("byVault").and_then(|b| b.get(&master)).and_then(Value::as_array).cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let backup_confirmed = durable.get(&vk(KEY_BACKUP_CONFIRMED)).as_deref() == Some("1");
+    let history_backup_confirmed = durable.get(&vk(KEY_HISTORY_BACKUP_CONFIRMED)).as_deref() == Some("1");
+    let backup_deferred = !backup_confirmed && durable.get(&vk(KEY_BACKUP_DEFERRED)).as_deref() == Some("1");
+    let backup_formats_saved: Vec<String> = read_json_value(durable, &vk(KEY_BACKUP_FORMATS_SAVED))
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v.as_str().map(ToString::to_string))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let email_recovery = read_json_value(durable, &vk(KEY_EMAIL_RECOVERY));
+    let email_enrollment = read_json_value(durable, &vk(KEY_EMAIL_ENROLLMENT));
+    let accepted_coins = durable.get(KEY_ACCEPTED_COINS).filter(|s| s == "bitcoin" || s == "all");
+
+    VaultMetadataDocument {
+        v: 1,
+        master_identity_key: master,
+        updated_at: now_ms(),
+        tombstones,
+        accounts,
+        gifted_accounts,
+        backup_confirmed,
+        history_backup_confirmed,
+        backup_deferred,
+        backup_formats_saved,
+        email_recovery,
+        email_enrollment,
+        accepted_coins,
+    }
+}
+
+pub fn import_vault_metadata(
+    durable: &DurableStore,
+    master_identity_key: &str,
+    chain: &str,
+    incoming: &VaultMetadataDocument,
+) -> Result<(VaultMetadataDocument, bool), String> {
+    let master = master_identity_key.trim().to_ascii_lowercase();
+    let ch = if chain.trim().eq_ignore_ascii_case("test") { "test" } else { "main" };
+    if incoming.v != 1 {
+        return Err("unsupported vault metadata version".into());
+    }
+    if !incoming.master_identity_key.trim().eq_ignore_ascii_case(&master) {
+        return Err("vault metadata belongs to another vault".into());
+    }
+    let local = export_vault_metadata(durable, &master, ch);
+    let before = vault_metadata_root(&local);
+    let merged = merge_vault_metadata_documents(&local, incoming);
+    let after = vault_metadata_root(&merged);
+    if before == after {
+        return Ok((merged, false));
+    }
+    let vk = |base: &str| vault_scoped_key(base, ch, &master);
+    if let Ok(ts_json) = serde_json::to_string(&merged.tombstones) {
+        let _ = durable.try_set(&vk(KEY_VAULT_TOMBSTONES), &ts_json, false);
+    }
+
+    // Directory merge into vault-accounts WITHOUT ever overwriting local holding state.
+    if !merged.accounts.is_empty() {
+        let va_key = format!("{KEY_VAULT_ACCOUNTS_PREFIX}{master}");
+        let existing = read_json_value(durable, &va_key);
+        let existing_accounts = existing
+            .as_ref()
+            .and_then(|v| v.get("accounts").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let mut by_idx: BTreeMap<u32, Value> = BTreeMap::new();
+        for row in existing_accounts {
+            if let Some(idx) = row.get("index").and_then(Value::as_u64) {
+                by_idx.insert(idx as u32, row);
+            }
+        }
+        let next_accounts: Vec<Value> = merged
+            .accounts
+            .iter()
+            .map(|dir| {
+                if let Some(prev) = by_idx.get(&dir.index) {
+                    let mut updated = prev.clone();
+                    if let Some(obj) = updated.as_object_mut() {
+                        obj.insert("name".into(), Value::String(dir.name.clone()));
+                        if let Some(t) = dir.name_updated_at {
+                            obj.insert("nameUpdatedAt".into(), json!(t));
+                        }
+                    }
+                    updated
+                } else {
+                    // Newly discovered account index: NEVER claim local holding 'here'.
+                    let mut obj = Map::new();
+                    obj.insert("index".into(), json!(dir.index));
+                    obj.insert("name".into(), Value::String(dir.name.clone()));
+                    if let Some(t) = dir.name_updated_at {
+                        obj.insert("nameUpdatedAt".into(), json!(t));
+                    }
+                    obj.insert("identityKey".into(), Value::String(dir.identity_key.clone()));
+                    obj.insert("holding".into(), json!({ "kind": "elsewhere", "deviceId": null, "seq": 0 }));
+                    Value::Object(obj)
+                }
+            })
+            .collect();
+        let active_index = existing
+            .as_ref()
+            .and_then(|v| v.get("activeIndex").and_then(Value::as_u64))
+            .unwrap_or(0);
+        let mut store_obj = existing.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        store_obj.insert("version".into(), json!(1));
+        store_obj.insert("masterIdentityKey".into(), Value::String(master.clone()));
+        store_obj.insert("activeIndex".into(), json!(active_index));
+        store_obj.insert("accounts".into(), Value::Array(next_accounts));
+        if let Ok(s) = serde_json::to_string(&Value::Object(store_obj)) {
+            let _ = durable.try_set(&va_key, &s, false);
+        }
+    }
+
+    if !merged.gifted_accounts.is_empty() {
+        let mut g = read_json_value(durable, KEY_ACCOUNT_SEND_GIFTED)
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        g.insert("v".into(), json!(1));
+        let mut by_vault = g
+            .remove("byVault")
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        by_vault.insert(master.clone(), json!(merged.gifted_accounts));
+        g.insert("byVault".into(), Value::Object(by_vault));
+        if let Ok(s) = serde_json::to_string(&Value::Object(g)) {
+            let _ = durable.try_set(KEY_ACCOUNT_SEND_GIFTED, &s, false);
+        }
+    }
+
+    if merged.backup_confirmed {
+        let _ = durable.try_set(&vk(KEY_BACKUP_CONFIRMED), "1", false);
+        let _ = durable.remove(&vk(KEY_BACKUP_DEFERRED));
+    } else if merged.backup_deferred {
+        let _ = durable.try_set(&vk(KEY_BACKUP_DEFERRED), "1", false);
+    }
+    if merged.history_backup_confirmed {
+        let _ = durable.try_set(&vk(KEY_HISTORY_BACKUP_CONFIRMED), "1", false);
+    }
+    if !merged.backup_formats_saved.is_empty() {
+        if let Ok(s) = serde_json::to_string(&merged.backup_formats_saved) {
+            let _ = durable.try_set(&vk(KEY_BACKUP_FORMATS_SAVED), &s, false);
+        }
+    }
+    if let Some(ref er) = merged.email_recovery {
+        if let Ok(s) = serde_json::to_string(er) {
+            let _ = durable.try_set(&vk(KEY_EMAIL_RECOVERY), &s, false);
+        }
+    }
+    if let Some(ref ee) = merged.email_enrollment {
+        if let Ok(s) = serde_json::to_string(ee) {
+            let _ = durable.try_set(&vk(KEY_EMAIL_ENROLLMENT), &s, false);
+        }
+    }
+    if let Some(ref ac) = merged.accepted_coins {
+        let _ = durable.try_set(KEY_ACCEPTED_COINS, ac, false);
+    }
+    Ok((merged, true))
+}
+
+// ── HKDF-SHA256 + AES-256-GCM sealing (wire-compatible with TypeScript) ─────
+
+fn derive_meta_aes_key(info: &str, root: &SecretKeyBytes, identity_key: &str) -> Result<[u8; 32], String> {
+    let salt = identity_key.trim().to_ascii_lowercase();
+    let hk = Hkdf::<Sha256>::new(Some(salt.as_bytes()), root.as_bytes());
+    let mut out = [0u8; 32];
+    hk.expand(info.as_bytes(), &mut out).map_err(|_| "HKDF expand failed".to_string())?;
+    Ok(out)
+}
+
+fn seal_payload<T: Serialize>(
+    info: &str,
+    root_key: &SecretKeyBytes,
+    identity_key: &str,
+    root_hash: &str,
+    payload: &T,
+) -> Result<SealedMetadataEnvelope, String> {
+    let ik = identity_key.trim().to_ascii_lowercase();
+    let key_bytes = derive_meta_aes_key(info, root_key, &ik)?;
+    let cipher = Aes256Gcm::new_from_slice(&key_bytes).map_err(|e| e.to_string())?;
+    let mut iv = [0u8; 12];
+    SystemRandom::new().fill(&mut iv).map_err(|_| "RNG failure".to_string())?;
+    let plain = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    let ct = cipher.encrypt(Nonce::from_slice(&iv), plain.as_slice()).map_err(|_| "AES-GCM encrypt failed".to_string())?;
+    Ok(SealedMetadataEnvelope {
+        v: 1,
+        identity_key: ik,
+        root: root_hash.to_string(),
+        iv: BASE64.encode(iv),
+        ciphertext: BASE64.encode(ct),
+    })
+}
+
+fn open_payload<T: for<'de> Deserialize<'de>>(
+    info: &str,
+    root_key: &SecretKeyBytes,
+    identity_key: &str,
+    sealed: &SealedMetadataEnvelope,
+) -> Result<T, String> {
+    let ik = identity_key.trim().to_ascii_lowercase();
+    if sealed.v != 1 {
+        return Err("unsupported metadata envelope version".into());
+    }
+    if !sealed.identity_key.trim().eq_ignore_ascii_case(&ik) {
+        return Err("metadata envelope belongs to another identity".into());
+    }
+    let key_bytes = derive_meta_aes_key(info, root_key, &ik)?;
+    let cipher = Aes256Gcm::new_from_slice(&key_bytes).map_err(|e| e.to_string())?;
+    let iv = BASE64.decode(&sealed.iv).map_err(|e| format!("invalid iv: {e}"))?;
+    if iv.len() != 12 {
+        return Err("invalid iv length".into());
+    }
+    let ct = BASE64.decode(&sealed.ciphertext).map_err(|e| format!("invalid ciphertext: {e}"))?;
+    let plain = cipher.decrypt(Nonce::from_slice(&iv), ct.as_slice()).map_err(|_| "metadata decrypt failed".to_string())?;
+    serde_json::from_slice(&plain).map_err(|e| format!("invalid metadata json: {e}"))
+}
+
+pub fn seal_account_metadata(
+    root_key: &SecretKeyBytes,
+    doc: &AccountMetadataDocument,
+) -> Result<SealedMetadataEnvelope, String> {
+    let root = account_metadata_root(doc);
+    seal_payload(ACCOUNT_META_HKDF_INFO, root_key, &doc.identity_key, &root, doc)
+}
+
+pub fn open_account_metadata(
+    root_key: &SecretKeyBytes,
+    identity_key: &str,
+    sealed: &SealedMetadataEnvelope,
+) -> Result<AccountMetadataDocument, String> {
+    open_payload(ACCOUNT_META_HKDF_INFO, root_key, identity_key, sealed)
+}
+
+pub fn seal_vault_metadata(
+    master_root_key: &SecretKeyBytes,
+    doc: &VaultMetadataDocument,
+) -> Result<SealedMetadataEnvelope, String> {
+    let root = vault_metadata_root(doc);
+    seal_payload(VAULT_META_HKDF_INFO, master_root_key, &doc.master_identity_key, &root, doc)
+}
+
+pub fn open_vault_metadata(
+    master_root_key: &SecretKeyBytes,
+    master_identity_key: &str,
+    sealed: &SealedMetadataEnvelope,
+) -> Result<VaultMetadataDocument, String> {
+    open_payload(VAULT_META_HKDF_INFO, master_root_key, master_identity_key, sealed)
+}
+
+impl AccountMetaTombstones {
+    pub fn is_empty(&self) -> bool {
+        self.dev_keys.is_empty()
+            && self.notes.is_empty()
+            && self.friends.is_empty()
+            && self.blocked_senders.is_empty()
+            && self.connected_apps.is_empty()
+            && self.spending_authorization.is_empty()
+            && self.messages.is_empty()
+            && self.imported_sources.is_empty()
+            && self.handle_purchases.is_empty()
+            && self.listing_authorizations.is_empty()
+            && self.market_pending.is_empty()
+            && self.claimed_handle_cleared_at.is_none()
+    }
+}
+
+impl AccountMetadataDocument {
+    pub fn is_empty(&self) -> bool {
+        self.tombstones.is_empty()
+            && self.dev_keys.is_none()
+            && self.legacy_dev_keys.is_none()
+            && self.private_notes.is_none()
+            && self.friends.is_none()
+            && self.blocked_senders.is_none()
+            && self.activity.is_none()
+            && self.connected_apps.is_none()
+            && self.auto_pay.is_none()
+            && self.spending_authorization.is_none()
+            && self.public_identities.is_none()
+            && self.claimed_handle.is_none()
+            && self.cloud_handle.is_none()
+            && self.handle_purchases.is_none()
+            && self.messages.is_none()
+            && self.call_history.is_none()
+            && self.bsv_receive_addresses.is_none()
+            && self.imported_sources.is_none()
+            && self.legacy_imports.is_none()
+            && self.market_listing_auths.is_none()
+            && self.market_receipts.is_none()
+            && self.direct_offers.is_none()
+            && self.swap_custody.is_none()
+            && self.swap_exolix.is_none()
+            && self.swap_settle.is_none()
+            && self.arc_usdc_wrap.is_none()
+            && self.wallet_config.is_none()
+            && self.certificates.is_none()
+            && self.relinquished.is_none()
+    }
+}
+
+// ── Handover helpers (`kind = "metadata"`) ──────────────────────────────────
+
+pub fn export_handover_metadata_json(
+    durable: &DurableStore,
+    chain: &str,
+    account_index: u32,
+    identity_key: &str,
+) -> Result<Option<String>, String> {
+    let doc = export_account_metadata(durable, chain, account_index, identity_key);
+    if doc.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_string(&doc).map(Some).map_err(|e| e.to_string())
+}
+
+pub fn merge_handover_metadata_json(
+    durable: &DurableStore,
+    chain: &str,
+    account_index: u32,
+    identity_key: &str,
+    json_str: &str,
+) -> Result<bool, String> {
+    let doc: AccountMetadataDocument =
+        serde_json::from_str(json_str).map_err(|e| format!("invalid metadata handover json: {e}"))?;
+    let (_, changed) = import_account_metadata(durable, chain, account_index, identity_key, &doc)?;
+    Ok(changed)
+}
+
+// ── Cloud CAS sync (`/v1/wallets/<id>/account-meta.json` & `vault-meta.json`) ─
+
+pub async fn sync_account_metadata_with_base(
+    durable: &DurableStore,
+    history_base: &str,
+    chain: &str,
+    account_index: u32,
+    key: &SecretKeyBytes,
+    identity_key: &str,
+) -> Result<MetadataSyncOutcome, String> {
+    let ik = identity_key.trim().to_ascii_lowercase();
+    let url = format!("{}/v1/wallets/{ik}/{ACCOUNT_META_OBJECT}", history_base.trim_end_matches('/'));
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
+    let mut pulled = false;
+    for _ in 0..CAS_ATTEMPTS {
+        let get_headers = signed_identity_request_headers(key, "history", "GET", &url, "", &[], now_ms(), "", "", "")?;
+        let mut req = client.get(&url);
+        for (k, v) in get_headers { req = req.header(k, v); }
+        let resp = req.send().await.map_err(|e| format!("account-meta GET failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let (remote_etag, remote_root) = if status == 404 {
+            (None, None)
+        } else if status == 405 || status == 501 {
+            return Ok(MetadataSyncOutcome::Unsupported(format!("GET {status}")));
+        } else if resp.status().is_success() {
+            let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let sealed: SealedMetadataEnvelope = resp.json().await.map_err(|e| format!("account-meta parse failed: {e}"))?;
+            let opened = open_account_metadata(key, &ik, &sealed)?;
+            let (_, changed) = import_account_metadata(durable, chain, account_index, &ik, &opened)?;
+            if changed { pulled = true; }
+            (etag, Some(sealed.root))
+        } else {
+            return Err(format!("account-meta GET returned HTTP {status}"));
+        };
+
+        let local_doc = export_account_metadata(durable, chain, account_index, &ik);
+        let local_root = account_metadata_root(&local_doc);
+        if remote_root.as_deref() == Some(local_root.as_str()) {
+            return Ok(MetadataSyncOutcome::Synced { pulled, pushed: false, root: local_root });
+        }
+        let sealed = seal_account_metadata(key, &local_doc)?;
+        let body = serde_json::to_vec(&sealed).map_err(|e| e.to_string())?;
+        let if_match = remote_etag.as_deref().unwrap_or("");
+        let put_headers = signed_identity_request_headers_with_if_match(
+            key, "history", "PUT", &url, META_MEDIA, &body, now_ms(), "", "", "", if_match,
+        )?;
+        let mut put_req = client.put(&url).header("Content-Type", META_MEDIA).body(body);
+        if !if_match.is_empty() { put_req = put_req.header("If-Match", if_match); }
+        for (k, v) in put_headers { put_req = put_req.header(k, v); }
+        let put_resp = put_req.send().await.map_err(|e| format!("account-meta PUT failed: {e}"))?;
+        let ps = put_resp.status().as_u16();
+        if put_resp.status().is_success() {
+            return Ok(MetadataSyncOutcome::Synced { pulled, pushed: true, root: local_root });
+        }
+        if ps == 404 || ps == 405 || ps == 501 {
+            return Ok(MetadataSyncOutcome::Unsupported(format!("PUT {ps}")));
+        }
+        if ps == 412 || ps == 409 {
+            continue;
+        }
+        return Err(format!("account-meta PUT returned HTTP {ps}"));
+    }
+    Err("account-meta CAS retries exhausted".into())
+}
+
+pub async fn sync_vault_metadata_with_base(
+    durable: &DurableStore,
+    history_base: &str,
+    chain: &str,
+    master_key: &SecretKeyBytes,
+    master_identity_key: &str,
+) -> Result<MetadataSyncOutcome, String> {
+    let master = master_identity_key.trim().to_ascii_lowercase();
+    let url = format!("{}/v1/wallets/{master}/{VAULT_META_OBJECT}", history_base.trim_end_matches('/'));
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
+    let mut pulled = false;
+    for _ in 0..CAS_ATTEMPTS {
+        let get_headers = signed_identity_request_headers(master_key, "history", "GET", &url, "", &[], now_ms(), "", "", "")?;
+        let mut req = client.get(&url);
+        for (k, v) in get_headers { req = req.header(k, v); }
+        let resp = req.send().await.map_err(|e| format!("vault-meta GET failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let (remote_etag, remote_root) = if status == 404 {
+            (None, None)
+        } else if status == 405 || status == 501 {
+            return Ok(MetadataSyncOutcome::Unsupported(format!("GET {status}")));
+        } else if resp.status().is_success() {
+            let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let sealed: SealedMetadataEnvelope = resp.json().await.map_err(|e| format!("vault-meta parse failed: {e}"))?;
+            let opened = open_vault_metadata(master_key, &master, &sealed)?;
+            let (_, changed) = import_vault_metadata(durable, &master, chain, &opened)?;
+            if changed { pulled = true; }
+            (etag, Some(sealed.root))
+        } else {
+            return Err(format!("vault-meta GET returned HTTP {status}"));
+        };
+
+        let local_doc = export_vault_metadata(durable, &master, chain);
+        let local_root = vault_metadata_root(&local_doc);
+        if remote_root.as_deref() == Some(local_root.as_str()) {
+            return Ok(MetadataSyncOutcome::Synced { pulled, pushed: false, root: local_root });
+        }
+        let sealed = seal_vault_metadata(master_key, &local_doc)?;
+        let body = serde_json::to_vec(&sealed).map_err(|e| e.to_string())?;
+        let if_match = remote_etag.as_deref().unwrap_or("");
+        let put_headers = signed_identity_request_headers_with_if_match(
+            master_key, "history", "PUT", &url, META_MEDIA, &body, now_ms(), "", "", "", if_match,
+        )?;
+        let mut put_req = client.put(&url).header("Content-Type", META_MEDIA).body(body);
+        if !if_match.is_empty() { put_req = put_req.header("If-Match", if_match); }
+        for (k, v) in put_headers { put_req = put_req.header(k, v); }
+        let put_resp = put_req.send().await.map_err(|e| format!("vault-meta PUT failed: {e}"))?;
+        let ps = put_resp.status().as_u16();
+        if put_resp.status().is_success() {
+            return Ok(MetadataSyncOutcome::Synced { pulled, pushed: true, root: local_root });
+        }
+        if ps == 404 || ps == 405 || ps == 501 {
+            return Ok(MetadataSyncOutcome::Unsupported(format!("PUT {ps}")));
+        }
+        if ps == 412 || ps == 409 {
+            continue;
+        }
+        return Err(format!("vault-meta PUT returned HTTP {ps}"));
+    }
+    Err("vault-meta CAS retries exhausted".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn temp_durable(tag: &str) -> Arc<DurableStore> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-meta-{tag}-{nanos}"));
+        DurableStore::open(dir).unwrap()
+    }
+
+    #[test]
+    fn e2e_backup_and_restore_into_empty_install() {
+        let key = SecretKeyBytes::from_bytes([0x11; 32]).unwrap();
+        let ik = key.public_key_hex().unwrap().to_ascii_lowercase();
+        let acc1_ik = SecretKeyBytes::from_bytes([0x22; 32]).unwrap().public_key_hex().unwrap().to_ascii_lowercase();
+        let friend_ik = SecretKeyBytes::from_bytes([0x33; 32]).unwrap().public_key_hex().unwrap().to_ascii_lowercase();
+
+        let dev_a = temp_durable("restore-a");
+        let k = |base: &str| account_scoped_key(base, "main", 0, &ik);
+        dev_a.try_set(&k(KEY_DEV_KEYS), &json!({
+            "v": 3,
+            "next": 4,
+            "keys": [
+                { "n": 1, "material": { "kind": "derived" }, "wallet": null, "createdAt": 1000, "revokedAt": null },
+                { "n": 2, "material": { "kind": "derived" }, "wallet": null, "createdAt": 1100, "revokedAt": 2000 }
+            ],
+            "removed": { "3": 3000 }
+        }).to_string(), false).unwrap();
+        dev_a.try_set(&k(KEY_PRIVATE_NOTES), &json!({ "v": 1, "notes": [{ "id": "aa", "savedAt": 5000, "sealed": "c2VhbGVk" }] }).to_string(), false).unwrap();
+        dev_a.try_set(&k(KEY_FRIENDS), &json!([{ "id": "f1", "label": "$alice", "handle": "$alice", "identityKey": friend_ik, "createdAt": 1200 }]).to_string(), false).unwrap();
+        dev_a.try_set(&format!("{KEY_BSV_RECEIVE_ADDRESSES}:main:{ik}"), &json!({ "nextIndex": 7, "issuedCount": 8 }).to_string(), false).unwrap();
+        dev_a.try_set(&format!("{KEY_VAULT_ACCOUNTS_PREFIX}{ik}"), &json!({
+            "version": 1, "masterIdentityKey": ik, "activeIndex": 0,
+            "accounts": [
+                { "index": 0, "name": "Primary", "nameUpdatedAt": 1000, "identityKey": ik, "holding": { "kind": "here", "seq": 1 } },
+                { "index": 1, "name": "Savings", "nameUpdatedAt": 2000, "identityKey": acc1_ik, "holding": { "kind": "here", "seq": 1 } }
+            ]
+        }).to_string(), false).unwrap();
+        dev_a.try_set(KEY_ACCOUNT_SEND_GIFTED, &json!({ "v": 1, "byVault": { &ik: [&acc1_ik] } }).to_string(), false).unwrap();
+        dev_a.try_set(&vault_scoped_key(KEY_BACKUP_CONFIRMED, "main", &ik), "1", false).unwrap();
+
+        let acc_doc = export_account_metadata(&dev_a, "main", 0, &ik);
+        let acc_sealed = seal_account_metadata(&key, &acc_doc).unwrap();
+        let vault_doc = export_vault_metadata(&dev_a, &ik, "main");
+        let vault_sealed = seal_vault_metadata(&key, &vault_doc).unwrap();
+
+        let empty = temp_durable("restore-empty");
+        let opened_acc = open_account_metadata(&key, &ik, &acc_sealed).unwrap();
+        let (_, acc_changed) = import_account_metadata(&empty, "main", 0, &ik, &opened_acc).unwrap();
+        assert!(acc_changed);
+
+        let opened_vault = open_vault_metadata(&key, &ik, &vault_sealed).unwrap();
+        let (_, vault_changed) = import_vault_metadata(&empty, &ik, "main", &opened_vault).unwrap();
+        assert!(vault_changed);
+
+        assert_eq!(account_metadata_root(&export_account_metadata(&empty, "main", 0, &ik)), account_metadata_root(&acc_doc));
+        assert_eq!(vault_metadata_root(&export_vault_metadata(&empty, &ik, "main")), vault_metadata_root(&vault_doc));
+
+        // Newly restored vault accounts must NEVER claim local holding 'here'.
+        let restored_va: Value = serde_json::from_str(&empty.get(&format!("{KEY_VAULT_ACCOUNTS_PREFIX}{ik}")).unwrap()).unwrap();
+        for row in restored_va["accounts"].as_array().unwrap() {
+            assert_eq!(row["holding"]["kind"], "elsewhere");
+        }
+    }
+
+    #[test]
+    fn e2e_two_device_merge_counters_revocations_tombstones() {
+        let ik = SecretKeyBytes::from_bytes([0x44; 32]).unwrap().public_key_hex().unwrap().to_ascii_lowercase();
+        let tx_fund = "aa".repeat(32);
+        let tx_rec = "bb".repeat(32);
+        let a = AccountMetadataDocument {
+            v: 1, identity_key: ik.clone(), chain: "main".into(), updated_at: 5000,
+            tombstones: AccountMetaTombstones {
+                v: 1,
+                connected_apps: BTreeMap::from([("revoked.app".into(), 3500)]),
+                ..Default::default()
+            },
+            dev_keys: Some(json!({
+                "v": 3, "next": 4,
+                "keys": [
+                    { "n": 1, "material": { "kind": "derived" }, "wallet": { "storageUrl": "https://s.example", "pendingFunds": [{ "txid": tx_fund, "outputIndex": 0, "satoshis": 5000, "derivationPrefix": "p", "derivationSuffix": "s" }], "pendingRecover": { "txid": tx_rec, "atomicBeefB64": "AQ==", "satoshis": 4000, "derivationPrefix": "p", "derivationSuffix": "s" } }, "createdAt": 1000, "revokedAt": 4000 },
+                    { "n": 2, "material": { "kind": "derived" }, "wallet": null, "createdAt": 1100, "revokedAt": null },
+                    { "n": 3, "material": { "kind": "derived" }, "wallet": null, "createdAt": 2000, "revokedAt": null }
+                ]
+            })),
+            legacy_dev_keys: None,
+            private_notes: Some(json!({ "v": 1, "notes": [{ "id": "n1", "savedAt": 3000, "sealed": "bmV3" }, { "id": "n2", "savedAt": 1500, "sealed": "ZGVs" }] })),
+            friends: None, blocked_senders: None, activity: None,
+            connected_apps: Some(vec![json!({ "origin": "revoked.app", "connectedAt": 1000 }), json!({ "origin": "kept.app", "connectedAt": 1000 })]),
+            auto_pay: None, spending_authorization: None, public_identities: None, claimed_handle: None,
+            cloud_handle: None, handle_purchases: None, messages: None, call_history: None,
+            bsv_receive_addresses: Some(json!({ "nextIndex": 4, "issuedCount": 5 })),
+            imported_sources: None, legacy_imports: None, market_listing_auths: None, market_receipts: None,
+            direct_offers: None, swap_custody: None, swap_exolix: None, swap_settle: None, arc_usdc_wrap: None,
+            wallet_config: None, certificates: None, relinquished: None,
+        };
+        let b = AccountMetadataDocument {
+            v: 1, identity_key: ik.clone(), chain: "main".into(), updated_at: 5100,
+            tombstones: AccountMetaTombstones {
+                v: 1,
+                dev_keys: BTreeMap::from([("2".into(), 4200)]),
+                notes: BTreeMap::from([("n2".into(), 4100)]),
+                ..Default::default()
+            },
+            dev_keys: Some(json!({
+                "v": 3, "next": 5,
+                "keys": [
+                    { "n": 1, "material": { "kind": "derived" }, "wallet": { "storageUrl": "https://s.example", "pendingFunds": [], "pendingRecover": null }, "createdAt": 1000, "revokedAt": null },
+                    { "n": 4, "material": { "kind": "derived" }, "wallet": null, "createdAt": 2500, "revokedAt": null }
+                ],
+                "removed": { "2": 4200 },
+                "settledFunds": { format!("{tx_fund}:0"): 5000 },
+                "settledRecovers": { &tx_rec: 5100 }
+            })),
+            legacy_dev_keys: None,
+            private_notes: Some(json!({ "v": 1, "notes": [{ "id": "n1", "savedAt": 2000, "sealed": "b2xk" }] })),
+            friends: None, blocked_senders: None, activity: None,
+            connected_apps: Some(vec![json!({ "origin": "revoked.app", "connectedAt": 1000 })]),
+            auto_pay: None, spending_authorization: None, public_identities: None, claimed_handle: None,
+            cloud_handle: None, handle_purchases: None, messages: None, call_history: None,
+            bsv_receive_addresses: Some(json!({ "nextIndex": 9, "issuedCount": 10 })),
+            imported_sources: None, legacy_imports: None, market_listing_auths: None, market_receipts: None,
+            direct_offers: None, swap_custody: None, swap_exolix: None, swap_settle: None, arc_usdc_wrap: None,
+            wallet_config: None, certificates: None, relinquished: None,
+        };
+
+        let ab = merge_account_metadata_documents(&a, &b);
+        let ba = merge_account_metadata_documents(&b, &a);
+        assert_eq!(account_metadata_root(&ab), account_metadata_root(&ba));
+        assert_eq!(account_metadata_root(&merge_account_metadata_documents(&ab, &ab)), account_metadata_root(&ab));
+
+        let dk = ab.dev_keys.as_ref().unwrap();
+        assert_eq!(dk["next"], 5);
+        let ns: Vec<u64> = dk["keys"].as_array().unwrap().iter().map(|k| k["n"].as_u64().unwrap()).collect();
+        assert_eq!(ns, vec![1, 3, 4]);
+        let k1 = dk["keys"].as_array().unwrap().iter().find(|k| k["n"] == 1).unwrap();
+        assert_eq!(k1["revokedAt"], 4000);
+        assert_eq!(k1["wallet"]["pendingFunds"].as_array().unwrap().len(), 0);
+        assert!(k1["wallet"]["pendingRecover"].is_null());
+        assert_eq!(ab.bsv_receive_addresses.as_ref().unwrap()["nextIndex"], 9);
+        assert_eq!(ab.connected_apps.as_ref().unwrap().len(), 1);
+        assert_eq!(ab.connected_apps.as_ref().unwrap()[0]["origin"], "kept.app");
+    }
+
+    #[test]
+    fn e2e_handover_metadata_roundtrip_and_cloud_cas() {
+        let key = SecretKeyBytes::from_bytes([0x55; 32]).unwrap();
+        let ik = key.public_key_hex().unwrap().to_ascii_lowercase();
+        let dev_a = temp_durable("ho-a");
+        let dev_b = temp_durable("ho-b");
+        dev_a.try_set(&account_scoped_key(KEY_DEV_KEYS, "main", 0, &ik), &json!({
+            "v": 3, "next": 2,
+            "keys": [{ "n": 1, "material": { "kind": "derived" }, "wallet": null, "createdAt": 1000, "revokedAt": null }]
+        }).to_string(), false).unwrap();
+
+        // Empty install emits no metadata handover payload.
+        assert!(export_handover_metadata_json(&dev_b, "main", 0, &ik).unwrap().is_none());
+        // Handover JSON export -> merge into fresh holder.
+        let ho_json = export_handover_metadata_json(&dev_a, "main", 0, &ik).unwrap().unwrap();
+        assert!(merge_handover_metadata_json(&dev_b, "main", 0, &ik, &ho_json).unwrap());
+        assert!(!merge_handover_metadata_json(&dev_b, "main", 0, &ik, &ho_json).unwrap());
+        assert_eq!(
+            account_metadata_root(&export_account_metadata(&dev_a, "main", 0, &ik)),
+            account_metadata_root(&export_account_metadata(&dev_b, "main", 0, &ik)),
+        );
+
+        // Loopback HTTP CAS test (PUT -> GET -> 412 retry -> converge).
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}");
+        let store: Arc<Mutex<BTreeMap<String, (String, String)>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let store_bg = Arc::clone(&store);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let injected_412 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let injected_412_bg = Arc::clone(&injected_412);
+        let handle = std::thread::spawn(move || {
+            let mut seq = 0u64;
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok(Some(mut req)) = server.recv_timeout(Duration::from_millis(25)) else {
+                    continue;
+                };
+                let url = req.url().to_string();
+                let method = req.method().as_str().to_string();
+                if method == "GET" {
+                    let guard = store_bg.lock().unwrap();
+                    if let Some((body, etag)) = guard.get(&url) {
+                        let resp = tiny_http::Response::from_string(body.clone())
+                            .with_header(tiny_http::Header::from_bytes(&b"ETag"[..], etag.as_bytes()).unwrap())
+                            .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap());
+                        let _ = req.respond(resp);
+                    } else {
+                        let _ = req.respond(tiny_http::Response::from_string("{\"error\":\"not-found\"}").with_status_code(404));
+                    }
+                } else if method == "PUT" {
+                    let mut body = String::new();
+                    let _ = req.as_reader().read_to_string(&mut body);
+                    // Inject one 412 conflict on the second PUT to exercise CAS retry.
+                    if seq == 1 && !injected_412_bg.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        let _ = req.respond(tiny_http::Response::from_string("{\"error\":\"precondition-failed\"}").with_status_code(412));
+                        continue;
+                    }
+                    seq += 1;
+                    let etag = format!("v{seq}");
+                    let etag_hdr = format!("\"{etag}\"");
+                    store_bg.lock().unwrap().insert(url, (body, etag_hdr.clone()));
+                    let reply_body = json!({ "ok": true, "etag": etag_hdr }).to_string();
+                    let resp = tiny_http::Response::from_string(reply_body)
+                        .with_header(tiny_http::Header::from_bytes(&b"ETag"[..], etag_hdr.as_bytes()).unwrap());
+                    let _ = req.respond(resp);
+                }
+            }
+        });
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dev_c = temp_durable("cas-c");
+        rt.block_on(async {
+            let r1 = sync_account_metadata_with_base(&dev_a, &base_url, "main", 0, &key, &ik).await.unwrap();
+            assert!(matches!(r1, MetadataSyncOutcome::Synced { pushed: true, .. }));
+            let r2 = sync_account_metadata_with_base(&dev_c, &base_url, "main", 0, &key, &ik).await.unwrap();
+            assert!(matches!(r2, MetadataSyncOutcome::Synced { pulled: true, pushed: false, .. }));
+            // Mutate dev_c and push: triggers injected 412 -> re-GET -> retry PUT -> converge.
+            dev_c.try_set(&account_scoped_key(KEY_FRIENDS, "main", 0, &ik), &json!([{"id":"f2","label":"$bob","createdAt":2000}]).to_string(), false).unwrap();
+            let r3 = sync_account_metadata_with_base(&dev_c, &base_url, "main", 0, &key, &ik).await.unwrap();
+            assert!(matches!(r3, MetadataSyncOutcome::Synced { pushed: true, .. }));
+            assert!(injected_412.load(std::sync::atomic::Ordering::Relaxed));
+            let r4 = sync_account_metadata_with_base(&dev_a, &base_url, "main", 0, &key, &ik).await.unwrap();
+            assert!(matches!(r4, MetadataSyncOutcome::Synced { pulled: true, pushed: false, .. }));
+        });
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = handle.join();
+        assert_eq!(
+            account_metadata_root(&export_account_metadata(&dev_a, "main", 0, &ik)),
+            account_metadata_root(&export_account_metadata(&dev_c, "main", 0, &ik)),
+        );
+    }
+}

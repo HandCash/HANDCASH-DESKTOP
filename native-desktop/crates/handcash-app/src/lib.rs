@@ -5,6 +5,7 @@
 mod aeon_adherence;
 #[cfg(test)]
 mod beta_p0_tests;
+pub mod account_metadata;
 pub mod app_identity_auth;
 pub mod arc_usd;
 pub mod bnt_native;
@@ -45,6 +46,7 @@ pub mod solana;
 pub mod solana_bridge;
 pub mod startup;
 pub mod state;
+pub mod storage_registry;
 pub mod support;
 pub mod theme;
 pub mod ui;

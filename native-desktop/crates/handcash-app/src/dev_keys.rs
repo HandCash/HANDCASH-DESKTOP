@@ -11,6 +11,7 @@ use crate::messagebox::iso_utc_from_ms;
 use crate::state::{now_ms, AppServices};
 use base64::Engine as _;
 use handcash_bitcoin::beef::{Beef, BeefTx};
+use handcash_bitcoin::issuer::verify_issuer_identity_package;
 use handcash_bitcoin::signer::{
     p2pkh_locking_script_from_pubkey, sign_p2pkh_input, SIGHASH_ALL_FORKID,
 };
@@ -23,8 +24,8 @@ use handcash_machines::server_wallet_recover::{
 use handcash_machines::EffectActor;
 use handcash_primitives::encoding::{decode_hex, encode_hex, sha256};
 use handcash_primitives::keys::{
-    anyone_private_key, decrypt_brc2, encrypt_brc2, parse_public_key_hex, Counterparty, KeyDeriver,
-    SecretKeyBytes,
+    anyone_private_key, bap_id_for_address, decrypt_brc2, encrypt_brc2, parse_public_key_hex,
+    Counterparty, KeyDeriver, SecretKeyBytes,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -139,6 +140,15 @@ pub struct DevKeyLedger {
     pub v: u32,
     pub next: u32,
     pub keys: Vec<DevKeyRecord>,
+    /// Irreversible removal tombstones (`n` string -> removal epoch ms).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub removed: BTreeMap<String, i64>,
+    /// Settled fund outpoints (`txid:outputIndex` lowercase -> epoch ms).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settled_funds: BTreeMap<String, i64>,
+    /// Settled recovery txids (`txid` lowercase -> epoch ms).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settled_recovers: BTreeMap<String, i64>,
 }
 
 impl Default for DevKeyLedger {
@@ -147,6 +157,9 @@ impl Default for DevKeyLedger {
             v: 3,
             next: 1,
             keys: Vec::new(),
+            removed: BTreeMap::new(),
+            settled_funds: BTreeMap::new(),
+            settled_recovers: BTreeMap::new(),
         }
     }
 }
@@ -522,9 +535,170 @@ pub fn parse_dev_key_ledger_json(raw: &str, chain: &str, identity_key: &str) -> 
                 certificate: None,
                 revoked_at: None,
             }],
+            removed: BTreeMap::new(),
+            settled_funds: BTreeMap::new(),
+            settled_recovers: BTreeMap::new(),
         });
     }
     None
+}
+
+fn normalize_fund_key(txid: &str, output_index: u32) -> String {
+    format!("{}:{}", txid.trim().to_ascii_lowercase(), output_index)
+}
+
+fn scrub_wallet(
+    wallet: Option<DevKeyWallet>,
+    settled_funds: &BTreeMap<String, i64>,
+    settled_recovers: &BTreeMap<String, i64>,
+) -> Option<DevKeyWallet> {
+    let mut w = wallet?;
+    w.pending_funds
+        .retain(|f| !settled_funds.contains_key(&normalize_fund_key(&f.txid, f.output_index)));
+    if let Some(ref pr) = w.pending_recover {
+        if settled_recovers.contains_key(&pr.txid.trim().to_ascii_lowercase()) {
+            w.pending_recover = None;
+        }
+    }
+    Some(w)
+}
+
+/// Deterministic, commutative CRDT merge of two DevKeyLedger v3 snapshots
+/// (1:1 with TS `mergeDevKeyLedgers` in `src/wallet/accountMetadata.ts`):
+/// - `next` is create-only monotonic (`max(a.next, b.next, max_n + 1, 1)`).
+/// - `removed` tombstones are irreversible: a removed key `n` is never resurrected.
+/// - `revoked_at` is irreversible: earliest positive timestamp wins.
+/// - `settled_funds` and `settled_recovers` prevent stale replicas resurrecting settled ops.
+pub fn merge_dev_key_ledgers(
+    a: Option<&DevKeyLedger>,
+    b: Option<&DevKeyLedger>,
+    external_removed: &BTreeMap<String, i64>,
+) -> DevKeyLedger {
+    let mut removed: BTreeMap<String, i64> = BTreeMap::new();
+    for (k, v) in external_removed {
+        if *v > 0 {
+            let entry = removed.entry(k.trim().to_string()).or_insert(0);
+            *entry = (*entry).max(*v);
+        }
+    }
+    for src in [a, b].into_iter().flatten() {
+        for (k, v) in &src.removed {
+            if *v > 0 {
+                let entry = removed.entry(k.trim().to_string()).or_insert(0);
+                *entry = (*entry).max(*v);
+            }
+        }
+    }
+
+    let mut settled_funds: BTreeMap<String, i64> = BTreeMap::new();
+    let mut settled_recovers: BTreeMap<String, i64> = BTreeMap::new();
+    for src in [a, b].into_iter().flatten() {
+        for (k, v) in &src.settled_funds {
+            if *v > 0 {
+                let norm = k.trim().to_ascii_lowercase();
+                let entry = settled_funds.entry(norm).or_insert(0);
+                *entry = (*entry).max(*v);
+            }
+        }
+        for (k, v) in &src.settled_recovers {
+            if *v > 0 {
+                let norm = k.trim().to_ascii_lowercase();
+                let entry = settled_recovers.entry(norm).or_insert(0);
+                *entry = (*entry).max(*v);
+            }
+        }
+    }
+
+    let mut by_n: BTreeMap<u32, DevKeyRecord> = BTreeMap::new();
+    let mut insert = |rec: &DevKeyRecord| {
+        if rec.n == 0 || removed.contains_key(&rec.n.to_string()) {
+            return;
+        }
+        let mut clean = rec.clone();
+        clean.wallet = scrub_wallet(clean.wallet, &settled_funds, &settled_recovers);
+        let Some(existing) = by_n.get_mut(&clean.n) else {
+            by_n.insert(clean.n, clean);
+            return;
+        };
+        let rev_a = existing.revoked_at.filter(|&t| t > 0);
+        let rev_b = clean.revoked_at.filter(|&t| t > 0);
+        existing.revoked_at = match (rev_a, rev_b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        };
+        // Deterministic tie-break for certificate if both sides hold different certs
+        if existing.certificate.is_none() {
+            existing.certificate = clean.certificate;
+        } else if let (Some(ca), Some(cb)) = (&existing.certificate, &clean.certificate) {
+            if cb.serial_number < ca.serial_number {
+                existing.certificate = Some(cb.clone());
+            }
+        }
+        existing.created_at = if existing.created_at > 0 && clean.created_at > 0 {
+            existing.created_at.min(clean.created_at)
+        } else {
+            existing.created_at.max(clean.created_at)
+        };
+        match (&mut existing.wallet, clean.wallet) {
+            (Some(wa), Some(wb)) => {
+                if wa.storage_url.is_empty() && !wb.storage_url.is_empty() {
+                    wa.storage_url = wb.storage_url;
+                }
+                let mut funds: BTreeMap<String, PendingDevFund> = BTreeMap::new();
+                for f in wa.pending_funds.drain(..).chain(wb.pending_funds.into_iter()) {
+                    let fk = normalize_fund_key(&f.txid, f.output_index);
+                    if !settled_funds.contains_key(&fk) {
+                        funds.entry(fk).or_insert(f);
+                    }
+                }
+                wa.pending_funds = funds.into_values().collect();
+                wa.pending_funds
+                    .sort_by(|x, y| x.txid.cmp(&y.txid).then_with(|| x.output_index.cmp(&y.output_index)));
+                let merged_pr = match (wa.pending_recover.take(), wb.pending_recover) {
+                    (Some(pa), Some(pb)) => Some(if pb.txid < pa.txid { pb } else { pa }),
+                    (Some(p), None) | (None, Some(p)) => Some(p),
+                    (None, None) => None,
+                };
+                wa.pending_recover = merged_pr
+                    .filter(|pr| !settled_recovers.contains_key(&pr.txid.trim().to_ascii_lowercase()));
+            }
+            (None, Some(wb)) => existing.wallet = Some(wb),
+            _ => {}
+        }
+    };
+
+    for src in [a, b].into_iter().flatten() {
+        for rec in &src.keys {
+            insert(rec);
+        }
+    }
+
+    let keys: Vec<DevKeyRecord> = by_n.into_values().collect();
+    let mut max_n = 0u32;
+    for k in &keys {
+        max_n = max_n.max(k.n);
+    }
+    for k in removed.keys() {
+        if let Ok(n) = k.parse::<u32>() {
+            max_n = max_n.max(n);
+        }
+    }
+    let next = a
+        .map(|l| l.next)
+        .unwrap_or(1)
+        .max(b.map(|l| l.next).unwrap_or(1))
+        .max(max_n.saturating_add(1))
+        .max(1);
+
+    DevKeyLedger {
+        v: 3,
+        next,
+        keys,
+        removed,
+        settled_funds,
+        settled_recovers,
+    }
 }
 
 fn canonical_ledger_storage_key(services: &AppServices) -> Result<String, String> {
@@ -556,18 +730,13 @@ pub fn read_dev_key_ledger(services: &AppServices) -> DevKeyLedger {
         .unwrap_or_default();
 
     // Also inspect `handcash.devKeys.v1` in case an existing ledger was stored there.
+    let empty_ext = BTreeMap::new();
     for legacy_key in legacy_stub_storage_keys(services) {
         if let Some(raw) = services.durable.get(&legacy_key) {
             if let Some(legacy_ledger) =
                 parse_dev_key_ledger_json(&raw, &summary.chain, &summary.identity_key)
             {
-                for rec in legacy_ledger.keys {
-                    if !ledger.keys.iter().any(|k| k.n == rec.n) {
-                        ledger.next = ledger.next.max(rec.n.saturating_add(1));
-                        ledger.keys.push(rec);
-                    }
-                }
-                ledger.next = ledger.next.max(legacy_ledger.next);
+                ledger = merge_dev_key_ledgers(Some(&ledger), Some(&legacy_ledger), &empty_ext);
             }
         }
     }
@@ -638,6 +807,74 @@ pub fn derived_dev_key(root_key_hex: &str, n: u32) -> Result<SecretKeyBytes, Str
         .map_err(|e| format!("Could not derive developer key {n}: {e}"))
 }
 
+fn bap_key_for_master(master: &SecretKeyBytes, seq: u32) -> Result<SecretKeyBytes, String> {
+    KeyDeriver::new(master.clone())
+        .derive_private_key((1, "sigma"), &format!("identity-{seq}"), Counterparty::SelfParty)
+        .map_err(|e| format!("Could not derive BAP key seq {seq}: {e}"))
+}
+
+struct BapSignStatus {
+    name: Option<String>,
+    active: bool,
+    verified_retired: bool,
+}
+
+/// Evaluate whether a legacy BAP signing key (`bap_id`, `seq`) is still active or provably retired.
+/// Fails closed (`verified_retired = false`) if the BAP package is missing or cannot prove retirement.
+fn evaluate_bap_sign_status(
+    services: &AppServices,
+    chain: &str,
+    bap_id: &str,
+    seq: u32,
+) -> BapSignStatus {
+    let entry_key = format!("handcash.issuerIdentities.v1:{chain}:{bap_id}");
+    let verified = services
+        .durable
+        .get(&entry_key)
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|val| verify_issuer_identity_package(&val));
+    let Some(v) = verified else {
+        return BapSignStatus {
+            name: None,
+            active: true,
+            verified_retired: false,
+        };
+    };
+    let name = (!v.name.trim().is_empty()).then(|| v.name.clone());
+    if v.revoked {
+        return BapSignStatus {
+            name,
+            active: false,
+            verified_retired: true,
+        };
+    }
+    if let Some(root_hex) = services.active_account_root_key_hex() {
+        if let Ok(root) = SecretKeyBytes::from_hex(root_hex.trim()) {
+            if let Ok(k0) = bap_key_for_master(&root, 0) {
+                if let Ok(addr0) = k0.p2pkh_address(false) {
+                    if bap_id_for_address(&addr0) == bap_id {
+                        if let Ok(kseq) = bap_key_for_master(&root, seq) {
+                            if let Ok(addr_seq) = kseq.p2pkh_address(false) {
+                                let is_active = addr_seq == v.active_address;
+                                return BapSignStatus {
+                                    name,
+                                    active: is_active,
+                                    verified_retired: !is_active,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    BapSignStatus {
+        name,
+        active: true,
+        verified_retired: false,
+    }
+}
+
 fn private_key_for_record(
     services: &AppServices,
     record: &DevKeyRecord,
@@ -649,9 +886,20 @@ fn private_key_for_record(
                 .ok_or_else(|| "Unlock your wallet first.".to_string())?;
             Ok(Some(derived_dev_key(&root_hex, record.n)?))
         }
-        DevKeyMaterial::Bap { .. } => {
-            // Legacy BAP identity signing keys are read-only / retired unless the
-            // matching BAP key is presented.
+        DevKeyMaterial::Bap { bap_id, seq } => {
+            let Some(root_hex) = services.active_account_root_key_hex() else {
+                return Ok(None);
+            };
+            let Ok(root) = SecretKeyBytes::from_hex(root_hex.trim()) else {
+                return Ok(None);
+            };
+            if let Ok(k0) = bap_key_for_master(&root, 0) {
+                if let Ok(addr0) = k0.p2pkh_address(false) {
+                    if bap_id_for_address(&addr0) == *bap_id {
+                        return Ok(bap_key_for_master(&root, *seq).ok());
+                    }
+                }
+            }
             Ok(None)
         }
     }
@@ -885,12 +1133,15 @@ pub fn list_dev_keys(services: &AppServices) -> Vec<DevKeyView> {
                 .and_then(|sk| sk.public_key_hex().ok());
             let sign = match &record.material {
                 DevKeyMaterial::Derived => None,
-                DevKeyMaterial::Bap { bap_id, seq } => Some(DevKeySignView {
-                    bap_id: bap_id.clone(),
-                    seq: *seq,
-                    name: None,
-                    active: false,
-                }),
+                DevKeyMaterial::Bap { bap_id, seq } => {
+                    let st = evaluate_bap_sign_status(services, &summary.chain, bap_id, *seq);
+                    Some(DevKeySignView {
+                        bap_id: bap_id.clone(),
+                        seq: *seq,
+                        name: st.name,
+                        active: st.active,
+                    })
+                }
             };
             let certificate = record.certificate.as_ref().map(|c| DevKeyCertView {
                 serial_number: c.serial_number.clone(),
@@ -1037,20 +1288,33 @@ pub fn remove_legacy_stub_dev_key(services: &AppServices, id: &str) -> Result<()
     Ok(())
 }
 
-/// Remove a key after verifying it has no pending payments and its wallet is empty.
+/// Remove a key after verifying it no longer signs, has no pending payments, and its wallet is empty.
 pub async fn remove_dev_key_async(services: &AppServices, n: u32) -> Result<(), String> {
+    let summary = services
+        .current_session_summary()
+        .ok_or_else(|| "Unlock your wallet first.".to_string())?;
     let record = require_record(services, n)?;
+    if let DevKeyMaterial::Bap { ref bap_id, seq } = record.material {
+        let st = evaluate_bap_sign_status(services, &summary.chain, bap_id, seq);
+        if st.active || !st.verified_retired {
+            return Err(format!(
+                "Key {n} still signs. Rotate the identity key to retire it first."
+            ));
+        }
+    }
     if let Some(ref w) = record.wallet {
         if !w.pending_funds.is_empty() || w.pending_recover.is_some() {
             return Err(format!("Finish Key {n}'s pending payment first."));
         }
-        let summary = refresh_dev_wallet_async(services, n).await?;
-        if summary.money > 0 || summary.items > 0 || summary.tokens > 0 {
+        let wallet_summary = refresh_dev_wallet_async(services, n).await?;
+        if wallet_summary.money > 0 || wallet_summary.items > 0 || wallet_summary.tokens > 0 {
             return Err(format!("Empty Key {n}'s wallet first."));
         }
     }
     let mut ledger = read_dev_key_ledger(services);
     ledger.keys.retain(|k| k.n != n);
+    ledger.next = ledger.next.max(n.saturating_add(1));
+    ledger.removed.insert(n.to_string(), now_ms());
     write_dev_key_ledger(services, &ledger)
 }
 
@@ -2010,10 +2274,17 @@ async fn settle_pending_funds(
             .await?;
         let txid_done = fund.txid.clone();
         let vout_done = fund.output_index;
-        update_wallet(services, n, |w| {
-            w.pending_funds
-                .retain(|p| !(p.txid == txid_done && p.output_index == vout_done));
-        })?;
+        let mut ledger = read_dev_key_ledger(services);
+        if let Some(k) = ledger.keys.iter_mut().find(|k| k.n == n) {
+            if let Some(ref mut w) = k.wallet {
+                w.pending_funds
+                    .retain(|p| !(p.txid == txid_done && p.output_index == vout_done));
+            }
+        }
+        ledger
+            .settled_funds
+            .insert(normalize_fund_key(&txid_done, vout_done), now_ms());
+        write_dev_key_ledger(services, &ledger)?;
     }
     Ok(())
 }
@@ -2087,6 +2358,9 @@ pub async fn fund_dev_wallet_async(
         .ok_or_else(|| format!("Present the identity Key {n} signs as to use it."))?;
     let server_pubkey = server_key.public_key_hex().map_err(|e| e.to_string())?;
 
+    if let Some(viewed_idx) = services.persisted_viewed_account_index() {
+        services.take_viewed_account_for_spend(viewed_idx).await?;
+    }
     let (summary, account_id, generation, deriver) = {
         let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
         let active = guard
@@ -2170,10 +2444,17 @@ pub async fn fund_dev_wallet_async(
             .is_ok()
         {
             let txid_done = txid.clone();
-            let _ = update_wallet(services, n, |w| {
-                w.pending_funds
-                    .retain(|p| !(p.txid == txid_done && p.output_index == 0));
-            });
+            let mut ledger = read_dev_key_ledger(services);
+            if let Some(k) = ledger.keys.iter_mut().find(|k| k.n == n) {
+                if let Some(ref mut w) = k.wallet {
+                    w.pending_funds
+                        .retain(|p| !(p.txid == txid_done && p.output_index == 0));
+                }
+            }
+            ledger
+                .settled_funds
+                .insert(normalize_fund_key(&txid_done, 0), now_ms());
+            let _ = write_dev_key_ledger(services, &ledger);
         }
     }
     let _ = refresh_dev_wallet_async(services, n).await;
@@ -2318,9 +2599,16 @@ pub async fn recover_dev_wallet_async(
         .await
         .map_err(|e| format!("Could not internalize recovered funds: {e}"))?;
 
-    update_wallet(services, n, |w| {
-        w.pending_recover = None;
-    })?;
+    let mut ledger = read_dev_key_ledger(services);
+    if let Some(k) = ledger.keys.iter_mut().find(|k| k.n == n) {
+        if let Some(ref mut w) = k.wallet {
+            w.pending_recover = None;
+        }
+    }
+    ledger
+        .settled_recovers
+        .insert(pending.txid.trim().to_ascii_lowercase(), now_ms());
+    write_dev_key_ledger(services, &ledger)?;
     actor.send(ServerWalletRecoverEvent::Internalized);
 
     if let Ok(bal) = services
@@ -2329,6 +2617,12 @@ pub async fn recover_dev_wallet_async(
         .await
     {
         services.persist_last_trusted_balance(&summary, bal.displayed_sats);
+    }
+    services.notify_snapshot_changed();
+    if crate::native_services::resolved_history_base_url(services).is_some() {
+        if let Ok(bytes) = services.create_brc39_backup_bytes() {
+            let _ = crate::native_services::upload_brc39_cloud(services, &bytes, true, false).await;
+        }
     }
     let _ = refresh_dev_wallet_async(services, n).await;
     Ok((pending.txid, pending.satoshis))
@@ -2864,5 +3158,286 @@ mod tests {
         assert!(dev_key_recoverable(&settling_recover));
         let note = dev_key_wallet_note(&settling_recover.wallet.as_ref().unwrap().status, "storage.example");
         assert!(note.contains("1000 sats") && note.contains("2500 sats"), "{note}");
+    }
+
+    #[test]
+    fn ts_and_rust_brc42_and_brc52_vectors_match_byte_for_byte() {
+        // Exact vector generated by @bsv/sdk KeyDeriver([2, "handcash server wallet"], "1", "self")
+        let root_hex = "11".repeat(32);
+        let k1 = derived_dev_key(&root_hex, 1).unwrap();
+        assert_eq!(
+            k1.to_hex().as_str(),
+            "1be18efcc24c11e8964db028d8c7f3ac8dc406a3614e38b042ef87eef5ff6d0e"
+        );
+        assert_eq!(
+            k1.public_key_hex().unwrap().to_ascii_lowercase(),
+            "0282e7bf316cc4f0028527faf7165d657e8c3e95a76c6bb0808567a2ed4a559c39"
+        );
+
+        // Exact BRC-52 certificate issued by @bsv/sdk MasterCertificate.issueCertificateForSubject
+        // + createKeyringForVerifier("anyone") for certifier 0x22..22, keyN=7
+        let ts_cert_json = r#"{
+            "type":"iQbsnU09FWnL8893z15e8LRgbrZwVX1JFXyEFXsdkCI=",
+            "serialNumber":"I4AA6aFgQwLDzh7lkiywDAjpmAHohSwC+xb0297xnXA=",
+            "subject":"025323f845cf2776060a2805e3cbced69ad89653a5b68a997ca5d645231eb082cd",
+            "certifier":"02466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+            "revocationOutpoint":"0000000000000000000000000000000000000000000000000000000000000000.0",
+            "fields":{
+                "role":"6vMA5ylEXfFu7z12aaZfX3m/StmGEYFyPrf8oMD2ZJPlQkXh+YoLM95JG2DPVn/1yXBILpagfZg1tRe4NA==",
+                "keyN":"Nc1rzlRR+LzfqQRxloIjmpJir3aOMj8oSE9n//gmOaurWZcQoegOZYIiLIszsCKBdw==",
+                "issuedAt":"Qs7cNuuyKVNGR3XUTtKVrYNBI5C95/zmonq4EB9vqjYn8Ojhf9zS85MX4Di6MbT0aVWDUpOSHNAKOhlCy3qmvbU3jDqIAvVz"
+            },
+            "keyring":{
+                "role":"R4CQwvw9Uel+MiBBN1l55sBXHMiefI8+Pi1xW8w0LyPm8VU7+/J3wiWPxShow2sZHHMRx1PyH1a3k71Wjk8+I6TkFk7/h2b9ic5lBUtwnzI=",
+                "keyN":"EuIs/Qr8FRJ/5WFCcJYdXedCIu8Oc7IlCYsDHA0q8f6LXnxmnBt1OGdiBm1Iokil+gacBapsexc7xLrKvKYK+ktIo2YO+tzrg7TddCNB2tE=",
+                "issuedAt":"w/vYKZ4Z6/e+pqn+QlAwYWhdTaraJsHkg6lO/oLnIqYu1KT6+RggRHTFi4owVAvj1MVCZZ2m0TeBIYrIAkZQ9AC1U1OgMXlIJT4X7XdtoeI="
+            },
+            "signature":"3045022100f166fd82e2c8c0aa2b86a1365ab7d62bee99e519e462a78df116572f04d58c29022012c84eb80dfbbebaf518d274accb3e1690c6805a1e6f64822815e848dfc07246"
+        }"#;
+        let cert: DevServerCertificate = serde_json::from_str(ts_cert_json).unwrap();
+        let plain = verify_dev_server_certificate(&cert).expect("Rust verifies TS BRC-52 certificate");
+        assert_eq!(plain.get("role").map(String::as_str), Some("server-wallet"));
+        assert_eq!(plain.get("keyN").map(String::as_str), Some("7"));
+        assert_eq!(plain.get("issuedAt").map(String::as_str), Some("2026-01-01T00:00:00.000Z"));
+    }
+
+    #[test]
+    fn dev_key_ledger_backup_restore_round_trip_preserves_keys_certs_revocations_and_pending() {
+        let dir_a = temp_dir("roundtrip-a");
+        let dir_b = temp_dir("roundtrip-b");
+        let svc_a = AppServices::open_in(dir_a.clone(), false).unwrap();
+        let (_, mnemonic) = svc_a.create_vault("alice", "supersecret123", "main").unwrap();
+
+        let n1 = generate_dev_key(&svc_a).unwrap();
+        let n2 = generate_dev_key(&svc_a).unwrap();
+        assert_eq!((n1, n2), (1, 2));
+        revoke_dev_key_certificate(&svc_a, n2).unwrap();
+
+        // Record a pending fund on Key 1 and a pending recover on Key 2 + a removal tombstone for Key 3
+        let mut ledger_a = read_dev_key_ledger(&svc_a);
+        ledger_a.keys[0].wallet.as_mut().unwrap().pending_funds.push(PendingDevFund {
+            txid: "aa".repeat(32),
+            output_index: 0,
+            satoshis: 5_000,
+            derivation_prefix: "p1".into(),
+            derivation_suffix: "s1".into(),
+        });
+        ledger_a.keys[1].wallet.as_mut().unwrap().pending_recover = Some(PendingDevRecover {
+            txid: "bb".repeat(32),
+            atomic_beef_b64: "AQID".into(),
+            satoshis: 4_500,
+            derivation_prefix: "p2".into(),
+            derivation_suffix: "s2".into(),
+        });
+        ledger_a.next = 4;
+        ledger_a.removed.insert("3".into(), 1_700_000_003_000);
+        write_dev_key_ledger(&svc_a, &ledger_a).unwrap();
+
+        let env_a1 = export_dev_key_config(&svc_a, n1).unwrap();
+        let env_a2 = export_dev_key_config(&svc_a, n2).unwrap();
+        let exported_json = serde_json::to_string(&read_dev_key_ledger(&svc_a)).unwrap();
+
+        // Restore the exact same seed on a completely clean Device B and import the replicated ledger
+        let svc_b = AppServices::open_in(dir_b.clone(), false).unwrap();
+        svc_b
+            .restore_vault(
+                "alice",
+                mnemonic.as_deref().unwrap(),
+                "",
+                "supersecret123",
+                "main",
+                handcash_primitives::keys::MnemonicScheme::Brc157,
+            )
+            .unwrap();
+        let imported: DevKeyLedger = serde_json::from_str(&exported_json).unwrap();
+        let merged = merge_dev_key_ledgers(None, Some(&imported), &BTreeMap::new());
+        write_dev_key_ledger(&svc_b, &merged).unwrap();
+
+        // Re-derived private keys and env configs match byte-for-byte; Key 2 stays revoked
+        assert_eq!(export_dev_key_config(&svc_b, n1).unwrap(), env_a1);
+        assert_eq!(export_dev_key_config(&svc_b, n2).unwrap(), env_a2);
+        assert!(env_a1.contains("SERVER_CERTIFICATE="));
+        assert!(!env_a2.contains("SERVER_CERTIFICATE="));
+
+        // Pending recover & pending fund survive restore so funds remain recoverable
+        let restored = read_dev_key_ledger(&svc_b);
+        assert_eq!(restored.keys[0].wallet.as_ref().unwrap().pending_funds.len(), 1);
+        assert_eq!(
+            plan_dev_wallet_recover(restored.keys[1].wallet.as_ref().unwrap(), &DevWalletSummary::default()),
+            DevWalletRecoverPlan::Finish {
+                pending: ledger_a.keys[1].wallet.as_ref().unwrap().pending_recover.clone().unwrap()
+            }
+        );
+        // Next generated key never reuses removed n=3
+        assert_eq!(generate_dev_key(&svc_b).unwrap(), 4);
+
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn two_device_dev_key_merge_preserves_monotonic_next_revocations_tombstones_and_settled_ops() {
+        let cert1 = issue_dev_server_certificate(
+            &SecretKeyBytes::from_hex(&"11".repeat(32)).unwrap(),
+            &derived_dev_key(&"11".repeat(32), 1).unwrap().public_key_hex().unwrap(),
+            1,
+        )
+        .unwrap();
+        let fund_txid = "cc".repeat(32);
+        let rec_txid = "dd".repeat(32);
+        let fund_key = format!("{fund_txid}:0");
+
+        // Device A: revoked Key 1 at t=2000, settled fund_txid:0 and rec_txid, removed Key 3
+        let dev_a = DevKeyLedger {
+            v: 3,
+            next: 4,
+            keys: vec![DevKeyRecord {
+                n: 1,
+                material: DevKeyMaterial::Derived,
+                wallet: Some(DevKeyWallet {
+                    storage_url: default_dev_wallet_storage_url("main"),
+                    pending_funds: Vec::new(),
+                    pending_recover: None,
+                }),
+                created_at: 1000,
+                certificate: Some(cert1.clone()),
+                revoked_at: Some(2000),
+            }],
+            removed: BTreeMap::from([("3".into(), 3000)]),
+            settled_funds: BTreeMap::from([(fund_key.clone(), 2100)]),
+            settled_recovers: BTreeMap::from([(rec_txid.clone(), 2200)]),
+        };
+
+        // Device B: stale unrevoked Key 1 still carrying settled pendingFund + pendingRecover,
+        // still has removed Key 3, plus newly created Key 2
+        let dev_b = DevKeyLedger {
+            v: 3,
+            next: 4,
+            keys: vec![
+                DevKeyRecord {
+                    n: 1,
+                    material: DevKeyMaterial::Derived,
+                    wallet: Some(DevKeyWallet {
+                        storage_url: default_dev_wallet_storage_url("main"),
+                        pending_funds: vec![PendingDevFund {
+                            txid: fund_txid.clone(),
+                            output_index: 0,
+                            satoshis: 1_000,
+                            derivation_prefix: "p".into(),
+                            derivation_suffix: "s".into(),
+                        }],
+                        pending_recover: Some(PendingDevRecover {
+                            txid: rec_txid.clone(),
+                            atomic_beef_b64: "AQID".into(),
+                            satoshis: 900,
+                            derivation_prefix: "p".into(),
+                            derivation_suffix: "s".into(),
+                        }),
+                    }),
+                    created_at: 1000,
+                    certificate: Some(cert1),
+                    revoked_at: None,
+                },
+                DevKeyRecord {
+                    n: 2,
+                    material: DevKeyMaterial::Derived,
+                    wallet: Some(DevKeyWallet {
+                        storage_url: "https://storage.babbage.systems".into(),
+                        pending_funds: Vec::new(),
+                        pending_recover: None,
+                    }),
+                    created_at: 1500,
+                    certificate: None,
+                    revoked_at: None,
+                },
+                DevKeyRecord {
+                    n: 3,
+                    material: DevKeyMaterial::Derived,
+                    wallet: None,
+                    created_at: 1800,
+                    certificate: None,
+                    revoked_at: None,
+                },
+            ],
+            removed: BTreeMap::new(),
+            settled_funds: BTreeMap::new(),
+            settled_recovers: BTreeMap::new(),
+        };
+
+        let ext = BTreeMap::new();
+        let ab = merge_dev_key_ledgers(Some(&dev_a), Some(&dev_b), &ext);
+        let ba = merge_dev_key_ledgers(Some(&dev_b), Some(&dev_a), &ext);
+        assert_eq!(ab, ba, "merge must be strictly commutative");
+        assert_eq!(ab.next, 4);
+        assert_eq!(ab.keys.iter().map(|k| k.n).collect::<Vec<_>>(), vec![1, 2]);
+        // Key 1 revocation is irreversible and settled pending ops are never resurrected
+        assert_eq!(ab.keys[0].revoked_at, Some(2000));
+        assert!(ab.keys[0].wallet.as_ref().unwrap().pending_funds.is_empty());
+        assert!(ab.keys[0].wallet.as_ref().unwrap().pending_recover.is_none());
+        // Key 2 preserves its explicit storageUrl
+        assert_eq!(ab.keys[1].wallet.as_ref().unwrap().storage_url, "https://storage.babbage.systems");
+        // Key 3 tombstone is preserved
+        assert_eq!(ab.removed.get("3"), Some(&3000));
+    }
+
+    #[test]
+    fn remove_dev_key_refuses_active_bap_signing_and_pending_payments() {
+        let dir = temp_dir("remove-guards");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let _ = svc.create_vault("alice", "supersecret123", "main").unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // 1. Key with pending fund cannot be removed
+        let n1 = generate_dev_key(&svc).unwrap();
+        update_wallet(&svc, n1, |w| {
+            w.pending_funds.push(PendingDevFund {
+                txid: "ee".repeat(32),
+                output_index: 0,
+                satoshis: 500,
+                derivation_prefix: "p".into(),
+                derivation_suffix: "s".into(),
+            });
+        })
+        .unwrap();
+        let err_pending = rt.block_on(remove_dev_key_async(&svc, n1)).unwrap_err();
+        assert!(err_pending.contains("pending payment"), "{err_pending}");
+
+        // 2. Legacy BAP sign key without verified retirement/revocation is refused (fail closed)
+        let mut ledger = read_dev_key_ledger(&svc);
+        ledger.keys.push(DevKeyRecord {
+            n: 2,
+            material: DevKeyMaterial::Bap {
+                bap_id: "1BapExampleId111111111111111111111".into(),
+                seq: 1,
+            },
+            wallet: None,
+            created_at: 1000,
+            certificate: None,
+            revoked_at: None,
+        });
+        ledger.next = 3;
+        write_dev_key_ledger(&svc, &ledger).unwrap();
+        let err_bap = rt.block_on(remove_dev_key_async(&svc, 2)).unwrap_err();
+        assert!(err_bap.contains("still signs"), "{err_bap}");
+
+        // 3. Derived key without wallet can be removed and writes a removal tombstone
+        let mut ledger2 = read_dev_key_ledger(&svc);
+        ledger2.keys.push(DevKeyRecord {
+            n: 3,
+            material: DevKeyMaterial::Derived,
+            wallet: None,
+            created_at: 1200,
+            certificate: None,
+            revoked_at: None,
+        });
+        ledger2.next = 4;
+        write_dev_key_ledger(&svc, &ledger2).unwrap();
+        rt.block_on(remove_dev_key_async(&svc, 3)).unwrap();
+        let after = read_dev_key_ledger(&svc);
+        assert!(!after.keys.iter().any(|k| k.n == 3));
+        assert!(after.removed.contains_key("3"));
+        assert_eq!(after.next, 4);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

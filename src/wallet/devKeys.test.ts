@@ -20,6 +20,7 @@ const h = vi.hoisted(() => ({
   handcashInternalized: [] as unknown[],
   failHandcashInternalize: false,
   material: null as unknown,
+  storedBapById: new Map<string, unknown>(),
   master: null as unknown,
   lifecycle: null as { dispose?: (runtime: unknown, reason: string) => void } | null,
 }))
@@ -54,6 +55,9 @@ vi.mock('@handcash/wallet-engine', async (importOriginal) => {
 })
 vi.mock('./cryptoBackend', () => ({ walletCryptoBackend: () => undefined }))
 vi.mock('./permissions', () => ({ approveWalletPayment: vi.fn(async () => {}) }))
+vi.mock('./issuerIdentities', () => ({
+  issuerIdentityFor: (_chain: string, bapId: string) => h.storedBapById.get(bapId) ?? null,
+}))
 vi.mock('./publicIdentities', async () => {
   const { bapKey } = await import('./bapRecords')
   return {
@@ -288,6 +292,7 @@ beforeEach(() => {
   h.lifecycle?.dispose?.(runtime, 'locked')
   store.clear()
   durableForgetCached()
+  h.storedBapById.clear()
   h.servers.clear()
   h.built.length = 0
   h.funded.length = 0
@@ -635,5 +640,109 @@ describe('remove', () => {
     server.outputs.length = 0
     await removeDevKey(runtime, n)
     expect(listDevKeys(runtime)).toEqual([])
+  })
+
+  it('refuses removing an active BAP sign key even when another identity or none is presented', async () => {
+    // Seed stored BAP identity where seq 1 is still active, while no identity is currently presented
+    h.material = { kind: 'none' }
+    h.storedBapById.clear()
+    h.storedBapById.set(BAP_ID, {
+      bapId: BAP_ID,
+      name: 'Alice',
+      revoked: false,
+      keys: [{ seq: 1 }],
+    })
+    const n = await legacySignKey(1)
+    expect(listDevKeys(runtime)[0]).toMatchObject({ sign: { seq: 1, state: 'active' } })
+    await expect(removeDevKey(runtime, n)).rejects.toMatchObject({ reason: 'still-signing' })
+
+    // When BAP package is missing/unknown, removal fails closed as unreachable
+    h.storedBapById.clear()
+    await expect(removeDevKey(runtime, n)).rejects.toMatchObject({ reason: 'unreachable' })
+  })
+})
+
+describe('replication, backup-restore, two-device merge and lifecycle', () => {
+  it('preserves removal and settled tombstones across generateDevKey and clears server handles on account-changed', async () => {
+    const n1 = await walletKey()
+    const server1 = fakeServerWallet(derivedDevKey(rootHex, n1))
+    await refreshDevWallet(runtime, n1)
+    expect(h.built).toHaveLength(1)
+
+    // Remove Key 1 -> writes removal tombstone
+    await removeDevKey(runtime, n1)
+    expect(readDevKeyLedger(active).removed?.['1']).toBeGreaterThan(0)
+
+    // Generating Key 2 must preserve the Key 1 removal tombstone and never reuse n=1
+    const n2 = await generateDevKey(runtime)
+    expect(n2).toBe(2)
+    expect(readDevKeyLedger(active).removed?.['1']).toBeGreaterThan(0)
+
+    // Account switch disposes opened server wallet handles
+    h.lifecycle?.dispose?.(runtime, 'account-changed')
+    fakeServerWallet(derivedDevKey(rootHex, n2))
+    await refreshDevWallet(runtime, n2)
+    expect(h.built).toHaveLength(2)
+    expect(server1.outputs).toHaveLength(0)
+  })
+
+  it('round-trips dev keys, revocations, tombstones, and pending recovers across backup-restore and two-device merge', async () => {
+    const {
+      exportAccountMetadata,
+      importAccountMetadata,
+      mergeAccountMetadataDocuments,
+      openAccountMetadata,
+      sealAccountMetadata,
+    } = await import('./accountMetadata')
+    const owner = { identityKey: active.identityKey, accountIndex: 0, chain: active.chain as 'main' | 'test' }
+
+    const n1 = await generateDevKey(runtime)
+    const n2 = await generateDevKey(runtime)
+    const n3 = await generateDevKey(runtime)
+    revokeDevKeyCertificate(runtime, n2)
+    fakeServerWallet(derivedDevKey(rootHex, n3))
+    await removeDevKey(runtime, n3)
+
+    // Start a recovery on Key 1 that fails internalize -> leaves pendingRecover on ledger
+    const server1 = fakeServerWallet(derivedDevKey(rootHex, n1))
+    server1.outputs.push({ basket: 'default', satoshis: 6_000, tags: [] })
+    h.failHandcashInternalize = true
+    await expect(recoverDevWallet(n1)).rejects.toThrow('internalize failed')
+    h.failHandcashInternalize = false
+
+    const env1Before = exportDevKeyConfig(runtime, n1)
+    const env2Before = exportDevKeyConfig(runtime, n2)
+    expect(env1Before).toContain('SERVER_CERTIFICATE=')
+    expect(env2Before).not.toContain('SERVER_CERTIFICATE=')
+
+    // Seal backup from Device A, wipe local storage (Device B / restored install), and restore
+    const docA = exportAccountMetadata(owner)
+    const sealed = await sealAccountMetadata(rootHex, docA)
+    store.clear()
+    durableForgetCached()
+    expect(listDevKeys(runtime)).toEqual([])
+
+    const opened = await openAccountMetadata(rootHex, active.identityKey, sealed)
+    importAccountMetadata(owner, opened)
+
+    // Re-derived keys match byte-for-byte, revocation stays revoked, removed Key 3 stays gone, next >= 4
+    expect(exportDevKeyConfig(runtime, n1)).toBe(env1Before)
+    expect(exportDevKeyConfig(runtime, n2)).toBe(env2Before)
+    expect(listDevKeys(runtime).map((k) => k.n)).toEqual([1, 2])
+    expect(readDevKeyLedger(active).next).toBe(4)
+
+    // Pending recovery finishes cleanly on the restored device without spending again
+    await recoverDevWallet(n1)
+    expect(server1.created).toHaveLength(1)
+    expect(readDevKeyLedger(active).keys.find((k) => k.n === 1)?.wallet?.pendingRecover).toBeNull()
+
+    // Two-device merge with stale docA (which still had pendingRecover) must NOT resurrect the settled recover
+    const docBAfterRecover = exportAccountMetadata(owner)
+    const merged = mergeAccountMetadataDocuments(docBAfterRecover, docA)
+    const mergedK1 = merged.devKeys?.keys.find((k) => k.n === 1)
+    expect(mergedK1?.wallet?.pendingRecover).toBeNull()
+    expect(merged.devKeys?.keys.find((k) => k.n === 2)?.revokedAt).toBeTruthy()
+    expect(merged.devKeys?.keys.some((k) => k.n === 3)).toBe(false)
+    expect(merged.devKeys?.next).toBe(4)
   })
 })

@@ -647,7 +647,16 @@ async function flushAccountHistory(runtime: WalletRuntime): Promise<void> {
   const journal = await syncCustodyJournal(runtime.instance, 'release')
   if (journal.kind === 'failed') throw new Error(`Custody journal backup failed: ${journal.reason}`)
   const { uploadActivityBackup, uploadFriendsBackup } = await import('./deviceSync')
-  for (const [what, push] of [['friends', uploadFriendsBackup], ['activity', uploadActivityBackup]] as const) {
+  const [{ syncAccountMetadata }, { syncVaultMetadata }] = await Promise.all([
+    import('./accountMetadata'),
+    import('./vaultMetadata'),
+  ])
+  for (const [what, push] of [
+    ['friends', uploadFriendsBackup],
+    ['activity', uploadActivityBackup],
+    ['account-meta', () => syncAccountMetadata(runtime.instance, 'release')],
+    ['vault-meta', () => syncVaultMetadata(runtime.instance, 'release')],
+  ] as const) {
     await push().catch((error: unknown) =>
       appendAppLog('warn', `[account-holding] ${what} backup before release failed: ${messageOf(error)}`),
     )

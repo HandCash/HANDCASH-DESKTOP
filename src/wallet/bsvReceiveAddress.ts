@@ -12,6 +12,7 @@ import { KeyDeriver, P2PKH, PrivateKey, type WalletProtocol } from '@bsv/sdk'
 
 import { storageRegistry } from '../storage/registry'
 import { durableGetItem, durableSetItem } from './durableStorage'
+import { scheduleAccountMetadataSync } from './accountMetadata'
 import type { Chain } from './vault'
 
 export const BSV_RECEIVE_PROTOCOL: WalletProtocol = [2, 'bsv receive address']
@@ -56,6 +57,7 @@ function readState(identityKey: string, chain: Chain): ReceiveAddressState {
 function writeState(identityKey: string, chain: Chain, state: ReceiveAddressState): void {
   try {
     durableSetItem(stateKey(identityKey, chain), JSON.stringify(state))
+    scheduleAccountMetadataSync('bsv-receive-address')
   } catch {
     // Best-effort persistence; addresses remain deterministically derivable.
   }
