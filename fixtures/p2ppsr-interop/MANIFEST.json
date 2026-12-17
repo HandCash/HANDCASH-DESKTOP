@@ -1,0 +1,85 @@
+{
+  "repository": "https://github.com/p2ppsr/interop",
+  "commit": "49a03d9f87fa8af84126c17e9b50f00044e66a24",
+  "version": "0.6.0-candidate",
+  "licenseNotice": "Original TPNIL fixtures are Apache-2.0 (see LICENSE.md and NOTICE). Upstream standards vectors brc-167/chirp-v1.json and brc-170/conformance-vectors.json retain Open BSV License Version 6 and are used for BSV-only offline conformance tests.",
+  "files": [
+    {
+      "localPath": "wallet-data/v1/all-categories.brc38.json",
+      "upstreamPath": "fixtures/wallet-data/v1/all-categories.brc38.json",
+      "bytes": 5205,
+      "sha256": "7e94599a13863917ea6981417fa2f97eaccf6758d10a7682da2f375beeba9620",
+      "license": "Apache-2.0"
+    },
+    {
+      "localPath": "wallet-data/v1/manifest.json",
+      "upstreamPath": "fixtures/wallet-data/v1/manifest.json",
+      "bytes": 1689,
+      "sha256": "4556164e4ea8c3a55bf18f0e63e5d37d166f56a9fb3fc88161f513300260c837",
+      "license": "Apache-2.0"
+    },
+    {
+      "localPath": "teranode/wab-funding-v1.json",
+      "upstreamPath": "fixtures/teranode/wab-funding-v1.json",
+      "bytes": 2563,
+      "sha256": "7c4fd4d2c98f8c80b4ac41614b09c9baed91c087b1a418e0f15edc6b8e55560a",
+      "license": "Apache-2.0"
+    },
+    {
+      "localPath": "rust/vectors.json",
+      "upstreamPath": "components/rust/vectors.json",
+      "bytes": 1136,
+      "sha256": "3396484d7c094b8d116df44c0b4284df1b59fe92bcc2fab07b4d1ab93db954c8",
+      "license": "Apache-2.0"
+    },
+    {
+      "localPath": "standards/manifest.json",
+      "upstreamPath": "fixtures/standards/manifest.json",
+      "bytes": 889,
+      "sha256": "2f773c3e56635a45f0c70e4045c53ab466972c4cbdc831320dc39b78354e6f0f",
+      "license": "Apache-2.0"
+    },
+    {
+      "localPath": "standards/brc-167/chirp-v1.json",
+      "upstreamPath": "fixtures/standards/brc-167/chirp-v1.json",
+      "bytes": 8835,
+      "sha256": "0b26f9d727b8f0ac5cbf36725126152e0dbe7701f32f0438b91ed1ddca98d45f",
+      "license": "Open BSV License Version 6"
+    },
+    {
+      "localPath": "standards/brc-170/conformance-vectors.json",
+      "upstreamPath": "fixtures/standards/brc-170/conformance-vectors.json",
+      "bytes": 328310,
+      "sha256": "4e4e43cd9fdf8df16ae34e79fd1c92d042b32482de69eb9ad3118c88c5e3f775",
+      "license": "Open BSV License Version 6"
+    },
+    {
+      "localPath": "isi-4/brc100-contract.json",
+      "upstreamPath": "programs/ISI-4/profiles/native-conformance-2.0.0/brc100-contract.json",
+      "bytes": 79032,
+      "sha256": "ad803952399a66f099ea9f9efa664a37801866284c5a01064d3357878199a8eb",
+      "license": "Apache-2.0"
+    },
+    {
+      "localPath": "isi-4/brc100-list-actions-signed-value-clarification-20261112.json",
+      "upstreamPath": "programs/ISI-4/proposals/brc100-list-actions-signed-value-clarification-20261112.json",
+      "bytes": 3310,
+      "sha256": "6c941c0552dd692e764d319d67e56e1cca69c638246190df8361c97ea5e2abc6",
+      "license": "Apache-2.0"
+    },
+    {
+      "localPath": "isi-4/certificate-states-1.0.0.json",
+      "upstreamPath": "programs/ISI-4/profiles/native-conformance-5.0.0/certificate-states-1.0.0.json",
+      "bytes": 5724,
+      "sha256": "1a210587096a71cef5de5ae827da0b9a12aa3e376b6d87c660f3d09dc17c4f50",
+      "license": "Apache-2.0"
+    },
+    {
+      "localPath": "isi-5/brc22-submit-boundary-vectors.json",
+      "upstreamPath": "programs/ISI-5/proposals/brc22-submit-boundary/0.1.0/vectors.json",
+      "bytes": 17071,
+      "sha256": "64fdb119c4157dc89b28df2ff0f7debda642166663ee6fe1281463e672414f81",
+      "license": "Apache-2.0"
+    }
+  ]
+}
