@@ -8,6 +8,7 @@ members = [
     "crates/handcash-net",
     "crates/handcash-engine",
     "crates/handcash-machines",
+    "crates/handcash-mobile-ffi",
     "crates/handcash-app",
     "crates/handcash-cli",
     "crates/handcash-webview",

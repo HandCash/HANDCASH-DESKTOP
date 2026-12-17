@@ -49,7 +49,7 @@ pub struct Brc39Archive {
 
 impl Brc39Archive {
     pub fn open_default() -> Self {
-        Self::open(crate::paths::user_data_dir().join("brc39-archive"))
+        Self::open(crate::paths::brc39_archive_dir())
     }
 
     pub fn open(root: PathBuf) -> Self {

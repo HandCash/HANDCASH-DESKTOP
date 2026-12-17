@@ -131,6 +131,9 @@ pub struct DurableStore {
 
 impl DurableStore {
     pub fn open_default() -> Result<Arc<Self>, String> {
+        if let Some(dir) = crate::paths::durable_dir_override() {
+            return Self::open(dir);
+        }
         if let Ok(raw) = std::env::var("HANDCASH_USER_DATA") {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {

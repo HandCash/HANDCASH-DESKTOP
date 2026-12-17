@@ -1,0 +1,28 @@
+# Copyright HandCash. Licensed under the Apache License, Version 2.0.
+[package]
+name = "handcash-mobile-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Headless Rust mobile FFI bridge (JSON-RPC + C-ABI for iOS + JNI for Android) over handcash-storage, handcash-engine, and handcash-shell with zero UI dependencies"
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "handcash_mobile"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+base64.workspace = true
+handcash-bitcoin.workspace = true
+handcash-engine.workspace = true
+handcash-platform.workspace = true
+handcash-primitives.workspace = true
+handcash-shell.workspace = true
+handcash-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

@@ -10,11 +10,43 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 #[cfg(test)]
 use std::cell::Cell;
+use std::sync::{Arc, OnceLock, RwLock};
 use zeroize::Zeroizing;
 
 pub const SEALED_PREFIX: &str = "sealed:native:v1:";
 const SERVICE: &str = "io.handcash.desktop.thin-shell";
 const ACCOUNT: &str = "vault-aes-key-v1";
+
+/// Host-supplied OS credential store provider (e.g. Android Keystore JNI adapter).
+/// Implementations MUST store the 32-byte key non-extractably or wrapped under a
+/// device-local hardware-backed key and never overwrite an existing key during unseal.
+pub trait SealKeyProvider: Send + Sync {
+    fn load_existing_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, String>;
+    fn load_or_create_key(&self) -> Result<Zeroizing<[u8; 32]>, String>;
+}
+
+fn provider_slot() -> &'static RwLock<Option<Arc<dyn SealKeyProvider>>> {
+    static SLOT: OnceLock<RwLock<Option<Arc<dyn SealKeyProvider>>>> = OnceLock::new();
+    SLOT.get_or_init(|| RwLock::new(None))
+}
+
+/// Register a platform seal key provider (used by Android/iOS mobile FFI hosts).
+pub fn register_seal_key_provider(provider: Arc<dyn SealKeyProvider>) {
+    if let Ok(mut guard) = provider_slot().write() {
+        *guard = Some(provider);
+    }
+}
+
+/// Remove any registered platform seal key provider.
+pub fn clear_seal_key_provider() {
+    if let Ok(mut guard) = provider_slot().write() {
+        *guard = None;
+    }
+}
+
+fn active_provider() -> Option<Arc<dyn SealKeyProvider>> {
+    provider_slot().read().ok().and_then(|g| g.clone())
+}
 
 /// Test-only thread-local override so unit tests never touch the real OS keyring or race each other.
 #[cfg(test)]
@@ -104,6 +136,9 @@ fn load_existing_key() -> Result<Option<Zeroizing<[u8; 32]>>, String> {
             }
         };
     }
+    if let Some(provider) = active_provider() {
+        return provider.load_existing_key();
+    }
     #[cfg(not(target_os = "android"))]
     {
         let entry = Entry::new(SERVICE, ACCOUNT).map_err(|e| e.to_string())?;
@@ -129,6 +164,18 @@ fn load_existing_key() -> Result<Option<Zeroizing<[u8; 32]>>, String> {
 }
 
 fn load_or_create_key() -> Result<Zeroizing<[u8; 32]>, String> {
+    #[cfg(test)]
+    if let Some(mode) = TEST_OVERRIDE.with(|slot| slot.get()) {
+        return match mode {
+            TestSealOverride::Key(k) => Ok(Zeroizing::new(k)),
+            TestSealOverride::Unavailable => {
+                Err("OS credential store unavailable (test override)".into())
+            }
+        };
+    }
+    if let Some(provider) = active_provider() {
+        return provider.load_or_create_key();
+    }
     if let Some(existing) = load_existing_key()? {
         return Ok(existing);
     }
@@ -155,6 +202,35 @@ fn load_or_create_key() -> Result<Zeroizing<[u8; 32]>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    struct MemoryKeyProvider {
+        key: Mutex<Option<[u8; 32]>>,
+        fail: bool,
+    }
+
+    impl SealKeyProvider for MemoryKeyProvider {
+        fn load_existing_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, String> {
+            if self.fail {
+                return Err("keystore unavailable".into());
+            }
+            Ok(self.key.lock().unwrap().map(Zeroizing::new))
+        }
+
+        fn load_or_create_key(&self) -> Result<Zeroizing<[u8; 32]>, String> {
+            if self.fail {
+                return Err("keystore unavailable".into());
+            }
+            let mut g = self.key.lock().unwrap();
+            if let Some(k) = *g {
+                return Ok(Zeroizing::new(k));
+            }
+            let mut fresh = [0u8; 32];
+            OsRng.fill_bytes(&mut fresh);
+            *g = Some(fresh);
+            Ok(Zeroizing::new(fresh))
+        }
+    }
 
     #[test]
     fn seal_round_trip() {
@@ -165,5 +241,34 @@ mod tests {
             assert!(is_sealed(&sealed));
             assert_eq!(unseal(&sealed).expect("unseal"), "hello-vault");
         });
+    }
+
+    #[test]
+    fn pluggable_provider_round_trip_and_fail_closed_unseal() {
+        let provider = Arc::new(MemoryKeyProvider {
+            key: Mutex::new(None),
+            fail: false,
+        });
+        register_seal_key_provider(provider.clone());
+
+        // Unsealing with no existing key must fail closed and never create a key.
+        let bogus = format!("{SEALED_PREFIX}AAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        assert!(unseal(&bogus).is_err());
+        assert!(provider.key.lock().unwrap().is_none());
+
+        // Sealing creates the key once and unseal recovers plaintext.
+        let sealed = seal("mobile-vault-json").expect("seal via provider");
+        assert!(is_sealed(&sealed));
+        assert_eq!(unseal(&sealed).expect("unseal via provider"), "mobile-vault-json");
+
+        // Unavailable provider fails closed on both seal and unseal.
+        register_seal_key_provider(Arc::new(MemoryKeyProvider {
+            key: Mutex::new(None),
+            fail: true,
+        }));
+        assert!(seal("x").is_err());
+        assert!(unseal(&sealed).is_err());
+
+        clear_seal_key_provider();
     }
 }
