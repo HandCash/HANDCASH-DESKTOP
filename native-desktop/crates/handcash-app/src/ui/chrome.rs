@@ -834,7 +834,11 @@ pub fn WalletAccountMenu(
                                                         if !held_here || idx == signing_index {
                                                             if !held_here {
                                                                 svc_switch.set_persisted_viewed_account_index(Some(idx));
-                                                                svc_switch.spawn_fetch_viewed_account_cloud_snapshot(idx, false);
+                                                                crate::native_services::spawn_fetch_viewed_account_readonly_snapshot(
+                                                                    &svc_switch,
+                                                                    idx,
+                                                                    true,
+                                                                );
                                                             } else {
                                                                 svc_switch.set_persisted_viewed_account_index(None);
                                                                 svc_switch.spawn_recompose_if_empty(false);

@@ -1250,6 +1250,11 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
     } else {
         None
     };
+    let inspect_key = if dev_keys_chart.state() == DevKeysPanelState::Inspecting {
+        dev_keys_chart.context().cert_key
+    } else {
+        None
+    };
     let running = |name: &str| busy && action_ctx.action.as_deref() == Some(name);
     let cur_keys = crate::dev_keys::list_dev_keys(&services);
     let now = now_ms();
@@ -1315,6 +1320,10 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
         format!("{total_money} sats")
     };
 
+    let active_certs = cur_keys
+        .iter()
+        .filter(|k| k.certificate.as_ref().is_some_and(|c| c.active))
+        .count();
     let confirm_modal = action_ctx.confirm.clone();
     let svc_confirm = Arc::clone(&services);
 
@@ -1323,40 +1332,14 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
             class: "nav-section-body settings-detail settings-scroll",
             "data-aeon-scope": "dev-keys",
             "data-aeon-state": "{dev_keys_state}",
-            div { style: "display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px;",
-                div {
-                    h3 { "Developer keys" }
-                    p { class: "settings-hint",
-                        "Keys you give your own server. Each one is a wallet your server spends, funded from here. None of them can reveal your wallet keys or sign as your identity."
+            header { "data-aeon-part": "header",
+                div { "data-aeon-part": "header-copy",
+                    h2 { "data-aeon-part": "title", "Developer keys" }
+                    p { "data-aeon-part": "explainer",
+                        "Isolated server wallets with revocable BRC-52 certificates. Servers spend only what you fund and never see your identity key."
                     }
                 }
-            }
-
-            if cur_keys.is_empty() {
-                EmptyState {
-                    icon: Some(rsx! { CodeIcon { size: 28 } }),
-                    title: "No developer keys",
-                    body: Some("Create one to give a server its own wallet.".into()),
-                    action: Some(rsx! {
-                        button::Root {
-                            variant: button::ButtonVariant::Solid,
-                            class: "btn btn-primary",
-                            disabled: busy,
-                            onclick: create_key_empty,
-                            KeyIcon { size: 16 }
-                            button::Label { {if running("create") { "Creating…" } else { "New key" }} }
-                        }
-                    }),
-                }
-            } else {
-                div {
-                    "data-aeon-part": "head",
-                    style: "display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap;",
-                    span {
-                        "data-aeon-part": "overview",
-                        class: "settings-row-desc",
-                        "{cur_keys.len()} keys · {wallet_statuses.len()} server wallets · Held: {held_label}"
-                    }
+                div { "data-aeon-part": "header-actions",
                     button::Root {
                         variant: button::ButtonVariant::Solid,
                         class: "btn btn-primary",
@@ -1366,8 +1349,46 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                         button::Label { {if running("create") { "Creating…" } else { "New key" }} }
                     }
                 }
+            }
+
+            if cur_keys.is_empty() {
+                div { "data-aeon-part": "empty",
+                    EmptyState {
+                        icon: Some(rsx! { KeyIcon { size: 28 } }),
+                        title: "No developer keys yet",
+                        body: Some("Create a server key to provision an isolated wallet, a revocable BRC-52 certificate, and a ready-to-paste .env config.".into()),
+                        action: Some(rsx! {
+                            button::Root {
+                                variant: button::ButtonVariant::Solid,
+                                class: "btn btn-primary",
+                                disabled: busy,
+                                onclick: create_key_empty,
+                                KeyIcon { size: 16 }
+                                button::Label { {if running("create") { "Creating…" } else { "Create developer key" }} }
+                            }
+                        }),
+                    }
+                }
+            } else {
+                div {
+                    class: "dev-wallet-metrics",
+                    "data-aeon-part": "overview",
+                    div { "data-aeon-part": "chip",
+                        span { "data-aeon-part": "value", "{cur_keys.len()}" }
+                        span { "data-aeon-part": "label",
+                            {if cur_keys.len() == 1 { format!("Key · {} wallet", wallet_statuses.len()) } else { format!("Keys · {} wallets", wallet_statuses.len()) }}
+                        }
+                    }
+                    div { "data-aeon-part": "chip",
+                        span { "data-aeon-part": "value", "{active_certs}" }
+                        span { "data-aeon-part": "label", {if active_certs == 1 { "Active cert" } else { "Active certs" }} }
+                    }
+                    div { "data-aeon-part": "chip",
+                        span { "data-aeon-part": "value", "{held_label}" }
+                        span { "data-aeon-part": "label", "Held by servers" }
+                    }
+                }
                 ul {
-                    class: "settings-list",
                     "data-aeon-part": "keys",
                     "data-aeon-state": "{action_state}",
                     for key in cur_keys {
@@ -1384,6 +1405,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                             };
                             let n = key.n;
                             let is_funding = fund_key == Some(n) && key.legacy_stub.is_none();
+                            let is_inspecting_cert = inspect_key == Some(n) && key.legacy_stub.is_none();
                             let pk_opt = key.public_key.clone();
                             let created_str = if key.created_at > 0 {
                                 Some(format_relative_time(key.created_at, now))
@@ -1395,7 +1417,18 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                             let can_recover = crate::dev_keys::dev_key_recoverable(&key);
                             let can_remove = crate::dev_keys::dev_key_removable(&key);
                             let has_active_cert = key.certificate.as_ref().is_some_and(|c| c.active);
+                            let cert_opt = key.certificate.clone();
                             let wallet_opt = key.wallet.clone();
+                            let card_state = wallet_opt
+                                .as_ref()
+                                .map(|w| w.status.kind_str())
+                                .unwrap_or("sign-only");
+                            let wallet_badge = wallet_opt.as_ref().map(|w| match w.status {
+                                crate::dev_keys::DevWalletStatus::Loading => ("Syncing", "loading"),
+                                crate::dev_keys::DevWalletStatus::Ready { .. } => ("Active", "active"),
+                                crate::dev_keys::DevWalletStatus::Settling { .. } => ("Settling", "settling"),
+                                crate::dev_keys::DevWalletStatus::Unreachable { .. } => ("Unreachable", "unreachable"),
+                            });
                             let legacy_stub = key.legacy_stub.clone();
                             let amount_val = draft.read().amount.clone();
                             let fund_sats: u64 = amount_val.trim().parse().unwrap_or(0);
@@ -1404,13 +1437,15 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                             rsx! {
                                 li {
                                     key: "{key_id}",
-                                    class: "panel",
                                     "data-aeon-part": "key",
-                                    style: "padding: 12px; margin-bottom: 10px; display: flex; flex-direction: column; gap: 8px;",
-                                    div { style: "display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;",
-                                        div {
+                                    "data-aeon-state": "{card_state}",
+                                    div { "data-aeon-part": "key-head",
+                                        span { "data-aeon-part": "key-icon", aria_hidden: "true",
+                                            KeyIcon { size: 18 }
+                                        }
+                                        div { "data-aeon-part": "key-title",
                                             strong { "{title}" }
-                                            div { style: "display: flex; gap: 8px; align-items: center; font-size: 12px; opacity: 0.8;",
+                                            span { "data-aeon-part": "key-meta",
                                                 if let Some(ref pk) = pk_opt {
                                                     {
                                                         let pk_copy = pk.clone();
@@ -1418,7 +1453,8 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                         rsx! {
                                                             button {
                                                                 r#type: "button",
-                                                                class: "btn btn-ghost",
+                                                                "data-aeon-part": "pubkey",
+                                                                title: "{pk}",
                                                                 onclick: move |_| {
                                                                     if copy_to_clipboard(&pk_copy).is_ok() {
                                                                         toast.set(Some(ToastNotice {
@@ -1438,20 +1474,22 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                 }
                                             }
                                         }
-                                        div { style: "display: flex; gap: 6px; flex-wrap: wrap; font-size: 11px;",
+                                        div { "data-aeon-part": "capabilities",
+                                            if let Some((label, st)) = wallet_badge {
+                                                span { "data-aeon-part": "capability", "data-aeon-state": "{st}", "{label}" }
+                                            }
                                             if let Some(ref badge) = sign_badge {
-                                                span { class: "permission-chip", "{badge}" }
+                                                span { "data-aeon-part": "capability", "data-aeon-state": "signing", "{badge}" }
                                             }
-                                            if wallet_opt.is_some() {
-                                                span { class: "permission-chip", "Wallet" }
-                                            }
-                                            if let Some(ref cert) = key.certificate {
-                                                span { class: "permission-chip",
-                                                    {if cert.active { "Certificate" } else { "Certificate revoked" }}
+                                            if let Some(ref cert) = cert_opt {
+                                                span {
+                                                    "data-aeon-part": "capability",
+                                                    "data-aeon-state": if cert.active { "certificate" } else { "revoked" },
+                                                    {if cert.active { "BRC-52" } else { "Revoked" }}
                                                 }
                                             }
                                             if legacy_stub.is_some() {
-                                                span { class: "permission-chip", "Legacy" }
+                                                span { "data-aeon-part": "capability", "Legacy" }
                                             }
                                         }
                                     }
@@ -1463,25 +1501,122 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                             let items = held.map(|s| s.items.to_string()).unwrap_or_else(|| "—".into());
                                             let tokens = held.map(|s| s.tokens.to_string()).unwrap_or_else(|| "—".into());
                                             let note = crate::dev_keys::dev_key_wallet_note(&w.status, &w.storage_host);
+                                            let note_state = w.status.kind_str();
                                             rsx! {
-                                                p { class: "settings-row-desc", style: "margin: 0;",
-                                                    "Balance: {bal} · Items: {items} · Tokens: {tokens}"
-                                                }
-                                                p { class: "settings-row-desc", style: "margin: 0;", "{note}" }
-                                                if has_active_cert {
-                                                    p { class: "settings-row-desc", style: "margin: 0;",
-                                                        "Authorized with a revocable BRC-52 certificate. Isolated balance — only this server key spends what you fund."
+                                                div { class: "dev-wallet-metrics",
+                                                    div { "data-aeon-part": "chip",
+                                                        span { "data-aeon-part": "value", "{bal}" }
+                                                        span { "data-aeon-part": "label", "Balance" }
+                                                    }
+                                                    div { "data-aeon-part": "chip",
+                                                        span { "data-aeon-part": "value", "{items}" }
+                                                        span { "data-aeon-part": "label", "Items" }
+                                                    }
+                                                    div { "data-aeon-part": "chip",
+                                                        span { "data-aeon-part": "value", "{tokens}" }
+                                                        span { "data-aeon-part": "label", "Tokens" }
                                                     }
                                                 }
+                                                p { "data-aeon-part": "key-note", "data-aeon-state": "{note_state}", "{note}" }
                                             }
                                         }
                                     } else if legacy_stub.is_some() {
-                                        p { class: "settings-row-desc", style: "margin: 0;",
+                                        p { "data-aeon-part": "key-note",
                                             "Legacy developer key record preserved from earlier Rust build."
                                         }
                                     } else {
-                                        p { class: "settings-row-desc", style: "margin: 0;",
+                                        p { "data-aeon-part": "key-note",
                                             {crate::dev_keys::dev_key_sign_note(&key)}
+                                        }
+                                    }
+
+                                    if let Some(ref cert) = cert_opt {
+                                        {
+                                            let cert_state = if cert.active { "active" } else { "revoked" };
+                                            let serial_full = cert.serial_number.clone();
+                                            let serial_short = crate::dev_keys::dev_key_short_pubkey(&cert.serial_number);
+                                            let certifier_full = cert.certifier.clone();
+                                            let certifier_short = crate::dev_keys::dev_key_short_pubkey(&cert.certifier);
+                                            rsx! {
+                                                div { "data-aeon-part": "cert", "data-aeon-state": "{cert_state}",
+                                                    div { "data-aeon-part": "cert-bar",
+                                                        div { "data-aeon-part": "cert-summary",
+                                                            span { "data-aeon-part": "cert-dot", "data-aeon-state": "{cert_state}", aria_hidden: "true" }
+                                                            span { "data-aeon-part": "cert-title", "BRC-52 certificate" }
+                                                            span { "data-aeon-part": "cert-status", "data-aeon-state": "{cert_state}",
+                                                                {if cert.active { "Active" } else { "Revoked" }}
+                                                            }
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            "data-aeon-part": "cert-toggle",
+                                                            aria_expanded: is_inspecting_cert,
+                                                            onclick: move |_| {
+                                                                dev_keys_chart.send(DevKeysPanelEvent::InspectCert { n });
+                                                            },
+                                                            {if is_inspecting_cert { "Hide details" } else { "Certificate details" }}
+                                                        }
+                                                    }
+                                                    if is_inspecting_cert {
+                                                        dl { "data-aeon-part": "cert-details",
+                                                            div { "data-aeon-part": "cert-row",
+                                                                dt { "Status" }
+                                                                dd {
+                                                                    {if cert.active {
+                                                                        "Active — included in Copy .env exports"
+                                                                    } else {
+                                                                        "Revoked — omitted from future .env exports"
+                                                                    }}
+                                                                }
+                                                            }
+                                                            div { "data-aeon-part": "cert-row",
+                                                                dt { "Serial" }
+                                                                dd {
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        "data-aeon-part": "cert-copy",
+                                                                        title: "{serial_full}",
+                                                                        onclick: move |_| {
+                                                                            if copy_to_clipboard(&serial_full).is_ok() {
+                                                                                toast.set(Some(ToastNotice {
+                                                                                    title: "Certificate serial copied".into(),
+                                                                                    body: None,
+                                                                                    tone: "success",
+                                                                                }));
+                                                                            }
+                                                                        },
+                                                                        "{serial_short}"
+                                                                    }
+                                                                }
+                                                            }
+                                                            div { "data-aeon-part": "cert-row",
+                                                                dt { "Certifier" }
+                                                                dd {
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        "data-aeon-part": "cert-copy",
+                                                                        title: "{certifier_full}",
+                                                                        onclick: move |_| {
+                                                                            if copy_to_clipboard(&certifier_full).is_ok() {
+                                                                                toast.set(Some(ToastNotice {
+                                                                                    title: "Certifier key copied".into(),
+                                                                                    body: None,
+                                                                                    tone: "success",
+                                                                                }));
+                                                                            }
+                                                                        },
+                                                                        "{certifier_short}"
+                                                                    }
+                                                                }
+                                                            }
+                                                            div { "data-aeon-part": "cert-row",
+                                                                dt { "Scope" }
+                                                                dd { "Isolated server wallet — cannot sign as your identity" }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
 
@@ -1558,7 +1693,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                             }
                                         }
                                     } else {
-                                        div { class: "actions", style: "display: flex; gap: 6px; flex-wrap: wrap;",
+                                        div { "data-aeon-part": "key-actions",
                                             if let Some(ref stub) = legacy_stub {
                                                 {
                                                     let pk_copy = stub.public_key.clone();
@@ -1630,12 +1765,13 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                         });
                                                     },
                                                     CopyIcon { size: 14 }
-                                                    button::Label { {if running("copy") { "Copying…" } else { "Copy server config" }} }
+                                                    button::Label { {if running("copy") { "Copying…" } else { "Copy .env" }} }
                                                 }
                                                 if has_active_cert {
                                                     button::Root {
                                                         variant: button::ButtonVariant::Ghost,
                                                         class: "btn btn-ghost",
+                                                        "data-aeon-part": "revoke",
                                                         disabled: busy,
                                                         onclick: move |_| {
                                                             draft.write().pending_action = Some(DevKeysPendingAction::RevokeCert(n));
@@ -1650,7 +1786,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                                 },
                                                             });
                                                         },
-                                                        button::Label { {if running("revoke") { "Revoking…" } else { "Revoke certificate" }} }
+                                                        button::Label { {if running("revoke") { "Revoking…" } else { "Revoke" }} }
                                                     }
                                                 }
                                                 if can_recover {

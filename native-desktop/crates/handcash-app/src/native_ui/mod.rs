@@ -216,6 +216,7 @@ pub enum TreeAction {
     // Developer keys
     DevKeyCreate,
     DevKeyCopyPubkey(String),
+    DevKeyToggleCert(u32),
     DevKeyStartFund(u32),
     DevKeySetFundPreset(u64),
     DevKeyCancelFund,
@@ -2532,6 +2533,10 @@ impl HandCashTreeApp {
                 }
                 true
             }
+            TreeAction::DevKeyToggleCert(n) => {
+                self.dev_keys.panel_machine.send(DevKeysPanelEvent::InspectCert { n });
+                true
+            }
             TreeAction::DevKeyStartFund(n) => {
                 self.dev_keys.fund_amount.clear();
                 self.dev_keys.panel_machine.send(DevKeysPanelEvent::Fund { n });
@@ -3947,8 +3952,14 @@ mod tests {
         assert!(env_before.contains("BSV_NETWORK=main"));
         assert!(env_before.contains("SERVER_CERTIFICATE="));
 
-        // DevKeysPanelMachine transitions List -> Funding -> List
+        // DevKeysPanelMachine transitions List -> Inspecting -> List -> Funding -> List
         assert_eq!(*app.dev_keys.panel_machine.state(), handcash_machines::dev_keys_panel::DevKeysPanelState::List);
+        assert!(app.apply_action(TreeAction::DevKeyToggleCert(1)));
+        assert_eq!(*app.dev_keys.panel_machine.state(), handcash_machines::dev_keys_panel::DevKeysPanelState::Inspecting);
+        assert_eq!(app.dev_keys.cert_key(), Some(1));
+        assert!(app.apply_action(TreeAction::DevKeyToggleCert(1)));
+        assert_eq!(*app.dev_keys.panel_machine.state(), handcash_machines::dev_keys_panel::DevKeysPanelState::List);
+        assert_eq!(app.dev_keys.cert_key(), None);
         assert!(app.apply_action(TreeAction::DevKeyStartFund(1)));
         assert_eq!(*app.dev_keys.panel_machine.state(), handcash_machines::dev_keys_panel::DevKeysPanelState::Funding);
         assert_eq!(app.dev_keys.fund_key(), Some(1));

@@ -6,6 +6,7 @@ use crate::{HandCashChart, Snapshot, StateValue, Statechart};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DevKeysPanelState {
     List,
+    Inspecting,
     Funding,
 }
 
@@ -13,6 +14,7 @@ impl DevKeysPanelState {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::List => "list",
+            Self::Inspecting => "inspecting",
             Self::Funding => "funding",
         }
     }
@@ -21,11 +23,14 @@ impl DevKeysPanelState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DevKeysPanelContext {
     pub fund_key: Option<u32>,
+    pub cert_key: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DevKeysPanelEvent {
     Fund { n: u32 },
+    InspectCert { n: u32 },
+    CloseCert,
     Cancel,
     Done,
 }
@@ -58,7 +63,7 @@ impl Statechart for DevKeysPanelMachine {
 
 impl HandCashChart for DevKeysPanelMachine {
     const MANIFEST_ID: &'static str = "devKeysPanel";
-    const TOP_LEVEL_STATES: &'static [&'static str] = &["list", "funding"];
+    const TOP_LEVEL_STATES: &'static [&'static str] = &["list", "inspecting", "funding"];
     type Effect = ();
 
     fn step(
@@ -67,9 +72,28 @@ impl HandCashChart for DevKeysPanelMachine {
     ) -> (Snapshot<Self::State, Self::Context>, Vec<Self::Effect>) {
         let mut ctx = snapshot.context;
         let next = match (snapshot.value, event) {
-            (DevKeysPanelState::List, DevKeysPanelEvent::Fund { n }) => {
+            (DevKeysPanelState::List | DevKeysPanelState::Inspecting, DevKeysPanelEvent::Fund { n }) => {
                 ctx.fund_key = Some(n);
+                ctx.cert_key = None;
                 DevKeysPanelState::Funding
+            }
+            (DevKeysPanelState::List | DevKeysPanelState::Funding, DevKeysPanelEvent::InspectCert { n }) => {
+                ctx.cert_key = Some(n);
+                ctx.fund_key = None;
+                DevKeysPanelState::Inspecting
+            }
+            (DevKeysPanelState::Inspecting, DevKeysPanelEvent::InspectCert { n }) => {
+                if ctx.cert_key == Some(n) {
+                    ctx.cert_key = None;
+                    DevKeysPanelState::List
+                } else {
+                    ctx.cert_key = Some(n);
+                    DevKeysPanelState::Inspecting
+                }
+            }
+            (DevKeysPanelState::Inspecting, DevKeysPanelEvent::CloseCert) => {
+                ctx.cert_key = None;
+                DevKeysPanelState::List
             }
             (
                 DevKeysPanelState::Funding,
@@ -90,16 +114,36 @@ mod tests {
     use crate::EffectActor;
 
     #[test]
-    fn toggles_between_list_and_funding_for_one_key() {
+    fn toggles_between_list_inspecting_and_funding_for_one_key() {
         let mut actor = EffectActor::<DevKeysPanelMachine>::default();
         assert_eq!(*actor.state(), DevKeysPanelState::List);
-        actor.send(DevKeysPanelEvent::Fund { n: 2 });
+
+        // Inspect certificate toggles open, switches key, and toggles closed
+        actor.send(DevKeysPanelEvent::InspectCert { n: 1 });
+        assert_eq!(*actor.state(), DevKeysPanelState::Inspecting);
+        assert_eq!(actor.context().cert_key, Some(1));
+        assert_eq!(actor.context().fund_key, None);
+
+        actor.send(DevKeysPanelEvent::InspectCert { n: 2 });
+        assert_eq!(*actor.state(), DevKeysPanelState::Inspecting);
+        assert_eq!(actor.context().cert_key, Some(2));
+
+        actor.send(DevKeysPanelEvent::InspectCert { n: 2 });
+        assert_eq!(*actor.state(), DevKeysPanelState::List);
+        assert_eq!(actor.context().cert_key, None);
+
+        // Moving from inspecting directly into funding clears cert_key
+        actor.send(DevKeysPanelEvent::InspectCert { n: 3 });
+        actor.send(DevKeysPanelEvent::Fund { n: 3 });
         assert_eq!(*actor.state(), DevKeysPanelState::Funding);
-        assert_eq!(actor.context().fund_key, Some(2));
+        assert_eq!(actor.context().fund_key, Some(3));
+        assert_eq!(actor.context().cert_key, None);
+
         actor.send(DevKeysPanelEvent::Cancel);
         assert_eq!(*actor.state(), DevKeysPanelState::List);
         assert!(actor.context().fund_key.is_none());
-        actor.send(DevKeysPanelEvent::Fund { n: 3 });
+
+        actor.send(DevKeysPanelEvent::Fund { n: 4 });
         actor.send(DevKeysPanelEvent::Done);
         assert_eq!(*actor.state(), DevKeysPanelState::List);
         assert!(actor.context().fund_key.is_none());

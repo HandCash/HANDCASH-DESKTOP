@@ -2273,6 +2273,14 @@ impl DevKeysState {
             None
         }
     }
+
+    pub fn cert_key(&self) -> Option<u32> {
+        if *self.panel_machine.state() == DevKeysPanelState::Inspecting {
+            self.panel_machine.context().cert_key
+        } else {
+            None
+        }
+    }
 }
 
 fn format_dev_primary(sats: u64, vm: &DashboardViewModel<'_>) -> String {
@@ -2295,6 +2303,7 @@ pub fn project_dev_keys_panel(
     let panel_state = vm.dev_keys.panel_machine.state().as_str();
     let action_state = vm.dev_keys.action_state_attr();
     let fund_key = vm.dev_keys.fund_key();
+    let inspect_key = vm.dev_keys.cert_key();
     let busy = vm.dev_keys.is_busy();
     let now = crate::state::now_ms();
 
@@ -2305,23 +2314,48 @@ pub fn project_dev_keys_panel(
         .state(panel_state)
         .inline_style("display:flex;flex-direction:column;gap:12px;width:100%;min-width:0;box-sizing:border-box;")
         .children(|b, root| {
-            b.h2(root)
-                .inline_style("margin:0;font-size:16px;")
-                .text("Developer keys");
-            b.p(root)
-                .class("settings-hint")
-                .inline_style("margin:0;font-size:12px;opacity:0.78;")
-                .text("Keys you give your own server. Each one is a wallet your server spends, funded from here. None of them can reveal your wallet keys or sign as your identity.");
+            b.div(root)
+                .attr("data-aeon-part", "header")
+                .inline_style("display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;")
+                .children(|b, hdr| {
+                    b.div(hdr)
+                        .attr("data-aeon-part", "header-copy")
+                        .inline_style("display:flex;flex-direction:column;gap:4px;flex:1 1 260px;")
+                        .children(|b, copy| {
+                            b.h2(copy)
+                                .attr("data-aeon-part", "title")
+                                .inline_style("margin:0;font-size:16px;")
+                                .text("Developer keys");
+                            b.p(copy)
+                                .attr("data-aeon-part", "explainer")
+                                .inline_style("margin:0;font-size:12px;opacity:0.78;")
+                                .text("Isolated server wallets with revocable BRC-52 certificates. Servers spend only what you fund and never see your identity key.");
+                        });
+                    let create_hdr = b
+                        .button(hdr)
+                        .class("btn btn-primary")
+                        .clickable()
+                        .text(if vm.dev_keys.running_action("create") {
+                            "Creating…"
+                        } else {
+                            "New key"
+                        })
+                        .finish();
+                    if !busy && fund_key.is_none() {
+                        actions.on_click(create_hdr, TreeAction::DevKeyCreate);
+                    }
+                });
 
             if keys.is_empty() {
                 b.div(root)
                     .class("empty-state")
+                    .attr("data-aeon-part", "empty")
                     .inline_style("display:flex;flex-direction:column;gap:8px;padding:16px;")
                     .children(|b, empty| {
-                        b.h3(empty).inline_style("margin:0;font-size:14px;").text("No developer keys");
+                        b.h3(empty).inline_style("margin:0;font-size:14px;").text("No developer keys yet");
                         b.p(empty)
                             .inline_style("margin:0;font-size:13px;opacity:0.75;")
-                            .text("Create one to give a server its own wallet.");
+                            .text("Create a server key to provision an isolated wallet, a revocable BRC-52 certificate, and a ready-to-paste .env config.");
                         let create_btn = b
                             .button(empty)
                             .class("btn btn-primary")
@@ -2329,7 +2363,7 @@ pub fn project_dev_keys_panel(
                             .text(if vm.dev_keys.running_action("create") {
                                 "Creating…"
                             } else {
-                                "New key"
+                                "Create developer key"
                             })
                             .finish();
                         if !busy {
@@ -2404,7 +2438,7 @@ pub fn project_dev_keys_panel(
                     .inline_style("display:flex;flex-direction:column;gap:10px;padding:0;margin:0;list-style:none;")
                     .children(|b, ul| {
                         for key in &keys {
-                            project_dev_key_card(b, ul, key, vm, fund_key, busy, now, actions);
+                            project_dev_key_card(b, ul, key, vm, fund_key, inspect_key, busy, now, actions);
                         }
                     });
             }
@@ -2450,6 +2484,7 @@ fn project_dev_key_card(
     key: &DevKeyView,
     vm: &DashboardViewModel<'_>,
     fund_key: Option<u32>,
+    inspect_key: Option<u32>,
     busy: bool,
     now: i64,
     actions: &mut ActionRegistry,
@@ -2543,11 +2578,46 @@ fn project_dev_key_card(
                     .attr("data-aeon-part", "key-note")
                     .inline_style("margin:0;font-size:12px;opacity:0.75;")
                     .text(dev_key_wallet_note(&wallet.status, &wallet.storage_host));
-                if key.certificate.as_ref().is_some_and(|c| c.active) {
-                    b.p(li)
-                        .attr("data-aeon-part", "key-note")
-                        .inline_style("margin:0;font-size:12px;opacity:0.75;")
-                        .text("Authorized with a revocable BRC-52 certificate. Isolated balance — only this server key spends what you fund.");
+                if let Some(ref cert) = key.certificate {
+                    let cert_expanded = inspect_key == Some(key.n) && key.legacy_stub.is_none();
+                    let cert_state = if cert.active { "active" } else { "revoked" };
+                    b.div(li)
+                        .attr("data-aeon-part", "cert")
+                        .state(cert_state)
+                        .inline_style("display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-radius:8px;")
+                        .children(|b, cert_box| {
+                            b.div(cert_box)
+                                .attr("data-aeon-part", "cert-bar")
+                                .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;")
+                                .children(|b, bar| {
+                                    b.span(bar)
+                                        .attr("data-aeon-part", "cert-title")
+                                        .inline_style("font-size:12px;")
+                                        .text(if cert.active {
+                                            "BRC-52 certificate · Active"
+                                        } else {
+                                            "BRC-52 certificate · Revoked"
+                                        });
+                                    let toggle_btn = b
+                                        .button(bar)
+                                        .class("btn btn-ghost")
+                                        .attr("data-aeon-part", "cert-toggle")
+                                        .clickable()
+                                        .text(if cert_expanded { "Hide details" } else { "Certificate details" })
+                                        .finish();
+                                    actions.on_click(toggle_btn, TreeAction::DevKeyToggleCert(key.n));
+                                });
+                            if cert_expanded {
+                                b.p(cert_box)
+                                    .attr("data-aeon-part", "cert-details")
+                                    .inline_style("margin:0;font-size:11px;opacity:0.82;")
+                                    .text(format!(
+                                        "Serial: {} · Certifier: {} · Scope: Isolated server wallet",
+                                        dev_key_short_pubkey(&cert.serial_number),
+                                        dev_key_short_pubkey(&cert.certifier)
+                                    ));
+                            }
+                        });
                 }
                 if key.sign.as_ref().is_some_and(|s| s.active) && key.public_key.is_some() {
                     b.p(li)
@@ -2682,7 +2752,7 @@ fn project_dev_key_card(
                             .button(row)
                             .class(if key.wallet.is_some() { "btn btn-ghost" } else { "btn btn-primary" })
                             .clickable()
-                            .text(if vm.dev_keys.running_action("copy") { "Copying…" } else { "Copy server config" })
+                            .text(if vm.dev_keys.running_action("copy") { "Copying…" } else { "Copy .env" })
                             .finish();
                         if key.public_key.is_some() && !busy {
                             actions.on_click(copy_btn, TreeAction::DevKeyRequestCopyConfig(key.n));

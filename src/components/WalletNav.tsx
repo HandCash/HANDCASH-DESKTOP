@@ -783,7 +783,11 @@ export const WalletNav = memo(function WalletNav({
                 />
               )}
               {stageChild.type === 'scan' && <ScanPanel placement="nav" />}
-              {stageChild.type === 'dev-keys' && <DevKeysPanel />}
+              {stageChild.type === 'dev-keys' && (
+                <div className="nav-child-panel dev-keys-route">
+                  <DevKeysPanel key={profile.identityKey} />
+                </div>
+              )}
               {stageChild.type === 'native-app' && <NotesPanel />}
               {stageChild.type === 'chart-app' && (
                 <ChartAppsPanel key={stageChild.appId} appId={stageChild.appId} onClose={clearNavChild} />

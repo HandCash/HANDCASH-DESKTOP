@@ -226,8 +226,16 @@ pub fn Dashboard(
         }
     }
     let (display_snap, balance_known) = if is_viewing {
-        let (vs, known) = services.read_viewed_account_snapshot(&display_profile, &snap);
-        services.spawn_fetch_viewed_account_cloud_snapshot(display_profile.account_index, false);
+        let (vs, known) = crate::native_services::read_viewed_account_snapshot_with_overlay(
+            &services,
+            &display_profile,
+            &snap,
+        );
+        crate::native_services::spawn_fetch_viewed_account_readonly_snapshot(
+            &services,
+            display_profile.account_index,
+            false,
+        );
         (vs, known)
     } else {
         (snap.clone(), true)

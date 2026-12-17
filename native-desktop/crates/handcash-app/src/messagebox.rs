@@ -2009,9 +2009,69 @@ pub fn save_brc29_payment_notice(
     mut notice: StoredPeerBrc29Notice,
 ) {
     notice.txid = notice.txid.trim().to_ascii_lowercase();
+    let recipient_ik = notice.recipient_identity_key.trim().to_ascii_lowercase();
     let mut map = load_notice_map(services, chain, own_ik);
     map.insert(notice.txid.clone(), notice);
     persist_notice_map(services, chain, own_ik, &map);
+    if !recipient_ik.is_empty() {
+        crate::native_services::invalidate_viewed_readonly_snapshot_cache(chain, &recipient_ik);
+    }
+}
+
+/// Read-only lookup of non-void, non-rejected same-vault outbound BRC-29 payment notices
+/// targeting `recipient_ik`. Never mutates sibling storage or opens a signing engine.
+pub(crate) fn collect_same_vault_brc29_notices_for_recipient(
+    services: &AppServices,
+    chain: &str,
+    recipient_ik: &str,
+) -> Vec<StoredPeerBrc29Notice> {
+    let target = recipient_ik.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen_txids: HashSet<String> = HashSet::new();
+    for sibling in services.list_vault_accounts() {
+        let sibling_ik = sibling.identity_key.trim().to_ascii_lowercase();
+        if sibling_ik.is_empty() || sibling_ik == target {
+            continue;
+        }
+        let sibling_account_id = format!("{chain}:{sibling_ik}");
+        let matching: Vec<StoredPeerBrc29Notice> = load_notice_map(services, chain, &sibling_ik)
+            .into_values()
+            .filter(|n| {
+                n.status != "void"
+                    && n.satoshis > 0
+                    && n.recipient_identity_key
+                        .trim()
+                        .eq_ignore_ascii_case(&target)
+            })
+            .collect();
+        if matching.is_empty() {
+            continue;
+        }
+        let txids: Vec<String> = matching.iter().map(|n| n.txid.clone()).collect();
+        let lifecycle = services
+            .engine
+            .read_tx_lifecycle_map_for_account(&sibling_account_id, &txids)
+            .unwrap_or_default();
+        for notice in matching {
+            let txid_lower = notice.txid.trim().to_ascii_lowercase();
+            if txid_lower.is_empty() || !seen_txids.insert(txid_lower.clone()) {
+                continue;
+            }
+            if let Some(lc) = lifecycle.get(&notice.txid).or_else(|| lifecycle.get(&txid_lower)) {
+                if handcash_net::is_permanent_rejection_reason(
+                    &lc.status,
+                    lc.failure_reason.as_deref(),
+                ) {
+                    continue;
+                }
+            }
+            out.push(notice);
+        }
+    }
+    out
 }
 
 pub fn load_brc29_payment_notice(

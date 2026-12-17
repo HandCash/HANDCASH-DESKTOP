@@ -211,6 +211,57 @@ pub fn check_history_upload_guard(
 
 const BRC39_MEDIA: &str = "application/vnd.brc39.wallet";
 
+/// Returns true when the vault has never saved explicit history-backup prefs
+/// (`HISTORY_BACKUP_PREFS_KEY` absent in durable storage) AND already carries
+/// BRC-249 cloud-reconciled holding records (`holding.seq > 0` or `kind == "elsewhere"`).
+/// Preserves P0-5: fresh vaults and explicit file-only opt-outs (`baseUrl: ""`) return false.
+fn vault_has_cloud_holding_without_optout(services: &AppServices) -> bool {
+    let has_saved_prefs = services
+        .account_local_key(crate::state::HISTORY_BACKUP_PREFS_KEY)
+        .and_then(|k| services.durable.get(&k))
+        .is_some()
+        || services
+            .vault_local_key(crate::state::HISTORY_BACKUP_PREFS_KEY)
+            .and_then(|k| services.durable.get(&k))
+            .is_some()
+        || services
+            .durable
+            .get(crate::state::HISTORY_BACKUP_PREFS_KEY)
+            .is_some();
+    if has_saved_prefs {
+        return false;
+    }
+    let master_ik = {
+        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|a| a.vault.record.identity_key.clone())
+    };
+    let Some(master_ik) = master_ik else {
+        return false;
+    };
+    let store_key = format!("{}{master_ik}", crate::state::VAULT_ACCOUNTS_PREFIX);
+    let Some(raw) = services.durable.get(&store_key) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    v.get("accounts")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|item| {
+                let Some(h) = item.get("holding") else {
+                    return false;
+                };
+                let is_elsewhere = h
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|k| k == "elsewhere");
+                let has_seq = h.get("seq").and_then(serde_json::Value::as_u64).unwrap_or(0) > 0;
+                is_elsewhere || has_seq
+            })
+        })
+}
+
 /// Returns the configured remote BRC-39 backup base URL, or `None` when opted out (file-only mode)
 /// or when network access is disabled (`src/wallet/historyBackupPrefs.ts:resolveHistoryBackupBaseUrl`).
 /// Enforces strict `url::Url` + `IpAddr::is_loopback()` validation (`HC-S40-02`).
@@ -219,7 +270,14 @@ pub fn resolved_history_base_url(services: &AppServices) -> Option<String> {
         return None;
     }
     let prefs = services.load_history_backup_prefs();
-    let resolved = crate::service_directory::resolve_history_backup_url(services, prefs.effective_base_url());
+    let configured = if prefs.effective_base_url().is_empty()
+        && vault_has_cloud_holding_without_optout(services)
+    {
+        crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL
+    } else {
+        prefs.effective_base_url()
+    };
+    let resolved = crate::service_directory::resolve_history_backup_url(services, configured);
     validate_history_backup_url(&resolved).ok()
 }
 
@@ -826,6 +884,11 @@ pub async fn merge_arrived_for_spend_with_base(
     })?;
     let status = resp.status().as_u16();
     if status == 404 {
+        // Even with no prior BRC-39 backup, drain the newly held account's BRC-29 inbox
+        // and ingest on-chain / same-vault UTXOs (1:1 with TS spendArrival -> recomposeWallet).
+        let _ = crate::messagebox::poll_active_account_brc29_inbox(services).await;
+        let _ = services.sync_now_async().await;
+        services.notify_snapshot_changed();
         return Ok("No remote backup for arrived account".into());
     }
     if !resp.status().is_success() {
@@ -846,8 +909,375 @@ pub async fn merge_arrived_for_spend_with_base(
             format!("This wallet moved here but its history could not be merged ({e}), so it was not spent.")
         })?;
     services.mark_account_hydrated(&account_id);
+    // After history merge, drain queued BRC-29 inbox notices and ingest chain/same-vault UTXOs
+    // that arrived after the previous holder's last BRC-39 upload.
+    let _ = crate::messagebox::poll_active_account_brc29_inbox(services).await;
+    let _ = services.sync_now_async().await;
     services.notify_snapshot_changed();
     Ok(format!("Merged arrived history ({msg})"))
+}
+
+// ---------------------------------------------------------------------------
+// Read-Only Viewed Account Snapshot Overlay (BRC-249 display-only projection)
+// ---------------------------------------------------------------------------
+
+fn viewed_readonly_cache() -> &'static std::sync::Mutex<HashMap<String, crate::state::WalletSnapshot>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, crate::state::WalletSnapshot>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn viewed_readonly_inflight() -> &'static std::sync::Mutex<HashSet<String>> {
+    static INFLIGHT: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::OnceLock::new();
+    INFLIGHT.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+pub fn invalidate_viewed_readonly_snapshot_cache(chain: &str, identity_key: &str) {
+    let account_id = format!(
+        "{}:{}",
+        chain.trim().to_ascii_lowercase(),
+        identity_key.trim().to_ascii_lowercase()
+    );
+    if let Ok(mut cache) = viewed_readonly_cache().lock() {
+        cache.remove(&account_id);
+    }
+}
+
+/// Collect every transaction id and output `(txid, vout)` present in a BRC-38 document
+/// (both spent and unspent) so read-only chain/notice overlays never double-count or
+/// resurrect outputs the holding device already recorded.
+pub(crate) fn extract_brc38_seen_txs_and_outpoints(
+    json: &str,
+) -> (HashSet<String>, HashSet<(String, u32)>) {
+    let mut txids = HashSet::new();
+    let mut outpoints = HashSet::new();
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(json) else {
+        return (txids, outpoints);
+    };
+    let Some(tables) = root.get("tables").and_then(serde_json::Value::as_object) else {
+        return (txids, outpoints);
+    };
+    let mut txid_by_row_id: HashMap<i64, String> = HashMap::new();
+    if let Some(rows) = tables.get("transactions").and_then(serde_json::Value::as_array) {
+        for row in rows {
+            let row_id = row
+                .get("transactionId")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            if let Some(txid) = row
+                .get("txid")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            {
+                txids.insert(txid.clone());
+                if row_id > 0 {
+                    txid_by_row_id.insert(row_id, txid);
+                }
+            }
+        }
+    }
+    if let Some(rows) = tables.get("outputs").and_then(serde_json::Value::as_array) {
+        for row in rows {
+            let tx_row_id = row
+                .get("transactionId")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let Some(txid) = row
+                .get("txid")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .or_else(|| txid_by_row_id.get(&tx_row_id).cloned())
+            else {
+                continue;
+            };
+            let vout = row.get("vout").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32;
+            txids.insert(txid.clone());
+            outpoints.insert((txid, vout));
+        }
+    }
+    (txids, outpoints)
+}
+
+/// Strictly read-only display overlay for a viewed (`elsewhere`) account.
+/// Adds confirmed/unspent root P2PKH chain funding (`> 1 sat`) and unspent same-vault
+/// outbound BRC-29 notices not yet present in the viewed account's BRC-38 snapshot.
+/// Never touches SQLite, never opens a signing engine, and never resurrects spent outputs.
+pub(crate) fn apply_viewed_readonly_funds_overlay(
+    snap: &mut crate::state::WalletSnapshot,
+    known_txids: &mut HashSet<String>,
+    known_outpoints: &mut HashSet<(String, u32)>,
+    address_utxos: &[handcash_net::AddressUnspentRow],
+    unspent_brc29_notices: &[crate::messagebox::StoredPeerBrc29Notice],
+) -> u64 {
+    let mut added_sats: u64 = 0;
+    let mut added_utxos: u64 = 0;
+    let mut extra_activity: Vec<handcash_storage::ActivityRow> = Vec::new();
+
+    for utxo in address_utxos {
+        if utxo.satoshis <= 1 {
+            continue;
+        }
+        let txid = utxo.txid.trim().to_ascii_lowercase();
+        if txid.is_empty() || !known_outpoints.insert((txid.clone(), utxo.vout)) {
+            continue;
+        }
+        added_sats = added_sats.saturating_add(utxo.satoshis);
+        added_utxos += 1;
+        if known_txids.insert(txid.clone()) {
+            extra_activity.push(handcash_storage::ActivityRow {
+                activity_id: format!("tx:{txid}"),
+                txid: Some(txid),
+                kind: "tx".into(),
+                direction: "in".into(),
+                satoshis: utxo.satoshis as i64,
+                status: if utxo.height.unwrap_or(0) > 0 {
+                    "mined".into()
+                } else {
+                    "signed".into()
+                },
+                title: "Receive BSV".into(),
+                counterparty: None,
+                app_origin: None,
+                sort_ts_ms: utxo.height.unwrap_or(0) as i64,
+            });
+        }
+    }
+
+    for notice in unspent_brc29_notices {
+        if notice.satoshis == 0 || notice.status == "void" {
+            continue;
+        }
+        let txid = notice.txid.trim().to_ascii_lowercase();
+        if txid.is_empty()
+            || known_txids.contains(&txid)
+            || !known_outpoints.insert((txid.clone(), notice.output_index))
+        {
+            continue;
+        }
+        known_txids.insert(txid.clone());
+        added_sats = added_sats.saturating_add(notice.satoshis);
+        added_utxos += 1;
+        let title = if notice.memo.trim().is_empty() {
+            "Receive BSV".to_string()
+        } else {
+            notice.memo.trim().to_string()
+        };
+        extra_activity.push(handcash_storage::ActivityRow {
+            activity_id: format!("tx:{txid}"),
+            txid: Some(txid),
+            kind: "tx".into(),
+            direction: "in".into(),
+            satoshis: notice.satoshis as i64,
+            status: "mined".into(),
+            title,
+            counterparty: None,
+            app_origin: None,
+            sort_ts_ms: notice.created_at_ms,
+        });
+    }
+
+    if added_sats > 0 {
+        snap.balance.spendable_sats = snap.balance.spendable_sats.saturating_add(added_sats);
+        snap.balance.displayed_sats = snap.balance.displayed_sats.saturating_add(added_sats);
+        snap.balance.spendable_utxo_count =
+            snap.balance.spendable_utxo_count.saturating_add(added_utxos);
+    }
+    if !extra_activity.is_empty() {
+        let act = std::sync::Arc::make_mut(&mut snap.activity);
+        act.extend(extra_activity);
+        act.sort_by_key(|a| std::cmp::Reverse(a.sort_ts_ms));
+        snap.activity_total = snap.activity_total.max(act.len() as u64);
+        act.truncate(100);
+    }
+    added_sats
+}
+
+/// Read-only snapshot for a viewed (`elsewhere`) account, preferring the live overlaid
+/// projection (cloud BRC-39 + unindexed root P2PKH + unspent same-vault BRC-29 notices)
+/// whenever available.
+pub fn read_viewed_account_snapshot_with_overlay(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+    base: &crate::state::WalletSnapshot,
+) -> (crate::state::WalletSnapshot, bool) {
+    let (mut snap, mut known) = services.read_viewed_account_snapshot(summary, base);
+    if let Ok(cache) = viewed_readonly_cache().lock() {
+        if let Some(ov) = cache.get(&summary.account_id) {
+            snap.balance = ov.balance.clone();
+            snap.items = ov.items.clone();
+            snap.items_total = ov.items_total;
+            snap.item_art = ov.item_art.clone();
+            snap.item_meta = ov.item_meta.clone();
+            snap.activity = ov.activity.clone();
+            snap.activity_total = ov.activity_total;
+            known = true;
+        }
+    }
+    (snap, known)
+}
+
+fn persist_viewed_readonly_snapshot(
+    services: &AppServices,
+    account_id: &str,
+    snap: &crate::state::WalletSnapshot,
+) {
+    let payload = json!({
+        "version": 1,
+        "cachedAtMs": now_ms(),
+        "balance": snap.balance,
+        "items": snap.items.as_ref(),
+        "itemsTotal": snap.items_total,
+        "activity": snap.activity.as_ref(),
+        "activityTotal": snap.activity_total,
+    });
+    if let Ok(json_str) = serde_json::to_string(&payload) {
+        let key = format!("{}{account_id}", crate::state::VIEWED_SNAPSHOT_CACHE_PREFIX);
+        let _ = services.durable.set(&key, &json_str, false);
+    }
+}
+
+/// Fetch a viewed (`elsewhere`) account's read-only display snapshot off the UI thread:
+/// 1) remote BRC-39 cloud backup (when available), plus
+/// 2) strictly read-only chain unspent funding UTXOs on its public root P2PKH address, plus
+/// 3) unspent local same-vault outbound BRC-29 notices targeting it.
+/// Never opens a signing Toolbox, never mutates SQLite, and never moves ownership.
+pub fn spawn_fetch_viewed_account_readonly_snapshot(
+    services: &std::sync::Arc<AppServices>,
+    target_index: u32,
+    force: bool,
+) {
+    let Some((acc_key, viewed_ik, account_id, chain, address)) = ({ (|| {
+        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+        let active = guard.as_ref()?;
+        let chain = active.vault.record.chain.clone();
+        let testnet = chain != "main";
+        let acc_key = active.vault.master.account_private_key(target_index).ok()?;
+        let ik = acc_key.public_key_hex().ok()?.to_ascii_lowercase();
+        let address = if target_index == 0 {
+            active.vault.record.address.clone()
+        } else {
+            acc_key.p2pkh_address(testnet).ok()?
+        };
+        Some((acc_key, ik.clone(), format!("{chain}:{ik}"), chain, address))
+    })() }) else {
+        return;
+    };
+    if !force {
+        if let Ok(cache) = viewed_readonly_cache().lock() {
+            if cache.contains_key(&account_id) {
+                return;
+            }
+        }
+    }
+    if let Ok(mut inflight) = viewed_readonly_inflight().lock() {
+        if !inflight.insert(account_id.clone()) {
+            return;
+        }
+    }
+    let svc = std::sync::Arc::clone(services);
+    services.engine.runtime_handle().spawn(async move {
+        let cloud_res: Result<(crate::state::WalletSnapshot, HashSet<String>, HashSet<(String, u32)>), String> = async {
+            let bytes = download_brc39_cloud_for_key(&svc, &acc_key).await?;
+            let root_hex = encode_hex(acc_key.as_bytes());
+            let secret = crate::state::history_crypto_secret(&root_hex)?;
+            let json_doc = svc
+                .engine
+                .decrypt_brc39_async(bytes, secret)
+                .await
+                .map_err(|e| e.to_string())?;
+            let snap = crate::state::parse_brc38_readonly_snapshot(&json_doc, &chain)?;
+            let (txids, outpoints) = extract_brc38_seen_txs_and_outpoints(&json_doc);
+            Ok((snap, txids, outpoints))
+        }
+        .await;
+
+        let (mut snap, mut known_txids, mut known_outpoints, cloud_ok) = match cloud_res {
+            Ok((s, txids, outpoints)) => (s, txids, outpoints, true),
+            Err(err) => {
+                svc.host_log.append(
+                    "info",
+                    "viewed-cloud",
+                    &format!("read-only cloud view for a{target_index}: {err}"),
+                );
+                (crate::state::WalletSnapshot::default(), HashSet::new(), HashSet::new(), false)
+            }
+        };
+
+        let testnet = chain != "main";
+        let address_utxos = if !svc.is_network_disabled() && !address.trim().is_empty() {
+            match handcash_net::ChainFetcher::new(testnet) {
+                Ok(fetcher) => fetcher.fetch_address_unspent(&address).await.unwrap_or_default(),
+                Err(_) => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+
+        let candidate_notices =
+            crate::messagebox::collect_same_vault_brc29_notices_for_recipient(&svc, &chain, &viewed_ik);
+        let mut unspent_notices = Vec::new();
+        let probe_client = if !testnet && !svc.is_network_disabled() && !candidate_notices.is_empty() {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(4))
+                .timeout(Duration::from_secs(5))
+                .build()
+                .ok()
+        } else {
+            None
+        };
+        for notice in candidate_notices {
+            let txid_lower = notice.txid.trim().to_ascii_lowercase();
+            if known_txids.contains(&txid_lower)
+                || known_outpoints.contains(&(txid_lower.clone(), notice.output_index))
+            {
+                continue;
+            }
+            let mut proven_spent = false;
+            if let Some(ref client) = probe_client {
+                let url = format!(
+                    "https://api.bitails.io/tx/{txid_lower}/output/{}/status",
+                    notice.output_index
+                );
+                if let Ok(resp) = client.get(&url).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(v) = resp.json::<serde_json::Value>().await {
+                            if v.get("spent").and_then(serde_json::Value::as_bool) == Some(true) {
+                                proven_spent = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !proven_spent {
+                unspent_notices.push(notice);
+            }
+        }
+
+        let overlay_sats = apply_viewed_readonly_funds_overlay(
+            &mut snap,
+            &mut known_txids,
+            &mut known_outpoints,
+            &address_utxos,
+            &unspent_notices,
+        );
+
+        if let Ok(mut inflight) = viewed_readonly_inflight().lock() {
+            inflight.remove(&account_id);
+        }
+        if cloud_ok || overlay_sats > 0 {
+            if !snap.items.is_empty() {
+                svc.prefetch_missing_item_art(&chain, &snap);
+            }
+            persist_viewed_readonly_snapshot(&svc, &account_id, &snap);
+            if let Ok(mut cache) = viewed_readonly_cache().lock() {
+                cache.insert(account_id, snap);
+            }
+            svc.notify_snapshot_changed();
+        }
+    });
 }
 
 /// Recompose wallet: history replica first (download + decrypt + merge), then chain ingest (`src/wallet/layers.ts`).
@@ -904,6 +1334,7 @@ pub async fn recompose_wallet(services: &AppServices) -> Result<String, String> 
         Some(a) => format!("{a}; {cloud_note}"),
         None => cloud_note,
     };
+    let _ = crate::messagebox::poll_active_account_brc29_inbox(services).await;
     let chain_note = services.sync_now_async().await?;
     services.notify_snapshot_changed();
     Ok(format!("Recomposed via {history_note}; {chain_note}"))
@@ -5440,5 +5871,111 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[test]
+    fn legacy_cloud_holding_vault_resolves_cloud_url_while_explicit_optout_stays_none() {
+        let dir = std::env::temp_dir().join(format!("hc-legacy-cloud-hold-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (sum, _) = svc.create_vault("alice", "StrongPass1234!", "main").unwrap();
+
+        // Fresh vault with no cloud holding metadata stays file-only (P0-5).
+        assert_eq!(resolved_history_base_url(&svc), None);
+
+        // Seed a legacy pre-opt-out vault-accounts record with an elsewhere account and seq > 0,
+        // with NO HISTORY_BACKUP_PREFS_KEY saved.
+        let store_key = format!("{}{}", crate::state::VAULT_ACCOUNTS_PREFIX, sum.identity_key);
+        let legacy_accounts = json!({
+            "version": 1,
+            "masterIdentityKey": sum.identity_key,
+            "activeIndex": 0,
+            "accounts": [
+                {"index": 0, "name": "Primary", "identityKey": sum.identity_key, "holding": {"kind": "here", "seq": 3}},
+                {"index": 5, "name": "Wallet 5", "identityKey": "03e89e3d48736fb60577fb7f19f5d7e78317cb5dad64ba5148bf4bff9938b409e1", "holding": {"kind": "elsewhere", "deviceId": "dev-other", "seq": 1}}
+            ]
+        });
+        svc.durable.set(&store_key, &legacy_accounts.to_string(), false);
+
+        assert_eq!(
+            resolved_history_base_url(&svc).as_deref(),
+            Some(crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL)
+        );
+
+        // Explicit file-only opt-out overrides the legacy fallback and stays None.
+        svc.save_history_backup_prefs(&crate::state::HistoryBackupPrefs {
+            base_url: String::new(),
+            ..Default::default()
+        });
+        assert_eq!(resolved_history_base_url(&svc), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn viewed_readonly_overlay_adds_unindexed_chain_and_brc29_without_double_counting_or_resurrecting_spent() {
+        let spent_tx = "aa".repeat(32);
+        let existing_tx = "bb".repeat(32);
+        let root_p2pkh_tx = "cc".repeat(32);
+        let brc29_tx = "dd".repeat(32);
+        let brc38 = json!({
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [
+                    { "transactionId": 1, "txid": existing_tx, "status": "completed", "isOutgoing": false, "satoshis": 10000, "description": "Existing", "created_at": 1700000001000i64 },
+                    { "transactionId": 2, "txid": spent_tx, "status": "completed", "isOutgoing": false, "satoshis": 5000, "description": "Spent", "created_at": 1700000002000i64 }
+                ],
+                "outputs": [
+                    { "transactionId": 1, "vout": 0, "basketId": 1, "satoshis": 10000, "spendable": true },
+                    { "transactionId": 2, "vout": 0, "basketId": 1, "satoshis": 5000, "spendable": false, "spentBy": 99 }
+                ]
+            }
+        }).to_string();
+
+        let mut snap = crate::state::parse_brc38_readonly_snapshot(&brc38, "main").unwrap();
+        let (mut seen_txs, mut seen_ops) = extract_brc38_seen_txs_and_outpoints(&brc38);
+        assert_eq!(snap.balance.displayed_sats, 10_000);
+
+        let addr_utxos = vec![
+            handcash_net::AddressUnspentRow { txid: existing_tx.clone(), vout: 0, satoshis: 10_000, height: Some(900_000) }, // duplicate
+            handcash_net::AddressUnspentRow { txid: spent_tx.clone(), vout: 0, satoshis: 5_000, height: Some(900_001) },     // spent in BRC-38
+            handcash_net::AddressUnspentRow { txid: root_p2pkh_tx.clone(), vout: 3, satoshis: 213_068, height: Some(980_238) }, // new!
+            handcash_net::AddressUnspentRow { txid: "ee".repeat(32), vout: 0, satoshis: 1, height: Some(980_238) },             // 1-sat ordinal ignored
+        ];
+        let notices = vec![
+            crate::messagebox::StoredPeerBrc29Notice {
+                txid: brc29_tx.clone(),
+                output_index: 3,
+                satoshis: 1_390_821,
+                recipient_identity_key: "03e89e3d48".into(),
+                derivation_prefix: "p".into(),
+                derivation_suffix: "s".into(),
+                messagebox: None,
+                memo: "From Wallet 3".into(),
+                status: "delivered".into(),
+                created_at_ms: 1797092524701,
+                delivered_at_ms: Some(1797164647395),
+            },
+            crate::messagebox::StoredPeerBrc29Notice {
+                txid: "ff".repeat(32),
+                output_index: 0,
+                satoshis: 50_000,
+                recipient_identity_key: "03e89e3d48".into(),
+                derivation_prefix: "p".into(),
+                derivation_suffix: "s".into(),
+                messagebox: None,
+                memo: String::new(),
+                status: "void".into(), // void ignored
+                created_at_ms: 1797092524702,
+                delivered_at_ms: None,
+            },
+        ];
+
+        let added = apply_viewed_readonly_funds_overlay(&mut snap, &mut seen_txs, &mut seen_ops, &addr_utxos, &notices);
+        assert_eq!(added, 213_068 + 1_390_821);
+        assert_eq!(snap.balance.displayed_sats, 10_000 + 213_068 + 1_390_821);
+        assert_eq!(snap.balance.spendable_utxo_count, 3);
+        assert!(snap.activity.iter().any(|a| a.txid.as_deref() == Some(root_p2pkh_tx.as_str())));
+        assert!(snap.activity.iter().any(|a| a.txid.as_deref() == Some(brc29_tx.as_str()) && a.title == "From Wallet 3"));
     }
 }
