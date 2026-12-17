@@ -19,6 +19,12 @@ import {
   VerifiableCertificate,
 } from '@bsv/sdk'
 import {
+  ARGON2ID_MAX_ITERATIONS,
+  ARGON2ID_MAX_MEMORY_KIB,
+  ARGON2ID_MAX_PARALLELISM,
+  BRC39_MAX_ITERATIONS,
+  BRC39_MAX_MEMORY_KIB,
+  BRC39_MAX_PARALLELISM,
   StorageIdb,
   decryptBRC39,
   encryptBRC39,
@@ -227,10 +233,23 @@ describe('p2ppsr/interop conformance (TypeScript)', () => {
       await expect(decryptBrc39Lean(file.subarray(0, -1), passwordNfd)).rejects.toThrow()
     })
 
-    it.fails('KNOWN DIVERGENCE: TPNIL BRC-39 KDF ceilings (passes<=14, lanes<=4) vs HandCash limits (20 / 16)', async () => {
-      // TPNIL src/portability/brc39.mjs LIMITS: passes<=14, lanes<=4.
-      // HandCash packages/wallet-engine sets ARGON2ID_MAX_ITERATIONS=20, ARGON2ID_MAX_PARALLELISM=16.
-      // Sealing a valid envelope with passes=15 (memoryKiB=8) proves decryptBrc39Lean accepts passes=15 instead of rejecting it at header inspection.
+    it('enforces BRC-39 §11.1 / TPNIL KDF ceilings (passes<=14, lanes<=4, memoryKiB<=262144) while preserving UMP v3 vault limits', async () => {
+      expect(BRC39_MAX_ITERATIONS).toBe(14)
+      expect(BRC39_MAX_MEMORY_KIB).toBe(262_144)
+      expect(BRC39_MAX_PARALLELISM).toBe(4)
+      // UMP v3 vault limits in CWIStyleWalletManager remain intact for safe vault compatibility.
+      expect(ARGON2ID_MAX_ITERATIONS).toBe(20)
+      expect(ARGON2ID_MAX_MEMORY_KIB).toBe(262_144)
+      expect(ARGON2ID_MAX_PARALLELISM).toBe(16)
+
+      // Exporter refuses parameters outside BRC-39 §11.1 interoperability bounds.
+      await expect(encryptBRC39(brc38Text, passwordNfc, { iterations: 15 })).rejects.toThrow(
+        /Invalid BRC-39 Argon2id iterations/,
+      )
+      await expect(encryptBRC39(brc38Text, passwordNfc, { parallelism: 5 })).rejects.toThrow(
+        /Invalid BRC-39 Argon2id parallelism/,
+      )
+
       const salt = new Uint8Array(32).fill(7)
       const nonce = new Uint8Array(32).fill(9)
       const sealWith = async (passes: number, lanes: number, memKiB: number) => {
@@ -261,11 +280,20 @@ describe('p2ppsr/interop conformance (TypeScript)', () => {
         out.set(new Uint8Array(sealed), 97)
         return out
       }
+
       const passes15 = await sealWith(15, 1, 8)
       await expect(decryptBrc39Lean(passes15, passwordNfc)).rejects.toThrow(/Invalid BRC-39 Argon2id iterations/)
+      await expect(decryptBRC39(passes15, passwordNfc)).rejects.toThrow(/Invalid BRC-39 Argon2id iterations/)
 
       const lanes5 = await sealWith(1, 5, 40)
       await expect(decryptBrc39Lean(lanes5, passwordNfc)).rejects.toThrow(/Invalid BRC-39 Argon2id parallelism/)
+      await expect(decryptBRC39(lanes5, passwordNfc)).rejects.toThrow(/Invalid BRC-39 Argon2id parallelism/)
+
+      // Parameters at the exact upper interoperability ceiling (passes=14, lanes=4) must open cleanly.
+      const boundary = await sealWith(14, 4, 32)
+      const parsed = parseBRC38Json(brc38Text)
+      expect(await decryptBrc39Lean(boundary, passwordNfc)).toEqual(parsed)
+      expect(await decryptBRC39(boundary, passwordNfc)).toEqual(parsed)
     })
   })
 

@@ -102,6 +102,9 @@ const BRC39_TAG_LENGTH = 16
 const BRC39_DEFAULT_ITERATIONS = 7
 const BRC39_DEFAULT_MEMORY_KIB = 131072
 const BRC39_DEFAULT_PARALLELISM = 1
+export const BRC39_MAX_ITERATIONS = 14
+export const BRC39_MAX_MEMORY_KIB = 262144
+export const BRC39_MAX_PARALLELISM = 4
 const BRC39_HASH_LENGTH = 32
 const BRC39_SALT_LENGTH = 32
 const BRC39_NONCE_LENGTH = 32
@@ -338,7 +341,7 @@ function parseBRC39Header(file: Uint8Array): BRC39Header {
   }
   const saltLength = file[9]
   const nonceLength = file[10]
-  if (saltLength === 0) throw new Error('Invalid BRC-39 salt length')
+  if (saltLength < 8) throw new Error('Invalid BRC-39 salt length')
   if (nonceLength === 0) throw new Error('Invalid BRC-39 nonce length')
   const iterations = readUInt32BE(file, 11)
   const memoryKiB = readUInt32BE(file, 15)
@@ -1049,10 +1052,12 @@ async function deriveBRC39Key(
 }
 
 function validateKdfParams(iterations: number, memoryKiB: number, parallelism: number, hashLength: number): void {
-  if (!Number.isInteger(iterations) || iterations <= 0) throw new Error('Invalid BRC-39 Argon2id iterations')
-  if (!Number.isInteger(memoryKiB) || memoryKiB <= 0) throw new Error('Invalid BRC-39 Argon2id memoryKiB')
-  if (!Number.isInteger(parallelism) || parallelism <= 0 || parallelism > 255)
+  if (!Number.isInteger(iterations) || iterations <= 0 || iterations > BRC39_MAX_ITERATIONS)
+    throw new Error('Invalid BRC-39 Argon2id iterations')
+  if (!Number.isInteger(parallelism) || parallelism <= 0 || parallelism > BRC39_MAX_PARALLELISM)
     throw new Error('Invalid BRC-39 Argon2id parallelism')
+  if (!Number.isInteger(memoryKiB) || memoryKiB < 8 * parallelism || memoryKiB > BRC39_MAX_MEMORY_KIB)
+    throw new Error('Invalid BRC-39 Argon2id memoryKiB')
   if (hashLength !== BRC39_HASH_LENGTH) throw new Error('Invalid BRC-39 Argon2id hashLength')
 }
 

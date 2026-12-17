@@ -3,9 +3,9 @@ import { describe, expect, it } from 'vitest'
 import { PrivateKey } from '@bsv/sdk'
 import { argon2id } from 'hash-wasm'
 import {
-  ARGON2ID_MAX_ITERATIONS,
-  ARGON2ID_MAX_MEMORY_KIB,
-  ARGON2ID_MAX_PARALLELISM,
+  BRC39_MAX_ITERATIONS,
+  BRC39_MAX_MEMORY_KIB,
+  BRC39_MAX_PARALLELISM,
   StorageIdb,
   decryptBRC39,
   encryptBRC39,
@@ -345,31 +345,43 @@ describe('lean BRC-39', () => {
       await expect(decryptBrc39Lean(changed, password)).rejects.toThrow()
     }
 
-    // Invalid KDF bounds (iterations, memoryKiB, parallelism, and RFC 9106 memoryKiB < 8 * parallelism)
+    // Invalid KDF bounds (BRC-39 §11.1: iterations<=14, memoryKiB<=262144, parallelism<=4, saltLength>=8, memoryKiB>=8*parallelism)
+    expect(BRC39_MAX_ITERATIONS).toBe(14)
+    expect(BRC39_MAX_MEMORY_KIB).toBe(262_144)
+    expect(BRC39_MAX_PARALLELISM).toBe(4)
+    {
+      const shortSalt = file.slice()
+      shortSalt[9] = 7
+      await expect(decryptBrc39Lean(shortSalt, password)).rejects.toThrow('Invalid BRC-39 salt length')
+      await expect(decryptBRC39(shortSalt, password)).rejects.toThrow('Invalid BRC-39 salt length')
+    }
     const writeU32 = (buf: Uint8Array, offset: number, value: number) => {
       new DataView(buf.buffer, buf.byteOffset, buf.byteLength).setUint32(offset, value, false)
     }
     for (const [offset, value, expected] of [
       [11, 0, 'Invalid BRC-39 Argon2id iterations'],
-      [11, ARGON2ID_MAX_ITERATIONS + 1, 'Invalid BRC-39 Argon2id iterations'],
+      [11, BRC39_MAX_ITERATIONS + 1, 'Invalid BRC-39 Argon2id iterations'],
       [15, 0, 'Invalid BRC-39 Argon2id memoryKiB'],
       [15, 7, 'Invalid BRC-39 Argon2id memoryKiB'],
-      [15, ARGON2ID_MAX_MEMORY_KIB + 1, 'Invalid BRC-39 Argon2id memoryKiB'],
+      [15, BRC39_MAX_MEMORY_KIB + 1, 'Invalid BRC-39 Argon2id memoryKiB'],
     ] as const) {
       const changed = file.slice()
       writeU32(changed, offset, value)
       await expect(decryptBrc39Lean(changed, password)).rejects.toThrow(expected)
+      await expect(decryptBRC39(changed, password)).rejects.toThrow(expected)
     }
-    for (const parallelism of [0, ARGON2ID_MAX_PARALLELISM + 1]) {
+    for (const parallelism of [0, BRC39_MAX_PARALLELISM + 1]) {
       const changed = file.slice()
       changed[19] = parallelism
       await expect(decryptBrc39Lean(changed, password)).rejects.toThrow('Invalid BRC-39 Argon2id parallelism')
+      await expect(decryptBRC39(changed, password)).rejects.toThrow('Invalid BRC-39 Argon2id parallelism')
     }
     {
       const changed = file.slice()
       changed[19] = 4
       writeU32(changed, 15, 31)
       await expect(decryptBrc39Lean(changed, password)).rejects.toThrow('Invalid BRC-39 Argon2id memoryKiB')
+      await expect(decryptBRC39(changed, password)).rejects.toThrow('Invalid BRC-39 Argon2id memoryKiB')
     }
 
     // Truncated files

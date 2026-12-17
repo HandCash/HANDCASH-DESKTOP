@@ -289,57 +289,89 @@ fn interop_02_brc38_all_categories_and_brc39_roundtrip_and_negatives() {
 }
 
 #[test]
-#[should_panic(expected = "BRC-38 user.identityKey binding bug")]
-fn interop_02c_known_failure_brc38_authenticated_import_misses_root_user_identity_key() {
+fn interop_02c_brc38_authenticated_import_binds_root_user_identity_key() {
     // Standard BRC-38 v1 (all-categories.brc38.json) binds identity at root.user.identityKey.
-    // handcash_storage::brc38_import::declared_document_identities only checks root.identityKey,
-    // root.userIdentityKey, and tables.users[*].identityKey, missing root.user.identityKey.
     let raw = read_fixture_bytes("wallet-data/v1/all-categories.brc38.json");
     let json_str = std::str::from_utf8(&raw).unwrap();
     let parsed = validate_brc38_json(json_str).unwrap();
     let expected_ik = parsed["user"]["identityKey"].as_str().unwrap();
 
-    let dir = temp_dir("brc38-auth-bug");
-    let _ = std::fs::create_dir_all(&dir);
-    let store = AccountStore::open(dir.join("wallet.sqlite"), 2).unwrap();
+    // Wrong expected identity must fail closed without mutating SQLite.
+    let dir_bad = temp_dir("brc38-auth-wrong");
+    let _ = std::fs::create_dir_all(&dir_bad);
+    let store_bad = AccountStore::open(dir_bad.join("wallet.sqlite"), 2).unwrap();
+    let wrong_ik = format!("03{}", "99".repeat(32));
+    let wrong_policy = Brc38ImportPolicy {
+        expected_identity_key: Some(&wrong_ik),
+        require_identity_match: true,
+        ..Default::default()
+    };
+    let wrong_res = import_brc38_json_authenticated(&store_bad, json_str, 1_700_000_000_000, &wrong_policy);
+    assert!(wrong_res.is_err(), "mismatched root.user.identityKey must be rejected");
+    assert_eq!(store_bad.read_activity_page(None, 10).unwrap().rows.len(), 0);
+    drop(store_bad);
+    let _ = std::fs::remove_dir_all(&dir_bad);
+
+    // Matching root.user.identityKey must succeed under require_identity_match = true.
+    let dir_ok = temp_dir("brc38-auth-ok");
+    let _ = std::fs::create_dir_all(&dir_ok);
+    let store_ok = AccountStore::open(dir_ok.join("wallet.sqlite"), 2).unwrap();
     let ok_policy = Brc38ImportPolicy {
         expected_identity_key: Some(expected_ik),
         require_identity_match: true,
         ..Default::default()
     };
-    let res = import_brc38_json_authenticated(&store, json_str, 1_700_000_000_000, &ok_policy);
-    drop(store);
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(
-        res.is_ok(),
-        "BRC-38 user.identityKey binding bug: import_brc38_json_authenticated rejected valid BRC-38 v1 document: {:?}",
-        res.err()
-    );
+    let stats = import_brc38_json_authenticated(&store_ok, json_str, 1_700_000_000_000, &ok_policy)
+        .expect("valid BRC-38 v1 root.user.identityKey must pass authenticated import");
+    assert_eq!(stats.transactions, 1);
+    drop(store_ok);
+    let _ = std::fs::remove_dir_all(&dir_ok);
 }
 
 #[test]
-#[should_panic(expected = "TPNIL BRC-39 KDF ceiling divergence")]
-fn interop_02b_known_divergence_brc39_kdf_ceilings_passes15_lanes5() {
-    // TPNIL src/portability/brc39.mjs LIMITS: passes<=14, lanes<=4.
-    // HandCash handcash-primitives::brc39 sets MAX_ITERATIONS=20, MAX_PARALLELISM=16.
+fn interop_02b_brc39_kdf_ceilings_match_tpnil_spec() {
+    // BRC-39 §11.1 / TPNIL src/portability/brc39.mjs LIMITS: passes<=14, memoryKiB<=262144, lanes<=4.
     let raw = read_fixture_bytes("wallet-data/v1/all-categories.brc38.json");
     let json_str = std::str::from_utf8(&raw).unwrap();
     let pw = "LAB_SELF_TEST_ONLY-passphrase";
-    let passes15 = encrypt_brc39_with_params(
+
+    // Exporter must refuse parameters outside BRC-39 §11.1 ceilings.
+    assert!(encrypt_brc39_with_params(
         json_str,
         pw,
-        &Brc39Params {
-            iterations: 15,
-            memory_kib: 64,
-            parallelism: 1,
-        },
+        &Brc39Params { iterations: 15, memory_kib: 64, parallelism: 1 },
+    ).is_err());
+    assert!(encrypt_brc39_with_params(
+        json_str,
+        pw,
+        &Brc39Params { iterations: 1, memory_kib: 64, parallelism: 5 },
+    ).is_err());
+
+    // Boundary valid parameters (passes=14, lanes=4) must round-trip cleanly.
+    let boundary = encrypt_brc39_with_params(
+        json_str,
+        pw,
+        &Brc39Params { iterations: 14, memory_kib: 64, parallelism: 4 },
     )
-    .expect("encrypt with passes=15");
-    let res15 = decrypt_brc39(&passes15, pw);
-    assert!(
-        res15.is_err(),
-        "TPNIL BRC-39 KDF ceiling divergence: Rust decrypt_brc39 accepted passes=15 (TPNIL max is 14, HandCash MAX_ITERATIONS=20)"
-    );
+    .expect("encrypt at BRC-39 §11.1 upper boundary (14 / 4)");
+    assert_eq!(decrypt_brc39(&boundary, pw).expect("decrypt at 14 / 4"), json_str);
+
+    // Header-level refusal before KDF for passes=15, lanes=5, memoryKiB=262145, saltLen=7.
+    let mut passes15 = boundary.clone();
+    passes15[11..15].copy_from_slice(&15u32.to_be_bytes());
+    assert!(decrypt_brc39(&passes15, pw).is_err());
+
+    let mut lanes5 = boundary.clone();
+    lanes5[19] = 5;
+    assert!(decrypt_brc39(&lanes5, pw).is_err());
+
+    let mut mem_over = boundary.clone();
+    mem_over[15..19].copy_from_slice(&262_145u32.to_be_bytes());
+    assert!(decrypt_brc39(&mem_over, pw).is_err());
+
+    let mut short_salt = boundary.clone();
+    short_salt[9] = 7;
+    assert!(decrypt_brc39(&short_salt, pw).is_err());
 }
 
 // ── 3. BRC-62 / BRC-74 / BRC-95 Teranode WAB funding ──

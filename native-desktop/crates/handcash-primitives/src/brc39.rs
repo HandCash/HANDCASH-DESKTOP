@@ -31,10 +31,10 @@ pub const HASH_LENGTH: usize = 32;
 pub const SALT_LENGTH: usize = 32;
 pub const NONCE_LENGTH: usize = 32;
 
-/// Upper bounds matching BRC-39 §11.1 and `ARGON2ID_MAX_*` in wallet-engine so malicious files cannot OOM or CPU-DoS.
-pub const MAX_ITERATIONS: u32 = 20;
+/// Interoperability ceilings matching BRC-39 §11.1 and `BRC39_MAX_*` in wallet-engine so malicious files cannot OOM or CPU-DoS.
+pub const MAX_ITERATIONS: u32 = 14;
 pub const MAX_MEMORY_KIB: u32 = 262_144; // 256 MiB
-pub const MAX_PARALLELISM: u32 = 16;
+pub const MAX_PARALLELISM: u32 = 4;
 
 type Aes256Gcm32 = AesGcm<Aes256, U32>;
 type Aes256Gcm12 = AesGcm<Aes256, U12>;
@@ -382,7 +382,45 @@ mod tests {
         let doc = r#"{"brc":38,"schema":"brc-38","tables":{}}"#;
         let valid = encrypt_brc39_with_params(doc, "pw", &fast_params()).unwrap();
 
-        // Exceeding MAX_ITERATIONS (20) must fail immediately with InvalidHeader.
+        assert_eq!(MAX_ITERATIONS, 14);
+        assert_eq!(MAX_MEMORY_KIB, 262_144);
+        assert_eq!(MAX_PARALLELISM, 4);
+
+        // Exporter must refuse parameters outside BRC-39 §11.1 ceilings.
+        assert!(matches!(
+            encrypt_brc39_with_params(
+                doc,
+                "pw",
+                &Brc39Params { iterations: 15, memory_kib: 64, parallelism: 1 }
+            ),
+            Err(Brc39Error::InvalidHeader(_))
+        ));
+        assert!(matches!(
+            encrypt_brc39_with_params(
+                doc,
+                "pw",
+                &Brc39Params { iterations: 1, memory_kib: 64, parallelism: 5 }
+            ),
+            Err(Brc39Error::InvalidHeader(_))
+        ));
+
+        // Boundary valid parameters (iterations=14, parallelism=4) must round-trip cleanly.
+        let boundary = encrypt_brc39_with_params(
+            doc,
+            "pw",
+            &Brc39Params { iterations: MAX_ITERATIONS, memory_kib: 64, parallelism: MAX_PARALLELISM },
+        )
+        .unwrap();
+        assert_eq!(decrypt_brc39(&boundary, "pw").unwrap(), doc);
+
+        // Salt length < 8 must fail immediately with InvalidHeader (BRC-39 §11).
+        {
+            let mut buf = valid.clone();
+            buf[9] = 7;
+            assert!(matches!(decrypt_brc39(&buf, "pw"), Err(Brc39Error::InvalidHeader(_))));
+        }
+
+        // Exceeding MAX_ITERATIONS (14) must fail immediately with InvalidHeader.
         for bad_iters in [0u32, MAX_ITERATIONS + 1, 32, u32::MAX] {
             let mut buf = valid.clone();
             buf[11..15].copy_from_slice(&bad_iters.to_be_bytes());

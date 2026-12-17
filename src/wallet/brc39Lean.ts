@@ -11,9 +11,9 @@
  */
 import { errorText } from './errorText'
 import {
-  ARGON2ID_MAX_ITERATIONS,
-  ARGON2ID_MAX_MEMORY_KIB,
-  ARGON2ID_MAX_PARALLELISM,
+  BRC39_MAX_ITERATIONS,
+  BRC39_MAX_MEMORY_KIB,
+  BRC39_MAX_PARALLELISM,
   parseBRC38Json,
   type BRC38WalletData,
 } from '@handcash/wallet-engine'
@@ -128,15 +128,15 @@ export async function decryptBrc39Lean(bytes: Uint8Array, password: string): Pro
   }
   const saltLength = file[9]!
   const nonceLength = file[10]!
-  if (saltLength === 0) throw new Error('Invalid BRC-39 salt length')
+  if (saltLength < 8) throw new Error('Invalid BRC-39 salt length')
   if (nonceLength === 0) throw new Error('Invalid BRC-39 nonce length')
   const iterations = readUInt32BE(file, 11)
   const memoryKiB = readUInt32BE(file, 15)
   const parallelism = file[19]!
   if (file[20] !== HASH_LENGTH) throw new Error('Invalid BRC-39 Argon2id hashLength')
-  if (iterations <= 0 || iterations > ARGON2ID_MAX_ITERATIONS) throw new Error('Invalid BRC-39 Argon2id iterations')
-  if (parallelism <= 0 || parallelism > ARGON2ID_MAX_PARALLELISM) throw new Error('Invalid BRC-39 Argon2id parallelism')
-  if (memoryKiB < 8 * parallelism || memoryKiB > ARGON2ID_MAX_MEMORY_KIB) throw new Error('Invalid BRC-39 Argon2id memoryKiB')
+  if (iterations <= 0 || iterations > BRC39_MAX_ITERATIONS) throw new Error('Invalid BRC-39 Argon2id iterations')
+  if (parallelism <= 0 || parallelism > BRC39_MAX_PARALLELISM) throw new Error('Invalid BRC-39 Argon2id parallelism')
+  if (memoryKiB < 8 * parallelism || memoryKiB > BRC39_MAX_MEMORY_KIB) throw new Error('Invalid BRC-39 Argon2id memoryKiB')
   const payloadStart = HEADER_LENGTH + saltLength + nonceLength
   if (file.length <= payloadStart + TAG_LENGTH) throw new Error('Invalid BRC-39 ciphertext')
   const salt = file.slice(HEADER_LENGTH, HEADER_LENGTH + saltLength)

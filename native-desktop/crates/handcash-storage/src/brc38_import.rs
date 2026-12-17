@@ -207,6 +207,18 @@ fn declared_document_identities(root: &Value, tables: &serde_json::Map<String, V
             }
         }
     }
+    if let Some(s) = root
+        .get("user")
+        .and_then(|u| u.get("identityKey"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let lc = s.to_ascii_lowercase();
+        if !out.contains(&lc) {
+            out.push(lc);
+        }
+    }
     if let Some(users) = tables.get("users").and_then(Value::as_array) {
         for user in users {
             if let Some(s) = user.get("identityKey").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
@@ -1071,6 +1083,46 @@ mod tests {
         assert_eq!(store.balance_summary().unwrap().spendable_sats, 0);
         let page = store.read_activity_page(None, 10).unwrap();
         assert_eq!(page.rows[0].status, "signed");
+
+        // 4. Standard BRC-38 v1 root.user.identityKey binds identity under require_identity_match = true.
+        let txid_v1 = "ff".repeat(32);
+        let v1_matching_doc = serde_json::json!({
+            "brc": 38,
+            "title": "User Wallet Data Format",
+            "formatVersion": 1,
+            "user": { "userId": 1, "identityKey": owner_ik },
+            "tables": {
+                "transactions": [
+                    { "transactionId": 1, "txid": txid_v1, "status": "completed", "isOutgoing": false, "satoshis": 1000, "description": "BRC-38 v1" }
+                ],
+                "outputs": []
+            }
+        });
+        let v1_stats = import_brc38_json_authenticated(&store, &v1_matching_doc.to_string(), 3_000, &policy).unwrap();
+        assert_eq!(v1_stats.transactions, 1);
+
+        // 5. Mismatched root.user.identityKey (alone or conflicting with root.identityKey) must fail closed.
+        let txid_spoof = "cc".repeat(32);
+        let v1_wrong_user = serde_json::json!({
+            "brc": 38,
+            "formatVersion": 1,
+            "user": { "userId": 1, "identityKey": attacker_ik },
+            "tables": {
+                "transactions": [
+                    { "transactionId": 1, "txid": txid_spoof, "status": "completed", "isOutgoing": false, "satoshis": 99999, "description": "Spoofed v1" }
+                ],
+                "outputs": []
+            }
+        });
+        assert!(import_brc38_json_authenticated(&store, &v1_wrong_user.to_string(), 4_000, &policy).is_err());
+
+        let v1_conflicting_user = serde_json::json!({
+            "brc": 38,
+            "identityKey": owner_ik,
+            "user": { "userId": 1, "identityKey": attacker_ik },
+            "tables": { "transactions": [], "outputs": [] }
+        });
+        assert!(import_brc38_json_authenticated(&store, &v1_conflicting_user.to_string(), 4_000, &policy).is_err());
 
         let _ = std::fs::remove_file(&path);
     }
