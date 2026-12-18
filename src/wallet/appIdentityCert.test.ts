@@ -238,6 +238,52 @@ describe('hybrid identity-first app auth', () => {
     })
   })
 
+  it('grants first-party capabilities when live handshake is signed directly by a trusted HandCash key on any origin', () => {
+    const hcAuthority = PrivateKey.fromRandom()
+    const hcAuthorityKey = hcAuthority.toPublicKey().toString().toLowerCase()
+    const now = 1_760_000_000_000
+    const previewOrigin = 'https://preview-migrate.handcash.dev'
+
+    const { challenge } = issueAppAuthChallenge(previewOrigin, now)
+    const { appKey, signature } = signAppAuthHandshake(hcAuthority.toHex(), challenge, previewOrigin)
+
+    const verified = verifyAppAuthHandshake({
+      challenge,
+      appKey,
+      signature,
+      browserOrigin: previewOrigin,
+      now,
+      trustedCertifiers: [hcAuthorityKey],
+    })
+    expect(verified.kind).toBe('verified')
+    if (verified.kind !== 'verified') return
+
+    expect(verified.identity.tier).toBe('handcash-first-party')
+    expect(verified.identity.name).toBe('HandCash')
+    expect(isAuthorizedMigrationCaller(previewOrigin, verified.identity)).toBe(true)
+    expect(isAuthorizedHandleClaimCaller(previewOrigin, verified.identity)).toBe(true)
+
+    const caller = resolveBridgeCaller(
+      { origin: previewOrigin, 'x-handcash-app-session': verified.sessionToken },
+      { now },
+    )
+    expect(caller.kind).toBe('app')
+    if (caller.kind === 'app') {
+      expect(isAuthorizedMigrationCaller(caller.host, caller.identity)).toBe(true)
+      expect(isAuthorizedHandleClaimCaller(caller.host, caller.identity)).toBe(true)
+    }
+
+    // Session token cannot be replayed from another origin.
+    expect(
+      resolveBridgeCaller(
+        { origin: 'https://evil.example', 'x-handcash-app-session': verified.sessionToken },
+        { now },
+      ),
+    ).toMatchObject({ kind: 'refuse', reason: 'invalid-app-auth', authReason: 'session-origin-mismatch' })
+
+    revokeAppAuthSessions(verified.identity.principalKey)
+  })
+
   it('shows item, price, 5% market fee, and net seller payout in market confirmation summaries', () => {
     const listSummary = summarizeAction('createMarketListingAdvert', {
       outpoint: `${'a'.repeat(64)}_0`,

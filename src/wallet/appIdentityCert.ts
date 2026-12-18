@@ -445,12 +445,16 @@ export function verifyAppAuthHandshake(args: {
     authMode: 'live-handshake',
   }
 
+  const trusted = (args.trustedCertifiers ?? getTrustedHandCashAppCertifiers(now)).map((k) =>
+    k.toLowerCase(),
+  )
+
   if (args.cert !== undefined && args.cert !== null) {
     const certVerdict = verifyAppIdentityCertificate(args.cert, {
       browserOrigin: normOrigin || null,
       requireOriginMatch: false,
       now,
-      trustedCertifiers: args.trustedCertifiers,
+      trustedCertifiers: trusted,
       revokedSerials: args.revokedSerials,
     })
     if (certVerdict.kind === 'refuse') return certVerdict
@@ -460,6 +464,14 @@ export function verifyAppAuthHandshake(args: {
     identity = {
       ...certVerdict.identity,
       authMode: 'live-handshake',
+    }
+  } else if (trusted.includes(appKey)) {
+    identity = {
+      ...identity,
+      name: identity.name ?? 'HandCash',
+      certifier: appKey,
+      tier: 'handcash-first-party',
+      capabilities: [...KNOWN_FIRST_PARTY_CAPABILITIES] as FirstPartyCapability[],
     }
   }
 

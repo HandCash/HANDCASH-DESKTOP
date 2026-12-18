@@ -556,7 +556,7 @@ fn handle_app_auth_endpoint(
     let challenge = body.get("challenge").and_then(Value::as_str).unwrap_or_default();
     let app_key = body.get("appKey").and_then(Value::as_str).unwrap_or_default();
     let signature = body.get("signature").and_then(Value::as_str).unwrap_or_default();
-    let cert = body.get("cert");
+    let cert = body.get("cert").filter(|v| !v.is_null());
     let name = body.get("name").and_then(Value::as_str);
     match crate::app_identity_auth::verify_app_auth_handshake(
         Some(services),
@@ -3680,14 +3680,14 @@ fn dispatch_brc100_request_with_caller(
         }
         "beginHandCashImport" => {
             let origin = pre_resolved
-                .map(|c| c.caller_host.clone())
+                .map(|c| c.principal_key.clone())
                 .or_else(|| request_origin(headers))
                 .unwrap_or_default();
             begin_handcash_import(services, &origin, &summary)
         }
         "completeHandCashImport" => {
             let origin = pre_resolved
-                .map(|c| c.caller_host.clone())
+                .map(|c| c.principal_key.clone())
                 .or_else(|| request_origin(headers))
                 .unwrap_or_default();
             complete_handcash_import(services, &origin, &summary, &body)
@@ -5394,7 +5394,7 @@ fn migration_origin_denied_reply(origin: &str) -> BridgeReply {
     let host = normalize_origin_host(origin);
     let bare = host.split(':').next().unwrap_or(&host).to_ascii_lowercase();
     let is_local = bare == "localhost" || bare == "127.0.0.1";
-    let mut desc = "Migration methods are only available to HandCash web hosts.".to_string();
+    let mut desc = "Migration methods are only available to HandCash-certified apps or HandCash web hosts.".to_string();
     if is_local {
         desc.push_str(" Enable Settings -> Labs -> Local HandCash hosts to test from localhost.");
     }
@@ -9396,7 +9396,8 @@ mod brc100_extended_tests {
         assert!(is_migration_origin(&svc, "https://iae-app.handcash.io"));
         assert!(is_migration_origin(&svc, "https://market.handcash.io"));
 
-        // Release mode (allow_dev_hosts = false) strictly rejects preprod and localhost even if Labs is toggled.
+        // Release mode (allow_dev_hosts = false) strictly rejects preprod and localhost on the URL fallback;
+        // preprod and preview hosts authenticate via cryptographic app identity instead.
         assert!(!is_migration_origin_with_dev(&svc, "https://preprod-market.handcash.io", false));
         assert!(is_migration_origin_with_dev(&svc, "https://preprod-market.handcash.io", true));
 
@@ -9406,6 +9407,120 @@ mod brc100_extended_tests {
         assert!(is_migration_origin_with_dev(&svc, "http://localhost:5173", true));
         assert_eq!(is_migration_origin(&svc, "http://localhost:5173"), ALLOW_DEV_MIGRATION_HOSTS);
         assert_eq!(is_migration_origin(&svc, "https://preprod-market.handcash.io"), ALLOW_DEV_MIGRATION_HOSTS);
+
+        // Identity-based auth: live handshake signed directly by a trusted HandCash key
+        // authorizes migration & handle-claim from any origin (e.g. preprod or preview URLs)
+        // without relying on URL allowlists.
+        let hc_sk = SecretKeyBytes::random();
+        let hc_pk = hc_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let preview_origin = "https://preview-migrate.handcash.dev";
+        assert!(!is_migration_origin(&svc, preview_origin));
+        let challenge_res = super::handle_brc100_request(
+            &svc,
+            "POST",
+            "/appAuthChallenge",
+            &HashMap::from([("origin".into(), preview_origin.into())]),
+            "{}",
+        );
+        assert_eq!(challenge_res.status, 200, "appAuthChallenge: {}", challenge_res.body);
+        let ch_json: Value = serde_json::from_str(&challenge_res.body).unwrap();
+        let challenge = ch_json["challenge"].as_str().unwrap();
+        let preimage = crate::app_identity_auth::app_auth_handshake_preimage(challenge, Some(preview_origin), &hc_pk);
+        let sig = encode_hex(&sign_ecdsa_compact(&hc_sk, preimage.as_bytes()).unwrap());
+        let (session_token, _, verified_id) = crate::app_identity_auth::verify_app_auth_handshake(
+            Some(&svc),
+            challenge,
+            &hc_pk,
+            &sig,
+            None,
+            Some("HandCash"),
+            Some(preview_origin),
+            crate::state::now_ms(),
+            Some(std::slice::from_ref(&hc_pk)),
+        )
+        .unwrap();
+        assert!(verified_id.has_first_party_capability("migration"));
+        assert!(verified_id.has_first_party_capability("handle-claim"));
+        svc.save_connected_app(crate::state::ConnectedAppRecord {
+            origin: verified_id.principal_key.clone(),
+            name: "HandCash".into(),
+            connected_at: crate::state::now_ms(),
+            accept_incoming_funds: Some(true),
+            expires_at: None,
+        })
+        .unwrap();
+
+        let owner = svc.current_session_summary().unwrap();
+        for endpoint in [
+            "getLegacyAddress",
+            "beginHandCashImport",
+            "claimCloudHandle",
+            "clearClaimedCloudHandle",
+        ] {
+            assert!(
+                pre_dispatch_refusal(&svc, &owner, &verified_id.principal_key, preview_origin, Some(&verified_id), endpoint, &json!({})).is_none(),
+                "{endpoint} must pass via first-party identity on {preview_origin}"
+            );
+        }
+        let id_headers = HashMap::from([
+            ("origin".into(), preview_origin.into()),
+            ("x-handcash-app-session".into(), session_token.clone()),
+        ]);
+        let r = super::handle_brc100_request(&svc, "POST", "/getLegacyAddress", &id_headers, "{}");
+        assert_eq!(r.status, 200, "identity getLegacyAddress: {}", r.body);
+        let r = super::handle_brc100_request(&svc, "POST", "/beginHandCashImport", &id_headers, "{}");
+        assert_eq!(r.status, 200, "identity beginHandCashImport: {}", r.body);
+
+        // Replaying the session token from another browser origin fails closed.
+        let stolen_headers = HashMap::from([
+            ("origin".into(), "https://evil.example".into()),
+            ("x-handcash-app-session".into(), session_token),
+        ]);
+        let stolen = super::handle_brc100_request(&svc, "POST", "/beginHandCashImport", &stolen_headers, "{}");
+        assert_eq!(stolen.status, 403);
+        assert!(stolen.body.contains("INVALID_APP_AUTH"));
+
+        // Untrusted key completing live handshake on a non-allowlisted origin is refused for migration.
+        let rogue_sk = SecretKeyBytes::random();
+        let rogue_pk = rogue_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let ch2 = super::handle_brc100_request(
+            &svc,
+            "POST",
+            "/appAuthChallenge",
+            &HashMap::from([("origin".into(), preview_origin.into())]),
+            "{}",
+        );
+        assert_eq!(ch2.status, 200, "ch2: {}", ch2.body);
+        let ch2_str = serde_json::from_str::<Value>(&ch2.body).unwrap()["challenge"].as_str().unwrap().to_string();
+        let p2 = crate::app_identity_auth::app_auth_handshake_preimage(&ch2_str, Some(preview_origin), &rogue_pk);
+        let s2 = encode_hex(&sign_ecdsa_compact(&rogue_sk, p2.as_bytes()).unwrap());
+        let v2 = super::handle_brc100_request(
+            &svc,
+            "POST",
+            "/appAuthVerify",
+            &HashMap::from([("origin".into(), preview_origin.into())]),
+            &json!({ "challenge": ch2_str, "appKey": rogue_pk, "signature": s2, "cert": null }).to_string(),
+        );
+        assert_eq!(v2.status, 200, "untrusted handshake still authenticates as session-bound: {}", v2.body);
+        let v2_json: Value = serde_json::from_str(&v2.body).unwrap();
+        let rogue_tok = v2_json["sessionToken"].as_str().unwrap().to_string();
+        let rogue_principal = v2_json["principalKey"].as_str().unwrap().to_string();
+        svc.save_connected_app(crate::state::ConnectedAppRecord {
+            origin: rogue_principal,
+            name: "Rogue".into(),
+            connected_at: crate::state::now_ms(),
+            accept_incoming_funds: Some(true),
+            expires_at: None,
+        })
+        .unwrap();
+        let rogue_headers = HashMap::from([
+            ("origin".into(), preview_origin.into()),
+            ("x-handcash-app-session".into(), rogue_tok),
+        ]);
+        let denied = super::handle_brc100_request(&svc, "POST", "/beginHandCashImport", &rogue_headers, "{}");
+        assert_eq!(denied.status, 403, "rogue beginHandCashImport: {}", denied.body);
+        assert!(denied.body.contains("MIGRATION_ORIGIN_DENIED"));
+        crate::app_identity_auth::revoke_app_auth_sessions(None);
 
         // completeHandCashImport requires explicit user consent.
         assert!(sensitive_method("completeHandCashImport"));

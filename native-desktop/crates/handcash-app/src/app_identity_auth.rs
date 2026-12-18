@@ -477,13 +477,19 @@ pub fn verify_app_auth_handshake(
         serial_number: None,
     };
 
+    let trusted = match explicit_certifiers {
+        Some(c) => c.to_vec(),
+        None => services
+            .map(|s| get_trusted_handcash_app_certifiers(s, now))
+            .unwrap_or_else(|| {
+                crate::service_directory::HANDCASH_PINNED_ROOT_KEYS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            }),
+    };
+
     if let Some(cert_val) = cert {
-        let trusted = match explicit_certifiers {
-            Some(c) => c.to_vec(),
-            None => services
-                .map(|s| get_trusted_handcash_app_certifiers(s, now))
-                .unwrap_or_else(|| crate::service_directory::HANDCASH_PINNED_ROOT_KEYS.iter().map(|s| s.to_string()).collect()),
-        };
         let mut verified_cert = verify_app_identity_certificate(
             cert_val,
             if norm_origin.is_empty() { None } else { Some(norm_origin.as_str()) },
@@ -499,6 +505,16 @@ pub fn verify_app_auth_handshake(
         }
         verified_cert.auth_mode = "live-handshake";
         identity = verified_cert;
+    } else if trusted.iter().any(|k| k.eq_ignore_ascii_case(&app_key_lower)) {
+        identity.certifier = Some(app_key_lower.clone());
+        identity.tier = AppTrustTier::HandcashFirstParty;
+        identity.capabilities = KNOWN_FIRST_PARTY_CAPABILITIES
+            .iter()
+            .map(|c| (*c).to_string())
+            .collect();
+        if identity.name.is_none() {
+            identity.name = Some("HandCash".to_string());
+        }
     }
 
     if let Some(ref display_name) = identity.name {
@@ -784,5 +800,45 @@ mod tests {
             resolve_app_auth_session(&token, None, now),
             AppIdentityResolution::Refuse { reason: "invalid-session", .. }
         ));
+    }
+
+    #[test]
+    fn direct_handshake_with_trusted_handcash_key_grants_first_party_on_any_origin() {
+        let hc_sk = SecretKeyBytes::random();
+        let hc_pk = hc_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let now = 1_760_000_000_000i64;
+        let origin = "https://preprod-market.handcash.io";
+
+        let (challenge, _) = issue_app_auth_challenge(Some(origin), now);
+        let preimage = app_auth_handshake_preimage(&challenge, Some(origin), &hc_pk);
+        let sig = encode_hex(&sign_ecdsa_compact(&hc_sk, preimage.as_bytes()).unwrap());
+
+        let (token, _, identity) = verify_app_auth_handshake(
+            None,
+            &challenge,
+            &hc_pk,
+            &sig,
+            None,
+            None,
+            Some(origin),
+            now,
+            Some(std::slice::from_ref(&hc_pk)),
+        )
+        .unwrap();
+        assert_eq!(identity.tier, AppTrustTier::HandcashFirstParty);
+        assert_eq!(identity.name.as_deref(), Some("HandCash"));
+        assert!(identity.has_first_party_capability("migration"));
+        assert!(identity.has_first_party_capability("handle-claim"));
+
+        assert!(matches!(
+            resolve_app_auth_session(&token, Some(origin), now),
+            AppIdentityResolution::Verified(ref id) if id.has_first_party_capability("migration")
+        ));
+        assert!(matches!(
+            resolve_app_auth_session(&token, Some("https://evil.example"), now),
+            AppIdentityResolution::Refuse { reason: "session-origin-mismatch", .. }
+        ));
+
+        revoke_app_auth_sessions(Some(&identity.principal_key));
     }
 }
