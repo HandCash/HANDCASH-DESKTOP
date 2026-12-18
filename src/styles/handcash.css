@@ -286,11 +286,13 @@ body {
   box-shadow: 0 0 20px -6px hsl(var(--primary) / 0.45);
 }
 
-/* The mark is a transparent-background glyph. On paper, keep HandCash green
-   without blacking it out; on dark, keep neon green on the black plate. */
+/* Keep the black rounded plate + neon green mark in light mode (matching the
+   dark titlebar and app icon) so the mark stays crisp on paper and tinted themes. */
 html[data-aeon-mode='light'] .brand-logo-mark {
-  background: transparent;
-  box-shadow: none;
+  background: #000;
+  padding: 3px;
+  box-sizing: border-box;
+  box-shadow: 0 1px 3px rgba(20, 24, 20, 0.22);
 }
 
 .brand-mark {
@@ -17002,7 +17004,7 @@ html:is(.platform-mobile, .layout-compact) .chat-shell--fullscreen[data-aeon-sta
 }
 
 /* —— Light sheet: surfaces that were authored as literal near-black ——
-   .brand-logo-mark is deliberately absent: it goes fully transparent above. */
+   .brand-logo-mark keeps its black rounded plate with neon green mark above. */
 html[data-aeon-mode='light'] .app-avatar {
   background: hsl(var(--secondary));
 }

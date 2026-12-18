@@ -80,19 +80,35 @@ pub static HANDCASH_AEON_CSS: LazyLock<String> = LazyLock::new(|| {
     compact_css_lines(&css)
 });
 
-static DARK_THEME_OVERRIDE_CSS: LazyLock<String> =
-    LazyLock::new(|| compact_css_lines(&build_theme_override_css(&ResolvedTheme::dark_handcash())));
-static LIGHT_THEME_OVERRIDE_CSS: LazyLock<String> =
-    LazyLock::new(|| compact_css_lines(&build_theme_override_css(&ResolvedTheme::light_handcash())));
+static DARK_THEME_OVERRIDE_CSS: LazyLock<std::sync::Arc<str>> = LazyLock::new(|| {
+    std::sync::Arc::from(compact_css_lines(&build_theme_override_css(&ResolvedTheme::dark_handcash())))
+});
+static LIGHT_THEME_OVERRIDE_CSS: LazyLock<std::sync::Arc<str>> = LazyLock::new(|| {
+    std::sync::Arc::from(compact_css_lines(&build_theme_override_css(&ResolvedTheme::light_handcash())))
+});
+static CUSTOM_THEME_OVERRIDE_CSS:
+    LazyLock<std::sync::Mutex<Option<(ResolvedTheme, std::sync::Arc<str>)>>> =
+    LazyLock::new(|| std::sync::Mutex::new(None));
 
-/// Return pre-built theme override CSS without per-render formatting for standard dark/light themes.
-pub fn cached_theme_override_css(t: &ResolvedTheme) -> std::borrow::Cow<'static, str> {
+/// Return pre-built theme override CSS without per-render formatting for dark, light, and active Omarchy themes.
+pub fn cached_theme_override_css(t: &ResolvedTheme) -> std::sync::Arc<str> {
     if *t == ResolvedTheme::dark_handcash() {
-        std::borrow::Cow::Borrowed(DARK_THEME_OVERRIDE_CSS.as_str())
+        std::sync::Arc::clone(&DARK_THEME_OVERRIDE_CSS)
     } else if *t == ResolvedTheme::light_handcash() {
-        std::borrow::Cow::Borrowed(LIGHT_THEME_OVERRIDE_CSS.as_str())
+        std::sync::Arc::clone(&LIGHT_THEME_OVERRIDE_CSS)
     } else {
-        std::borrow::Cow::Owned(compact_css_lines(&build_theme_override_css(t)))
+        let mut slot = CUSTOM_THEME_OVERRIDE_CSS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_theme, css)) = slot.as_ref() {
+            if cached_theme == t {
+                return std::sync::Arc::clone(css);
+            }
+        }
+        let built: std::sync::Arc<str> =
+            std::sync::Arc::from(compact_css_lines(&build_theme_override_css(t)));
+        *slot = Some((t.clone(), std::sync::Arc::clone(&built)));
+        built
     }
 }
 
@@ -458,10 +474,97 @@ impl ResolvedTheme {
             AppearancePreference::Light => Self::light_handcash(),
         }
     }
+
+    /// Map a `handcash_shell::omarchy_theme::read_omarchy_theme()` snapshot onto HandCash tokens,
+    /// matching `src/wallet/omarchyTheme.ts` (`omarchyPalette` + `lightSurfaces`) 1:1.
+    pub fn from_omarchy_snapshot(snap: &serde_json::Value) -> Option<Self> {
+        if snap.get("detected").and_then(|v| v.as_bool()) != Some(true) {
+            return None;
+        }
+        let colors = snap.get("colors")?;
+        let str_or = |key: &str, fallback: &str| -> String {
+            colors
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback)
+                .to_string()
+        };
+        let is_light = colors.get("mode").and_then(|v| v.as_str()) == Some("light");
+        let name = str_or("name", "Omarchy");
+        let background = str_or("background", if is_light { "#fafbfa" } else { "#1a1b26" });
+        let dark_bg = str_or("darkBackground", &background);
+        let darker_bg = str_or("darkerBackground", &background);
+        let lighter_bg = str_or("lighterBackground", &background);
+        let foreground = str_or("foreground", if is_light { "#1a1f1a" } else { "#a9b1d6" });
+        let dark_fg = str_or("darkForeground", "#6e7687");
+        let light_fg = str_or("lightForeground", if is_light { "#403e3c" } else { "#a9b1d6" });
+        let bright_fg = str_or("brightForeground", if is_light { "#1a1f1a" } else { "#c0caf5" });
+        let accent = str_or("accent", if is_light { "#0c8f3e" } else { "#57ff97" });
+        let muted_raw = str_or("muted", "#414868");
+        let selection = str_or("selection", "#292e42");
+        let red = str_or("red", "#f87171");
+        let green = str_or("green", if is_light { "#40a02b" } else { "#9ece6a" });
+
+        if is_light {
+            let bg = background;
+            let surface = if is_light_hex(&bg) && relative_luminance(&bg) > 0.92 {
+                dark_bg.clone()
+            } else {
+                "#ffffff".to_string()
+            };
+            let surface_raised = dark_bg;
+            let border = if relative_luminance(&muted_raw) < 0.45 && !selection.is_empty() {
+                selection.clone()
+            } else {
+                muted_raw
+            };
+            let muted = pick_muted_ink(&bg, &[&light_fg, &foreground, &dark_fg], &bright_fg, 4.5);
+            let accent_dim = format!("rgba({}, 0.14)", hex_to_rgb_channels(&accent));
+            Some(Self {
+                mode: AeonMode::Light,
+                omarchy_name: Some(name),
+                bg,
+                surface,
+                surface_raised,
+                border,
+                text: bright_fg,
+                muted,
+                accent,
+                accent_dim,
+                danger: red,
+                green,
+                selection,
+            })
+        } else {
+            let bg = darker_bg;
+            let muted = pick_muted_ink(&bg, &[&light_fg, &foreground, &bright_fg], &bright_fg, 4.2);
+            let accent_dim = format!("rgba({}, 0.18)", hex_to_rgb_channels(&accent));
+            Some(Self {
+                mode: AeonMode::Dark,
+                omarchy_name: Some(name),
+                bg,
+                surface: background,
+                surface_raised: lighter_bg,
+                border: selection.clone(),
+                text: bright_fg,
+                muted,
+                accent,
+                accent_dim,
+                danger: red,
+                green,
+                selection,
+            })
+        }
+    }
 }
 
 pub fn read_resolved_theme() -> ResolvedTheme {
     let snap = omarchy_theme::read_omarchy_theme();
+    if let Some(omarchy) = ResolvedTheme::from_omarchy_snapshot(&snap) {
+        return omarchy;
+    }
     let is_light = snap
         .get("colors")
         .and_then(|c| c.get("mode"))
@@ -474,14 +577,81 @@ pub fn read_resolved_theme() -> ResolvedTheme {
     }
 }
 
-fn hex_to_hsl_channels(hex: &str) -> String {
-    let clean = hex.trim().trim_start_matches('#');
-    if clean.len() != 6 {
-        return "0 0% 0%".into();
+fn parse_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let raw = hex.trim().trim_start_matches('#');
+    match raw.len() {
+        3 => {
+            let dup = |i: usize| -> Option<u8> {
+                let d = u8::from_str_radix(raw.get(i..i + 1)?, 16).ok()?;
+                Some(d * 17)
+            };
+            Some((dup(0)?, dup(1)?, dup(2)?))
+        }
+        6 | 8 => {
+            let byte = |i: usize| u8::from_str_radix(raw.get(i..i + 2)?, 16).ok();
+            Some((byte(0)?, byte(2)?, byte(4)?))
+        }
+        _ => None,
     }
-    let r = u8::from_str_radix(&clean[0..2], 16).unwrap_or(0) as f64 / 255.0;
-    let g = u8::from_str_radix(&clean[2..4], 16).unwrap_or(0) as f64 / 255.0;
-    let b = u8::from_str_radix(&clean[4..6], 16).unwrap_or(0) as f64 / 255.0;
+}
+
+fn channel_luminance(c: u8) -> f64 {
+    let s = c as f64 / 255.0;
+    if s <= 0.03928 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(hex: &str) -> f64 {
+    let Some((r, g, b)) = parse_rgb(hex) else {
+        return 0.0;
+    };
+    0.2126 * channel_luminance(r) + 0.7152 * channel_luminance(g) + 0.0722 * channel_luminance(b)
+}
+
+fn contrast_ratio(a: &str, b: &str) -> f64 {
+    let l1 = relative_luminance(a);
+    let l2 = relative_luminance(b);
+    let hi = l1.max(l2);
+    let lo = l1.min(l2);
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn best_on_color<'a>(on: &str, dark: &'a str, light: &'a str) -> &'a str {
+    if contrast_ratio(on, dark) >= contrast_ratio(on, light) {
+        dark
+    } else {
+        light
+    }
+}
+
+fn pick_muted_ink(bg: &str, candidates: &[&str], fallback: &str, min_ratio: f64) -> String {
+    for &c in candidates {
+        if !c.is_empty() && contrast_ratio(c, bg) >= min_ratio {
+            return c.to_string();
+        }
+    }
+    for &c in candidates {
+        if !c.is_empty() && contrast_ratio(c, bg) >= 3.0 {
+            return c.to_string();
+        }
+    }
+    fallback.to_string()
+}
+
+fn is_light_hex(hex: &str) -> bool {
+    relative_luminance(hex) > 0.55
+}
+
+fn hex_to_hsl_channels(hex: &str) -> String {
+    let Some((r8, g8, b8)) = parse_rgb(hex) else {
+        return "0 0% 0%".into();
+    };
+    let r = r8 as f64 / 255.0;
+    let g = g8 as f64 / 255.0;
+    let b = b8 as f64 / 255.0;
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     let l = (max + min) / 2.0;
@@ -571,9 +741,68 @@ pub fn build_theme_override_css(t: &ResolvedTheme) -> String {
     let sel_hsl = hex_to_hsl_channels(&t.selection);
     let green_hsl = hex_to_hsl_channels(&t.green);
     let danger_hsl = hex_to_hsl_channels(&t.danger);
+    let accent_hsl = hex_to_hsl_channels(&t.accent);
+    let is_omarchy = t.omarchy_name.is_some();
 
-    let dark_extra = format!(
-        r#"
+    let dropdown_bg = if is_omarchy { t.surface.as_str() } else { "#000000" };
+    let dropdown_border = if is_omarchy { "var(--hc-border)" } else { "#2c2c34" };
+    let light_dropdown_bg = if is_omarchy { t.surface.as_str() } else { "#ffffff" };
+    let card_bg = if is_omarchy { t.surface.as_str() } else { "#141418" };
+    let card_border = if is_omarchy { "var(--hc-border)" } else { "#2b2b34" };
+
+    let dark_extra = if is_omarchy {
+        let accent_ink = best_on_color(&t.accent, &t.bg, &t.text);
+        format!(
+            r#"
+  color-scheme: dark;
+  --hc-field: {surface_raised};
+  --hc-deep: {bg};
+  --hc-glow: {bg};
+  --hc-nav-select: {selection};
+  --hc-nav-unselected: {bg};
+  --hc-nav-chrome: {selection};
+  --wallet-nav-select: {surface};
+  --wallet-nav-unselected: {bg};
+  --hc-nav-selected-ink: {text};
+  --hc-select-3d-bg: {surface};
+  --hc-select-3d: linear-gradient(180deg, color-mix(in srgb, {surface_raised} 92%, #ffffff) 0%, {surface} 47%, {bg} 53%, {surface} 100%);
+  --hc-select-3d-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 1px 2px rgba(0, 0, 0, 0.55);
+  --hc-select-3d-top: color-mix(in srgb, {text} 18%, {border});
+  --hc-select-3d-bottom: {bg};
+  --hc-unselected-plate: {bg};
+  --hc-unselected-plate-hover: color-mix(in oklab, var(--hc-text) 7%, var(--hc-unselected-plate));
+  --hc-unselected-ink: {muted};
+  --wallet-nav-pill-radius: calc(var(--radius, 0.5rem) * 1.75);
+  --hc-sunken-soft: color-mix(in srgb, #000 28%, transparent);
+  --hc-sunken: color-mix(in srgb, #000 36%, transparent);
+  --hc-sunken-strong: color-mix(in srgb, #000 46%, transparent);
+  --hc-hover: color-mix(in srgb, #fff 5%, transparent);
+  --hc-accent-ink: {accent_ink};
+  --hc-positive: {green};
+  --hc-info: #b7d4ff;
+  --hc-gold: #ffd983;
+  --hc-gold-soft: #ffe3a0;
+  --hc-claimed: #e0b35a;
+  --coin-bsv: #eab300;
+  --coin-ltc: #3660a3;
+  --coin-bch: #0ac18e;
+  --coin-btc: #f7931a;
+  --coin-doge: #c2a633;
+  --coin-arc-usd: #2775ca;
+"#,
+            bg = t.bg,
+            surface = t.surface,
+            surface_raised = t.surface_raised,
+            border = t.border,
+            text = t.text,
+            muted = t.muted,
+            selection = t.selection,
+            green = t.green,
+            accent_ink = accent_ink,
+        )
+    } else {
+        format!(
+            r#"
   color-scheme: dark;
   --hc-field: #080808;
   --hc-deep: {bg};
@@ -610,15 +839,91 @@ pub fn build_theme_override_css(t: &ResolvedTheme) -> String {
   --coin-doge: #c2a633;
   --coin-arc-usd: #2775ca;
 "#,
-        bg = t.bg,
-    );
+            bg = t.bg,
+        )
+    };
 
-    let (primary_hsl, primary_fg_hsl, accent_deep, mode_extra) = if t.mode == AeonMode::Light {
-        (
-            fg_hsl.clone(),
-            "0 0% 100%".to_string(),
-            "#0a3d22",
-            r#"
+    let (primary_hsl, primary_fg_hsl, ring_hsl, accent_deep, mode_extra) = if t.mode == AeonMode::Light {
+        if is_omarchy {
+            let primary_fg_hex = best_on_color(&t.text, "#0a0a0a", "#ffffff");
+            let accent_ink_hex = best_on_color(&t.accent, "#0a0a0a", "#ffffff");
+            (
+                fg_hsl.clone(),
+                hex_to_hsl_channels(primary_fg_hex),
+                accent_hsl.clone(),
+                "#0a3d22",
+                format!(
+                    r#"
+  color-scheme: light;
+  --hc-brand: {green_hsl};
+  --hc-glow: {bg};
+  --hc-nav-select: {selection};
+  --hc-nav-unselected: {surface};
+  --hc-nav-chrome: {selection};
+  --wallet-nav-select: {selection};
+  --wallet-nav-unselected: {surface};
+  --hc-nav-selected-ink: {text};
+  --hc-select-3d-bg: {selection};
+  --hc-select-3d: linear-gradient(180deg, color-mix(in srgb, {surface} 94%, #ffffff) 0%, {surface_raised} 47%, {selection} 53%, {surface_raised} 100%);
+  --hc-select-3d-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), 0 1px 2px rgba(20, 24, 20, 0.10);
+  --hc-select-3d-top: {surface};
+  --hc-select-3d-bottom: {border};
+  --hc-unselected-plate: {surface};
+  --hc-unselected-plate-hover: color-mix(in oklab, var(--hc-text) 4%, var(--hc-unselected-plate));
+  --hc-unselected-ink: {muted};
+  --wallet-nav-pill-radius: calc(var(--radius, 0.5rem) * 1.75);
+  --hc-cta: #38cb7b;
+  --hc-cta-ink: #0a120e;
+  --hc-sunken-soft: color-mix(in srgb, var(--hc-text) 4%, transparent);
+  --hc-sunken: color-mix(in srgb, var(--hc-text) 6%, transparent);
+  --hc-sunken-strong: color-mix(in srgb, var(--hc-text) 9%, transparent);
+  --hc-field: {surface};
+  --hc-hover: color-mix(in srgb, var(--hc-text) 5%, transparent);
+  --hc-deep: {surface};
+  --hc-accent-deep: #0a3d22;
+  --hc-accent: {accent};
+  --hc-accent-2: {accent};
+  --hc-accent-dim: {accent_dim};
+  --hc-accent-ink: {accent_ink};
+  --hc-success: {green};
+  --hc-positive: {green};
+  --hc-warn: #9a6700;
+  --hc-error: #b91c1c;
+  --hc-down: #dc2626;
+  --hc-fail: #b91c1c;
+  --hc-info: #1d4ed8;
+  --hc-gold: #9a6700;
+  --hc-gold-soft: #8a5b0a;
+  --hc-claimed: #9a6700;
+  --hc-shadow: 0 16px 36px -14px rgba(20, 24, 20, 0.1);
+  --coin-bsv: #af8600;
+  --coin-ltc: #345d9d;
+  --coin-bch: #089f75;
+  --coin-btc: #cf7507;
+  --coin-doge: #a28a2b;
+  --coin-arc-usd: #2775ca;
+"#,
+                    green_hsl = green_hsl,
+                    bg = t.bg,
+                    surface = t.surface,
+                    surface_raised = t.surface_raised,
+                    border = t.border,
+                    text = t.text,
+                    muted = t.muted,
+                    selection = t.selection,
+                    accent = t.accent,
+                    accent_dim = t.accent_dim,
+                    accent_ink = accent_ink_hex,
+                    green = t.green,
+                ),
+            )
+        } else {
+            (
+                fg_hsl.clone(),
+                "0 0% 100%".to_string(),
+                fg_hsl.clone(),
+                "#0a3d22",
+                r#"
   color-scheme: light;
   --hc-brand: 148 72% 14%;
   --hc-glow: radial-gradient(ellipse 70% 50% at 50% -20%, rgba(10, 61, 34, 0.08), transparent 55%), radial-gradient(ellipse 40% 30% at 90% 100%, rgba(10, 61, 34, 0.04), transparent 50%), #fafbfa;
@@ -668,12 +973,19 @@ pub fn build_theme_override_css(t: &ResolvedTheme) -> String {
   --coin-doge: #a28a2b;
   --coin-arc-usd: #2775ca;
 "#
-            .to_string(),
-        )
+                .to_string(),
+            )
+        }
     } else {
+        let dark_primary_fg = if is_omarchy {
+            hex_to_hsl_channels(best_on_color(&t.accent, &t.bg, &t.text))
+        } else {
+            "0 0% 8%".to_string()
+        };
         (
-            hex_to_hsl_channels(&t.accent),
-            "0 0% 8%".to_string(),
+            accent_hsl.clone(),
+            dark_primary_fg,
+            accent_hsl,
             "#57ff97",
             dark_extra,
         )
@@ -705,7 +1017,7 @@ pub fn build_theme_override_css(t: &ResolvedTheme) -> String {
   --destructive: {danger_hsl};
   --border: {border_hsl};
   --input: {border_hsl};
-  --ring: {primary_hsl};
+  --ring: {ring_hsl};
   --hc-brand: {green_hsl};
   --hc-success: hsl(var(--hc-brand));
   --hc-accent-deep: {accent_deep};
@@ -791,6 +1103,18 @@ html, body {{
 .brand-wordmark-svg {{
   display: block;
   color: var(--hc-text);
+}}
+/* HandCashBrandMark bundles handcash-logo-black-green.png (black rounded squircle + neon green mark),
+   so avoid double-padding in Rust while giving light mode a crisp lift matching handcash.css. */
+.brand-logo-mark {{
+  background: transparent;
+  padding: 0;
+  border-radius: var(--hc-radius);
+}}
+[data-aeon-mode="light"] .brand-logo-mark {{
+  background: transparent;
+  padding: 0;
+  box-shadow: 0 1px 3px rgba(20, 24, 20, 0.22);
 }}
 /* Inverted navigation pill & action bar: the outer pill carries the continuous sleek obsidian 3D
    bevel so the section label/crumbs and selected tab are incorporated into one surface; unselected
@@ -1547,14 +1871,14 @@ textarea,
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 6px;
-  background-color: #000000;
+  background-color: {dropdown_bg};
   background-image: none;
-  border: 1.5px solid #2c2c34;
+  border: 1.5px solid {dropdown_border};
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 12px 32px rgba(0, 0, 0, 0.85);
   animation: none;
 }}
 [data-aeon-mode="light"] .wallet-account-dropdown {{
-  background-color: #ffffff;
+  background-color: {light_dropdown_bg};
   border-color: var(--hc-border);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 10px 28px rgba(20, 24, 20, 0.14);
 }}
@@ -1588,8 +1912,8 @@ textarea,
   display: flex;
   flex-direction: column;
   gap: 8px;
-  background-color: #000000;
-  border: 1.5px solid #2c2c34;
+  background-color: {dropdown_bg};
+  border: 1.5px solid {dropdown_border};
   border-radius: var(--hc-radius);
   color: var(--hc-text);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 12px 32px rgba(0, 0, 0, 0.85);
@@ -1598,14 +1922,14 @@ textarea,
 }}
 [data-aeon-mode="light"] [data-aeon-scope="popover"][data-aeon-part="content"],
 [data-aeon-mode="light"] .panel-search-popover-content {{
-  background-color: #ffffff;
+  background-color: {light_dropdown_bg};
   border-color: var(--hc-border);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 10px 28px rgba(20, 24, 20, 0.14);
 }}
 [data-aeon-scope="tooltip"][data-aeon-part="content"],
 [data-aeon-scope="tooltip"][data-aeon-part="content"][data-aeon-native-popup="true"] {{
-  background-color: #000000;
-  border: 1px solid #2c2c34;
+  background-color: {dropdown_bg};
+  border: 1px solid {dropdown_border};
   border-radius: var(--hc-radius-sm, 6px);
   color: var(--hc-text);
   font-family: var(--hc-font);
@@ -1614,14 +1938,14 @@ textarea,
 }}
 [data-aeon-mode="light"] [data-aeon-scope="tooltip"][data-aeon-part="content"],
 [data-aeon-mode="light"] [data-aeon-scope="tooltip"][data-aeon-part="content"][data-aeon-native-popup="true"] {{
-  background-color: #ffffff;
+  background-color: {light_dropdown_bg};
   border-color: var(--hc-border);
   color: var(--hc-text);
   box-shadow: 0 6px 18px rgba(20, 24, 20, 0.14);
 }}
 [data-aeon-scope="select"][data-aeon-part="content"][data-aeon-native-popup="true"] {{
-  background-color: #000000;
-  border: 1.5px solid #2c2c34;
+  background-color: {dropdown_bg};
+  border: 1.5px solid {dropdown_border};
   border-radius: var(--hc-radius);
   color: var(--hc-text);
   font-family: var(--hc-font);
@@ -1629,7 +1953,7 @@ textarea,
   animation: none;
 }}
 [data-aeon-mode="light"] [data-aeon-scope="select"][data-aeon-part="content"][data-aeon-native-popup="true"] {{
-  background-color: #ffffff;
+  background-color: {light_dropdown_bg};
   border-color: var(--hc-border);
   color: var(--hc-text);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 10px 28px rgba(20, 24, 20, 0.14);
@@ -1758,12 +2082,12 @@ textarea,
   display: grid;
   justify-items: stretch;
   text-align: left;
-  background-color: #000000;
+  background-color: {dropdown_bg};
   padding: 6px;
   box-sizing: border-box;
 }}
 [data-aeon-mode="light"] [data-aeon-scope="ticker-coins"] {{
-  background-color: #ffffff;
+  background-color: {light_dropdown_bg};
 }}
 [data-aeon-scope="ticker-coins"] [data-aeon-part="list"] {{
   width: 100%;
@@ -2555,13 +2879,13 @@ textarea,
 .collectables-grid > .collectable-card {{
   position: relative;
   min-width: 0;
-  background-color: #141418;
-  border: 1px solid #2b2b34;
+  background-color: {card_bg};
+  border: 1px solid {card_border};
   border-radius: var(--hc-radius);
   overflow: hidden;
 }}
 [data-aeon-mode="light"] .collectables-grid > .collectable-card {{
-  background-color: #ffffff;
+  background-color: {light_dropdown_bg};
   border-color: var(--hc-border);
 }}
 .collectables-grid .collectable-card .collection-grid-main {{
@@ -4163,5 +4487,92 @@ mod tests {
             assert!(wv.contains("animation: aeon-shell-rise 90ms"));
             assert!(wv.contains("animation: none !important;"));
         }
+    }
+
+    #[test]
+    fn omarchy_system_theme_and_light_brand_logo_parity() {
+        let dark_snap = serde_json::json!({
+            "ok": true,
+            "detected": true,
+            "colors": {
+                "mode": "dark",
+                "name": "Tokyo Night",
+                "background": "#1a1b26",
+                "darkBackground": "#16161e",
+                "darkerBackground": "#13141c",
+                "lighterBackground": "#24283b",
+                "foreground": "#a9b1d6",
+                "darkForeground": "#565f89",
+                "lightForeground": "#9aa5ce",
+                "brightForeground": "#c0caf5",
+                "accent": "#7aa2f7",
+                "muted": "#414868",
+                "selection": "#292e42",
+                "red": "#f7768e",
+                "green": "#9ece6a",
+            }
+        });
+        let omarchy_dark = ResolvedTheme::from_omarchy_snapshot(&dark_snap).expect("omarchy dark");
+        assert_eq!(omarchy_dark.mode, AeonMode::Dark);
+        assert_eq!(omarchy_dark.omarchy_name.as_deref(), Some("Tokyo Night"));
+        assert_eq!(omarchy_dark.bg, "#13141c");
+        assert_eq!(omarchy_dark.surface, "#1a1b26");
+        assert_eq!(omarchy_dark.surface_raised, "#24283b");
+        assert_eq!(omarchy_dark.border, "#292e42");
+        assert_eq!(omarchy_dark.accent, "#7aa2f7");
+        assert_eq!(omarchy_dark.with_preference(AppearancePreference::System), omarchy_dark);
+        assert_eq!(omarchy_dark.with_preference(AppearancePreference::Dark), ResolvedTheme::dark_handcash());
+        assert_eq!(omarchy_dark.with_preference(AppearancePreference::Light), ResolvedTheme::light_handcash());
+
+        let dark_css = build_theme_override_css(&omarchy_dark);
+        assert!(dark_css.contains("--hc-bg: #13141c;"));
+        assert!(dark_css.contains("--hc-surface: #1a1b26;"));
+        assert!(dark_css.contains("--hc-accent: #7aa2f7;"));
+        assert!(dark_css.contains("--hc-accent-deep: #57ff97;"));
+        assert!(dark_css.contains("background-color: #1a1b26;"));
+
+        let light_snap = serde_json::json!({
+            "ok": true,
+            "detected": true,
+            "colors": {
+                "mode": "light",
+                "name": "Rose Pine Dawn",
+                "background": "#faf4ed",
+                "darkBackground": "#f2e9e1",
+                "darkerBackground": "#dfdad9",
+                "lighterBackground": "#fffaf3",
+                "foreground": "#575279",
+                "darkForeground": "#9893a5",
+                "lightForeground": "#797593",
+                "brightForeground": "#28243d",
+                "accent": "#286983",
+                "muted": "#9893a5",
+                "selection": "#dfdad9",
+                "red": "#b4637a",
+                "green": "#56949f",
+            }
+        });
+        let omarchy_light = ResolvedTheme::from_omarchy_snapshot(&light_snap).expect("omarchy light");
+        assert_eq!(omarchy_light.mode, AeonMode::Light);
+        assert_eq!(omarchy_light.omarchy_name.as_deref(), Some("Rose Pine Dawn"));
+        assert_eq!(omarchy_light.bg, "#faf4ed");
+        assert_eq!(omarchy_light.surface, "#ffffff");
+        assert_eq!(omarchy_light.surface_raised, "#f2e9e1");
+        assert_eq!(omarchy_light.accent, "#286983");
+        // WCAG check: muted ink must remain readable on light paper.
+        assert!(contrast_ratio(&omarchy_light.muted, &omarchy_light.bg) >= 4.5);
+
+        let light_css = build_theme_override_css(&omarchy_light);
+        assert!(light_css.contains("--hc-bg: #faf4ed;"));
+        assert!(light_css.contains("--hc-accent: #286983;"));
+        assert!(light_css.contains("--hc-accent-deep: #0a3d22;"));
+        assert!(light_css.contains("--hc-glow: #faf4ed;"));
+        assert!(light_css.contains("[data-aeon-mode=\"light\"] .brand-logo-mark"));
+        assert!(HANDCASH_CSS.contains("html[data-aeon-mode='light'] .brand-logo-mark {\n  background: #000;"));
+
+        // Cache returns identical Arc without recomputing.
+        let c1 = cached_theme_override_css(&omarchy_light);
+        let c2 = cached_theme_override_css(&omarchy_light);
+        assert!(std::sync::Arc::ptr_eq(&c1, &c2));
     }
 }

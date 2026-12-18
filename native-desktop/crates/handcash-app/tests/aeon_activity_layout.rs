@@ -777,3 +777,376 @@ fn send_flow_and_avatar_images_never_overflow_frames() {
     }
     assert_eq!(img_count, 7, "expected 7 bounded Send/Burn/Avatar images");
 }
+
+#[test]
+fn theme_toggle_dark_light_dark_preserves_home_activity_layout() {
+    use aeon_ui::{app_shell, aeon_primitives::AsideState};
+    #[component]
+    fn ThemeToggleHarness() -> Element {
+        let profile = use_signal(sample_profile);
+        let app_machine = use_aeon_machine::<AppMachine>();
+        let mut snapshot = use_signal(|| {
+            let mut s = populated_activity_snapshot();
+            let mut rows = (*s.activity).clone();
+            let now = handcash_app::state::now_ms();
+            rows.insert(0, ActivityRow {
+                activity_id: "tx:raw-0".into(),
+                txid: Some("aa".repeat(32)),
+                kind: "tx".into(),
+                direction: "in".into(),
+                satoshis: 0,
+                status: "mined".into(),
+                title: "tx".into(),
+                counterparty: None,
+                app_origin: None,
+                sort_ts_ms: now - 10_000,
+            });
+            rows.insert(1, ActivityRow {
+                activity_id: "tx:raw-1".into(),
+                txid: Some("bb".repeat(32)),
+                kind: "tx".into(),
+                direction: "in".into(),
+                satoshis: 0,
+                status: "mined".into(),
+                title: "tx".into(),
+                counterparty: None,
+                app_origin: None,
+                sort_ts_ms: now - 20_000,
+            });
+            s.activity = Arc::new(rows);
+            s
+        });
+        let nav_section = use_signal(|| NavSection::Activity);
+        let nav_child = use_signal(|| Option::<NavChild>::None);
+        let currency = use_signal(|| DisplayCurrency::Usd);
+        let fiat_code = use_signal(|| FiatCode::Usd);
+        let fx_rates = use_signal(|| FxRates {
+            usd_per_bsv: 50.0,
+            ..Default::default()
+        });
+        let accepted_coins = use_signal(|| AcceptedCoins::Bitcoin);
+        let mut appearance = use_signal(|| AppearancePreference::System);
+        let toast = use_signal(|| Option::<ToastNotice>::None);
+        let fresh_mnemonic = use_signal(|| Option::<String>::None);
+        let resolved = ResolvedTheme::dark_handcash().with_preference(*appearance.read());
+        let theme_override_css = handcash_app::theme::cached_theme_override_css(&resolved);
+        rsx! {
+            HandCashThemeProvider {
+                mode: resolved.mode,
+                if !cfg!(feature = "desktop") {
+                    link {
+                        rel: "stylesheet",
+                        href: "https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700&family=Syncopate:wght@700&display=swap",
+                    }
+                    style { "{SCOPED_SHEETS.as_str()}" }
+                }
+                style { "{theme_override_css}" }
+                div {
+                    class: ROOT_CLASSES,
+                    "data-hc": "",
+                    "data-aeon-mode": resolved.mode.as_str(),
+                    "data-aeon-platform": PLATFORM,
+                    app_shell::Root {
+                        aside: AsideState::Collapsed,
+                        dock_visible: false,
+                        observe_layout_mode: false,
+                        class: "app-shell",
+                        "data-app-state": "ready",
+                        app_shell::Header { class: "titlebar aeon-titlebar",
+                            handcash_app::ui::BrandLogo { size: 28, show_wordmark: true }
+                            button {
+                                id: "toggle-os-theme",
+                                style: "width: 40px; height: 24px;",
+                                onclick: move |_| {
+                                    let next = match *appearance.read() {
+                                        AppearancePreference::Light => AppearancePreference::Dark,
+                                        _ => AppearancePreference::Light,
+                                    };
+                                    appearance.set(next);
+                                },
+                                "T"
+                            }
+                            button {
+                                id: "bump-snap",
+                                style: "width: 40px; height: 24px;",
+                                onclick: move |_| {
+                                    let mut next = snapshot.read().clone();
+                                    next.balance.displayed_sats += 1;
+                                    snapshot.set(next);
+                                },
+                                "S"
+                            }
+                        }
+                        app_shell::Content { class: "stage",
+                            Dashboard {
+                                profile: profile.read().clone(),
+                                app_machine,
+                                snapshot,
+                                nav_section,
+                                nav_child,
+                                currency,
+                                fiat_code,
+                                fx_rates,
+                                accepted_coins,
+                                appearance,
+                                toast,
+                                fresh_mnemonic,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    handcash_app::theme::register_bundled_fonts();
+    let dir = std::env::temp_dir().join(format!("hc-theme-toggle-{}", std::process::id()));
+    let svc = handcash_app::state::AppServices::open_in(dir.clone(), false).unwrap();
+    let dom = VirtualDom::new(ThemeToggleHarness);
+    dom.provide_root_context(Arc::clone(&svc));
+    let mut session = AeonNativeSession::from_virtual_dom(dom, 984.0, 652.0);
+    session.set_scale_factor(1.25);
+    let _ = session.paint_scene();
+
+    assert_list_aligned("INITIAL DARK", &session, 2);
+
+    let click_btn = |session: &mut AeonNativeSession, pred: &dyn Fn(&aeon_native::NodeData) -> bool, label: &str| {
+        let id = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| pred(n) && session.layout.get(n.id).is_some_and(|l| l.abs_rect.width > 5.0 && l.abs_rect.height > 5.0))
+            .map(|n| n.id)
+            .unwrap_or_else(|| panic!("button '{label}' not found"));
+        let r = session.layout.get(id).unwrap().abs_rect;
+        session.dispatch_pointer_move(r.x + 5.0, r.y + 5.0);
+        session.dispatch_pointer_down(r.x + 5.0, r.y + 5.0, dioxus::html::input_data::MouseButton::Primary);
+        session.dispatch_pointer_up(r.x + 5.0, r.y + 5.0, dioxus::html::input_data::MouseButton::Primary);
+        session.sync();
+        let _ = session.paint_scene();
+    };
+
+    // Sequence -1: Toggle Dark -> Light -> Dark directly WHILE Activity is visible (Omarchy OS theme switch!)
+    click_btn(&mut session, &|n| n.attr("id") == Some("toggle-os-theme"), "os light");
+    assert_list_aligned("ON-ACTIVITY LIGHT", &session, 2);
+    click_btn(&mut session, &|n| n.attr("id") == Some("toggle-os-theme"), "os dark");
+    assert_list_aligned("ON-ACTIVITY DARK2", &session, 2);
+    click_btn(&mut session, &|n| n.attr("id") == Some("bump-snap"), "bump snap");
+    assert_list_aligned("ON-ACTIVITY DARK2 AFTER SNAP", &session, 2);
+
+    let click_radio = |session: &mut AeonNativeSession, title: &str| {
+        let id = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| n.attr("role") == Some("radio") && n.attr("title") == Some(title))
+            .map(|n| n.id)
+            .unwrap_or_else(|| panic!("radio '{title}' not found"));
+        if let Some(scroll_id) = session.tree.find_scroll_ancestor(id) {
+            let sr = session.layout.get(scroll_id).unwrap().abs_rect;
+            let rr = session.layout.get(id).unwrap().abs_rect;
+            if rr.y + rr.height > sr.y + sr.height {
+                let delta = (rr.y + rr.height) - (sr.y + sr.height) + 20.0;
+                session.tree.get_mut(scroll_id).unwrap().scroll.scroll_y += delta;
+                session.relayout();
+                let _ = session.paint_scene();
+            }
+        }
+        let r = session.layout.get(id).unwrap().abs_rect;
+        session.dispatch_pointer_down(r.x + 5.0, r.y + 5.0, dioxus::html::input_data::MouseButton::Primary);
+        session.dispatch_pointer_up(r.x + 5.0, r.y + 5.0, dioxus::html::input_data::MouseButton::Primary);
+        session.sync();
+        let _ = session.paint_scene();
+    };
+
+    // Sequence 0: Dark (Activity) -> Settings -> Light -> Dark -> Activity (WITHOUT visiting Activity in Light mode!)
+    click_btn(&mut session, &|n| n.tag() == Some("button") && n.attr("role") == Some("tab") && n.attr("title") == Some("Settings"), "Settings tab 0");
+    click_radio(&mut session, "Light");
+    click_radio(&mut session, "Dark");
+    click_btn(&mut session, &|n| n.tag() == Some("button") && n.attr("role") == Some("tab") && n.attr("title") == Some("Activity"), "Activity tab 0");
+    assert_list_aligned("AFTER DARK->SETTINGS->LIGHT->DARK->ACTIVITY", &session, 2);
+
+    // Sequence 1: Dark -> Settings -> Light -> Activity -> Settings -> Dark -> Activity
+    click_btn(&mut session, &|n| n.tag() == Some("button") && n.attr("role") == Some("tab") && n.attr("title") == Some("Settings"), "Settings tab");
+    click_radio(&mut session, "Light");
+    let style_texts_light: Vec<usize> = session.tree.nodes.iter().flatten().filter(|n| n.tag() == Some("style")).map(|n| n.children.iter().filter_map(|c| session.tree.get(*c).and_then(|t| t.text()).map(|s| s.len())).sum()).collect();
+    eprintln!("LIGHT style lengths: {style_texts_light:?}");
+    click_btn(&mut session, &|n| n.tag() == Some("button") && n.attr("role") == Some("tab") && n.attr("title") == Some("Activity"), "Activity tab (light)");
+    assert_list_aligned("LIGHT ACTIVITY", &session, 2);
+    if let Ok(png) = session.render_to_png() {
+        let _ = std::fs::write("/tmp/hc-light.png", png);
+    }
+
+    click_btn(&mut session, &|n| n.tag() == Some("button") && n.attr("role") == Some("tab") && n.attr("title") == Some("Settings"), "Settings tab (2)");
+    click_radio(&mut session, "Dark");
+    let style_texts_dark: Vec<usize> = session.tree.nodes.iter().flatten().filter(|n| n.tag() == Some("style")).map(|n| n.children.iter().filter_map(|c| session.tree.get(*c).and_then(|t| t.text()).map(|s| s.len())).sum()).collect();
+    eprintln!("DARK2 style lengths: {style_texts_dark:?}");
+    click_btn(&mut session, &|n| n.tag() == Some("button") && n.attr("role") == Some("tab") && n.attr("title") == Some("Activity"), "Activity tab (dark2)");
+
+    for node in session.tree.nodes.iter().flatten() {
+        if node.tag() == Some("img") && has_cls(node, "history-asset-logo") {
+            if let Some(l) = session.layout.get(node.id) {
+                assert!(l.abs_rect.width <= 36.5 && l.abs_rect.height <= 36.5, "history-asset-logo unconstrained after theme toggle: {:?}", l.abs_rect);
+            }
+        }
+    }
+    assert_list_aligned("AFTER DARK->LIGHT->ACTIVITY->DARK->ACTIVITY", &session, 2);
+    // Sequence 2: Direct toggle Light -> Dark while Activity is visible (Omarchy / System path)
+    click_btn(&mut session, &|n| n.tag() == Some("button") && n.attr("role") == Some("tab") && n.attr("title") == Some("Settings"), "Settings tab (3)");
+    click_radio(&mut session, "System");
+    click_radio(&mut session, "Light");
+    click_radio(&mut session, "System");
+    click_btn(&mut session, &|n| n.tag() == Some("button") && n.attr("role") == Some("tab") && n.attr("title") == Some("Activity"), "Activity tab (3)");
+    assert_list_aligned("AFTER SYSTEM->LIGHT->SYSTEM->ACTIVITY", &session, 2);
+    if let Ok(png) = session.render_to_png() {
+        let _ = std::fs::write("/tmp/hc-dark-after.png", png);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn real_handcash_app_theme_toggle_dark_light_dark_keeps_activity_intact() {
+    tokio::task::block_in_place(|| {
+        handcash_app::theme::register_bundled_fonts();
+        let dir = std::env::temp_dir().join(format!("hc-real-theme-toggle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let svc = handcash_app::state::AppServices::open_in(dir.clone(), false).unwrap();
+        let (summary, _phrase) = svc.create_vault("clown", "StrongPass1234!", "main").unwrap();
+        let _ = svc.create_vault_account();
+        let _ = svc.switch_vault_account(0);
+        svc.save_appearance(AppearancePreference::Dark);
+        // Seed real SQLite activity rows: 3 zero-sat 'tx' rows (like BRC-38) + 3 BSV rows
+        {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(summary.account_id.trim().as_bytes());
+            let hex_id = hex::encode(h.finalize());
+            let db_path = dir.join("engine-accounts").join(&hex_id[..24]).join("wallet.sqlite3");
+            let store = handcash_storage::AccountStore::open(db_path, 1).unwrap();
+            let now = handcash_app::state::now_ms();
+            for i in 0..3u64 {
+                let txid = format!("{:064x}", i + 10);
+                let _ = store.record_received_activity_if_missing(&txid, 0, "", None, true, now - (i as i64) * 10_000);
+            }
+            for i in 0..10u64 {
+                let txid = format!("{:064x}", i + 20);
+                let _ = store.record_received_activity_if_missing(&txid, 50_000 + i * 1000, "Received BSV", Some("$alice"), true, now - ((i + 5) as i64) * 10_000);
+            }
+        }
+        let (boot_tx, boot_rx) = tokio::sync::watch::channel(handcash_app::StartupPhase::Loading {
+            label: "Starting HandCash…",
+            step: 0,
+            total: 3,
+        });
+        let dom = VirtualDom::new(handcash_app::HandCashBootstrapApp);
+        dom.provide_root_context(handcash_app::StartupHandle { rx: boot_rx });
+        let mut session = AeonNativeSession::from_virtual_dom(dom, 984.0, 652.0);
+        session.set_scale_factor(1.25);
+        let _ = session.paint_scene();
+        let _ = boot_tx.send(handcash_app::StartupPhase::Ready(Arc::clone(&svc)));
+        // Drive bootstrap async transition
+        for _ in 0..10 {
+            session.sync();
+            let _ = session.paint_scene();
+            if session.tree.nodes.iter().flatten().any(|n| has_cls(n, "history-list")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_list_aligned("REAL BOOTSTRAP INITIAL DARK", &session, 2);
+
+        let click_node = |session: &mut AeonNativeSession, id: NodeId| {
+            let r = session.layout.get(id).unwrap().abs_rect;
+            session.dispatch_pointer_move(r.x + r.width * 0.5, r.y + r.height * 0.5);
+            let _ = session.paint_scene();
+            session.dispatch_pointer_down(r.x + r.width * 0.5, r.y + r.height * 0.5, dioxus::html::input_data::MouseButton::Primary);
+            let _ = session.paint_scene();
+            session.dispatch_pointer_up(r.x + r.width * 0.5, r.y + r.height * 0.5, dioxus::html::input_data::MouseButton::Primary);
+            let _ = session.paint_scene();
+        };
+        let find_tab = |session: &AeonNativeSession, title: &str| {
+            session.tree.nodes.iter().flatten().find(|n| {
+                n.tag() == Some("button") && n.attr("role") == Some("tab") && n.attr("title") == Some(title)
+                    && session.layout.get(n.id).is_some_and(|l| l.abs_rect.width > 5.0)
+            }).map(|n| n.id).unwrap_or_else(|| panic!("tab {title} not found"))
+        };
+        let find_radio = |session: &mut AeonNativeSession, title: &str| {
+            let id = session.tree.nodes.iter().flatten().find(|n| {
+                n.attr("role") == Some("radio") && n.attr("title") == Some(title)
+            }).map(|n| n.id).unwrap_or_else(|| panic!("radio {title} not found"));
+            if let Some(scroll_id) = session.tree.find_scroll_ancestor(id) {
+                let sr = session.layout.get(scroll_id).unwrap().abs_rect;
+                let rr = session.layout.get(id).unwrap().abs_rect;
+                if rr.y + rr.height > sr.y + sr.height {
+                    let delta = (rr.y + rr.height) - (sr.y + sr.height) + 20.0;
+                    session.tree.get_mut(scroll_id).unwrap().scroll.scroll_y += delta;
+                    session.relayout();
+                    let _ = session.paint_scene();
+                }
+            }
+            id
+        };
+
+        // Scroll Activity list down and hover first row before switching
+        if let Some(row_btn) = session.tree.nodes.iter().flatten().find(|n| has_cls(n, "history-row-btn")).map(|n| n.id) {
+            if let Some(rr) = session.layout.get(row_btn).map(|l| l.abs_rect) {
+                session.dispatch_pointer_move(rr.x + 20.0, rr.y + 10.0);
+                session.dispatch_wheel(rr.x + 20.0, rr.y + 10.0, 0.0, -120.0);
+                let _ = session.paint_scene();
+            }
+        }
+
+        let settings = find_tab(&session, "Settings");
+        click_node(&mut session, settings);
+        let light = find_radio(&mut session, "Light");
+        click_node(&mut session, light);
+        let dark = find_radio(&mut session, "Dark");
+        click_node(&mut session, dark);
+        let act = find_tab(&session, "Activity");
+        click_node(&mut session, act);
+
+        // Open PaymentDetails -> Back -> Settings -> Light -> Dark -> Activity
+        if let Some(row_btn) = session.tree.nodes.iter().flatten().find(|n| {
+            has_cls(n, "history-row-btn") && session.layout.get(n.id).is_some_and(|l| l.abs_rect.x < 500.0 && l.abs_rect.width > 10.0)
+        }).map(|n| n.id) {
+            click_node(&mut session, row_btn);
+            if let Some(back_btn) = session.tree.nodes.iter().flatten().find(|n| {
+                n.tag() == Some("button") && n.attr("title") == Some("Back") && session.layout.get(n.id).is_some_and(|l| l.abs_rect.width > 5.0)
+            }).map(|n| n.id) {
+                click_node(&mut session, back_btn);
+            }
+        }
+        let settings = find_tab(&session, "Settings");
+        click_node(&mut session, settings);
+        let light = find_radio(&mut session, "Light");
+        click_node(&mut session, light);
+        session.set_viewport(420.0, 652.0);
+        session.sync();
+        let _ = session.paint_scene();
+        session.set_viewport(984.0, 652.0);
+        session.sync();
+        let _ = session.paint_scene();
+        let dark = find_radio(&mut session, "Dark");
+        click_node(&mut session, dark);
+        let act = find_tab(&session, "Activity");
+        click_node(&mut session, act);
+
+        for node in session.tree.nodes.iter().flatten() {
+            if node.tag() == Some("img") && has_cls(node, "history-asset-logo") {
+                if let Some(l) = session.layout.get(node.id) {
+                    assert!(l.abs_rect.width <= 36.5 && l.abs_rect.height <= 36.5, "REAL APP history-asset-logo unconstrained: {:?}", l.abs_rect);
+                }
+            }
+        }
+        assert_list_aligned("REAL APP AFTER DARK->LIGHT->DARK", &session, 2);
+        if let Ok(png) = session.render_to_png() {
+            let _ = std::fs::write("/tmp/hc-real-dark2.png", png);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+
+

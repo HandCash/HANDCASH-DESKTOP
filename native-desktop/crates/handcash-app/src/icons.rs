@@ -7,9 +7,9 @@ use std::sync::OnceLock;
 
 pub const HANDCASH_MARK_SVG: &str =
     include_str!("../assets/brand/handcash-mark-green.svg");
-/// Bundled HandCash mark PNG (handcash_v6_icon.png).
-const HANDCASH_MARK_GREEN_PNG: &[u8] =
-    include_bytes!("../assets/brand/handcash-mark-green.png");
+/// Bundled HandCash black-plate + green mark PNG (matches window icon, launcher, and native_ui).
+const HANDCASH_LOGO_BLACK_GREEN_PNG: &[u8] =
+    include_bytes!("../assets/brand/handcash-logo-black-green.png");
 
 /// Bundled BSV logo PNG.
 const BSV_LOGO_PNG: &[u8] = include_bytes!("../assets/brand/bsv-logo.png");
@@ -140,7 +140,7 @@ fn handcash_mark_image_attr() -> Option<dioxus::dioxus_core::AttributeValue> {
     #[cfg(feature = "aeon")]
     {
         static PIXELS: OnceLock<Option<aeon_native::ImagePixels>> = OnceLock::new();
-        bundled_image_attr(&PIXELS, HANDCASH_MARK_GREEN_PNG)
+        bundled_image_attr(&PIXELS, HANDCASH_LOGO_BLACK_GREEN_PNG)
     }
     #[cfg(not(feature = "aeon"))]
     None
@@ -160,7 +160,7 @@ pub fn bsv_logo_image_attr() -> Option<dioxus::dioxus_core::AttributeValue> {
 fn handcash_mark_png_data_uri() -> &'static str {
     static URI: OnceLock<String> = OnceLock::new();
     URI.get_or_init(|| {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(HANDCASH_MARK_GREEN_PNG);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(HANDCASH_LOGO_BLACK_GREEN_PNG);
         format!("data:image/png;base64,{b64}")
     })
 }

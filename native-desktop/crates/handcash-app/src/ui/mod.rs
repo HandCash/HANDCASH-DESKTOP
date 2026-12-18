@@ -297,6 +297,7 @@ pub fn HandCashApp() -> Element {
                 "data-hc": "",
                 "data-aeon-mode": resolved.mode.as_str(),
                 "data-aeon-platform": PLATFORM,
+                "data-omarchy-theme": resolved.omarchy_name.as_deref(),
             app_shell::Root {
                 aside: AsideState::Collapsed,
                 dock_visible: false,

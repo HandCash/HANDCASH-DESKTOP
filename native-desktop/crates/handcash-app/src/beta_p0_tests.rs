@@ -148,15 +148,18 @@ fn legacy_unsealed_passwordless_wallet_auto_unlocks_on_launch() {
     drop(svc);
 
     // Verify pure-tree HandCashTreeApp also boots directly into Ready state.
-    let svc_tree = AppServices::open_in(dir.clone(), false).unwrap();
-    let tree_app = crate::native_ui::HandCashTreeApp::with_services(Arc::clone(&svc_tree));
-    assert_eq!(
-        tree_app.app_state(),
-        handcash_machines::app::AppState::Ready,
-        "HandCashTreeApp must auto-unlock legacy passwordless wallet on launch"
-    );
-    svc_tree.lock();
-    drop(svc_tree);
+    #[cfg(feature = "aeon")]
+    {
+        let svc_tree = AppServices::open_in(dir.clone(), false).unwrap();
+        let tree_app = crate::native_ui::HandCashTreeApp::with_services(Arc::clone(&svc_tree));
+        assert_eq!(
+            tree_app.app_state(),
+            handcash_machines::app::AppState::Ready,
+            "HandCashTreeApp must auto-unlock legacy passwordless wallet on launch"
+        );
+        svc_tree.lock();
+        drop(svc_tree);
+    }
 
     // Wallet-data files must remain untouched on disk.
     assert_eq!(
