@@ -1426,6 +1426,18 @@ fn sign_action_prompt_body_from_draft(
     Some((prompt_body, total_sats))
 }
 
+/// Normalize a bridge caller origin (`https://...`, `originator:https://...`,
+/// bare host, or `app:<pubkey>`) to match `docs/wallet-to-app-identity-proof.md`
+/// and TypeScript `normalizeAppHost(callerHost)`: lowercase `host[:port]` with
+/// scheme, default port, and leading `www.` removed.
+fn normalize_identity_proof_origin(raw: &str) -> String {
+    let host = normalize_origin_host(raw);
+    if crate::app_identity_auth::is_app_principal_key(&host) {
+        return host;
+    }
+    host.strip_prefix("www.").unwrap_or(&host).to_string()
+}
+
 /// Port of `validateWalletIdentityProofRequest` (`src/wallet/walletIdentityProof.ts`).
 /// Returns `Some(reason)` when the request uses `[2, "wallet identity proof"]` and is invalid.
 fn validate_wallet_identity_proof_request(
@@ -1669,7 +1681,8 @@ fn pre_dispatch_refusal(
         }
     }
     if endpoint == "createSignature" {
-        if let Some(reason) = validate_wallet_identity_proof_request(body, caller_host, crate::state::now_ms()) {
+        let proof_origin = normalize_identity_proof_origin(caller_host);
+        if let Some(reason) = validate_wallet_identity_proof_request(body, &proof_origin, crate::state::now_ms()) {
             return Some(err_reply(400, "INVALID_IDENTITY_PROOF", &reason));
         }
     }
@@ -11207,6 +11220,166 @@ mod brc100_extended_tests {
         assert_eq!(item.authenticity_status, "unproven");
         assert_eq!(item.verified_at_ms, None);
         assert_eq!(item.issuer_key, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wallet_identity_proof_normalizes_bridge_origin_and_preserves_origin_binding() {
+        assert_eq!(
+            super::normalize_identity_proof_origin("https://brc-cloud.bcryderman.workers.dev"),
+            "brc-cloud.bcryderman.workers.dev"
+        );
+        assert_eq!(
+            super::normalize_identity_proof_origin("https://www.brc-cloud.com"),
+            "brc-cloud.com"
+        );
+        assert_eq!(
+            super::normalize_identity_proof_origin("https://WWW.BRC-CLOUD.COM:443"),
+            "brc-cloud.com"
+        );
+        assert_eq!(
+            super::normalize_identity_proof_origin("https://www.example.com:8443"),
+            "example.com:8443"
+        );
+        assert_eq!(
+            super::normalize_identity_proof_origin("http://localhost:8787"),
+            "localhost:8787"
+        );
+        assert_eq!(
+            super::normalize_identity_proof_origin("originator:https://brc-cloud.bcryderman.workers.dev"),
+            "brc-cloud.bcryderman.workers.dev"
+        );
+        assert_eq!(
+            super::normalize_identity_proof_origin("originator:https://www.market.handcash.io"),
+            "market.handcash.io"
+        );
+        assert_eq!(
+            super::normalize_identity_proof_origin("chrome-extension://abcdefghijklmnop"),
+            "abcdefghijklmnop"
+        );
+        let app_principal = format!("app:02{}", "ab".repeat(32));
+        assert_eq!(
+            super::normalize_identity_proof_origin(&app_principal),
+            app_principal
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "hc-brc100-idproof-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let _ = svc
+            .create_vault("IdProof", "Strong-test-password-99!", "main")
+            .unwrap();
+        let now = crate::state::now_ms();
+
+        let make_proof_body = |origin: &str, key_id: &str, nonce: &str, purpose: &str| {
+            let challenge = format!(
+                "{{\"domain\":\"handcash-wallet-identity-proof\",\"version\":1,\"origin\":{},\"nonce\":{},\"issuedAt\":{},\"expiresAt\":{},\"purpose\":{}}}",
+                serde_json::to_string(origin).unwrap(),
+                serde_json::to_string(nonce).unwrap(),
+                now,
+                now + 120_000,
+                serde_json::to_string(purpose).unwrap(),
+            );
+            json!({
+                "data": challenge.as_bytes().to_vec(),
+                "protocolID": [2, "wallet identity proof"],
+                "keyID": key_id,
+                "counterparty": "anyone",
+            })
+        };
+
+        // 1. Live BRC-CLOUD https origin (workers.dev) with bare normalized host keyID succeeds and verifies.
+        let mut brc_headers = HashMap::new();
+        brc_headers.insert("origin".into(), "https://brc-cloud.bcryderman.workers.dev".into());
+        let brc_body = make_proof_body(
+            "brc-cloud.bcryderman.workers.dev",
+            "identity-proof:brc-cloud.bcryderman.workers.dev",
+            "334329cdcc2db615434c106c21bb85693077",
+            "Sign in to the HandCash handle market",
+        );
+        let signed = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/createSignature",
+            &brc_headers,
+            &brc_body.to_string(),
+        );
+        assert_eq!(signed.status, 200, "body={}", signed.body);
+        let sig_val: Value = serde_json::from_str(&signed.body).unwrap();
+        let verified = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/verifySignature",
+            &brc_headers,
+            &json!({
+                "data": brc_body["data"],
+                "signature": sig_val["signature"],
+                "protocolID": [2, "wallet identity proof"],
+                "keyID": "identity-proof:brc-cloud.bcryderman.workers.dev",
+                "counterparty": "anyone",
+                "forSelf": true,
+            })
+            .to_string(),
+        );
+        assert_eq!(verified.status, 200, "verify={}", verified.body);
+        let ver_val: Value = serde_json::from_str(&verified.body).unwrap();
+        assert_eq!(ver_val["valid"], true);
+
+        // 2. Leading www. and non-default localhost port normalize identically to TS Desktop and BRC-CLOUD.
+        for (header_key, header_val, norm) in [
+            ("origin", "https://www.brc-cloud.com", "brc-cloud.com"),
+            ("origin", "http://localhost:8787", "localhost:8787"),
+            ("originator", "brc-cloud.bcryderman.workers.dev", "brc-cloud.bcryderman.workers.dev"),
+        ] {
+            let mut h = HashMap::new();
+            h.insert(header_key.into(), header_val.into());
+            let req = make_proof_body(
+                norm,
+                &format!("identity-proof:{norm}"),
+                "Ib5trudIquhb6NKIHBXycBY9",
+                "Sign in to the HandCash log dashboard",
+            );
+            let res = super::dispatch_brc100_request(&svc, "POST", "/createSignature", &h, &req.to_string());
+            assert_eq!(res.status, 200, "origin={header_val} body={}", res.body);
+        }
+
+        // 3. Cross-origin spoof is still rejected.
+        let mut evil_headers = HashMap::new();
+        evil_headers.insert("origin".into(), "https://evil.example".into());
+        let spoof = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/createSignature",
+            &evil_headers,
+            &brc_body.to_string(),
+        );
+        assert_eq!(spoof.status, 400);
+        assert!(spoof.body.contains("INVALID_IDENTITY_PROOF"), "spoof={}", spoof.body);
+        assert!(spoof.body.contains("Identity proof keyID does not match the requesting origin."));
+
+        // 4. Including scheme in keyID is rejected (bare normalized host only).
+        let scheme_body = make_proof_body(
+            "https://brc-cloud.bcryderman.workers.dev",
+            "identity-proof:https://brc-cloud.bcryderman.workers.dev",
+            "Ib5trudIquhb6NKIHBXycBY9",
+            "Sign in to the HandCash log dashboard",
+        );
+        let scheme_res = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/createSignature",
+            &brc_headers,
+            &scheme_body.to_string(),
+        );
+        assert_eq!(scheme_res.status, 400);
+        assert!(scheme_res.body.contains("INVALID_IDENTITY_PROOF"), "scheme={}", scheme_res.body);
+
+        svc.lock();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
