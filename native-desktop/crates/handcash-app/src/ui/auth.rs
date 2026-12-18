@@ -1963,7 +1963,7 @@ pub fn CreateKeysBackupPanel(
                         variant: button::ButtonVariant::Ghost,
                         class: "btn btn-ghost",
                         onclick: move |_| {
-                            let _ = crate::state::copy_to_clipboard(&phrase_for_copy);
+                            let _ = crate::state::copy_secret_to_clipboard(&phrase_for_copy);
                             phrase_copied.set(true);
                         },
                         button::Label { "Copy phrase" }

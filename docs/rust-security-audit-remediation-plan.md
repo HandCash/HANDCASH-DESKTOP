@@ -60,7 +60,7 @@ The 83 Critical + High findings overlap heavily across shards and collapse into 
 - **Verification:** Unit + integration tests attempting `createSignature` on `[2, 3241645161d8]` (refused), repeated `sendCoins`/`withdrawLtc`/`sendArcUsd` exhausting cap, item-bearing `createAction` forcing prompt, cross-scheme/cross-account grant isolation, and `signAction` tamper rejection.
 
 #### W0.2 — Encrypt Imported Issuer Keys & Harden Custody Secret Handling — ✅ VERIFIED (`df8eabd6`, re-verified 2026-12-17)
-- **Status:** Verified in live `state.rs` (`import_issuer_private_key` seals via `HCX1` and zeroizes buffers; unlock migration converts legacy plaintext Base64 to `HCX1`; identity backup strips `sealedKey`/`privateKey`/`rawKey`/`secret`/`wif`), zero `mailto:` Shamir URLs, and TTL clipboard clearing (`platform.rs`).
+- **Status:** Verified in live `state.rs` (`import_issuer_private_key` seals via `HCX1` and zeroizes buffers; unlock migration converts legacy plaintext Base64 to `HCX1`; identity backup strips `sealedKey`/`privateKey`/`rawKey`/`secret`/`wif`), zero `mailto:` Shamir URLs (`platform.rs` `HC-S38-03`), and TTL clipboard clearing across all secret copy sites including `ui/auth.rs` onboarding phrase backup (`platform.rs` `HC-S47-02`).
 - **Findings:** `HC-S40-01` (C), `HC-S31-01` (H), `HC-S38-03` (M6), `HC-S47-02` (M6)
 - **Files:** `crates/handcash-app/src/state.rs`, `crates/handcash-app/src/ui/panels.rs`, `native-desktop/src/seal.rs`
 - **Changes:**
@@ -126,7 +126,7 @@ The 83 Critical + High findings overlap heavily across shards and collapse into 
 - **Verification:** Multi-threaded contention tests on `DurableStore::update`, double-launch lock test, `upsert_utxo` state-preservation test, and sweep cancellation-on-lock/displacement test.
 
 #### W2.2 — Authenticated BRC-38/39 Restore & BRC-249 Release/Handover — ✅ VERIFIED (`df8eabd6`, re-verified 2026-12-17)
-- **Status:** Verified in live `brc39.rs` (`HC-S02-02` `MAX_ITERATIONS`/`MAX_MEMORY_KIB`/`MAX_PARALLELISM` ceilings), `brc38_import.rs` (`HC-S07-01`/`HC-S07-02`/`HC-S31-06` identity binding & output ownership verification), and `native_services.rs` (`HC-S07-01`/`HC-S41-05` plaintext JSON rejection, `HC-S19-01` displaced-holder upload refusal, `HC-S41-01` host-bound `HandCash-request-v1`).
+- **Status:** Verified in live `brc39.rs` (`HC-S02-02` `MAX_ITERATIONS`/`MAX_MEMORY_KIB`/`MAX_PARALLELISM` ceilings), `brc38_import.rs` (`HC-S07-01`/`HC-S07-02`/`HC-S31-06` identity binding & output ownership verification), `brc38_export.rs` (`HC-S07-04`), `account_move.rs` (`HC-S32-03` holder `device_id` binding), and `native_services.rs` (`HC-S07-01`/`HC-S41-05` plaintext JSON rejection, `HC-S19-01`..`HC-S19-04` displaced-holder upload refusal / targeted flush / fail-closed handover / `journal_owed_notice`, and `HC-S41-01` fail-closed URL authority validation on `HandCash-request-v1` matching TS + BRC-CLOUD; cryptographic `host` binding in the signed preimage remains a coordinated `HandCash-request-v2` server+client upgrade).
 - **Findings:** `HC-S07-01` (C), `HC-S07-02` (H), `HC-S19-01` (H), `HC-S41-01` (H), `HC-S02-02` (M6), `HC-S07-04` (M6), `HC-S19-02` (M6), `HC-S19-03` (M6), `HC-S19-04` (M6), `HC-S31-06` (M6), `HC-S32-03` (M6), `HC-S41-05` (M6)
 - **Files:** `crates/handcash-primitives/src/brc39.rs`, `crates/handcash-storage/src/brc38_import.rs`, `crates/handcash-app/src/{native_services.rs,state.rs}`, `crates/handcash-machines/src/account_move.rs`
 - **Changes:**
