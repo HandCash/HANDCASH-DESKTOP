@@ -1,5 +1,5 @@
 import { Button, Field } from '@aeon-ui/react'
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { stateToAttr } from '@aeon-ui/core'
 import { MetricStrip } from '@aeon-ui/ui'
 import { useMachine } from '@xstate/react'
@@ -11,6 +11,7 @@ import {
   devKeysRevision,
   devWalletHoldings,
   exportDevKeyConfig,
+  exportDevKeyPrivateKey,
   fundDevWallet,
   generateDevKey,
   listDevKeys,
@@ -39,7 +40,15 @@ import {
 import { launchConnectedApp } from '../wallet/openAppInWalletBrowser'
 import { AsyncActionPrompt } from './AsyncActionPrompt'
 import { EmptyState } from './EmptyState'
-import { CodeIcon, KeyIcon, WalletScopeIcon } from './icons'
+import {
+  CheckIcon,
+  CodeIcon,
+  CopyIcon,
+  EyeIcon,
+  EyeOffIcon,
+  KeyIcon,
+  WalletScopeIcon,
+} from './icons'
 import { Skeleton } from './Skeleton'
 
 const BRC_WORKER_ORIGIN = 'https://brc-cloud.bcryderman.workers.dev'
@@ -47,11 +56,15 @@ const BRC_WORKER_ORIGIN = 'https://brc-cloud.bcryderman.workers.dev'
 type DevKeyAction =
   | 'create'
   | 'copy'
+  | 'copyKey'
   | 'fund'
   | 'recover'
   | 'refresh'
   | 'remove'
   | 'revoke'
+
+const MASKED_PRIVATE_KEY = '•'.repeat(64)
+const COPIED_RESET_MS = 2_000
 
 const FUND_PRESETS = [1_000, 10_000, 100_000] as const
 
@@ -262,6 +275,8 @@ export function DevKeysPanel() {
   const currency = useDisplayCurrency()
   const action = useAsyncAction<DevKeyAction>()
   const [amount, setAmount] = useState('')
+  const [copiedTarget, setCopiedTarget] = useState<string | null>(null)
+  const copiedTimerRef = useRef<number | null>(null)
   const runtime = getWalletRuntime()
   const keys = runtime ? listDevKeys(runtime) : []
   const walletList = keys
@@ -276,11 +291,28 @@ export function DevKeysPanel() {
     }
   }, [runtime, walletList])
 
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current)
+      send({ type: 'HIDE_REVEAL' })
+    }
+  }, [send])
+
   if (!runtime) return null
   const fundKey = snapshot.matches('funding') ? snapshot.context.fundKey : null
   const inspectKey = snapshot.matches('inspecting') ? snapshot.context.certKey : null
+  const revealedKey = snapshot.context.revealedKey
   const fundSats = Math.trunc(Number(amount))
   const fundable = Number.isFinite(fundSats) && fundSats > 0
+
+  const markCopied = (target: string) => {
+    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current)
+    setCopiedTarget(target)
+    copiedTimerRef.current = window.setTimeout(() => {
+      setCopiedTarget((cur) => (cur === target ? null : cur))
+      copiedTimerRef.current = null
+    }, COPIED_RESET_MS)
+  }
 
   const run = async (
     kind: DevKeyAction,
@@ -313,11 +345,151 @@ export function DevKeysPanel() {
   const openPortal = () =>
     launchConnectedApp(BRC_WORKER_ORIGIN, `${BRC_WORKER_ORIGIN}/`, 'in-app')
 
-  const copyField = async (value: string, label: string) => {
-    if (await copyText(value, { label })) {
-      playWalletSound('soft')
+  const copyField = async (value: string, label: string, target?: string) => {
+    if (await copyText(value, { label, quiet: true })) {
+      if (target) markCopied(target)
       toastSuccess(`${label} copied`)
+    } else {
+      toastError('Developer key', `Could not copy ${label.toLowerCase()}.`)
     }
+  }
+
+  const copyRawPrivateKey = (key: DevKeyView) => {
+    const target = `priv:${key.n}`
+    const doCopy = async () => {
+      const rawKey = exportDevKeyPrivateKey(requireWalletRuntime(), key.n)
+      if (!(await copyText(rawKey, { label: 'private key', quiet: true }))) {
+        throw new Error('Could not copy the private key.')
+      }
+      markCopied(target)
+      return `Key ${key.n} private key copied`
+    }
+    if (key.sign?.state === 'active') {
+      void run('copyKey', doCopy, {
+        confirm: {
+          title: `Copy Key ${key.n} private key?`,
+          body: SIGN_RISK(key.sign.name ?? 'this'),
+          confirmLabel: 'Copy key',
+        },
+      })
+    } else {
+      void run('copyKey', doCopy)
+    }
+  }
+
+  const copyEnvConfig = (key: DevKeyView) => {
+    const target = `env:${key.n}`
+    const doCopy = async () => {
+      const env = exportDevKeyConfig(requireWalletRuntime(), key.n)
+      if (!(await copyText(env, { label: 'developer key env', quiet: true }))) {
+        throw new Error('Could not copy the .env config.')
+      }
+      markCopied(target)
+      return `Key ${key.n} .env copied`
+    }
+    if (key.sign?.state === 'active') {
+      void run('copy', doCopy, {
+        confirm: {
+          title: `Copy Key ${key.n} .env?`,
+          body: copyBody(key),
+          confirmLabel: 'Copy .env',
+        },
+      })
+    } else {
+      void run('copy', doCopy)
+    }
+  }
+
+  const credentialsSection = (key: DevKeyView) => {
+    if (!key.publicKey) return null
+    const pubTarget = `pub:${key.n}`
+    const privTarget = `priv:${key.n}`
+    const pubCopied = copiedTarget === pubTarget
+    const privCopied = copiedTarget === privTarget
+    const isRevealed = revealedKey === key.n
+    let revealedSecret = ''
+    if (isRevealed) {
+      try {
+        revealedSecret = exportDevKeyPrivateKey(runtime, key.n)
+      } catch {
+        revealedSecret = ''
+      }
+    }
+    return (
+      <div data-aeon-part="credentials">
+        <div data-aeon-part="credential-row">
+          <div data-aeon-part="credential-head">
+            <label data-aeon-part="credential-label" htmlFor={`dev-key-pubkey-${key.n}`}>
+              Public key
+            </label>
+            <div data-aeon-part="credential-actions">
+              <button
+                type="button"
+                data-aeon-part="credential-btn"
+                data-aeon-state={pubCopied ? 'copied' : 'idle'}
+                onClick={() => void copyField(key.publicKey!, 'Public key', pubTarget)}
+              >
+                {pubCopied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+                <span>{pubCopied ? 'Copied' : 'Copy'}</span>
+              </button>
+            </div>
+          </div>
+          <input
+            id={`dev-key-pubkey-${key.n}`}
+            type="text"
+            readOnly
+            spellCheck={false}
+            autoComplete="off"
+            data-aeon-part="credential-value"
+            value={key.publicKey}
+            aria-label={`Key ${key.n} public key`}
+            onDoubleClick={(e) => e.currentTarget.select()}
+          />
+        </div>
+        <div data-aeon-part="credential-row">
+          <div data-aeon-part="credential-head">
+            <label data-aeon-part="credential-label" htmlFor={`dev-key-secret-${key.n}`}>
+              SERVER_PRIVATE_KEY
+            </label>
+            <div data-aeon-part="credential-actions">
+              <button
+                type="button"
+                data-aeon-part="credential-btn"
+                aria-pressed={isRevealed}
+                onClick={() => send({ type: 'TOGGLE_REVEAL', n: key.n })}
+              >
+                {isRevealed ? <EyeOffIcon size={13} /> : <EyeIcon size={13} />}
+                <span>{isRevealed ? 'Hide' : 'Reveal'}</span>
+              </button>
+              <button
+                type="button"
+                data-aeon-part="credential-btn"
+                data-aeon-state={privCopied ? 'copied' : 'idle'}
+                disabled={action.busy}
+                onClick={() => copyRawPrivateKey(key)}
+              >
+                {privCopied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+                <span>{privCopied ? 'Copied' : 'Copy key'}</span>
+              </button>
+            </div>
+          </div>
+          <input
+            id={`dev-key-secret-${key.n}`}
+            type={isRevealed ? 'text' : 'password'}
+            readOnly
+            spellCheck={false}
+            autoComplete="off"
+            data-aeon-part="credential-value"
+            data-aeon-state={isRevealed ? 'revealed' : 'masked'}
+            value={isRevealed ? revealedSecret : MASKED_PRIVATE_KEY}
+            aria-label={`Key ${key.n} SERVER_PRIVATE_KEY`}
+            onDoubleClick={(e) => {
+              if (isRevealed) e.currentTarget.select()
+            }}
+          />
+        </div>
+      </div>
+    )
   }
 
   const fundForm = (n: number) => (
@@ -467,33 +639,21 @@ export function DevKeysPanel() {
     )
   }
 
-  const actions = (key: DevKeyView) => (
+  const actions = (key: DevKeyView) => {
+    const envCopied = copiedTarget === `env:${key.n}`
+    return (
     <div data-aeon-part="key-actions">
       <Button.Root
         variant={key.wallet ? 'outline' : 'solid'}
         className={key.wallet ? 'btn' : 'btn btn-primary'}
+        data-aeon-state={envCopied ? 'copied' : 'idle'}
         disabled={!key.publicKey || action.busy}
-        onClick={() =>
-          void run(
-            'copy',
-            async () => {
-              const env = exportDevKeyConfig(requireWalletRuntime(), key.n)
-              if (!(await copyText(env, { label: 'developer key env' }))) {
-                throw new Error('Could not copy the .env config.')
-              }
-              return `Key ${key.n} .env copied`
-            },
-            {
-              confirm: {
-                title: `Copy Key ${key.n} .env?`,
-                body: copyBody(key),
-                confirmLabel: 'Copy .env',
-              },
-            },
-          )
-        }
+        onClick={() => copyEnvConfig(key)}
       >
-        <Button.Label>{action.running('copy') ? 'Copying…' : 'Copy .env'}</Button.Label>
+        {envCopied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+        <Button.Label>
+          {envCopied ? 'Copied' : action.running('copy') ? 'Copying…' : 'Copy .env'}
+        </Button.Label>
       </Button.Root>
       {key.wallet ? (
         <Button.Root
@@ -602,7 +762,8 @@ export function DevKeysPanel() {
         </Button.Root>
       ) : null}
     </div>
-  )
+    )
+  }
 
   const card = (key: DevKeyView) => {
     const sign = signLabel(key)
@@ -621,16 +782,6 @@ export function DevKeysPanel() {
           <div data-aeon-part="key-title">
             <strong>Key {key.n}</strong>
             <span data-aeon-part="key-meta">
-              {key.publicKey ? (
-                <button
-                  type="button"
-                  data-aeon-part="pubkey"
-                  title={key.publicKey}
-                  onClick={() => void copyField(key.publicKey!, 'Public key')}
-                >
-                  {shortHex(key.publicKey)}
-                </button>
-              ) : null}
               {created ? <span>{created}</span> : null}
             </span>
           </div>
@@ -670,6 +821,7 @@ export function DevKeysPanel() {
             </p>
           </>
         ) : null}
+        {credentialsSection(key)}
         {certificateSection(key)}
         {key.sign ? (
           <p

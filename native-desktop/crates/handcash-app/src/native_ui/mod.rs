@@ -222,6 +222,9 @@ pub enum TreeAction {
     // Developer keys
     DevKeyCreate,
     DevKeyCopyPubkey(String),
+    DevKeyToggleReveal(u32),
+    DevKeyCopyPrivateKey(u32),
+    DevKeyCopyEnv(u32),
     DevKeyToggleCert(u32),
     DevKeyStartFund(u32),
     DevKeySetFundPreset(u64),
@@ -460,6 +463,7 @@ enum SwapAsyncEvent {
     ResendNoticeDone(String),
     ResendNoticeFailed(String),
     DevKeyRefreshed,
+    DevKeyCopiedClear(u64),
     DevKeyFunded { n: u32, satoshis: u64 },
     DevKeyRecovered { satoshis: u64 },
     DevKeyRemoved,
@@ -707,6 +711,7 @@ impl HandCashTreeApp {
             svc.lock();
         }
         self.settings_sub.clear_reveal();
+        self.dev_keys.panel_machine.send(DevKeysPanelEvent::HideReveal);
         self.session = None;
         self.nav_child = None;
         self.auth_form = AuthFormState::new(true);
@@ -1093,6 +1098,11 @@ impl HandCashTreeApp {
                 }
                 SwapAsyncEvent::DevKeyRefreshed => {
                     self.dev_keys.action_machine.send(AsyncActionEvent::Succeed);
+                }
+                SwapAsyncEvent::DevKeyCopiedClear(gen) => {
+                    if self.dev_keys.copied_gen == gen {
+                        self.dev_keys.copied_target = None;
+                    }
                 }
                 SwapAsyncEvent::DevKeyFunded { n, satoshis } => {
                     self.dev_keys.fund_amount.clear();
@@ -1721,6 +1731,7 @@ impl HandCashTreeApp {
             TreeAction::SelectSection(sec) => {
                 if self.nav_section != sec || self.nav_child.is_some() {
                     self.settings_sub.clear_reveal();
+                    self.dev_keys.panel_machine.send(DevKeysPanelEvent::HideReveal);
                     self.nav_section = sec;
                     self.nav_child = None;
                     true
@@ -1746,6 +1757,7 @@ impl HandCashTreeApp {
                     }
                 }
                 self.settings_sub.clear_reveal();
+                self.dev_keys.panel_machine.send(DevKeysPanelEvent::HideReveal);
                 if matches!(child, NavChild::SendCollectable(_) | NavChild::SendCollectables(_)) {
                     self.collectables.send_reviewing = false;
                     self.collectables.send_busy = false;
@@ -1765,6 +1777,7 @@ impl HandCashTreeApp {
             TreeAction::CloseChild => {
                 if self.nav_child.is_some() {
                     self.settings_sub.clear_reveal();
+                    self.dev_keys.panel_machine.send(DevKeysPanelEvent::HideReveal);
                     self.nav_child = None;
                     true
                 } else {
@@ -1825,6 +1838,7 @@ impl HandCashTreeApp {
                     svc.lock();
                 }
                 self.settings_sub.clear_reveal();
+                self.dev_keys.panel_machine.send(DevKeysPanelEvent::HideReveal);
                 self.session = None;
                 self.nav_child = None;
                 self.auth_form = AuthFormState::new(true);
@@ -2729,11 +2743,114 @@ impl HandCashTreeApp {
             }
             TreeAction::DevKeyCopyPubkey(pk) => {
                 if crate::state::copy_to_clipboard(&pk).is_ok() {
+                    self.mark_dev_key_copied(format!("pub:{pk}"));
                     self.toast = Some(ToastNotice {
                         title: "Public key copied".into(),
                         body: None,
                         tone: "success",
                     });
+                } else {
+                    self.toast = Some(ToastNotice {
+                        title: "Developer key".into(),
+                        body: Some("Could not copy public key.".into()),
+                        tone: "error",
+                    });
+                }
+                true
+            }
+            TreeAction::DevKeyToggleReveal(n) => {
+                self.dev_keys.panel_machine.send(DevKeysPanelEvent::ToggleReveal { n });
+                true
+            }
+            TreeAction::DevKeyCopyPrivateKey(n) => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                let active_sign = crate::dev_keys::list_dev_keys(svc)
+                    .into_iter()
+                    .find(|k| k.n == n && k.legacy_stub.is_none())
+                    .is_some_and(|k| k.sign.as_ref().is_some_and(|s| s.active));
+                if active_sign {
+                    let body = crate::dev_keys::list_dev_keys(svc)
+                        .into_iter()
+                        .find(|k| k.n == n && k.legacy_stub.is_none())
+                        .map(|k| crate::dev_keys::dev_key_sign_note(&k))
+                        .unwrap_or_default();
+                    self.dev_keys.pending_action = Some(DevKeysPendingAction::CopyPrivateKey(n));
+                    self.dev_keys.action_machine.send(AsyncActionEvent::Request {
+                        action: "copyKey".into(),
+                        confirm: AsyncActionConfirm {
+                            title: format!("Copy Key {n} private key?"),
+                            body,
+                            confirm_label: "Copy key".into(),
+                            cancel_label: None,
+                            danger: false,
+                        },
+                    });
+                } else {
+                    match crate::dev_keys::export_dev_key_private_key(svc, n) {
+                        Ok(raw_sk) => {
+                            if crate::state::copy_secret_to_clipboard(&raw_sk).is_ok() {
+                                self.mark_dev_key_copied(format!("priv:{n}"));
+                                self.toast = Some(ToastNotice {
+                                    title: format!("Key {n} private key copied"),
+                                    body: None,
+                                    tone: "success",
+                                });
+                            } else {
+                                self.toast = Some(ToastNotice {
+                                    title: "Developer key".into(),
+                                    body: Some("Could not copy the private key.".into()),
+                                    tone: "error",
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            self.toast = Some(ToastNotice {
+                                title: "Developer key".into(),
+                                body: Some(err),
+                                tone: "error",
+                            });
+                        }
+                    }
+                }
+                true
+            }
+            TreeAction::DevKeyCopyEnv(n) => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                let active_sign = crate::dev_keys::list_dev_keys(svc)
+                    .into_iter()
+                    .find(|k| k.n == n && k.legacy_stub.is_none())
+                    .is_some_and(|k| k.sign.as_ref().is_some_and(|s| s.active));
+                if active_sign {
+                    return self.apply_action(TreeAction::DevKeyRequestCopyConfig(n));
+                }
+                match crate::dev_keys::export_dev_key_config(svc, n) {
+                    Ok(env_cfg) => {
+                        if crate::state::copy_secret_to_clipboard(&env_cfg).is_ok() {
+                            self.mark_dev_key_copied(format!("env:{n}"));
+                            self.toast = Some(ToastNotice {
+                                title: format!("Key {n} .env copied"),
+                                body: None,
+                                tone: "success",
+                            });
+                        } else {
+                            self.toast = Some(ToastNotice {
+                                title: "Developer key".into(),
+                                body: Some("Could not copy the .env config.".into()),
+                                tone: "error",
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        self.toast = Some(ToastNotice {
+                            title: "Developer key".into(),
+                            body: Some(err),
+                            tone: "error",
+                        });
+                    }
                 }
                 true
             }
@@ -2889,13 +3006,45 @@ impl HandCashTreeApp {
                             Ok(env_cfg) => {
                                 if crate::state::copy_secret_to_clipboard(&env_cfg).is_ok() {
                                     self.dev_keys.action_machine.send(AsyncActionEvent::Succeed);
+                                    self.mark_dev_key_copied(format!("env:{n}"));
                                     self.toast = Some(ToastNotice {
-                                        title: format!("Copied Key {n} server config"),
+                                        title: format!("Key {n} .env copied"),
                                         body: None,
                                         tone: "success",
                                     });
                                 } else {
-                                    let err = "Could not copy the key.".to_string();
+                                    let err = "Could not copy the .env config.".to_string();
+                                    self.dev_keys.action_machine.send(AsyncActionEvent::Fail { error: err.clone() });
+                                    self.toast = Some(ToastNotice {
+                                        title: "Developer key".into(),
+                                        body: Some(err),
+                                        tone: "error",
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                self.dev_keys.action_machine.send(AsyncActionEvent::Fail { error: err.clone() });
+                                self.toast = Some(ToastNotice {
+                                    title: "Developer key".into(),
+                                    body: Some(err),
+                                    tone: "error",
+                                });
+                            }
+                        }
+                    }
+                    DevKeysPendingAction::CopyPrivateKey(n) => {
+                        match crate::dev_keys::export_dev_key_private_key(&svc, n) {
+                            Ok(raw_sk) => {
+                                if crate::state::copy_secret_to_clipboard(&raw_sk).is_ok() {
+                                    self.dev_keys.action_machine.send(AsyncActionEvent::Succeed);
+                                    self.mark_dev_key_copied(format!("priv:{n}"));
+                                    self.toast = Some(ToastNotice {
+                                        title: format!("Key {n} private key copied"),
+                                        body: None,
+                                        tone: "success",
+                                    });
+                                } else {
+                                    let err = "Could not copy the private key.".to_string();
                                     self.dev_keys.action_machine.send(AsyncActionEvent::Fail { error: err.clone() });
                                     self.toast = Some(ToastNotice {
                                         title: "Developer key".into(),
@@ -2988,6 +3137,23 @@ impl HandCashTreeApp {
                 true
             }
         }
+    }
+
+    fn mark_dev_key_copied(&mut self, target: String) {
+        self.dev_keys.copied_gen = self.dev_keys.copied_gen.wrapping_add(1);
+        self.dev_keys.copied_target = Some(target);
+        let gen = self.dev_keys.copied_gen;
+        let tx = self.swap_async_tx.clone();
+        let wake = self.wake_handle.clone();
+        let _ = std::thread::Builder::new()
+            .name("hc-devkey-copied".into())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let _ = tx.send(SwapAsyncEvent::DevKeyCopiedClear(gen));
+                if let Some(w) = wake {
+                    w.wake();
+                }
+            });
     }
 
     fn spawn_refresh_dev_wallet(&self, n: u32) {
@@ -3292,6 +3458,7 @@ impl AeonTreeApp for HandCashTreeApp {
                 }
                 if self.nav_child.is_some() {
                     self.settings_sub.clear_reveal();
+                    self.dev_keys.panel_machine.send(DevKeysPanelEvent::HideReveal);
                     self.nav_child = None;
                     return EventResponse::rebuild().with_prevent_default();
                 }
@@ -4573,6 +4740,127 @@ mod tests {
         app.on_mobile_resumed_at(50_000);
         assert_eq!(svc.engine.status()["holdingNeedsCheck"], true);
         assert!(app.session.is_some(), "app session state survives suspend/resume");
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_ui_dev_keys_copy_reveal_and_selection() {
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clip_lock = crate::platform::CLIPBOARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ClipboardResetGuard;
+        impl Drop for ClipboardResetGuard {
+            fn drop(&mut self) {
+                crate::platform::set_test_clipboard(None);
+                aeon_native::clear_clipboard_provider();
+            }
+        }
+        let _clip_guard = ClipboardResetGuard;
+        crate::platform::set_test_clipboard(Some(String::new()));
+        aeon_native::set_clipboard_provider(Arc::new(
+            crate::platform::PlatformClipboardProvider,
+        ));
+
+        let dir = temp_dir("dev-keys-copy-selection");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (_sum, _phrase) = svc.create_vault("alice", "StrongPass1234!", "main").unwrap();
+        let n = crate::dev_keys::generate_dev_key(&svc).unwrap();
+        let expected_sk = crate::dev_keys::export_dev_key_private_key(&svc, n).unwrap();
+        assert_eq!(expected_sk.len(), 64);
+        let expected_pk = crate::dev_keys::list_dev_keys(&svc)
+            .into_iter()
+            .find(|k| k.n == n)
+            .and_then(|k| k.public_key)
+            .expect("dev key public key");
+
+        let mut host = AeonTreeHost::new(HandCashTreeApp::with_services(svc.clone()), 1120.0, 1200.0);
+        let apps_btn = find_button_by_text(&host, NavSection::Apps.label());
+        click_node(&mut host, apps_btn);
+        let dev_keys_nav = find_button_by_text(&host, "Developer keys");
+        click_node(&mut host, dev_keys_nav);
+
+        // Public key field is selectable readonly text carrying the full raw pubkey.
+        let pub_in = find_input_by_label(&host, &format!("Key {n} public key"));
+        let pub_node = host.session.tree.get(pub_in).unwrap();
+        assert!(pub_node.is_read_only());
+        assert_eq!(pub_node.input_value, expected_pk);
+
+        // Private key field is masked by default (type=password) and does not expose the raw secret.
+        let sk_in = find_input_by_label(&host, &format!("Key {n} SERVER_PRIVATE_KEY"));
+        let sk_node = host.session.tree.get(sk_in).unwrap();
+        assert!(sk_node.is_read_only());
+        assert!(sk_node.is_password());
+        assert_ne!(sk_node.input_value, expected_sk);
+
+        // Copy public key button copies the exact raw pubkey and shows Copied.
+        let copy_pub_btn = find_button_by_text(&host, "Copy");
+        click_node(&mut host, copy_pub_btn);
+        assert_eq!(
+            crate::platform::get_test_clipboard().as_deref(),
+            Some(expected_pk.as_str())
+        );
+        assert!(tree_contains_text(&host, "Copied"));
+
+        // Copy key button copies ONLY the raw 64-char hex private key (no quotes, labels, or whitespace).
+        let copy_sk_btn = find_button_by_text(&host, "Copy key");
+        click_node(&mut host, copy_sk_btn);
+        assert_eq!(
+            crate::platform::get_test_clipboard().as_deref(),
+            Some(expected_sk.as_str())
+        );
+
+        // Copy .env button copies the full .env snippet containing SERVER_PRIVATE_KEY=<raw_sk>.
+        let copy_env_btn = find_button_by_text(&host, "Copy .env");
+        click_node(&mut host, copy_env_btn);
+        let env_clip = crate::platform::get_test_clipboard().unwrap_or_default();
+        assert!(
+            env_clip.contains(&format!("SERVER_PRIVATE_KEY={expected_sk}")),
+            "expected .env clipboard to contain SERVER_PRIVATE_KEY, got: {env_clip:?}"
+        );
+        assert!(env_clip.contains("BSV_NETWORK=main"));
+
+        // Reveal exposes the raw 64-char private key in a selectable readonly text input.
+        let reveal_btn = find_button_by_text(&host, "Reveal");
+        click_node(&mut host, reveal_btn);
+        let sk_in_revealed = find_input_by_label(&host, &format!("Key {n} SERVER_PRIVATE_KEY"));
+        let sk_rev_node = host.session.tree.get(sk_in_revealed).unwrap();
+        assert!(sk_rev_node.is_read_only());
+        assert!(!sk_rev_node.is_password());
+        assert_eq!(sk_rev_node.input_value, expected_sk);
+
+        // Manual click-to-focus + select-all + copy_selection writes the raw key through PlatformClipboardProvider.
+        crate::platform::set_test_clipboard(Some(String::new()));
+        click_node(&mut host, sk_in_revealed);
+        assert_eq!(host.session.tree.focused, Some(sk_in_revealed));
+        host.session.tree.get_mut(sk_in_revealed).unwrap().select_all();
+        assert_eq!(host.session.copy_selection().as_deref(), Some(expected_sk.as_str()));
+        assert_eq!(
+            crate::platform::get_test_clipboard().as_deref(),
+            Some(expected_sk.as_str())
+        );
+
+        // Hide masks the private key again.
+        let hide_btn = find_button_by_text(&host, "Hide");
+        click_node(&mut host, hide_btn);
+        let sk_in_hidden = find_input_by_label(&host, &format!("Key {n} SERVER_PRIVATE_KEY"));
+        let sk_hidden_node = host.session.tree.get(sk_in_hidden).unwrap();
+        assert!(sk_hidden_node.is_password());
+        assert_ne!(sk_hidden_node.input_value, expected_sk);
+
+        // Leaving Developer keys also auto-hides a revealed key.
+        let reveal_again = find_button_by_text(&host, "Reveal");
+        click_node(&mut host, reveal_again);
+        let back_btn = find_button_by_text(&host, "Back");
+        click_node(&mut host, back_btn);
+        let dev_keys_again = find_button_by_text(&host, "Developer keys");
+        click_node(&mut host, dev_keys_again);
+        let sk_reentered = find_input_by_label(&host, &format!("Key {n} SERVER_PRIVATE_KEY"));
+        let sk_reentered_node = host.session.tree.get(sk_reentered).unwrap();
+        assert!(sk_reentered_node.is_password());
+        assert_ne!(sk_reentered_node.input_value, expected_sk);
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);

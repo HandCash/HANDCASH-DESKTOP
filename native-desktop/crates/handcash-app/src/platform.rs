@@ -17,6 +17,9 @@ static SECRET_CLIPBOARD_GEN: AtomicU64 = AtomicU64::new(0);
 static TEST_CLIPBOARD: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 #[cfg(test)]
+pub(crate) static CLIPBOARD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 pub(crate) fn set_test_clipboard(value: Option<String>) {
     *TEST_CLIPBOARD
         .get_or_init(|| Mutex::new(None))
@@ -375,6 +378,105 @@ fn raise_linux_compositor_window(dominant: Option<bool>, gen: u64) {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+static PERSISTENT_CLIPBOARD: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn is_wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn write_linux_cli_clipboard(cmd: &str, args: &[&str], text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{cmd} unavailable: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| format!("{cmd} write failed: {e}"))?;
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("{cmd} wait failed: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{cmd} exited with {status}"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn write_wayland_clipboard(text: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    if text.is_empty() {
+        let status = Command::new("wl-copy")
+            .arg("--clear")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("wl-copy unavailable: {e}"))?;
+        return if status.success() {
+            Ok(())
+        } else {
+            Err(format!("wl-copy --clear exited with {status}"))
+        };
+    }
+    write_linux_cli_clipboard("wl-copy", &[], text)
+}
+
+#[cfg(target_os = "linux")]
+fn read_wayland_clipboard() -> Result<String, String> {
+    use std::process::{Command, Stdio};
+    let out = Command::new("wl-paste")
+        .arg("--no-newline")
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("wl-paste unavailable: {e}"))?;
+    if out.status.success() {
+        return String::from_utf8(out.stdout)
+            .map_err(|e| format!("wl-paste utf8 error: {e}"));
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("No selection") || stderr.contains("Nothing is copied") {
+        return Ok(String::new());
+    }
+    Err(format!("wl-paste failed: {}", stderr.trim()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn with_persistent_arboard<T>(
+    f: impl Fn(&mut arboard::Clipboard) -> Result<T, arboard::Error>,
+) -> Result<T, String> {
+    let mut guard = PERSISTENT_CLIPBOARD
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Some(
+            arboard::Clipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?,
+        );
+    }
+    match f(guard.as_mut().expect("initialized clipboard")) {
+        Ok(v) => Ok(v),
+        Err(_) => {
+            let mut fresh =
+                arboard::Clipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?;
+            let res = f(&mut fresh).map_err(|e| format!("Clipboard operation failed: {e}"));
+            *guard = Some(fresh);
+            res
+        }
+    }
+}
+
 /// Copy UTF-8 text to the OS clipboard.
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(test)]
@@ -388,12 +490,27 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
             return Ok(());
         }
     }
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "linux")]
     {
-        let mut cb =
-            arboard::Clipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?;
-        cb.set_text(text.to_string())
-            .map_err(|e| format!("Failed to copy: {e}"))
+        // On Wayland, dropping a transient arboard::Clipboard immediately destroys
+        // the selection offer. Pipe via wl-copy (stdin only, never CLI args) so
+        // wl-copy serves the selection reliably across focus/process changes.
+        if is_wayland_session() && write_wayland_clipboard(text).is_ok() {
+            return Ok(());
+        }
+        if with_persistent_arboard(|cb| cb.set_text(text.to_string())).is_ok() {
+            return Ok(());
+        }
+        if write_linux_cli_clipboard("xclip", &["-selection", "clipboard"], text).is_ok()
+            || write_linux_cli_clipboard("xsel", &["--clipboard", "--input"], text).is_ok()
+        {
+            return Ok(());
+        }
+        return Err("Failed to copy to clipboard.".into());
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        with_persistent_arboard(|cb| cb.set_text(text.to_string()))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
@@ -445,15 +562,38 @@ pub fn read_clipboard_text() -> Result<String, String> {
             return Ok(val.clone());
         }
     }
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "linux")]
     {
-        let mut cb = arboard::Clipboard::new().map_err(|e| format!("Clipboard error: {e}"))?;
-        cb.get_text()
-            .map_err(|e| format!("Clipboard read failed: {e}"))
+        if is_wayland_session() {
+            if let Ok(val) = read_wayland_clipboard() {
+                return Ok(val);
+            }
+        }
+        with_persistent_arboard(|cb| cb.get_text())
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        with_persistent_arboard(|cb| cb.get_text())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         Err("Clipboard is not available on this platform".into())
+    }
+}
+
+/// Bridges HandCash's Wayland-safe platform clipboard into `aeon-native` so
+/// keyboard `Ctrl+C` / `Ctrl+V` inside native inputs persist on Linux/Wayland.
+#[cfg(feature = "aeon")]
+pub struct PlatformClipboardProvider;
+
+#[cfg(feature = "aeon")]
+impl aeon_native::ClipboardProvider for PlatformClipboardProvider {
+    fn read_text(&self) -> Option<String> {
+        read_clipboard_text().ok().filter(|s| !s.is_empty())
+    }
+
+    fn write_text(&self, text: &str) -> bool {
+        copy_to_clipboard(text).is_ok()
     }
 }
 
@@ -565,6 +705,7 @@ mod tests {
 
     #[test]
     fn copy_secret_auto_clears_after_ttl_and_preserves_newer_user_copy() {
+        let _lock = CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_test_clipboard(Some(String::new()));
         copy_secret_to_clipboard_with_ttl("abandon ability able", Duration::from_millis(40))
             .expect("copy secret");

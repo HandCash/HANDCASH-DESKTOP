@@ -10,11 +10,14 @@ export const devKeysPanelMachine = setup({
     context: {} as {
       fundKey: number | null
       certKey: number | null
+      revealedKey: number | null
     },
     events: {} as
       | { type: 'FUND'; n: number }
       | { type: 'INSPECT_CERT'; n: number }
       | { type: 'CLOSE_CERT' }
+      | { type: 'TOGGLE_REVEAL'; n: number }
+      | { type: 'HIDE_REVEAL' }
       | { type: 'CANCEL' }
       | { type: 'DONE' },
   },
@@ -25,13 +28,24 @@ export const devKeysPanelMachine = setup({
 }).createMachine({
   id: 'devKeysPanel',
   initial: 'list',
-  context: { fundKey: null, certKey: null },
+  context: { fundKey: null, certKey: null, revealedKey: null },
+  on: {
+    TOGGLE_REVEAL: {
+      actions: assign({
+        revealedKey: ({ context, event }) =>
+          context.revealedKey === event.n ? null : event.n,
+      }),
+    },
+    HIDE_REVEAL: {
+      actions: assign({ revealedKey: null }),
+    },
+  },
   states: {
     list: {
       on: {
         FUND: {
           target: 'funding',
-          actions: assign({ fundKey: ({ event }) => event.n, certKey: null }),
+          actions: assign({ fundKey: ({ event }) => event.n, certKey: null, revealedKey: null }),
         },
         INSPECT_CERT: {
           target: 'inspecting',
@@ -58,7 +72,7 @@ export const devKeysPanelMachine = setup({
         },
         FUND: {
           target: 'funding',
-          actions: assign({ fundKey: ({ event }) => event.n, certKey: null }),
+          actions: assign({ fundKey: ({ event }) => event.n, certKey: null, revealedKey: null }),
         },
       },
     },

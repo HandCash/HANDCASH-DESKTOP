@@ -49,6 +49,9 @@ fn main() {
     install_crash_log();
     let instance_lock = acquire_instance_lock();
     handcash_app::theme::register_bundled_fonts();
+    aeon_native::set_clipboard_provider(std::sync::Arc::new(
+        handcash_app::platform::PlatformClipboardProvider,
+    ));
     let t0 = Instant::now();
     let (tx, rx) = tokio::sync::watch::channel(StartupPhase::Loading {
         label: "Starting HandCash…",

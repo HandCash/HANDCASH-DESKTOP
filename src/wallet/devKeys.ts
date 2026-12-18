@@ -435,6 +435,15 @@ export async function generateDevKey(runtime: WalletRuntime): Promise<number> {
   return n
 }
 
+/** Raw 64-char lowercase hex `SERVER_PRIVATE_KEY` (no quotes, labels, or whitespace). Only an explicit user reveal/copy should call this. */
+export function exportDevKeyPrivateKey(runtime: WalletRuntime, n: number): string {
+  const active = runtime.instance
+  const record = requireRecord(active, n)
+  const key = requireKey(runtime, record)
+  console.info(`[dev-key] exported raw private key=${n}`)
+  return key.toHex().padStart(64, '0')
+}
+
 /** The env a BSVA server template reads. Only an explicit user export should call this. */
 export function exportDevKeyConfig(runtime: WalletRuntime, n: number): string {
   const active = runtime.instance

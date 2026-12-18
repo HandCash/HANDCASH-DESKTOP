@@ -2244,9 +2244,12 @@ pub fn project_setting_subpage(
 // Developer Keys (`NavChild::DevKeys`)
 // ---------------------------------------------------------------------------
 
+const DEV_KEY_MASKED_SECRET: &str = "••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DevKeysPendingAction {
     CopyConfig(u32),
+    CopyPrivateKey(u32),
     RevokeCert(u32),
     Recover(u32),
     Remove(u32),
@@ -2258,6 +2261,8 @@ pub struct DevKeysState {
     pub action_machine: MachineHost<AsyncActionMachine>,
     pub pending_action: Option<DevKeysPendingAction>,
     pub fund_amount: String,
+    pub copied_target: Option<String>,
+    pub copied_gen: u64,
 }
 
 impl Default for DevKeysState {
@@ -2267,6 +2272,8 @@ impl Default for DevKeysState {
             action_machine: MachineHost::default(),
             pending_action: None,
             fund_amount: String::new(),
+            copied_target: None,
+            copied_gen: 0,
         }
     }
 }
@@ -2304,6 +2311,10 @@ impl DevKeysState {
             None
         }
     }
+
+    pub fn revealed_key(&self) -> Option<u32> {
+        self.panel_machine.context().revealed_key
+    }
 }
 
 fn format_dev_primary(sats: u64, vm: &DashboardViewModel<'_>) -> String {
@@ -2327,57 +2338,55 @@ pub fn project_dev_keys_panel(
     let action_state = vm.dev_keys.action_state_attr();
     let fund_key = vm.dev_keys.fund_key();
     let inspect_key = vm.dev_keys.cert_key();
+    let revealed_key = vm.dev_keys.revealed_key();
     let busy = vm.dev_keys.is_busy();
     let now = crate::state::now_ms();
 
     builder
         .div(panel)
-        .class("nav-section-body settings-scroll")
+        .class("nav-section-body settings-detail settings-scroll")
         .scope("dev-keys")
         .state(panel_state)
-        .inline_style("display:flex;flex-direction:column;gap:12px;width:100%;min-width:0;box-sizing:border-box;")
         .children(|b, root| {
             b.div(root)
                 .attr("data-aeon-part", "header")
-                .inline_style("display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;")
                 .children(|b, hdr| {
                     b.div(hdr)
                         .attr("data-aeon-part", "header-copy")
-                        .inline_style("display:flex;flex-direction:column;gap:4px;flex:1 1 260px;")
                         .children(|b, copy| {
                             b.h2(copy)
                                 .attr("data-aeon-part", "title")
-                                .inline_style("margin:0;font-size:16px;")
                                 .text("Developer keys");
                             b.p(copy)
                                 .attr("data-aeon-part", "explainer")
-                                .inline_style("margin:0;font-size:12px;opacity:0.78;")
                                 .text("Isolated server wallets with revocable BRC-52 certificates. Servers spend only what you fund and never see your identity key.");
                         });
-                    let create_hdr = b
-                        .button(hdr)
-                        .class("btn btn-primary")
-                        .clickable()
-                        .text(if vm.dev_keys.running_action("create") {
-                            "Creating…"
-                        } else {
-                            "New key"
-                        })
-                        .finish();
-                    if !busy && fund_key.is_none() {
-                        actions.on_click(create_hdr, TreeAction::DevKeyCreate);
-                    }
+                    b.div(hdr)
+                        .attr("data-aeon-part", "header-actions")
+                        .children(|b, hdr_actions| {
+                            let create_hdr = b
+                                .button(hdr_actions)
+                                .class("btn btn-primary")
+                                .clickable()
+                                .text(if vm.dev_keys.running_action("create") {
+                                    "Creating…"
+                                } else {
+                                    "New key"
+                                })
+                                .finish();
+                            if !busy && fund_key.is_none() {
+                                actions.on_click(create_hdr, TreeAction::DevKeyCreate);
+                            }
+                        });
                 });
 
             if keys.is_empty() {
                 b.div(root)
                     .class("empty-state")
                     .attr("data-aeon-part", "empty")
-                    .inline_style("display:flex;flex-direction:column;gap:8px;padding:16px;")
                     .children(|b, empty| {
-                        b.h3(empty).inline_style("margin:0;font-size:14px;").text("No developer keys yet");
+                        b.h3(empty).text("No developer keys yet");
                         b.p(empty)
-                            .inline_style("margin:0;font-size:13px;opacity:0.75;")
                             .text("Create a server key to provision an isolated wallet, a revocable BRC-52 certificate, and a ready-to-paste .env config.");
                         let create_btn = b
                             .button(empty)
@@ -2398,6 +2407,10 @@ pub fn project_dev_keys_panel(
                     .iter()
                     .filter_map(|k| k.wallet.as_ref().map(|w| &w.status))
                     .collect();
+                let active_certs = keys
+                    .iter()
+                    .filter(|k| k.certificate.as_ref().is_some_and(|c| c.active))
+                    .count();
                 let held_list: Vec<Option<&crate::dev_keys::DevWalletSummary>> = wallet_statuses
                     .iter()
                     .map(|s| dev_wallet_holdings(s))
@@ -2411,89 +2424,97 @@ pub fn project_dev_keys_panel(
                     .iter()
                     .filter_map(|h| h.map(|s| s.money))
                     .sum();
+                let held_text = if reading {
+                    "Reading…".to_string()
+                } else if unreachable == wallet_statuses.len() && !wallet_statuses.is_empty() {
+                    "—".to_string()
+                } else {
+                    format_dev_primary(total_money, vm)
+                };
 
                 b.div(root)
-                    .attr("data-aeon-part", "head")
-                    .inline_style("display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;")
-                    .children(|b, head| {
-                        let held_text = if reading {
-                            "Reading…".to_string()
-                        } else if unreachable == wallet_statuses.len() && !wallet_statuses.is_empty() {
-                            "—".to_string()
-                        } else {
-                            format_dev_primary(total_money, vm)
-                        };
-                        let unreach_suffix = if !reading && unreachable > 0 {
-                            format!(" · {unreachable} unreachable")
-                        } else {
-                            String::new()
-                        };
-                        b.span(head)
-                            .attr("data-aeon-part", "overview")
-                            .inline_style("font-size:12px;opacity:0.85;")
-                            .text(format!(
-                                "{} {} · {} {} · Held by servers: {}{}",
-                                keys.len(),
+                    .class("dev-wallet-metrics")
+                    .attr("data-aeon-part", "overview")
+                    .children(|b, strip| {
+                        b.div(strip).attr("data-aeon-part", "chip").children(|b, chip| {
+                            b.span(chip).attr("data-aeon-part", "value").text(keys.len().to_string());
+                            b.span(chip).attr("data-aeon-part", "label").text(format!(
+                                "{} · {} {}",
                                 if keys.len() == 1 { "Key" } else { "Keys" },
                                 wallet_statuses.len(),
-                                if wallet_statuses.len() == 1 { "Server wallet" } else { "Server wallets" },
-                                held_text,
-                                unreach_suffix
+                                if wallet_statuses.len() == 1 { "wallet" } else { "wallets" }
                             ));
-                        let create_btn = b
-                            .button(head)
-                            .class("btn btn-primary")
-                            .clickable()
-                            .text(if vm.dev_keys.running_action("create") {
-                                "Creating…"
+                        });
+                        b.div(strip).attr("data-aeon-part", "chip").children(|b, chip| {
+                            b.span(chip).attr("data-aeon-part", "value").text(active_certs.to_string());
+                            b.span(chip).attr("data-aeon-part", "label").text(if active_certs == 1 {
+                                "Active cert"
                             } else {
-                                "New key"
-                            })
-                            .finish();
-                        if !busy && fund_key.is_none() {
-                            actions.on_click(create_btn, TreeAction::DevKeyCreate);
-                        }
+                                "Active certs"
+                            });
+                        });
+                        b.div(strip).attr("data-aeon-part", "chip").children(|b, chip| {
+                            b.span(chip).attr("data-aeon-part", "value").text(held_text);
+                            b.span(chip).attr("data-aeon-part", "label").text("Held by servers");
+                        });
                     });
 
                 b.ul(root)
                     .attr("data-aeon-part", "keys")
                     .state(action_state)
-                    .inline_style("display:flex;flex-direction:column;gap:10px;padding:0;margin:0;list-style:none;")
                     .children(|b, ul| {
                         for key in &keys {
-                            project_dev_key_card(b, ul, key, vm, fund_key, inspect_key, busy, now, actions);
+                            project_dev_key_card(
+                                b,
+                                ul,
+                                key,
+                                vm,
+                                fund_key,
+                                inspect_key,
+                                revealed_key,
+                                busy,
+                                now,
+                                actions,
+                            );
                         }
                     });
             }
 
             if let Some(ref confirm) = vm.dev_keys.action_machine.context().confirm {
                 b.div(root)
-                    .class("panel")
-                    .attr("data-aeon-part", "confirm")
-                    .inline_style("padding:12px;display:flex;flex-direction:column;gap:8px;")
-                    .children(|b, card| {
-                        b.h3(card).inline_style("margin:0;font-size:14px;").text(confirm.title.clone());
-                        b.p(card)
-                            .inline_style("margin:0;font-size:12px;opacity:0.85;")
-                            .text(confirm.body.clone());
-                        b.div(card)
-                            .class("actions")
-                            .inline_style("display:flex;gap:8px;")
-                            .children(|b, row| {
-                                let cancel_btn = b
-                                    .button(row)
-                                    .class("btn btn-ghost")
-                                    .clickable()
-                                    .text(confirm.cancel_label.clone().unwrap_or_else(|| "Cancel".into()))
-                                    .finish();
-                                actions.on_click(cancel_btn, TreeAction::DevKeyCancelConfirm);
-                                let ok_btn = b
-                                    .button(row)
-                                    .class("btn btn-primary")
-                                    .clickable()
-                                    .text(confirm.confirm_label.clone())
-                                    .finish();
-                                actions.on_click(ok_btn, TreeAction::DevKeyConfirmAction);
+                    .class("permission-backdrop")
+                    .children(|b, backdrop| {
+                        b.div(backdrop)
+                            .class("permission-positioner")
+                            .children(|b, pos| {
+                                b.div(pos)
+                                    .class("panel modal permission-modal")
+                                    .attr("data-aeon-part", "async-action-confirm")
+                                    .state(action_state)
+                                    .children(|b, card| {
+                                        b.h2(card)
+                                            .attr("data-aeon-part", "title")
+                                            .text(confirm.title.clone());
+                                        b.p(card).text(confirm.body.clone());
+                                        b.div(card)
+                                            .class("actions")
+                                            .children(|b, row| {
+                                                let cancel_btn = b
+                                                    .button(row)
+                                                    .class("btn btn-ghost")
+                                                    .clickable()
+                                                    .text(confirm.cancel_label.clone().unwrap_or_else(|| "Cancel".into()))
+                                                    .finish();
+                                                actions.on_click(cancel_btn, TreeAction::DevKeyCancelConfirm);
+                                                let ok_btn = b
+                                                    .button(row)
+                                                    .class(if confirm.danger { "btn btn-danger" } else { "btn btn-primary" })
+                                                    .clickable()
+                                                    .text(confirm.confirm_label.clone())
+                                                    .finish();
+                                                actions.on_click(ok_btn, TreeAction::DevKeyConfirmAction);
+                                            });
+                                    });
                             });
                     });
             }
@@ -2508,6 +2529,7 @@ fn project_dev_key_card(
     vm: &DashboardViewModel<'_>,
     fund_key: Option<u32>,
     inspect_key: Option<u32>,
+    revealed_key: Option<u32>,
     busy: bool,
     now: i64,
     actions: &mut ActionRegistry,
@@ -2521,6 +2543,12 @@ fn project_dev_key_card(
         },
         None => "sign-only",
     };
+    let wallet_badge = key.wallet.as_ref().map(|w| match w.status {
+        DevWalletStatus::Loading => ("Syncing", "loading"),
+        DevWalletStatus::Ready { .. } => ("Active", "active"),
+        DevWalletStatus::Settling { .. } => ("Settling", "settling"),
+        DevWalletStatus::Unreachable { .. } => ("Unreachable", "unreachable"),
+    });
     let title = if let Some(ref stub) = key.legacy_stub {
         stub.label.clone()
     } else {
@@ -2532,53 +2560,52 @@ fn project_dev_key_card(
     } else {
         None
     };
+    let is_revealed = revealed_key == Some(key.n) && key.legacy_stub.is_none();
+    let copied_target = vm.dev_keys.copied_target.as_deref();
+    let priv_target = format!("priv:{}", key.n);
+    let env_target = format!("env:{}", key.n);
+    let priv_copied = copied_target == Some(priv_target.as_str());
+    let env_copied = copied_target == Some(env_target.as_str());
 
     b.li(ul)
-        .class("panel")
         .attr("data-aeon-part", "key")
         .state(card_state)
-        .inline_style("padding:12px;display:flex;flex-direction:column;gap:8px;")
         .children(|b, li| {
             b.div(li)
                 .attr("data-aeon-part", "key-head")
-                .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;")
                 .children(|b, head| {
                     b.div(head)
-                        .inline_style("display:flex;flex-direction:column;gap:2px;")
+                        .attr("data-aeon-part", "key-title")
                         .children(|b, left| {
-                            b.h3(left).inline_style("margin:0;font-size:14px;").text(title);
-                            b.div(left)
-                                .inline_style("display:flex;align-items:center;gap:8px;font-size:12px;opacity:0.78;")
-                                .children(|b, meta| {
-                                    if let Some(ref pk) = key.public_key {
-                                        let pk_btn = b
-                                            .button(meta)
-                                            .class("btn btn-ghost")
-                                            .attr("data-aeon-part", "pubkey")
-                                            .clickable()
-                                            .text(dev_key_short_pubkey(pk))
-                                            .finish();
-                                        actions.on_click(pk_btn, TreeAction::DevKeyCopyPubkey(pk.clone()));
-                                    }
-                                    if let Some(ref created) = created_str {
+                            b.h3(left).text(title.clone());
+                            if let Some(ref created) = created_str {
+                                b.div(left)
+                                    .attr("data-aeon-part", "key-meta")
+                                    .children(|b, meta| {
                                         b.span(meta).text(created.clone());
-                                    }
-                                });
+                                    });
+                            }
                         });
                     b.div(head)
                         .attr("data-aeon-part", "capabilities")
-                        .inline_style("display:flex;gap:6px;flex-wrap:wrap;font-size:11px;")
                         .children(|b, caps| {
-                            if let Some(ref s) = sign_badge {
-                                b.span(caps).attr("data-aeon-part", "capability").text(s.clone());
+                            if let Some((label, st)) = wallet_badge {
+                                b.span(caps)
+                                    .attr("data-aeon-part", "capability")
+                                    .state(st)
+                                    .text(label);
                             }
-                            if key.wallet.is_some() {
-                                b.span(caps).attr("data-aeon-part", "capability").text("Wallet");
+                            if let Some(ref s) = sign_badge {
+                                b.span(caps)
+                                    .attr("data-aeon-part", "capability")
+                                    .state("signing")
+                                    .text(s.clone());
                             }
                             if let Some(ref cert) = key.certificate {
                                 b.span(caps)
                                     .attr("data-aeon-part", "capability")
-                                    .text(if cert.active { "Certificate" } else { "Certificate revoked" });
+                                    .state(if cert.active { "certificate" } else { "revoked" })
+                                    .text(if cert.active { "BRC-52" } else { "Revoked" });
                             }
                             if key.legacy_stub.is_some() {
                                 b.span(caps).attr("data-aeon-part", "capability").text("Legacy");
@@ -2594,69 +2621,172 @@ fn project_dev_key_card(
                 };
                 let items_text = held.map(|s| s.items.to_string()).unwrap_or_else(|| "—".into());
                 let tokens_text = held.map(|s| s.tokens.to_string()).unwrap_or_else(|| "—".into());
-                b.p(li)
-                    .inline_style("margin:0;font-size:12px;")
-                    .text(format!("Balance: {bal_text} · Items: {items_text} · Tokens: {tokens_text}"));
+                b.div(li).class("dev-wallet-metrics").children(|b, strip| {
+                    b.div(strip).attr("data-aeon-part", "chip").children(|b, chip| {
+                        b.span(chip).attr("data-aeon-part", "value").text(bal_text);
+                        b.span(chip).attr("data-aeon-part", "label").text("Balance");
+                    });
+                    b.div(strip).attr("data-aeon-part", "chip").children(|b, chip| {
+                        b.span(chip).attr("data-aeon-part", "value").text(items_text);
+                        b.span(chip).attr("data-aeon-part", "label").text("Items");
+                    });
+                    b.div(strip).attr("data-aeon-part", "chip").children(|b, chip| {
+                        b.span(chip).attr("data-aeon-part", "value").text(tokens_text);
+                        b.span(chip).attr("data-aeon-part", "label").text("Tokens");
+                    });
+                });
                 b.p(li)
                     .attr("data-aeon-part", "key-note")
-                    .inline_style("margin:0;font-size:12px;opacity:0.75;")
+                    .state(wallet.status.kind_str())
                     .text(dev_key_wallet_note(&wallet.status, &wallet.storage_host));
-                if let Some(ref cert) = key.certificate {
-                    let cert_expanded = inspect_key == Some(key.n) && key.legacy_stub.is_none();
-                    let cert_state = if cert.active { "active" } else { "revoked" };
-                    b.div(li)
-                        .attr("data-aeon-part", "cert")
-                        .state(cert_state)
-                        .inline_style("display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-radius:8px;")
-                        .children(|b, cert_box| {
-                            b.div(cert_box)
-                                .attr("data-aeon-part", "cert-bar")
-                                .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;")
-                                .children(|b, bar| {
-                                    b.span(bar)
-                                        .attr("data-aeon-part", "cert-title")
-                                        .inline_style("font-size:12px;")
-                                        .text(if cert.active {
-                                            "BRC-52 certificate · Active"
-                                        } else {
-                                            "BRC-52 certificate · Revoked"
-                                        });
-                                    let toggle_btn = b
-                                        .button(bar)
-                                        .class("btn btn-ghost")
-                                        .attr("data-aeon-part", "cert-toggle")
-                                        .clickable()
-                                        .text(if cert_expanded { "Hide details" } else { "Certificate details" })
-                                        .finish();
-                                    actions.on_click(toggle_btn, TreeAction::DevKeyToggleCert(key.n));
-                                });
-                            if cert_expanded {
-                                b.p(cert_box)
-                                    .attr("data-aeon-part", "cert-details")
-                                    .inline_style("margin:0;font-size:11px;opacity:0.82;")
-                                    .text(format!(
-                                        "Serial: {} · Certifier: {} · Scope: Isolated server wallet",
-                                        dev_key_short_pubkey(&cert.serial_number),
-                                        dev_key_short_pubkey(&cert.certifier)
-                                    ));
-                            }
-                        });
-                }
-                if key.sign.as_ref().is_some_and(|s| s.active) && key.public_key.is_some() {
-                    b.p(li)
-                        .attr("data-aeon-part", "key-note")
-                        .inline_style("margin:0;font-size:12px;opacity:0.85;")
-                        .text(dev_key_sign_note(key));
-                }
             } else if key.legacy_stub.is_some() {
                 b.p(li)
                     .attr("data-aeon-part", "key-note")
-                    .inline_style("margin:0;font-size:12px;opacity:0.75;")
                     .text("Legacy developer key record preserved from earlier Rust build.");
             } else {
                 b.p(li)
                     .attr("data-aeon-part", "key-note")
-                    .inline_style("margin:0;font-size:12px;opacity:0.75;")
+                    .text(dev_key_sign_note(key));
+            }
+
+            if let Some(ref pk) = key.public_key {
+                let pub_target = format!("pub:{pk}");
+                let pub_copied = copied_target == Some(pub_target.as_str());
+                let pk_dom_id = if let Some(ref stub) = key.legacy_stub {
+                    format!("dev-key-pubkey-stub-{}", stub.id)
+                } else {
+                    format!("dev-key-pubkey-{}", key.n)
+                };
+                b.div(li)
+                    .attr("data-aeon-part", "credentials")
+                    .children(|b, creds| {
+                        b.div(creds)
+                            .attr("data-aeon-part", "credential-row")
+                            .children(|b, row| {
+                                b.div(row)
+                                    .attr("data-aeon-part", "credential-head")
+                                    .children(|b, head| {
+                                        b.span(head)
+                                            .attr("data-aeon-part", "credential-label")
+                                            .text("Public key");
+                                        b.div(head)
+                                            .attr("data-aeon-part", "credential-actions")
+                                            .children(|b, act| {
+                                                let copy_pub = b
+                                                    .button(act)
+                                                    .attr("data-aeon-part", "credential-btn")
+                                                    .state(if pub_copied { "copied" } else { "idle" })
+                                                    .clickable()
+                                                    .text(if pub_copied { "Copied" } else { "Copy" })
+                                                    .finish();
+                                                actions.on_click(copy_pub, TreeAction::DevKeyCopyPubkey(pk.clone()));
+                                            });
+                                    });
+                                b.input(row)
+                                    .attr("id", pk_dom_id)
+                                    .attr("type", "text")
+                                    .attr("readonly", "")
+                                    .attr("data-aeon-part", "credential-value")
+                                    .attr("aria-label", format!("{title} public key"))
+                                    .input_value(pk.clone())
+                                    .finish();
+                            });
+
+                        if key.legacy_stub.is_none() {
+                            let secret_val = if is_revealed {
+                                crate::dev_keys::export_dev_key_private_key(vm.services, key.n)
+                                    .unwrap_or_default()
+                            } else {
+                                DEV_KEY_MASKED_SECRET.to_string()
+                            };
+                            b.div(creds)
+                                .attr("data-aeon-part", "credential-row")
+                                .children(|b, row| {
+                                    b.div(row)
+                                        .attr("data-aeon-part", "credential-head")
+                                        .children(|b, head| {
+                                            b.span(head)
+                                                .attr("data-aeon-part", "credential-label")
+                                                .text("SERVER_PRIVATE_KEY");
+                                            b.div(head)
+                                                .attr("data-aeon-part", "credential-actions")
+                                                .children(|b, act| {
+                                                    let rev_btn = b
+                                                        .button(act)
+                                                        .attr("data-aeon-part", "credential-btn")
+                                                        .clickable()
+                                                        .text(if is_revealed { "Hide" } else { "Reveal" })
+                                                        .finish();
+                                                    actions.on_click(rev_btn, TreeAction::DevKeyToggleReveal(key.n));
+                                                    let copy_sk = b
+                                                        .button(act)
+                                                        .attr("data-aeon-part", "credential-btn")
+                                                        .state(if priv_copied { "copied" } else { "idle" })
+                                                        .clickable()
+                                                        .text(if priv_copied { "Copied" } else { "Copy key" })
+                                                        .finish();
+                                                    if !busy {
+                                                        actions.on_click(copy_sk, TreeAction::DevKeyCopyPrivateKey(key.n));
+                                                    }
+                                                });
+                                        });
+                                    b.input(row)
+                                        .attr("id", format!("dev-key-secret-{}", key.n))
+                                        .attr("type", if is_revealed { "text" } else { "password" })
+                                        .attr("readonly", "")
+                                        .attr("data-aeon-part", "credential-value")
+                                        .state(if is_revealed { "revealed" } else { "masked" })
+                                        .attr("aria-label", format!("Key {} SERVER_PRIVATE_KEY", key.n))
+                                        .input_value(secret_val)
+                                        .finish();
+                                });
+                        }
+                    });
+            }
+
+            if let Some(ref cert) = key.certificate {
+                let cert_expanded = inspect_key == Some(key.n) && key.legacy_stub.is_none();
+                let cert_state = if cert.active { "active" } else { "revoked" };
+                b.div(li)
+                    .attr("data-aeon-part", "cert")
+                    .state(cert_state)
+                    .children(|b, cert_box| {
+                        b.div(cert_box)
+                            .attr("data-aeon-part", "cert-bar")
+                            .children(|b, bar| {
+                                b.div(bar)
+                                    .attr("data-aeon-part", "cert-summary")
+                                    .children(|b, sum| {
+                                        b.span(sum).attr("data-aeon-part", "cert-dot").state(cert_state);
+                                        b.span(sum).attr("data-aeon-part", "cert-title").text("BRC-52 certificate");
+                                        b.span(sum)
+                                            .attr("data-aeon-part", "cert-status")
+                                            .state(cert_state)
+                                            .text(if cert.active { "Active" } else { "Revoked" });
+                                    });
+                                let toggle_btn = b
+                                    .button(bar)
+                                    .attr("data-aeon-part", "cert-toggle")
+                                    .clickable()
+                                    .text(if cert_expanded { "Hide details" } else { "Certificate details" })
+                                    .finish();
+                                actions.on_click(toggle_btn, TreeAction::DevKeyToggleCert(key.n));
+                            });
+                        if cert_expanded {
+                            b.p(cert_box)
+                                .attr("data-aeon-part", "cert-details")
+                                .text(format!(
+                                    "Serial: {} · Certifier: {} · Scope: Isolated server wallet",
+                                    dev_key_short_pubkey(&cert.serial_number),
+                                    dev_key_short_pubkey(&cert.certifier)
+                                ));
+                        }
+                    });
+            }
+            if key.wallet.is_some() && key.sign.as_ref().is_some_and(|s| s.active) && key.public_key.is_some() {
+                b.p(li)
+                    .attr("data-aeon-part", "key-note")
+                    .state("sign-risk")
                     .text(dev_key_sign_note(key));
             }
 
@@ -2665,7 +2795,6 @@ fn project_dev_key_card(
                 b.div(li)
                     .class("settings-form")
                     .attr("data-aeon-part", "fund")
-                    .inline_style("display:flex;flex-direction:column;gap:8px;")
                     .children(|b, form| {
                         let amt_in = b
                             .input(form)
@@ -2680,7 +2809,6 @@ fn project_dev_key_card(
 
                         b.div(form)
                             .attr("data-aeon-part", "fund-presets")
-                            .inline_style("display:flex;gap:6px;flex-wrap:wrap;")
                             .children(|b, presets| {
                                 for sats in DEV_KEY_FUND_PRESETS {
                                     let chip = b
@@ -2701,12 +2829,10 @@ fn project_dev_key_card(
                         };
                         b.p(form)
                             .attr("data-aeon-part", "fund-preview")
-                            .inline_style("margin:0;font-size:12px;opacity:0.8;")
                             .text(preview);
 
                         b.div(form)
                             .class("actions")
-                            .inline_style("display:flex;gap:8px;")
                             .children(|b, row| {
                                 let cancel_btn = b
                                     .button(row)
@@ -2738,7 +2864,6 @@ fn project_dev_key_card(
             } else {
                 b.div(li)
                     .attr("data-aeon-part", "key-actions")
-                    .inline_style("display:flex;gap:6px;flex-wrap:wrap;")
                     .children(|b, row| {
                         if let Some(ref stub) = key.legacy_stub {
                             let copy_btn = b
@@ -2760,6 +2885,22 @@ fn project_dev_key_card(
                             return;
                         }
 
+                        let copy_btn = b
+                            .button(row)
+                            .class(if key.wallet.is_some() { "btn" } else { "btn btn-primary" })
+                            .state(if env_copied { "copied" } else { "idle" })
+                            .clickable()
+                            .text(if env_copied {
+                                "Copied"
+                            } else if vm.dev_keys.running_action("copy") {
+                                "Copying…"
+                            } else {
+                                "Copy .env"
+                            })
+                            .finish();
+                        if key.public_key.is_some() && !busy {
+                            actions.on_click(copy_btn, TreeAction::DevKeyCopyEnv(key.n));
+                        }
                         if key.wallet.is_some() {
                             let fund_btn = b
                                 .button(row)
@@ -2771,21 +2912,13 @@ fn project_dev_key_card(
                                 actions.on_click(fund_btn, TreeAction::DevKeyStartFund(key.n));
                             }
                         }
-                        let copy_btn = b
-                            .button(row)
-                            .class(if key.wallet.is_some() { "btn btn-ghost" } else { "btn btn-primary" })
-                            .clickable()
-                            .text(if vm.dev_keys.running_action("copy") { "Copying…" } else { "Copy .env" })
-                            .finish();
-                        if key.public_key.is_some() && !busy {
-                            actions.on_click(copy_btn, TreeAction::DevKeyRequestCopyConfig(key.n));
-                        }
                         if key.certificate.as_ref().is_some_and(|c| c.active) {
                             let rev_btn = b
                                 .button(row)
                                 .class("btn btn-ghost")
+                                .attr("data-aeon-part", "revoke")
                                 .clickable()
-                                .text(if vm.dev_keys.running_action("revoke") { "Revoking…" } else { "Revoke certificate" })
+                                .text(if vm.dev_keys.running_action("revoke") { "Revoking…" } else { "Revoke" })
                                 .finish();
                             if !busy {
                                 actions.on_click(rev_btn, TreeAction::DevKeyRequestRevokeCert(key.n));
@@ -2817,6 +2950,7 @@ fn project_dev_key_card(
                             let rm_btn = b
                                 .button(row)
                                 .class("btn btn-ghost")
+                                .attr("data-aeon-part", "remove")
                                 .clickable()
                                 .text(if vm.dev_keys.running_action("remove") { "Removing…" } else { "Remove" })
                                 .finish();

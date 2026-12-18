@@ -24,6 +24,7 @@ impl DevKeysPanelState {
 pub struct DevKeysPanelContext {
     pub fund_key: Option<u32>,
     pub cert_key: Option<u32>,
+    pub revealed_key: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +32,8 @@ pub enum DevKeysPanelEvent {
     Fund { n: u32 },
     InspectCert { n: u32 },
     CloseCert,
+    ToggleReveal { n: u32 },
+    HideReveal,
     Cancel,
     Done,
 }
@@ -72,9 +75,22 @@ impl HandCashChart for DevKeysPanelMachine {
     ) -> (Snapshot<Self::State, Self::Context>, Vec<Self::Effect>) {
         let mut ctx = snapshot.context;
         let next = match (snapshot.value, event) {
+            (state, DevKeysPanelEvent::ToggleReveal { n }) => {
+                ctx.revealed_key = if ctx.revealed_key == Some(n) {
+                    None
+                } else {
+                    Some(n)
+                };
+                state
+            }
+            (state, DevKeysPanelEvent::HideReveal) => {
+                ctx.revealed_key = None;
+                state
+            }
             (DevKeysPanelState::List | DevKeysPanelState::Inspecting, DevKeysPanelEvent::Fund { n }) => {
                 ctx.fund_key = Some(n);
                 ctx.cert_key = None;
+                ctx.revealed_key = None;
                 DevKeysPanelState::Funding
             }
             (DevKeysPanelState::List | DevKeysPanelState::Funding, DevKeysPanelEvent::InspectCert { n }) => {
@@ -132,12 +148,26 @@ mod tests {
         assert_eq!(*actor.state(), DevKeysPanelState::List);
         assert_eq!(actor.context().cert_key, None);
 
-        // Moving from inspecting directly into funding clears cert_key
+        // Reveal toggles one key at a time and clears on Fund
+        actor.send(DevKeysPanelEvent::ToggleReveal { n: 1 });
+        assert_eq!(*actor.state(), DevKeysPanelState::List);
+        assert_eq!(actor.context().revealed_key, Some(1));
+        actor.send(DevKeysPanelEvent::ToggleReveal { n: 2 });
+        assert_eq!(actor.context().revealed_key, Some(2));
+        actor.send(DevKeysPanelEvent::ToggleReveal { n: 2 });
+        assert_eq!(actor.context().revealed_key, None);
+        actor.send(DevKeysPanelEvent::ToggleReveal { n: 3 });
+        actor.send(DevKeysPanelEvent::HideReveal);
+        assert_eq!(actor.context().revealed_key, None);
+
+        // Moving from inspecting directly into funding clears cert_key and revealed_key
+        actor.send(DevKeysPanelEvent::ToggleReveal { n: 3 });
         actor.send(DevKeysPanelEvent::InspectCert { n: 3 });
         actor.send(DevKeysPanelEvent::Fund { n: 3 });
         assert_eq!(*actor.state(), DevKeysPanelState::Funding);
         assert_eq!(actor.context().fund_key, Some(3));
         assert_eq!(actor.context().cert_key, None);
+        assert_eq!(actor.context().revealed_key, None);
 
         actor.send(DevKeysPanelEvent::Cancel);
         assert_eq!(*actor.state(), DevKeysPanelState::List);

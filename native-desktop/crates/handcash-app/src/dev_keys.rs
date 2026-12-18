@@ -1220,6 +1220,18 @@ pub fn generate_dev_key(services: &AppServices) -> Result<u32, String> {
     Ok(n)
 }
 
+/// Export ONLY the raw 64-char lowercase hex `SERVER_PRIVATE_KEY`
+/// (no quotes, labels, or whitespace). Only explicit user reveal/copy calls this.
+pub fn export_dev_key_private_key(services: &AppServices, n: u32) -> Result<String, String> {
+    let _summary = services
+        .current_session_summary()
+        .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+    let record = require_record(services, n)?;
+    let key = private_key_for_record(services, &record)?
+        .ok_or_else(|| format!("Present the identity Key {n} signs as to use it."))?;
+    Ok(format!("{:0>64}", key.to_hex().as_str()))
+}
+
 /// Export `.env` server config (`SERVER_PRIVATE_KEY`, `WALLET_STORAGE_URL`, `BSV_NETWORK`,
 /// optional `BAP_ID`, and active `SERVER_CERTIFICATE`).
 pub fn export_dev_key_config(services: &AppServices, n: u32) -> Result<String, String> {
@@ -2727,7 +2739,10 @@ mod tests {
         let n = generate_dev_key(&svc).unwrap();
         assert_eq!(n, 4);
         let env = export_dev_key_config(&svc, 4).unwrap();
-        assert!(env.contains("SERVER_PRIVATE_KEY="));
+        let raw_sk = export_dev_key_private_key(&svc, 4).unwrap();
+        assert_eq!(raw_sk.len(), 64);
+        assert!(raw_sk.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(env.contains(&format!("SERVER_PRIVATE_KEY={raw_sk}")));
         assert!(env.contains("WALLET_STORAGE_URL=https://wallet-storage.handcash.io"));
         assert!(env.contains("BSV_NETWORK=main"));
         assert!(env.contains("SERVER_CERTIFICATE="));

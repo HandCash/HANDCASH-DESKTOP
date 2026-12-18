@@ -139,6 +139,7 @@ import {
   derivedDevKey,
   devWalletStatus,
   exportDevKeyConfig,
+  exportDevKeyPrivateKey,
   feeShortfall,
   fundDevWallet,
   generateDevKey,
@@ -337,9 +338,12 @@ describe('generate', () => {
   it('exports a wallet key as the BSVA server env and opens it on the session services', async () => {
     const n = await walletKey()
     fakeServerWallet(derivedDevKey(rootHex, n))
+    const rawKey = exportDevKeyPrivateKey(runtime, n)
+    expect(rawKey).toMatch(/^[0-9a-f]{64}$/)
+    expect(rawKey).toBe(derivedDevKey(rootHex, n).toHex().padStart(64, '0'))
     const env = exportDevKeyConfig(runtime, n)
     expect(env).toContain(
-      `SERVER_PRIVATE_KEY=${derivedDevKey(rootHex, n).toHex().padStart(64, '0')}`,
+      `SERVER_PRIVATE_KEY=${rawKey}`,
     )
     expect(env).toContain('WALLET_STORAGE_URL=https://handcash-wallet-storage.bcryderman.workers.dev')
     expect(env).toContain('BSV_NETWORK=main')

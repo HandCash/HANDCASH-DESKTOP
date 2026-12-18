@@ -19277,6 +19277,105 @@ html[data-aeon-mode='light']:not(.platform-mobile):not(.layout-compact)
   color: var(--hc-accent);
 }
 
+[data-aeon-scope='dev-keys'] [data-aeon-part='credentials'] {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--hc-border) 78%, transparent);
+  border-radius: var(--hc-radius);
+  background: var(--hc-sunken-soft);
+}
+
+[data-aeon-scope='dev-keys'] [data-aeon-part='credential-row'] {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+[data-aeon-scope='dev-keys'] [data-aeon-part='credential-row'] + [data-aeon-part='credential-row'] {
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--hc-border) 60%, transparent);
+}
+
+[data-aeon-scope='dev-keys'] [data-aeon-part='credential-head'] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+}
+
+[data-aeon-scope='dev-keys'] [data-aeon-part='credential-label'] {
+  color: var(--hc-muted);
+  font-size: var(--hc-text-2xs);
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+[data-aeon-scope='dev-keys'] [data-aeon-part='credential-actions'] {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+[data-aeon-scope='dev-keys'] [data-aeon-part='credential-btn'] {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 3px 9px;
+  border: 1px solid color-mix(in srgb, var(--hc-border) 85%, transparent);
+  border-radius: 999px;
+  background: var(--hc-surface);
+  color: var(--hc-text);
+  font-size: var(--hc-text-xs);
+  font-weight: 600;
+  line-height: 1.1;
+  cursor: pointer;
+}
+
+[data-aeon-scope='dev-keys'] [data-aeon-part='credential-btn']:hover {
+  border-color: color-mix(in srgb, var(--hc-accent) 48%, transparent);
+  color: var(--hc-accent);
+}
+
+[data-aeon-scope='dev-keys'] [data-aeon-part='credential-btn'][data-aeon-state='copied'],
+[data-aeon-scope='dev-keys'] [data-aeon-part='key-actions'] .btn[data-aeon-state='copied'] {
+  border-color: color-mix(in srgb, var(--hc-accent) 55%, transparent);
+  background: var(--hc-accent-dim);
+  color: var(--hc-accent);
+}
+
+[data-aeon-scope='dev-keys'] [data-aeon-part='credential-value'] {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border: 1px solid color-mix(in srgb, var(--hc-border) 75%, transparent);
+  border-radius: calc(var(--hc-radius) - 4px);
+  background: var(--hc-surface);
+  color: var(--hc-text);
+  font-family: var(--hc-mono);
+  font-size: var(--hc-text-xs);
+  line-height: 1.4;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+
+[data-aeon-scope='dev-keys'] [data-aeon-part='credential-value'][data-aeon-state='masked'] {
+  color: var(--hc-muted);
+  letter-spacing: 0.08em;
+}
+
+[data-aeon-scope='dev-keys'] [data-aeon-part='credential-value']:focus {
+  outline: none;
+  border-color: color-mix(in srgb, var(--hc-accent) 60%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--hc-accent) 18%, transparent);
+}
+
 [data-aeon-scope='dev-keys'] [data-aeon-part='capabilities'] {
   display: flex;
   flex-wrap: wrap;
