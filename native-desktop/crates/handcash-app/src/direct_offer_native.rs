@@ -4,11 +4,12 @@
 //! `collectDirectOfferProceeds`, `listDirectOffers`).
 
 use crate::bnt_native::{
-    bnt_activity_image_url, bnt_basket, bnt_held_lock, bnt_open_holder_pubkey,
-    bnt_utxo_derivation_json, derive_holder_privkey, derive_holder_pub, fresh_derivation,
-    is_bnt_asset_id, is_countersigned_asset_id, load_effective_ledger, load_ledger,
-    parse_open_bnt_held_script, parse_positive_u64, update_ledger, BntDeployFields, BntKind,
-    BntMode, StoredBntDeploy, StoredBntRow,
+    bnt_activity_image_url, bnt_asset_id, bnt_basket, bnt_held_lock,
+    bnt_utxo_derivation_json, deploy_matches_asset_id, derive_holder_privkey,
+    derive_holder_privkey_for_row, derive_holder_pub, fresh_derivation, is_bnt_asset_id,
+    is_countersigned_asset_id, load_effective_ledger, load_ledger, parse_bnt_script_output,
+    parse_positive_u64, resolve_local_ipt_spend_auth, update_ledger, BntDeployFields, BntKind,
+    BntMode, ParsedBntScript, ResolvedIptAuth, StoredBntDeploy, StoredBntRow,
 };
 use crate::state::{now_ms, AppServices, SessionSummary};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -31,7 +32,7 @@ use handcash_shell::bridge_protocol::BridgeReply;
 use handcash_storage::{NewOutputSpec, UtxoRecord, UtxoState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const DIRECT_OFFER_PROTOCOL: &str = "handcash-direct-offer";
 pub const DIRECT_OFFER_VERSION: u8 = 1;
@@ -190,6 +191,9 @@ enum ParsedWantRequest {
         wire_kind: String, // "token" or "asset"
         asset_id: String,
         amount: u64,
+        mode: BntMode,
+        deploy_fields: Option<BntDeployFields>,
+        want_linkage: Option<Value>,
         sym: Option<String>,
         dec: Option<u8>,
     },
@@ -200,6 +204,7 @@ struct CreatePlan {
     amount: u64,
     deploy: StoredBntDeploy,
     chosen: Vec<StoredBntRow>,
+    row_senders: HashMap<String, String>,
     want: ParsedWantRequest,
 }
 
@@ -228,24 +233,11 @@ fn plan_create_direct_offer(
     let deploy = ledger
         .deploys
         .iter()
-        .find(|d| d.asset_id == raw_id)
+        .find(|d| deploy_matches_asset_id(d, &raw_id))
         .cloned()
-        .ok_or_else(|| {
-            if is_countersigned_asset_id(&raw_id) && !is_bnt_asset_id(&raw_id) {
-                DirectOfferRefusal::new(
-                    "cosigned-token",
-                    "Countersigned IPT assets cannot be listed via open direct offers yet.",
-                )
-            } else {
-                DirectOfferRefusal::new("not-held", "This wallet does not know that asset.")
-            }
-        })?;
-    if deploy.fields.mode == BntMode::Countersign {
-        return Err(DirectOfferRefusal::new(
-            "cosigned-token",
-            "Countersigned IPT assets cannot be listed via open direct offers yet.",
-        ));
-    }
+        .ok_or_else(|| DirectOfferRefusal::new("not-held", "This wallet does not know that asset."))?;
+    let script_give_id = bnt_asset_id(&deploy.txid, deploy.vout as u8)
+        .map_err(|r| DirectOfferRefusal::new("invalid-offer", r.message))?;
     let amount = parse_positive_u64(give.get("amount"), "give.amount")
         .map_err(|_| DirectOfferRefusal::new("bad-amount", "Offer amounts must be positive whole units."))?;
     if deploy.fields.kind == BntKind::Item && amount != 1 {
@@ -296,31 +288,33 @@ fn plan_create_direct_offer(
                     "An offer must exchange two different assets.",
                 ));
             }
-            if !is_bnt_asset_id(&want_id) {
-                if is_countersigned_asset_id(&want_id) {
-                    return Err(DirectOfferRefusal::new(
-                        "countersigned-want",
-                        "A direct offer cannot ask for a countersigned IPT asset without issuer linkage.",
-                    ));
-                }
+            if !is_bnt_asset_id(&want_id) && !is_countersigned_asset_id(&want_id) {
                 return Err(DirectOfferRefusal::new(
                     "invalid-offer",
-                    "want.tokenId must be a 40-hex BNT asset id.",
+                    "want.tokenId must be a 40-hex BNT asset id or IPT outpoint.",
                 ));
             }
-            if let Some(wd) = ledger.deploys.iter().find(|d| d.asset_id == want_id) {
-                if wd.fields.mode == BntMode::Countersign {
-                    return Err(DirectOfferRefusal::new(
-                        "countersigned-want",
-                        "A direct offer cannot ask for a countersigned IPT asset without issuer linkage.",
-                    ));
-                }
+            let known_deploy = ledger.deploys.iter().find(|d| deploy_matches_asset_id(d, &want_id));
+            let want_linkage = want_obj.get("wantLinkage").filter(|v| {
+                v.as_object().is_some_and(|o| !o.is_empty())
+                    || v.as_array().is_some_and(|a| !a.is_empty())
+            }).cloned();
+            let want_mode = known_deploy
+                .map(|d| d.fields.mode)
+                .unwrap_or_else(|| if is_countersigned_asset_id(&want_id) && !is_bnt_asset_id(&want_id) { BntMode::Countersign } else { BntMode::Open });
+            if want_mode == BntMode::Countersign && want_linkage.is_none() {
+                return Err(DirectOfferRefusal::new(
+                    "countersigned-want",
+                    "A direct offer cannot ask for a countersigned IPT asset without issuer linkage.",
+                ));
             }
+            let want_id = known_deploy
+                .and_then(|d| bnt_asset_id(&d.txid, d.vout as u8).ok())
+                .unwrap_or(want_id);
             let want_amount = parse_positive_u64(want_obj.get("amount"), "want.amount")
                 .map_err(|_| {
                     DirectOfferRefusal::new("bad-amount", "Offer amounts must be positive whole units.")
                 })?;
-            let known_deploy = ledger.deploys.iter().find(|d| d.asset_id == want_id);
             let sym = want_obj
                 .get("sym")
                 .and_then(Value::as_str)
@@ -336,6 +330,9 @@ fn plan_create_direct_offer(
                 wire_kind: want_kind.to_string(),
                 asset_id: want_id,
                 amount: want_amount,
+                mode: want_mode,
+                deploy_fields: known_deploy.map(|d| d.fields.clone()),
+                want_linkage,
                 sym,
                 dec,
             }
@@ -353,7 +350,7 @@ fn plan_create_direct_offer(
         .iter()
         .filter(|r| {
             !r.spent
-                && r.asset_id == raw_id
+                && (r.asset_id == deploy.asset_id || r.asset_id == script_give_id)
                 && r.form != "authority"
                 && r.basket != DIRECT_OFFER_BASKET
                 && r.amount > 0
@@ -378,10 +375,11 @@ fn plan_create_direct_offer(
     }
 
     Ok(CreatePlan {
-        asset_id: raw_id,
+        asset_id: script_give_id,
         amount,
         deploy,
         chosen,
+        row_senders: ledger.row_senders,
         want,
     })
 }
@@ -425,11 +423,14 @@ fn verify_seller_0xc3_unlock(
             "The offer signature does not use SIGHASH_SINGLE|ANYONECANPAY|FORKID (0xC3).",
         ));
     }
-    let Some(holder_pub) = bnt_open_holder_pubkey(lot_locking_script) else {
-        return Err(DirectOfferRefusal::new(
-            "invalid-offer",
-            "Listed lot locking script is not an open BNT script.",
-        ));
+    let holder_pub = match parse_bnt_script_output(lot_locking_script) {
+        Some(ParsedBntScript::Held { holder, .. }) => holder,
+        _ => {
+            return Err(DirectOfferRefusal::new(
+                "invalid-offer",
+                "Listed lot locking script is not a valid BNT/IPT held script.",
+            ));
+        }
     };
     let skeleton = Transaction {
         version: 1,
@@ -474,6 +475,7 @@ enum ParsedOfferWant {
     Asset {
         asset_id: String,
         amount: u64,
+        mode: BntMode,
         locking_script: Vec<u8>,
         sym: Option<String>,
         dec: Option<u8>,
@@ -570,11 +572,14 @@ fn parse_and_validate_offer(body: &Value) -> Result<ValidatedOffer, DirectOfferR
     let give_locking_script = decode_hex(give_script_hex).map_err(|_| {
         DirectOfferRefusal::new("invalid-offer", "Invalid offer.give.lockingScript hex.")
     })?;
-    let Some((parsed_id, parsed_amt, _)) = parse_open_bnt_held_script(&give_locking_script) else {
-        return Err(DirectOfferRefusal::new(
-            "invalid-offer",
-            "offer.give.lockingScript is not a valid open BNT held script.",
-        ));
+    let (parsed_mode, parsed_id, parsed_amt) = match parse_bnt_script_output(&give_locking_script) {
+        Some(ParsedBntScript::Held { mode, asset_id, amount, .. }) => (mode, asset_id, amount),
+        _ => {
+            return Err(DirectOfferRefusal::new(
+                "invalid-offer",
+                "offer.give.lockingScript is not a valid BNT/IPT held script.",
+            ));
+        }
     };
     if parsed_id != give_asset_id || parsed_amt != give_amount {
         return Err(DirectOfferRefusal::new(
@@ -597,15 +602,25 @@ fn parse_and_validate_offer(body: &Value) -> Result<ValidatedOffer, DirectOfferR
         }
     }
     let give_filing = match give.get("filing") {
-        None | Some(Value::Null) => "bntft".to_string(),
-        Some(Value::String(s)) if matches!(s.trim(), "bntft" | "bntnft") => s.trim().to_string(),
+        None | Some(Value::Null) => {
+            if parsed_mode == BntMode::Countersign { "iptft".to_string() } else { "bntft".to_string() }
+        }
+        Some(Value::String(s)) if matches!(s.trim(), "bntft" | "bntnft" | "iptft" | "iptnft") => {
+            s.trim().to_string()
+        }
         _ => {
             return Err(DirectOfferRefusal::new(
                 "invalid-offer",
-                "offer.give.filing must be bntft or bntnft.",
+                "offer.give.filing must be bntft, bntnft, iptft, or iptnft.",
             ));
         }
     };
+    if give_filing.starts_with("ipt") != (parsed_mode == BntMode::Countersign) {
+        return Err(DirectOfferRefusal::new(
+            "invalid-offer",
+            "offer.give.filing does not match lockingScript mode.",
+        ));
+    }
     let give_sym = give
         .get("sym")
         .and_then(Value::as_str)
@@ -675,17 +690,32 @@ fn parse_and_validate_offer(body: &Value) -> Result<ValidatedOffer, DirectOfferR
             let want_locking_script = decode_hex(want_script_hex).map_err(|_| {
                 DirectOfferRefusal::new("invalid-offer", "Invalid offer.want.lockingScript hex.")
             })?;
-            let Some((w_id, w_amt, _)) = parse_open_bnt_held_script(&want_locking_script) else {
-                return Err(DirectOfferRefusal::new(
-                    "invalid-offer",
-                    "offer.want.lockingScript is not a valid open BNT held script.",
-                ));
+            let (w_mode, w_id, w_amt) = match parse_bnt_script_output(&want_locking_script) {
+                Some(ParsedBntScript::Held { mode, asset_id, amount, .. }) => (mode, asset_id, amount),
+                _ => {
+                    return Err(DirectOfferRefusal::new(
+                        "invalid-offer",
+                        "offer.want.lockingScript is not a valid BNT/IPT held script.",
+                    ));
+                }
             };
             if w_id != want_id || w_amt != want_amount {
                 return Err(DirectOfferRefusal::new(
                     "invalid-offer",
                     "offer.want.lockingScript does not match assetId or amount.",
                 ));
+            }
+            if w_mode == BntMode::Countersign {
+                let has_linkage = want_obj.get("wantLinkage").is_some_and(|v| {
+                    v.as_object().is_some_and(|o| !o.is_empty())
+                        || v.as_array().is_some_and(|a| !a.is_empty())
+                });
+                if !has_linkage {
+                    return Err(DirectOfferRefusal::new(
+                        "countersigned-want",
+                        "A direct offer cannot ask for a countersigned IPT asset without issuer linkage.",
+                    ));
+                }
             }
             let sym = want_obj
                 .get("sym")
@@ -711,6 +741,7 @@ fn parse_and_validate_offer(body: &Value) -> Result<ValidatedOffer, DirectOfferR
                 ParsedOfferWant::Asset {
                     asset_id: want_id,
                     amount: want_amount,
+                    mode: w_mode,
                     locking_script: want_locking_script.clone(),
                     sym,
                     dec,
@@ -958,7 +989,7 @@ pub fn create_direct_offer(
         BASE64.encode(&lot_rnd.as_bytes()[16..32]),
     );
     let lot_holder_privkey =
-        match derive_holder_privkey(deriver, BntMode::Open, &lot_prefix, &lot_suffix) {
+        match derive_holder_privkey(deriver, plan.deploy.fields.mode, &lot_prefix, &lot_suffix) {
             Ok(k) => k,
             Err(r) => return r.to_reply(),
         };
@@ -1013,16 +1044,19 @@ pub fn create_direct_offer(
             wire_kind,
             asset_id,
             amount,
+            mode: want_mode,
+            deploy_fields: want_deploy_fields,
+            want_linkage,
             sym,
             dec,
         } => {
             let (w_prefix, w_suffix) = fresh_derivation(&format!("direct-offer-want:{asset_id}"));
-            let w_pub = match derive_holder_pub(deriver, BntMode::Open, &w_prefix, &w_suffix, None) {
+            let w_pub = match derive_holder_pub(deriver, *want_mode, &w_prefix, &w_suffix, None) {
                 Ok(p) => p,
                 Err(r) => return r.to_reply(),
             };
-            let open_fields = BntDeployFields {
-                mode: BntMode::Open,
+            let w_fields = want_deploy_fields.clone().unwrap_or_else(|| BntDeployFields {
+                mode: *want_mode,
                 kind: BntKind::Token,
                 iss: vec![summary.identity_key.to_ascii_lowercase()],
                 m: 1,
@@ -1041,15 +1075,16 @@ pub fn create_direct_offer(
                 ctype: None,
                 c: None,
                 col: None,
-            };
-            let w_script = match bnt_held_lock(asset_id, *amount, &open_fields, &w_pub) {
+            });
+            let w_basket = bnt_basket(w_fields.kind, w_fields.mode).to_string();
+            let w_script = match bnt_held_lock(asset_id, *amount, &w_fields, &w_pub) {
                 Ok(s) => s,
                 Err(r) => return r.to_reply(),
             };
             let w_script_hex = encode_hex(&w_script);
             let mut w_json = json!({
                 "kind": wire_kind,
-                "filing": "bntft",
+                "filing": w_basket,
                 "tokenId": asset_id,
                 "assetId": asset_id,
                 "amount": amount.to_string(),
@@ -1061,9 +1096,12 @@ pub fn create_direct_offer(
             if let Some(d) = dec {
                 w_json["dec"] = Value::from(*d);
             }
+            if let Some(ref linkage) = want_linkage {
+                w_json["wantLinkage"] = linkage.clone();
+            }
             let rem = SavedWantAssetRemittance {
                 asset_id: asset_id.clone(),
-                basket: "bntft".to_string(),
+                basket: w_basket,
                 amount: *amount,
                 locking_script_hex: w_script_hex,
                 derivation_prefix: w_prefix,
@@ -1075,23 +1113,55 @@ pub fn create_direct_offer(
         }
     };
 
-    // Prepare custom BNT inputs (seller's existing BNT rows to split into the exact lot).
+    // Prepare custom BNT/IPT inputs (seller's existing rows to split into the exact lot).
+    let ipt_give_auth = if plan.deploy.fields.mode == BntMode::Countersign {
+        match resolve_local_ipt_spend_auth(services, summary, deriver, &plan.deploy, body) {
+            Ok(Some(auth)) => Some(auth),
+            Ok(None) => {
+                return DirectOfferRefusal::new(
+                    "IPT_COSIGN_REQUIRED",
+                    "Listing a countersigned IPT held by a non-issuer requires issuer countersignature or a verified mined beacon release.",
+                )
+                .to_reply();
+            }
+            Err(r) => return r.to_reply(),
+        }
+    } else {
+        None
+    };
     let mut custom_inputs = Vec::with_capacity(plan.chosen.len());
     for row in &plan.chosen {
-        let privkey = match derive_holder_privkey(
+        let privkey = match derive_holder_privkey_for_row(
             deriver,
-            BntMode::Open,
-            &row.derivation_prefix,
-            &row.derivation_suffix,
+            plan.deploy.fields.mode,
+            row,
+            &plan.row_senders,
+            &summary.identity_key,
         ) {
             Ok(k) => k,
             Err(r) => return r.to_reply(),
         };
+        let auth = match &ipt_give_auth {
+            None => CustomInputAuth::ChecksigAllForkid(privkey),
+            Some(ResolvedIptAuth::LocalSingletonIssuer(ik)) => CustomInputAuth::CountersignedIpt {
+                holder_key: privkey,
+                issuer_keys: vec![ik.clone()],
+                is_multisig: false,
+            },
+            Some(ResolvedIptAuth::ReleaseSecret(secret)) => CustomInputAuth::IptReleaseSecret {
+                holder_key: privkey,
+                release_secret: secret.clone(),
+            },
+            Some(ResolvedIptAuth::ReleaseKeys(keys)) => CustomInputAuth::IptReleaseKeys {
+                holder_key: privkey,
+                release_keys: keys.clone(),
+            },
+        };
         custom_inputs.push(CustomTxInput {
             txid: row.txid.clone(),
             vout: row.vout,
-            satoshis: 1,
-            auth: CustomInputAuth::ChecksigAllForkid(privkey),
+            satoshis: row.satoshis.max(1),
+            auth,
             source_beef: None,
         });
     }
@@ -1124,7 +1194,7 @@ pub fn create_direct_offer(
             BASE64.encode(&chg_rnd.as_bytes()[..16]),
             BASE64.encode(&chg_rnd.as_bytes()[16..32]),
         );
-        let chg_pub = match derive_holder_pub(deriver, BntMode::Open, &chg_prefix, &chg_suffix, None) {
+        let chg_pub = match derive_holder_pub(deriver, plan.deploy.fields.mode, &chg_prefix, &chg_suffix, None) {
             Ok(p) => p,
             Err(r) => return r.to_reply(),
         };
@@ -1468,19 +1538,76 @@ pub fn buy_direct_offer(
     }
 
     let ledger = load_effective_ledger(services, summary);
+    let give_mode = if validated.give_filing.starts_with("ipt") {
+        BntMode::Countersign
+    } else {
+        BntMode::Open
+    };
     let give_deploy = ledger
         .deploys
         .iter()
-        .find(|d| d.asset_id == validated.give_asset_id)
+        .find(|d| deploy_matches_asset_id(d, &validated.give_asset_id))
         .cloned();
+    let lot_auth = if give_mode == BntMode::Countersign {
+        let Some(ref deploy) = give_deploy else {
+            return DirectOfferRefusal::new(
+                "DIRECT_OFFER_UNPROVEN",
+                "Countersigned IPT deploy metadata is required to settle this direct offer.",
+            )
+            .to_reply();
+        };
+        if let Some(cosigned_hex) = body
+            .get("iptCosignedUnlock")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let Ok(unlock) = decode_hex(cosigned_hex) else {
+                return DirectOfferRefusal::new("invalid-offer", "Invalid iptCosignedUnlock hex.").to_reply();
+            };
+            CustomInputAuth::PreSigned(unlock)
+        } else {
+            match resolve_local_ipt_spend_auth(services, summary, deriver, deploy, body) {
+                Ok(Some(ResolvedIptAuth::LocalSingletonIssuer(ik))) => {
+                    CustomInputAuth::PreSignedHolderIptIssuer {
+                        holder_unlock_script: validated.seller_unlock_script.clone(),
+                        issuer_keys: vec![ik],
+                        is_multisig: false,
+                    }
+                }
+                Ok(Some(ResolvedIptAuth::ReleaseSecret(secret))) => {
+                    CustomInputAuth::PreSignedHolderIptReleaseSecret {
+                        holder_unlock_script: validated.seller_unlock_script.clone(),
+                        release_secret: secret,
+                    }
+                }
+                Ok(Some(ResolvedIptAuth::ReleaseKeys(keys))) => {
+                    CustomInputAuth::PreSignedHolderIptReleaseKeys {
+                        holder_unlock_script: validated.seller_unlock_script.clone(),
+                        release_keys: keys,
+                    }
+                }
+                Ok(None) => {
+                    return DirectOfferRefusal::new(
+                        "IPT_COSIGN_REQUIRED",
+                        "Settling a countersigned IPT direct offer requires issuer countersignature or a verified mined beacon release.",
+                    )
+                    .to_reply();
+                }
+                Err(r) => return r.to_reply(),
+            }
+        }
+    } else {
+        CustomInputAuth::PreSigned(validated.seller_unlock_script.clone())
+    };
     let give_fields = give_deploy.as_ref().map(|d| d.fields.clone()).unwrap_or_else(|| {
-        let kind = if validated.give_filing == "bntnft" {
+        let kind = if validated.give_filing.ends_with("nft") {
             BntKind::Item
         } else {
             BntKind::Token
         };
         BntDeployFields {
-            mode: BntMode::Open,
+            mode: give_mode,
             kind,
             iss: vec![validated.seller.clone()],
             m: 1,
@@ -1502,12 +1629,12 @@ pub fn buy_direct_offer(
         }
     });
 
-    // Build custom inputs: vin 0 = seller's pre-signed 0xC3 lot, vin 1.. = buyer's want token inputs (if asset swap).
+    // Build custom inputs: vin 0 = seller's pre-signed 0xC3 lot (plus IPT issuer/release auth if countersigned), vin 1.. = buyer's want token inputs.
     let mut custom_inputs = vec![CustomTxInput {
         txid: validated.offer_txid.clone(),
         vout: validated.offer_vout,
         satoshis: 1,
-        auth: CustomInputAuth::PreSigned(validated.seller_unlock_script.clone()),
+        auth: lot_auth,
         source_beef: listing_beef,
     }];
 
@@ -1522,6 +1649,7 @@ pub fn buy_direct_offer(
         ParsedOfferWant::Asset {
             asset_id,
             amount,
+            mode: want_mode,
             locking_script,
             sym,
             dec,
@@ -1555,21 +1683,60 @@ pub fn buy_direct_offer(
                 )
                 .to_reply();
             }
+            let want_ipt_auth = if *want_mode == BntMode::Countersign {
+                let Some(w_deploy) = ledger.deploys.iter().find(|d| d.asset_id == *asset_id) else {
+                    return DirectOfferRefusal::new(
+                        "DIRECT_OFFER_UNPROVEN",
+                        "Countersigned IPT deploy metadata is required for the wanted asset.",
+                    )
+                    .to_reply();
+                };
+                match resolve_local_ipt_spend_auth(services, summary, deriver, w_deploy, body) {
+                    Ok(Some(auth)) => Some(auth),
+                    Ok(None) => {
+                        return DirectOfferRefusal::new(
+                            "IPT_COSIGN_REQUIRED",
+                            "Spending a countersigned IPT to fulfill this offer requires issuer countersignature or a verified mined beacon release.",
+                        )
+                        .to_reply();
+                    }
+                    Err(r) => return r.to_reply(),
+                }
+            } else {
+                None
+            };
             for row in &buyer_want_chosen {
-                let privkey = match derive_holder_privkey(
+                let privkey = match derive_holder_privkey_for_row(
                     deriver,
-                    BntMode::Open,
-                    &row.derivation_prefix,
-                    &row.derivation_suffix,
+                    *want_mode,
+                    row,
+                    &ledger.row_senders,
+                    &summary.identity_key,
                 ) {
                     Ok(k) => k,
                     Err(r) => return r.to_reply(),
                 };
+                let auth = match &want_ipt_auth {
+                    None => CustomInputAuth::ChecksigAllForkid(privkey),
+                    Some(ResolvedIptAuth::LocalSingletonIssuer(ik)) => CustomInputAuth::CountersignedIpt {
+                        holder_key: privkey,
+                        issuer_keys: vec![ik.clone()],
+                        is_multisig: false,
+                    },
+                    Some(ResolvedIptAuth::ReleaseSecret(secret)) => CustomInputAuth::IptReleaseSecret {
+                        holder_key: privkey,
+                        release_secret: secret.clone(),
+                    },
+                    Some(ResolvedIptAuth::ReleaseKeys(keys)) => CustomInputAuth::IptReleaseKeys {
+                        holder_key: privkey,
+                        release_keys: keys.clone(),
+                    },
+                };
                 custom_inputs.push(CustomTxInput {
                     txid: row.txid.clone(),
                     vout: row.vout,
-                    satoshis: 1,
-                    auth: CustomInputAuth::ChecksigAllForkid(privkey),
+                    satoshis: row.satoshis.max(1),
+                    auth,
                     source_beef: None,
                 });
             }
@@ -1599,7 +1766,7 @@ pub fn buy_direct_offer(
                 });
                 let want_basket = bnt_basket(want_fields.kind, want_fields.mode).to_string();
                 let (chg_prefix, chg_suffix) = fresh_derivation(&format!("direct-offer-buyer-chg:{asset_id}"));
-                let chg_pub = match derive_holder_pub(deriver, BntMode::Open, &chg_prefix, &chg_suffix, None) {
+                let chg_pub = match derive_holder_pub(deriver, *want_mode, &chg_prefix, &chg_suffix, None) {
                     Ok(p) => p,
                     Err(r) => return r.to_reply(),
                 };
@@ -1627,7 +1794,7 @@ pub fn buy_direct_offer(
         BASE64.encode(&buyer_rnd.as_bytes()[..16]),
         BASE64.encode(&buyer_rnd.as_bytes()[16..32]),
     );
-    let buyer_pub = match derive_holder_pub(deriver, BntMode::Open, &buyer_prefix, &buyer_suffix, None) {
+    let buyer_pub = match derive_holder_pub(deriver, give_mode, &buyer_prefix, &buyer_suffix, None) {
         Ok(p) => p,
         Err(r) => return r.to_reply(),
     };
@@ -1837,7 +2004,7 @@ pub fn buy_direct_offer(
                 fields: give_fields.clone(),
                 supply: validated.give_amount,
                 created_at_ms: now_ms(),
-                countersigned: false,
+                countersigned: give_fields.mode == BntMode::Countersign,
                 phase: None,
                 release_custody: None,
             });
@@ -2029,9 +2196,14 @@ pub fn cancel_direct_offer(
         )
         .to_reply();
     };
+    let cancel_mode = if validated.give_filing.starts_with("ipt") {
+        BntMode::Countersign
+    } else {
+        BntMode::Open
+    };
     let lot_privkey = match derive_holder_privkey(
         deriver,
-        BntMode::Open,
+        cancel_mode,
         &lot_rem.derivation_prefix,
         &lot_rem.derivation_suffix,
     ) {
@@ -2040,40 +2212,74 @@ pub fn cancel_direct_offer(
     };
 
     let ledger = load_effective_ledger(services, summary);
-    let give_fields = ledger
+    let cancel_deploy = ledger
         .deploys
         .iter()
-        .find(|d| d.asset_id == validated.give_asset_id)
-        .map(|d| d.fields.clone())
-        .unwrap_or_else(|| BntDeployFields {
-            mode: BntMode::Open,
-            kind: if validated.give_filing == "bntnft" {
-                BntKind::Item
-            } else {
-                BntKind::Token
+        .find(|d| deploy_matches_asset_id(d, &validated.give_asset_id))
+        .cloned();
+    let cancel_auth = if cancel_mode == BntMode::Countersign {
+        let Some(ref deploy) = cancel_deploy else {
+            return DirectOfferRefusal::new(
+                "DIRECT_OFFER_UNPROVEN",
+                "Countersigned IPT deploy metadata is required to cancel this direct offer.",
+            )
+            .to_reply();
+        };
+        match resolve_local_ipt_spend_auth(services, summary, deriver, deploy, body) {
+            Ok(Some(ResolvedIptAuth::LocalSingletonIssuer(ik))) => CustomInputAuth::CountersignedIpt {
+                holder_key: lot_privkey,
+                issuer_keys: vec![ik],
+                is_multisig: false,
             },
-            iss: vec![summary.identity_key.to_ascii_lowercase()],
-            m: 1,
-            bcn: None,
-            rel: None,
-            relk: None,
-            k: None,
-            sil: None,
-            auth: false,
-            max: None,
-            size: None,
-            sym: validated.give_sym.clone(),
-            name: None,
-            dec: validated.give_dec,
-            icon: None,
-            ctype: None,
-            c: None,
-            col: None,
-        });
+            Ok(Some(ResolvedIptAuth::ReleaseSecret(secret))) => CustomInputAuth::IptReleaseSecret {
+                holder_key: lot_privkey,
+                release_secret: secret,
+            },
+            Ok(Some(ResolvedIptAuth::ReleaseKeys(keys))) => CustomInputAuth::IptReleaseKeys {
+                holder_key: lot_privkey,
+                release_keys: keys,
+            },
+            Ok(None) => {
+                return DirectOfferRefusal::new(
+                    "IPT_COSIGN_REQUIRED",
+                    "Cancelling a countersigned IPT direct offer requires issuer countersignature or a verified mined beacon release.",
+                )
+                .to_reply();
+            }
+            Err(r) => return r.to_reply(),
+        }
+    } else {
+        CustomInputAuth::ChecksigAllForkid(lot_privkey)
+    };
+    let give_fields = cancel_deploy.as_ref().map(|d| d.fields.clone()).unwrap_or_else(|| BntDeployFields {
+        mode: cancel_mode,
+        kind: if validated.give_filing.ends_with("nft") {
+            BntKind::Item
+        } else {
+            BntKind::Token
+        },
+        iss: vec![summary.identity_key.to_ascii_lowercase()],
+        m: 1,
+        bcn: None,
+        rel: None,
+        relk: None,
+        k: None,
+        sil: None,
+        auth: false,
+        max: None,
+        size: None,
+        sym: validated.give_sym.clone(),
+        name: None,
+        dec: validated.give_dec,
+        icon: None,
+        ctype: None,
+        c: None,
+        col: None,
+    });
 
     let (ret_prefix, ret_suffix) =
         fresh_derivation(&format!("direct-offer-cancel:{}", validated.give_asset_id));
-    let ret_pub = match derive_holder_pub(deriver, BntMode::Open, &ret_prefix, &ret_suffix, None) {
+    let ret_pub = match derive_holder_pub(deriver, cancel_mode, &ret_prefix, &ret_suffix, None) {
         Ok(p) => p,
         Err(r) => return r.to_reply(),
     };
@@ -2109,7 +2315,7 @@ pub fn cancel_direct_offer(
                         txid: offer_txid.clone(),
                         vout: offer_vout,
                         satoshis: 1,
-                        auth: CustomInputAuth::ChecksigAllForkid(lot_privkey),
+                        auth: cancel_auth,
                         source_beef: validated.beef_bytes.clone(),
                     }],
                     outputs: vec![SendOutputSpec {
@@ -3064,5 +3270,112 @@ mod tests {
         // Excessive decimals must fail (`HC-S22-05`).
         let err_dec = parse_and_validate_offer(&base_offer(Some(now_ms() + 60_000), "bntft", 19)).err().unwrap();
         assert_eq!(err_dec.code, "invalid-offer");
+    }
+
+    #[test]
+    fn ipt_direct_offer_create_buy_cancel_and_want_linkage_guard() {
+        let (svc, dir, headers) = seed_funded_app("ipt-e2e");
+        let summary = svc.current_session_summary().unwrap();
+        let deriver = KeyDeriver::new(svc.active_root_secret().unwrap());
+
+        // 1. Issue a singleton IPT token (`iptft`).
+        let secret = [0x42u8; 32];
+        let rel_hex = encode_hex(&handcash_primitives::keys::hash160(&secret));
+        let issue_reply = crate::bnt_native::issue_countersigned_asset(
+            &svc,
+            &summary,
+            &deriver,
+            &json!({ "kind": "token", "sym": "IPTD", "supply": "500", "rel": rel_hex }),
+            Some("handcash".into()),
+        );
+        assert_eq!(issue_reply.status, 200, "IPT issue failed: {}", issue_reply.body);
+        let ipt_id = serde_json::from_str::<Value>(&issue_reply.body).unwrap()["assetId"]
+            .as_str().unwrap().to_string();
+
+        // 2. BRC-254 §10 rule 3: wanting a countersigned IPT WITHOUT wantLinkage MUST fail closed!
+        let no_link = create_direct_offer(
+            &svc,
+            &summary,
+            &deriver,
+            &json!({
+                "give": { "tokenId": ipt_id, "amount": "10" },
+                "want": { "kind": "asset", "tokenId": "11".repeat(20), "amount": "5" }
+            }),
+            Some("handcash".into()),
+        );
+        assert_eq!(no_link.status, 200, "open-want should succeed: {}", no_link.body);
+        // Cancel that open-want offer first.
+        let open_want_id = serde_json::from_str::<Value>(&no_link.body).unwrap()["offer"]["offerId"].as_str().unwrap().to_string();
+        let cancel_rep = cancel_direct_offer(
+            &svc,
+            &summary,
+            &deriver,
+            &json!({ "offerId": open_want_id }),
+            Some("handcash".into()),
+        );
+        assert_eq!(cancel_rep.status, 200, "IPT direct offer cancel failed: {}", cancel_rep.body);
+
+        // Issue a second IPT token so we can test wanting an IPT without vs with wantLinkage.
+        let issue2 = crate::bnt_native::issue_countersigned_asset(
+            &svc,
+            &summary,
+            &deriver,
+            &json!({ "kind": "token", "sym": "IPT2", "supply": "100", "rel": rel_hex }),
+            Some("handcash".into()),
+        );
+        assert_eq!(issue2.status, 200);
+        let ipt2_id = serde_json::from_str::<Value>(&issue2.body).unwrap()["assetId"].as_str().unwrap().to_string();
+        let bad_ipt_want = create_direct_offer(
+            &svc,
+            &summary,
+            &deriver,
+            &json!({
+                "give": { "tokenId": ipt_id, "amount": "10" },
+                "want": { "kind": "asset", "tokenId": ipt2_id, "amount": "5" }
+            }),
+            Some("handcash".into()),
+        );
+        assert_eq!(bad_ipt_want.status, 400);
+        assert!(bad_ipt_want.body.contains("countersigned-want"), "unexpected: {}", bad_ipt_want.body);
+
+        // 3. Create an IPT-for-sats direct offer and verify filing == iptft + full settlement!
+        let created = create_direct_offer(
+            &svc,
+            &summary,
+            &deriver,
+            &json!({
+                "give": { "tokenId": ipt_id, "amount": "50" },
+                "want": { "kind": "sats", "sats": 500 }
+            }),
+            Some("handcash".into()),
+        );
+        assert_eq!(created.status, 200, "IPT direct offer create failed: {}", created.body);
+        let created_val: Value = serde_json::from_str(&created.body).unwrap();
+        assert_eq!(created_val["offer"]["give"]["filing"].as_str(), Some("iptft"));
+
+        // Buy the IPT direct offer -> completes vin 0 with <issuerSig(0x41)> OP_1 <holderSig(0xC3)>!
+        let bought = buy_direct_offer(
+            &svc,
+            &summary,
+            &deriver,
+            &json!({ "offer": created_val["offer"] }),
+            Some("handcash".into()),
+        );
+        assert_eq!(bought.status, 200, "IPT direct offer buy failed: {}", bought.body);
+        let buy_txid = serde_json::from_str::<Value>(&bought.body).unwrap()["txid"].as_str().unwrap().to_string();
+        let (_, buy_beef_bytes) = svc.engine.get_tx_source_bytes(&summary.account_id, summary.generation, &buy_txid).unwrap().unwrap();
+        let buy_beef = Beef::from_bytes(&buy_beef_bytes).unwrap();
+        let buy_tx = buy_beef.find_tx(&buy_txid).unwrap();
+        let parent_tx = buy_beef.find_tx(&buy_tx.inputs[0].prev_txid).unwrap();
+        let prev_out = &parent_tx.outputs[buy_tx.inputs[0].prev_vout as usize];
+        let Some(ParsedBntScript::Held { holder, rules, .. }) = parse_bnt_script_output(&prev_out.locking_script) else {
+            panic!("expected IPT held parent output");
+        };
+        crate::bnt_native::verify_bnt_input_sig(buy_tx, 0, &prev_out.locking_script, 1, &holder, &rules)
+            .expect("IPT direct offer settlement tx must pass full BRC-253 script verification");
+
+        let _ = headers;
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -289,6 +289,8 @@ pub struct PurchaseTokenMarketListingRequest {
     pub app_origin: Option<String>,
     pub sat_per_kb: u64,
     pub broadcast: bool,
+    /// Optional BRC-253 IPT countersignature / release authorization for vin 0 (`iptft`/`iptnft`).
+    pub ipt_item_auth: Option<CustomInputAuth>,
 }
 
 #[derive(Debug, Clone)]
@@ -321,6 +323,105 @@ pub enum CustomInputAuth {
     IptBeaconReleaseSecret(Vec<u8>),
     /// BRC-253 §9 key-set release beacon spend (`OP_0 <k releaseSigs(0x41)> OP_0`).
     IptBeaconReleaseKeys(Vec<SecretKeyBytes>),
+    /// BRC-253 countersigned IPT unlock preserving a seller's pre-signed 0xC3 holder unlock.
+    PreSignedHolderIptIssuer {
+        holder_unlock_script: Vec<u8>,
+        issuer_keys: Vec<SecretKeyBytes>,
+        is_multisig: bool,
+    },
+    /// BRC-253 hash-release IPT unlock preserving a seller's pre-signed 0xC3 holder unlock.
+    PreSignedHolderIptReleaseSecret {
+        holder_unlock_script: Vec<u8>,
+        release_secret: Vec<u8>,
+    },
+    /// BRC-253 key-set release IPT unlock preserving a seller's pre-signed 0xC3 holder unlock.
+    PreSignedHolderIptReleaseKeys {
+        holder_unlock_script: Vec<u8>,
+        release_keys: Vec<SecretKeyBytes>,
+    },
+}
+
+fn build_presigned_holder_ipt_unlock(
+    tx: &Transaction,
+    vin: usize,
+    prev_locking_script: &[u8],
+    prev_satoshis: u64,
+    auth: &CustomInputAuth,
+) -> Result<Vec<u8>, EngineError> {
+    match auth {
+        CustomInputAuth::PreSigned(script) => Ok(script.clone()),
+        CustomInputAuth::PreSignedHolderIptIssuer {
+            holder_unlock_script,
+            issuer_keys,
+            is_multisig,
+        } => {
+            if holder_unlock_script.is_empty() || issuer_keys.is_empty() {
+                return Err(EngineError::InvalidParam("IPT issuer unlock requires holder script and issuer keys".into()));
+            }
+            let digest = handcash_bitcoin::signer::bip143_sighash(
+                tx,
+                vin,
+                prev_locking_script,
+                prev_satoshis,
+                SIGHASH_ALL_FORKID,
+            )
+            .map_err(|e| EngineError::InvalidParam(format!("IPT issuer sighash failed: {e}")))?;
+            let mut unlock = Vec::new();
+            if *is_multisig {
+                unlock.push(0x00); // OP_0 dummy for OP_CHECKMULTISIG
+            }
+            for ik in issuer_keys {
+                let mut isig = handcash_primitives::keys::sign_ecdsa_der(ik, &digest)
+                    .map_err(|e| EngineError::InvalidParam(format!("IPT issuer sign failed: {e}")))?;
+                isig.push(SIGHASH_ALL_FORKID as u8);
+                handcash_bitcoin::signer::push_script_data(&mut unlock, &isig);
+            }
+            unlock.push(0x51); // OP_1 selects issuer OP_IF branch
+            unlock.extend_from_slice(holder_unlock_script);
+            Ok(unlock)
+        }
+        CustomInputAuth::PreSignedHolderIptReleaseSecret {
+            holder_unlock_script,
+            release_secret,
+        } => {
+            if holder_unlock_script.is_empty() || release_secret.len() != 32 {
+                return Err(EngineError::InvalidParam("IPT hash-release unlock requires holder script and 32-byte secret".into()));
+            }
+            let mut unlock = Vec::with_capacity(release_secret.len() + holder_unlock_script.len() + 4);
+            handcash_bitcoin::signer::push_script_data(&mut unlock, release_secret);
+            unlock.push(0x00); // OP_0 selects release OP_ELSE branch
+            unlock.extend_from_slice(holder_unlock_script);
+            Ok(unlock)
+        }
+        CustomInputAuth::PreSignedHolderIptReleaseKeys {
+            holder_unlock_script,
+            release_keys,
+        } => {
+            if holder_unlock_script.is_empty() || release_keys.is_empty() {
+                return Err(EngineError::InvalidParam("IPT key-set release unlock requires holder script and release keys".into()));
+            }
+            let digest = handcash_bitcoin::signer::bip143_sighash(
+                tx,
+                vin,
+                prev_locking_script,
+                prev_satoshis,
+                SIGHASH_ALL_FORKID,
+            )
+            .map_err(|e| EngineError::InvalidParam(format!("IPT release keys sighash failed: {e}")))?;
+            let mut unlock = Vec::new();
+            unlock.push(0x00); // OP_0 dummy for OP_CHECKMULTISIG
+            for rk in release_keys {
+                let mut rsig = handcash_primitives::keys::sign_ecdsa_der(rk, &digest)
+                    .map_err(|e| EngineError::InvalidParam(format!("IPT release key sign failed: {e}")))?;
+                rsig.push(SIGHASH_ALL_FORKID as u8);
+                handcash_bitcoin::signer::push_script_data(&mut unlock, &rsig);
+            }
+            unlock.push(0x00); // OP_0 selects release OP_ELSE branch
+            unlock.extend_from_slice(holder_unlock_script);
+            Ok(unlock)
+        }
+        _ => Err(EngineError::InvalidParam("Unsupported IPT pre-signed holder auth variant".into())),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2665,6 +2766,23 @@ impl WalletEngine {
             }
         }
 
+        if let Some(ref ipt_auth) = req.ipt_item_auth {
+            let item_tid = req.item_txid.trim().to_ascii_lowercase();
+            let parent = beef.find_tx(&item_tid).ok_or_else(|| {
+                EngineError::InvalidParam(format!("IPT listing parent tx {item_tid} missing from BEEF"))
+            })?;
+            let prev_out = parent.outputs.get(req.item_vout as usize).ok_or_else(|| {
+                EngineError::InvalidParam(format!("IPT listing output {item_tid}:{} out of range", req.item_vout))
+            })?;
+            tx.inputs[0].unlocking_script = build_presigned_holder_ipt_unlock(
+                &tx,
+                0,
+                &prev_out.locking_script,
+                prev_out.satoshis,
+                ipt_auth,
+            )?;
+        }
+
         let raw_tx = tx.to_bytes().map_err(|e| EngineError::InvalidParam(format!("tx serialization failed: {e}")))?;
         let txid = beef.merge_raw_tx(&raw_tx).map_err(|e| EngineError::InvalidParam(format!("BEEF merge failed: {e}")))?;
         let atomic_beef = beef.to_atomic_bytes(&txid).map_err(|e| EngineError::InvalidParam(format!("AtomicBEEF build failed: {e}")))?;
@@ -3419,7 +3537,10 @@ impl WalletEngine {
                 | CustomInputAuth::IptBeaconIssuer(_)
                 | CustomInputAuth::IptBeaconMultisig(_)
                 | CustomInputAuth::IptBeaconReleaseSecret(_)
-                | CustomInputAuth::IptBeaconReleaseKeys(_) => Vec::new(),
+                | CustomInputAuth::IptBeaconReleaseKeys(_)
+                | CustomInputAuth::PreSignedHolderIptIssuer { .. }
+                | CustomInputAuth::PreSignedHolderIptReleaseSecret { .. }
+                | CustomInputAuth::PreSignedHolderIptReleaseKeys { .. } => Vec::new(),
             };
             tx_inputs.push(TxInput {
                 prev_txid: ci.txid.trim().to_ascii_lowercase(),
@@ -3558,6 +3679,24 @@ impl WalletEngine {
                     hsig.push(SIGHASH_ALL_FORKID as u8);
                     handcash_bitcoin::signer::push_script_data(&mut unlock, &hsig);
                     tx.inputs[vin].unlocking_script = unlock;
+                }
+                CustomInputAuth::PreSignedHolderIptIssuer { .. }
+                | CustomInputAuth::PreSignedHolderIptReleaseSecret { .. }
+                | CustomInputAuth::PreSignedHolderIptReleaseKeys { .. } => {
+                    let tid = ci.txid.trim().to_ascii_lowercase();
+                    let parent = beef.find_tx(&tid).ok_or_else(|| {
+                        EngineError::InvalidParam(format!("IPT input parent tx {tid} missing from BEEF"))
+                    })?;
+                    let prev_out = parent.outputs.get(ci.vout as usize).ok_or_else(|| {
+                        EngineError::InvalidParam(format!("IPT input output {tid}:{} out of range", ci.vout))
+                    })?;
+                    tx.inputs[vin].unlocking_script = build_presigned_holder_ipt_unlock(
+                        &tx,
+                        vin,
+                        &prev_out.locking_script,
+                        prev_out.satoshis,
+                        &ci.auth,
+                    )?;
                 }
                 CustomInputAuth::IptBeaconIssuer(issuer_key) => {
                     let tid = ci.txid.trim().to_ascii_lowercase();

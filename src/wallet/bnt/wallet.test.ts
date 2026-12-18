@@ -1,7 +1,11 @@
-import { Beef, LockingScript, P2PKH, PrivateKey, ProtoWallet, Random, Transaction, UnlockingScript, Utils } from '@bsv/sdk'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { Beef, LockingScript, MerklePath, P2PKH, PrivateKey, ProtoWallet, Random, Transaction, UnlockingScript, Utils, type ChainTracker } from '@bsv/sdk'
+import { hash160Hex, bntBeaconLock, bntHeldLock, readBnt } from './script'
 import { bntHolderPublicKey, bntIssuerKeyOf } from './keys'
-import { bntBeaconLock, bntHeldLock, readBnt } from './script'
+import { buildIptBeaconGenesis, buildIptReleaseSpend } from './iptBeaconService'
+import { createIptAcceptor } from './iptAcceptor'
+import { buildIptRequestWire, createIptAcceptorService, verifyIptDecisionReply, type IptWireMessage } from './iptTransport'
+import { readBntDeploy } from './validity'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ltcDeposit from '../ltc/fixtures/deposit.json'
 import { setLtcAnchorForTest } from '../ltc/headers'
 import { fromHex, ltcTxid, parseLtcTx, reversed, serializeLtcTxNoWitness, toHex } from '../ltc/litecoin'
@@ -49,6 +53,8 @@ function makeInstall() {
   const wallet = {
     getPublicKey: (args: Parameters<ProtoWallet['getPublicKey']>[0]) => keys.getPublicKey(args),
     createSignature: (args: Parameters<ProtoWallet['createSignature']>[0]) => keys.createSignature(args),
+    decrypt: (args: Parameters<ProtoWallet['decrypt']>[0]) => keys.decrypt(args),
+    revealSpecificKeyLinkage: (args: Parameters<ProtoWallet['revealSpecificKeyLinkage']>[0]) => keys.revealSpecificKeyLinkage(args),
     async createAction(args: { inputs?: Array<{ outpoint: string }>; outputs: Pending['outputs']; inputBEEF?: number[] }) {
       const tx = new Transaction()
       const inputs = (args.inputs ?? []).map((i) => i.outpoint)
@@ -204,7 +210,7 @@ vi.mock('../messageTransport', () => ({
   },
 }))
 
-const { issueBntAsset, mintBntAsset, preflightBntMint, transferBntAsset, preflightBntTransfer, burnBntUnits, burnBntAsset, preflightBntBurn, BNT_BURN_HOLDER, listBntAssets, serveBntBox, proveBntBacking, adoptSignedBntAction, BntRefusal } = await import('./wallet')
+const { issueBntAsset, mintBntAsset, preflightBntMint, transferBntAsset, preflightBntTransfer, proposeIptTransfer, burnBntUnits, burnBntAsset, preflightBntBurn, BNT_BURN_HOLDER, listBntAssets, serveBntBox, ingestBntTransfer, proveBntBacking, adoptSignedBntAction, BntRefusal } = await import('./wallet')
 const { readBntState, writeBntState } = await import('./state')
 
 const alice = makeInstall()
@@ -288,20 +294,189 @@ describe('open BNT wallet', () => {
     expect(deployRow.tags).not.toContain('bnt')
   })
 
-  it('refuses spending a countersigned IPT output in signBntAction without signing (BRC-253 §§6, 8)', async () => {
-    const owner = makeInstall()
+  it('countersigns singleton IPT mint/transfer/receipt end-to-end and refuses non-issuer direct spend without signing (BRC-253 §§6, 8)', async () => {
+    const issuer = makeInstall()
+    const holder = makeInstall()
     const recipient = makeInstall()
-    const issued = await as(owner, () => issueBntAsset({
+    const issued = await as(issuer, () => issueBntAsset({
       kind: 'token', sym: 'IPT', supply: '5', max: '10', mode: 'countersign',
       bcn: `${'ab'.repeat(32)}_0`, sil: 604_800, rel: 'cd'.repeat(20),
     }))
+    // Singleton issuer mints +3 and sends 4 to holder.
+    const minted = await as(issuer, () => mintBntAsset({ assetId: issued.assetId, amount: '3' }))
+    expect(minted.amount).toBe('3')
+    expect(await balanceOf(issuer, issued.assetId)).toBe('8')
+
+    const sent = await as(issuer, () => transferBntAsset({ assetId: issued.assetId, recipient: holder.identityKey, amount: '4' }))
+    expect(sent.delivered).toBe(true)
+    await as(holder, () => serveBntBox({ force: true }))
+    expect(await balanceOf(issuer, issued.assetId)).toBe('4')
+    expect(await balanceOf(holder, issued.assetId)).toBe('4')
+    expect(holder.rows.find((r) => r.txid === sent.txid || r.outpoint.startsWith(`${sent.txid}.`))?.basket).toBe('iptft')
+
+    // Non-issuer holder cannot directly spend IPT without acceptor cosignature or mined release.
     const before = registered.length
-    await expect(as(owner, () => transferBntAsset({ assetId: issued.assetId, recipient: recipient.identityKey, amount: '1' })))
+    await expect(as(holder, () => transferBntAsset({ assetId: issued.assetId, recipient: recipient.identityKey, amount: '2' })))
       .rejects.toMatchObject({ reason: 'invalid-build' })
-    await expect(as(owner, () => mintBntAsset({ assetId: issued.assetId, amount: '1' })))
+    await expect(as(holder, () => burnBntAsset({ assetId: issued.assetId, amount: '1' })))
       .rejects.toMatchObject({ reason: 'invalid-build' })
     expect(registered).toHaveLength(before)
-    expect(owner.rows.find((row) => row.outpoint === `${issued.txid}.0`)?.spendable).toBe(true)
+    expect(holder.rows.find((row) => row.outpoint.startsWith(`${sent.txid}.`))?.spendable).toBe(true)
+
+    // Non-issuer builds a BRC-253 §4 proposal, acceptor signs via iptAcceptRequestMachine, and recipient files via ingestBntTransfer.
+    const proposed = await as(holder, () => proposeIptTransfer({ assetId: issued.assetId, recipient: recipient.identityKey, amount: '2' }))
+    const deployTx = issuer.txs.get(issued.txid)!
+    const readDeploy = readBntDeploy(deployTx, 0)
+    expect(readDeploy.ok).toBe(true)
+    if (!readDeploy.ok) throw new Error(readDeploy.detail)
+    const sendTx = issuer.txs.get(sent.txid)!
+    const accepted = new Map([[`${sent.txid}.0`, { satoshis: 1, lockingScript: sendTx.outputs[0]!.lockingScript.toHex() }]])
+    const events: unknown[] = []
+    const acceptor = createIptAcceptor({
+      journal: { read: () => events as never[], append: (e) => { events.push(e) } },
+      wallet: issuer.active.wallet,
+      deploy: readDeploy.deploy,
+      accepted,
+      authorize: async () => {},
+      fund: async () => {
+        const feeTx = new Transaction()
+        feeTx.addInput({ sourceTXID: Utils.toHex(Random(32)), sourceOutputIndex: 0, unlockingScript: new UnlockingScript(), sequence: 0xffffffff })
+        feeTx.addOutput({ satoshis: 2_000, lockingScript: new P2PKH().lock(issuer.address) })
+        return {
+          fee: { tx: feeTx, vout: 0 },
+          minimumFee: 200,
+          signIssuer: async (tx, vin, scope) => {
+            const { signInputWithWallet } = await import('../txInputs')
+            const { bntIssuerSigner } = await import('./keys')
+            return signInputWithWallet(issuer.active.wallet, tx, vin, bntIssuerSigner('countersign'), scope)
+          },
+          signFee: async (tx, vin) => new P2PKH().unlock(issuer.root).sign(tx, vin),
+        }
+      },
+    })
+    const replies: Array<{ to: string; msg: IptWireMessage }> = []
+    const service = createIptAcceptorService({
+      wallet: issuer.active.wallet,
+      deploy: readDeploy.deploy,
+      acceptor,
+      deployHex: deployTx.toHexEF(),
+      send: async (to, msg) => { replies.push({ to, msg }) },
+    })
+    const reqWire = buildIptRequestWire({
+      proposal: { requestId: proposed.requestId, ef: proposed.ef, assetId: proposed.assetId, inputs: proposed.inputs, holders: [], amount: 2n },
+      recipients: proposed.recipients,
+    })
+    const outcome = await service.handleMessage(holder.identityKey, JSON.stringify(reqWire))
+    expect(outcome).toBe('handled')
+    const acceptedReply = replies.find((r) => r.to === holder.identityKey && r.msg.t === 'accepted')
+    expect(acceptedReply).toBeDefined()
+    const verified = verifyIptDecisionReply(acceptedReply!.msg as Extract<IptWireMessage, { t: 'accepted' }>, {
+      requestId: proposed.requestId,
+      proposalEf: proposed.ef,
+      deploy: readDeploy.deploy,
+      accepted,
+      acceptorIdentityKey: issuer.identityKey,
+    })
+    expect(verified.ok).toBe(true)
+    const delivery = replies.find((r) => r.to === recipient.identityKey && r.msg.t === 'transfer')
+    expect(delivery).toBeDefined()
+    const signedTx = Transaction.fromEF(Utils.toArray((delivery!.msg as Extract<IptWireMessage, { t: 'transfer' }>).ef, 'base64'))
+    const signedBeef = new Beef()
+    signedBeef.mergeTransaction(signedTx)
+    const fate = await as(recipient, () => ingestBntTransfer(holder.identityKey, {
+      v: 1,
+      t: 'transfer',
+      asset: issued.assetId,
+      deploy: `${issued.txid}_0`,
+      senderIdentityKey: holder.identityKey,
+      outputs: (delivery!.msg as Extract<IptWireMessage, { t: 'transfer' }>).outputs,
+      proof: { v: 1, subject: String(signedTx.id('hex')), txs: [signedTx.toHexEF()], deploys: [deployTx.toHexEF()] },
+      beef: Utils.toBase64(signedBeef.toBinaryAtomic(String(signedTx.id('hex')))),
+    }))
+    expect(fate).toBe('filed')
+    expect(await balanceOf(recipient, issued.assetId)).toBe('2')
+  })
+
+  it('releases an IPT via mined beacon proof and credits recipient via serveBntBox tracker + beacon discovery (BRC-253 §§9, 11.6)', async () => {
+    const issuer = makeInstall()
+    const holder = makeInstall()
+    const recipient = makeInstall()
+    const secret = Array.from({ length: 32 }, (_, i) => i + 1)
+    const rel = hash160Hex(secret)
+    const rules = { mode: 'countersign' as const, issuer: { m: 1, keys: [bntIssuerKeyOf(issuer.identityKey, 'countersign')] }, release: { kind: 'hash' as const, rel } }
+    const genFee = new Transaction()
+    genFee.addInput({ sourceTXID: Utils.toHex(Random(32)), sourceOutputIndex: 0, unlockingScript: new UnlockingScript(), sequence: 0xffffffff })
+    genFee.addOutput({ satoshis: 5_000, lockingScript: new P2PKH().lock(issuer.address) })
+    const { tx: genesisTx, genesis } = await buildIptBeaconGenesis({
+      rules,
+      fee: { tx: genFee, vout: 0 },
+      minimumFee: 200,
+      signFee: async (tx, vin) => new P2PKH().unlock(issuer.root).sign(tx, vin),
+    })
+    const issued = await as(issuer, () => issueBntAsset({
+      kind: 'token', sym: 'REL', supply: '10', mode: 'countersign',
+      bcn: genesis, sil: 604_800, rel,
+    }))
+    await as(issuer, () => transferBntAsset({ assetId: issued.assetId, recipient: holder.identityKey, amount: '6' }))
+    await as(holder, () => serveBntBox({ force: true }))
+    expect(await balanceOf(holder, issued.assetId)).toBe('6')
+
+    const relFee = new Transaction()
+    relFee.addInput({ sourceTXID: Utils.toHex(Random(32)), sourceOutputIndex: 1, unlockingScript: new UnlockingScript(), sequence: 0xffffffff })
+    relFee.addOutput({ satoshis: 5_000, lockingScript: new P2PKH().lock(issuer.address) })
+    const releaseTx = await buildIptReleaseSpend({
+      rules,
+      beacon: { tx: genesisTx, vout: 0 },
+      fee: { tx: relFee, vout: 0 },
+      minimumFee: 200,
+      release: { kind: 'hash', secret },
+      signFee: async (tx, vin) => new P2PKH().unlock(issuer.root).sign(tx, vin),
+    })
+    const minedRoots = new Set<string>()
+    const tracker: ChainTracker = {
+      currentHeight: async () => 900_000,
+      isValidRootForHeight: async (root, height) => height === 900_000 && minedRoots.has(root),
+    }
+
+    // Unmined release must fail closed.
+    await expect(as(holder, () => transferBntAsset(
+      { assetId: issued.assetId, recipient: recipient.identityKey, amount: '3' },
+      { iptAuth: { kind: 'release', chain: [genesisTx, releaseTx], tracker } },
+    ))).rejects.toMatchObject({ reason: 'invalid-build' })
+
+    // Mine the release beacon tx.
+    const relTxid = String(releaseTx.id('hex'))
+    releaseTx.merklePath = new MerklePath(900_000, [[{ offset: 0, hash: 'cd'.repeat(32) }, { offset: 1, hash: relTxid, txid: true }]])
+    minedRoots.add(releaseTx.merklePath.computeRoot(relTxid))
+
+    const releasedSend = await as(holder, () => transferBntAsset(
+      { assetId: issued.assetId, recipient: recipient.identityKey, amount: '3' },
+      { iptAuth: { kind: 'release', chain: [genesisTx, releaseTx], tracker } },
+    ))
+    expect(releasedSend.delivered).toBe(true)
+
+    // Recipient cannot credit the released transfer while the transfer itself is unmined (stays in box as retry).
+    await as(recipient, () => serveBntBox({ force: true, tracker }))
+    expect(await balanceOf(recipient, issued.assetId)).toBeUndefined()
+    expect(boxOf(recipient).length).toBeGreaterThan(0)
+
+    // Once the released transfer is mined, serveBntBox credits it using tracker + beacon discovery even if beacon package omitted.
+    const releasedTx = holder.txs.get(releasedSend.txid)!
+    releasedTx.merklePath = new MerklePath(900_000, [[{ offset: 0, hash: 'cd'.repeat(32) }, { offset: 1, hash: releasedSend.txid, txid: true }]])
+    minedRoots.add(releasedTx.merklePath.computeRoot(releasedSend.txid))
+    // Attach mined merklePath via AtomicBEEF and omit wire.beacon to prove discoverBeaconChain + BEEF merklePath hydration.
+    const msg = boxOf(recipient)[0]!
+    const parsed = JSON.parse(msg.plaintext)
+    delete parsed.beacon
+    parsed.beef = Utils.toBase64(releasedTx.toAtomicBEEF())
+    msg.plaintext = JSON.stringify(parsed)
+    const discoverBeacon = {
+      txOf: async (id: string) => id === String(genesisTx.id('hex')) ? genesisTx : null,
+      spenderOf: async (op: string) => op === genesis ? releaseTx : null,
+    }
+    await as(recipient, () => serveBntBox({ force: true, tracker, discoverBeacon }))
+    expect(await balanceOf(recipient, issued.assetId)).toBe('3')
+    expect(boxOf(recipient)).toHaveLength(0)
   })
 
   it('finds IPT mint authority only in the IPT basket during preflight', async () => {

@@ -1,7 +1,7 @@
 import { LockingScript, OP, PrivateKey, Transaction, UnlockingScript, Utils } from '@bsv/sdk'
 import { storageRegistry } from '../../storage/registry'
 import { durableGetItem, durableSetItem } from '../durableStorage'
-import { inputScriptValid } from '../txInputs'
+import { cloneTxForSigning, inputScriptValid } from '../txInputs'
 import { signIptBeaconSpend } from './iptBeaconSpend'
 import { outpointBytes } from './payload'
 import { iptPhaseOf, type IptPhase } from './phase'
@@ -89,7 +89,7 @@ export async function buildIptBeaconGenesis(args: {
   if (args.change && args.change.satoshis > 0) {
     tx.addOutput({ satoshis: args.change.satoshis, lockingScript: LockingScript.fromHex(args.change.lockingScript) })
   }
-  tx.inputs[0]!.unlockingScript = UnlockingScript.fromHex((await args.signFee(Transaction.fromEF(tx.toEF()), 0)).toHex())
+  tx.inputs[0]!.unlockingScript = UnlockingScript.fromHex((await args.signFee(cloneTxForSigning(tx), 0)).toHex())
   if (!inputScriptValid(tx, 0)) throw new Error('Invalid beacon genesis signature')
   return { tx, genesis: `${tx.id('hex')}_0` }
 }
@@ -155,13 +155,13 @@ export async function buildIptReleaseSpend(args: {
       .writeBin(outpointBytes(beaconOutpoint))
     for (const s of scalars) disclosure.writeBin(s)
     tx.addOutput({ satoshis: 0, lockingScript: disclosure })
-    const sigs = await args.release.signRelease(Transaction.fromEF(tx.toEF()), 0, BNT_ISSUER_SCOPE)
+    const sigs = await args.release.signRelease(cloneTxForSigning(tx), 0, BNT_ISSUER_SCOPE)
     const unlock = new UnlockingScript().writeOpCode(OP.OP_0)
     for (const sig of sigs) unlock.writeBin([...sig])
     unlock.writeOpCode(OP.OP_0)
     tx.inputs[0]!.unlockingScript = unlock
   }
-  tx.inputs[1]!.unlockingScript = UnlockingScript.fromHex((await args.signFee(Transaction.fromEF(tx.toEF()), 1)).toHex())
+  tx.inputs[1]!.unlockingScript = UnlockingScript.fromHex((await args.signFee(cloneTxForSigning(tx), 1)).toHex())
   if (!inputScriptValid(tx, 0) || !inputScriptValid(tx, 1)) {
     throw new Error('Invalid beacon release signatures')
   }

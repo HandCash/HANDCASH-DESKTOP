@@ -53,6 +53,8 @@ import { spendBlockedMessage } from './walletCoordinator'
 export type SendSatsResult = {
   txid: string
   balanceSats: number
+  /** Atomic BEEF bytes of the signed payment transaction when produced by createAction. */
+  atomicBeef?: number[]
 }
 
 
@@ -82,7 +84,7 @@ export async function sendSatsToAddress(opts: {
     friendLabel: opts.friendLabel ?? null,
   })
 
-  let sent: { txid: string; wallet: NonNullable<ReturnType<typeof getActiveWallet>>['wallet'] }
+  let sent: { txid: string; wallet: NonNullable<ReturnType<typeof getActiveWallet>>['wallet']; atomicBeef?: number[] }
   try {
     sent = await runExclusiveSpend(
       async () => {
@@ -245,7 +247,7 @@ export async function sendSatsToAddress(opts: {
                 pendingId: pending.id,
               })
 
-              return { txid, wallet: active.wallet }
+              return { txid, wallet: active.wallet, ...(signedAtomic ? { atomicBeef: signedAtomic } : {}) }
             } else if (realTxid) {
               // createAction broadcast without confirm postBeef — still mark mempool-seen.
               transitionTx(dualId, 'SEEN_IN_MEMPOOL')
@@ -279,7 +281,7 @@ export async function sendSatsToAddress(opts: {
             setPaymentProgress('finishing')
             scheduleHistoryBackupPush('send')
 
-            return { txid, wallet: active.wallet }
+            return { txid, wallet: active.wallet, ...(signedAtomic ? { atomicBeef: signedAtomic } : {}) }
           } catch (err) {
             clearPendingSend(pending.id)
             failDualLayerSend(
@@ -361,5 +363,5 @@ export async function sendSatsToAddress(opts: {
   // Sealed and propagating is sent; the balance read waits on the storage lock
   // and must not hold the spend region for the next payment.
   const balanceSats = Math.max(0, (await fetchBalanceSats(sent.wallet).catch(() => 0)) || 0)
-  return { txid: sent.txid, balanceSats }
+  return { txid: sent.txid, balanceSats, ...(sent.atomicBeef ? { atomicBeef: sent.atomicBeef } : {}) }
 }

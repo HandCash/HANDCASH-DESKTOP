@@ -207,10 +207,10 @@ export function verifyIptDecision(
     if (!HEX_RE.test(msg.signature)) return false
     const reason = msg.t === 'refused' ? msg.reason : ''
     if (msg.t === 'refused' && !REASON_SET.has(reason)) return false
-    const hash = Hash.sha256(iptDecisionPreimage(msg.t, msg.asset, msg.request, reason))
+    const preimage = iptDecisionPreimage(msg.t, msg.asset, msg.request, reason)
     const sig = Signature.fromDER(msg.signature, 'hex')
     const pub = iptDecisionSignerKey(acceptorIdentityKey)
-    return pub.verify(hash, sig)
+    return pub.verify(preimage, sig)
   } catch {
     return false
   }
@@ -249,9 +249,9 @@ export function verifyIptTerms(msg: IptTermsWire, acceptorIdentityKey: string): 
         !Number.isSafeInteger(msg.validUntil) || msg.validUntil < 0 || !HEX_RE.test(msg.signature)) {
       return false
     }
-    const hash = Hash.sha256(iptTermsPreimage(msg.asset, msg.fee, msg.feeScript, msg.validUntil))
+    const preimage = iptTermsPreimage(msg.asset, msg.fee, msg.feeScript, msg.validUntil)
     const sig = Signature.fromDER(msg.signature, 'hex')
-    return iptDecisionSignerKey(acceptorIdentityKey).verify(hash, sig)
+    return iptDecisionSignerKey(acceptorIdentityKey).verify(preimage, sig)
   } catch {
     return false
   }

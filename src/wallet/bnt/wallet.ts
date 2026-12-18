@@ -1,6 +1,9 @@
 import { errorText } from '../errorText'
-import { Beef, Transaction, Utils, type ChainTracker } from '@bsv/sdk'
-import { readBeaconPackage, type BeaconPackage } from './beacon'
+import { Beef, PrivateKey, Script, Transaction, Utils, type ChainTracker } from '@bsv/sdk'
+import { buildBeaconPackage, discoverBeaconChain, readBeaconPackage, type BeaconPackage, type SpenderSource, type TxSource } from './beacon'
+import { buildIptProposal } from './iptProposal'
+import { revealIptRecipients, type IptRecipient } from './iptRecipients'
+import { checkIptRelease } from './release'
 import { rememberHeldBntAssets } from './heldAssets'
 import { bntDeployArt } from './art'
 import { createActor } from 'xstate'
@@ -15,7 +18,7 @@ import { formatTokenAmount } from '../amounts'
 import { runExclusiveSpend } from '../spendGuard'
 import { activeAccountSpendRefusal } from '../vaultAccountHolding'
 import { getWalletRuntime } from '../walletRuntime'
-import { signInputWithWallet, sourceTxidOf, type WalletSigner } from '../txInputs'
+import { cloneTxForSigning, signInput, signInputWithWallet, sourceTxidOf, type WalletSigner } from '../txInputs'
 import {
   freshDerivationString,
   bntIssuerSigner,
@@ -45,7 +48,10 @@ import {
   bntAuthorityLock,
   bntDeployLock,
   bntHeldLock,
+  bntIssuerUnlock,
+  bntKeyReleaseUnlock,
   bntOpenUnlock,
+  bntReleaseUnlock,
   bntBeaconLock,
   type BntMode,
   multisigLock,
@@ -731,6 +737,171 @@ async function signBntAction(
   }
 }
 
+function resolveIptAuth(active: ActiveWallet, deploy: BntDeploy, explicit?: IptSpendAuth): IptSpendAuth | null {
+  if (explicit) return explicit
+  if (
+    deploy.rules.mode === 'countersign' &&
+    deploy.rules.issuer.m === 1 &&
+    deploy.rules.issuer.keys.length === 1 &&
+    deploy.fields.iss[0]?.toLowerCase() === selfOf(active)
+  ) {
+    return { kind: 'issuer' }
+  }
+  return null
+}
+
+/**
+ * Stage, countersign (or release-unlock), and check one BRC-253 IPT action.
+ * Never falls back to `bntOpenUnlock`: every countersigned input requires
+ * verified singleton-issuer authority, explicit issuer cosignatures, or a
+ * tracker-verified mined beacon release chain (BRC-253 §§6, 9, 11.6).
+ */
+async function signCountersignedBntAction(
+  active: ActiveWallet,
+  deploy: BntDeploy,
+  auth: IptSpendAuth,
+  args: {
+    description: string
+    labels: string[]
+    inputs: Array<{ outpoint: string; description: string; signer: WalletSigner; scope: number }>
+    outputs: PlannedOutput[]
+    check: (tx: Transaction) => string | null
+  },
+): Promise<SignedBnt> {
+  if (deploy.rules.mode !== 'countersign') {
+    refuse('invalid-build', 'Countersigned signing requires an IPT deploy.')
+  }
+  const rules = deploy.rules
+  let verifiedRelease: { kind: 'hash'; secret: number[] } | { kind: 'keys'; keys: string[]; privateKeys: Map<string, PrivateKey> } | null = null
+  if (auth.kind === 'release') {
+    const checked = await checkIptRelease(deploy, auth.chain, auth.tracker)
+    if (!checked.ok) {
+      refuse('invalid-build', `IPT release proof failed: ${checked.detail}`)
+    }
+    if ('secret' in checked) {
+      verifiedRelease = { kind: 'hash', secret: checked.secret }
+    } else {
+      const allowed = new Set(checked.keys.map((k) => k.toLowerCase()))
+      const privateKeys = new Map<string, PrivateKey>()
+      const releaseTx = auth.chain[auth.chain.length - 1]
+      if (releaseTx) {
+        for (const out of releaseTx.outputs) {
+          const rawChunks = out.lockingScript.chunks
+          const retAt = rawChunks.findIndex((c) => c.op === 0x6a)
+          const chunks = retAt >= 0 && rawChunks[retAt]?.data
+            ? [...rawChunks.slice(0, retAt + 1), ...Script.fromBinary(rawChunks[retAt]!.data!).chunks]
+            : rawChunks
+          for (const chunk of chunks) {
+            const data = chunk.data
+            if (!data || data.length !== 32) continue
+            try {
+              const priv = new PrivateKey(Utils.toHex(data), 'hex', 'be', 'error')
+              const pub = priv.toPublicKey().toString().toLowerCase()
+              if (allowed.has(pub)) privateKeys.set(pub, priv)
+            } catch { /* ignore non-key chunks */ }
+          }
+        }
+      }
+      verifiedRelease = { kind: 'keys', keys: checked.keys, privateKeys }
+    }
+  } else if (auth.kind === 'issuer') {
+    if (rules.issuer.m !== 1 || rules.issuer.keys.length !== 1 || deploy.fields.iss[0]?.toLowerCase() !== selfOf(active)) {
+      refuse('invalid-build', 'A countersigned BNT source needs the acceptor\'s issuer signatures, which this wallet does not sign. Nothing was signed.')
+    }
+  }
+  const inputBEEF = await inputBeefFor(active, args.inputs.map((i) => i.outpoint))
+  const unlockLen = Math.max(256, (rules.issuer.m + 2) * 76)
+  const created = await active.wallet.createAction({
+    description: args.description.slice(0, 50),
+    labels: args.labels,
+    inputBEEF: inputBEEF.binary,
+    inputs: args.inputs.map((i) => ({ outpoint: i.outpoint, inputDescription: i.description, unlockingScriptLength: unlockLen })),
+    outputs: args.outputs,
+    options: { trustSelf: 'known', knownTxids: inputBEEF.txids, noSend: true, randomizeOutputs: false, signAndProcess: true },
+  })
+  const signable = created.signableTransaction
+  if (!signable?.reference) throw new Error('The IPT action returned nothing to sign')
+  const reference = signable.reference
+  try {
+    const beef = Beef.fromBinary(Array.from(signable.tx))
+    const targets = new Map(args.inputs.map((i, idx) => [i.outpoint.replace('_', '.').toLowerCase(), { ...i, idx }]))
+    const tx = beef.txs
+      .map((entry) => entry.tx)
+      .find((t) => t?.inputs.some((input, vin) => targets.has(`${sourceTxidOf(t, vin)}.${input.sourceOutputIndex}`)))
+    if (!tx) throw new Error('The staged IPT action does not spend its inputs')
+    if (!(await linkSources(active, tx, beef))) throw new Error('A staged IPT input has no source transaction')
+    const spends: Record<number, { unlockingScript: string }> = {}
+    for (let vin = 0; vin < tx.inputs.length; vin++) {
+      const input = tx.inputs[vin]!
+      const planned = targets.get(`${sourceTxidOf(tx, vin)}.${input.sourceOutputIndex}`)
+      if (!planned) continue
+      const holderSig = await signInputWithWallet(active.wallet, tx, vin, planned.signer, planned.scope)
+      if (auth.kind === 'issuer') {
+        const issuerSig = await signInputWithWallet(active.wallet, tx, vin, bntIssuerSigner('countersign'), BNT_ISSUER_SCOPE)
+        input.unlockingScript = bntIssuerUnlock({ issuerSignatures: [issuerSig], shared: false, holderSignature: holderSig })
+      } else if (auth.kind === 'cosignatures') {
+        const orderedKeys = rules.issuer.keys.filter((k) => auth.signatures.has(k)).slice(0, rules.issuer.m)
+        if (orderedKeys.length < rules.issuer.m) {
+          refuse('invalid-build', `Need ${rules.issuer.m} issuer cosignatures, got ${orderedKeys.length}.`)
+        }
+        const issuerSignatures = orderedKeys.map((k) => {
+          const sig = auth.signatures.get(k)?.[planned.idx]
+          if (!sig?.length || sig[sig.length - 1] !== BNT_ISSUER_SCOPE) {
+            refuse('invalid-build', 'Missing or invalid issuer cosignature for IPT input.')
+          }
+          return [...sig]
+        })
+        input.unlockingScript = bntIssuerUnlock({ issuerSignatures, shared: rules.issuer.keys.length > 1, holderSignature: holderSig })
+      } else if (verifiedRelease?.kind === 'hash') {
+        input.unlockingScript = bntReleaseUnlock(verifiedRelease.secret, holderSig)
+      } else if (verifiedRelease?.kind === 'keys' && rules.release.kind === 'keys') {
+        const relSigs = auth.signRelease
+          ? await auth.signRelease(cloneTxForSigning(tx), vin, BNT_ISSUER_SCOPE)
+          : (() => {
+              const ordered = rules.release.keys
+                .map((pub) => verifiedRelease.privateKeys.get(pub.toLowerCase()))
+                .filter((p): p is PrivateKey => Boolean(p))
+                .slice(0, rules.release.k)
+              if (ordered.length < rules.release.k) {
+                refuse('invalid-build', 'Disclosed release private keys missing for key-set release spend.')
+              }
+              return ordered.map((priv) => signInput(tx, vin, priv, BNT_ISSUER_SCOPE))
+            })()
+        input.unlockingScript = bntKeyReleaseUnlock(relSigs, holderSig)
+      } else {
+        refuse('invalid-build', 'Missing valid IPT release authorization.')
+      }
+      spends[vin] = { unlockingScript: input.unlockingScript.toHex() }
+    }
+    if (Object.keys(spends).length !== args.inputs.length) throw new Error('An IPT input is missing from the staged action')
+    const problem = args.check(tx)
+    if (problem) refuse('invalid-build', `The built transaction fails BRC-253: ${problem}. Nothing was signed.`)
+    const signed = await active.wallet.signAction({ reference, spends, options: { noSend: true } })
+    const txid = typeof signed.txid === 'string' ? signed.txid.toLowerCase() : ''
+    const raw = signed.tx
+    const atomic = Array.isArray(raw) ? (raw as number[]) : raw ? Array.from(raw as Uint8Array) : []
+    if (!TXID_RE.test(txid) || atomic.length === 0) throw new Error('The IPT action was not signed')
+    const final = Beef.fromBinary(atomic).findTxid(txid)?.tx
+    if (!final || idOf(final) !== txid) throw new Error('The signed IPT action is missing from its BEEF')
+    final.inputs.forEach((input, vin) => {
+      const staged = tx.inputs[vin]
+      if (staged && sourceTxidOf(final, vin) === sourceTxidOf(tx, vin) && input.sourceOutputIndex === staged.sourceOutputIndex) {
+        input.sourceTransaction ??= staged.sourceTransaction
+      }
+    })
+    if (!(await linkSources(active, final))) throw new Error('The signed IPT action lost a source transaction')
+    const after = args.check(final)
+    if (after) {
+      await active.wallet.abortAction({ reference: txid }).catch(() => {})
+      throw new Error(`The signed IPT action fails BRC-253: ${after}`)
+    }
+    return { txid, atomic, tx: final }
+  } catch (err) {
+    await active.wallet.abortAction({ reference }).catch(() => {})
+    throw err
+  }
+}
+
 async function commitSigned(signed: SignedBnt, assetIds: readonly string[], awaitMiners: boolean): Promise<void> {
   rememberBeefTree(signed.atomic, signed.txid)
   await putBntTx(signed.tx)
@@ -879,7 +1050,22 @@ export type BntWalletOptions = {
    * units against. A deploy also names the chain and reserve.
    */
   backing?: { deposit: BackingOutpoint; bk?: BntBacking }
+  /**
+   * Countersigned (BRC-253) spend authorization: singleton issuer self-sign,
+   * assembled issuer cosignatures, or a tracker-verified mined beacon release.
+   */
+  iptAuth?: IptSpendAuth
 }
+
+export type IptSpendAuth =
+  | { kind: 'issuer' }
+  | { kind: 'cosignatures'; signatures: ReadonlyMap<string, readonly number[][]> }
+  | {
+      kind: 'release'
+      chain: readonly Transaction[]
+      tracker: ChainTracker
+      signRelease?: (tx: Transaction, vin: number, scope: number) => Promise<number[][]>
+    }
 
 export type IssueBntResult = { assetId: string; txid: string; kind: 'token' | 'item'; supply: string; basket: string }
 
@@ -1308,12 +1494,12 @@ export async function mintBntAsset(args: { assetId?: unknown; amount?: unknown }
       ]
       chart.send({ type: 'BUILT' })
       const label = bntAmountLabel(assetId, amount)
-      const signed = await signBntAction(active, {
-        description: `Mint ${label} (BNT)`,
+      const signArgs = {
+        description: `Mint ${label} (${deploy.fields.mode === 'countersign' ? 'IPT' : 'BNT'})`,
         labels: [LABEL, 'bnt-mint', ...(opts.labels ?? [])],
         inputs: [{ outpoint: authority.outpoint, description: 'BNT mint authority', signer: bntHolderSigner(active.identityKey, authority.remittance, deploy.fields.mode), scope: BNT_HOLDER_SCOPE }],
         outputs,
-        check: (tx) => {
+        check: (tx: Transaction) => {
           const check = checkBntTx(tx, deploy)
           if (!check.ok) return `${check.reason}: ${check.detail}`
           const written = check.outputs.reduce((sum, o) => sum + o.amount, 0n)
@@ -1321,7 +1507,17 @@ export async function mintBntAsset(args: { assetId?: unknown; amount?: unknown }
           if (!check.outputs.some((o) => o.authority)) return 'the authority is not handed back'
           return null
         },
-      })
+      }
+      let signed: SignedBnt
+      if (deploy.fields.mode === 'countersign') {
+        const iptAuth = resolveIptAuth(active, deploy, opts.iptAuth)
+        if (!iptAuth) {
+          refuse('invalid-build', 'A countersigned BNT source needs the acceptor\'s issuer signatures, which this wallet does not sign. Nothing was signed.')
+        }
+        signed = await signCountersignedBntAction(active, deploy, iptAuth, signArgs)
+      } else {
+        signed = await signBntAction(active, signArgs)
+      }
       chart.send({ type: 'SIGNED', txid: signed.txid })
       await commitSigned(signed, [assetId], true)
       chart.send({ type: 'BROADCASTED' })
@@ -1394,7 +1590,7 @@ export async function preflightBntTransfer(args: TransferArgs): Promise<void> {
   await transferChecks(requireActive(), args)
 }
 
-export async function transferBntAsset(args: TransferArgs): Promise<TransferBntResult> {
+export async function transferBntAsset(args: TransferArgs, opts: BntWalletOptions = {}): Promise<TransferBntResult> {
   return runExclusiveSpend(async () => {
     const startedAt = Date.now()
     const active = requireActive()
@@ -1451,18 +1647,33 @@ export async function transferBntAsset(args: TransferArgs): Promise<TransferBntR
       }
       chart.send({ type: 'BUILT' })
       const label = deploy.fields.kind === 'item' ? deploy.fields.name ?? 'item' : bntAmountLabel(assetId, amount)
-      const signed = await signBntAction(active, {
-        description: `Send ${label} (BNT)`,
-        labels: [LABEL, 'bnt-transfer'],
+      const signArgs = {
+        description: `Send ${label} (${deploy.fields.mode === 'countersign' ? 'IPT' : 'BNT'})`,
+        labels: [LABEL, 'bnt-transfer', ...(opts.labels ?? [])],
         inputs: chosen.map((row) => ({ outpoint: row.outpoint, description: 'BNT units', signer: bntHolderSigner(active.identityKey, row.remittance, deploy.fields.mode), scope: BNT_HOLDER_SCOPE })),
         outputs,
-        check: (tx) => {
+        check: (tx: Transaction) => {
           const check = checkBntTx(tx, deploy)
           if (!check.ok) return `${check.reason}: ${check.detail}`
           if (tx.outputs[0]?.lockingScript?.toHex() !== outputs[0]!.lockingScript) return 'the payment is not output 0'
           return null
         },
-      })
+      }
+      let signed: SignedBnt
+      let releaseBeacon: BeaconPackage | undefined
+      if (deploy.fields.mode === 'countersign') {
+        const iptAuth = resolveIptAuth(active, deploy, opts.iptAuth)
+        if (!iptAuth) {
+          refuse('invalid-build', 'A countersigned BNT source needs the acceptor\'s issuer signatures, which this wallet does not sign. Nothing was signed.')
+        }
+        signed = await signCountersignedBntAction(active, deploy, iptAuth, signArgs)
+        if (iptAuth.kind === 'release' && deploy.fields.bcn) {
+          const builtBeacon = buildBeaconPackage(deploy.fields.bcn, iptAuth.chain)
+          if (builtBeacon.ok) releaseBeacon = builtBeacon.pkg
+        }
+      } else {
+        signed = await signBntAction(active, signArgs)
+      }
       chart.send({ type: 'SIGNED', txid: signed.txid })
       await commitSigned(signed, [assetId], false)
       chart.send({ type: 'BROADCASTED' })
@@ -1476,6 +1687,7 @@ export async function transferBntAsset(args: TransferArgs): Promise<TransferBntR
           at: Date.now(),
           attempts: 0,
           nextAt: Date.now(),
+          ...(releaseBeacon ? { beacon: releaseBeacon } : {}),
         }
         const state = readBntState()
         state.outbox[outboxId(recipient, signed.txid)] = entry
@@ -1507,6 +1719,72 @@ export async function transferBntAsset(args: TransferArgs): Promise<TransferBntR
       chart.stop()
     }
   }, undefined, { promote: false })
+}
+
+export type ProposeIptTransferResult = {
+  requestId: string
+  assetId: string
+  deploy: string
+  ef: number[]
+  inputs: string[]
+  recipients: IptRecipient[]
+}
+
+/**
+ * BRC-253 §§4–5: Build a holder-signed acceptor-funded IPT proposal and
+ * BRC-69/72 recipient linkage for submission to the asset's acceptor.
+ * Never broadcasts or marks local rows spent before an accepted reply.
+ */
+export async function proposeIptTransfer(args: TransferArgs & { verifier?: string }): Promise<ProposeIptTransferResult> {
+  const active = requireActive()
+  const { assetId, recipient, deploy, amount, chosen } = await transferChecks(active, args)
+  if (deploy.fields.mode !== 'countersign') {
+    refuse('unsupported-mode', 'proposeIptTransfer is for countersigned IPT assets only.')
+  }
+  const verifier = String(args.verifier ?? deploy.fields.iss[0] ?? '').trim().toLowerCase()
+  if (!KEY_RE.test(verifier)) {
+    refuse('bad-asset-args', 'verifier must be a compressed acceptor identity key.')
+  }
+  const total = chosen.reduce((sum, r) => sum + r.amount, 0n)
+  const self = selfOf(active)
+  const prefix = freshDerivationString()
+  const pay = await freshHolder(active, recipient, prefix, 'countersign')
+  const outputs: Array<{ holder: string; amount: bigint }> = [{ holder: pay.holder, amount }]
+  const disclosures = [
+    { vout: 0, identityKey: recipient, derivationPrefix: pay.remittance.derivationPrefix, derivationSuffix: pay.remittance.derivationSuffix },
+  ]
+  if (total > amount) {
+    const change = await freshHolder(active, self, prefix, 'countersign')
+    outputs.push({ holder: change.holder, amount: total - amount })
+    disclosures.push({
+      vout: 1,
+      identityKey: self,
+      derivationPrefix: change.remittance.derivationPrefix,
+      derivationSuffix: change.remittance.derivationSuffix,
+    })
+  }
+  const inputs: Array<{ tx: Transaction; vout: number }> = []
+  for (const row of chosen) {
+    const tx = await linkedTx(active, row.txid)
+    if (!tx) refuse('not-held', `Source transaction ${row.txid} is not available locally.`)
+    inputs.push({ tx, vout: row.vout })
+  }
+  const proposal = await buildIptProposal({
+    deploy,
+    inputs,
+    outputs,
+    signHolder: (tx, vin, scope) =>
+      signInputWithWallet(active.wallet, tx, vin, bntHolderSigner(active.identityKey, chosen[vin]!.remittance, 'countersign'), scope),
+  })
+  const recipients = await revealIptRecipients(active.wallet, verifier, disclosures)
+  return {
+    requestId: proposal.requestId,
+    assetId,
+    deploy: `${deploy.txid}_${deploy.vout}`,
+    ef: proposal.ef,
+    inputs: proposal.inputs,
+    recipients,
+  }
 }
 
 export type BurnBntResult = { assetId: string; txid: string; amount: string }
@@ -1611,18 +1889,28 @@ export async function burnBntUnits(
       }
       chart.send({ type: 'BUILT' })
       const label = bntAmountLabel(assetId, args.amount)
-      const signed = await signBntAction(active, {
-        description: `Burn ${label} (BNT)`,
+      const signArgs = {
+        description: `Burn ${label} (${deploy.fields.mode === 'countersign' ? 'IPT' : 'BNT'})`,
         labels: [LABEL, 'bnt-burn', ...(opts.labels ?? [])],
         inputs: chosen.map((row) => ({ outpoint: row.outpoint, description: 'BNT units', signer: bntHolderSigner(active.identityKey, row.remittance, deploy.fields.mode), scope: BNT_HOLDER_SCOPE })),
         outputs,
-        check: (tx) => {
+        check: (tx: Transaction) => {
           const check = checkBntTx(tx, deploy)
           if (!check.ok) return `${check.reason}: ${check.detail}`
           if (tx.outputs[0]?.lockingScript?.toHex() !== outputs[0]!.lockingScript) return 'the burn is not output 0'
           return null
         },
-      })
+      }
+      let signed: SignedBnt
+      if (deploy.fields.mode === 'countersign') {
+        const iptAuth = resolveIptAuth(active, deploy, opts.iptAuth)
+        if (!iptAuth) {
+          refuse('invalid-build', 'A countersigned BNT source needs the acceptor\'s issuer signatures, which this wallet does not sign. Nothing was signed.')
+        }
+        signed = await signCountersignedBntAction(active, deploy, iptAuth, signArgs)
+      } else {
+        signed = await signBntAction(active, signArgs)
+      }
       chart.send({ type: 'SIGNED', txid: signed.txid })
       await commitSigned(signed, [assetId], true)
       chart.send({ type: 'BROADCASTED' })
@@ -1683,6 +1971,7 @@ async function deliverEntry(active: ActiveWallet, entry: BntOutboxEntry): Promis
       outputs: entry.outputs,
       proof: built.pkg,
       ...(withBeef ? { beef } : {}),
+      ...(entry.beacon ? { beacon: entry.beacon } : {}),
     }
     const { sendSealedToPeerBox } = await import('../messageTransport')
     await sendSealedToPeerBox(active.rootKeyHex, entry.recipient, BNT_BOX, JSON.stringify(wire))
@@ -1765,11 +2054,24 @@ async function askFor(active: ActiveWallet, peer: string, wire: Extract<Wire, { 
  * asset files in `iptft` / `iptnft` once its walk (with any beacon release
  * package, BRC-253 §9) checks.
  */
+async function chainTrackerFor(active: ActiveWallet): Promise<ChainTracker | undefined> {
+  const services = (active as ActiveWallet & { services?: { getChainTracker?: () => Promise<ChainTracker> } }).services
+  if (typeof services?.getChainTracker !== 'function') return undefined
+  try {
+    return await services.getChainTracker()
+  } catch {
+    return undefined
+  }
+}
+
+export type BeaconDiscoverySource = { txOf: TxSource; spenderOf: SpenderSource }
+
 async function ingestTransfer(
   active: ActiveWallet,
   sender: string,
   wire: Extract<Wire, { t: 'transfer' }>,
   tracker?: ChainTracker,
+  discoverBeacon?: BeaconDiscoverySource,
 ): Promise<'filed' | 'invalid' | 'retry'> {
   const startedAt = Date.now()
   const from = sender.trim().toLowerCase()
@@ -1805,22 +2107,44 @@ async function ingestTransfer(
   const filed = await active.wallet.listOutputs({ basket, includeTags: true, limit: 10_000 })
   if ((filed.outputs ?? []).some((o) => o.outpoint.replace('_', '.').startsWith(`${txid}.`))) return 'filed'
   for (const tx of [...pkg.txs.values(), ...pkg.deploys.values()]) await putBntTx(tx).catch(() => {})
-  const releaseContext =
-    deploy.fields.mode === 'countersign' && tracker
-      ? { chain: beaconPkg?.chain, tracker }
-      : undefined
-  const walk = await walkBnt(
-    txid,
-    deploy,
-    async (id) => {
-      const tx = pkg.txs.get(id) ?? (await linkedTx(active, id))
-      await isBntValidated(id, wire.asset)
-      return tx
-    },
-    (id) => isBntValidatedSync(id, wire.asset),
-    backingSource(pkg.backing),
-    releaseContext,
-  )
+  let wireBeef: Beef | null = null
+  if (wire.beef) {
+    try { wireBeef = Beef.fromBinary(Utils.toArray(wire.beef, 'base64')) } catch { wireBeef = null }
+  }
+  let beaconChain = beaconPkg?.chain
+  const runWalk = (chain?: readonly Transaction[]) =>
+    walkBnt(
+      txid,
+      deploy,
+      async (id) => {
+        const tx = pkg.txs.get(id) ?? (await linkedTx(active, id))
+        if (tx && !tx.merklePath) {
+          const btx = wireBeef?.findTxid(id)
+          const fromBeef = btx?.tx?.merklePath ?? (btx?.bumpIndex !== undefined ? wireBeef?.bumps[btx.bumpIndex] : undefined)
+          if (fromBeef) {
+            tx.merklePath = fromBeef
+          } else if (pkg.txs.has(id)) {
+            const local = await linkedTx(active, id).catch(() => null)
+            if (local?.merklePath) tx.merklePath = local.merklePath
+          }
+        }
+        await isBntValidated(id, wire.asset)
+        return tx
+      },
+      (id) => isBntValidatedSync(id, wire.asset),
+      backingSource(pkg.backing),
+      deploy.fields.mode === 'countersign' && tracker ? { chain, tracker } : undefined,
+    )
+  let walk = await runWalk(beaconChain)
+  if (!walk.ok && walk.reason === 'missing' && deploy.fields.mode === 'countersign' && tracker && !beaconChain && discoverBeacon) {
+    const found = await discoverBeaconChain(deploy, discoverBeacon.txOf, discoverBeacon.spenderOf)
+    if (found.ok) {
+      beaconChain = found.chain
+      walk = await runWalk(beaconChain)
+    } else if (!found.unavailable) {
+      return 'invalid'
+    }
+  }
   if (!walk.ok) {
     console.warn(`[bnt] transfer ${txid.slice(0, 12)}… ${walk.reason} at ${walk.txid.slice(0, 12)}… — ${walk.detail}`)
     if (walk.reason === 'invalid') return 'invalid'
@@ -1915,7 +2239,7 @@ let serving = false
  * history, and retry the outbox. A transfer is acknowledged only once filed
  * or proven invalid.
  */
-export async function serveBntBox(opts?: { force?: boolean }): Promise<void> {
+export async function serveBntBox(opts?: { force?: boolean; tracker?: ChainTracker; discoverBeacon?: BeaconDiscoverySource }): Promise<void> {
   const active = currentActive()
   if (!active || serving) return
   if (activeAccountSpendRefusal(active)) return
@@ -1925,6 +2249,7 @@ export async function serveBntBox(opts?: { force?: boolean }): Promise<void> {
   boxPolledAt = now
   serving = true
   try {
+    const tracker = opts?.tracker ?? (await chainTrackerFor(active))
     const { listSealedOwnBox, acknowledgeOwnBox } = await import('../messageTransport')
     const messages = await listSealedOwnBox(active.rootKeyHex, BNT_BOX)
     const acks: string[] = []
@@ -1936,7 +2261,7 @@ export async function serveBntBox(opts?: { force?: boolean }): Promise<void> {
       }
       try {
         if (wire.t === 'transfer') {
-          const fate = await runExclusiveSpend(() => ingestTransfer(active, m.sender, wire), undefined, { promote: false })
+          const fate = await runExclusiveSpend(() => ingestTransfer(active, m.sender, wire, tracker, opts?.discoverBeacon), undefined, { promote: false })
           if (fate !== 'retry') acks.push(m.messageId)
         } else if (wire.t === 'need') {
           await answerNeed(active, m.sender.toLowerCase(), wire)
@@ -1974,6 +2299,8 @@ export async function ingestBntTransfer(
   sender: string,
   wire: Extract<Wire, { t: 'transfer' }>,
   tracker?: ChainTracker,
+  discoverBeacon?: BeaconDiscoverySource,
 ): Promise<'filed' | 'invalid' | 'retry'> {
-  return ingestTransfer(requireActive(), sender, wire, tracker)
+  const active = requireActive()
+  return ingestTransfer(active, sender, wire, tracker ?? (await chainTrackerFor(active)), discoverBeacon)
 }

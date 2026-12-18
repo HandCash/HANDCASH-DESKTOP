@@ -188,8 +188,8 @@
         ],
         "columns": [
           {
-            "title": "Stabilize & Ship IPT",
-            "body": "Finalize IPT countersigned runtime (deploy, mint, beacon, custodian release), close high-UTXO migration benchmarks, and complete handcash-aeon UI parity across Settings, Collectables, and BRC-100 sheets."
+            "title": "Shipped: IPT Runtime & Handles",
+            "body": "IPT countersigned runtime (deploy, mint, Merkle-verified beacon & custodian release, market listings, and direct offers) and end-to-end $handle redemption (legacyProof) and SPV handle purchasing (paid & free tiers) are verified across TypeScript and Rust."
           },
           {
             "title": "Native Rust & $handle",

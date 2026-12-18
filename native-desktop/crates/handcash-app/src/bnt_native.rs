@@ -1571,6 +1571,7 @@ pub fn bnt_held_lock(
 }
 
 /// Extract the 33-byte compressed holder public key from an open BNT script (`... <33-byte pubkey> OP_CHECKSIG`).
+#[allow(dead_code)]
 pub(crate) fn bnt_open_holder_pubkey(script: &[u8]) -> Option<[u8; 33]> {
     if script.len() < 35 {
         return None;
@@ -1589,6 +1590,7 @@ pub(crate) fn bnt_open_holder_pubkey(script: &[u8]) -> Option<[u8; 33]> {
 }
 
 /// Parse an open BNT held locking script (`<"bnt"||assetId20> <amount> OP_2DROP <33-byte pubkey> OP_CHECKSIG`).
+#[allow(dead_code)]
 pub(crate) fn parse_open_bnt_held_script(script: &[u8]) -> Option<(String, u64, [u8; 33])> {
     // Minimum length: 1 + 23 + 1 + 1 + 35 = 61 bytes
     if script.len() < 61 || script[0] != 23 || &script[1..4] != BNT_MARKER {
@@ -5211,7 +5213,7 @@ fn verify_multisig_sigs(
 }
 
 /// Verify a BRC-255 / BRC-253 unlocking script against `prev_script` and `prev_satoshis` (`HC-S18-02`).
-fn verify_bnt_input_sig(
+pub(crate) fn verify_bnt_input_sig(
     tx: &handcash_bitcoin::tx::Transaction,
     vin: usize,
     prev_script: &[u8],
@@ -6719,8 +6721,7 @@ pub fn transfer_countersigned_asset(
             };
             chain_txs.push(tx);
         }
-        let mined_release = body.get("minedRelease").and_then(Value::as_bool).unwrap_or(false);
-        match verify_ipt_beacon_release_chain(&deploy.fields, &chain_txs, mined_release) {
+        match verify_ipt_beacon_release_from_engine(services, summary, &deploy.fields, &chain_txs, body) {
             Ok(IptReleaseProof::HashSecret(secret)) => {
                 release_secret_bytes = Some(secret);
             }
@@ -8152,7 +8153,7 @@ pub fn disclosed_release_keys(
     if ordered.len() >= k as usize { Some(ordered) } else { None }
 }
 
-fn order_release_keys_for_deploy(
+pub(crate) fn order_release_keys_for_deploy(
     fields: &BntDeployFields,
     keys: &[handcash_primitives::keys::SecretKeyBytes],
 ) -> Result<Vec<handcash_primitives::keys::SecretKeyBytes>, BntRefusal> {
@@ -8183,6 +8184,166 @@ fn order_release_keys_for_deploy(
         ));
     }
     Ok(ordered)
+}
+
+/// BRC-253 §9 & §11.6: cryptographically verify a beacon release chain + BUMP Merkle proof
+/// against a PoW-anchored `HeaderChainView`. Never trusts an unverified boolean flag.
+pub fn verify_ipt_beacon_release_chain_with_proof<H: handcash_bitcoin::HeaderChainView>(
+    fields: &BntDeployFields,
+    chain: &[handcash_bitcoin::tx::Transaction],
+    release_merkle_path_hex: Option<&str>,
+    header_chain: &H,
+) -> Result<IptReleaseProof, BntRefusal> {
+    let tip_txid = chain
+        .last()
+        .and_then(|t| t.txid_hex().ok())
+        .ok_or_else(|| BntRefusal::new("incomplete-proof", "Beacon release chain is incomplete."))?;
+    let mined_release = match release_merkle_path_hex.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(bump_hex) => {
+            let raw = decode_hex(bump_hex).map_err(|_| {
+                BntRefusal::new("unmined-release", "Invalid releaseMerklePath hex.")
+            })?;
+            let bump = handcash_bitcoin::bump::Bump::from_bytes(&raw).map_err(|e| {
+                BntRefusal::new("unmined-release", format!("Invalid releaseMerklePath BUMP: {e}"))
+            })?;
+            if bump.block_height == 0 {
+                return Err(BntRefusal::new(
+                    "unmined-release",
+                    "BRC-253 §11.6: releaseMerklePath block height must be > 0.",
+                ));
+            }
+            let computed_root = bump.compute_merkle_root(&tip_txid).map_err(|e| {
+                BntRefusal::new(
+                    "unmined-release",
+                    format!("BRC-253 §11.6: releaseMerklePath does not prove release tx: {e}"),
+                )
+            })?;
+            let header = header_chain.verified_header(bump.block_height).ok_or_else(|| {
+                BntRefusal::new(
+                    "unmined-release",
+                    format!("BRC-253 §11.6: verified block header at height {} unavailable.", bump.block_height),
+                )
+            })?;
+            if !header.merkle_root.eq_ignore_ascii_case(&computed_root) {
+                return Err(BntRefusal::new(
+                    "unmined-release",
+                    format!("BRC-253 §11.6: releaseMerklePath root mismatch at height {}.", bump.block_height),
+                ));
+            }
+            true
+        }
+        None => false,
+    };
+    verify_ipt_beacon_release_chain(fields, chain, mined_release)
+}
+
+/// Verify a beacon release chain from a JSON request body (`beaconChain` + `releaseMerklePath`
+/// or local mined BUMP in SQLite) against `services.engine` anchored PoW block headers.
+pub(crate) fn verify_ipt_beacon_release_from_engine(
+    services: &AppServices,
+    summary: &SessionSummary,
+    fields: &BntDeployFields,
+    chain_txs: &[handcash_bitcoin::tx::Transaction],
+    body: &Value,
+) -> Result<IptReleaseProof, BntRefusal> {
+    let tip_txid = chain_txs
+        .last()
+        .and_then(|t| t.txid_hex().ok())
+        .ok_or_else(|| BntRefusal::new("incomplete-proof", "Beacon release chain is incomplete."))?;
+    let merkle_hex = body
+        .get("releaseMerklePath")
+        .or_else(|| body.get("releaseBump"))
+        .or_else(|| body.get("merklePath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mined_release = if let Some(bump_hex) = merkle_hex {
+        services
+            .engine
+            .verify_tx_merkle_path_hex(&summary.account_id, summary.generation, &tip_txid, bump_hex)
+            .map(|_| true)
+            .map_err(|e| BntRefusal::new("unmined-release", format!("BRC-253 §11.6: {e}")))?
+    } else {
+        services
+            .engine
+            .verify_tx_mined_in_store(&summary.account_id, summary.generation, &tip_txid)
+            .ok()
+            .flatten()
+            .is_some()
+    };
+    verify_ipt_beacon_release_chain(fields, chain_txs, mined_release)
+}
+
+/// Resolved local BRC-253 IPT authorization for spending a held IPT UTXO or completing
+/// a seller's pre-signed 0xC3 IPT unlock during market/direct-offer settlement.
+pub(crate) enum ResolvedIptAuth {
+    LocalSingletonIssuer(handcash_primitives::keys::SecretKeyBytes),
+    ReleaseSecret(Vec<u8>),
+    ReleaseKeys(Vec<handcash_primitives::keys::SecretKeyBytes>),
+}
+
+/// Resolve local IPT spend authorization for `deploy`:
+/// 1. Explicit `beaconChain` + verified MerklePath against PoW headers (BRC-253 §11.6),
+/// 2. Durable verified mined release in local IPT beacon store,
+/// 3. Local singleton issuer key (`m == 1 && iss.len() == 1 && iss[0] == own_ik`).
+/// Returns `Ok(None)` when neither local issuer nor verified mined release is available.
+pub(crate) fn resolve_local_ipt_spend_auth(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    deploy: &StoredBntDeploy,
+    body: &Value,
+) -> Result<Option<ResolvedIptAuth>, BntRefusal> {
+    if let Some(chain_arr) = body.get("beaconChain").and_then(Value::as_array) {
+        let mut chain_txs = Vec::with_capacity(chain_arr.len());
+        for item in chain_arr {
+            let Some(hex_s) = item.as_str() else {
+                return Err(BntRefusal::new("bad-asset-args", "beaconChain entries must be hex transactions."));
+            };
+            let raw = decode_hex(hex_s.trim())
+                .map_err(|_| BntRefusal::new("bad-asset-args", "Invalid hex in beaconChain."))?;
+            let tx = handcash_bitcoin::tx::Transaction::from_ef_bytes(&raw)
+                .map_err(|e| BntRefusal::new("bad-asset-args", format!("Invalid tx in beaconChain: {e}")))?;
+            chain_txs.push(tx);
+        }
+        return match verify_ipt_beacon_release_from_engine(services, summary, &deploy.fields, &chain_txs, body)? {
+            IptReleaseProof::HashSecret(secret) => Ok(Some(ResolvedIptAuth::ReleaseSecret(secret))),
+            IptReleaseProof::DisclosedKeys(keys) => {
+                let ordered = order_release_keys_for_deploy(&deploy.fields, &keys)?;
+                Ok(Some(ResolvedIptAuth::ReleaseKeys(ordered)))
+            }
+        };
+    }
+    if let Some(beacon) = load_ipt_beacon_for_deploy(services, summary, deploy) {
+        if beacon.released {
+            if let Some(ref s_hex) = beacon.release_secret_hex {
+                if let Ok(sec) = decode_hex(s_hex) {
+                    if sec.len() == 32 {
+                        return Ok(Some(ResolvedIptAuth::ReleaseSecret(sec)));
+                    }
+                }
+            }
+            if !beacon.release_keys_priv_hex.is_empty() {
+                let raw_keys: Vec<handcash_primitives::keys::SecretKeyBytes> = beacon
+                    .release_keys_priv_hex
+                    .iter()
+                    .filter_map(|h| handcash_primitives::keys::SecretKeyBytes::from_hex(h).ok())
+                    .collect();
+                if !raw_keys.is_empty() {
+                    let ordered = order_release_keys_for_deploy(&deploy.fields, &raw_keys)?;
+                    return Ok(Some(ResolvedIptAuth::ReleaseKeys(ordered)));
+                }
+            }
+        }
+    }
+    let is_local_singleton = deploy.fields.iss.len() == 1
+        && deploy.fields.m == 1
+        && deploy.fields.iss[0].eq_ignore_ascii_case(&summary.identity_key);
+    if is_local_singleton {
+        let privkey = bnt_issuer_private_key(deriver, BntMode::Countersign)?;
+        return Ok(Some(ResolvedIptAuth::LocalSingletonIssuer(privkey)));
+    }
+    Ok(None)
 }
 
 /// BRC-253 §9 & §11.6: verify an ordered beacon chain from `fields.bcn` through its mined release.
@@ -10772,8 +10933,7 @@ pub fn claim_released_ipt_asset(
         };
         chain_txs.push(tx);
     }
-    let mined_release = body.get("minedRelease").and_then(Value::as_bool).unwrap_or(false);
-    let proof = match verify_ipt_beacon_release_chain(&deploy.fields, &chain_txs, mined_release) {
+    let proof = match verify_ipt_beacon_release_from_engine(services, summary, &deploy.fields, &chain_txs, body) {
         Ok(p) => p,
         Err(r) => return r.to_reply(),
     };
@@ -12733,20 +12893,69 @@ mod tests {
             IptReleaseProof::HashSecret(s) => assert_eq!(s, secret.to_vec()),
             _ => panic!("expected HashSecret proof"),
         }
-        // Claim via `claim_released_ipt_asset` succeeds with minedRelease=true and fails with minedRelease=false!
-        let fail_claim = claim_released_ipt_asset(
-            &svc,
-            &sum,
-            &drv,
-            &json!({ "assetId": asset_id, "amount": "100", "beaconChain": chain_hex, "minedRelease": false }),
-            Some("handcash".into()),
-        );
-        assert_eq!(fail_claim.status, 400);
-        let ok_claim = claim_released_ipt_asset(
+        // Adversarial (BRC-253 §11.6): caller-supplied `minedRelease: true` boolean MUST NOT bypass Merkle proof verification!
+        let forged_bool_claim = claim_released_ipt_asset(
             &svc,
             &sum,
             &drv,
             &json!({ "assetId": asset_id, "amount": "100", "beaconChain": chain_hex, "minedRelease": true }),
+            Some("handcash".into()),
+        );
+        assert_eq!(forged_bool_claim.status, 400);
+        assert!(forged_bool_claim.body.contains("BNT_UNMINED_RELEASE"), "unexpected: {}", forged_bool_claim.body);
+
+        // Cryptographic BUMP verification via `verify_ipt_beacon_release_chain_with_proof`:
+        let mut rel_txid_le = [0u8; 32];
+        rel_txid_le.copy_from_slice(&decode_hex(&rel_txid).unwrap());
+        rel_txid_le.reverse();
+        let rel_bump = handcash_bitcoin::bump::Bump {
+            block_height: 900_001,
+            path: vec![vec![
+                handcash_bitcoin::bump::BumpLeaf { offset: 0, hash: Some([0xcd; 32]), txid: false, duplicate: false },
+                handcash_bitcoin::bump::BumpLeaf { offset: 1, hash: Some(rel_txid_le), txid: true, duplicate: false },
+            ]],
+        };
+        let rel_bump_hex = encode_hex(&rel_bump.to_bytes());
+        let rel_root = rel_bump.compute_merkle_root(&rel_txid).unwrap();
+        struct MockHeaderChain(std::collections::HashMap<u64, handcash_bitcoin::BlockHeader>);
+        impl handcash_bitcoin::HeaderChainView for MockHeaderChain {
+            fn verified_header(&self, height: u64) -> Option<handcash_bitcoin::BlockHeader> {
+                self.0.get(&height).cloned()
+            }
+        }
+        let mut bad_headers = MockHeaderChain(std::collections::HashMap::new());
+        bad_headers.0.insert(900_001, handcash_bitcoin::BlockHeader {
+            height: 900_001, hash: "00".repeat(32), version: 1, previous_hash: "00".repeat(32),
+            merkle_root: "ff".repeat(32), time: 1_750_000_000, bits: 0x1d00_ffff, nonce: 0,
+        });
+        assert_eq!(
+            verify_ipt_beacon_release_chain_with_proof(&deploy.fields, &chain_txs, Some(&rel_bump_hex), &bad_headers)
+                .unwrap_err().code(),
+            "BNT_UNMINED_RELEASE"
+        );
+        assert_eq!(
+            verify_ipt_beacon_release_chain_with_proof(&deploy.fields, &chain_txs, None, &bad_headers)
+                .unwrap_err().code(),
+            "BNT_UNMINED_RELEASE"
+        );
+        let mut good_headers = MockHeaderChain(std::collections::HashMap::new());
+        good_headers.0.insert(900_001, handcash_bitcoin::BlockHeader {
+            height: 900_001, hash: "00".repeat(32), version: 1, previous_hash: "00".repeat(32),
+            merkle_root: rel_root, time: 1_750_000_000, bits: 0x1d00_ffff, nonce: 0,
+        });
+        let verified_hash_proof = verify_ipt_beacon_release_chain_with_proof(
+            &deploy.fields, &chain_txs, Some(&rel_bump_hex), &good_headers,
+        ).expect("valid BUMP + verified header must pass hash release proof");
+        let verified_secret_hex = match verified_hash_proof {
+            IptReleaseProof::HashSecret(s) => { assert_eq!(s, secret.to_vec()); encode_hex(&s) }
+            _ => panic!("expected HashSecret"),
+        };
+        // Execute hash-release spend via `transfer_countersigned_asset` using the verified secret.
+        let ok_claim = transfer_countersigned_asset(
+            &svc,
+            &sum,
+            &drv,
+            &json!({ "assetId": asset_id, "amount": "100", "recipient": sum.identity_key, "releaseSecret": verified_secret_hex }),
             Some("handcash".into()),
         );
         assert_eq!(ok_claim.status, 200, "hash release claim failed: {}", ok_claim.body);
@@ -12806,13 +13015,49 @@ mod tests {
             _ => panic!("expected DisclosedKeys proof"),
         }
 
-        // Claim 150 KREL via `claim_released_ipt_asset` -> signs OP_0 <rsig1> <rsig2> OP_0 <holderSig>
-        // and passes full `verify_bnt_input_sig`!
-        let k_claim = claim_released_ipt_asset(
+        // Verify 2-of-3 key-set release with cryptographic BUMP + HeaderChainView (rejecting boolean-only claim).
+        let k_forged = claim_released_ipt_asset(
             &svc,
             &sum,
             &drv,
             &json!({ "assetId": k_asset_id, "amount": "150", "beaconChain": k_chain_hex, "minedRelease": true }),
+            Some("handcash".into()),
+        );
+        assert_eq!(k_forged.status, 400);
+        let mut k_rel_le = [0u8; 32];
+        k_rel_le.copy_from_slice(&decode_hex(&k_rel_txid).unwrap());
+        k_rel_le.reverse();
+        let k_bump = handcash_bitcoin::bump::Bump {
+            block_height: 900_002,
+            path: vec![vec![
+                handcash_bitcoin::bump::BumpLeaf { offset: 0, hash: Some([0xab; 32]), txid: false, duplicate: false },
+                handcash_bitcoin::bump::BumpLeaf { offset: 1, hash: Some(k_rel_le), txid: true, duplicate: false },
+            ]],
+        };
+        let k_bump_hex = encode_hex(&k_bump.to_bytes());
+        let k_root = k_bump.compute_merkle_root(&k_rel_txid).unwrap();
+        good_headers.0.insert(900_002, handcash_bitcoin::BlockHeader {
+            height: 900_002, hash: "00".repeat(32), version: 1, previous_hash: "00".repeat(32),
+            merkle_root: k_root, time: 1_750_000_060, bits: 0x1d00_ffff, nonce: 0,
+        });
+        let k_verified = verify_ipt_beacon_release_chain_with_proof(
+            &k_deploy.fields, &k_chain_txs, Some(&k_bump_hex), &good_headers,
+        ).expect("valid BUMP + verified header must pass 2-of-3 key-set release");
+        let verified_k_hex: Vec<String> = match k_verified {
+            IptReleaseProof::DisclosedKeys(keys) => {
+                assert_eq!(keys.len(), 2);
+                keys.iter().map(|k| encode_hex(k.as_bytes())).collect()
+            }
+            _ => panic!("expected DisclosedKeys"),
+        };
+
+        // Claim 150 KREL via `transfer_countersigned_asset` with verified disclosed keys -> signs OP_0 <rsig1> <rsig2> OP_0 <holderSig>
+        // and passes full `verify_bnt_input_sig`!
+        let k_claim = transfer_countersigned_asset(
+            &svc,
+            &sum,
+            &drv,
+            &json!({ "assetId": k_asset_id, "amount": "150", "recipient": sum.identity_key, "releaseKeys": verified_k_hex }),
             Some("handcash".into()),
         );
         assert_eq!(k_claim.status, 200, "keyset release claim failed: {}", k_claim.body);

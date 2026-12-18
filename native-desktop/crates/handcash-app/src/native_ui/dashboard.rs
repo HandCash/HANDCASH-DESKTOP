@@ -24,6 +24,14 @@ pub struct SendDraft {
     pub status: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct IdentityHandleDraft {
+    pub input: String,
+    pub busy: bool,
+    pub status: Option<String>,
+    pub error: Option<String>,
+}
+
 pub struct DashboardViewModel<'a> {
     pub services: &'a AppServices,
     pub profile: &'a SessionSummary,
@@ -36,6 +44,7 @@ pub struct DashboardViewModel<'a> {
     pub fiat_code: FiatCode,
     pub appearance: AppearancePreference,
     pub send_draft: &'a SendDraft,
+    pub identity_handle: &'a IdentityHandleDraft,
     pub swap: &'a SwapDraft,
     pub collectables: &'a CollectablesState,
     pub messages: &'a MessagesState,
@@ -596,10 +605,132 @@ fn project_section(
             }
         }
         NavSection::Identity => {
+            let claimed_handle = vm.services.claimed_handle_for(
+                &vm.profile.chain,
+                vm.profile.account_index,
+                &vm.profile.identity_key,
+            );
+            let pending_purchases = crate::handle_market_native::list_pending_handle_purchases(
+                vm.services,
+                vm.profile,
+            );
+            let handle_display = claimed_handle
+                .clone()
+                .unwrap_or_else(|| "No handle claimed yet".to_string());
+            let network_label = if vm.profile.chain == "main" {
+                "Bitcoin SV Mainnet"
+            } else {
+                "Bitcoin SV Testnet"
+            };
             b.h2(panel).inline_style("margin:0;font-size:16px;").text("Identity");
-            b.p(panel).text(format!("Handle: {}", vm.profile.handle));
+            b.p(panel).text(format!("Handle: {handle_display}"));
+            b.p(panel).text(format!("Network: {network_label}"));
             b.p(panel).text(format!("Identity key: {}", vm.profile.identity_key));
             b.p(panel).text(format!("Pay address: {}", vm.profile.address));
+            if claimed_handle.is_none() {
+                b.div(panel)
+                    .inline_style("display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;")
+                    .children(|b, row| {
+                        let claim_btn = b
+                            .button(row)
+                            .class("btn btn-ghost")
+                            .clickable()
+                            .text("Claim existing handle")
+                            .finish();
+                        actions.on_click(claim_btn, TreeAction::ClaimExistingHandle);
+                        let market_btn = b
+                            .button(row)
+                            .class("btn btn-ghost")
+                            .clickable()
+                            .text("Open Handle Market")
+                            .finish();
+                        actions.on_click(market_btn, TreeAction::OpenHandleMarket);
+                    });
+                b.div(panel)
+                    .class("panel")
+                    .attr("data-aeon-part", "buy-handle")
+                    .inline_style("display:flex;flex-direction:column;gap:8px;margin-top:12px;padding:12px;")
+                    .children(|b, card| {
+                        b.h3(card).inline_style("margin:0;font-size:14px;").text("Buy a handle");
+                        b.p(card)
+                            .class("muted")
+                            .text("Priced by length on BRC-CLOUD (free tiers supported). Confirm the quote in the wallet prompt before paying.");
+                        b.div(card)
+                            .inline_style("display:flex;gap:8px;align-items:center;")
+                            .children(|b, row| {
+                                let input_id = b
+                                    .input(row)
+                                    .class("input")
+                                    .attr("placeholder", "$yourhandle")
+                                    .input_value(vm.identity_handle.input.clone())
+                                    .finish();
+                                actions.on_input(input_id, InputField::BuyHandle);
+                                actions.on_submit(input_id, TreeAction::BuyHandleSubmit);
+                                let buy_label = if vm.identity_handle.busy {
+                                    "Buying…"
+                                } else {
+                                    "Buy handle"
+                                };
+                                let mut buy_btn = b.button(row).class("btn btn-primary");
+                                if !vm.identity_handle.busy {
+                                    buy_btn = buy_btn.clickable();
+                                }
+                                let buy_id = buy_btn.text(buy_label).finish();
+                                if !vm.identity_handle.busy {
+                                    actions.on_click(buy_id, TreeAction::BuyHandleSubmit);
+                                }
+                            });
+                        if let Some(ref st) = vm.identity_handle.status {
+                            b.p(card).class("muted").text(st.clone());
+                        }
+                        if let Some(ref err) = vm.identity_handle.error {
+                            b.p(card).class("error").text(err.clone());
+                        }
+                    });
+            }
+            if !pending_purchases.is_empty() {
+                let has_paid = pending_purchases
+                    .iter()
+                    .any(|p| p.state == handcash_engine::handle_market::HandlePurchaseState::Paid);
+                b.div(panel)
+                    .class("panel")
+                    .attr("data-aeon-part", "pending-handle-purchases")
+                    .inline_style("display:flex;flex-direction:column;gap:6px;margin-top:12px;padding:12px;")
+                    .children(|b, box_el| {
+                        b.h3(box_el)
+                            .inline_style("margin:0;font-size:14px;")
+                            .text("Pending handle purchases");
+                        for purchase in &pending_purchases {
+                            let line = match purchase.state {
+                                handcash_engine::handle_market::HandlePurchaseState::Paid => format!(
+                                    "${} — paid ({} sats), awaiting issuance",
+                                    purchase.handle, purchase.price_sats
+                                ),
+                                handcash_engine::handle_market::HandlePurchaseState::RefundOwed => format!(
+                                    "${} — refund owed for order {} ({})",
+                                    purchase.handle,
+                                    purchase.order_id,
+                                    purchase.refund_reason.as_deref().unwrap_or("refused")
+                                ),
+                                handcash_engine::handle_market::HandlePurchaseState::Paying => format!(
+                                    "${} — payment in progress (order {})",
+                                    purchase.handle, purchase.order_id
+                                ),
+                            };
+                            b.p(box_el).text(line);
+                        }
+                        if has_paid {
+                            let mut resume_btn = b.button(box_el).class("btn btn-ghost");
+                            if !vm.identity_handle.busy {
+                                resume_btn = resume_btn.clickable();
+                            }
+                            let resume_id = resume_btn.text("Resume issuance").finish();
+                            if !vm.identity_handle.busy {
+                                actions.on_click(resume_id, TreeAction::ResumeHandlePurchases);
+                            }
+                        }
+                    });
+            }
         }
         NavSection::Settings => project_settings_section(b, panel, vm, actions),
     });

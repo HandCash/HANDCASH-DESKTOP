@@ -77,9 +77,9 @@ async function refusal(p: Promise<unknown>): Promise<HandleMarketError> {
 }
 
 describe('handles market purchase', () => {
-  it('is off in the shipped wallet, and an off market asks nothing and pays nothing', async () => {
-    expect(HANDLE_MARKET_ENABLED).toBe(false)
-    expect(walletHandleMarketDeps(() => KEY).enabled).toBe(false)
+  it('is enabled by default so BRC-CLOUD gates availability, and a disabled market asks nothing and pays nothing', async () => {
+    expect(HANDLE_MARKET_ENABLED).toBe(true)
+    expect(walletHandleMarketDeps(() => KEY).enabled).toBe(true)
     const deps = fakeMarket({ enabled: false })
     expect((await refusal(buyHandle(ORIGIN, { handle: 'abc', identityKey: KEY }, deps))).code).toBe('HANDLE_MARKET_OFF')
     expect(deps.holderOf).not.toHaveBeenCalled()
@@ -314,5 +314,68 @@ describe('handles market purchase', () => {
     await buyHandle(ORIGIN, { handle: 'abc', identityKey: KEY }, deps)
     expect(claimed).toEqual([{ handle: 'abc', identityKey: KEY }])
     expect(listHandleIssueGrants()).toEqual([])
+  })
+
+  it('persists and forwards Atomic BEEF from payment into fulfil', async () => {
+    const seenBeefs: Array<string | undefined> = []
+    const deps = fakeMarket({
+      pay: vi.fn(async () => ({ txid: txidFor(7), beef: '0100beefdeadbeef' })),
+      fulfil: vi.fn(async (p: HandlePurchase) => {
+        seenBeefs.push(p.beef)
+        return {
+          order: {
+            id: p.orderId,
+            handle: p.handle,
+            identityKey: p.identityKey,
+            priceSats: p.priceSats,
+            payTo: p.payTo,
+            state: 'paid' as const,
+            expiresAt: Date.now() + 600_000,
+          },
+        }
+      }),
+    })
+    const result = await buyHandle(ORIGIN, { handle: 'alice', identityKey: KEY }, deps)
+    expect(result.txid).toBe(txidFor(7))
+    expect(seenBeefs).toEqual(['0100beefdeadbeef'])
+    expect(deps.store.load()).toEqual([])
+  })
+
+  it('supports server-confirmed free orders without calling pay and maps handle-banned/ipt-issuance-not-allowed', async () => {
+    const deps = fakeMarket({
+      quote: vi.fn(async (scope) => ({
+        id: 'order-free-1',
+        handle: scope.handle,
+        identityKey: scope.identityKey,
+        priceSats: 0,
+        payTo: null,
+        state: 'paid' as const,
+        freeReason: 'daily-free-10plus',
+        expiresAt: Date.now() + 600_000,
+      })),
+    })
+    const res = await buyHandle(ORIGIN, { handle: 'longhandle01', identityKey: KEY }, deps)
+    expect(res.priceSats).toBe(0)
+    expect(res.txid).toBe('')
+    expect(res.issued?.handle).toBe('longhandle01')
+    expect(deps.confirm).toHaveBeenCalledTimes(1)
+    expect(deps.pay).not.toHaveBeenCalled()
+    expect(deps.store.load()).toEqual([])
+
+    const banned = fakeMarket({
+      quote: vi.fn(async () => {
+        throw new HandleMarketServerError('handle-banned', 409)
+      }),
+    })
+    expect((await refusal(buyHandle(ORIGIN, { handle: 'badword', identityKey: KEY }, banned))).code).toBe('HANDLE_MARKET_TAKEN')
+
+    const gated = fakeMarket({
+      quote: vi.fn(async () => {
+        throw new HandleMarketServerError('ipt-issuance-not-allowed', 403, 'Allowlisted identities only.')
+      }),
+    })
+    const gatedErr = await refusal(buyHandle(ORIGIN, { handle: 'alice', identityKey: KEY }, gated))
+    expect(gatedErr.code).toBe('HANDLE_MARKET_REFUSED')
+    expect(gatedErr.message).toContain('Allowlisted identities only.')
   })
 })

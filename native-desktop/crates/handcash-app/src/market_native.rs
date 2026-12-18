@@ -14,8 +14,9 @@ use handcash_bitcoin::signer::{
 };
 use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
 use handcash_engine::{
-    CancelMarketListingRequest, PurchaseMarketListingRequest, PurchaseTokenMarketListingRequest,
-    SendBsvRequest, SendOutputSpec,
+    CancelMarketListingRequest, CustomInputAuth, CustomTxInput, ExecuteCustomInputsTxRequest,
+    PurchaseMarketListingRequest, PurchaseTokenMarketListingRequest, SendBsvRequest,
+    SendOutputSpec,
 };
 use handcash_machines::market_purchase::{
     may_abort_market_purchase, may_broadcast_market_purchase, MarketPurchaseEvent,
@@ -1388,10 +1389,71 @@ pub fn purchase_market_listing(
             crate::bnt_native::BntKind::Token
         };
         let ledger = crate::bnt_native::load_effective_ledger(services, summary);
-        let deploy_fields = ledger
+        let found_deploy = ledger
             .deploys
             .iter()
-            .find(|d| d.asset_id.eq_ignore_ascii_case(&token_asset_id))
+            .find(|d| crate::bnt_native::deploy_matches_asset_id(d, &token_asset_id))
+            .cloned();
+        let ipt_item_auth: Option<CustomInputAuth> = if mode == crate::bnt_native::BntMode::Countersign {
+            let Some(ref deploy) = found_deploy else {
+                return err_reply(
+                    400,
+                    "ITEM_ORIGIN_UNPROVEN",
+                    "Countersigned IPT deploy metadata is required to settle this listing.",
+                );
+            };
+            if let Some(cosigned_hex) = body
+                .get("iptCosignedUnlock")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let Ok(unlock) = decode_hex(cosigned_hex) else {
+                    return err_reply(400, "INVALID_PARAM", "Invalid iptCosignedUnlock hex");
+                };
+                Some(CustomInputAuth::PreSigned(unlock))
+            } else {
+                match crate::bnt_native::resolve_local_ipt_spend_auth(
+                    services,
+                    summary,
+                    deriver,
+                    deploy,
+                    body,
+                ) {
+                    Ok(Some(crate::bnt_native::ResolvedIptAuth::LocalSingletonIssuer(ik))) => {
+                        Some(CustomInputAuth::PreSignedHolderIptIssuer {
+                            holder_unlock_script: item_unlocking_script.clone(),
+                            issuer_keys: vec![ik],
+                            is_multisig: false,
+                        })
+                    }
+                    Ok(Some(crate::bnt_native::ResolvedIptAuth::ReleaseSecret(secret))) => {
+                        Some(CustomInputAuth::PreSignedHolderIptReleaseSecret {
+                            holder_unlock_script: item_unlocking_script.clone(),
+                            release_secret: secret,
+                        })
+                    }
+                    Ok(Some(crate::bnt_native::ResolvedIptAuth::ReleaseKeys(keys))) => {
+                        Some(CustomInputAuth::PreSignedHolderIptReleaseKeys {
+                            holder_unlock_script: item_unlocking_script.clone(),
+                            release_keys: keys,
+                        })
+                    }
+                    Ok(None) => {
+                        return err_reply(
+                            400,
+                            "IPT_COSIGN_REQUIRED",
+                            "Settling a countersigned IPT listing requires issuer countersignature or a verified mined beacon release.",
+                        );
+                    }
+                    Err(r) => return r.to_reply(),
+                }
+            }
+        } else {
+            None
+        };
+        let deploy_fields = found_deploy
+            .as_ref()
             .map(|d| d.fields.clone())
             .unwrap_or_else(|| crate::bnt_native::BntDeployFields {
                 mode,
@@ -1419,8 +1481,12 @@ pub fn purchase_market_listing(
             Ok(p) => p,
             Err(r) => return r.to_reply(),
         };
+        let script_asset_id = found_deploy
+            .as_ref()
+            .and_then(|d| crate::bnt_native::bnt_asset_id(&d.txid, d.vout as u8).ok())
+            .unwrap_or_else(|| token_asset_id.clone());
         let buyer_token_script = match crate::bnt_native::bnt_held_lock(
-            &token_asset_id,
+            &script_asset_id,
             token_amount,
             &deploy_fields,
             &buyer_holder_pub,
@@ -1481,6 +1547,7 @@ pub fn purchase_market_listing(
                         app_origin: Some("https://market.handcash.io".into()),
                         sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
                         broadcast: true,
+                        ipt_item_auth,
                     },
                     deriver,
                 )
@@ -2735,7 +2802,7 @@ fn create_token_market_listing_advert(
     let Some(lot_row) = ledger
         .rows
         .iter()
-        .find(|r| !r.spent && r.outpoint == dot_outpoint && r.form == "held")
+        .find(|r| !r.spent && r.outpoint == dot_outpoint && matches!(r.form.as_str(), "held" | "deploy") && r.amount > 0)
         .cloned()
     else {
         return err_reply(
@@ -2747,7 +2814,7 @@ fn create_token_market_listing_advert(
     let Some(deploy) = ledger
         .deploys
         .iter()
-        .find(|d| d.asset_id.eq_ignore_ascii_case(&lot_row.asset_id))
+        .find(|d| crate::bnt_native::deploy_matches_asset_id(d, &lot_row.asset_id))
         .cloned()
     else {
         return err_reply(400, "ITEM_ORIGIN_UNPROVEN", "Token deploy metadata is missing");
@@ -2790,8 +2857,12 @@ fn create_token_market_listing_advert(
         Ok(p) => p,
         Err(e) => return err_reply(500, "SIGN_FAILED", &format!("Lot pubkey failed: {e}")),
     };
+    let script_asset_id = match crate::bnt_native::bnt_asset_id(&deploy.txid, deploy.vout as u8) {
+        Ok(id) => id,
+        Err(r) => return r.to_reply(),
+    };
     let lot_locking_script = match crate::bnt_native::bnt_held_lock(
-        &deploy.asset_id,
+        &script_asset_id,
         listed_amount,
         &deploy.fields,
         &lot_holder_pub,
@@ -2969,7 +3040,7 @@ fn create_token_market_listing_advert(
             Err(r) => return r.to_reply(),
         };
         let chg_script = match crate::bnt_native::bnt_held_lock(
-            &deploy.asset_id,
+            &script_asset_id,
             change_amount,
             &deploy.fields,
             &chg_pub,
@@ -3001,6 +3072,58 @@ fn create_token_market_listing_advert(
         token_change_row = Some((chg_prefix, chg_suffix, chg_script));
     }
 
+    // Spend the seller's real held BNT/IPT UTXO (never conjure an unbacked output).
+    let lot_row_privkey = match crate::bnt_native::derive_holder_privkey_for_row(
+        deriver,
+        deploy.fields.mode,
+        &lot_row,
+        &ledger.row_senders,
+        &summary.identity_key,
+    ) {
+        Ok(k) => k,
+        Err(r) => return r.to_reply(),
+    };
+    let lot_input_auth = if deploy.fields.mode == crate::bnt_native::BntMode::Open {
+        CustomInputAuth::ChecksigAllForkid(lot_row_privkey)
+    } else {
+        match crate::bnt_native::resolve_local_ipt_spend_auth(services, summary, deriver, &deploy, body) {
+            Ok(Some(crate::bnt_native::ResolvedIptAuth::LocalSingletonIssuer(ik))) => {
+                CustomInputAuth::CountersignedIpt {
+                    holder_key: lot_row_privkey,
+                    issuer_keys: vec![ik],
+                    is_multisig: false,
+                }
+            }
+            Ok(Some(crate::bnt_native::ResolvedIptAuth::ReleaseSecret(secret))) => {
+                CustomInputAuth::IptReleaseSecret {
+                    holder_key: lot_row_privkey,
+                    release_secret: secret,
+                }
+            }
+            Ok(Some(crate::bnt_native::ResolvedIptAuth::ReleaseKeys(keys))) => {
+                CustomInputAuth::IptReleaseKeys {
+                    holder_key: lot_row_privkey,
+                    release_keys: keys,
+                }
+            }
+            Ok(None) => {
+                return err_reply(
+                    400,
+                    "IPT_COSIGN_REQUIRED",
+                    "Listing a countersigned IPT held by a non-issuer requires issuer countersignature or a verified mined beacon release.",
+                );
+            }
+            Err(r) => return r.to_reply(),
+        }
+    };
+    let custom_inputs = vec![CustomTxInput {
+        txid: lot_row.txid.clone(),
+        vout: lot_row.vout,
+        satoshis: lot_row.satoshis.max(1),
+        auth: lot_input_auth,
+        source_beef: None,
+    }];
+
     let sent = services.engine.runtime_handle().block_on(async {
         let _ = services.seed_engine_from_toolbox_if_empty(summary).await;
         crate::native_services::ensure_holding_fresh(services)
@@ -3008,20 +3131,19 @@ fn create_token_market_listing_advert(
             .map_err(|e| e.to_string())?;
         services
             .engine
-            .send_bsv(
-                SendBsvRequest {
+            .execute_custom_inputs_tx(
+                ExecuteCustomInputsTxRequest {
                     account_id: summary.account_id.clone(),
                     generation: summary.generation,
+                    custom_inputs,
                     outputs,
+                    new_outputs: extra_new_outputs,
                     description: format!("List {listed_amount} {item_name} ({filing})"),
-                    counterparty: None,
+                    tx_type: "market-list".to_string(),
                     app_origin: Some("https://market.handcash.io".into()),
                     sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
                     broadcast: true,
-                    extra_inputs: Vec::new(),
-                    extra_new_outputs,
-                    tx_type: Some("market-list".to_string()),
-                    mark_items_dirty: true,
+                    net_satoshis_override: None,
                 },
                 deriver,
             )
@@ -3389,11 +3511,17 @@ pub fn create_cancel_market_listing_advert(
         let asset_id = auth.asset_id.clone().unwrap_or_else(|| auth.origin.clone());
         let amount = auth.token_amount.unwrap_or(1);
         let ledger = crate::bnt_native::load_effective_ledger(services, summary);
-        let deploy_fields = ledger
+        let cancel_found_deploy = ledger
             .deploys
             .iter()
-            .find(|d| d.asset_id.eq_ignore_ascii_case(&asset_id))
-            .map(|d| d.fields.clone())
+            .find(|d| crate::bnt_native::deploy_matches_asset_id(d, &asset_id))
+            .cloned();
+        let cancel_script_aid = cancel_found_deploy
+            .as_ref()
+            .and_then(|d| crate::bnt_native::bnt_asset_id(&d.txid, d.vout as u8).ok())
+            .unwrap_or_else(|| asset_id.clone());
+        let deploy_fields = cancel_found_deploy
+            .map(|d| d.fields)
             .unwrap_or_else(|| crate::bnt_native::BntDeployFields {
                 mode,
                 kind,
@@ -3420,7 +3548,7 @@ pub fn create_cancel_market_listing_advert(
             Ok(p) => p,
             Err(r) => return r.to_reply(),
         };
-        let ret_script = match crate::bnt_native::bnt_held_lock(&asset_id, amount, &deploy_fields, &ret_pub) {
+        let ret_script = match crate::bnt_native::bnt_held_lock(&cancel_script_aid, amount, &deploy_fields, &ret_pub) {
             Ok(s) => s,
             Err(r) => return r.to_reply(),
         };
@@ -3477,37 +3605,134 @@ pub fn create_cancel_market_listing_advert(
         (offer_signing_key.clone(), ret_script, spec, None)
     };
 
-    let sent = services.engine.runtime_handle().block_on(async {
-        let _ = services.seed_engine_from_toolbox_if_empty(summary).await;
-        crate::native_services::ensure_holding_fresh(services)
-            .await
-            .map_err(|e| e.to_string())?;
-        services
-            .engine
-            .cancel_market_listing(
-                CancelMarketListingRequest {
-                    account_id: summary.account_id.clone(),
-                    generation: summary.generation,
-                    item_txid: item_txid.clone(),
-                    item_vout,
-                    offer_txid: offer_txid.clone(),
-                    offer_vout,
-                    item_signing_key,
-                    item_is_p2pkh: !is_token,
-                    offer_signing_key,
-                    listing_beef,
-                    return_locking_script,
-                    return_output_spec,
-                    description: format!("Cancel listing for {}", auth.item_name),
-                    app_origin: Some("https://market.handcash.io".into()),
-                    sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
-                    broadcast: true,
-                },
-                deriver,
-            )
-            .await
-            .map_err(|e| e.to_string())
-    });
+    let sent = if is_token && auth.asset_type.starts_with("ipt") {
+        let asset_id = auth.asset_id.clone().unwrap_or_else(|| auth.origin.clone());
+        let ledger = crate::bnt_native::load_effective_ledger(services, summary);
+        let Some(deploy) = ledger
+            .deploys
+            .iter()
+            .find(|d| crate::bnt_native::deploy_matches_asset_id(d, &asset_id))
+            .cloned()
+        else {
+            return err_reply(
+                400,
+                "ITEM_ORIGIN_UNPROVEN",
+                "Countersigned IPT deploy metadata is required to cancel this listing.",
+            );
+        };
+        let ipt_cancel_auth = match crate::bnt_native::resolve_local_ipt_spend_auth(
+            services,
+            summary,
+            deriver,
+            &deploy,
+            body,
+        ) {
+            Ok(Some(crate::bnt_native::ResolvedIptAuth::LocalSingletonIssuer(ik))) => {
+                CustomInputAuth::CountersignedIpt {
+                    holder_key: item_signing_key,
+                    issuer_keys: vec![ik],
+                    is_multisig: false,
+                }
+            }
+            Ok(Some(crate::bnt_native::ResolvedIptAuth::ReleaseSecret(secret))) => {
+                CustomInputAuth::IptReleaseSecret {
+                    holder_key: item_signing_key,
+                    release_secret: secret,
+                }
+            }
+            Ok(Some(crate::bnt_native::ResolvedIptAuth::ReleaseKeys(keys))) => {
+                CustomInputAuth::IptReleaseKeys {
+                    holder_key: item_signing_key,
+                    release_keys: keys,
+                }
+            }
+            Ok(None) => {
+                return err_reply(
+                    400,
+                    "IPT_COSIGN_REQUIRED",
+                    "Cancelling a countersigned IPT listing requires issuer countersignature or a verified mined beacon release.",
+                );
+            }
+            Err(r) => return r.to_reply(),
+        };
+        let custom_inputs = vec![
+            CustomTxInput {
+                txid: item_txid.clone(),
+                vout: item_vout,
+                satoshis: 1,
+                auth: ipt_cancel_auth,
+                source_beef: Some(listing_beef.clone()),
+            },
+            CustomTxInput {
+                txid: offer_txid.clone(),
+                vout: offer_vout,
+                satoshis: MARKET_OFFER_DEPOSIT_SATS,
+                auth: CustomInputAuth::ChecksigAllForkid(offer_signing_key),
+                source_beef: Some(listing_beef),
+            },
+        ];
+        services.engine.runtime_handle().block_on(async {
+            let _ = services.seed_engine_from_toolbox_if_empty(summary).await;
+            crate::native_services::ensure_holding_fresh(services)
+                .await
+                .map_err(|e| e.to_string())?;
+            services
+                .engine
+                .execute_custom_inputs_tx(
+                    ExecuteCustomInputsTxRequest {
+                        account_id: summary.account_id.clone(),
+                        generation: summary.generation,
+                        custom_inputs,
+                        outputs: vec![SendOutputSpec {
+                            locking_script: return_locking_script,
+                            satoshis: 1,
+                        }],
+                        new_outputs: vec![return_output_spec],
+                        description: format!("Cancel listing for {}", auth.item_name),
+                        tx_type: "market-cancel".to_string(),
+                        app_origin: Some("https://market.handcash.io".into()),
+                        sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
+                        broadcast: true,
+                        net_satoshis_override: None,
+                    },
+                    deriver,
+                )
+                .await
+                .map_err(|e| e.to_string())
+        })
+    } else {
+        services.engine.runtime_handle().block_on(async {
+            let _ = services.seed_engine_from_toolbox_if_empty(summary).await;
+            crate::native_services::ensure_holding_fresh(services)
+                .await
+                .map_err(|e| e.to_string())?;
+            services
+                .engine
+                .cancel_market_listing(
+                    CancelMarketListingRequest {
+                        account_id: summary.account_id.clone(),
+                        generation: summary.generation,
+                        item_txid: item_txid.clone(),
+                        item_vout,
+                        offer_txid: offer_txid.clone(),
+                        offer_vout,
+                        item_signing_key,
+                        item_is_p2pkh: !is_token,
+                        offer_signing_key,
+                        listing_beef,
+                        return_locking_script,
+                        return_output_spec,
+                        description: format!("Cancel listing for {}", auth.item_name),
+                        app_origin: Some("https://market.handcash.io".into()),
+                        sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
+                        broadcast: true,
+                    },
+                    deriver,
+                )
+                .await
+                .map_err(|e| e.to_string())
+        })
+    };
 
     match sent {
         Ok(res) => {
@@ -4722,5 +4947,180 @@ mod tests {
         let exp_val: Value = serde_json::from_str(&expired.body).unwrap();
         assert_eq!(exp_val["verified"], Value::Bool(false));
         assert_eq!(exp_val["reason"], Value::String("LISTING_EXPIRED".into()));
+    }
+
+    #[test]
+    fn ipt_token_market_list_buy_cancel_and_non_issuer_refusal() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-ipt-market-{nanos}"));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        svc.create_vault("iptmarketuser", "password1234", "main").unwrap();
+        let summary = svc.current_session_summary().unwrap();
+        let deriver = KeyDeriver::new(svc.active_root_secret().unwrap());
+        let p2pkh = address_to_locking_script(&summary.address).unwrap();
+        let funding_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "33".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x01, 0x01],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: (0..6)
+                .map(|_| TxOutput { satoshis: 50_000, locking_script: p2pkh.clone() })
+                .collect(),
+            lock_time: 0,
+        };
+        let funding_raw = funding_tx.to_bytes().unwrap();
+        let funding_txid = funding_tx.txid_hex().unwrap();
+        let funding_raw_b64 = BASE64.encode(&funding_raw);
+        let mut funding_txid_be = [0u8; 32];
+        funding_txid_be.copy_from_slice(&decode_hex(&funding_txid).unwrap());
+        let funding_bump = handcash_bitcoin::bump::Bump {
+            block_height: 800_000,
+            path: vec![vec![handcash_bitcoin::bump::BumpLeaf {
+                offset: 0,
+                hash: Some(handcash_bitcoin::reverse_32(funding_txid_be)),
+                txid: true,
+                duplicate: false,
+            }]],
+        };
+        let funding_bump_b64 = BASE64.encode(funding_bump.to_bytes());
+        let mut funding_beef = Beef::default();
+        funding_beef.bumps.push(funding_bump);
+        funding_beef.merge_raw_tx(&funding_raw).unwrap();
+        funding_beef.link_matching_bumps();
+        let funding_beef_b64 = BASE64.encode(funding_beef.to_bytes().unwrap());
+        let brc38_doc = json!({
+            "schema": "bsv-wallet-toolbox-storage-v1",
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "provenTxs": [{ "provenTxId": 1, "txid": funding_txid, "height": 800_000, "merkleRoot": funding_txid, "rawTx": funding_raw_b64, "merklePath": funding_bump_b64 }],
+                "transactions": [{ "transactionId": 1, "provenTxId": 1, "txid": funding_txid, "status": "completed", "satoshis": 300_000, "description": "seed", "rawTx": funding_raw_b64, "inputBEEF": funding_beef_b64 }],
+                "outputs": (0..6).map(|vout| json!({ "outputId": vout + 1, "transactionId": 1, "txid": funding_txid, "vout": vout, "satoshis": 50_000, "basketId": 1, "spendable": true, "change": true })).collect::<Vec<_>>(),
+            }
+        });
+        svc.engine.runtime_handle().block_on(svc.engine.import_brc38(&summary.account_id, summary.generation, brc38_doc.to_string())).unwrap();
+        svc.engine.record_holding_checked(now_ms() as u64);
+
+        // 1. Issue a singleton IPT token (`iptft`).
+        let secret = [0x55u8; 32];
+        let rel_hex = encode_hex(&handcash_primitives::keys::hash160(&secret));
+        let issue_rep = crate::bnt_native::issue_countersigned_asset(
+            &svc,
+            &summary,
+            &deriver,
+            &json!({ "kind": "token", "sym": "IPTM", "supply": "200", "rel": rel_hex }),
+            Some("handcash".into()),
+        );
+        assert_eq!(issue_rep.status, 200, "IPT issue failed: {}", issue_rep.body);
+        let issue_val: Value = serde_json::from_str(&issue_rep.body).unwrap();
+        let ipt_asset_id = issue_val["assetId"].as_str().unwrap().to_string();
+        let held_op = format!("{}.0", issue_val["txid"].as_str().unwrap());
+
+        // 2. List 40 units via create_token_market_listing_advert -> MUST spend held IPT UTXO!
+        let list_rep = create_market_listing_advert(
+            &svc,
+            &summary,
+            &deriver,
+            &json!({ "outpoint": held_op, "priceSats": 2_000, "amount": "40", "assetType": "iptft" }),
+        );
+        assert_eq!(list_rep.status, 200, "IPT market list failed: {}", list_rep.body);
+        let list_val: Value = serde_json::from_str(&list_rep.body).unwrap();
+        let list_txid = list_val["txid"].as_str().unwrap().to_string();
+        let (_, list_beef_bytes) = svc.engine.get_tx_source_bytes(&summary.account_id, summary.generation, &list_txid).unwrap().unwrap();
+        let list_beef = Beef::from_bytes(&list_beef_bytes).unwrap();
+        let list_tx = list_beef.find_tx(&list_txid).unwrap();
+        assert_eq!(format!("{}.{}", list_tx.inputs[0].prev_txid, list_tx.inputs[0].prev_vout), held_op, "listing tx MUST spend seller held IPT UTXO");
+        let list_parent = list_beef.find_tx(&list_tx.inputs[0].prev_txid).unwrap();
+        let list_prev_out = &list_parent.outputs[list_tx.inputs[0].prev_vout as usize];
+        let Some(crate::bnt_native::ParsedBntScript::Deploy { holder: lh, rules: lr, .. } | crate::bnt_native::ParsedBntScript::Held { holder: lh, rules: lr, .. }) =
+            crate::bnt_native::parse_bnt_script_output(&list_prev_out.locking_script)
+        else { panic!("expected IPT parent output") };
+        crate::bnt_native::verify_bnt_input_sig(list_tx, 0, &list_prev_out.locking_script, 1, &lh, &lr)
+            .expect("IPT listing tx input 0 must pass full BRC-253 script verification");
+
+        // 3. Purchase the listed IPT lot via execute_market_purchase -> completes vin 0 with <issuerSig(0x41)> OP_1 <holderSig(0xC3)>!
+        let amounts = calculate_market_settlement(2_000).unwrap();
+        let intent = create_market_purchase_intent(&deriver, &summary.identity_key, &list_val["listing"], amounts).unwrap();
+        let buy_rep = purchase_market_listing(
+            &svc,
+            &summary,
+            &deriver,
+            &json!({
+                "listing": list_val["listing"],
+                "provenance": list_val["provenance"],
+                "intent": intent,
+            }),
+        );
+        assert_eq!(buy_rep.status, 200, "IPT market purchase failed: {}", buy_rep.body);
+        let buy_val: Value = serde_json::from_str(&buy_rep.body).unwrap();
+        let buy_txid = buy_val["txid"].as_str().unwrap().to_string();
+        let (_, buy_beef_bytes) = svc.engine.get_tx_source_bytes(&summary.account_id, summary.generation, &buy_txid).unwrap().unwrap();
+        let buy_beef = Beef::from_bytes(&buy_beef_bytes).unwrap();
+        let buy_tx = buy_beef.find_tx(&buy_txid).unwrap();
+        let buy_parent = buy_beef.find_tx(&buy_tx.inputs[0].prev_txid).unwrap();
+        let buy_prev_out = &buy_parent.outputs[buy_tx.inputs[0].prev_vout as usize];
+        let Some(crate::bnt_native::ParsedBntScript::Held { holder: bh, rules: br, .. }) =
+            crate::bnt_native::parse_bnt_script_output(&buy_prev_out.locking_script)
+        else { panic!("expected IPT listed lot output") };
+        crate::bnt_native::verify_bnt_input_sig(buy_tx, 0, &buy_prev_out.locking_script, 1, &bh, &br)
+            .expect("IPT purchase tx input 0 must pass full BRC-253 script verification");
+
+        // 4. List change lot (160 units -> list 30) and cancel via cancel_market_listing!
+        let change_op = format!("{list_txid}.2");
+        let list2_rep = create_market_listing_advert(
+            &svc,
+            &summary,
+            &deriver,
+            &json!({ "outpoint": change_op, "priceSats": 1_500, "amount": "30", "assetType": "iptft" }),
+        );
+        assert_eq!(list2_rep.status, 200, "second IPT list failed: {}", list2_rep.body);
+        let list2_val: Value = serde_json::from_str(&list2_rep.body).unwrap();
+        let list2_outpoint = list2_val["listing"]["outpoint"].as_str().unwrap().to_string();
+        let cancel_rep = create_cancel_market_listing_advert(
+            &svc,
+            &summary,
+            &deriver,
+            &json!({ "outpoint": list2_outpoint }),
+        );
+        assert_eq!(cancel_rep.status, 200, "IPT market cancel failed: {}", cancel_rep.body);
+        let cancel_txid = serde_json::from_str::<Value>(&cancel_rep.body).unwrap()["txid"].as_str().unwrap().to_string();
+        let (_, cancel_beef_bytes) = svc.engine.get_tx_source_bytes(&summary.account_id, summary.generation, &cancel_txid).unwrap().unwrap();
+        let cancel_beef = Beef::from_bytes(&cancel_beef_bytes).unwrap();
+        let cancel_tx = cancel_beef.find_tx(&cancel_txid).unwrap();
+        let cancel_parent = cancel_beef.find_tx(&cancel_tx.inputs[0].prev_txid).unwrap();
+        let cancel_prev_out = &cancel_parent.outputs[cancel_tx.inputs[0].prev_vout as usize];
+        let Some(crate::bnt_native::ParsedBntScript::Held { holder: ch, rules: cr, .. }) =
+            crate::bnt_native::parse_bnt_script_output(&cancel_prev_out.locking_script)
+        else { panic!("expected IPT listed lot output on cancel") };
+        crate::bnt_native::verify_bnt_input_sig(cancel_tx, 0, &cancel_prev_out.locking_script, 1, &ch, &cr)
+            .expect("IPT cancel tx input 0 must pass full BRC-253 script verification");
+
+        // 5. Adversarial: non-issuer wallet MUST fail closed with IPT_COSIGN_REQUIRED when listing unreleased IPT!
+        let other_ik = SecretKeyBytes::random().public_key_hex().unwrap();
+        let _ = crate::bnt_native::update_ledger(&svc, &summary, |led| {
+            for d in &mut led.deploys {
+                if d.asset_id == ipt_asset_id {
+                    d.fields.iss = vec![other_ik.clone()];
+                }
+            }
+            Ok(())
+        });
+        let returned_op = format!("{cancel_txid}.0");
+        let refused_list = create_market_listing_advert(
+            &svc,
+            &summary,
+            &deriver,
+            &json!({ "outpoint": returned_op, "priceSats": 1_000, "amount": "10", "assetType": "iptft" }),
+        );
+        assert_eq!(refused_list.status, 400);
+        assert!(refused_list.body.contains("IPT_COSIGN_REQUIRED"), "unexpected: {}", refused_list.body);
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

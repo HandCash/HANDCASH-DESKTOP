@@ -13,6 +13,7 @@
  * order, never paid again.
  */
 import { errorText } from './errorText'
+import { bytesToHex } from './hexBinary'
 import { storageRegistry } from '../storage/registry'
 import { accountLocalKey } from './accountLocalKeys'
 import { durableGetItem, durableSetItem } from './durableStorage'
@@ -27,12 +28,10 @@ import {
 } from './handleIssuance'
 
 /**
- * Off until handle claiming on the items market (/claim-handle) shuts down:
- * that path hands out free tickets for the same handles, so a handle paid for
- * here could be claimed from under its buyer. BRC-CLOUD's
- * HANDLE_MARKET_ENABLED must stay off for the same reason.
+ * Client-side handle market gate. BRC-CLOUD remains the live authority and
+ * refuses with `handle-market-off` whenever the server market is closed.
  */
-export const HANDLE_MARKET_ENABLED = false
+export const HANDLE_MARKET_ENABLED = true
 
 export const HANDLE_MARKET_MIN_LENGTH = 3
 export const HANDLE_MARKET_SCOPE = 'handle-market'
@@ -46,9 +45,10 @@ export type HandleMarketOrder = {
   handle: string
   identityKey: string
   priceSats: number
-  payTo: string
+  payTo: string | null
   state: 'quoted' | 'paid' | 'issued' | 'refund-owed' | 'refunded' | 'expired'
   expiresAt: number
+  freeReason?: string
   paymentTxid?: string
   refundReason?: string
 }
@@ -66,6 +66,8 @@ export type HandlePurchase = {
   /** `paying`: the payment was started and its outcome never recorded. */
   state: 'paying' | 'paid' | 'refund-owed'
   txid?: string
+  /** Hex-encoded Atomic BEEF for BRC-CLOUD SPV payment verification on fulfil. */
+  beef?: string
   refundReason?: string
 }
 
@@ -135,7 +137,7 @@ export type HandleMarketDeps = {
   quote: (scope: HandleIssueScope) => Promise<HandleMarketOrder>
   /** Shows the price. Nothing is paid unless this allows. */
   confirm: (order: HandleMarketOrder) => Promise<'allow' | 'deny'>
-  pay: (payment: { to: string; satoshis: number; description: string }) => Promise<{ txid: string }>
+  pay: (payment: { to: string; satoshis: number; description: string }) => Promise<{ txid: string; beef?: string }>
   fulfil: (purchase: HandlePurchase) => Promise<HandleMarketFulfilment>
   /** Issues through the grant and claim path, already approved by `confirm`. */
   issue: (origin: string, request: HandleIssueRequest) => Promise<HandleIssueResult>
@@ -154,6 +156,15 @@ function quoteFailure(err: unknown): HandleMarketError {
     case 'handle-taken':
     case 'handle-reserved':
       return new HandleMarketError('HANDLE_MARKET_TAKEN', 'This handle is taken or being bought by someone else.')
+    case 'handle-banned':
+      return new HandleMarketError('HANDLE_MARKET_TAKEN', 'This handle is not available.')
+    case 'ipt-issuance-not-allowed':
+      return new HandleMarketError(
+        'HANDLE_MARKET_REFUSED',
+        err instanceof HandleMarketServerError && err.message
+          ? err.message
+          : 'Handle IPT issuance is restricted to allowlisted identities.',
+      )
     case 'handle-held':
       return new HandleMarketError('HANDLE_MARKET_HELD', 'This identity key already holds the handle.')
     case 'market-unpriced':
@@ -168,15 +179,24 @@ function quoteFailure(err: unknown): HandleMarketError {
   }
 }
 
+function isFreePaidOrder(order: HandleMarketOrder): boolean {
+  return order.state === 'paid' && order.priceSats === 0
+}
+
 function sameScope(order: HandleMarketOrder, scope: HandleIssueScope): boolean {
+  if (
+    order.handle !== scope.handle ||
+    order.identityKey?.toLowerCase() !== scope.identityKey ||
+    typeof order.id !== 'string' ||
+    order.id.length === 0
+  ) {
+    return false
+  }
+  if (isFreePaidOrder(order)) return true
   return (
-    order.handle === scope.handle &&
-    order.identityKey?.toLowerCase() === scope.identityKey &&
     order.state === 'quoted' &&
     Number.isSafeInteger(order.priceSats) &&
     order.priceSats > 0 &&
-    typeof order.id === 'string' &&
-    order.id.length > 0 &&
     typeof order.payTo === 'string' &&
     order.payTo.length > 0
   )
@@ -223,8 +243,11 @@ export async function completeHandlePurchase(
   purchase: HandlePurchase,
   deps: HandleMarketDeps,
 ): Promise<HandlePurchaseResult> {
-  if (purchase.state !== 'paid' || !purchase.txid) throw pending(purchase, 'its payment was never recorded')
-  const txid = purchase.txid
+  const isFree = purchase.priceSats === 0
+  if (purchase.state !== 'paid' || (!isFree && !purchase.txid)) {
+    throw pending(purchase, 'its payment was never recorded')
+  }
+  const txid = purchase.txid ?? ''
   const done = (issued: HandleIssueResult | null): HandlePurchaseResult => {
     deps.store.remove(purchase.orderId)
     return { orderId: purchase.orderId, handle: purchase.handle, identityKey: purchase.identityKey, priceSats: purchase.priceSats, txid, issued }
@@ -319,18 +342,33 @@ export async function buyHandle(origin: string, raw: unknown, deps: HandleMarket
   // The account may have changed while the prompt was open.
   assertSigningKey(deps, scope.identityKey)
 
+  if (isFreePaidOrder(order)) {
+    const freePaid: HandlePurchase = {
+      orderId: order.id,
+      handle: scope.handle,
+      identityKey: scope.identityKey,
+      priceSats: 0,
+      payTo: '',
+      state: 'paid',
+    }
+    deps.store.save(freePaid)
+    return completeHandlePurchase(origin, freePaid, deps)
+  }
+
+  const payTo = order.payTo ?? ''
   const paying: HandlePurchase = {
     orderId: order.id,
     handle: scope.handle,
     identityKey: scope.identityKey,
     priceSats: order.priceSats,
-    payTo: order.payTo,
+    payTo,
     state: 'paying',
   }
   deps.store.save(paying)
   let txid: string
+  let beef: string | undefined
   try {
-    ;({ txid } = await deps.pay({ to: order.payTo, satoshis: order.priceSats, description: `HandCash handle ${display(scope.handle)}` }))
+    ;({ txid, beef } = await deps.pay({ to: payTo, satoshis: order.priceSats, description: `HandCash handle ${display(scope.handle)}` }))
   } catch (err) {
     deps.store.remove(order.id)
     throw new HandleMarketError(
@@ -341,7 +379,7 @@ export async function buyHandle(origin: string, raw: unknown, deps: HandleMarket
   if (!TXID_PATTERN.test(txid)) {
     throw pending(paying, 'the payment returned no transaction id; check Activity')
   }
-  const paid: HandlePurchase = { ...paying, state: 'paid', txid }
+  const paid: HandlePurchase = { ...paying, state: 'paid', txid, ...(beef ? { beef } : {}) }
   deps.store.save(paid)
   return completeHandlePurchase(origin, paid, deps)
 }
@@ -418,15 +456,18 @@ export function walletHandleMarketDeps(activeIdentityKey: () => string | null): 
       (await marketPost<{ order: HandleMarketOrder }>('/quote', scope, { handle: scope.handle, identityKey: scope.identityKey })).order,
     confirm: async (order) => {
       const { approveWalletPayment, WalletPaymentDenied } = await import('./permissions')
+      const isFree = order.priceSats === 0
       try {
         await approveWalletPayment({
-          title: 'Buy a handle',
-          summary: `Buy ${display(order.handle)}`,
+          title: isFree ? 'Claim free handle' : 'Buy a handle',
+          summary: isFree ? `Claim ${display(order.handle)} (free)` : `Buy ${display(order.handle)}`,
           amountSats: order.priceSats,
           details: [
             `Handle: ${display(order.handle)}`,
             `Owner key: ${order.identityKey.slice(0, 8)}…${order.identityKey.slice(-8)}`,
-            'Issued to this key once paid; refunded if HandCash cannot issue it',
+            isFree
+              ? 'Issued free to this key (no satoshis paid)'
+              : 'Issued to this key once paid; refunded if HandCash cannot issue it',
           ],
         })
         return 'allow'
@@ -437,13 +478,18 @@ export function walletHandleMarketDeps(activeIdentityKey: () => string | null): 
     },
     pay: async ({ to, satoshis, description }) => {
       const { sendSatsToAddress } = await import('./sendPayment')
-      return sendSatsToAddress({ to, satoshis, description })
+      const res = await sendSatsToAddress({ to, satoshis, description })
+      const beef = res.atomicBeef?.length ? bytesToHex(Uint8Array.from(res.atomicBeef)) : undefined
+      return { txid: res.txid, ...(beef ? { beef } : {}) }
     },
     fulfil: (purchase) =>
       marketPost<HandleMarketFulfilment>(
         `/orders/${encodeURIComponent(purchase.orderId)}/fulfil`,
         { handle: purchase.handle, identityKey: purchase.identityKey },
-        { txid: purchase.txid },
+        {
+          ...(purchase.txid ? { txid: purchase.txid } : {}),
+          ...(purchase.beef ? { beef: purchase.beef } : {}),
+        },
       ),
     issue: async (origin, request) => {
       const { issueHandleCertificate, walletHandleIssueDeps } = await import('./handleIssuance')

@@ -18,8 +18,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
 
-/// Off until legacy free handle claiming shuts down.
-pub const HANDLE_MARKET_ENABLED: bool = false;
+/// Client-side handle market gate. BRC-CLOUD remains the live authority and
+/// refuses with `handle-market-off` whenever the server market is closed.
+pub const HANDLE_MARKET_ENABLED: bool = true;
 
 /// Minimum handle local-part length sold in the market.
 pub const HANDLE_MARKET_MIN_LENGTH: usize = 3;
@@ -142,6 +143,15 @@ impl HandleOrderState {
     }
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
 /// Order quoted or fulfilled by BRC-CLOUD.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -150,9 +160,12 @@ pub struct HandleMarketOrder {
     pub handle: String,
     pub identity_key: String,
     pub price_sats: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub pay_to: String,
     pub state: HandleOrderState,
     pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payment_txid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,6 +203,9 @@ pub struct HandlePurchase {
     pub state: HandlePurchaseState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub txid: Option<String>,
+    /// Hex-encoded Atomic BEEF for BRC-CLOUD SPV payment verification on fulfil.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beef: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refund_reason: Option<String>,
 }
@@ -465,6 +481,16 @@ pub trait HandleMarketProvider: Send + Sync {
     fn confirm(&self, order: &HandleMarketOrder) -> BoxFuture<'_, Result<bool, String>>;
     /// Pays `satoshis` to `to` and returns the 64-hex txid.
     fn pay(&self, to: &str, satoshis: u64, description: &str) -> BoxFuture<'_, Result<String, String>>;
+    /// Pays `satoshis` to `to` and returns `(txid, optional hex Atomic BEEF)`.
+    fn pay_with_beef(
+        &self,
+        to: &str,
+        satoshis: u64,
+        description: &str,
+    ) -> BoxFuture<'_, Result<(String, Option<String>), String>> {
+        let fut = self.pay(to, satoshis, description);
+        Box::pin(async move { fut.await.map(|txid| (txid, None)) })
+    }
     fn fulfil(&self, purchase: &HandlePurchase) -> BoxFuture<'_, Result<HandleMarketFulfilment, HandleMarketServerError>>;
     fn issue(&self, origin: &str, scope: &HandleIssueScope) -> BoxFuture<'_, Result<HandleIssueResult, HandleIssueError>>;
     fn store(&self) -> &dyn HandlePurchaseStore;
@@ -483,6 +509,18 @@ fn quote_failure(err: HandleMarketServerError) -> HandleMarketError {
         "handle-taken" | "handle-reserved" => HandleMarketError::new(
             HandleMarketErrorCode::Taken,
             "This handle is taken or being bought by someone else.",
+        ),
+        "handle-banned" => HandleMarketError::new(
+            HandleMarketErrorCode::Taken,
+            "This handle is not available.",
+        ),
+        "ipt-issuance-not-allowed" => HandleMarketError::new(
+            HandleMarketErrorCode::Refused,
+            if err.message.is_empty() {
+                "Handle IPT issuance is restricted to allowlisted identities.".to_string()
+            } else {
+                err.message
+            },
         ),
         "handle-held" => HandleMarketError::new(
             HandleMarketErrorCode::Held,
@@ -503,12 +541,22 @@ fn quote_failure(err: HandleMarketServerError) -> HandleMarketError {
     }
 }
 
+fn is_free_paid_order(order: &HandleMarketOrder) -> bool {
+    order.state == HandleOrderState::Paid && order.price_sats == 0
+}
+
 fn same_scope(order: &HandleMarketOrder, scope: &HandleIssueScope) -> bool {
-    order.handle == scope.handle
-        && order.identity_key.eq_ignore_ascii_case(&scope.identity_key)
-        && order.state == HandleOrderState::Quoted
+    if order.handle != scope.handle
+        || !order.identity_key.eq_ignore_ascii_case(&scope.identity_key)
+        || order.id.is_empty()
+    {
+        return false;
+    }
+    if is_free_paid_order(order) {
+        return true;
+    }
+    order.state == HandleOrderState::Quoted
         && order.price_sats > 0
-        && !order.id.is_empty()
         && !order.pay_to.is_empty()
 }
 
@@ -544,9 +592,11 @@ pub async fn complete_handle_purchase(
     purchase: HandlePurchase,
     provider: &dyn HandleMarketProvider,
 ) -> Result<HandlePurchaseResult, HandleMarketError> {
-    let Some(txid) = purchase.txid.clone().filter(|_| purchase.state == HandlePurchaseState::Paid) else {
+    let is_free = purchase.price_sats == 0;
+    if purchase.state != HandlePurchaseState::Paid || (!is_free && purchase.txid.is_none()) {
         return Err(pending_error(purchase, "its payment was never recorded"));
-    };
+    }
+    let txid = purchase.txid.clone().unwrap_or_default();
 
     let done = |issued: Option<HandleIssueResult>| -> HandlePurchaseResult {
         provider.store().remove(&purchase.order_id);
@@ -707,6 +757,22 @@ pub async fn buy_handle(
     // The account may have changed while the prompt was open.
     assert_signing_key(provider, &scope.identity_key)?;
 
+    if is_free_paid_order(&order) {
+        let free_paid = HandlePurchase {
+            order_id: order.id.clone(),
+            handle: scope.handle.clone(),
+            identity_key: scope.identity_key.clone(),
+            price_sats: 0,
+            pay_to: String::new(),
+            state: HandlePurchaseState::Paid,
+            txid: None,
+            beef: None,
+            refund_reason: None,
+        };
+        provider.store().save(free_paid.clone());
+        return complete_handle_purchase(origin, free_paid, provider).await;
+    }
+
     let paying = HandlePurchase {
         order_id: order.id.clone(),
         handle: scope.handle.clone(),
@@ -715,13 +781,14 @@ pub async fn buy_handle(
         pay_to: order.pay_to.clone(),
         state: HandlePurchaseState::Paying,
         txid: None,
+        beef: None,
         refund_reason: None,
     };
     provider.store().save(paying.clone());
 
     let desc = format!("HandCash handle {}", display_handle(&scope.handle));
-    let txid = match provider.pay(&order.pay_to, order.price_sats, &desc).await {
-        Ok(txid) => txid,
+    let (txid, beef) = match provider.pay_with_beef(&order.pay_to, order.price_sats, &desc).await {
+        Ok(pair) => pair,
         Err(err) => {
             provider.store().remove(&order.id);
             return Err(HandleMarketError::new(
@@ -741,6 +808,7 @@ pub async fn buy_handle(
     let paid = HandlePurchase {
         state: HandlePurchaseState::Paid,
         txid: Some(txid),
+        beef,
         ..paying
     };
     provider.store().save(paid.clone());
@@ -828,6 +896,7 @@ mod tests {
                     pay_to: format!("1PayTo{n}"),
                     state: HandleOrderState::Quoted,
                     expires_at: 1_700_000_000_000 + 600_000,
+                    free_reason: None,
                     payment_txid: None,
                     refund_reason: None,
                 })
@@ -862,6 +931,7 @@ mod tests {
                     pay_to: p.pay_to.clone(),
                     state,
                     expires_at: 1_700_000_000_000 + 600_000,
+                    free_reason: None,
                     payment_txid: p.txid.clone(),
                     refund_reason,
                 },
@@ -948,8 +1018,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn market_is_off_by_default_and_refuses_when_disabled() {
-        const { assert!(!HANDLE_MARKET_ENABLED) };
+    async fn market_is_enabled_by_default_and_refuses_when_disabled() {
+        const { assert!(HANDLE_MARKET_ENABLED) };
         let mut p = FakeProvider::new();
         p.enabled = false;
         let err = buy_handle(ORIGIN, "abc", &key_a(), &p).await.unwrap_err();
@@ -1090,6 +1160,7 @@ mod tests {
                     pay_to: "1PayTo1".into(),
                     state: HandleOrderState::Quoted,
                     expires_at: 1_700_000_600_000,
+                    free_reason: None,
                     payment_txid: None,
                     refund_reason: None,
                 };
@@ -1160,6 +1231,7 @@ mod tests {
             pay_to: "1PayTo1".into(),
             state: HandlePurchaseState::Paid,
             txid: Some(txid_for(1)),
+            beef: None,
             refund_reason: None,
         };
         p.fulfil_queue.lock().unwrap().push_back(Ok(FakeProvider::paid_order(
@@ -1195,6 +1267,7 @@ mod tests {
             pay_to: "1PayTo1".into(),
             state: HandlePurchaseState::Paid,
             txid: Some(txid_for(1)),
+            beef: None,
             refund_reason: None,
         };
         p.fulfil_queue.lock().unwrap().push_back(Ok(FakeProvider::paid_order(
@@ -1318,6 +1391,7 @@ mod tests {
             pay_to: "1X".into(),
             state: HandlePurchaseState::Paid,
             txid: Some(txid_for(9)),
+            beef: None,
             refund_reason: None,
         });
         assert!(resume_handle_purchases(ORIGIN, &p).await.is_empty());
@@ -1328,5 +1402,52 @@ mod tests {
     fn home_handle_domain_matches_live_brc_cloud_host() {
         assert_eq!(HOME_HANDLE_DOMAIN, "brc-cloud.bcryderman.workers.dev");
         assert_eq!(display_handle("alice"), "@alice@brc-cloud.bcryderman.workers.dev");
+    }
+
+    #[tokio::test]
+    async fn free_paid_order_with_null_pay_to_issues_without_paying() {
+        let order: HandleMarketOrder = serde_json::from_value(serde_json::json!({
+            "id": "ord-free-1",
+            "handle": "longhandle01",
+            "identityKey": key_a(),
+            "priceSats": 0,
+            "payTo": null,
+            "state": "paid",
+            "freeReason": "daily-free-10plus",
+            "expiresAt": 1_700_000_600_000_i64,
+        }))
+        .unwrap();
+        assert_eq!(order.pay_to, "");
+        assert_eq!(order.free_reason.as_deref(), Some("daily-free-10plus"));
+
+        let p = FakeProvider::new();
+        let order_clone = order.clone();
+        *p.quote_fn.lock().unwrap() = Box::new(move |_, _| Ok(order_clone.clone()));
+        let res = buy_handle(ORIGIN, "longhandle01", &key_a(), &p).await.unwrap();
+        assert_eq!(res.price_sats, 0);
+        assert_eq!(res.txid, "");
+        assert_eq!(res.issued.unwrap().handle, "longhandle01");
+        assert_eq!(p.pay_count.load(Ordering::SeqCst), 0);
+        assert!(p.store.load().is_empty());
+
+        let p_banned = FakeProvider::new();
+        *p_banned.quote_fn.lock().unwrap() =
+            Box::new(|_, _| Err(HandleMarketServerError::new("handle-banned", 409, "banned")));
+        assert_eq!(
+            buy_handle(ORIGIN, "abc", &key_a(), &p_banned).await.unwrap_err().code,
+            HandleMarketErrorCode::Taken
+        );
+
+        let p_gated = FakeProvider::new();
+        *p_gated.quote_fn.lock().unwrap() = Box::new(|_, _| {
+            Err(HandleMarketServerError::new(
+                "ipt-issuance-not-allowed",
+                403,
+                "Allowlisted only",
+            ))
+        });
+        let err = buy_handle(ORIGIN, "abc", &key_a(), &p_gated).await.unwrap_err();
+        assert_eq!(err.code, HandleMarketErrorCode::Refused);
+        assert!(err.message.contains("Allowlisted only"));
     }
 }

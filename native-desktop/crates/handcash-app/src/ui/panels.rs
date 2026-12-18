@@ -973,15 +973,16 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                                             variant: button::ButtonVariant::Ghost,
                                             class: "btn btn-ghost identity-claim-btn",
                                             onclick: move |_| {
+                                                let claim_url = crate::handle_market_native::claim_handle_url();
                                                 let res = if let Some(ref svc) = svc_claim {
                                                     crate::ui::app_browser::open_url_with_preference(
                                                         svc,
-                                                        "https://handcash.io",
-                                                        Some("HandCash"),
+                                                        &claim_url,
+                                                        Some("Claim handle"),
                                                         None,
                                                     )
                                                 } else {
-                                                    open_external_url("https://handcash.io")
+                                                    open_external_url(&claim_url)
                                                 };
                                                 if let Err(e) = res {
                                                     toast.set(Some(ToastNotice {

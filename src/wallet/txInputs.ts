@@ -6,6 +6,7 @@ import {
   Spend,
   Transaction,
   TransactionSignature,
+  UnlockingScript,
   type WalletInterface,
   type WalletProtocol,
 } from '@bsv/sdk'
@@ -95,4 +96,50 @@ export function inputScriptValid(tx: Transaction, vin: number): boolean {
   } catch {
     return false
   }
+}
+
+/**
+ * Clone a transaction for signing callbacks so callbacks cannot mutate the tx
+ * being built while keeping real `sourceTransaction` instances intact for
+ * `@bsv/sdk` `P2PKH.sign`.
+ */
+export function cloneTxForSigning(tx: Transaction): Transaction {
+  const copy = new Transaction(tx.version, [], [], tx.lockTime)
+  for (const input of tx.inputs) {
+    const src = input.sourceTransaction
+    const out = src?.outputs[input.sourceOutputIndex]
+    const unlockingScript = input.unlockingScript
+      ? UnlockingScript.fromHex(input.unlockingScript.toHex())
+      : new UnlockingScript()
+    if (src && (!input.sourceTXID || src.id('hex') === input.sourceTXID)) {
+      copy.addInput({
+        sourceTransaction: Transaction.fromHex(src.toHex()),
+        sourceOutputIndex: input.sourceOutputIndex,
+        sequence: input.sequence ?? 0xffffffff,
+        unlockingScript,
+      })
+    } else {
+      const stub = new Transaction()
+      if (out) {
+        for (let i = 0; i < input.sourceOutputIndex; i++) {
+          stub.addOutput({ satoshis: 0, lockingScript: new LockingScript() })
+        }
+        stub.addOutput({ satoshis: out.satoshis, lockingScript: LockingScript.fromHex(out.lockingScript.toHex()) })
+      }
+      copy.addInput({
+        sourceTXID: input.sourceTXID ?? src?.id('hex'),
+        sourceTransaction: out ? stub : undefined,
+        sourceOutputIndex: input.sourceOutputIndex,
+        sequence: input.sequence ?? 0xffffffff,
+        unlockingScript,
+      })
+    }
+  }
+  for (const output of tx.outputs) {
+    copy.addOutput({
+      satoshis: output.satoshis,
+      lockingScript: LockingScript.fromHex(output.lockingScript.toHex()),
+    })
+  }
+  return copy
 }

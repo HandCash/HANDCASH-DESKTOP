@@ -1,6 +1,7 @@
 import { storageRegistry } from '../../storage/registry'
 import { accountLocalKey } from '../accountLocalKeys'
 import { durableGetItem, durableSetItem } from '../durableStorage'
+import type { BeaconPackage } from './beacon'
 
 /**
  * Account-scoped BRC-255 state: packages waiting for a recipient's box and
@@ -20,6 +21,8 @@ export type BntOutboxEntry = {
   attempts: number
   nextAt: number
   lastError?: string
+  /** Optional BRC-253 §9 beacon release package for released IPT transfers. */
+  beacon?: BeaconPackage
 }
 
 export type BntState = {

@@ -25,7 +25,7 @@ import {
 } from '../marketSettlementLayout'
 import { unlockSighashByte } from '../offerSeal'
 import { SELLER_SIGHASH, SELLER_SIGHASH_BYTE } from '../offerTerms'
-import { inputScriptValid, sighashPreimage } from '../txInputs'
+import { cloneTxForSigning, inputScriptValid, sighashPreimage } from '../txInputs'
 import {
   assembleIptCosignatures,
   cosignIptInputs,
@@ -46,6 +46,7 @@ import {
   sameRules,
   type BntClause,
 } from './script'
+import { checkIptRelease } from './release'
 import { checkBntTx, walkBnt, type BntDeploy } from './validity'
 
 /**
@@ -361,8 +362,14 @@ export async function validateTokenMarketOffer(args: {
     if (args.proof.v !== 253) throw new Error('IPT listing requires v:253 proof')
     const check = checkBntTx(args.listingTx, args.deploy)
     if (!check.ok) throw new Error(`IPT lot validation failed (${check.reason}): ${check.detail}`)
-    if (!check.accepted && !args.release) {
-      throw new Error('Released IPT listing requires verified beacon release evidence')
+    if (!check.accepted) {
+      if (!args.release?.chain) {
+        throw new Error('Released IPT listing requires verified beacon release evidence')
+      }
+      const rel = await checkIptRelease(args.deploy, args.release.chain, args.release.tracker)
+      if (!rel.ok) {
+        throw new Error(`IPT release verification failed: ${rel.detail}`)
+      }
     }
   }
 
@@ -465,19 +472,22 @@ export async function settleTokenMarketListing(args: {
     tx.addOutput({ satoshis: args.change.satoshis, lockingScript: LockingScript.fromHex(args.change.lockingScript) })
   }
 
-  const unsignedEf = tx.toEF()
   for (let i = 0; i < args.buyerFunding.length; i++) {
     const vin = 2 + i
-    tx.inputs[vin]!.unlockingScript = await args.signBuyerFunding(Transaction.fromEF(unsignedEf), vin, BNT_ISSUER_SCOPE)
+    tx.inputs[vin]!.unlockingScript = await args.signBuyerFunding(cloneTxForSigning(tx), vin, BNT_ISSUER_SCOPE)
   }
 
   if (args.deploy.fields.mode === 'countersign') {
     if (args.iptRelease) {
+      const verifiedRel = await checkIptRelease(args.deploy, args.iptRelease.chain, args.iptRelease.tracker)
+      if (!verifiedRel.ok) {
+        throw new Error(`IPT release proof failed: ${verifiedRel.detail}`)
+      }
       const holderSig = tx.inputs[0]!.unlockingScript!.chunks[0]!.data!
       if (args.iptRelease.kind === 'hash') {
         tx.inputs[0]!.unlockingScript = bntReleaseUnlock(args.iptRelease.secret, holderSig)
       } else {
-        const relSigs = await args.iptRelease.signRelease(Transaction.fromEF(tx.toEF()), 0, BNT_ISSUER_SCOPE)
+        const relSigs = await args.iptRelease.signRelease(cloneTxForSigning(tx), 0, BNT_ISSUER_SCOPE)
         tx.inputs[0]!.unlockingScript = bntKeyReleaseUnlock(relSigs, holderSig)
       }
     } else if (args.iptCosign) {
@@ -534,15 +544,14 @@ export async function cancelTokenMarketListing(args: {
   if (args.change && args.change.satoshis > 0) {
     tx.addOutput({ satoshis: args.change.satoshis, lockingScript: LockingScript.fromHex(args.change.lockingScript) })
   }
-  const unsignedEf = tx.toEF()
-  const lotSig = await args.signLot(Transaction.fromEF(unsignedEf), 0, BNT_HOLDER_SCOPE)
+  const lotSig = await args.signLot(cloneTxForSigning(tx), 0, BNT_HOLDER_SCOPE)
   tx.inputs[0]!.unlockingScript = bntOpenUnlock(lotSig)
-  const offerSig = await args.signOfferAll(Transaction.fromEF(unsignedEf), 1, BNT_ISSUER_SCOPE)
+  const offerSig = await args.signOfferAll(cloneTxForSigning(tx), 1, BNT_ISSUER_SCOPE)
   if (!offerSig.length || offerSig[offerSig.length - 1] !== BNT_ISSUER_SCOPE) {
     throw new Error('Cancel must sign offer token with ALL|FORKID (0x41)')
   }
   tx.inputs[1]!.unlockingScript = new UnlockingScript().writeBin(offerSig)
-  tx.inputs[2]!.unlockingScript = await args.signFee(Transaction.fromEF(unsignedEf), 2, BNT_ISSUER_SCOPE)
+  tx.inputs[2]!.unlockingScript = await args.signFee(cloneTxForSigning(tx), 2, BNT_ISSUER_SCOPE)
 
   if (args.deploy.fields.mode === 'countersign') {
     if (!args.iptCosign) throw new Error('IPT cancel requires acceptor countersignature')
@@ -723,13 +732,12 @@ export async function settleDirectTokenOffer(args: {
     tx.addOutput({ satoshis: args.change.satoshis, lockingScript: LockingScript.fromHex(args.change.lockingScript) })
   }
 
-  const unsignedEf = tx.toEF()
   for (const vin of wantVins) {
-    const sig = await args.signBuyerWant!(Transaction.fromEF(unsignedEf), vin, BNT_HOLDER_SCOPE)
+    const sig = await args.signBuyerWant!(cloneTxForSigning(tx), vin, BNT_HOLDER_SCOPE)
     tx.inputs[vin]!.unlockingScript = bntOpenUnlock(sig)
   }
   for (const vin of fundingVins) {
-    tx.inputs[vin]!.unlockingScript = await args.signBuyerFunding(Transaction.fromEF(unsignedEf), vin, BNT_ISSUER_SCOPE)
+    tx.inputs[vin]!.unlockingScript = await args.signBuyerFunding(cloneTxForSigning(tx), vin, BNT_ISSUER_SCOPE)
   }
 
   if (args.giveDeploy.fields.mode === 'countersign') {

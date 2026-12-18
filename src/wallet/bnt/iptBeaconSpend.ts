@@ -1,5 +1,5 @@
 import { LockingScript, OP, Transaction, UnlockingScript, Utils } from '@bsv/sdk'
-import { inputScriptValid } from '../txInputs'
+import { cloneTxForSigning, inputScriptValid } from '../txInputs'
 import { outpointBytes } from './payload'
 import { bntBeaconLock, type BntRules } from './script'
 
@@ -41,10 +41,10 @@ export async function signIptBeaconSpend(args: {
   for (const coin of [beacon, fee]) tx.addInput({ sourceTransaction: coin.tx, sourceOutputIndex: coin.vout, sequence: 0xffffffff, unlockingScript: new UnlockingScript() })
   tx.addOutput({ satoshis: 1, lockingScript: script })
   if (retire) tx.addOutput({ satoshis: 0, lockingScript: new LockingScript().writeOpCode(OP.OP_0).writeOpCode(OP.OP_RETURN).writeBin(Utils.toArray('ipt retire', 'utf8')).writeBin(outpointBytes(genesis)) })
-  const signature = await args.signIssuer(Transaction.fromEF(tx.toEF()), 0)
+  const signature = await args.signIssuer(cloneTxForSigning(tx), 0)
   if (signature.length < 2 || signature[signature.length - 1] !== 0x41) throw new Error('beacon issuer must sign ALL|FORKID')
   tx.inputs[0]!.unlockingScript = new UnlockingScript().writeBin([...signature]).writeOpCode(OP.OP_1)
-  tx.inputs[1]!.unlockingScript = UnlockingScript.fromHex((await args.signFee(Transaction.fromEF(tx.toEF()), 1)).toHex())
+  tx.inputs[1]!.unlockingScript = UnlockingScript.fromHex((await args.signFee(cloneTxForSigning(tx), 1)).toHex())
   if (!inputScriptValid(tx, 0) || !inputScriptValid(tx, 1)) throw new Error('invalid completed beacon signatures')
   return tx
 }

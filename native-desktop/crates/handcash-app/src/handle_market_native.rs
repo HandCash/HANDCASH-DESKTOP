@@ -31,10 +31,28 @@ use std::time::Duration;
 const WALLET_ORIGIN: &str = "https://handcash.io";
 const PAYMENT_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Whether the handles market is currently enabled (off by default, matching TS).
+/// Canonical legacy handle redemption page (`items-market /claim-handle`).
+/// Override with `HANDCASH_CLAIM_HANDLE_URL` when testing preprod or local hosts.
+pub fn claim_handle_url() -> String {
+    std::env::var("HANDCASH_CLAIM_HANDLE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://market.handcash.io/claim-handle".to_string())
+}
+
+/// Browser handle market page hosted on BRC-CLOUD.
+pub fn handle_market_web_url() -> String {
+    format!("{}/handles", PUBLIC_BRC_CLOUD_ORIGIN.trim_end_matches('/'))
+}
+
+/// Whether the handles market is enabled on the client (BRC-CLOUD remains the live gate).
 pub fn handle_market_enabled() -> bool {
-    HANDLE_MARKET_ENABLED
-        || std::env::var("HANDCASH_HANDLE_MARKET_ENABLED").as_deref() == Ok("1")
+    match std::env::var("HANDCASH_HANDLE_MARKET_ENABLED").ok().as_deref() {
+        Some("0" | "false" | "FALSE") => false,
+        Some("1" | "true" | "TRUE") => true,
+        _ => HANDLE_MARKET_ENABLED,
+    }
 }
 
 /// Account-scoped durable key for pending / refund-owed handle purchases.
@@ -128,6 +146,8 @@ impl HandlePurchaseStore for AppHandlePurchaseStore {
 }
 
 type PayOverride = Arc<dyn Fn(&str, u64, &str) -> Result<String, String> + Send + Sync>;
+type PayBeefOverride =
+    Arc<dyn Fn(&str, u64, &str) -> Result<(String, Option<String>), String> + Send + Sync>;
 
 /// Live BRC-CLOUD + wallet provider for `handcash_engine::handle_market`.
 pub struct WalletHandleMarketProvider {
@@ -139,6 +159,7 @@ pub struct WalletHandleMarketProvider {
     client: reqwest::Client,
     sleep_scale_ms: Option<u64>,
     pay_override: Option<PayOverride>,
+    pay_beef_override: Option<PayBeefOverride>,
 }
 
 impl WalletHandleMarketProvider {
@@ -157,6 +178,7 @@ impl WalletHandleMarketProvider {
             client,
             sleep_scale_ms: None,
             pay_override: None,
+            pay_beef_override: None,
         }
     }
 
@@ -190,6 +212,15 @@ impl WalletHandleMarketProvider {
         F: Fn(&str, u64, &str) -> Result<String, String> + Send + Sync + 'static,
     {
         self.pay_override = Some(Arc::new(f));
+        self
+    }
+
+    /// Override the payment step returning `(txid, optional hex Atomic BEEF)`.
+    pub fn with_pay_beef_override<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&str, u64, &str) -> Result<(String, Option<String>), String> + Send + Sync + 'static,
+    {
+        self.pay_beef_override = Some(Arc::new(f));
         self
     }
 
@@ -429,17 +460,27 @@ impl HandleMarketProvider for WalletHandleMarketProvider {
             ik
         };
         let price_sats = order.price_sats;
-        let summary = format!("Buy {display}");
+        let is_free = price_sats == 0;
+        let title = if is_free { "Claim free handle" } else { "Buy a handle" };
+        let summary = if is_free {
+            format!("Claim {display} (free)")
+        } else {
+            format!("Buy {display}")
+        };
         let details = vec![
             format!("Handle: {display}"),
             format!("Owner key: {short_ik}"),
-            "Issued to this key once paid; refunded if HandCash cannot issue it".to_string(),
+            if is_free {
+                "Issued free to this key (no satoshis paid)".to_string()
+            } else {
+                "Issued to this key once paid; refunded if HandCash cannot issue it".to_string()
+            },
         ];
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 brc100_native::request_wallet_payment_consent(
                     &services,
-                    "Buy a handle",
+                    title,
                     &summary,
                     price_sats,
                     details,
@@ -454,6 +495,9 @@ impl HandleMarketProvider for WalletHandleMarketProvider {
     fn pay(&self, to: &str, satoshis: u64, description: &str) -> BoxFuture<'_, Result<String, String>> {
         let to = to.to_string();
         let description = description.to_string();
+        if let Some(override_fn) = self.pay_beef_override.as_ref().map(Arc::clone) {
+            return Box::pin(async move { override_fn(&to, satoshis, &description).map(|(txid, _)| txid) });
+        }
         if let Some(override_fn) = self.pay_override.as_ref().map(Arc::clone) {
             return Box::pin(async move { override_fn(&to, satoshis, &description) });
         }
@@ -461,19 +505,79 @@ impl HandleMarketProvider for WalletHandleMarketProvider {
         Box::pin(async move { services.send_bsv_async(&to, satoshis, &description).await })
     }
 
+    fn pay_with_beef(
+        &self,
+        to: &str,
+        satoshis: u64,
+        description: &str,
+    ) -> BoxFuture<'_, Result<(String, Option<String>), String>> {
+        let to = to.to_string();
+        let description = description.to_string();
+        if let Some(override_fn) = self.pay_beef_override.as_ref().map(Arc::clone) {
+            return Box::pin(async move { override_fn(&to, satoshis, &description) });
+        }
+        if let Some(override_fn) = self.pay_override.as_ref().map(Arc::clone) {
+            return Box::pin(async move { override_fn(&to, satoshis, &description).map(|txid| (txid, None)) });
+        }
+        let services = Arc::clone(&self.services);
+        Box::pin(async move {
+            let txid = services.send_bsv_async(&to, satoshis, &description).await?;
+            let summary = services.current_session_summary();
+            let beef = if let Some(s) = summary {
+                services
+                    .engine
+                    .read_tx_beef(&s.account_id, s.generation, &txid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|bytes| handcash_primitives::encoding::encode_hex(&bytes))
+            } else {
+                None
+            };
+            Ok((txid, beef))
+        })
+    }
+
     fn fulfil(&self, purchase: &HandlePurchase) -> BoxFuture<'_, Result<HandleMarketFulfilment, HandleMarketServerError>> {
         let purchase = purchase.clone();
+        let services = Arc::clone(&self.services);
         Box::pin(async move {
             let path = format!(
                 "/v1/handle-market/orders/{}/fulfil",
                 url_encode_component(&purchase.order_id)
             );
+            let mut payload = serde_json::Map::new();
+            if let Some(ref txid) = purchase.txid {
+                if !txid.is_empty() {
+                    payload.insert("txid".into(), json!(txid));
+                }
+            }
+            let beef_hex = if let Some(ref b) = purchase.beef {
+                (!b.is_empty()).then(|| b.clone())
+            } else if let Some(ref txid) = purchase.txid {
+                if let Some(s) = services.current_session_summary() {
+                    services
+                        .engine
+                        .read_tx_beef(&s.account_id, s.generation, txid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|bytes| handcash_primitives::encoding::encode_hex(&bytes))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(beef) = beef_hex {
+                payload.insert("beef".into(), json!(beef));
+            }
             let data = self
                 .market_post_json(
                     &path,
                     &purchase.identity_key,
                     HANDLE_MARKET_SCOPE,
-                    &json!({ "txid": purchase.txid }),
+                    &Value::Object(payload),
                 )
                 .await?;
             serde_json::from_value::<HandleMarketFulfilment>(data).map_err(|e| {
@@ -654,6 +758,13 @@ fn map_claim_server_error(err: HandleMarketServerError) -> HandleIssueError {
             "The claim was not signed by the key it names.",
             Some(err.code),
         ),
+        "ipt-issuance-not-allowed" | "handle-banned" | "handle-reserved" | "claims-disabled" => {
+            HandleIssueError::new(
+                HandleIssueErrorCode::Refused,
+                err.message,
+                Some(err.code),
+            )
+        }
         _ => HandleIssueError::new(
             HandleIssueErrorCode::Failed,
             format!("The handle may or may not have been issued: {}. Resolve the handle before trying again.", err.message),
@@ -707,9 +818,21 @@ pub async fn reconcile_paying_handle_purchases(
             }
         });
         if let Some(txid) = matched_txid {
+            let beef = if let Some(s) = services.current_session_summary() {
+                services
+                    .engine
+                    .read_tx_beef(&s.account_id, s.generation, &txid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|bytes| handcash_primitives::encoding::encode_hex(&bytes))
+            } else {
+                None
+            };
             let promoted = HandlePurchase {
                 state: handcash_engine::handle_market::HandlePurchaseState::Paid,
                 txid: Some(txid),
+                beef,
                 ..purchase
             };
             provider.store().save(promoted);
@@ -1144,6 +1267,7 @@ mod tests {
             pay_to: "1PayTo".into(),
             state: HandlePurchaseState::Paid,
             txid: Some("a".repeat(64)),
+            beef: None,
             refund_reason: None,
         };
         store0.save(rec.clone());
@@ -1291,6 +1415,7 @@ mod tests {
                 pay_to: "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".into(),
                 state: HandlePurchaseState::Paid,
                 txid: Some("d".repeat(64)),
+                beef: Some("0100beef".into()),
                 refund_reason: None,
             });
             profile
@@ -1352,6 +1477,7 @@ mod tests {
             pay_to: "1PayTo".into(),
             state: HandlePurchaseState::Paid,
             txid: Some("f".repeat(64)),
+            beef: None,
             refund_reason: None,
         });
         store.save(HandlePurchase {
@@ -1362,6 +1488,7 @@ mod tests {
             pay_to: "1PayTo".into(),
             state: HandlePurchaseState::RefundOwed,
             txid: Some("e".repeat(64)),
+            beef: None,
             refund_reason: Some("handle-taken".into()),
         });
 
@@ -1523,6 +1650,7 @@ mod tests {
             pay_to: "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".into(),
             state: HandlePurchaseState::Paying,
             txid: None,
+            beef: None,
             refund_reason: None,
         });
         let (base_url, _, _, _server) = spawn_mock_brc_cloud(false);
@@ -1541,6 +1669,186 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, HandleMarketErrorCode::IssuePending);
         assert_eq!(pay_calls.load(Ordering::SeqCst), 0, "must not double-pay while Paying purchase is unreconciled");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paid_purchase_forwards_atomic_beef_and_free_order_skips_payment() {
+        let _perm_lock = brc100_native::lock_pending_permissions_for_test();
+        let dir = temp_dir("beef-and-free");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (profile, _) = svc.create_vault("bf_v", "passphrase123", "test").unwrap();
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", server.server_addr());
+        let seen_beef = Arc::new(std::sync::Mutex::new(Option::<String>::None));
+        let seen_beef_srv = Arc::clone(&seen_beef);
+        let certifier_sk = SecretKeyBytes::from_hex("2641016ccb8e5602f53467fd6a8d91e2c58d44b8f727bd843da3f5f71e79e4c8").unwrap();
+        let certifier_pub = certifier_sk.public_key_hex().unwrap();
+        let certifier_sk_srv = certifier_sk.clone();
+
+        let _srv = std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let url = req.url().to_string();
+                let mut body = String::new();
+                let _ = req.as_reader().read_to_string(&mut body);
+                let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let (status, resp_body) = if url.starts_with("/.well-known/metanet-handles/resolve") {
+                    (404, json!({ "error": "not-found" }).to_string())
+                } else if url == "/v1/handle-market/quote" {
+                    let h = parsed["handle"].as_str().unwrap_or("");
+                    let ik = parsed["identityKey"].as_str().unwrap_or("");
+                    if h.starts_with("longfree") {
+                        (200, json!({
+                            "order": {
+                                "id": "ord-free-1",
+                                "handle": h,
+                                "identityKey": ik,
+                                "priceSats": 0,
+                                "payTo": null,
+                                "state": "paid",
+                                "freeReason": "daily-free-10plus",
+                                "expiresAt": now_ms() + 600_000,
+                            }
+                        }).to_string())
+                    } else {
+                        (200, json!({
+                            "order": {
+                                "id": "ord-paid-beef",
+                                "handle": h,
+                                "identityKey": ik,
+                                "priceSats": 1500,
+                                "payTo": "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
+                                "state": "quoted",
+                                "expiresAt": now_ms() + 600_000,
+                            }
+                        }).to_string())
+                    }
+                } else if url.starts_with("/v1/handle-market/orders/") && url.ends_with("/fulfil") {
+                    let order_id = url
+                        .trim_start_matches("/v1/handle-market/orders/")
+                        .trim_end_matches("/fulfil");
+                    if order_id == "ord-free-1" {
+                        (200, json!({
+                            "order": {
+                                "id": order_id,
+                                "handle": "longfree01",
+                                "identityKey": "02",
+                                "priceSats": 0,
+                                "payTo": null,
+                                "state": "paid",
+                                "expiresAt": now_ms() + 600_000,
+                            }
+                        }).to_string())
+                    } else {
+                        let beef = parsed["beef"].as_str().map(ToString::to_string);
+                        *seen_beef_srv.lock().unwrap() = beef.clone();
+                        if beef.is_none() {
+                            (400, json!({ "error": { "code": "payment-beef-required" } }).to_string())
+                        } else {
+                            (200, json!({
+                                "order": {
+                                    "id": order_id,
+                                    "handle": "alice",
+                                    "identityKey": "02",
+                                    "priceSats": 1500,
+                                    "payTo": "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
+                                    "state": "paid",
+                                    "paymentTxid": parsed["txid"],
+                                    "expiresAt": now_ms() + 600_000,
+                                }
+                            }).to_string())
+                        }
+                    }
+                } else if url == "/v1/claim/challenge" {
+                    (200, json!({ "challenge": "a".repeat(64) }).to_string())
+                } else if url == "/v1/claim" {
+                    let h = parsed["handle"].as_str().unwrap_or("alice");
+                    let ik = parsed["identityKey"].as_str().unwrap_or("");
+                    let cert = sign_test_brc169_cert(&certifier_sk_srv, h, brc100_native::HOME_HANDLE_DOMAIN, ik);
+                    (200, json!({
+                        "handle": h,
+                        "domain": brc100_native::HOME_HANDLE_DOMAIN,
+                        "display": format!("@{h}@{}", brc100_native::HOME_HANDLE_DOMAIN),
+                        "identityKey": ik,
+                        "certificate": cert,
+                    }).to_string())
+                } else {
+                    (404, "{}".to_string())
+                };
+                let resp = tiny_http::Response::from_string(resp_body)
+                    .with_status_code(status)
+                    .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap());
+                let _ = req.respond(resp);
+            }
+        });
+
+        // 1. Paid purchase forwards Atomic BEEF on /fulfil
+        let approver1 = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                if let Some(brc100_native::PendingPermissionModal::Action(view)) =
+                    brc100_native::current_pending_permission()
+                {
+                    assert!(brc100_native::resolve_pending_permission(view.id, true));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("paid handle prompt never appeared");
+        });
+        let provider = WalletHandleMarketProvider::new(Arc::clone(&svc), &profile)
+            .with_base_url(base_url.clone())
+            .with_pinned_certifier(certifier_pub.clone())
+            .with_enabled(true)
+            .with_sleep_cap_ms(5)
+            .with_pay_beef_override(|_, _, _| Ok(("a".repeat(64), Some("0100beef01".to_string()))));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let paid_res = rt
+            .block_on(buy_handle(WALLET_ORIGIN, "alice", &profile.identity_key, &provider))
+            .unwrap();
+        approver1.join().unwrap();
+        assert_eq!(paid_res.handle, "alice");
+        assert_eq!(seen_beef.lock().unwrap().as_deref(), Some("0100beef01"));
+
+        // 2. Free order (payTo: null, priceSats: 0, state: paid) issues without calling pay
+        let approver2 = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                if let Some(brc100_native::PendingPermissionModal::Action(view)) =
+                    brc100_native::current_pending_permission()
+                {
+                    assert_eq!(view.title, "Claim free handle");
+                    assert!(brc100_native::resolve_pending_permission(view.id, true));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("free handle prompt never appeared");
+        });
+        let free_pay_calls = Arc::new(AtomicUsize::new(0));
+        let free_pay_cnt = Arc::clone(&free_pay_calls);
+        let free_provider = WalletHandleMarketProvider::new(Arc::clone(&svc), &profile)
+            .with_base_url(base_url)
+            .with_pinned_certifier(certifier_pub)
+            .with_enabled(true)
+            .with_sleep_cap_ms(5)
+            .with_pay_override(move |_, _, _| {
+                free_pay_cnt.fetch_add(1, Ordering::SeqCst);
+                Ok("f".repeat(64))
+            });
+        let free_res = rt
+            .block_on(buy_handle(WALLET_ORIGIN, "longfree01", &profile.identity_key, &free_provider))
+            .unwrap();
+        approver2.join().unwrap();
+        assert_eq!(free_res.handle, "longfree01");
+        assert_eq!(free_res.price_sats, 0);
+        assert_eq!(free_pay_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            svc.claimed_handle_for(&profile.chain, profile.account_index, &profile.identity_key)
+                .as_deref(),
+            Some("$longfree01")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

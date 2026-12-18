@@ -1011,6 +1011,24 @@ impl WalletEngine {
             .map_err(EngineError::Storage)
     }
 
+    /// Read the locally stored Atomic BEEF bytes for a transaction, if present.
+    pub async fn read_tx_beef(
+        &self,
+        account_id: &str,
+        generation: u64,
+        txid: &str,
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        let txid = txid.trim().to_ascii_lowercase();
+        let found = self
+            .scheduler
+            .run_read(move || store.get_tx_source_bytes(&txid))
+            .await
+            .map_err(EngineError::InvalidParam)?
+            .map_err(EngineError::Storage)?;
+        Ok(found.and_then(|(kind, bytes)| (kind == "beef" && !bytes.is_empty()).then_some(bytes)))
+    }
+
     /// Compact an internalized AtomicBEEF against locally stored BUMPs before persisting it,
     /// and enqueue a background proof request if the subject tx is still unconfirmed so Lane 2
     /// settles its BUMP once mined (preventing bounce/receive ancestry snowballing).
@@ -1154,6 +1172,80 @@ impl WalletEngine {
         )
         .map_err(|e| EngineError::InvalidParam(e.to_string()))?;
         Ok(verified.subject_txid)
+    }
+
+    /// Verify a BUMP/MerklePath hex against anchored PoW block headers (`StoreHeaderChain` +
+    /// verified header fetch). Used by BRC-253 §11.6 IPT release verification so callers can
+    /// never forge an unmined release via a boolean flag.
+    pub fn verify_tx_merkle_path_hex(
+        &self,
+        account_id: &str,
+        generation: u64,
+        txid: &str,
+        merkle_path_hex: &str,
+    ) -> Result<u64, EngineError> {
+        let ctx = self.fenced_context(account_id, generation)?;
+        let raw = handcash_primitives::encoding::decode_hex(merkle_path_hex.trim())
+            .map_err(|e| EngineError::InvalidParam(format!("Invalid BUMP hex: {e}")))?;
+        let bump = handcash_bitcoin::bump::Bump::from_bytes(&raw)
+            .map_err(|e| EngineError::InvalidParam(format!("Invalid BUMP bytes: {e}")))?;
+        if bump.block_height == 0 {
+            return Err(EngineError::InvalidParam("BUMP block_height must be > 0".into()));
+        }
+        let computed_root = bump
+            .compute_merkle_root(txid.trim())
+            .map_err(|e| EngineError::InvalidParam(format!("BUMP merkle root calculation failed: {e}")))?;
+        let network = ctx.headers.network();
+        let local_chain = crate::spend_pipeline::StoreHeaderChain::new(&ctx.store, network);
+        let header = handcash_bitcoin::HeaderChainView::verified_header(&local_chain, bump.block_height)
+            .or_else(|| {
+                let ctx_clone = ctx.clone();
+                let height = bump.block_height;
+                self.block_on(async move { load_or_fetch_verified_header(&ctx_clone, height).await })
+            })
+            .ok_or_else(|| {
+                EngineError::InvalidParam(format!(
+                    "Verified block header at height {} is unavailable",
+                    bump.block_height
+                ))
+            })?;
+        if !header.merkle_root.eq_ignore_ascii_case(&computed_root) {
+            return Err(EngineError::InvalidParam(format!(
+                "BUMP merkle root mismatch at height {}",
+                bump.block_height
+            )));
+        }
+        Ok(bump.block_height)
+    }
+
+    /// Check whether `txid` already has a verified mined BUMP stored locally in SQLite.
+    pub fn verify_tx_mined_in_store(
+        &self,
+        account_id: &str,
+        generation: u64,
+        txid: &str,
+    ) -> Result<Option<u64>, EngineError> {
+        let ctx = self.fenced_context(account_id, generation)?;
+        let norm = txid.trim().to_ascii_lowercase();
+        let Some((kind, bytes)) = ctx.store.get_tx_source_bytes(&norm)? else {
+            return Ok(None);
+        };
+        if kind != "beef" {
+            return Ok(None);
+        }
+        let beef = handcash_bitcoin::beef::Beef::from_bytes(&bytes)
+            .map_err(|e| EngineError::InvalidParam(format!("Stored BEEF parse failed: {e}")))?;
+        let Some(tx_entry) = beef.txs.get(&norm) else {
+            return Ok(None);
+        };
+        let Some(bump_idx) = tx_entry.bump_index else {
+            return Ok(None);
+        };
+        let Some(bump) = beef.bumps.get(bump_idx) else {
+            return Ok(None);
+        };
+        let bump_hex = handcash_primitives::encoding::encode_hex(&bump.to_bytes());
+        self.verify_tx_merkle_path_hex(account_id, generation, &norm, &bump_hex).map(Some)
     }
 
     /// Validate an incoming raw transaction before crediting any outputs as spendable (`HC-S12-03`).

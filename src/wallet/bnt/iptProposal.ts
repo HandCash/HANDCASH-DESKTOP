@@ -1,5 +1,5 @@
 import { Hash, LockingScript, PublicKey, Transaction, TransactionSignature, Utils, UnlockingScript } from '@bsv/sdk'
-import { inputScriptValid, sighashPreimage, sourceOutputOf, sourceTxidOf } from '../txInputs'
+import { cloneTxForSigning, inputScriptValid, sighashPreimage, sourceOutputOf, sourceTxidOf } from '../txInputs'
 import {
   BNT_HOLDER_SCOPE,
   BNT_ISSUER_SCOPE,
@@ -183,12 +183,12 @@ export async function signIptProposal(args: {
   // Signing callbacks receive copies: they return signatures, never edits.
   for (let vin = 0; vin < proposal.inputs.length; vin++) {
     const holderSignature = tx.inputs[vin]!.unlockingScript!.chunks[0]!.data!
-    const issuerSignature = await args.signIssuer(Transaction.fromEF(tx.toEF()), vin, BNT_ISSUER_SCOPE)
+    const issuerSignature = await args.signIssuer(cloneTxForSigning(tx), vin, BNT_ISSUER_SCOPE)
     if (issuerSignature[issuerSignature.length - 1] !== BNT_ISSUER_SCOPE) throw new Error('Invalid IPT issuer scope')
     tx.inputs[vin]!.unlockingScript = bntIssuerUnlock({ issuerSignatures: [issuerSignature], shared: false, holderSignature })
   }
   const feeVin = tx.inputs.length - 1
-  tx.inputs[feeVin]!.unlockingScript = await args.signFee(Transaction.fromEF(tx.toEF()), feeVin, BNT_ISSUER_SCOPE)
+  tx.inputs[feeVin]!.unlockingScript = await args.signFee(cloneTxForSigning(tx), feeVin, BNT_ISSUER_SCOPE)
   if (tx.inputs.some((_, vin) => !inputScriptValid(tx, vin))) throw new Error('Invalid completed IPT signatures')
   const signedEf = tx.toEF()
   validateIptAcceptance(args.ef, signedEf, args.deploy, args.accepted)
@@ -282,6 +282,7 @@ export function validateIptSenderFundedProposal(
   let inAmount = 0n
   let hasSaleInput = false
   let sawPlainInput = false
+  let sawAllForkidFunding = false
   for (let vin = 0; vin < tx.inputs.length; vin++) {
     const input = tx.inputs[vin]!
     if (input.sequence !== 0xffffffff) throw new Error('IPT inputs must have final sequences')
@@ -321,12 +322,15 @@ export function validateIptSenderFundedProposal(
       sawPlainInput = true
       const chunks = input.unlockingScript?.chunks ?? []
       const firstSig = chunks[0]?.data
-      if (!firstSig?.length || firstSig[firstSig.length - 1] !== BNT_ISSUER_SCOPE || !inputScriptValid(tx, vin)) {
+      const scope = firstSig?.length ? firstSig[firstSig.length - 1] : 0
+      const validOfferSale = hasSaleInput && scope === BNT_SALE_SCOPE && Boolean(tx.outputs[vin]) && !readBnt(tx.outputs[vin]!.lockingScript)
+      if (!firstSig?.length || (scope !== BNT_ISSUER_SCOPE && !validOfferSale) || !inputScriptValid(tx, vin)) {
         throw new Error('Plain funding input must be validly signed ALL|FORKID')
       }
+      if (scope === BNT_ISSUER_SCOPE) sawAllForkidFunding = true
     }
   }
-  if (assetVins.length === 0 || !sawPlainInput) {
+  if (assetVins.length === 0 || !sawPlainInput || !sawAllForkidFunding) {
     throw new Error('Sender-funded IPT proposal requires both asset and plain funding inputs')
   }
   const assetOutputs: Array<{ vout: number; holder: string; amount: bigint }> = []
@@ -456,21 +460,20 @@ export async function buildIptReleasedTransfer(args: {
   if (args.change && args.change.satoshis > 0) {
     tx.addOutput({ satoshis: args.change.satoshis, lockingScript: LockingScript.fromHex(args.change.lockingScript) })
   }
-  const unsignedEf = tx.toEF()
   for (let vin = 0; vin < args.inputs.length; vin++) {
-    const holderSig = await args.signHolder(Transaction.fromEF(unsignedEf), vin, BNT_HOLDER_SCOPE)
+    const holderSig = await args.signHolder(cloneTxForSigning(tx), vin, BNT_HOLDER_SCOPE)
     if (!holderSig.length || holderSig[holderSig.length - 1] !== BNT_HOLDER_SCOPE) {
       throw new Error('Invalid holder signature scope')
     }
     if (args.release.kind === 'hash') {
       tx.inputs[vin]!.unlockingScript = bntReleaseUnlock(args.release.secret, holderSig)
     } else {
-      const relSigs = await args.release.signRelease(Transaction.fromEF(unsignedEf), vin, BNT_ISSUER_SCOPE)
+      const relSigs = await args.release.signRelease(cloneTxForSigning(tx), vin, BNT_ISSUER_SCOPE)
       tx.inputs[vin]!.unlockingScript = bntKeyReleaseUnlock(relSigs, holderSig)
     }
   }
   const feeVin = tx.inputs.length - 1
-  tx.inputs[feeVin]!.unlockingScript = await args.signFee(Transaction.fromEF(unsignedEf), feeVin, BNT_ISSUER_SCOPE)
+  tx.inputs[feeVin]!.unlockingScript = await args.signFee(cloneTxForSigning(tx), feeVin, BNT_ISSUER_SCOPE)
   if (tx.inputs.some((_, vin) => !inputScriptValid(tx, vin))) {
     throw new Error('Invalid released IPT transfer signatures')
   }

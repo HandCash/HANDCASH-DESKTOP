@@ -31,7 +31,7 @@ use crate::native_ui::auth::{project_auth, AuthFormState};
 use crate::native_ui::bootstrap::{
     project_bootstrap, BootstrapEvent, BootstrapMachine, BootstrapState,
 };
-use crate::native_ui::dashboard::{project_dashboard, DashboardViewModel, SendDraft};
+use crate::native_ui::dashboard::{project_dashboard, DashboardViewModel, IdentityHandleDraft, SendDraft};
 use crate::native_ui::panels::{
     CollectablesState, DevKeysPendingAction, DevKeysState, DevicesState, LegacyImportState,
     MessagesState, MessagesTab, SettingsSubState, SwapDraft,
@@ -130,6 +130,7 @@ pub enum InputField {
     RecoverTxId,
     WipeConfirm,
     DevKeyFundAmount,
+    BuyHandle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +175,10 @@ pub enum TreeAction {
     RenewIptBeacon(String),
     RetireIptAsset(String),
     OpenInMarket,
+    ClaimExistingHandle,
+    OpenHandleMarket,
+    BuyHandleSubmit,
+    ResumeHandlePurchases,
     // Swaps
     SetSwapFrom(MarketCoin),
     SetSwapTo(MarketCoin),
@@ -380,6 +385,7 @@ pub struct HandCashTreeApp {
     fiat_code: FiatCode,
     appearance: AppearancePreference,
     send_draft: SendDraft,
+    identity_handle: IdentityHandleDraft,
     swap: SwapDraft,
     collectables: CollectablesState,
     messages: MessagesState,
@@ -458,6 +464,9 @@ enum SwapAsyncEvent {
     DevKeyRecovered { satoshis: u64 },
     DevKeyRemoved,
     DevKeyActionFailed(String),
+    BuyHandleDone { handle: String, txid: String, price_sats: u64 },
+    BuyHandleFailed(String),
+    ResumeHandlePurchasesDone { issued: Vec<String>, errors: Vec<String> },
 }
 
 impl HandCashTreeApp {
@@ -478,6 +487,7 @@ impl HandCashTreeApp {
             fiat_code: FiatCode::Usd,
             appearance: AppearancePreference::System,
             send_draft: SendDraft::default(),
+            identity_handle: IdentityHandleDraft::default(),
             swap: SwapDraft::default(),
             collectables: CollectablesState::default(),
             messages: MessagesState::default(),
@@ -1125,6 +1135,55 @@ impl HandCashTreeApp {
                         body: Some(err),
                         tone: "error",
                     });
+                }
+                SwapAsyncEvent::BuyHandleDone { handle, txid, price_sats } => {
+                    self.identity_handle.busy = false;
+                    self.identity_handle.input.clear();
+                    self.identity_handle.error = None;
+                    self.identity_handle.status = Some(if price_sats == 0 || txid.is_empty() {
+                        format!("Claimed free handle ${handle}")
+                    } else {
+                        format!("Issued ${handle} (tx {}…)", &txid[..txid.len().min(10)])
+                    });
+                    self.toast = Some(ToastNotice {
+                        title: "Handle issued".into(),
+                        body: Some(format!("${handle}")),
+                        tone: "success",
+                    });
+                }
+                SwapAsyncEvent::BuyHandleFailed(err) => {
+                    self.identity_handle.busy = false;
+                    self.identity_handle.status = None;
+                    self.identity_handle.error = Some(err.clone());
+                    self.toast = Some(ToastNotice {
+                        title: "Buy handle".into(),
+                        body: Some(err),
+                        tone: "error",
+                    });
+                }
+                SwapAsyncEvent::ResumeHandlePurchasesDone { issued, errors } => {
+                    self.identity_handle.busy = false;
+                    if !issued.is_empty() {
+                        let joined = issued.iter().map(|h| format!("${h}")).collect::<Vec<_>>().join(", ");
+                        self.identity_handle.status = Some(format!("Issued {joined}"));
+                        self.identity_handle.error = None;
+                        self.toast = Some(ToastNotice {
+                            title: "Handle issued".into(),
+                            body: Some(joined),
+                            tone: "success",
+                        });
+                    } else if let Some(first_err) = errors.into_iter().next() {
+                        self.identity_handle.status = None;
+                        self.identity_handle.error = Some(first_err.clone());
+                        self.toast = Some(ToastNotice {
+                            title: "Resume handle purchase".into(),
+                            body: Some(first_err),
+                            tone: "error",
+                        });
+                    } else {
+                        self.identity_handle.status = Some("No pending paid purchases to resume.".into());
+                        self.identity_handle.error = None;
+                    }
                 }
             }
         }
@@ -2117,6 +2176,104 @@ impl HandCashTreeApp {
                 );
                 false
             }
+            TreeAction::ClaimExistingHandle => {
+                let url = crate::handle_market_native::claim_handle_url();
+                if let Err(err) = crate::state::open_external_url(&url) {
+                    self.toast = Some(ToastNotice {
+                        title: "Claim handle".into(),
+                        body: Some(err),
+                        tone: "error",
+                    });
+                    return true;
+                }
+                false
+            }
+            TreeAction::OpenHandleMarket => {
+                let url = crate::handle_market_native::handle_market_web_url();
+                if let Err(err) = crate::state::open_external_url(&url) {
+                    self.toast = Some(ToastNotice {
+                        title: "Handle market".into(),
+                        body: Some(err),
+                        tone: "error",
+                    });
+                    return true;
+                }
+                false
+            }
+            TreeAction::BuyHandleSubmit => {
+                if self.identity_handle.busy {
+                    return false;
+                }
+                let raw = self.identity_handle.input.trim().to_string();
+                let normalized = handcash_engine::handle_market::normalize_handle_name(&raw);
+                if normalized.len() < handcash_engine::handle_market::HANDLE_MARKET_MIN_LENGTH {
+                    self.identity_handle.error = Some(format!(
+                        "Handles are at least {} characters.",
+                        handcash_engine::handle_market::HANDLE_MARKET_MIN_LENGTH
+                    ));
+                    self.identity_handle.status = None;
+                    return true;
+                }
+                if !handcash_engine::handle_market::is_valid_handle(&normalized) {
+                    self.identity_handle.error = Some("Use lowercase letters, digits, dots, underscores, or hyphens.".into());
+                    self.identity_handle.status = None;
+                    return true;
+                }
+                let Some(svc) = self.services.clone() else {
+                    return false;
+                };
+                self.identity_handle.busy = true;
+                self.identity_handle.error = None;
+                self.identity_handle.status = Some("Checking availability and quote…".into());
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let svc_task = Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    let evt = match crate::handle_market_native::buy_handle_for_active_account(svc_task, &raw).await {
+                        Ok(res) => SwapAsyncEvent::BuyHandleDone {
+                            handle: res.handle,
+                            txid: res.txid,
+                            price_sats: res.price_sats,
+                        },
+                        Err(err) => SwapAsyncEvent::BuyHandleFailed(err.message),
+                    };
+                    let _ = tx.send(evt);
+                    if let Some(w) = wake {
+                        w.wake();
+                    }
+                });
+                true
+            }
+            TreeAction::ResumeHandlePurchases => {
+                if self.identity_handle.busy {
+                    return false;
+                }
+                let Some(svc) = self.services.clone() else {
+                    return false;
+                };
+                self.identity_handle.busy = true;
+                self.identity_handle.error = None;
+                self.identity_handle.status = Some("Resuming paid handle purchase…".into());
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let svc_task = Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    let outcomes = crate::handle_market_native::resume_handle_purchases_for_active_account(svc_task).await;
+                    let mut issued = Vec::new();
+                    let mut errors = Vec::new();
+                    for out in outcomes {
+                        match out.result {
+                            Ok(r) => issued.push(r.handle),
+                            Err(e) => errors.push(e.message),
+                        }
+                    }
+                    let _ = tx.send(SwapAsyncEvent::ResumeHandlePurchasesDone { issued, errors });
+                    if let Some(w) = wake {
+                        w.wake();
+                    }
+                });
+                true
+            }
             TreeAction::SetSwapFrom(coin) => {
                 self.swap.from = coin;
                 if self.swap.to == coin {
@@ -2939,6 +3096,7 @@ impl AeonTreeApp for HandCashTreeApp {
                                     fiat_code: self.fiat_code,
                                     appearance: self.appearance,
                                     send_draft: &self.send_draft,
+                                    identity_handle: &self.identity_handle,
                                     swap: &self.swap,
                                     collectables: &self.collectables,
                                     messages: &self.messages,
@@ -3097,6 +3255,10 @@ impl AeonTreeApp for HandCashTreeApp {
                         InputField::DevKeyFundAmount => {
                             self.dev_keys.fund_amount =
                                 value.chars().filter(|c| c.is_ascii_digit()).collect();
+                        }
+                        InputField::BuyHandle => {
+                            self.identity_handle.input = value;
+                            self.identity_handle.error = None;
                         }
                     }
                 }
