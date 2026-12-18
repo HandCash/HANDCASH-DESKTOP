@@ -31,7 +31,7 @@ pub const HANDCASH_AEON_LAYERS: AeonStyleLayers = AeonStyleLayers {
 /// Emit base `:root`, derived `[data-aeon-theme]`, mode semantics, and HandCash palettes
 /// directly from `aeon_core::tokens` without parsing unused sibling theme palettes.
 fn handcash_tokens_css() -> String {
-    emit_theme_tokens_css(AeonTheme::Handcash)
+    emit_theme_tokens_css(AeonTheme::Emerald)
 }
 
 /// Strip CSS block comments and per-line indentation/blank lines without altering selectors or values.
@@ -127,7 +127,7 @@ pub fn HandCashThemeProvider(mode: AeonMode, children: Element) -> Element {
             style { "data-aeon-default-styles": "included", "{HANDCASH_AEON_CSS.as_str()}" }
         }
         div {
-            "data-aeon-theme": AeonTheme::Handcash.as_str(),
+            "data-aeon-theme": "handcash",
             "data-aeon-mode": mode.as_str(),
             {children}
         }
@@ -346,13 +346,28 @@ fn desktop_webview_css() -> String {
 }
 
 /// Register bundled HandCash display fonts with `aeon-native` so Parley resolves `'Syncopate'`
-/// identically in live `handcash-aeon`, headless `handcash-rsi`, and unit tests.
+/// identically in live `handcash-aeon`, headless `handcash-rsi`, mobile Android/iOS, and unit tests.
 pub fn register_bundled_fonts() {
     #[cfg(feature = "aeon")]
     {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             aeon_native::register_font_bytes(SYNCOPATE_BOLD_TTF);
+            #[cfg(target_os = "android")]
+            {
+                for path in [
+                    "/system/fonts/Roboto-Regular.ttf",
+                    "/system/fonts/Roboto-Medium.ttf",
+                    "/system/fonts/Roboto-Bold.ttf",
+                    "/system/fonts/Roboto-Italic.ttf",
+                    "/system/fonts/DroidSansMono.ttf",
+                    "/system/fonts/RobotoMono-Regular.ttf",
+                ] {
+                    if let Ok(bytes) = std::fs::read(path) {
+                        aeon_native::register_font_data(bytes);
+                    }
+                }
+            }
         });
     }
 }

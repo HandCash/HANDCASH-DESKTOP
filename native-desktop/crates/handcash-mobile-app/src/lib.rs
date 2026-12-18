@@ -1,0 +1,341 @@
+// Copyright HandCash. Licensed under the Apache License, Version 2.0.
+//! Pure-Rust native mobile entrypoint hosting the shared `HandCashTreeApp` (`handcash-app` +
+//! `aeon-native`) on Android (`GameActivity` `cdylib`) and iOS (`staticlib`, Phase 5).
+//!
+//! Storage invariant (upgrade-safe with `HANDCASH-MOBILE` Capacitor installs):
+//! - `user_data_dir` = Android `Context.getFilesDir()`
+//! - `durable_dir` = `Context.getFilesDir()/durable` (exact `DurableStorePlugin.java` layout)
+//! - `brc39_archive_dir` = `Context.getNoBackupFilesDir()/brc39-archive` (exact `Brc39ArchivePlugin.java` layout)
+//! Existing wallet vaults and durable records are read in place and never moved, merged, or deleted.
+
+use handcash_platform::{AppPaths, PlatformHost};
+use handcash_shell::paths::{set_mobile_paths, MobilePathOverrides};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock, RwLock};
+
+/// Android `AppPaths` matching the existing Capacitor `HANDCASH-MOBILE` directory layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AndroidAppPaths {
+    files_dir: PathBuf,
+    no_backup_dir: Option<PathBuf>,
+}
+
+impl AndroidAppPaths {
+    /// Construct paths from Android `Context.getFilesDir()` and optional `Context.getNoBackupFilesDir()`.
+    pub fn new(files_dir: PathBuf, no_backup_dir: Option<PathBuf>) -> Result<Self, String> {
+        if files_dir.as_os_str().is_empty() {
+            return Err("Android files_dir must not be empty".into());
+        }
+        let no_backup_dir = no_backup_dir.filter(|p| !p.as_os_str().is_empty());
+        Ok(Self {
+            files_dir,
+            no_backup_dir,
+        })
+    }
+
+    /// Local append-only BRC-39 archive root (`getNoBackupFilesDir()/brc39-archive`, falling back
+    /// to `getFilesDir()/brc39-archive` if the host only supplied `getFilesDir()`).
+    pub fn brc39_archive_dir(&self) -> PathBuf {
+        self.no_backup_dir
+            .as_ref()
+            .unwrap_or(&self.files_dir)
+            .join("brc39-archive")
+    }
+}
+
+impl AppPaths for AndroidAppPaths {
+    fn user_data_dir(&self) -> PathBuf {
+        self.files_dir.clone()
+    }
+
+    fn durable_dir(&self) -> PathBuf {
+        self.files_dir.join("durable")
+    }
+}
+
+fn injected_paths_slot() -> &'static RwLock<Option<AndroidAppPaths>> {
+    static SLOT: OnceLock<RwLock<Option<AndroidAppPaths>>> = OnceLock::new();
+    SLOT.get_or_init(|| RwLock::new(None))
+}
+
+fn platform_host_slot() -> &'static RwLock<Option<PlatformHost>> {
+    static SLOT: OnceLock<RwLock<Option<PlatformHost>>> = OnceLock::new();
+    SLOT.get_or_init(|| RwLock::new(None))
+}
+
+/// Record Android paths supplied by `HandCashActivity.onCreate` via JNI before `android_main`.
+pub fn store_injected_android_paths(paths: AndroidAppPaths) {
+    if let Ok(mut guard) = injected_paths_slot().write() {
+        *guard = Some(paths);
+    }
+}
+
+/// Read any Android paths previously injected via JNI.
+pub fn injected_android_paths() -> Option<AndroidAppPaths> {
+    injected_paths_slot().read().ok().and_then(|g| g.clone())
+}
+
+/// Resolve Android `AppPaths`, preferring explicit JNI `getFilesDir()` / `getNoBackupFilesDir()`
+/// and falling back to `AndroidApp::internal_data_path()` (`getFilesDir()`). Fails closed when
+/// neither is present so Rust never invents a desktop or external-storage path on Android.
+pub fn resolve_android_app_paths(
+    injected: Option<AndroidAppPaths>,
+    internal_data_path: Option<PathBuf>,
+) -> Result<AndroidAppPaths, String> {
+    if let Some(paths) = injected {
+        return Ok(paths);
+    }
+    let files_dir = internal_data_path
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "Android Context.getFilesDir() was not injected and AndroidApp::internal_data_path() is unavailable".to_string())?;
+    AndroidAppPaths::new(files_dir, None)
+}
+
+/// Inject `AndroidAppPaths` into `handcash_shell::paths` (`MobilePathOverrides`) and construct
+/// the fail-closed [`PlatformHost`] bound to those paths.
+pub fn install_android_app_paths(paths: AndroidAppPaths) -> PlatformHost {
+    let overrides = MobilePathOverrides {
+        user_data_dir: paths.user_data_dir(),
+        durable_dir: paths.durable_dir(),
+        brc39_archive_dir: paths.brc39_archive_dir(),
+    };
+    set_mobile_paths(overrides);
+    let host = PlatformHost::with_paths(Arc::new(paths));
+    if let Ok(mut guard) = platform_host_slot().write() {
+        *guard = Some(host.clone());
+    }
+    host
+}
+
+/// Return the installed mobile [`PlatformHost`], if initialized.
+pub fn installed_platform_host() -> Option<PlatformHost> {
+    platform_host_slot().read().ok().and_then(|g| g.clone())
+}
+
+#[cfg(target_os = "android")]
+mod android_entry {
+    use super::*;
+    use handcash_app::{AppServices, StartupPhase};
+    use jni::objects::{JClass, JString};
+    use jni::sys::jfloat;
+    use jni::JNIEnv;
+    use std::io::Write;
+    use std::time::Instant;
+
+    fn install_mobile_crash_log(user_data_dir: PathBuf) {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let dir = user_data_dir.join("logs");
+            let _ = std::fs::create_dir_all(&dir);
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("handcash-mobile-crash.log"))
+            {
+                let _ = writeln!(file, "{info}\n{}", std::backtrace::Backtrace::force_capture());
+            }
+            default_hook(info);
+        }));
+    }
+
+    /// Called by `io.handcash.mobile.HandCashActivity.onCreate()` before `super.onCreate()`
+    /// to inject `Context.getFilesDir()` and `Context.getNoBackupFilesDir()`.
+    #[no_mangle]
+    pub extern "system" fn Java_io_handcash_mobile_HandCashActivity_nativeSetAppPaths(
+        mut env: JNIEnv,
+        _class: JClass,
+        files_dir: JString,
+        no_backup_dir: JString,
+    ) {
+        let files: String = match env.get_string(&files_dir) {
+            Ok(s) => s.into(),
+            Err(_) => return,
+        };
+        let no_backup: Option<PathBuf> = if no_backup_dir.is_null() {
+            None
+        } else {
+            env.get_string(&no_backup_dir)
+                .ok()
+                .map(|s| PathBuf::from(String::from(s)))
+        };
+        if let Ok(paths) = AndroidAppPaths::new(PathBuf::from(files), no_backup) {
+            store_injected_android_paths(paths.clone());
+            let _ = install_android_app_paths(paths);
+        }
+    }
+
+    /// Called by `io.handcash.mobile.HandCashActivity` when Android `WindowInsetsCompat`
+    /// (system bars, display cutout, or IME soft keyboard) changes, in logical dp.
+    #[no_mangle]
+    pub extern "system" fn Java_io_handcash_mobile_HandCashActivity_nativeSetViewportInsets(
+        _env: JNIEnv,
+        _class: JClass,
+        safe_top: jfloat,
+        safe_right: jfloat,
+        safe_bottom: jfloat,
+        safe_left: jfloat,
+        ime_bottom: jfloat,
+    ) {
+        let safe = aeon_native::InsetEdges::new(
+            safe_top.max(0.0),
+            safe_right.max(0.0),
+            safe_bottom.max(0.0),
+            safe_left.max(0.0),
+        );
+        let keyboard = aeon_native::InsetEdges::new(0.0, 0.0, ime_bottom.max(0.0), 0.0);
+        aeon_native::set_viewport_insets(aeon_native::ViewportInsets::new(safe, keyboard));
+    }
+
+    /// Android `GameActivity` native entrypoint launched by `android-activity`.
+    #[no_mangle]
+    pub fn android_main(app: aeon_native::AndroidApp) {
+        let paths = match resolve_android_app_paths(
+            injected_android_paths(),
+            app.internal_data_path(),
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("[handcash-mobile] fatal: {err}");
+                panic!("HandCash mobile storage initialization failed: {err}");
+            }
+        };
+        let host = install_android_app_paths(paths);
+        install_mobile_crash_log(host.paths.user_data_dir());
+        handcash_app::theme::register_bundled_fonts();
+
+        let t0 = Instant::now();
+        let (tx, rx) = tokio::sync::watch::channel(StartupPhase::Loading {
+            label: "Starting HandCash…",
+            step: 0,
+            total: 3,
+        });
+
+        std::thread::Builder::new()
+            .name("handcash-mobile-bootstrap".into())
+            .spawn(move || {
+                let res = AppServices::open_default_with_progress(|label, step, total| {
+                    eprintln!(
+                        "[mobile-startup] phase {step}/{total}: {label} ({}ms)",
+                        t0.elapsed().as_millis()
+                    );
+                    let _ = tx.send(StartupPhase::Loading { label, step, total });
+                });
+                match res {
+                    Ok(services) => {
+                        eprintln!("[mobile-startup] ready ({}ms)", t0.elapsed().as_millis());
+                        let _ = tx.send(StartupPhase::Ready(services));
+                    }
+                    Err(err) => {
+                        eprintln!("[mobile-startup] failed ({}ms): {err}", t0.elapsed().as_millis());
+                        let _ = tx.send(StartupPhase::Failed(err));
+                    }
+                }
+            })
+            .expect("spawn HandCash mobile bootstrap thread");
+
+        let config = aeon_native::AeonAppConfig {
+            title: "HandCash".to_string(),
+            app_id: Some("io.handcash.mobile".to_string()),
+            icon: None,
+            width: 390.0,
+            height: 844.0,
+            ..Default::default()
+        };
+
+        aeon_native::run_tree_app_android(
+            handcash_app::native_ui::HandCashTreeApp::from_startup_rx(rx),
+            config,
+            app,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use handcash_shell::durable::DurableStore;
+    use handcash_shell::paths::{brc39_archive_dir, clear_mobile_paths, durable_dir_override, user_data_dir};
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static PATH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("hc-mobile-app-{tag}-{nanos}"))
+    }
+
+    #[test]
+    fn android_app_paths_match_capacitor_layout() {
+        let files = PathBuf::from("/data/user/0/io.handcash.mobile/files");
+        let no_backup = PathBuf::from("/data/user/0/io.handcash.mobile/no_backup");
+        let paths = AndroidAppPaths::new(files.clone(), Some(no_backup.clone())).unwrap();
+
+        assert_eq!(paths.user_data_dir(), files);
+        assert_eq!(paths.durable_dir(), files.join("durable"));
+        assert_eq!(paths.brc39_archive_dir(), no_backup.join("brc39-archive"));
+
+        let fallback = AndroidAppPaths::new(files.clone(), None).unwrap();
+        assert_eq!(fallback.durable_dir(), files.join("durable"));
+        assert_eq!(fallback.brc39_archive_dir(), files.join("brc39-archive"));
+
+        assert!(AndroidAppPaths::new(PathBuf::new(), None).is_err());
+    }
+
+    #[test]
+    fn resolve_android_app_paths_prefers_jni_falls_back_and_fails_closed() {
+        let jni_files = PathBuf::from("/data/user/0/io.handcash.mobile/files");
+        let jni_no_backup = PathBuf::from("/data/user/0/io.handcash.mobile/no_backup");
+        let jni = AndroidAppPaths::new(jni_files.clone(), Some(jni_no_backup.clone())).unwrap();
+        let resolved = resolve_android_app_paths(
+            Some(jni.clone()),
+            Some(PathBuf::from("/fallback/files")),
+        )
+        .unwrap();
+        assert_eq!(resolved, jni);
+
+        let fallback = resolve_android_app_paths(None, Some(jni_files.clone())).unwrap();
+        assert_eq!(fallback.user_data_dir(), jni_files);
+        assert_eq!(fallback.durable_dir(), jni_files.join("durable"));
+
+        assert!(resolve_android_app_paths(None, None).is_err());
+        assert!(resolve_android_app_paths(None, Some(PathBuf::new())).is_err());
+    }
+
+    #[test]
+    fn install_android_app_paths_redirects_shell_and_preserves_capacitor_vault() {
+        let _guard = PATH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_mobile_paths();
+
+        let root = temp_root("capacitor-preserve");
+        let files_dir = root.join("files");
+        let durable_dir = files_dir.join("durable");
+        let no_backup_dir = root.join("no_backup");
+        std::fs::create_dir_all(&durable_dir).unwrap();
+
+        // Simulate an existing Capacitor DurableStorePlugin vault file on disk.
+        let vault_sentinel = r#"{"version":1,"sentinel":"capacitor-existing"}"#;
+        std::fs::write(durable_dir.join("handcash.brc100.vault.v1"), vault_sentinel).unwrap();
+
+        let paths = AndroidAppPaths::new(files_dir.clone(), Some(no_backup_dir.clone())).unwrap();
+        let host = install_android_app_paths(paths);
+        assert_eq!(host.paths.user_data_dir(), files_dir);
+        assert_eq!(host.paths.durable_dir(), durable_dir);
+        assert_eq!(user_data_dir(), files_dir);
+        assert_eq!(durable_dir_override(), Some(durable_dir.clone()));
+        assert_eq!(brc39_archive_dir(), no_backup_dir.join("brc39-archive"));
+
+        // Opening DurableStore::open_default() reads the existing Capacitor vault in place
+        // without moving, merging, or modifying it.
+        let store = DurableStore::open_default().unwrap();
+        assert_eq!(store.dir(), durable_dir.as_path());
+        assert!(store.has_vault_file());
+        assert_eq!(store.get("handcash.brc100.vault.v1").as_deref(), Some(vault_sentinel));
+
+        clear_mobile_paths();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

@@ -75,7 +75,7 @@ fn TitlebarBrandHarness() -> Element {
     let scoped: &str = &SCOPED_SHEETS;
     rsx! {
         AeonThemeProvider {
-            theme: AeonTheme::Handcash,
+            theme: AeonTheme::Emerald,
             mode: AeonMode::Dark,
             style { "{scoped}" }
             style { "{theme_css}" }

@@ -140,7 +140,7 @@ pub fn Dashboard(
     let mut friends_query = section_queries.friends;
     let mut apps_query = section_queries.apps;
     let mut browser_tabs = use_hook(|| Signal::new(BrowserTabsStore::new()));
-    #[cfg(feature = "aeon")]
+    #[cfg(feature = "aeon-servo")]
     let servo_host = try_use_context::<crate::servo_browser::ServoBrowserHost>();
     use_effect(move || {
         if let Some(NavChild::AppBrowser { origin, name, url }) = nav_child.read().clone() {
@@ -1090,7 +1090,7 @@ pub fn Dashboard(
                                     let tab_name = tab.name.clone();
                                     let tab_entry_url = tab.entry_url.clone();
                                     let tab_surface_id = tab.surface_id.clone();
-                                    #[cfg(feature = "aeon")]
+                                    #[cfg(feature = "aeon-servo")]
                                     let servo_close_tab = servo_host.clone();
                                     rsx! {
                                         div {
@@ -1130,7 +1130,7 @@ pub fn Dashboard(
                                                         }));
                                                     })),
                                                     on_close: Some(EventHandler::new(move |close_origin: String| {
-                                                        #[cfg(feature = "aeon")]
+                                                        #[cfg(feature = "aeon-servo")]
                                                         if let Some(ref host) = servo_close_tab {
                                                             host.close_tab(&crate::browser_tabs::surface_id_for_origin(&close_origin));
                                                         }
@@ -1177,7 +1177,7 @@ pub fn Dashboard(
                                         }
                                     },
                                     on_close: move |close_origin: String| {
-                                        #[cfg(feature = "aeon")]
+                                        #[cfg(feature = "aeon-servo")]
                                         if let Some(ref host) = servo_host {
                                             host.close_tab(&crate::browser_tabs::surface_id_for_origin(&close_origin));
                                         }

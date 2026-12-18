@@ -3536,7 +3536,7 @@ mod burn_economics_ts_port_tests {
         let mut dom = VirtualDom::new(native_collectables_layout);
         let mut tree = AeonTree::new();
         dom.rebuild(&mut TreeMutationWriter::new(&mut tree));
-        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Emerald, aeon_native::AeonMode::Dark);
         let mut engine = LayoutEngine::new();
         let start = std::time::Instant::now();
         let layout = engine.compute(&tree.nodes, tree.root, 1120.0, 760.0, &tokens);
@@ -3597,7 +3597,7 @@ mod burn_economics_ts_port_tests {
         let mut dom = VirtualDom::new(native_collectables_layout);
         let mut tree = AeonTree::new();
         dom.rebuild(&mut TreeMutationWriter::new(&mut tree));
-        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Emerald, aeon_native::AeonMode::Dark);
         let mut engine = LayoutEngine::new();
         let layout = engine.compute(&tree.nodes, tree.root, 1120.0, 760.0, &tokens);
 
@@ -3730,7 +3730,7 @@ mod burn_economics_ts_port_tests {
         let mut dom = VirtualDom::new(facepile_and_modal_scene);
         let mut tree = AeonTree::new();
         dom.rebuild(&mut TreeMutationWriter::new(&mut tree));
-        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Emerald, aeon_native::AeonMode::Dark);
         let mut engine = LayoutEngine::new();
         let layout = engine.compute(&tree.nodes, tree.root, 1120.0, 760.0, &tokens);
 
@@ -4136,7 +4136,7 @@ mod burn_economics_ts_port_tests {
         }).expect("action bar footer must render");
         assert_eq!(footer.attr("data-cta"), Some("danger"), "Confirm burn dock must highlight danger CTA");
 
-        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Emerald, aeon_native::AeonMode::Dark);
         let mut engine = LayoutEngine::new();
         let layout = engine.compute(&tree.nodes, tree.root, 760.0, 640.0, &tokens);
         let rect_of = |cls: &str| {
@@ -4302,7 +4302,7 @@ mod burn_economics_ts_port_tests {
                 for _ in 0..4 {
                     dom.render_immediate(&mut TreeMutationWriter::new(&mut tree));
                 }
-                let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+                let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Emerald, aeon_native::AeonMode::Dark);
                 let mut engine = LayoutEngine::new();
                 let layout = engine.compute(&tree.nodes, tree.root, viewport_w, 640.0, &tokens);
 
@@ -4372,7 +4372,7 @@ mod burn_economics_ts_port_tests {
             let mut dom = VirtualDom::new_with_props(ToastScene, ToastProps { title: title.into(), body: body.into(), card_w });
             let mut tree = AeonTree::new();
             dom.rebuild(&mut TreeMutationWriter::new(&mut tree));
-            let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+            let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Emerald, aeon_native::AeonMode::Dark);
             let mut engine = LayoutEngine::new();
             let layout = engine.compute(&tree.nodes, tree.root, card_w, 300.0, &tokens);
             let find_r = |cls: &str| {
@@ -4448,7 +4448,7 @@ mod burn_economics_ts_port_tests {
             dom.provide_root_context(Arc::clone(&services));
             let mut tree = AeonTree::new();
             dom.rebuild(&mut TreeMutationWriter::new(&mut tree));
-            let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+            let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Emerald, aeon_native::AeonMode::Dark);
             let mut engine = LayoutEngine::new();
             let layout = engine.compute(&tree.nodes, tree.root, viewport_w, 640.0, &tokens);
             let media_id = tree.nodes.iter().flatten()
@@ -4513,7 +4513,7 @@ mod burn_economics_ts_port_tests {
         let mut dom = VirtualDom::new(MetaScene);
         let mut tree = AeonTree::new();
         dom.rebuild(&mut TreeMutationWriter::new(&mut tree));
-        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Emerald, aeon_native::AeonMode::Dark);
         let mut engine = LayoutEngine::new();
         let layout = engine.compute(&tree.nodes, tree.root, 480.0, 420.0, &tokens);
         for cls in ["test-dd-basket", "test-dd-col"] {

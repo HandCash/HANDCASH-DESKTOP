@@ -465,7 +465,7 @@ pub fn AppBrowserTabSwitcher(
     }
 }
 
-#[cfg(feature = "aeon")]
+#[cfg(feature = "aeon-servo")]
 fn map_mouse_button(btn: Option<dioxus::html::input_data::MouseButton>) -> aeon_servo::WebViewPointerButton {
     use dioxus::html::input_data::MouseButton;
     match btn {
@@ -477,7 +477,7 @@ fn map_mouse_button(btn: Option<dioxus::html::input_data::MouseButton>) -> aeon_
     }
 }
 
-#[cfg(feature = "aeon")]
+#[cfg(feature = "aeon-servo")]
 fn map_modifiers(mods: Modifiers) -> aeon_servo::WebViewModifiers {
     aeon_servo::WebViewModifiers {
         shift: mods.contains(Modifiers::SHIFT),
@@ -487,7 +487,7 @@ fn map_modifiers(mods: Modifiers) -> aeon_servo::WebViewModifiers {
     }
 }
 
-#[cfg(feature = "aeon")]
+#[cfg(feature = "aeon-servo")]
 fn map_key_event(ev: &KeyboardEvent) -> aeon_servo::WebViewKeyEvent {
     let key_str = ev.key().to_string();
     let text = match ev.key() {
@@ -520,7 +520,7 @@ pub fn AppBrowserPanel(
     #[props(default)] on_close: Option<EventHandler<String>>,
 ) -> Element {
     let _ = auto_launch_in_app;
-    #[cfg(feature = "aeon")]
+    #[cfg(feature = "aeon-servo")]
     let servo = try_use_context::<crate::servo_browser::ServoBrowserHost>();
     let browser_chart = use_aeon_machine::<AppBrowserMachine>();
     let page_chart = use_aeon_machine_with::<AppBrowserPageMachine>(AppBrowserPageInput {
@@ -529,7 +529,7 @@ pub fn AppBrowserPanel(
     });
     let address_synced_url =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(String::new())));
-    #[cfg(feature = "aeon")]
+    #[cfg(feature = "aeon-servo")]
     let servo_opened_key =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Option::<(String, String)>::None)));
     let _ = page_chart.context().webview_rev;
@@ -636,7 +636,7 @@ pub fn AppBrowserPanel(
     let gpu_surface_id = surface_id.unwrap_or_else(|| surface_id_for_origin(&origin));
 
     // Open/attach Servo surface once per (surface_id, safe_url) and sync visibility.
-    #[cfg(feature = "aeon")]
+    #[cfg(feature = "aeon-servo")]
     {
         let servo_open = servo.clone();
         let sid_open = gpu_surface_id.clone();
@@ -731,7 +731,7 @@ pub fn AppBrowserPanel(
             });
         }
     }
-    #[cfg(not(feature = "aeon"))]
+    #[cfg(not(feature = "aeon-servo"))]
     let _ = (visible, on_preview);
     let show_address_form = page_ctx.editing_address || is_blank_home;
 
@@ -739,7 +739,7 @@ pub fn AppBrowserPanel(
     let ext_url_fail = display_url.clone();
     let nav_origin = origin.clone();
     let progress_style = progress.map(|p| format!("width: {}%;", p.max(8)));
-    #[cfg(feature = "aeon")]
+    #[cfg(feature = "aeon-servo")]
     let (
         servo_back,
         servo_fwd,
@@ -773,7 +773,7 @@ pub fn AppBrowserPanel(
         servo.clone(),
         servo.clone(),
     );
-    #[cfg(feature = "aeon")]
+    #[cfg(feature = "aeon-servo")]
     let (
         sid_back,
         sid_fwd,
@@ -822,7 +822,7 @@ pub fn AppBrowserPanel(
                         disabled: !history.back,
                         onclick: move |_| {
                             page_chart.send(AppBrowserPageEvent::Back);
-                            #[cfg(feature = "aeon")]
+                            #[cfg(feature = "aeon-servo")]
                             if let Some(ref host) = servo_back {
                                 host.go_back(&sid_back);
                             }
@@ -837,7 +837,7 @@ pub fn AppBrowserPanel(
                         disabled: !history.forward,
                         onclick: move |_| {
                             page_chart.send(AppBrowserPageEvent::Forward);
-                            #[cfg(feature = "aeon")]
+                            #[cfg(feature = "aeon-servo")]
                             if let Some(ref host) = servo_fwd {
                                 host.go_forward(&sid_fwd);
                             }
@@ -851,7 +851,7 @@ pub fn AppBrowserPanel(
                             title: "Stop loading",
                             onclick: move |_| {
                                 page_chart.send(AppBrowserPageEvent::Stop);
-                                #[cfg(feature = "aeon")]
+                                #[cfg(feature = "aeon-servo")]
                                 if let Some(ref host) = servo_stop {
                                     host.stop(&sid_stop);
                                 }
@@ -866,7 +866,7 @@ pub fn AppBrowserPanel(
                             disabled: display_url.is_empty(),
                             onclick: move |_| {
                                 page_chart.send(AppBrowserPageEvent::Reload);
-                                #[cfg(feature = "aeon")]
+                                #[cfg(feature = "aeon-servo")]
                                 if let Some(ref host) = servo_reload {
                                     host.reload(&sid_reload);
                                 }
@@ -890,7 +890,7 @@ pub fn AppBrowserPanel(
                             page_chart.send(AppBrowserPageEvent::SetEditingAddress(false));
                             browser_chart.send(AppBrowserEvent::OpenDone { ok: true, error: None });
                             if next_origin == nav_origin || nav_origin.is_empty() {
-                                #[cfg(feature = "aeon")]
+                                #[cfg(feature = "aeon-servo")]
                                 if let Some(ref host) = servo_nav {
                                     host.load_url(&sid_nav, &next_url);
                                 }
@@ -991,14 +991,16 @@ pub fn AppBrowserPanel(
                     tabindex: "0",
                     aria_busy: loading,
                     onmousemove: move |ev: MouseEvent| {
-                        #[cfg(feature = "aeon")]
+                        #[cfg(feature = "aeon-servo")]
                         if let Some(ref host) = servo_move {
                             let p = ev.element_coordinates();
                             host.pointer_move(&sid_move, p.x as f32, p.y as f32);
                         }
+                        #[cfg(not(feature = "aeon-servo"))]
+                        let _ = ev;
                     },
                     onmousedown: move |ev: MouseEvent| {
-                        #[cfg(feature = "aeon")]
+                        #[cfg(feature = "aeon-servo")]
                         if let Some(ref host) = servo_down {
                             let p = ev.element_coordinates();
                             host.set_focused(&sid_down, true);
@@ -1009,9 +1011,11 @@ pub fn AppBrowserPanel(
                                 p.y as f32,
                             );
                         }
+                        #[cfg(not(feature = "aeon-servo"))]
+                        let _ = ev;
                     },
                     onmouseup: move |ev: MouseEvent| {
-                        #[cfg(feature = "aeon")]
+                        #[cfg(feature = "aeon-servo")]
                         if let Some(ref host) = servo_up {
                             let p = ev.element_coordinates();
                             host.pointer_up(
@@ -1021,15 +1025,17 @@ pub fn AppBrowserPanel(
                                 p.y as f32,
                             );
                         }
+                        #[cfg(not(feature = "aeon-servo"))]
+                        let _ = ev;
                     },
                     onmouseleave: move |_| {
-                        #[cfg(feature = "aeon")]
+                        #[cfg(feature = "aeon-servo")]
                         if let Some(ref host) = servo_leave {
                             host.pointer_leave(&sid_leave);
                         }
                     },
                     onwheel: move |ev: WheelEvent| {
-                        #[cfg(feature = "aeon")]
+                        #[cfg(feature = "aeon-servo")]
                         if let Some(ref host) = servo_wheel {
                             let d = ev.delta().strip_units();
                             let p = ev.element_coordinates();
@@ -1042,28 +1048,34 @@ pub fn AppBrowserPanel(
                                 map_modifiers(ev.modifiers()),
                             );
                         }
+                        #[cfg(not(feature = "aeon-servo"))]
+                        let _ = ev;
                     },
                     onkeydown: move |ev: KeyboardEvent| {
-                        #[cfg(feature = "aeon")]
+                        #[cfg(feature = "aeon-servo")]
                         if let Some(ref host) = servo_kd {
                             ev.prevent_default();
                             host.key_down(&sid_kd, map_key_event(&ev));
                         }
+                        #[cfg(not(feature = "aeon-servo"))]
+                        let _ = ev;
                     },
                     onkeyup: move |ev: KeyboardEvent| {
-                        #[cfg(feature = "aeon")]
+                        #[cfg(feature = "aeon-servo")]
                         if let Some(ref host) = servo_ku {
                             host.key_up(&sid_ku, map_key_event(&ev));
                         }
+                        #[cfg(not(feature = "aeon-servo"))]
+                        let _ = ev;
                     },
                     onfocus: move |_| {
-                        #[cfg(feature = "aeon")]
+                        #[cfg(feature = "aeon-servo")]
                         if let Some(ref host) = servo_focus {
                             host.set_focused(&sid_focus, true);
                         }
                     },
                     onblur: move |_| {
-                        #[cfg(feature = "aeon")]
+                        #[cfg(feature = "aeon-servo")]
                         if let Some(ref host) = servo_blur {
                             host.set_focused(&sid_blur, false);
                         }
@@ -1079,7 +1091,7 @@ pub fn AppBrowserPanel(
                                 class: "btn btn-primary",
                                 onclick: move |_| {
                                     page_chart.send(AppBrowserPageEvent::Retry);
-                                    #[cfg(feature = "aeon")]
+                                    #[cfg(feature = "aeon-servo")]
                                     if let Some(ref host) = servo_retry {
                                         host.reload(&sid_retry);
                                     }

@@ -42,7 +42,7 @@ fn StatusPillHarness(state: WalletStatusState) -> Element {
     let scoped: &str = &SCOPED_SHEETS;
     rsx! {
         AeonThemeProvider {
-            theme: AeonTheme::Handcash,
+            theme: AeonTheme::Emerald,
             mode: aeon_ui::AeonMode::Dark,
             style { "{scoped}" }
             style { "{theme_css}" }

@@ -317,7 +317,7 @@ mod tests {
     #[cfg(feature = "aeon")]
     #[test]
     fn grid_app_shell_and_inset_toast_resolve_in_aeon_native() {
-        use aeon_ui::{app_shell, toast, AeonMode, AeonTheme};
+        use aeon_ui::{app_shell, toast, AeonMode};
         use aeon_ui::aeon_primitives::AsideState;
         use dioxus::prelude::*;
 
@@ -330,7 +330,7 @@ mod tests {
                 div {
                     class: "hc-root",
                     "data-hc": "",
-                    "data-aeon-theme": AeonTheme::Handcash.as_str(),
+                    "data-aeon-theme": "handcash",
                     "data-aeon-mode": AeonMode::Dark.as_str(),
                     app_shell::Root {
                         aside: AsideState::Collapsed,

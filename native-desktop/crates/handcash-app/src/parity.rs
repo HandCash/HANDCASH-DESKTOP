@@ -800,7 +800,7 @@ mod tests {
         let mut tree = AeonTree::new();
         dom.rebuild(&mut TreeMutationWriter::new(&mut tree));
         let mut engine = LayoutEngine::new();
-        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Emerald, aeon_native::AeonMode::Dark);
         let layout = engine.compute(&tree.nodes, tree.root, 1120.0, 760.0, &tokens);
         let options: Vec<_> = tree.nodes.iter().flatten()
             .filter(|n| n.attr("role") == Some("option")).map(|n| n.id).collect();
@@ -1054,7 +1054,7 @@ mod tests {
         let mut tree = AeonTree::new();
         dom.rebuild(&mut TreeMutationWriter::new(&mut tree));
         let mut engine = LayoutEngine::new();
-        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Handcash, aeon_native::AeonMode::Dark);
+        let tokens = aeon_native::theme::tokens_for(aeon_native::AeonTheme::Emerald, aeon_native::AeonMode::Dark);
         let layout = engine.compute(&tree.nodes, tree.root, 720.0, 640.0, &tokens);
         let trigger = tree.nodes.iter().flatten()
             .find(|n| n.attr("aria-controls") == Some("settings-fiat-dropdown")).unwrap();

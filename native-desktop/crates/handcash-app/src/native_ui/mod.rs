@@ -400,6 +400,8 @@ pub struct HandCashTreeApp {
     /// Wallet snapshots read off the UI thread by the refresh loop in `ensure_patch_watcher`.
     snap_async_tx: std::sync::mpsc::Sender<WalletSnapshot>,
     snap_async_rx: std::sync::mpsc::Receiver<WalletSnapshot>,
+    /// Timestamp recorded on `NativeEvent::Suspended` so mobile resumes after >15 s trip BRC-249 holding freshness.
+    suspended_at_ms: Option<u64>,
 }
 
 enum SwapAsyncEvent {
@@ -507,6 +509,7 @@ impl HandCashTreeApp {
                 let (_tx, rx) = std::sync::mpsc::channel();
                 rx
             },
+            suspended_at_ms: None,
         };
         let (swap_tx, swap_rx) = std::sync::mpsc::channel();
         app.swap_async_tx = swap_tx;
@@ -653,6 +656,31 @@ impl HandCashTreeApp {
             }
         }
         changed
+    }
+
+    /// Handle mobile lifecycle suspension (`NativeEvent::Suspended`): record suspend timestamp
+    /// and mark the window hidden for auto-lock without resetting app state.
+    pub fn on_mobile_suspended_at(&mut self, now_ms: u64) -> bool {
+        self.suspended_at_ms = Some(now_ms);
+        self.on_window_focus_at(false, now_ms)
+    }
+
+    /// Handle mobile lifecycle resume (`NativeEvent::Resumed`): if suspended longer than the
+    /// BRC-249 suspension gap (>15 s), mark a holding-freshness gap so `spendGuard` performs
+    /// `ensure_holding_fresh` before any spend.
+    pub fn on_mobile_resumed_at(&mut self, now_ms: u64) -> bool {
+        let gap_ms = self
+            .suspended_at_ms
+            .take()
+            .map(|started| now_ms.saturating_sub(started))
+            .unwrap_or(0);
+        if gap_ms > handcash_engine::layers::SUSPENSION_GAP_MS {
+            if let Some(ref svc) = self.services {
+                svc.engine
+                    .record_holding_gap(handcash_engine::layers::FreshnessGap::ServePause);
+            }
+        }
+        self.on_window_focus_at(true, now_ms)
     }
 
     /// Lock the unlocked session immediately if the idle or hidden-window grace deadline has elapsed (HC-S45-02).
@@ -2962,6 +2990,20 @@ impl AeonTreeApp for HandCashTreeApp {
                     EventResponse::ignored()
                 }
             }
+            NativeEvent::Suspended => {
+                if self.on_mobile_suspended_at(now) {
+                    EventResponse::rebuild()
+                } else {
+                    EventResponse::ignored()
+                }
+            }
+            NativeEvent::Resumed => {
+                if self.on_mobile_resumed_at(now) {
+                    EventResponse::rebuild()
+                } else {
+                    EventResponse::ignored()
+                }
+            }
             NativeEvent::Wake => {
                 let mut changed = self.check_auto_lock_at(now);
                 if self.sync_from_startup_rx() {
@@ -4340,6 +4382,35 @@ mod tests {
         let recover_btn = find_button_by_text(&host, "Recover transaction");
         click_node(&mut host, recover_btn);
         assert!(tree_contains_text(&host, "Enter a 64-character hexadecimal transaction ID."));
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mobile_suspend_resume_over_15s_trips_holding_freshness_while_preserving_state() {
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("mobile-suspend");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (_sum, _phrase) = svc.create_vault("alice", "StrongPass1234!", "main").unwrap();
+        let mut app = HandCashTreeApp::with_services(svc.clone());
+
+        // Mark holding freshly checked, then simulate a short suspend (<15 s): remains fresh.
+        let status_before = svc.engine.status();
+        let account_id = status_before["activeAccount"].as_str().unwrap().to_string();
+        let gen = status_before["generation"].as_u64().unwrap();
+        svc.engine.record_holding_checked_for(&account_id, gen, 1_000);
+        assert_eq!(svc.engine.status()["holdingNeedsCheck"], false);
+
+        app.on_mobile_suspended_at(10_000);
+        app.on_mobile_resumed_at(20_000);
+        assert_eq!(svc.engine.status()["holdingNeedsCheck"], false);
+
+        // Simulate a suspend longer than 15 s (BRC-249 suspension gap): must trip freshness.
+        app.on_mobile_suspended_at(30_000);
+        app.on_mobile_resumed_at(50_000);
+        assert_eq!(svc.engine.status()["holdingNeedsCheck"], true);
+        assert!(app.session.is_some(), "app session state survives suspend/resume");
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);

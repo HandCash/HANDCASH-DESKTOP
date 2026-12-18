@@ -40,7 +40,7 @@ mod parity;
 pub mod platform;
 pub mod scan_login;
 pub mod service_directory;
-#[cfg(feature = "aeon")]
+#[cfg(feature = "aeon-servo")]
 pub mod servo_browser;
 pub mod shell;
 pub mod solana;

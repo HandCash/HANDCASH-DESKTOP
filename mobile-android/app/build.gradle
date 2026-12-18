@@ -1,0 +1,60 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'io.handcash.mobile'
+    compileSdk 35
+    ndkVersion '27.2.12479018'
+
+    buildFeatures {
+        prefab true
+        buildConfig true
+    }
+
+    defaultConfig {
+        // Preserve exact Capacitor applicationId for future v3-lineage in-place upgrades.
+        applicationId 'io.handcash.mobile'
+        minSdk 29
+        targetSdk 35
+        versionCode 1
+        versionName '0.1.0-rust-dev'
+
+        ndk {
+            abiFilters 'arm64-v8a', 'x86_64'
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // Mandatory for 16 KB ELF page alignment on Android 15+ (uncompressed aligned .so).
+            useLegacyPackaging = false
+        }
+    }
+
+    buildTypes {
+        debug {
+            debuggable true
+        }
+        release {
+            // Never sign release APKs automatically from dev builds; v3 lineage signing
+            // belongs exclusively to release CI with verified secrets (Phase 4).
+            debuggable false
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    // Align transitive kotlin-stdlib / jdk7 / jdk8 versions across AndroidX dependencies.
+    implementation platform('org.jetbrains.kotlin:kotlin-bom:1.8.22')
+    // Required by android-activity 0.6.1 (game-activity feature in aeon-native).
+    implementation 'androidx.games:games-activity:4.4.0'
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.core:core:1.13.1'
+}

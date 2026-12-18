@@ -23,3 +23,9 @@ tsconfig.tsbuildinfo
 # local scratch
 .release-*
 .feature-peer-chat/
+.tools/
+mobile-android/.gradle/
+mobile-android/build/
+mobile-android/app/build/
+mobile-android/app/src/main/jniLibs/
+mobile-android/local.properties

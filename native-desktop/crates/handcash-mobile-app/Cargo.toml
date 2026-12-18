@@ -1,0 +1,23 @@
+# Copyright HandCash. Licensed under the Apache License, Version 2.0.
+[package]
+name = "handcash-mobile-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust native mobile entrypoint (android_main cdylib + iOS staticlib) hosting shared HandCashApp on aeon-native"
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "handcash_mobile_app"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+aeon-native.workspace = true
+handcash-app = { path = "../handcash-app", default-features = false, features = ["aeon", "mobile"] }
+handcash-platform.workspace = true
+handcash-shell.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
