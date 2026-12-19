@@ -371,6 +371,22 @@ fn brand_logo_image() -> Option<ImageAttr> {
     Some(ImageAttr::new(pixels))
 }
 
+/// Declarative onboarding fixture seed for `handcash-rsi --group onboarding`.
+#[derive(Debug, Clone, Default)]
+pub struct OnboardingRsiSeed {
+    pub mode: Option<AuthFormMode>,
+    pub handle: Option<String>,
+    pub password: Option<String>,
+    pub mnemonic: Option<String>,
+    pub error: Option<String>,
+    pub pending_backup_phrase: Option<String>,
+    pub pending_backup_copied: bool,
+    pub scan_phase: Option<ScanLoginPhase>,
+    pub unlock_opening: bool,
+    pub unlock_awaiting_device: bool,
+    pub force_locked: bool,
+}
+
 /// Pure-Rust `AeonTreeApp` hosting HandCash Desktop directly on `aeon-native`
 /// (`AeonTree` -> Taffy -> Parley -> Vello, zero Dioxus / zero WebKitGTK).
 pub struct HandCashTreeApp {
@@ -378,6 +394,7 @@ pub struct HandCashTreeApp {
     bootstrap: MachineHost<BootstrapMachine>,
     services: Option<Arc<AppServices>>,
     app_machine: MachineHost<handcash_machines::app::AppMachine>,
+    unlock_machine: MachineHost<handcash_machines::unlock::UnlockMachine>,
     session: Option<SessionSummary>,
     snap: WalletSnapshot,
     fx: FxRates,
@@ -481,6 +498,7 @@ impl HandCashTreeApp {
             bootstrap: MachineHost::default(),
             services: None,
             app_machine: MachineHost::default(),
+            unlock_machine: MachineHost::default(),
             session: None,
             snap: WalletSnapshot::default(),
             fx: FxRates::default(),
@@ -551,6 +569,50 @@ impl HandCashTreeApp {
 
     pub fn nav_section(&self) -> NavSection {
         self.nav_section
+    }
+
+    pub fn set_appearance(&mut self, pref: AppearancePreference) {
+        self.appearance = pref;
+    }
+
+    /// Seed onboarding / auth screen state for headless RSI evaluation (`handcash-rsi --group onboarding`).
+    pub fn seed_onboarding_rsi(&mut self, seed: OnboardingRsiSeed) {
+        if seed.force_locked {
+            self.session = None;
+        }
+        if let Some(mode) = seed.mode {
+            self.auth_form.mode = mode;
+        }
+        if let Some(handle) = seed.handle {
+            self.auth_form.handle = handle;
+        }
+        if let Some(password) = seed.password {
+            self.auth_form.password = password;
+        }
+        if let Some(mnemonic) = seed.mnemonic {
+            self.auth_form.mnemonic = mnemonic;
+        }
+        self.auth_form.error = seed.error;
+        self.auth_form.pending_backup_phrase = seed.pending_backup_phrase;
+        self.auth_form.pending_backup_copied = seed.pending_backup_copied;
+        if let Some(phase) = seed.scan_phase {
+            self.scan_phase = phase;
+        }
+        self.unlock_machine = MachineHost::default();
+        if seed.unlock_awaiting_device {
+            self.unlock_machine
+                .send(handcash_machines::unlock::UnlockEvent::Device {
+                    auto: false,
+                    visible: true,
+                });
+        } else if seed.unlock_opening {
+            self.unlock_machine
+                .send(handcash_machines::unlock::UnlockEvent::Change {
+                    password: "CorrectHorse123".into(),
+                });
+            self.unlock_machine
+                .send(handcash_machines::unlock::UnlockEvent::Submit);
+        }
     }
 
     fn attach_services(&mut self, services: Arc<AppServices>) {
@@ -1548,7 +1610,9 @@ impl HandCashTreeApp {
                     }
                     self.scan_phase = ScanLoginPhase::Idle;
                 }
-                if self.auth_form.mode != mode || self.auth_form.error.is_some() {
+                let unlock_was_active = *self.unlock_machine.state() != handcash_machines::unlock::UnlockState::Idle;
+                self.unlock_machine = MachineHost::default();
+                if self.auth_form.mode != mode || self.auth_form.error.is_some() || unlock_was_active {
                     self.auth_form.mode = mode;
                     self.auth_form.error = None;
                     true
@@ -1572,6 +1636,7 @@ impl HandCashTreeApp {
                 match unlock_res {
                     Ok(summary) => {
                         crate::platform::release_unlock_window_dominance();
+                        self.unlock_machine = MachineHost::default();
                         self.auth_form.password.clear();
                         self.auth_form.error = None;
                         self.snap = svc.read_snapshot();
@@ -1700,14 +1765,23 @@ impl HandCashTreeApp {
                 } else {
                     self.auth_form.handle.trim().to_string()
                 };
-                match svc.restore_vault(
-                    &handle,
-                    &self.auth_form.mnemonic,
-                    "",
-                    &self.auth_form.password,
-                    "main",
-                    handcash_primitives::keys::MnemonicScheme::Brc157,
-                ) {
+                let restore_res = match self.auth_form.mode {
+                    AuthFormMode::Key => svc
+                        .restore_vault_root_key_onboard(&handle, &self.auth_form.mnemonic, "main")
+                        .map(|(summary, _)| summary),
+                    AuthFormMode::Shares => svc
+                        .restore_vault_brc140_shares_onboard(&handle, &self.auth_form.mnemonic, "main")
+                        .map(|(summary, _)| summary),
+                    _ => svc.restore_vault(
+                        &handle,
+                        &self.auth_form.mnemonic,
+                        "",
+                        &self.auth_form.password,
+                        "main",
+                        handcash_primitives::keys::MnemonicScheme::Brc157,
+                    ),
+                };
+                match restore_res {
                     Ok(summary) => {
                         self.auth_form.password.clear();
                         self.auth_form.mnemonic.clear();
@@ -3223,7 +3297,7 @@ impl AeonTreeApp for HandCashTreeApp {
             self.permission_draft
                 .sync_for_modal(modal, self.services.as_deref());
         }
-        let resolved = read_resolved_theme();
+        let resolved = read_resolved_theme().with_preference(self.appearance);
         let theme_override = cached_theme_override_css(&resolved);
         builder.style_sheet(root, HANDCASH_AEON_CSS.as_str());
         builder.style_sheet(root, SCOPED_SHEETS.as_str());
@@ -3286,6 +3360,7 @@ impl AeonTreeApp for HandCashTreeApp {
                                 &self.auth_form,
                                 has_vault,
                                 &self.scan_phase,
+                                self.unlock_machine.snapshot(),
                                 logo,
                                 &mut self.actions,
                             );
@@ -3629,6 +3704,74 @@ mod tests {
         let retry = find_button_by_text(&host, "Retry");
         click_node(&mut host, retry);
         assert_eq!(host.app.bootstrap_state(), BootstrapState::Loading);
+    }
+
+    #[test]
+    fn onboarding_screens_project_labels_grid_tabs_unlock_progress_and_clean_copy() {
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::brc100_native::cancel_all_pending_permissions();
+        let dir = temp_dir("onboarding-rsi-unit");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let mut host = AeonTreeHost::new(HandCashTreeApp::with_services(svc), 1120.0, 760.0);
+
+        // Welcome screen has no internal renderer jargon.
+        assert!(!tree_contains_text(&host, "Aeon Native"));
+        assert!(tree_contains_text(&host, "Your keys stay on this device."));
+
+        // Restore screen has role=tablist switcher (Phrase / Shares / Key) and 3 visible labels.
+        let restore_btn = find_button_by_text(&host, "Sign in with recovery phrase");
+        click_node(&mut host, restore_btn);
+        assert!(host.session.tree.nodes.iter().flatten().any(|n| n.attr("role") == Some("tablist")));
+        assert_eq!(
+            host.session.tree.nodes.iter().flatten().filter(|n| n.tag() == Some("label")).count(),
+            3
+        );
+        let shares_tab = find_button_by_text(&host, "Shares");
+        click_node(&mut host, shares_tab);
+        assert!(tree_contains_text(&host, "BRC-140 key slices"));
+        let key_tab = find_button_by_text(&host, "Key");
+        click_node(&mut host, key_tab);
+        assert!(tree_contains_text(&host, "Emergency root key"));
+
+        // Backup screen renders structured 12-word .recovery-phrase-grid.
+        host.app.seed_onboarding_rsi(OnboardingRsiSeed {
+            mode: Some(AuthFormMode::Create),
+            pending_backup_phrase: Some("abandon ability able about above absent absorb abstract absurd abuse access accident".into()),
+            force_locked: true,
+            ..Default::default()
+        });
+        host.rebuild_view();
+        assert!(host.session.tree.nodes.iter().flatten().any(|n| n.attr("class").is_some_and(|c| c.contains("recovery-phrase-grid"))));
+        assert_eq!(
+            host.session.tree.nodes.iter().flatten().filter(|n| n.attr("class") == Some("recovery-phrase-word")).count(),
+            12
+        );
+
+        // UnlockMachine awaitingDevice progress projection & fallback.
+        host.app.seed_onboarding_rsi(OnboardingRsiSeed {
+            mode: Some(AuthFormMode::Unlock),
+            unlock_awaiting_device: true,
+            force_locked: true,
+            ..Default::default()
+        });
+        host.rebuild_view();
+        assert!(host.session.tree.nodes.iter().flatten().any(|n| n.attr("data-aeon-scope") == Some("auth-shell") && n.attr("data-aeon-state") == Some("awaitingDevice")));
+        assert!(host.session.tree.nodes.iter().flatten().any(|n| n.attr("role") == Some("progressbar")));
+        let fallback = find_button_by_text(&host, "Use password instead");
+        click_node(&mut host, fallback);
+        assert!(tree_contains_text(&host, "Unlock wallet"));
+
+        // QR ended state uses scan-ended.
+        host.app.seed_onboarding_rsi(OnboardingRsiSeed {
+            mode: Some(AuthFormMode::Signin),
+            scan_phase: Some(ScanLoginPhase::Ended { reason: crate::scan_login::ScanLoginEndReason::Expired }),
+            force_locked: true,
+            ..Default::default()
+        });
+        host.rebuild_view();
+        assert!(host.session.tree.nodes.iter().flatten().any(|n| n.attr("data-aeon-scope") == Some("auth-shell") && n.attr("data-aeon-state") == Some("scan-ended")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,0 +1,205 @@
+{
+  "group": "onboarding",
+  "themes": ["dark", "light"],
+  "widths": [1120, 420],
+  "height": 760,
+  "fixtures": [
+    {
+      "name": "onboarding/bootstrap-loading",
+      "about": "Startup bootstrap loading state with progress indicator",
+      "screen": "bootstrap-loading",
+      "expectedScope": "startup-loading",
+      "expectedState": "loading"
+    },
+    {
+      "name": "onboarding/bootstrap-error",
+      "about": "Startup bootstrap failure state with Retry CTA",
+      "screen": "bootstrap-error",
+      "expectedScope": "auth-shell",
+      "expectedState": "failed",
+      "expectAlert": true
+    },
+    {
+      "name": "onboarding/welcome",
+      "about": "Fresh install welcome / entry screen (no existing vault)",
+      "screen": "welcome",
+      "expectedScope": "auth-shell",
+      "expectedState": "entry"
+    },
+    {
+      "name": "onboarding/welcome-existing",
+      "about": "Entry screen when a vault already exists on device",
+      "screen": "welcome-existing",
+      "hasVault": true,
+      "expectedScope": "auth-shell",
+      "expectedState": "entry"
+    },
+    {
+      "name": "onboarding/create",
+      "about": "Create new wallet empty form",
+      "screen": "create",
+      "expectedScope": "auth-shell",
+      "expectedState": "create",
+      "expectLabels": true
+    },
+    {
+      "name": "onboarding/create-error",
+      "about": "Create new wallet with password validation error",
+      "screen": "create-error",
+      "expectedScope": "auth-shell",
+      "expectedState": "create",
+      "expectAlert": true,
+      "expectLabels": true
+    },
+    {
+      "name": "onboarding/backup",
+      "about": "Post-create recovery phrase backup screen (initial uncopied)",
+      "screen": "backup",
+      "expectedScope": "auth-shell",
+      "expectedState": "keys-backup",
+      "expectPhraseGrid": true
+    },
+    {
+      "name": "onboarding/backup-copied",
+      "about": "Post-create recovery phrase backup after copying",
+      "screen": "backup-copied",
+      "expectedScope": "auth-shell",
+      "expectedState": "keys-backup",
+      "expectPhraseGrid": true
+    },
+    {
+      "name": "onboarding/backup-error",
+      "about": "Post-create recovery phrase backup error when confirming before saving",
+      "screen": "backup-error",
+      "expectedScope": "auth-shell",
+      "expectedState": "keys-backup",
+      "expectAlert": true,
+      "expectPhraseGrid": true
+    },
+    {
+      "name": "onboarding/restore",
+      "about": "Restore wallet (phrase method)",
+      "screen": "restore",
+      "expectedScope": "auth-shell",
+      "expectedState": "restore",
+      "expectLabels": true,
+      "expectRestoreTabs": true
+    },
+    {
+      "name": "onboarding/restore-shares",
+      "about": "Restore wallet (BRC-140 key slices method)",
+      "screen": "restore-shares",
+      "expectedScope": "auth-shell",
+      "expectedState": "restore",
+      "expectLabels": true,
+      "expectRestoreTabs": true
+    },
+    {
+      "name": "onboarding/restore-key",
+      "about": "Restore wallet (root key method)",
+      "screen": "restore-key",
+      "expectedScope": "auth-shell",
+      "expectedState": "restore",
+      "expectLabels": true,
+      "expectRestoreTabs": true
+    },
+    {
+      "name": "onboarding/restore-error",
+      "about": "Restore wallet with invalid recovery phrase error",
+      "screen": "restore-error",
+      "expectedScope": "auth-shell",
+      "expectedState": "restore",
+      "expectAlert": true,
+      "expectLabels": true,
+      "expectRestoreTabs": true
+    },
+    {
+      "name": "onboarding/unlock",
+      "about": "Unlock existing wallet screen (password / device unlock)",
+      "screen": "unlock",
+      "hasVault": true,
+      "expectedScope": "auth-shell",
+      "expectedState": "unlock",
+      "expectLabels": true
+    },
+    {
+      "name": "onboarding/unlock-error",
+      "about": "Unlock existing wallet with wrong password error",
+      "screen": "unlock-error",
+      "hasVault": true,
+      "expectedScope": "auth-shell",
+      "expectedState": "unlock",
+      "expectAlert": true,
+      "expectLabels": true
+    },
+    {
+      "name": "onboarding/unlock-opening",
+      "about": "Unlocking / opening progress state (UnlockMachine::Opening)",
+      "screen": "unlock-opening",
+      "hasVault": true,
+      "expectedScope": "auth-shell",
+      "expectedState": "opening",
+      "expectUnlockProgress": true
+    },
+    {
+      "name": "onboarding/unlock-device",
+      "about": "Device / biometric unlock awaiting confirmation (UnlockMachine::AwaitingDevice)",
+      "screen": "unlock-device",
+      "hasVault": true,
+      "expectedScope": "auth-shell",
+      "expectedState": "awaitingDevice",
+      "expectUnlockProgress": true
+    },
+    {
+      "name": "onboarding/qr-preparing",
+      "about": "Sign in with QR preparing session loading state",
+      "screen": "qr-preparing",
+      "expectedScope": "auth-shell",
+      "expectedState": "scan"
+    },
+    {
+      "name": "onboarding/qr-scan",
+      "about": "Sign in with QR displaying scannable QR code",
+      "screen": "qr-scan",
+      "expectedScope": "auth-shell",
+      "expectedState": "scan",
+      "expectQr": true
+    },
+    {
+      "name": "onboarding/qr-comparing",
+      "about": "Sign in with QR 6-digit pairing code confirmation",
+      "screen": "qr-comparing",
+      "expectedScope": "auth-shell",
+      "expectedState": "scan-comparing"
+    },
+    {
+      "name": "onboarding/qr-confirmed",
+      "about": "Sign in with QR code confirmed, transferring vault",
+      "screen": "qr-confirmed",
+      "expectedScope": "auth-shell",
+      "expectedState": "scan-confirmed"
+    },
+    {
+      "name": "onboarding/qr-installing",
+      "about": "Sign in with QR decrypting and installing vault",
+      "screen": "qr-installing",
+      "expectedScope": "auth-shell",
+      "expectedState": "restoring"
+    },
+    {
+      "name": "onboarding/qr-ended",
+      "about": "Sign in with QR expired/ended state",
+      "screen": "qr-ended",
+      "expectedScope": "auth-shell",
+      "expectedState": "scan-ended"
+    },
+    {
+      "name": "onboarding/qr-error",
+      "about": "Sign in with QR error state",
+      "screen": "qr-error",
+      "expectedScope": "auth-shell",
+      "expectedState": "scan",
+      "expectAlert": true
+    }
+  ]
+}

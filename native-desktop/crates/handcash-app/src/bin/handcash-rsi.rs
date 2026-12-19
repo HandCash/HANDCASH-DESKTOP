@@ -971,10 +971,15 @@ fn main() -> Result<(), String> {
                 group_name = "screens".to_string();
             } else if f.starts_with("ux-flows") {
                 group_name = "ux-flows".to_string();
+            } else if f.starts_with("onboarding") {
+                group_name = "onboarding".to_string();
             }
         }
     }
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("create out dir failed: {e}"))?;
+    if group_name == "onboarding" {
+        return run_onboarding_audit(&fixture_dir, &out_dir, fixture_filter.as_deref());
+    }
     if group_name == "screens" {
         return run_screens_audit(&fixture_dir, &out_dir, fixture_filter.as_deref());
     }
@@ -3049,3 +3054,797 @@ fn eval_permission_shot(
         frame,
     })
 }
+
+// ============================================================================
+// Pure-Rust AeonTree Onboarding RSI audit (`--group onboarding`)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct OnboardingFixtureFile {
+    group: String,
+    themes: Vec<String>,
+    widths: Vec<u32>,
+    #[serde(default = "default_height")]
+    height: u32,
+    fixtures: Vec<OnboardingFixtureSpec>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OnboardingFixtureSpec {
+    name: String,
+    about: String,
+    screen: String,
+    #[serde(default)]
+    has_vault: bool,
+    expected_scope: String,
+    expected_state: String,
+    #[serde(default)]
+    expect_alert: bool,
+    #[serde(default)]
+    expect_labels: bool,
+    #[serde(default)]
+    expect_phrase_grid: bool,
+    #[serde(default)]
+    expect_restore_tabs: bool,
+    #[serde(default)]
+    expect_unlock_progress: bool,
+    #[serde(default)]
+    expect_qr: bool,
+}
+
+fn srgb_channel_to_linear(c: u8) -> f64 {
+    let s = c as f64 / 255.0;
+    if s <= 0.03928 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn pixel_rel_luminance(px: [u8; 4]) -> f64 {
+    0.2126 * srgb_channel_to_linear(px[0])
+        + 0.7152 * srgb_channel_to_linear(px[1])
+        + 0.0722 * srgb_channel_to_linear(px[2])
+}
+
+/// Estimate WCAG peak-text vs background contrast ratio inside a box (p99 vs p01 luminance).
+fn frame_box_contrast_ratio(frame: &RenderedFrame, r: RectBox) -> Option<f64> {
+    let x0 = (r.x.max(0.0).floor() as u32).min(frame.width);
+    let y0 = (r.y.max(0.0).floor() as u32).min(frame.height);
+    let x1 = (r.right().ceil() as u32).min(frame.width);
+    let y1 = (r.bottom().ceil() as u32).min(frame.height);
+    if x1 <= x0 + 2 || y1 <= y0 + 2 {
+        return None;
+    }
+    let mut lums: Vec<f64> = Vec::with_capacity(((x1 - x0) * (y1 - y0)) as usize);
+    for y in (y0 + 1)..(y1 - 1) {
+        for x in (x0 + 1)..(x1 - 1) {
+            if let Some(px) = frame.pixel(x, y) {
+                lums.push(pixel_rel_luminance(px));
+            }
+        }
+    }
+    if lums.len() < 16 {
+        return None;
+    }
+    lums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let lo = lums[lums.len() / 100];
+    let hi = lums[(lums.len() * 99 / 100).min(lums.len() - 1)];
+    Some((hi + 0.05) / (lo + 0.05))
+}
+
+fn tree_node_rect(session: &aeon_native::AeonTreeSession, id: NodeId) -> Option<RectBox> {
+    let r = session.layout.get(id)?.abs_rect;
+    Some(RectBox { x: r.x, y: r.y, w: r.width, h: r.height })
+}
+
+fn tree_is_ignorable_node(session: &aeon_native::AeonTreeSession, id: NodeId) -> bool {
+    let Some(node) = session.tree.get(id) else { return true; };
+    if matches!(node.tag(), Some("style" | "script" | "head" | "meta" | "link")) {
+        return true;
+    }
+    for anc in session.tree.ancestors(id) {
+        if let Some(an) = session.tree.get(anc) {
+            if matches!(an.tag(), Some("style" | "script")) || an.attr("hidden").is_some() {
+                return true;
+            }
+        }
+    }
+    node.attr("hidden").is_some()
+}
+
+fn tree_find_all_class(session: &aeon_native::AeonTreeSession, cls: &str) -> Vec<NodeId> {
+    session
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .filter(|n| n.attr("class").is_some_and(|c| c.split_whitespace().any(|t| t == cls)))
+        .map(|n| n.id)
+        .collect()
+}
+
+fn tree_find_by_scope(session: &aeon_native::AeonTreeSession, scope: &str) -> Option<NodeId> {
+    session
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .find(|n| n.attr("data-aeon-scope") == Some(scope))
+        .map(|n| n.id)
+}
+
+fn run_onboarding_audit(
+    fixture_dir: &Path,
+    out_dir: &Path,
+    fixture_filter: Option<&str>,
+) -> Result<(), String> {
+    let path = fixture_dir.join("onboarding.json");
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("read {} failed: {e}", path.display()))?;
+    let file: OnboardingFixtureFile = serde_json::from_str(&raw)
+        .map_err(|e| format!("parse onboarding.json failed: {e}"))?;
+
+    let mut renderer =
+        HeadlessRenderer::new().map_err(|e| format!("HeadlessRenderer::new failed: {e}"))?;
+
+    let mut evals: Vec<ScreenShotEval> = Vec::new();
+    for spec in &file.fixtures {
+        if let Some(f) = fixture_filter {
+            if !spec.name.starts_with(f) && f != file.group {
+                continue;
+            }
+        }
+        for theme in &file.themes {
+            for &width in &file.widths {
+                let ev = eval_onboarding_shot(
+                    &mut renderer,
+                    spec,
+                    theme,
+                    width,
+                    file.height,
+                    out_dir,
+                )?;
+                eprintln!(
+                    "[rsi-onboarding] {} --{}--{}  nodes={} ovf={} clip={} ovlp={} coll={} align={} vis={} comp={}",
+                    ev.fixture,
+                    ev.theme,
+                    ev.width,
+                    ev.total_nodes,
+                    ev.overflows.len(),
+                    ev.clipping.len(),
+                    ev.overlaps.len(),
+                    ev.collapsed.len(),
+                    ev.misalignments.len(),
+                    ev.visual_issues.len(),
+                    ev.component_issues.len(),
+                );
+                evals.push(ev);
+            }
+        }
+    }
+
+    let mut total_ovf = 0usize;
+    let mut total_clip = 0usize;
+    let mut total_ovlp = 0usize;
+    let mut total_coll = 0usize;
+    let mut total_align = 0usize;
+    let mut total_vis = 0usize;
+    let mut total_comp = 0usize;
+    let mut shots_json = Map::new();
+    for ev in &evals {
+        total_ovf += ev.overflows.len();
+        total_clip += ev.clipping.len();
+        total_ovlp += ev.overlaps.len();
+        total_coll += ev.collapsed.len();
+        total_align += ev.misalignments.len();
+        total_vis += ev.visual_issues.len();
+        total_comp += ev.component_issues.len();
+        let key = format!("{}--{}--{}", ev.fixture, ev.theme, ev.width);
+        shots_json.insert(
+            key,
+            json!({
+                "fixture": ev.fixture,
+                "theme": ev.theme,
+                "width": ev.width,
+                "mount_ms": (ev.mount_ms * 100.0).round() / 100.0,
+                "paint_ms": (ev.paint_ms * 100.0).round() / 100.0,
+                "total_nodes": ev.total_nodes,
+                "issues_total": ev.total_issues(),
+                "overflows": ev.overflows,
+                "clipping": ev.clipping,
+                "overlaps": ev.overlaps,
+                "collapsed": ev.collapsed,
+                "misalignments": ev.misalignments,
+                "visual_issues": ev.visual_issues,
+                "component_issues": ev.component_issues,
+            }),
+        );
+    }
+    let total_all = total_ovf + total_clip + total_ovlp + total_coll + total_align + total_vis + total_comp;
+    let scorecard = json!({
+        "group": "onboarding",
+        "total_shots": evals.len(),
+        "metrics": {
+            "total_issues": total_all,
+            "overflows": total_ovf,
+            "clipping": total_clip,
+            "overlaps": total_ovlp,
+            "collapsed": total_coll,
+            "misalignments": total_align,
+            "visual_issues": total_vis,
+            "component_issues": total_comp,
+        },
+        "ratchets": {
+            "overflows": { "actual": total_ovf, "max": 0, "pass": total_ovf == 0 },
+            "clipping": { "actual": total_clip, "max": 0, "pass": total_clip == 0 },
+            "overlaps": { "actual": total_ovlp, "max": 0, "pass": total_ovlp == 0 },
+            "collapsed": { "actual": total_coll, "max": 0, "pass": total_coll == 0 },
+            "misalignments": { "actual": total_align, "max": 0, "pass": total_align == 0 },
+            "visual_issues": { "actual": total_vis, "max": 0, "pass": total_vis == 0 },
+            "component_issues": { "actual": total_comp, "max": 0, "pass": total_comp == 0 },
+        },
+        "shots": shots_json,
+    });
+    let scorecard_path = out_dir.join("scorecard.json");
+    std::fs::write(
+        &scorecard_path,
+        serde_json::to_string_pretty(&scorecard).unwrap(),
+    )
+    .map_err(|e| format!("write scorecard failed: {e}"))?;
+    eprintln!(
+        "[rsi-onboarding] wrote {} ({} shots, total_issues={total_all})",
+        scorecard_path.display(),
+        evals.len()
+    );
+    Ok(())
+}
+
+fn eval_onboarding_shot(
+    renderer: &mut HeadlessRenderer,
+    spec: &OnboardingFixtureSpec,
+    theme: &str,
+    width: u32,
+    height: u32,
+    out_dir: &Path,
+) -> Result<ScreenShotEval, String> {
+    use aeon_native::AeonTreeHost;
+    use handcash_app::machines::AuthFormMode;
+    use handcash_app::native_ui::{HandCashTreeApp, OnboardingRsiSeed};
+    use handcash_app::scan_login::{ScanLoginEndReason, ScanLoginPhase};
+    use handcash_app::startup::StartupPhase;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let safe_name = spec.name.replace('/', "--");
+    let temp_dir = std::env::temp_dir().join(format!(
+        "hc-rsi-onb-{safe_name}-{theme}-{width}-{}-{nanos}",
+        std::process::id()
+    ));
+    let pref = if theme == "dark" {
+        AppearancePreference::Dark
+    } else {
+        AppearancePreference::Light
+    };
+
+    let t_mount = Instant::now();
+    let app = match spec.screen.as_str() {
+        "bootstrap-loading" => {
+            let (_tx, rx) = tokio::sync::watch::channel(StartupPhase::Loading {
+                label: "Opening wallet storage…",
+                step: 1,
+                total: 3,
+            });
+            let mut a = HandCashTreeApp::from_startup_rx(rx);
+            a.set_appearance(pref);
+            a
+        }
+        "bootstrap-error" => {
+            let (_tx, rx) = tokio::sync::watch::channel(StartupPhase::Failed(
+                "Could not open wallet storage: disk full".into(),
+            ));
+            let mut a = HandCashTreeApp::from_startup_rx(rx);
+            a.set_appearance(pref);
+            a
+        }
+        _ => {
+            let svc = AppServices::open_in(temp_dir.clone(), false)?;
+            svc.save_appearance(pref);
+            if spec.has_vault {
+                let _ = svc.create_vault("alice", "CorrectHorse123", "main")?;
+                let _ = svc.lock();
+            }
+            let mut a = HandCashTreeApp::with_services(svc);
+            a.set_appearance(pref);
+            let sample_phrase = "abandon ability able about above absent absorb abstract absurd abuse access accident".to_string();
+            let sample_qr = "{\"kind\":\"handcash-scan-login\",\"v\":1,\"urls\":[\"http://127.0.0.1:41234\"],\"loginKey\":\"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798\",\"secret\":\"00112233445566778899aabbccddeeff\",\"label\":\"HandCash Desktop\",\"expiresAt\":4102444800000}".to_string();
+            let seed = match spec.screen.as_str() {
+                "welcome" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Entry),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "welcome-existing" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Entry),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "create" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Create),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "create-error" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Create),
+                    handle: Some("alice".into()),
+                    password: Some("short".into()),
+                    error: Some("Password must be at least 10 characters and include a letter and a number.".into()),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "backup" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Create),
+                    pending_backup_phrase: Some(sample_phrase),
+                    pending_backup_copied: false,
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "backup-copied" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Create),
+                    pending_backup_phrase: Some(sample_phrase),
+                    pending_backup_copied: true,
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "backup-error" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Create),
+                    pending_backup_phrase: Some(sample_phrase),
+                    pending_backup_copied: false,
+                    error: Some("Copy or save your recovery phrase first, or choose 'I'll do this later'.".into()),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "restore" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Phrase),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "restore-shares" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Shares),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "restore-key" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Key),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "restore-error" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Phrase),
+                    handle: Some("alice".into()),
+                    mnemonic: Some("not a valid recovery phrase".into()),
+                    error: Some("Recovery phrase must be 12 or 24 valid BIP-39 words.".into()),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "unlock" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Unlock),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "unlock-error" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Unlock),
+                    password: Some("WrongPass123".into()),
+                    error: Some("Wrong password. Check your password and try again.".into()),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "unlock-opening" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Unlock),
+                    unlock_opening: true,
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "unlock-device" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Unlock),
+                    unlock_awaiting_device: true,
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "qr-preparing" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Signin),
+                    scan_phase: Some(ScanLoginPhase::Idle),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "qr-scan" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Signin),
+                    scan_phase: Some(ScanLoginPhase::Scan {
+                        qr_text: sample_qr,
+                        expires_at: 4102444800000,
+                    }),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "qr-comparing" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Signin),
+                    scan_phase: Some(ScanLoginPhase::ScanComparing {
+                        code: "482917".into(),
+                        approver_label: "Alice's iPhone".into(),
+                    }),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "qr-confirmed" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Signin),
+                    scan_phase: Some(ScanLoginPhase::ScanConfirmed {
+                        approver_label: "Alice's iPhone".into(),
+                    }),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "qr-installing" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Signin),
+                    scan_phase: Some(ScanLoginPhase::Restoring),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "qr-ended" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Signin),
+                    scan_phase: Some(ScanLoginPhase::Ended {
+                        reason: ScanLoginEndReason::Expired,
+                    }),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "qr-error" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Signin),
+                    scan_phase: Some(ScanLoginPhase::Error {
+                        message: "Could not reach the sign-in relay. Check your connection and try again.".into(),
+                    }),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                other => return Err(format!("unknown onboarding fixture screen: {other}")),
+            };
+            a.seed_onboarding_rsi(seed);
+            a
+        }
+    };
+
+    let mut host = AeonTreeHost::new(app, width as f32, height as f32);
+    let mount_ms = t_mount.elapsed().as_secs_f64() * 1000.0;
+
+    let t_paint = Instant::now();
+    let _ = host.session.paint_scene();
+    let paint_ms = t_paint.elapsed().as_secs_f64() * 1000.0;
+    let painted_images = host.session.painted_images().to_vec();
+
+    let frame = renderer
+        .render_tree_session(&mut host.session, HeadlessRenderOptions::default())
+        .map_err(|e| format!("headless render failed: {e}"))?;
+
+    let base_name = format!("{safe_name}--{theme}--{width}");
+    let png_path = out_dir.join(format!("{base_name}.png"));
+    frame
+        .save_png(&png_path)
+        .map_err(|e| format!("save_png failed: {e}"))?;
+
+    let session = &host.session;
+    let total_nodes = session.tree.nodes.iter().flatten().count();
+    let mut overflows: Vec<String> = Vec::new();
+    let mut clipping: Vec<String> = Vec::new();
+    let mut overlaps: Vec<String> = Vec::new();
+    let mut collapsed: Vec<String> = Vec::new();
+    let mut misalignments: Vec<String> = Vec::new();
+    let mut visual_issues: Vec<String> = Vec::new();
+    let mut component_issues: Vec<String> = Vec::new();
+
+    // 1. Viewport bounds / overflow checks
+    for node in session.tree.nodes.iter().flatten() {
+        if tree_is_ignorable_node(session, node.id) {
+            continue;
+        }
+        let Some(rect) = tree_node_rect(session, node.id) else {
+            continue;
+        };
+        if !rect.is_valid() || rect.w <= 0.0 || rect.h <= 0.0 {
+            continue;
+        }
+        if rect.right() > width as f32 + 2.0 {
+            overflows.push(format!(
+                "{}.{} right={:.1} > {width}",
+                node.tag().unwrap_or("text"),
+                node.attr("class").unwrap_or(""),
+                rect.right()
+            ));
+        }
+        if rect.x < -2.0 {
+            overflows.push(format!(
+                "{}.{} x={:.1} < 0",
+                node.tag().unwrap_or("text"),
+                node.attr("class").unwrap_or(""),
+                rect.x
+            ));
+        }
+        let in_v_scroller = session.tree.ancestors(node.id).into_iter().any(|anc| {
+            session
+                .tree
+                .get(anc)
+                .is_some_and(|n| n.scroll.max_scroll_y() > 0.0)
+        });
+        if !in_v_scroller && rect.bottom() > height as f32 + 2.0 {
+            clipping.push(format!(
+                "{}.{} bottom={:.1} > {height}",
+                node.tag().unwrap_or("text"),
+                node.attr("class").unwrap_or(""),
+                rect.bottom()
+            ));
+        }
+        if !in_v_scroller && rect.y < -2.0 {
+            clipping.push(format!(
+                "{}.{} y={:.1} < 0",
+                node.tag().unwrap_or("text"),
+                node.attr("class").unwrap_or(""),
+                rect.y
+            ));
+        }
+    }
+
+    // 2. Centering & edge padding check on .auth-shell-content
+    let content_rect = tree_find_all_class(session, "auth-shell-content")
+        .into_iter()
+        .next()
+        .and_then(|id| tree_node_rect(session, id));
+    if let Some(cr) = content_rect {
+        let left_inset = cr.x;
+        let right_inset = width as f32 - cr.right();
+        if (left_inset - right_inset).abs() > 6.0 {
+            misalignments.push(format!(
+                ".auth-shell-content not centered horizontally: left={left_inset:.1}px right={right_inset:.1}px"
+            ));
+        }
+        if left_inset < 12.0 || right_inset < 12.0 {
+            misalignments.push(format!(
+                ".auth-shell-content cramped against viewport edge: left={left_inset:.1}px right={right_inset:.1}px"
+            ));
+        }
+    } else {
+        component_issues.push("missing .auth-shell-content container".into());
+    }
+
+    // 3. Interactive controls: touch target height & pairwise overlap
+    let mut interactive_rects: Vec<(String, RectBox)> = Vec::new();
+    for node in session.tree.nodes.iter().flatten() {
+        let Some(tag) = node.tag() else { continue; };
+        if !matches!(tag, "button" | "input" | "textarea") {
+            continue;
+        }
+        if tree_is_ignorable_node(session, node.id) {
+            continue;
+        }
+        let label = node
+            .attr("aria-label")
+            .or_else(|| node.attr("class"))
+            .unwrap_or(tag)
+            .to_string();
+        match tree_node_rect(session, node.id) {
+            Some(r) => {
+                if r.w < 20.0 || r.h < 28.0 {
+                    collapsed.push(format!("{tag}({label}) too small: {:.1}x{:.1}", r.w, r.h));
+                }
+                interactive_rects.push((format!("{tag}({label})"), r));
+            }
+            None => collapsed.push(format!("{tag}({label}) missing layout rect")),
+        }
+    }
+    for i in 0..interactive_rects.len() {
+        for j in (i + 1)..interactive_rects.len() {
+            let (ref a_lbl, a_r) = interactive_rects[i];
+            let (ref b_lbl, b_r) = interactive_rects[j];
+            if a_r.overlaps(&b_r, 1.5) {
+                overlaps.push(format!("{a_lbl} overlaps {b_lbl}"));
+            }
+        }
+    }
+
+    // 4. Visual / theme / contrast checks
+    if !frame_has_variance(&frame) {
+        visual_issues.push("rendered frame is blank or single-color".into());
+    }
+    let bg_luma = frame_border_luma(&frame);
+    if theme == "dark" && bg_luma > 70.0 {
+        visual_issues.push(format!("dark theme background too bright (luma={bg_luma:.1})"));
+    }
+    if theme == "light" && bg_luma < 175.0 {
+        visual_issues.push(format!("light theme background too dark (luma={bg_luma:.1})"));
+    }
+
+    // Error alert contrast check
+    let mut alert_contrast: Option<f64> = None;
+    if spec.expect_alert {
+        let alert_node = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| n.attr("role") == Some("alert"))
+            .map(|n| n.id);
+        match alert_node {
+            Some(aid) => {
+                if let Some(ar) = tree_node_rect(session, aid) {
+                    if let Some(cr) = frame_box_contrast_ratio(&frame, ar) {
+                        alert_contrast = Some(cr);
+                        if cr < 4.5 {
+                            visual_issues.push(format!(
+                                "alert contrast ratio {cr:.2}:1 < 4.5:1 (WCAG AA)"
+                            ));
+                        }
+                    }
+                }
+            }
+            None => component_issues.push("expected role='alert' error banner".into()),
+        }
+    }
+
+    // Pairing code contrast check
+    if spec.screen == "qr-comparing" {
+        if let Some(cid) = tree_find_all_class(session, "scan-login-code").into_iter().next() {
+            if let Some(cr_box) = tree_node_rect(session, cid) {
+                if let Some(ratio) = frame_box_contrast_ratio(&frame, cr_box) {
+                    if ratio < 4.5 {
+                        visual_issues.push(format!(
+                            "pairing code contrast {ratio:.2}:1 < 4.5:1"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // QR check
+    if spec.expect_qr {
+        let qr_img = tree_find_all_class(session, "scan-login-qr-img").into_iter().next();
+        match qr_img {
+            Some(qid) => {
+                if !painted_images.iter().any(|(nid, _, _)| *nid == qid) {
+                    visual_issues.push("QR image missing from painted_images".into());
+                }
+                if let Some(qr) = tree_node_rect(session, qid) {
+                    if qr.w < 160.0 || qr.h < 160.0 {
+                        visual_issues.push(format!("QR image too small: {:.1}x{:.1}", qr.w, qr.h));
+                    }
+                }
+            }
+            None => component_issues.push("missing .scan-login-qr-img".into()),
+        }
+    }
+
+    // 5. Aeon conventions, semantics, accessibility & copy checks
+    match tree_find_by_scope(session, &spec.expected_scope) {
+        Some(sid) => {
+            let actual_state = session.tree.get(sid).and_then(|n| n.attr("data-aeon-state"));
+            if actual_state != Some(spec.expected_state.as_str()) {
+                component_issues.push(format!(
+                    "scope '{}' state={actual_state:?}, expected {:?}",
+                    spec.expected_scope, spec.expected_state
+                ));
+            }
+        }
+        None => component_issues.push(format!("missing data-aeon-scope='{}'", spec.expected_scope)),
+    }
+
+    if spec.expect_labels {
+        let input_count = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .filter(|n| matches!(n.tag(), Some("input" | "textarea")) && !tree_is_ignorable_node(session, n.id))
+            .count();
+        let label_count = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .filter(|n| n.tag() == Some("label") && !tree_is_ignorable_node(session, n.id))
+            .count();
+        if input_count > 0 && label_count < input_count {
+            component_issues.push(format!(
+                "form has {input_count} inputs but only {label_count} visible <label> elements"
+            ));
+        }
+    }
+
+    if spec.expect_phrase_grid {
+        let grid = tree_find_all_class(session, "recovery-phrase-grid");
+        if grid.is_empty() {
+            component_issues.push("backup phrase missing structured .recovery-phrase-grid word cells".into());
+        }
+    }
+
+    if spec.expect_restore_tabs {
+        let tablist = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .any(|n| n.attr("role") == Some("tablist"));
+        if !tablist {
+            component_issues.push("restore screen missing role='tablist' method switcher (Phrase / Shares / Key)".into());
+        }
+    }
+
+    if spec.expect_unlock_progress {
+        let has_progress = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .any(|n| n.attr("role") == Some("progressbar") || n.attr("data-aeon-part") == Some("unlock-progress"));
+        if !has_progress {
+            component_issues.push("unlock progress state missing UnlockMachine progress projection".into());
+        }
+    }
+
+    let has_jargon = session.tree.nodes.iter().flatten().any(|n| {
+        !tree_is_ignorable_node(session, n.id)
+            && n.text()
+                .is_some_and(|t| t.contains("Aeon Native") || t.contains("aeon-native"))
+    });
+    if has_jargon {
+        component_issues.push("user-facing copy mentions internal renderer name 'Aeon Native'".into());
+    }
+
+    let state_json = json!({
+        "declared": {
+            "about": spec.about,
+            "fixture": spec.name,
+            "theme": theme,
+            "width": width,
+            "height": height,
+        },
+        "layout": {
+            "total_nodes": total_nodes,
+            "mount_ms": (mount_ms * 100.0).round() / 100.0,
+            "paint_ms": (paint_ms * 100.0).round() / 100.0,
+            "bg_luma": (bg_luma * 10.0).round() / 10.0,
+            "alert_contrast": alert_contrast.map(|v| (v * 100.0).round() / 100.0),
+            "content_rect": content_rect.map(|r| r.to_json()),
+            "overflows": overflows,
+            "clipping": clipping,
+            "overlaps": overlaps,
+            "collapsed": collapsed,
+            "misalignments": misalignments,
+            "visual_issues": visual_issues,
+            "component_issues": component_issues,
+        },
+    });
+    let state_path = out_dir.join(format!("{base_name}.state.json"));
+    std::fs::write(&state_path, serde_json::to_string_pretty(&state_json).unwrap())
+        .map_err(|e| format!("write state.json failed: {e}"))?;
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    Ok(ScreenShotEval {
+        fixture: spec.name.clone(),
+        theme: theme.to_string(),
+        width,
+        mount_ms,
+        paint_ms,
+        total_nodes,
+        nav_errors: Vec::new(),
+        overflows,
+        clipping,
+        overlaps,
+        collapsed,
+        occlusions: Vec::new(),
+        misalignments,
+        visual_issues,
+        component_issues,
+        frame,
+    })
+}
+

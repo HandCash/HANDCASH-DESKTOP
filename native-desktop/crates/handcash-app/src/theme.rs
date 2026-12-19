@@ -4074,6 +4074,94 @@ button.collection-grid-main *,
 .auth-alt-sep {{
   white-space: nowrap;
 }}
+.auth-error {{
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(248, 113, 113, 0.30);
+  color: #fca5a5;
+  font-size: 13px;
+  line-height: 1.45;
+  margin: 0;
+  width: 100%;
+  box-sizing: border-box;
+  text-align: left;
+}}
+[data-aeon-mode="light"] .auth-error {{
+  background: rgba(220, 38, 38, 0.10);
+  border: 1px solid rgba(185, 28, 28, 0.28);
+  color: #991b1b;
+}}
+.auth-field {{
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}}
+.auth-field > label {{
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--hc-muted);
+}}
+.auth-mode-switch {{
+  display: flex;
+  flex-direction: row;
+  gap: 4px;
+  padding: 4px;
+  margin: 0;
+  border-radius: var(--hc-radius);
+  border: 1px solid hsl(var(--border));
+  background: var(--hc-sunken-strong);
+  width: 100%;
+  box-sizing: border-box;
+}}
+.auth-mode-tab {{
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}}
+.scan-login-code {{
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  width: 100%;
+  box-sizing: border-box;
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--hc-sunken-strong);
+  border: 1px solid hsl(var(--border));
+  color: var(--hc-text);
+}}
+.scan-login-qr-frame {{
+  border: 1px solid hsl(var(--border));
+}}
+.recovery-phrase-grid {{
+  width: 100%;
+  box-sizing: border-box;
+}}
+.recovery-phrase-grid li {{
+  border: 1px solid hsl(var(--border));
+}}
+.unlock-progress-card {{
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  text-align: center;
+  width: 100%;
+  box-sizing: border-box;
+}}
 /* Side column WhatIsBsvPanel: keep trigger unclipped and scroll only long explanation body */
 .dashboard-side > .what-is-bsv {{
   flex-shrink: 0;

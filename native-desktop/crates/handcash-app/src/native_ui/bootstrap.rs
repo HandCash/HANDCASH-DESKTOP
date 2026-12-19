@@ -146,8 +146,9 @@ pub fn project_bootstrap(
                                             .error
                                             .as_deref()
                                             .unwrap_or("Unknown startup error");
-                                        b.p(content)
-                                            .class("startup-error-msg")
+                                        b.div(content)
+                                            .class("auth-error startup-error-msg")
+                                            .role("alert")
                                             .text(format!("Could not start HandCash: {err}"));
                                         let retry_id = b
                                             .button(content)

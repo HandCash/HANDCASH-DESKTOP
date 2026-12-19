@@ -141,7 +141,7 @@ impl ScanLoginPhase {
             Self::ScanComparing { .. } => "scan-comparing",
             Self::ScanConfirmed { .. } => "scan-confirmed",
             Self::Restoring | Self::Installed { .. } => "restoring",
-            Self::Ended { .. } => "ended",
+            Self::Ended { .. } => "scan-ended",
         }
     }
 }
