@@ -15,6 +15,7 @@ use std::collections::HashSet;
 pub const BNT_MIN_SILENCE_SECONDS: u64 = 604_800;
 pub const BNT_MAX_ICON_BYTES: usize = 96 * 1024;
 pub const BNT_MAX_CONTENT_BYTES: usize = 1024 * 1024;
+pub const HANDLE_CARD_MODEL_TYPE: &str = "model/gltf-binary";
 /// Well-known NUMS point nobody holds (`src/wallet/bnt/wallet.ts:BNT_BURN_HOLDER`).
 pub const BNT_BURN_HOLDER: &str = "0250929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
 
@@ -429,6 +430,8 @@ pub struct BntDeployFields {
     pub c: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub col: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdl: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -942,6 +945,13 @@ pub fn validate_issue_bnt_args(
         (vec![own_ik], 1, None, None, None, None, None)
     };
 
+    let hdl = body
+        .get("hdl")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches('$').to_string())
+        .filter(|s| !s.is_empty());
+    check_text("hdl", hdl.as_deref())?;
+
     let (ctype, c) = match content {
         Some(media) => (Some(media.media_type), Some(media.bytes)),
         None => (None, None),
@@ -968,8 +978,249 @@ pub fn validate_issue_bnt_args(
             ctype,
             c,
             col: collection,
+            hdl,
         },
         supply,
+    })
+}
+
+// ── Handle identity key card IPT packer, minter, and on-chain token reader (BRC-255 §2) ──
+
+const GLB_MAGIC: [u8; 4] = *b"glTF";
+
+#[derive(Debug, Clone)]
+pub struct HandleCardIptArgs {
+    pub handle: String,
+    pub iss: Vec<String>,
+    pub m: u32,
+    pub bcn: String,
+    pub sil: u64,
+    pub rel: Option<String>,
+    pub relk: Option<Vec<String>>,
+    pub k: Option<u32>,
+    pub image_media_type: String,
+    pub image_bytes: Vec<u8>,
+    pub glb: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandleCardTokenData {
+    pub handle: String,
+    pub name: String,
+    pub model_media_type: String,
+    pub glb: Vec<u8>,
+    pub image_media_type: String,
+    pub image_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MintedHandleCardIpt {
+    pub asset_id: String,
+    pub txid: String,
+    pub outpoint: String,
+    pub basket: String,
+}
+
+/// Pack a handle's 3D GLB model and card image into BRC-255 countersigned IPT deploy fields.
+/// Rust mirror of `handleCardIptFields` in `src/wallet/bnt/handleCard.ts`.
+pub fn handle_card_ipt_fields(args: HandleCardIptArgs) -> Result<BntDeployFields, BntRefusal> {
+    let handle = args.handle.trim().trim_start_matches('$').to_string();
+    if handle.is_empty() {
+        return Err(BntRefusal::new("bad-asset-args", "A handle card names its handle."));
+    }
+    check_text("hdl", Some(&handle))?;
+    let img_ct = args.image_media_type.trim().to_string();
+    if !img_ct.to_ascii_lowercase().starts_with("image/") {
+        return Err(BntRefusal::new("bad-asset-args", "The card picture is an image."));
+    }
+    check_text("icon media type", Some(&img_ct))?;
+    if args.image_bytes.is_empty() || args.image_bytes.len() > BNT_MAX_ICON_BYTES {
+        return Err(BntRefusal::new("bad-asset-args", "The card picture is 1 byte to 96 KiB."));
+    }
+    if args.glb.len() < 4 || !args.glb.starts_with(&GLB_MAGIC) {
+        return Err(BntRefusal::new("bad-asset-args", "The card model is a GLB (glTF binary)."));
+    }
+    if args.glb.len() > BNT_MAX_CONTENT_BYTES {
+        return Err(BntRefusal::new("bad-asset-args", "The card model is at most 1 MiB."));
+    }
+    let has_rel = args.rel.is_some();
+    let has_relk = args.relk.is_some() || args.k.is_some();
+    if has_rel == has_relk {
+        return Err(BntRefusal::new(
+            "bad-asset-args",
+            "A countersigned asset has exactly one release: rel, or relk with k.",
+        ));
+    }
+    if args.sil < BNT_MIN_SILENCE_SECONDS {
+        return Err(BntRefusal::new(
+            "bad-asset-args",
+            format!("sil is at least {BNT_MIN_SILENCE_SECONDS} seconds."),
+        ));
+    }
+    let fields = BntDeployFields {
+        mode: BntMode::Countersign,
+        kind: BntKind::Item,
+        iss: args.iss.into_iter().map(|k| k.trim().to_ascii_lowercase()).collect(),
+        m: args.m,
+        bcn: Some(args.bcn),
+        rel: args.rel.map(|r| r.trim().to_ascii_lowercase()),
+        relk: args
+            .relk
+            .map(|ks| ks.into_iter().map(|k| k.trim().to_ascii_lowercase()).collect()),
+        k: args.k,
+        sil: Some(args.sil),
+        auth: false,
+        max: None,
+        size: None,
+        sym: None,
+        name: Some(format!("${handle} identity key")),
+        dec: None,
+        icon: Some(BntMedia {
+            media_type: img_ct,
+            bytes: args.image_bytes,
+        }),
+        ctype: Some(HANDLE_CARD_MODEL_TYPE.to_string()),
+        c: Some(args.glb),
+        col: None,
+        hdl: Some(handle),
+    };
+    // Validate canonical DAG-CBOR encoding round-trip.
+    let encoded = encode_bnt_payload(&fields)?;
+    if decode_bnt_payload(&encoded).is_none() {
+        return Err(BntRefusal::new("bad-asset-args", "Handle card IPT payload failed BRC-255 decode check."));
+    }
+    Ok(fields)
+}
+
+/// Read back the embedded handle, GLB 3D model, and card image directly from a minted IPT deploy locking script.
+pub fn read_handle_card_from_deploy_script(script: &[u8]) -> Option<HandleCardTokenData> {
+    let ParsedBntScript::Deploy { mode, supply, fields, .. } = parse_bnt_script_output(script)? else {
+        return None;
+    };
+    if mode != BntMode::Countersign || supply != 1 || fields.kind != BntKind::Item {
+        return None;
+    }
+    let handle = fields.hdl?;
+    let icon = fields.icon?;
+    let ctype = fields.ctype?;
+    let glb = fields.c?;
+    if ctype != HANDLE_CARD_MODEL_TYPE || !glb.starts_with(&GLB_MAGIC) {
+        return None;
+    }
+    if !icon.media_type.to_ascii_lowercase().starts_with("image/") {
+        return None;
+    }
+    Some(HandleCardTokenData {
+        name: fields.name.unwrap_or_else(|| format!("${handle} identity key")),
+        handle,
+        model_media_type: ctype,
+        glb,
+        image_media_type: icon.media_type,
+        image_bytes: icon.bytes,
+    })
+}
+
+/// Read back a minted handle card IPT token from the account's BNT ledger by asset ID,
+/// decoding the actual on-chain locking script bytes.
+pub fn read_handle_card_token(
+    services: &AppServices,
+    summary: &SessionSummary,
+    asset_id: &str,
+) -> Option<HandleCardTokenData> {
+    let ledger = load_ledger(services, summary);
+    let row = ledger
+        .rows
+        .iter()
+        .find(|r| r.form == "deploy" && r.asset_id.eq_ignore_ascii_case(asset_id))?;
+    let script = decode_hex(&row.locking_script_hex).ok()?;
+    read_handle_card_from_deploy_script(&script)
+}
+
+/// Pack the fetched GLB model and card image via `handle_card_ipt_fields` and mint the
+/// countersigned handle IPT token on-chain via `issue_countersigned_asset`.
+pub fn issue_handle_card_ipt(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    handle: &str,
+    glb: Vec<u8>,
+    image_media_type: String,
+    image_bytes: Vec<u8>,
+    origin: Option<String>,
+) -> Result<MintedHandleCardIpt, String> {
+    let clean_handle = handcash_engine::handle_market::normalize_handle_name(handle);
+    let own_ik = summary.identity_key.trim().to_ascii_lowercase();
+    let default_rel_key = bnt_default_release_key_of(&own_ik).map_err(|e| e.message)?;
+    let placeholder_bcn = format!("{}_0", "00".repeat(32));
+    let packed = handle_card_ipt_fields(HandleCardIptArgs {
+        handle: clean_handle,
+        iss: vec![own_ik.clone()],
+        m: 1,
+        bcn: placeholder_bcn,
+        sil: BNT_MIN_SILENCE_SECONDS,
+        rel: None,
+        relk: Some(vec![default_rel_key.clone()]),
+        k: Some(1),
+        image_media_type,
+        image_bytes,
+        glb,
+    })
+    .map_err(|e| e.message)?;
+
+    let icon = packed.icon.as_ref().ok_or_else(|| "Missing packed icon".to_string())?;
+    let content_bytes = packed.c.as_ref().ok_or_else(|| "Missing packed GLB".to_string())?;
+    let body = json!({
+        "mode": "countersign",
+        "kind": "item",
+        "supply": "1",
+        "name": packed.name,
+        "hdl": packed.hdl,
+        "iss": packed.iss,
+        "m": packed.m,
+        "sil": packed.sil,
+        "relk": packed.relk,
+        "k": packed.k,
+        "icon": {
+            "mediaType": icon.media_type,
+            "base64": base64::engine::general_purpose::STANDARD.encode(&icon.bytes),
+        },
+        "content": {
+            "mediaType": packed.ctype,
+            "base64": base64::engine::general_purpose::STANDARD.encode(content_bytes),
+        },
+    });
+
+    let reply = issue_countersigned_asset(services, summary, deriver, &body, origin);
+    let parsed: Value = serde_json::from_str(&reply.body)
+        .map_err(|e| format!("Invalid issue_countersigned_asset reply: {e}"))?;
+    if reply.status != 200 {
+        let desc = parsed
+            .get("description")
+            .or_else(|| parsed.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or(&reply.body);
+        return Err(format!("Handle card IPT mint failed ({}): {desc}", reply.status));
+    }
+    let asset_id = parsed
+        .get("assetId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Handle card IPT mint returned no assetId".to_string())?
+        .to_string();
+    let txid = parsed
+        .get("txid")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Handle card IPT mint returned no txid".to_string())?
+        .to_string();
+    let basket = parsed
+        .get("basket")
+        .and_then(Value::as_str)
+        .unwrap_or(bnt_basket(BntKind::Item, BntMode::Countersign))
+        .to_string();
+    Ok(MintedHandleCardIpt {
+        outpoint: format!("{txid}_0"),
+        asset_id,
+        txid,
+        basket,
     })
 }
 
@@ -1118,6 +1369,9 @@ pub fn encode_bnt_payload(fields: &BntDeployFields) -> Result<Vec<u8>, BntRefusa
         let raw = decode_hex(col)
             .map_err(|_| BntRefusal::new("bad-asset-args", "Invalid col hex."))?;
         map.push(("col".into(), CborVal::Bytes(raw)));
+    }
+    if let Some(ref hdl) = fields.hdl {
+        map.push(("hdl".into(), CborVal::Text(hdl.clone())));
     }
 
     let mut out = Vec::new();
@@ -1781,6 +2035,7 @@ pub fn decode_bnt_payload(bytes: &[u8]) -> Option<BntDeployFields> {
     let mut ctype: Option<String> = None;
     let mut c: Option<Vec<u8>> = None;
     let mut col: Option<String> = None;
+    let mut hdl: Option<String> = None;
     let mut crit: Option<Vec<String>> = None;
 
     for (key, val) in entries {
@@ -1911,6 +2166,10 @@ pub fn decode_bnt_payload(bytes: &[u8]) -> Option<BntDeployFields> {
                 CborVal::Bytes(b) if b.len() == 20 => col = Some(encode_hex(&b)),
                 _ => return None,
             },
+            "hdl" => match val {
+                CborVal::Text(s) if !s.trim().is_empty() && s.len() <= 256 => hdl = Some(s),
+                _ => return None,
+            },
             "crit" => match val {
                 CborVal::Array(arr) if !arr.is_empty() => {
                     let mut keys = Vec::with_capacity(arr.len());
@@ -2017,6 +2276,7 @@ pub fn decode_bnt_payload(bytes: &[u8]) -> Option<BntDeployFields> {
         ctype,
         c,
         col,
+        hdl,
     })
 }
 
@@ -2814,6 +3074,7 @@ fn hydrate_discovered_row_into_ledger(
                 ctype: None,
                 c: None,
                 col,
+                hdl: None,
             },
             supply: amount,
             created_at_ms: 0,
@@ -10987,7 +11248,7 @@ pub fn claim_released_ipt_asset(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
 
@@ -11786,7 +12047,7 @@ mod tests {
         assert!(parse_bnt_script_output(&trail_ipt).is_none());
     }
 
-    fn seed_test_funding_wallet(tag: &str) -> (std::path::PathBuf, std::sync::Arc<AppServices>, SessionSummary, KeyDeriver) {
+    pub(crate) fn seed_test_funding_wallet(tag: &str) -> (std::path::PathBuf, std::sync::Arc<AppServices>, SessionSummary, KeyDeriver) {
         let dir = std::env::temp_dir().join(format!(
             "hc-bnt-{tag}-{}-{}",
             std::process::id(),
@@ -13076,6 +13337,52 @@ mod tests {
             .expect("key-set release claim tx must pass full script signature verification");
 
         svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handle_card_ipt_packer_mints_embedded_glb_and_image_and_reads_them_back_from_token() {
+        let (dir, services, summary, deriver) = seed_test_funding_wallet("w31-handle-card-ipt");
+        let glb = crate::handle_card_3d::build_minimal_card_glb();
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 856 540'><text>$satoshi</text></svg>".to_vec();
+
+        let minted = issue_handle_card_ipt(
+            &services,
+            &summary,
+            &deriver,
+            "$Satoshi",
+            glb.clone(),
+            "image/svg+xml".to_string(),
+            svg.clone(),
+            Some("https://handcash.io".to_string()),
+        )
+        .expect("mint handle card IPT");
+        assert_eq!(minted.basket, bnt_basket(BntKind::Item, BntMode::Countersign));
+        assert_eq!(minted.outpoint, format!("{}_0", minted.txid));
+
+        let from_ledger = read_handle_card_token(&services, &summary, &minted.asset_id)
+            .expect("read minted handle card token from ledger");
+        assert_eq!(from_ledger.handle, "satoshi");
+        assert_eq!(from_ledger.model_media_type, HANDLE_CARD_MODEL_TYPE);
+        assert_eq!(from_ledger.glb, glb);
+        assert_eq!(from_ledger.image_media_type, "image/svg+xml");
+        assert_eq!(from_ledger.image_bytes, svg);
+
+        let (_, beef_bytes) = services
+            .engine
+            .get_tx_source_bytes(&summary.account_id, summary.generation, &minted.txid)
+            .unwrap()
+            .expect("deploy tx beef");
+        let beef = handcash_bitcoin::beef::Beef::from_bytes(&beef_bytes).unwrap();
+        let deploy_tx = beef
+            .txs
+            .values()
+            .find_map(|e| e.tx.as_ref().filter(|t| t.txid_hex().ok().as_deref() == Some(minted.txid.as_str())))
+            .expect("deploy tx in beef");
+        let from_tx = read_handle_card_from_deploy_script(&deploy_tx.outputs[0].locking_script)
+            .expect("decode embedded GLB + image from deploy output 0");
+        assert_eq!(from_tx, from_ledger);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

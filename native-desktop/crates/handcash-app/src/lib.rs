@@ -19,6 +19,7 @@ pub mod dev_keys;
 pub mod device_peer;
 pub mod direct_offer_native;
 pub mod embedded_webview;
+pub mod handle_card_3d;
 pub mod handle_market_native;
 pub mod health;
 pub mod icons;

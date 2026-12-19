@@ -31,11 +31,12 @@ pub const fn app_state_to_wallet_session(state: AppState) -> WalletSession {
     }
 }
 
-/// Mirrors `src/components/auth/authModes.ts` (`entry | unlock | create | signin | phrase | shares | key`).
+/// Mirrors `src/components/auth/authModes.ts` (`entry | unlock | create | signin | migration | phrase | shares | key`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthFormMode {
     Entry,
     Signin,
+    Migration,
     Unlock,
     Create,
     Phrase,
@@ -78,14 +79,288 @@ impl RestoreRole {
     ];
 }
 
-/// Mirrors `OnboardStep` in `src/wallet/onboardSteps.ts`.
+/// Mirrors `OnboardStep` in `src/wallet/onboardSteps.ts` plus the Services and BackupOptions screens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnboardStep {
     KeysBackup,
+    Services,
+    BackupOptions,
     History,
     Accept,
     Fiat,
     Protect,
+}
+
+impl OnboardStep {
+    pub const fn as_attr(self) -> &'static str {
+        match self {
+            Self::KeysBackup => "keys-backup",
+            Self::Services => "services",
+            Self::BackupOptions => "backup-options",
+            Self::History => "history-recovery",
+            Self::Accept => "accept",
+            Self::Fiat => "fiat",
+            Self::Protect => "protect",
+        }
+    }
+}
+
+/// Mirrors `OnboardRoute` in `src/wallet/onboardSteps.ts`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OnboardRoute {
+    #[default]
+    Create,
+    Restore,
+    Joined,
+}
+
+/// Mirrors `WalletConfigMode` in `src/wallet/walletConfig.ts` (`history` = HandCash recommended, `none` = local only).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OnboardBackupMode {
+    #[default]
+    HandCash,
+    LocalOnly,
+}
+
+impl OnboardBackupMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HandCash => "history",
+            Self::LocalOnly => "none",
+        }
+    }
+}
+
+/// Mirrors `DeviceLockMode` in `src/wallet/deviceLockPrefs.ts` (`none | password | device | both`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OnboardProtectMode {
+    #[default]
+    None,
+    Password,
+    Device,
+    Both,
+}
+
+impl OnboardProtectMode {
+    pub const ALL: [Self; 4] = [Self::None, Self::Password, Self::Device, Self::Both];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Password => "password",
+            Self::Device => "device",
+            Self::Both => "both",
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Password => "Password",
+            Self::Device => "Touch ID",
+            Self::Both => "Password + Touch ID",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::None => "Open this wallet on this computer without a prompt.",
+            Self::Password => "Unlock with a HandCash password you choose.",
+            Self::Device => "Unlock with this device’s fingerprint or lock screen.",
+            Self::Both => "Either your password or this device can unlock.",
+        }
+    }
+
+    pub const fn needs_device(self) -> bool {
+        matches!(self, Self::Device | Self::Both)
+    }
+
+    pub const fn needs_password(self) -> bool {
+        matches!(self, Self::Password | Self::Both)
+    }
+}
+
+/// One of the 5 pre-configured HandCash wallet infrastructure services
+/// (matching `src/wallet/dependencyHealth.ts` & `native-desktop/crates/handcash-app/src/health.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OnboardServiceInfo {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub role: &'static str,
+}
+
+pub const DEFAULT_ONBOARD_SERVICES: [OnboardServiceInfo; 5] = [
+    OnboardServiceInfo {
+        id: "handcash-chain",
+        name: "HandCash Cloud",
+        role: "Encrypted BRC-39 history, handles & cross-device sync",
+    },
+    OnboardServiceInfo {
+        id: "arcade-v2",
+        name: "Arcade V2",
+        role: "BSV transaction broadcast & block headers",
+    },
+    OnboardServiceInfo {
+        id: "bitails",
+        name: "Bitails",
+        role: "Chain lookup & UTXO indexing",
+    },
+    OnboardServiceInfo {
+        id: "bananablocks",
+        name: "BananaBlocks",
+        role: "Redundant chain & header verification",
+    },
+    OnboardServiceInfo {
+        id: "gorillapool",
+        name: "Ordinals",
+        role: "1Sat ordinals & collectables media",
+    },
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OnboardFlowState {
+    #[default]
+    Auth,
+    Step(OnboardStep),
+    Complete,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OnboardFlowContext {
+    pub route: OnboardRoute,
+    pub has_mnemonic: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OnboardFlowEvent {
+    StartCreate { has_mnemonic: bool },
+    StartRestore,
+    StartJoined { needs_protect: bool },
+    Next,
+    Back,
+    JumpTo { route: OnboardRoute, step: OnboardStep },
+    Reset,
+}
+
+/// Closed `aeon-primitives` statechart governing the linear post-create / post-restore onboarding flow.
+pub struct OnboardFlowMachine;
+
+impl aeon_primitives::Statechart for OnboardFlowMachine {
+    type State = OnboardFlowState;
+    type Context = OnboardFlowContext;
+    type Event = OnboardFlowEvent;
+    type Input = ();
+
+    const ID: &'static str = "handcash-onboard-flow";
+
+    fn initial(_input: Self::Input) -> aeon_primitives::Snapshot<Self::State, Self::Context> {
+        aeon_primitives::Snapshot::new(OnboardFlowState::Auth, OnboardFlowContext::default())
+    }
+
+    fn transition(
+        snapshot: &aeon_primitives::Snapshot<Self::State, Self::Context>,
+        event: Self::Event,
+    ) -> aeon_primitives::Snapshot<Self::State, Self::Context> {
+        let mut ctx = snapshot.context.clone();
+        match (snapshot.value, event) {
+            (_, OnboardFlowEvent::Reset) => {
+                aeon_primitives::Snapshot::new(OnboardFlowState::Auth, OnboardFlowContext::default())
+            }
+            (_, OnboardFlowEvent::JumpTo { route, step }) => {
+                ctx.route = route;
+                aeon_primitives::Snapshot::new(OnboardFlowState::Step(step), ctx)
+            }
+            (_, OnboardFlowEvent::StartCreate { has_mnemonic }) => {
+                ctx.route = OnboardRoute::Create;
+                ctx.has_mnemonic = has_mnemonic;
+                let first = if has_mnemonic {
+                    OnboardStep::KeysBackup
+                } else {
+                    OnboardStep::Services
+                };
+                aeon_primitives::Snapshot::new(OnboardFlowState::Step(first), ctx)
+            }
+            (_, OnboardFlowEvent::StartRestore) => {
+                ctx.route = OnboardRoute::Restore;
+                ctx.has_mnemonic = false;
+                aeon_primitives::Snapshot::new(OnboardFlowState::Step(OnboardStep::History), ctx)
+            }
+            (_, OnboardFlowEvent::StartJoined { needs_protect }) => {
+                ctx.route = OnboardRoute::Joined;
+                ctx.has_mnemonic = false;
+                let next = if needs_protect {
+                    OnboardFlowState::Step(OnboardStep::Protect)
+                } else {
+                    OnboardFlowState::Complete
+                };
+                aeon_primitives::Snapshot::new(next, ctx)
+            }
+            (OnboardFlowState::Step(step), OnboardFlowEvent::Next) => {
+                let next = match (ctx.route, step) {
+                    (OnboardRoute::Create, OnboardStep::KeysBackup) => {
+                        OnboardFlowState::Step(OnboardStep::Services)
+                    }
+                    (OnboardRoute::Create, OnboardStep::Services) => {
+                        OnboardFlowState::Step(OnboardStep::BackupOptions)
+                    }
+                    (OnboardRoute::Create, OnboardStep::BackupOptions) => {
+                        OnboardFlowState::Step(OnboardStep::Accept)
+                    }
+                    (OnboardRoute::Create, OnboardStep::Accept) => {
+                        OnboardFlowState::Step(OnboardStep::Fiat)
+                    }
+                    (OnboardRoute::Create, OnboardStep::Fiat) => {
+                        OnboardFlowState::Step(OnboardStep::Protect)
+                    }
+                    (OnboardRoute::Restore, OnboardStep::History) => {
+                        OnboardFlowState::Step(OnboardStep::Services)
+                    }
+                    (OnboardRoute::Restore, OnboardStep::Services) => {
+                        OnboardFlowState::Step(OnboardStep::BackupOptions)
+                    }
+                    (OnboardRoute::Restore, OnboardStep::BackupOptions) => {
+                        OnboardFlowState::Step(OnboardStep::Protect)
+                    }
+                    (_, OnboardStep::Protect) => OnboardFlowState::Complete,
+                    _ => OnboardFlowState::Complete,
+                };
+                aeon_primitives::Snapshot::new(next, ctx)
+            }
+            (OnboardFlowState::Step(step), OnboardFlowEvent::Back) => {
+                let prev = match (ctx.route, step) {
+                    (OnboardRoute::Create, OnboardStep::BackupOptions) => {
+                        OnboardFlowState::Step(OnboardStep::Services)
+                    }
+                    (OnboardRoute::Create, OnboardStep::Accept) => {
+                        OnboardFlowState::Step(OnboardStep::BackupOptions)
+                    }
+                    (OnboardRoute::Create, OnboardStep::Fiat) => {
+                        OnboardFlowState::Step(OnboardStep::Accept)
+                    }
+                    (OnboardRoute::Create, OnboardStep::Protect) => {
+                        OnboardFlowState::Step(OnboardStep::Fiat)
+                    }
+                    (OnboardRoute::Restore, OnboardStep::BackupOptions) => {
+                        OnboardFlowState::Step(OnboardStep::Services)
+                    }
+                    (OnboardRoute::Restore, OnboardStep::Protect) => {
+                        OnboardFlowState::Step(OnboardStep::BackupOptions)
+                    }
+                    _ => return snapshot.clone(),
+                };
+                aeon_primitives::Snapshot::new(prev, ctx)
+            }
+            _ => snapshot.clone(),
+        }
+    }
+
+    fn state_value(state: &Self::State) -> aeon_core::StateValue {
+        match state {
+            OnboardFlowState::Auth => aeon_core::StateValue::leaf("auth"),
+            OnboardFlowState::Step(s) => aeon_core::StateValue::leaf(s.as_attr()),
+            OnboardFlowState::Complete => aeon_core::StateValue::leaf("complete"),
+        }
+    }
 }
 
 /// Mirrors `src/machines/walletStatusMachine.ts`.

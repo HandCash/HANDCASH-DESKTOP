@@ -1475,6 +1475,7 @@ pub fn purchase_market_listing(
                 ctype: None,
                 c: None,
                 col: None,
+                hdl: None,
             });
         let (prefix, suffix) = crate::bnt_native::fresh_derivation(&format!("market-buy:{token_asset_id}"));
         let buyer_holder_pub = match crate::bnt_native::derive_holder_pub(deriver, mode, &prefix, &suffix, None) {
@@ -3542,6 +3543,7 @@ pub fn create_cancel_market_listing_advert(
                 ctype: None,
                 c: None,
                 col: None,
+                hdl: None,
             });
         let (ret_prefix, ret_suffix) = crate::bnt_native::fresh_derivation(&format!("market-cancel:{asset_id}"));
         let ret_pub = match crate::bnt_native::derive_holder_pub(deriver, mode, &ret_prefix, &ret_suffix, None) {
@@ -4504,6 +4506,7 @@ mod tests {
             ctype: None,
             c: None,
             col: None,
+            hdl: None,
         };
         let lot_script = crate::bnt_native::bnt_held_lock(&asset_id, 500, &deploy_fields, &lot_pub).unwrap();
 

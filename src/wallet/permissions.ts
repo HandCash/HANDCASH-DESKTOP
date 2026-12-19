@@ -158,6 +158,13 @@ export type PendingAction = {
   itemName?: string
   itemImageUrl?: string
   previewKind?: 'token' | 'collectable'
+  /** Live 3D handle identity key card preview shown before confirming a handle purchase/claim. */
+  handleCardPreview?: {
+    handle: string
+    identityKey: string
+    modelUrl: string
+    imageUrl: string
+  }
   /** Whether this mint carries a BRC-247 issuer stamp; the prompt always says which. */
   issuance?:
     | {
@@ -1764,6 +1771,7 @@ export async function approveWalletPayment(args: {
   summary: string
   amountSats: number
   details?: string[]
+  handleCardPreview?: PendingAction['handleCardPreview']
 }): Promise<void> {
   const decision = await enqueuePrompt({
     id: idCounter++,
@@ -1774,6 +1782,7 @@ export async function approveWalletPayment(args: {
     summary: args.summary,
     details: args.details ?? [],
     amountSats: args.amountSats,
+    ...(args.handleCardPreview ? { handleCardPreview: args.handleCardPreview } : {}),
     createdAt: Date.now(),
   })
   console.info(`[approval] ${args.title} ${args.amountSats} sats ${decision}`)

@@ -210,7 +210,7 @@ pub struct HandlePurchase {
     pub refund_reason: Option<String>,
 }
 
-/// Result of claiming/issuing a BRC-169 handle certificate.
+/// Result of claiming/issuing a BRC-169 handle certificate (and embedded 3D handle card IPT).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HandleIssueResult {
@@ -219,6 +219,12 @@ pub struct HandleIssueResult {
     pub display: String,
     pub identity_key: String,
     pub certificate: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipt_asset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipt_txid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipt_outpoint: Option<String>,
 }
 
 /// Successful handle purchase result.
@@ -1007,6 +1013,9 @@ mod tests {
                         display: display_handle(&scope.handle),
                         identity_key: scope.identity_key.clone(),
                         certificate: serde_json::json!({}),
+                        ipt_asset_id: None,
+                        ipt_txid: None,
+                        ipt_outpoint: None,
                     })
                 });
             Box::pin(async move { res })

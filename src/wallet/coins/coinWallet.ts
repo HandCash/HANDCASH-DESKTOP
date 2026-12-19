@@ -122,6 +122,8 @@ export type Coin = {
   paidBy?: CoinSender
   /** The payer's order reference, from its notice (BRC-213 §7). Theirs to set; never checked against the chain. */
   reference?: string
+  /** Pre-migration BRC-42 receive output (read-only recovery/sweep fallback; change always moves to standard BIP-44/84). */
+  legacyBrc42?: true
 }
 
 export type CoinSender = { sender: string; keyId: string; ephemeralPub?: string }
@@ -382,6 +384,10 @@ export function createCoinWallet(binding: CoinBinding) {
     return keyed(coinKey(PrivateKey.fromHex(active.rootKeyHex)))
   }
 
+  function legacyKeyOf(active: ActiveWallet): CoinKey {
+    return keyed(legacyCoinKey(PrivateKey.fromHex(active.rootKeyHex)))
+  }
+
   /**
    * The key an incoming identity payment was locked to: prefers 2013/2014 Ephemeral
    * Stealth when `paidBy.ephemeralPub` is present (zero BRC-42, wire-identical to Rust),
@@ -396,7 +402,8 @@ export function createCoinWallet(binding: CoinBinding) {
     return keyed(deriveCoinPrivateKey(root, binding.paymentProtocol, paidBy.keyId, paidBy.sender))
   }
 
-  const coinKeyOf = (active: ActiveWallet, coin: Coin): CoinKey => (coin.paidBy ? paidKeyOf(active, coin.paidBy) : keyOf(active))
+  const coinKeyOf = (active: ActiveWallet, coin: Coin): CoinKey =>
+    coin.paidBy ? paidKeyOf(active, coin.paidBy) : coin.legacyBrc42 ? legacyKeyOf(active) : keyOf(active)
 
   // A coin paid to this identity is spendable only with its sender and key id,
   // which the account root cannot regenerate. The custody journal carries them
@@ -462,40 +469,74 @@ export function createCoinWallet(binding: CoinBinding) {
 
   /** Outputs paying this wallet that it has not recorded: each checked against its raw transaction, then recorded as received. */
   async function receivePass(active: ActiveWallet): Promise<void> {
-    const { address, script } = keyOf(active)
-    const utxos = await src().addressUtxos(address)
-    for (const utxo of utxos) {
-      const key = outpointKey(utxo.txid, utxo.vout)
-      if (readState().coins[key]) continue
-      const chart = createActor(coinMachine).start()
-      chart.send({ type: 'RECEIVE' })
+    const own = keyOf(active)
+    const ownUtxos = await src().addressUtxos(own.address)
+    const ownOutpoints = new Set(ownUtxos.map((u) => outpointKey(u.txid, u.vout)))
+    const scans: Array<{ script: Uint8Array; utxos: typeof ownUtxos; legacy: boolean }> = [
+      { script: own.script, utxos: ownUtxos, legacy: false },
+    ]
+    // Read-only pre-migration legacy BRC-42 recovery scan so existing funds stay visible and spendable.
+    const legacy = legacyKeyOf(active)
+    if (legacy.address !== own.address) {
       try {
-        const sighting = await readLtcDeposit(src(), { txid: utxo.txid, vout: utxo.vout }, script, proofRules)
-        if (sighting.kind === 'refuse') {
-          chart.send({ type: 'REFUSED', error: sighting.reason })
-          console.warn(`[${tag}] ${key} refused (${sighting.reason}) — ${sighting.detail}`)
+        const legacyUtxos = (await src().addressUtxos(legacy.address)).filter(
+          (u) => !ownOutpoints.has(outpointKey(u.txid, u.vout)),
+        )
+        if (legacyUtxos.length > 0) scans.push({ script: legacy.script, utxos: legacyUtxos, legacy: true })
+      } catch (err) {
+        console.warn(`[${tag}] legacy address scan deferred — ${errorText(err)}`)
+      }
+    }
+    for (const scan of scans) {
+      for (const utxo of scan.utxos) {
+        const key = outpointKey(utxo.txid, utxo.vout)
+        const existing = readState().coins[key]
+        if (existing) {
+          // Backfill legacyBrc42 on pre-migration stored coins so upgraded installs sign them with legacyCoinKey.
+          if (scan.legacy && !existing.legacyBrc42 && !existing.paidBy) {
+            const next = readState()
+            if (next.coins[key] && !next.coins[key]!.paidBy) {
+              next.coins[key]!.legacyBrc42 = true
+              writeState(next)
+            }
+          }
           continue
         }
-        const next = readState()
-        if (next.coins[key]) continue
-        next.coins[key] = { litoshi: sighting.litoshi.toString(), at: Date.now(), source: 'received' }
-        writeState(next)
-        chart.send({ type: 'SEEN' })
-        recordAppActivity({
-          origin: WALLET_ACTIVITY_ORIGIN,
-          kind: 'earned',
-          sats: 0,
-          method: binding.activity.receive,
-          note: `${label} ${key}`,
-          txid: utxo.txid,
-          item: activityItem(sighting.litoshi),
-        })
-      } catch (err) {
-        const error = errorText(err)
-        chart.send({ type: 'FAIL', error })
-        console.warn(`[${tag}] read ${key} failed — ${error}`)
-      } finally {
-        chart.stop()
+        const chart = createActor(coinMachine).start()
+        chart.send({ type: 'RECEIVE' })
+        try {
+          const sighting = await readLtcDeposit(src(), { txid: utxo.txid, vout: utxo.vout }, scan.script, proofRules)
+          if (sighting.kind === 'refuse') {
+            chart.send({ type: 'REFUSED', error: sighting.reason })
+            console.warn(`[${tag}] ${key} refused (${sighting.reason}) — ${sighting.detail}`)
+            continue
+          }
+          const next = readState()
+          if (next.coins[key]) continue
+          next.coins[key] = {
+            litoshi: sighting.litoshi.toString(),
+            at: Date.now(),
+            source: 'received',
+            ...(scan.legacy ? { legacyBrc42: true as const } : {}),
+          }
+          writeState(next)
+          chart.send({ type: 'SEEN' })
+          recordAppActivity({
+            origin: WALLET_ACTIVITY_ORIGIN,
+            kind: 'earned',
+            sats: 0,
+            method: binding.activity.receive,
+            note: `${label} ${key}`,
+            txid: utxo.txid,
+            item: activityItem(sighting.litoshi),
+          })
+        } catch (err) {
+          const error = errorText(err)
+          chart.send({ type: 'FAIL', error })
+          console.warn(`[${tag}] read ${key} failed — ${error}`)
+        } finally {
+          chart.stop()
+        }
       }
     }
   }
@@ -759,6 +800,25 @@ export function createCoinWallet(binding: CoinBinding) {
     const unspent = new Set<string>()
     for (const address of new Set([...keys.values()].map((k) => k.address))) {
       for (const u of await src().addressUtxos(address)) unspent.add(outpointKey(u.txid, u.vout))
+    }
+    // Upgraded installs may hold pre-migration coins not yet tagged legacyBrc42; resolve them before rejecting.
+    const missingOwn = [...keys.keys()].filter((key) => {
+      const c = state.coins[key]
+      return !unspent.has(key) && c && !c.paidBy && !c.legacyBrc42
+    })
+    if (missingOwn.length > 0) {
+      const legacy = legacyKeyOf(active)
+      if (legacy.address !== own.address) {
+        const legacyUnspent = new Set(
+          (await src().addressUtxos(legacy.address).catch(() => [])).map((u) => outpointKey(u.txid, u.vout)),
+        )
+        for (const key of missingOwn) {
+          if (legacyUnspent.has(key)) {
+            unspent.add(key)
+            keys.set(key, legacy)
+          }
+        }
+      }
     }
     const coins = [...keys.keys()]
       .filter((key) => unspent.has(key))

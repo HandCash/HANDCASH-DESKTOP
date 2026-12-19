@@ -25,9 +25,10 @@ use crate::legacy_import::{
 };
 use crate::machines::{
     session_to_wallet_profile, AuthFormMode, DisplayCurrency, FiatCode, MarketCoin, NavChild,
-    NavSection, SettingSubpage, ToastNotice,
+    NavSection, OnboardBackupMode, OnboardFlowEvent, OnboardFlowMachine, OnboardFlowState,
+    OnboardProtectMode, OnboardRoute, OnboardStep, RestoreRole, SettingSubpage, ToastNotice,
 };
-use crate::native_ui::auth::{project_auth, AuthFormState};
+use crate::native_ui::auth::{project_auth, AuthFormState, KeysBackupKind};
 use crate::native_ui::bootstrap::{
     project_bootstrap, BootstrapEvent, BootstrapMachine, BootstrapState,
 };
@@ -41,7 +42,11 @@ use handcash_machines::dev_keys_panel::DevKeysPanelEvent;
 use crate::native_ui::permissions::{project_permission_modal, PermissionDraft};
 use crate::scan_login::{spawn_scan_login_relay, ScanLoginPhase};
 use crate::startup::StartupPhase;
-use crate::state::{AppServices, FxRates, LabFeature, SessionSummary, WalletSnapshot};
+use crate::state::{AcceptedCoins, AppServices, FxRates, LabFeature, SessionSummary, WalletSnapshot};
+use handcash_machines::history_recovery::{
+    HistoryRecoveryEvent, HistoryRecoveryMachine, HistoryRecoveryState, HistoryRestoreStage,
+};
+use handcash_primitives::brc140::Brc140IssuedSet;
 use crate::swap_service::{
     browse_swap_offer_book, decimal_to_units, draft_offer_at_market, execute_exolix_swap,
     fetch_exolix_quote, fill_offer, parse_swap_asset, route_swap_with_records, units_to_decimal,
@@ -109,6 +114,9 @@ pub enum InputField {
     AuthHandle,
     AuthPassword,
     AuthMnemonic,
+    OnboardProtectPassword,
+    OnboardProtectConfirm,
+    HistoryLegacyPassword,
     SendRecipient,
     SendAmount,
     PermAutoPayMaxUsd,
@@ -139,16 +147,35 @@ pub enum TreeAction {
     SetAuthMode(AuthFormMode),
     StartScanLogin,
     CancelScanLogin,
+    StartBrc100Migration,
+    SetRestoreRole(RestoreRole),
     SubmitUnlock,
+    UnlockRetryHolding,
+    UnlockUseNewWalletHere,
     SubmitCreate,
+    SetOnboardBackupKind(KeysBackupKind),
+    ToggleOnboardSliceExpand(usize),
+    CopyOnboardSlice(usize),
+    ConfirmOnboardSlice(usize),
+    RotateOnboardSlices,
     CopyOnboardPhrase,
     ConfirmOnboardBackup,
     DeferOnboardBackup,
+    SetOnboardBackupMode(OnboardBackupMode),
+    SetOnboardAcceptedCoins(AcceptedCoins),
+    SetOnboardFiat(FiatCode),
+    SetOnboardProtectMode(OnboardProtectMode),
+    SubmitOnboardProtect,
+    StartHistoryRestore,
+    SkipHistoryRestore,
+    OnboardNext,
+    OnboardBack,
     SubmitRestore,
     SelectSection(NavSection),
     OpenChild(NavChild),
     CloseChild,
     ToggleCurrency,
+    SelectCoin(MarketCoin),
     CycleAppearance,
     CycleFiatCode,
     ToggleSfx,
@@ -179,6 +206,7 @@ pub enum TreeAction {
     OpenHandleMarket,
     BuyHandleSubmit,
     ResumeHandlePurchases,
+    RotateHandleCardPreview(i16),
     // Swaps
     SetSwapFrom(MarketCoin),
     SetSwapTo(MarketCoin),
@@ -381,9 +409,25 @@ pub struct OnboardingRsiSeed {
     pub error: Option<String>,
     pub pending_backup_phrase: Option<String>,
     pub pending_backup_copied: bool,
+    pub backup_kind: Option<KeysBackupKind>,
+    pub brc140_set: Option<Brc140IssuedSet>,
+    pub saved_slices: Vec<usize>,
+    pub onboard_step: Option<(OnboardRoute, OnboardStep)>,
+    pub backup_option: Option<OnboardBackupMode>,
+    pub accept_coins: Option<AcceptedCoins>,
+    pub fiat_code: Option<FiatCode>,
+    pub protect_mode: Option<OnboardProtectMode>,
+    pub protect_none_allowed: Option<bool>,
+    pub history_state: Option<HistoryRecoveryState>,
+    pub history_bytes: Option<u64>,
+    pub history_error: Option<String>,
     pub scan_phase: Option<ScanLoginPhase>,
     pub unlock_opening: bool,
     pub unlock_awaiting_device: bool,
+    pub unlock_holding_blocked: bool,
+    pub offer_restore_on_lock: bool,
+    pub unlock_nudge: bool,
+    pub recovery_only: bool,
     pub force_locked: bool,
 }
 
@@ -395,6 +439,8 @@ pub struct HandCashTreeApp {
     services: Option<Arc<AppServices>>,
     app_machine: MachineHost<handcash_machines::app::AppMachine>,
     unlock_machine: MachineHost<handcash_machines::unlock::UnlockMachine>,
+    onboard_flow: MachineHost<OnboardFlowMachine>,
+    history_recovery: MachineHost<HistoryRecoveryMachine>,
     session: Option<SessionSummary>,
     snap: WalletSnapshot,
     fx: FxRates,
@@ -402,6 +448,7 @@ pub struct HandCashTreeApp {
     nav_section: NavSection,
     nav_child: Option<NavChild>,
     currency: DisplayCurrency,
+    selected_coin: MarketCoin,
     fiat_code: FiatCode,
     appearance: AppearancePreference,
     send_draft: SendDraft,
@@ -488,6 +535,7 @@ enum SwapAsyncEvent {
     BuyHandleDone { handle: String, txid: String, price_sats: u64 },
     BuyHandleFailed(String),
     ResumeHandlePurchasesDone { issued: Vec<String>, errors: Vec<String> },
+    HandleCardPreviewLoaded { gen: u64, handle: String, glb: Vec<u8> },
 }
 
 impl HandCashTreeApp {
@@ -499,6 +547,8 @@ impl HandCashTreeApp {
             services: None,
             app_machine: MachineHost::default(),
             unlock_machine: MachineHost::default(),
+            onboard_flow: MachineHost::default(),
+            history_recovery: MachineHost::default(),
             session: None,
             snap: WalletSnapshot::default(),
             fx: FxRates::default(),
@@ -506,6 +556,7 @@ impl HandCashTreeApp {
             nav_section: NavSection::Activity,
             nav_child: None,
             currency: DisplayCurrency::Usd,
+            selected_coin: MarketCoin::Bsv,
             fiat_code: FiatCode::Usd,
             appearance: AppearancePreference::System,
             send_draft: SendDraft::default(),
@@ -595,6 +646,96 @@ impl HandCashTreeApp {
         self.auth_form.error = seed.error;
         self.auth_form.pending_backup_phrase = seed.pending_backup_phrase;
         self.auth_form.pending_backup_copied = seed.pending_backup_copied;
+        self.auth_form.backup_kind = seed.backup_kind.unwrap_or(KeysBackupKind::Phrase);
+        self.auth_form.brc140_set = seed.brc140_set;
+        self.auth_form.saved_slices = seed.saved_slices.into_iter().collect();
+        self.auth_form.expanded_slice = Some(0);
+        self.auth_form.offer_restore_on_lock = seed.offer_restore_on_lock;
+        self.auth_form.unlock_nudge = seed.unlock_nudge;
+        self.auth_form.recovery_only = seed.recovery_only;
+        if let Some(opt) = seed.backup_option {
+            self.auth_form.backup_option = opt;
+        }
+        if let Some(acc) = seed.accept_coins {
+            self.auth_form.accept_coins = acc;
+        }
+        if let Some(fiat) = seed.fiat_code {
+            self.auth_form.fiat_code = fiat;
+        }
+        if let Some(pm) = seed.protect_mode {
+            self.auth_form.protect_mode = pm;
+        }
+        if let Some(allowed) = seed.protect_none_allowed {
+            self.auth_form.protect_none_allowed = allowed;
+        }
+        self.onboard_flow = MachineHost::default();
+        if let Some((route, step)) = seed.onboard_step {
+            self.onboard_flow.send(OnboardFlowEvent::JumpTo { route, step });
+        } else if self.auth_form.pending_backup_phrase.is_some() {
+            self.onboard_flow.send(OnboardFlowEvent::JumpTo {
+                route: OnboardRoute::Create,
+                step: OnboardStep::KeysBackup,
+            });
+        }
+        self.history_recovery = MachineHost::default();
+        if let Some(h_state) = seed.history_state {
+            match h_state {
+                HistoryRecoveryState::Probing => {}
+                HistoryRecoveryState::Found => {
+                    self.history_recovery.send(HistoryRecoveryEvent::Found {
+                        bytes: seed.history_bytes,
+                    });
+                }
+                HistoryRecoveryState::Missing => {
+                    self.history_recovery.send(HistoryRecoveryEvent::Missing);
+                }
+                HistoryRecoveryState::Unreachable => {
+                    self.history_recovery.send(HistoryRecoveryEvent::Unreachable {
+                        message: seed
+                            .history_error
+                            .clone()
+                            .unwrap_or_else(|| "Backup host unreachable.".into()),
+                    });
+                }
+                HistoryRecoveryState::Restoring(stage) => {
+                    self.history_recovery.send(HistoryRecoveryEvent::Found {
+                        bytes: seed.history_bytes.or(Some(245_760)),
+                    });
+                    self.history_recovery.send(HistoryRecoveryEvent::Restore);
+                    self.history_recovery.send(HistoryRecoveryEvent::Stage { stage });
+                }
+                HistoryRecoveryState::Legacy => {
+                    self.history_recovery.send(HistoryRecoveryEvent::Found {
+                        bytes: seed.history_bytes.or(Some(131_072)),
+                    });
+                    self.history_recovery.send(HistoryRecoveryEvent::Restore);
+                    self.history_recovery.send(HistoryRecoveryEvent::LegacyNeeded {
+                        message: seed.history_error.clone().unwrap_or_else(|| {
+                            "This cloud backup was made with an older unlock password. Enter that password once below — we’ll re-seal it to your key.".into()
+                        }),
+                    });
+                }
+                HistoryRecoveryState::Failure => {
+                    self.history_recovery.send(HistoryRecoveryEvent::Found {
+                        bytes: seed.history_bytes,
+                    });
+                    self.history_recovery.send(HistoryRecoveryEvent::Restore);
+                    self.history_recovery.send(HistoryRecoveryEvent::Fail {
+                        message: seed
+                            .history_error
+                            .clone()
+                            .unwrap_or_else(|| "History restore failed.".into()),
+                    });
+                }
+                HistoryRecoveryState::Done => {
+                    self.history_recovery.send(HistoryRecoveryEvent::Found {
+                        bytes: seed.history_bytes.or(Some(245_760)),
+                    });
+                    self.history_recovery.send(HistoryRecoveryEvent::Restore);
+                    self.history_recovery.send(HistoryRecoveryEvent::Succeed { balance_sats: 0 });
+                }
+            }
+        }
         if let Some(phase) = seed.scan_phase {
             self.scan_phase = phase;
         }
@@ -604,6 +745,19 @@ impl HandCashTreeApp {
                 .send(handcash_machines::unlock::UnlockEvent::Device {
                     auto: false,
                     visible: true,
+                });
+        } else if seed.unlock_holding_blocked {
+            self.unlock_machine
+                .send(handcash_machines::unlock::UnlockEvent::Change {
+                    password: "CorrectHorse123".into(),
+                });
+            self.unlock_machine
+                .send(handcash_machines::unlock::UnlockEvent::Submit);
+            self.unlock_machine
+                .send(handcash_machines::unlock::UnlockEvent::Fail {
+                    error: "Another device holds your wallets".into(),
+                    cancelled: false,
+                    blocked: true,
                 });
         } else if seed.unlock_opening {
             self.unlock_machine
@@ -648,7 +802,16 @@ impl HandCashTreeApp {
             }
         }
 
+        let orphaned_toolbox = !has_vault && services.has_orphaned_wallet_data();
         self.auth_form = AuthFormState::new(has_vault);
+        self.auth_form.recovery_only = orphaned_toolbox;
+        self.auth_form.protect_none_allowed = services.os_key_storage_available();
+        self.auth_form.protect_mode = if self.auth_form.protect_none_allowed {
+            OnboardProtectMode::None
+        } else {
+            OnboardProtectMode::Password
+        };
+        self.auth_form.fiat_code = fiat_code;
         let unlocked_now = existing_session.is_some();
         self.session = existing_session;
         self.snap = snap;
@@ -666,6 +829,43 @@ impl HandCashTreeApp {
         if let Some(ref svc) = self.services {
             svc.spawn_holding_service();
             svc.spawn_poll_brc29_inbox();
+        }
+    }
+
+    fn finish_onboarding_session(&mut self) {
+        let Some(ref svc) = self.services else {
+            return;
+        };
+        let summary = self
+            .auth_form
+            .pending_summary
+            .take()
+            .or_else(|| svc.current_session_summary());
+        self.auth_form.pending_wrap_password.clear();
+        self.auth_form.pending_backup_phrase = None;
+        self.auth_form.pending_backup_copied = false;
+        self.auth_form.brc140_set = None;
+        self.auth_form.saved_slices.clear();
+        self.auth_form.protect_password.clear();
+        self.auth_form.protect_confirm.clear();
+        self.auth_form.history_legacy_password.clear();
+        self.auth_form.password.clear();
+        self.auth_form.mnemonic.clear();
+        self.auth_form.brc140_preview = None;
+        self.auth_form.migration_armed = false;
+        self.auth_form.error = None;
+        self.onboard_flow.send(OnboardFlowEvent::Reset);
+        self.history_recovery = MachineHost::default();
+        self.unlock_machine = MachineHost::default();
+        if let Some(summary) = summary {
+            self.snap = svc.read_snapshot();
+            self.app_machine
+                .send(handcash_machines::app::AppEvent::Created {
+                    profile: session_to_wallet_profile(&summary),
+                    balance_sats: self.snap.balance.displayed_sats,
+                });
+            self.session = Some(summary);
+            self.start_unlocked_background_services();
         }
     }
 
@@ -1257,9 +1457,85 @@ impl HandCashTreeApp {
                         self.identity_handle.error = None;
                     }
                 }
+                SwapAsyncEvent::HandleCardPreviewLoaded { gen, handle, glb } => {
+                    if gen == self.identity_handle.preview_gen {
+                        self.identity_handle.preview_loading = false;
+                        self.identity_handle.preview_handle = Some(handle);
+                        self.identity_handle.preview_glb = Some(glb);
+                        self.rerender_handle_card_preview();
+                    }
+                }
             }
         }
         changed
+    }
+
+    fn rerender_handle_card_preview(&mut self) {
+        let glb = self
+            .identity_handle
+            .preview_glb
+            .clone()
+            .unwrap_or_else(crate::handle_card_3d::build_minimal_card_glb);
+        if let Ok((w, h, rgba)) = crate::handle_card_3d::render_glb_to_rgba(
+            &glb,
+            320,
+            200,
+            self.identity_handle.preview_yaw_deg,
+            self.identity_handle.preview_pitch_deg,
+        ) {
+            if let Ok(pixels) = ImagePixels::rgba8(w, h, rgba) {
+                self.identity_handle.preview_image = Some(ImageAttr::new(pixels));
+            }
+        }
+    }
+
+    fn spawn_handle_card_preview(&mut self, raw_handle: &str) {
+        let normalized = handcash_engine::handle_market::normalize_handle_name(raw_handle);
+        let target = if normalized.is_empty() {
+            "yourname".to_string()
+        } else {
+            normalized
+        };
+        if self.identity_handle.preview_image.is_none() {
+            self.rerender_handle_card_preview();
+        }
+        if self.identity_handle.preview_handle.as_deref() == Some(target.as_str())
+            && self.identity_handle.preview_glb.is_some()
+        {
+            return;
+        }
+        let Some(svc) = self.services.clone() else {
+            return;
+        };
+        let ik = self
+            .session
+            .as_ref()
+            .map(|s| s.identity_key.clone())
+            .unwrap_or_default();
+        self.identity_handle.preview_gen = self.identity_handle.preview_gen.wrapping_add(1);
+        let gen = self.identity_handle.preview_gen;
+        self.identity_handle.preview_loading = true;
+        let tx = self.swap_async_tx.clone();
+        let wake = self.wake_handle.clone();
+        let base_url = crate::health::PUBLIC_BRC_CLOUD_ORIGIN.to_string();
+        svc.engine.runtime_handle().spawn(async move {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(8))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
+            if let Ok(glb) =
+                crate::handle_card_3d::fetch_handle_card_glb(&client, &base_url, &target, &ik).await
+            {
+                let _ = tx.send(SwapAsyncEvent::HandleCardPreviewLoaded {
+                    gen,
+                    handle: target,
+                    glb,
+                });
+                if let Some(w) = wake {
+                    w.wake();
+                }
+            }
+        });
     }
 
     fn spawn_swap_quote(&mut self) {
@@ -1600,6 +1876,36 @@ impl HandCashTreeApp {
             TreeAction::RetryBootstrap => self.bootstrap.send(BootstrapEvent::Retry),
             TreeAction::StartScanLogin => self.start_scan_login(),
             TreeAction::CancelScanLogin => self.cancel_scan_login(),
+            TreeAction::StartBrc100Migration => {
+                if let Some(ref svc) = self.services {
+                    if self.auth_form.recovery_only {
+                        svc.cancel_cloud_migration_intent();
+                        self.auth_form.migration_armed = false;
+                        self.auth_form.mode = AuthFormMode::Phrase;
+                        self.auth_form.error = None;
+                        return true;
+                    }
+                    if !svc.arm_cloud_migration_intent() {
+                        self.auth_form.error = Some(
+                            "The migration checkpoint could not be saved. Check device storage and try again."
+                                .into(),
+                        );
+                        return true;
+                    }
+                }
+                self.auth_form.migration_armed = true;
+                self.auth_form.mode = AuthFormMode::Create;
+                self.auth_form.error = None;
+                true
+            }
+            TreeAction::SetRestoreRole(role) => {
+                if self.auth_form.restore_role != role {
+                    self.auth_form.restore_role = role;
+                    true
+                } else {
+                    false
+                }
+            }
             TreeAction::SetAuthMode(mode) => {
                 if mode == AuthFormMode::Signin {
                     return self.start_scan_login();
@@ -1610,8 +1916,16 @@ impl HandCashTreeApp {
                     }
                     self.scan_phase = ScanLoginPhase::Idle;
                 }
-                let unlock_was_active = *self.unlock_machine.state() != handcash_machines::unlock::UnlockState::Idle;
+                if mode != AuthFormMode::Create {
+                    self.auth_form.migration_armed = false;
+                    if let Some(ref svc) = self.services {
+                        svc.cancel_cloud_migration_intent();
+                    }
+                }
+                let unlock_was_active =
+                    *self.unlock_machine.state() != handcash_machines::unlock::UnlockState::Idle;
                 self.unlock_machine = MachineHost::default();
+                self.auth_form.brc140_preview = None;
                 if self.auth_form.mode != mode || self.auth_form.error.is_some() || unlock_was_active {
                     self.auth_form.mode = mode;
                     self.auth_form.error = None;
@@ -1619,6 +1933,18 @@ impl HandCashTreeApp {
                 } else {
                     false
                 }
+            }
+            TreeAction::UnlockRetryHolding => {
+                self.unlock_machine
+                    .send(handcash_machines::unlock::UnlockEvent::Retry);
+                self.auth_form.error = None;
+                true
+            }
+            TreeAction::UnlockUseNewWalletHere => {
+                self.unlock_machine
+                    .send(handcash_machines::unlock::UnlockEvent::UseNewWallet);
+                self.auth_form.error = None;
+                true
             }
             TreeAction::SubmitUnlock => {
                 let Some(ref svc) = self.services else {
@@ -1639,6 +1965,7 @@ impl HandCashTreeApp {
                         self.unlock_machine = MachineHost::default();
                         self.auth_form.password.clear();
                         self.auth_form.error = None;
+                        self.auth_form.offer_restore_on_lock = false;
                         self.snap = svc.read_snapshot();
                         self.app_machine
                             .send(handcash_machines::app::AppEvent::Unlocked {
@@ -1650,6 +1977,7 @@ impl HandCashTreeApp {
                         true
                     }
                     Err(err) => {
+                        self.auth_form.offer_restore_on_lock = true;
                         self.auth_form.error = Some(err);
                         true
                     }
@@ -1659,30 +1987,45 @@ impl HandCashTreeApp {
                 let Some(ref svc) = self.services else {
                     return false;
                 };
+                if self.auth_form.recovery_only {
+                    self.auth_form.error = Some(
+                        "Wallet creation is blocked while recovery data is present. Restore from your backup."
+                            .into(),
+                    );
+                    return true;
+                }
                 let handle = if self.auth_form.handle.trim().is_empty() {
                     "wallet".to_string()
                 } else {
                     self.auth_form.handle.trim().to_string()
                 };
-                match svc.create_vault(&handle, &self.auth_form.password, "main") {
-                    Ok((summary, phrase)) => {
+                match svc.create_vault_onboard(&handle, "main") {
+                    Ok((summary, phrase, wrap_pw)) => {
                         self.auth_form.password.clear();
                         self.auth_form.error = None;
                         self.snap = svc.read_snapshot();
-                        // Require onboarding recovery-phrase backup step before entering dashboard (`HC-S45-05`).
-                        if let Some(p) = phrase.filter(|s| !s.trim().is_empty()) {
-                            self.auth_form.pending_backup_phrase = Some(p);
-                            self.auth_form.pending_backup_summary = Some(summary);
-                            self.auth_form.pending_backup_copied = false;
-                            return true;
-                        }
-                        self.app_machine
-                            .send(handcash_machines::app::AppEvent::Unlocked {
-                                profile: session_to_wallet_profile(&summary),
-                                balance_sats: self.snap.balance.displayed_sats,
-                            });
-                        self.session = Some(summary);
-                        self.start_unlocked_background_services();
+                        let has_mnemonic = phrase
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty());
+                        self.auth_form.pending_summary = Some(summary);
+                        self.auth_form.pending_wrap_password = wrap_pw;
+                        self.auth_form.pending_backup_phrase = phrase.filter(|s| !s.trim().is_empty());
+                        self.auth_form.pending_backup_copied = false;
+                        self.auth_form.backup_kind = KeysBackupKind::Phrase;
+                        self.auth_form.brc140_set = None;
+                        self.auth_form.saved_slices.clear();
+                        self.auth_form.expanded_slice = Some(0);
+                        self.auth_form.backup_option = OnboardBackupMode::HandCash;
+                        self.auth_form.accept_coins = AcceptedCoins::Bitcoin;
+                        self.auth_form.fiat_code = self.fiat_code;
+                        self.auth_form.protect_none_allowed = svc.os_key_storage_available();
+                        self.auth_form.protect_mode = if self.auth_form.protect_none_allowed {
+                            OnboardProtectMode::None
+                        } else {
+                            OnboardProtectMode::Password
+                        };
+                        self.onboard_flow
+                            .send(OnboardFlowEvent::StartCreate { has_mnemonic });
                         true
                     }
                     Err(err) => {
@@ -1690,6 +2033,70 @@ impl HandCashTreeApp {
                         true
                     }
                 }
+            }
+            TreeAction::SetOnboardBackupKind(kind) => {
+                self.auth_form.error = None;
+                if kind == KeysBackupKind::Split && self.auth_form.brc140_set.is_none() {
+                    let res = if let Some(ref svc) = self.services {
+                        svc.load_or_issue_brc140_set()
+                    } else {
+                        Err("Wallet service unavailable".into())
+                    };
+                    match res {
+                        Ok(set) => {
+                            self.auth_form.brc140_set = Some(set);
+                            self.auth_form.saved_slices.clear();
+                            self.auth_form.expanded_slice = Some(0);
+                        }
+                        Err(err) => {
+                            self.auth_form.error = Some(err);
+                            return true;
+                        }
+                    }
+                }
+                self.auth_form.backup_kind = kind;
+                true
+            }
+            TreeAction::ToggleOnboardSliceExpand(idx) => {
+                self.auth_form.expanded_slice = if self.auth_form.expanded_slice == Some(idx) {
+                    None
+                } else {
+                    Some(idx)
+                };
+                true
+            }
+            TreeAction::CopyOnboardSlice(idx) => {
+                if let Some(share) = self
+                    .auth_form
+                    .brc140_set
+                    .as_ref()
+                    .and_then(|s| s.shares.get(idx))
+                {
+                    match crate::state::copy_secret_to_clipboard(share) {
+                        Ok(()) => self.auth_form.error = None,
+                        Err(err) => self.auth_form.error = Some(err),
+                    }
+                }
+                true
+            }
+            TreeAction::ConfirmOnboardSlice(idx) => {
+                self.auth_form.saved_slices.insert(idx);
+                self.auth_form.error = None;
+                true
+            }
+            TreeAction::RotateOnboardSlices => {
+                if let Some(ref svc) = self.services {
+                    match svc.rotate_brc140_set() {
+                        Ok(next_set) => {
+                            self.auth_form.brc140_set = Some(next_set);
+                            self.auth_form.saved_slices.clear();
+                            self.auth_form.expanded_slice = Some(0);
+                            self.auth_form.error = None;
+                        }
+                        Err(err) => self.auth_form.error = Some(err),
+                    }
+                }
+                true
             }
             TreeAction::CopyOnboardPhrase => {
                 if let Some(ref phrase) = self.auth_form.pending_backup_phrase {
@@ -1706,48 +2113,181 @@ impl HandCashTreeApp {
                 true
             }
             TreeAction::ConfirmOnboardBackup => {
-                if !self.auth_form.pending_backup_copied {
-                    self.auth_form.error = Some("Copy or save your recovery phrase first, or choose 'I'll do this later'.".into());
+                if !self.auth_form.can_confirm_keys_backup() {
+                    self.auth_form.error = Some(match self.auth_form.backup_kind {
+                        KeysBackupKind::Split => {
+                            "Confirm at least 2 key slices first, or choose 'I'll do this later'."
+                                .into()
+                        }
+                        KeysBackupKind::Phrase => {
+                            "Copy or save your recovery phrase first, or choose 'I'll do this later'."
+                                .into()
+                        }
+                    });
                     return true;
                 }
-                let Some(ref svc) = self.services else {
-                    return false;
-                };
-                let _ = svc.mark_keys_backup_confirmed("phrase");
-                self.auth_form.pending_backup_phrase = None;
-                self.auth_form.pending_backup_copied = false;
+                if let Some(ref svc) = self.services {
+                    let kind_str = match self.auth_form.backup_kind {
+                        KeysBackupKind::Phrase => "phrase",
+                        KeysBackupKind::Split => "split",
+                    };
+                    let _ = svc.mark_keys_backup_confirmed(kind_str);
+                }
                 self.auth_form.error = None;
-                if let Some(summary) = self.auth_form.pending_backup_summary.take() {
-                    self.snap = svc.read_snapshot();
-                    self.app_machine
-                        .send(handcash_machines::app::AppEvent::Unlocked {
-                            profile: session_to_wallet_profile(&summary),
-                            balance_sats: self.snap.balance.displayed_sats,
-                        });
-                    self.session = Some(summary);
-                    self.start_unlocked_background_services();
+                self.onboard_flow.send(OnboardFlowEvent::Next);
+                if *self.onboard_flow.state() == OnboardFlowState::Complete {
+                    self.finish_onboarding_session();
                 }
                 true
             }
             TreeAction::DeferOnboardBackup => {
+                if let Some(ref svc) = self.services {
+                    svc.mark_keys_backup_deferred();
+                }
+                self.auth_form.error = None;
+                self.onboard_flow.send(OnboardFlowEvent::Next);
+                if *self.onboard_flow.state() == OnboardFlowState::Complete {
+                    self.finish_onboarding_session();
+                }
+                true
+            }
+            TreeAction::SetOnboardBackupMode(opt) => {
+                self.auth_form.backup_option = opt;
+                self.auth_form.error = None;
+                true
+            }
+            TreeAction::SetOnboardAcceptedCoins(choice) => {
+                self.auth_form.accept_coins = choice;
+                if let Some(ref svc) = self.services {
+                    svc.save_accepted_coins(choice);
+                }
+                self.auth_form.error = None;
+                true
+            }
+            TreeAction::SetOnboardFiat(code) => {
+                self.auth_form.fiat_code = code;
+                self.fiat_code = code;
+                if let Some(ref svc) = self.services {
+                    svc.save_fiat_currency(code);
+                }
+                self.auth_form.error = None;
+                true
+            }
+            TreeAction::SetOnboardProtectMode(mode) => {
+                self.auth_form.protect_mode = mode;
+                self.auth_form.error = None;
+                true
+            }
+            TreeAction::SubmitOnboardProtect => {
+                let mode = self.auth_form.protect_mode;
+                if mode == OnboardProtectMode::None && !self.auth_form.protect_none_allowed {
+                    self.auth_form.error = Some(
+                        "Needs a system keyring on this computer, or anyone who can read its files could open this wallet."
+                            .into(),
+                    );
+                    return true;
+                }
+                if mode.needs_device() && !self.auth_form.protect_device_available {
+                    self.auth_form.error =
+                        Some("Touch ID is not available on this device.".into());
+                    return true;
+                }
+                if mode.needs_password()
+                    && self.auth_form.protect_password != self.auth_form.protect_confirm
+                {
+                    self.auth_form.error = Some("Passwords do not match".into());
+                    return true;
+                }
+                if let Some(ref svc) = self.services {
+                    if !self.auth_form.pending_wrap_password.is_empty() {
+                        let user_pw = if mode.needs_password() {
+                            Some(self.auth_form.protect_password.as_str())
+                        } else {
+                            None
+                        };
+                        if let Err(err) = svc.apply_onboard_lock(
+                            &self.auth_form.pending_wrap_password,
+                            mode.as_str(),
+                            user_pw,
+                        ) {
+                            self.auth_form.error = Some(err);
+                            return true;
+                        }
+                    }
+                }
+                self.finish_onboarding_session();
+                true
+            }
+            TreeAction::StartHistoryRestore => {
                 let Some(ref svc) = self.services else {
                     return false;
                 };
-                svc.mark_keys_backup_deferred();
-                self.auth_form.pending_backup_phrase = None;
-                self.auth_form.pending_backup_copied = false;
-                self.auth_form.error = None;
-                if let Some(summary) = self.auth_form.pending_backup_summary.take() {
-                    self.snap = svc.read_snapshot();
-                    self.app_machine
-                        .send(handcash_machines::app::AppEvent::Unlocked {
-                            profile: session_to_wallet_profile(&summary),
-                            balance_sats: self.snap.balance.displayed_sats,
-                        });
-                    self.session = Some(summary);
-                    self.start_unlocked_background_services();
+                let local_snaps = svc.list_local_brc39_archive();
+                if let Some(meta) = local_snaps.first() {
+                    self.history_recovery.send(HistoryRecoveryEvent::Restore);
+                    self.history_recovery.send(HistoryRecoveryEvent::Stage {
+                        stage: HistoryRestoreStage::Merge,
+                    });
+                    let legacy_pw = (!self.auth_form.history_legacy_password.trim().is_empty())
+                        .then_some(self.auth_form.history_legacy_password.as_str());
+                    match svc.restore_local_brc39_snapshot(&meta.id, legacy_pw) {
+                        Ok(_) => {
+                            self.snap = svc.read_snapshot();
+                            self.history_recovery.send(HistoryRecoveryEvent::Succeed {
+                                balance_sats: self.snap.balance.displayed_sats,
+                            });
+                            self.auth_form.error = None;
+                            self.onboard_flow.send(OnboardFlowEvent::Next);
+                        }
+                        Err(err) => {
+                            self.history_recovery
+                                .send(HistoryRecoveryEvent::Fail { message: err });
+                        }
+                    }
+                } else {
+                    self.history_recovery.send(HistoryRecoveryEvent::Missing);
+                    self.onboard_flow.send(OnboardFlowEvent::Next);
                 }
                 true
+            }
+            TreeAction::SkipHistoryRestore => {
+                self.auth_form.error = None;
+                self.onboard_flow.send(OnboardFlowEvent::Next);
+                true
+            }
+            TreeAction::OnboardNext => {
+                if let Some(ref svc) = self.services {
+                    match *self.onboard_flow.state() {
+                        OnboardFlowState::Step(OnboardStep::BackupOptions) => {
+                            let mut prefs = svc.load_history_backup_prefs();
+                            prefs.base_url = match self.auth_form.backup_option {
+                                OnboardBackupMode::HandCash => {
+                                    crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string()
+                                }
+                                OnboardBackupMode::LocalOnly => String::new(),
+                            };
+                            svc.save_history_backup_prefs(&prefs);
+                        }
+                        OnboardFlowState::Step(OnboardStep::Accept) => {
+                            svc.save_accepted_coins(self.auth_form.accept_coins);
+                        }
+                        OnboardFlowState::Step(OnboardStep::Fiat) => {
+                            svc.save_fiat_currency(self.auth_form.fiat_code);
+                            self.fiat_code = self.auth_form.fiat_code;
+                        }
+                        _ => {}
+                    }
+                }
+                self.auth_form.error = None;
+                self.onboard_flow.send(OnboardFlowEvent::Next);
+                if *self.onboard_flow.state() == OnboardFlowState::Complete {
+                    self.finish_onboarding_session();
+                }
+                true
+            }
+            TreeAction::OnboardBack => {
+                self.auth_form.error = None;
+                self.onboard_flow.send(OnboardFlowEvent::Back)
             }
             TreeAction::SubmitRestore => {
                 let Some(ref svc) = self.services else {
@@ -1765,35 +2305,74 @@ impl HandCashTreeApp {
                 } else {
                     self.auth_form.handle.trim().to_string()
                 };
-                let restore_res = match self.auth_form.mode {
-                    AuthFormMode::Key => svc
-                        .restore_vault_root_key_onboard(&handle, &self.auth_form.mnemonic, "main")
-                        .map(|(summary, _)| summary),
-                    AuthFormMode::Shares => svc
-                        .restore_vault_brc140_shares_onboard(&handle, &self.auth_form.mnemonic, "main")
-                        .map(|(summary, _)| summary),
-                    _ => svc.restore_vault(
+                let restore_res: Result<(SessionSummary, String), String> = match self.auth_form.mode {
+                    AuthFormMode::Key => svc.restore_vault_root_key_onboard(
+                        &handle,
+                        &self.auth_form.mnemonic,
+                        "main",
+                    ),
+                    AuthFormMode::Shares => {
+                        if let Some((ref expected_ik, _, _, _)) = self.auth_form.brc140_preview {
+                            let expected_ik = expected_ik.clone();
+                            svc.restore_vault_brc140_shares_onboard_confirmed(
+                                &handle,
+                                &self.auth_form.mnemonic,
+                                "main",
+                                &expected_ik,
+                            )
+                        } else {
+                            match AppServices::preview_brc140_shares_recovery(
+                                &self.auth_form.mnemonic,
+                            ) {
+                                Ok(rec) => {
+                                    self.auth_form.brc140_preview = Some((
+                                        rec.identity_key.clone(),
+                                        rec.address.clone(),
+                                        rec.integrity.clone(),
+                                        rec.shares_used.len(),
+                                    ));
+                                    self.auth_form.error = None;
+                                    return true;
+                                }
+                                Err(err) => Err(err),
+                            }
+                        }
+                    }
+                    _ => svc.restore_vault_onboard(
                         &handle,
                         &self.auth_form.mnemonic,
                         "",
-                        &self.auth_form.password,
                         "main",
                         handcash_primitives::keys::MnemonicScheme::Brc157,
                     ),
                 };
                 match restore_res {
-                    Ok(summary) => {
+                    Ok((summary, wrap_pw)) => {
                         self.auth_form.password.clear();
                         self.auth_form.mnemonic.clear();
+                        self.auth_form.brc140_preview = None;
                         self.auth_form.error = None;
                         self.snap = svc.read_snapshot();
-                        self.app_machine
-                            .send(handcash_machines::app::AppEvent::Unlocked {
-                                profile: session_to_wallet_profile(&summary),
-                                balance_sats: self.snap.balance.displayed_sats,
+                        self.auth_form.pending_summary = Some(summary);
+                        self.auth_form.pending_wrap_password = wrap_pw;
+                        self.auth_form.pending_backup_phrase = None;
+                        self.auth_form.backup_option = OnboardBackupMode::HandCash;
+                        self.auth_form.protect_none_allowed = svc.os_key_storage_available();
+                        self.auth_form.protect_mode = if self.auth_form.protect_none_allowed {
+                            OnboardProtectMode::None
+                        } else {
+                            OnboardProtectMode::Password
+                        };
+                        self.history_recovery = MachineHost::default();
+                        let local_snaps = svc.list_local_brc39_archive();
+                        if let Some(first) = local_snaps.first() {
+                            self.history_recovery.send(HistoryRecoveryEvent::Found {
+                                bytes: Some(first.bytes as u64),
                             });
-                        self.session = Some(summary);
-                        self.start_unlocked_background_services();
+                        } else {
+                            self.history_recovery.send(HistoryRecoveryEvent::Missing);
+                        }
+                        self.onboard_flow.send(OnboardFlowEvent::StartRestore);
                         true
                     }
                     Err(err) => {
@@ -1865,6 +2444,11 @@ impl HandCashTreeApp {
                 };
                 true
             }
+            TreeAction::SelectCoin(coin) => {
+                self.selected_coin = coin;
+                self.send_draft.status = None;
+                true
+            }
             TreeAction::CycleAppearance => {
                 self.appearance = match self.appearance {
                     AppearancePreference::System => AppearancePreference::Dark,
@@ -1886,6 +2470,8 @@ impl HandCashTreeApp {
                     .unwrap_or("main");
                 let recipient_err = if to.is_empty() {
                     Some("Enter a recipient first.".to_string())
+                } else if self.selected_coin != MarketCoin::Bsv {
+                    crate::multicoin::validate_coin_address(self.selected_coin, to).err()
                 } else {
                     match crate::machines::classify_recipient(to) {
                         Some(crate::machines::RecipientKind::P2pkhAddress(addr)) => {
@@ -1900,10 +2486,20 @@ impl HandCashTreeApp {
                 };
                 self.send_draft.status = match (recipient_err, amt) {
                     (Some(err), _) => Some(err),
-                    (None, None | Some(0)) => Some("Enter a valid satoshi amount.".to_string()),
-                    (None, Some(sats)) => Some(format!(
-                        "Ready to send {sats} sats to {to} (signing remains gated)."
-                    )),
+                    (None, None | Some(0)) => Some(if self.selected_coin == MarketCoin::Bsv {
+                        "Enter a valid satoshi amount.".to_string()
+                    } else {
+                        format!("Enter a valid {} amount.", self.selected_coin.code())
+                    }),
+                    (None, Some(units)) => Some(if self.selected_coin == MarketCoin::Bsv {
+                        format!("Ready to send {units} sats to {to} (signing remains gated).")
+                    } else {
+                        format!(
+                            "Ready to send {} {} to {to} (signing remains gated).",
+                            crate::multicoin::format_coin_units(self.selected_coin, units as u128),
+                            self.selected_coin.code()
+                        )
+                    }),
                 };
                 true
             }
@@ -1915,6 +2511,7 @@ impl HandCashTreeApp {
                 self.dev_keys.panel_machine.send(DevKeysPanelEvent::HideReveal);
                 self.session = None;
                 self.nav_child = None;
+                self.selected_coin = MarketCoin::Bsv;
                 self.auth_form = AuthFormState::new(true);
                 self.app_machine
                     .send(handcash_machines::app::AppEvent::Lock);
@@ -2360,6 +2957,12 @@ impl HandCashTreeApp {
                         w.wake();
                     }
                 });
+                true
+            }
+            TreeAction::RotateHandleCardPreview(delta_deg) => {
+                self.identity_handle.preview_yaw_deg =
+                    (self.identity_handle.preview_yaw_deg + delta_deg as f32).rem_euclid(360.0);
+                self.rerender_handle_card_preview();
                 true
             }
             TreeAction::SetSwapFrom(coin) => {
@@ -3333,6 +3936,7 @@ impl AeonTreeApp for HandCashTreeApp {
                                     nav_section: self.nav_section,
                                     nav_child: &self.nav_child,
                                     currency: self.currency,
+                                    selected_coin: self.selected_coin,
                                     fiat_code: self.fiat_code,
                                     appearance: self.appearance,
                                     send_draft: &self.send_draft,
@@ -3361,6 +3965,8 @@ impl AeonTreeApp for HandCashTreeApp {
                                 has_vault,
                                 &self.scan_phase,
                                 self.unlock_machine.snapshot(),
+                                self.onboard_flow.snapshot(),
+                                self.history_recovery.snapshot(),
                                 logo,
                                 &mut self.actions,
                             );
@@ -3454,7 +4060,19 @@ impl AeonTreeApp for HandCashTreeApp {
                     match field {
                         InputField::AuthHandle => self.auth_form.handle = value,
                         InputField::AuthPassword => self.auth_form.password = value,
-                        InputField::AuthMnemonic => self.auth_form.mnemonic = value,
+                        InputField::AuthMnemonic => {
+                            self.auth_form.mnemonic = value;
+                            self.auth_form.brc140_preview = None;
+                        }
+                        InputField::OnboardProtectPassword => {
+                            self.auth_form.protect_password = value;
+                        }
+                        InputField::OnboardProtectConfirm => {
+                            self.auth_form.protect_confirm = value;
+                        }
+                        InputField::HistoryLegacyPassword => {
+                            self.auth_form.history_legacy_password = value;
+                        }
                         InputField::SendRecipient => self.send_draft.recipient = value,
                         InputField::SendAmount => self.send_draft.amount_sats = value,
                         InputField::PermAutoPayMaxUsd => {
@@ -3498,8 +4116,10 @@ impl AeonTreeApp for HandCashTreeApp {
                                 value.chars().filter(|c| c.is_ascii_digit()).collect();
                         }
                         InputField::BuyHandle => {
-                            self.identity_handle.input = value;
+                            self.identity_handle.input = value.clone();
                             self.identity_handle.error = None;
+                            self.spawn_handle_card_preview(&value);
+                            return EventResponse::rebuild();
                         }
                     }
                 }
@@ -3708,6 +4328,7 @@ mod tests {
 
     #[test]
     fn onboarding_screens_project_labels_grid_tabs_unlock_progress_and_clean_copy() {
+        let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
         let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::brc100_native::cancel_all_pending_permissions();
         let dir = temp_dir("onboarding-rsi-unit");
@@ -3718,13 +4339,14 @@ mod tests {
         assert!(!tree_contains_text(&host, "Aeon Native"));
         assert!(tree_contains_text(&host, "Your keys stay on this device."));
 
-        // Restore screen has role=tablist switcher (Phrase / Shares / Key) and 3 visible labels.
+        // Restore screen has role=tablist switcher (Phrase / Shares / Key), RestoreRole radiogroup, and 2 visible labels.
         let restore_btn = find_button_by_text(&host, "Sign in with recovery phrase");
         click_node(&mut host, restore_btn);
         assert!(host.session.tree.nodes.iter().flatten().any(|n| n.attr("role") == Some("tablist")));
+        assert!(host.session.tree.nodes.iter().flatten().any(|n| n.attr("role") == Some("radiogroup")));
         assert_eq!(
             host.session.tree.nodes.iter().flatten().filter(|n| n.tag() == Some("label")).count(),
-            3
+            2
         );
         let shares_tab = find_button_by_text(&host, "Shares");
         click_node(&mut host, shares_tab);
@@ -3733,10 +4355,12 @@ mod tests {
         click_node(&mut host, key_tab);
         assert!(tree_contains_text(&host, "Emergency root key"));
 
-        // Backup screen renders structured 12-word .recovery-phrase-grid.
+        // Backup screen renders structured 24-word .recovery-phrase-grid.
+        let valid_24 = "void come effort suffer camp survey warrior heavy shoot primary clutch crush open amazing screen patrol group space point ten exist slush involve unfold";
+        assert!(handcash_primitives::keys::parse_mnemonic(valid_24).is_ok());
         host.app.seed_onboarding_rsi(OnboardingRsiSeed {
             mode: Some(AuthFormMode::Create),
-            pending_backup_phrase: Some("abandon ability able about above absent absorb abstract absurd abuse access accident".into()),
+            pending_backup_phrase: Some(valid_24.into()),
             force_locked: true,
             ..Default::default()
         });
@@ -3744,8 +4368,32 @@ mod tests {
         assert!(host.session.tree.nodes.iter().flatten().any(|n| n.attr("class").is_some_and(|c| c.contains("recovery-phrase-grid"))));
         assert_eq!(
             host.session.tree.nodes.iter().flatten().filter(|n| n.attr("class") == Some("recovery-phrase-word")).count(),
-            12
+            24
         );
+
+        // 5 services configured screen.
+        host.app.seed_onboarding_rsi(OnboardingRsiSeed {
+            onboard_step: Some((OnboardRoute::Create, OnboardStep::Services)),
+            force_locked: true,
+            ..Default::default()
+        });
+        host.rebuild_view();
+        assert!(tree_contains_text(&host, "5 services configured"));
+        assert_eq!(
+            host.session.tree.nodes.iter().flatten().filter(|n| n.attr("class") == Some("onboard-service-row")).count(),
+            5
+        );
+
+        // Backup options screen defaults to HandCash Recommended and shows warning on LocalOnly.
+        host.app.seed_onboarding_rsi(OnboardingRsiSeed {
+            onboard_step: Some((OnboardRoute::Create, OnboardStep::BackupOptions)),
+            backup_option: Some(OnboardBackupMode::HandCash),
+            force_locked: true,
+            ..Default::default()
+        });
+        host.rebuild_view();
+        assert!(tree_contains_text(&host, "Recommended"));
+        assert!(tree_contains_text(&host, "HandCash encrypted backup"));
 
         // UnlockMachine awaitingDevice progress projection & fallback.
         host.app.seed_onboarding_rsi(OnboardingRsiSeed {
@@ -3776,6 +4424,7 @@ mod tests {
 
     #[test]
     fn pure_aeon_tree_create_dashboard_tabs_lock_and_masked_unlock() {
+        let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
         let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::brc100_native::cancel_all_pending_permissions();
         let dir = temp_dir("e2e");
@@ -3787,17 +4436,72 @@ mod tests {
         click_node(&mut host, create_btn);
 
         let handle_in = find_input_by_label(&host, "Wallet name");
-        let pw_in = find_input_by_label(&host, "Password");
-        assert_eq!(host.session.tree.get(pw_in).unwrap().attr("type"), Some("password"));
         type_into(&mut host, handle_in, "alice");
-        type_into(&mut host, pw_in, "supersecret123");
         let submit = find_button_by_text(&host, "Create wallet");
         click_node(&mut host, submit);
 
-        // HC-S45-05: onboarding recovery-phrase backup step must appear before entering dashboard.
-        assert!(tree_contains_text(&host, "Save your recovery phrase"));
+        // Step 1: 24-word recovery backup (HC-S45-05).
+        assert!(tree_contains_text(&host, "Save recovery backup"));
+        assert_eq!(
+            host.session.tree.nodes.iter().flatten().filter(|n| n.attr("class") == Some("recovery-phrase-word")).count(),
+            24
+        );
         let defer_btn = find_button_by_text(&host, "I'll do this later");
         click_node(&mut host, defer_btn);
+
+        // Step 2: 5 services configured.
+        assert!(tree_contains_text(&host, "5 services configured"));
+        let next_services = find_button_by_text(&host, "Continue");
+        click_node(&mut host, next_services);
+
+        // Step 3: Backup options (HandCash recommended).
+        assert!(tree_contains_text(&host, "Backup options"));
+        assert!(tree_contains_text(&host, "Recommended"));
+        let next_backup = find_button_by_text(&host, "Continue");
+        click_node(&mut host, next_backup);
+
+        // Step 4: What do you want to accept?
+        assert!(tree_contains_text(&host, "What do you want to accept?"));
+        let next_accept = find_button_by_text(&host, "Continue");
+        click_node(&mut host, next_accept);
+
+        // Step 5: Show balances in (Fiat).
+        assert!(tree_contains_text(&host, "Show balances in"));
+        let next_fiat = find_button_by_text(&host, "Continue");
+        click_node(&mut host, next_fiat);
+
+        // Step 6: Protect this device -> choose Password and set supersecret123.
+        assert!(tree_contains_text(&host, "Protect this device"));
+        let pw_opt = host
+            .session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| {
+                n.attr("role") == Some("radio")
+                    && node_has_exact_text(&host, n.id, "PasswordUnlock with a HandCash password you choose.")
+            })
+            .or_else(|| {
+                host.session.tree.nodes.iter().flatten().find(|n| {
+                    n.attr("role") == Some("radio")
+                        && n.children.iter().any(|&c| {
+                            host.session.tree.get(c).is_some_and(|ch| {
+                                ch.children.iter().any(|&gc| node_has_exact_text(&host, gc, "Password"))
+                            })
+                        })
+                })
+            })
+            .map(|n| n.id)
+            .expect("Password protect radio option");
+        click_node(&mut host, pw_opt);
+        let pw_in = find_input_by_label(&host, "HandCash password");
+        let cpw_in = find_input_by_label(&host, "Confirm password");
+        assert_eq!(host.session.tree.get(pw_in).unwrap().attr("type"), Some("password"));
+        type_into(&mut host, pw_in, "supersecret123");
+        type_into(&mut host, cpw_in, "supersecret123");
+        let finish_protect = find_button_by_text(&host, "Continue");
+        click_node(&mut host, finish_protect);
 
         assert!(tree_contains_text(&host, "Your activity"));
         assert!(tree_contains_text(&host, "Bitcoin SV"));
@@ -3806,7 +4510,7 @@ mod tests {
             (NavSection::Apps, "Connected apps"),
             (NavSection::Collectables, "Collectables (0)"),
             (NavSection::Friends, "Friends"),
-            (NavSection::Identity, "Handle: alice"),
+            (NavSection::Identity, "Handle: No handle claimed yet"),
             (NavSection::Settings, "Settings"),
             (NavSection::Activity, "Your activity"),
         ] {
@@ -4080,6 +4784,7 @@ mod tests {
 
     #[test]
     fn rust_ui_layout_overflow_carousel_activity_and_square_app_tiles_parity() {
+        let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
         let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::brc100_native::cancel_all_pending_permissions();
         let dir = temp_dir("parity5");
@@ -4536,6 +5241,7 @@ mod tests {
 
     #[test]
     fn m3_labs_cut_list_defaults_off_and_gates_ui_and_pollers() {
+        let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
         let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::brc100_native::cancel_all_pending_permissions();
         let (dir, svc, mut host) = setup_unlocked_host("m3_labs_cut_list");
@@ -5004,6 +5710,46 @@ mod tests {
         let sk_reentered_node = host.session.tree.get(sk_reentered).unwrap();
         assert!(sk_reentered_node.is_password());
         assert_ne!(sk_reentered_node.input_value, expected_sk);
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pure_aeon_tree_projects_held_ltc_balance_and_coin_switcher() {
+        let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        let (dir, svc, mut host) = setup_unlocked_host("ltc_dash");
+        let summary = svc.current_session_summary().unwrap();
+        let ltc_key = format!(
+            "handcash.ltc.v1:wallet:{}:{}:{}",
+            summary.chain,
+            summary.account_index,
+            summary.identity_key.to_ascii_lowercase()
+        );
+        svc.durable.set(
+            &ltc_key,
+            r#"{"coins":{"4242424242424242424242424242424242424242424242424242424242424242:0":{"litoshi":"50000000","at":1000,"source":"received","proven":true,"legacyBrc42":true}},"payments":{}}"# ,
+            false,
+        );
+        svc.durable.set("handcash.brc100.ltcMarket", r#"{"priceUsd":80.0}"# , false);
+        host.app.snap = svc.read_snapshot();
+        host.app.fx = svc.current_fx_rates();
+        host.rebuild_view();
+
+        assert!(tree_contains_text(&host, "LTC · 0.5"), "missing LTC pill in dashboard ticker");
+        assert!(tree_contains_text(&host, "LTC: 0.5 LTC"), "missing LTC summary in side card");
+
+        let ltc_pill = find_button_by_text(&host, "LTC · 0.5");
+        click_node(&mut host, ltc_pill);
+        assert_eq!(host.app.selected_coin, MarketCoin::Ltc);
+        assert!(tree_contains_text(&host, "Litecoin"));
+        assert!(tree_contains_text(&host, "Balance: 0.5 LTC"));
+
+        let recv = find_button_by_text(&host, "RECEIVE");
+        click_node(&mut host, recv);
+        let expected_ltc = svc.derive_account_coin_address(MarketCoin::Ltc).unwrap();
+        assert!(tree_contains_text(&host, "Receive LTC"));
+        assert!(tree_contains_text(&host, &format!("Address: {expected_ltc}")));
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);

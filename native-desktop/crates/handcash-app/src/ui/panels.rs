@@ -879,12 +879,33 @@ pub fn IdentityCards(
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct BuyHandleUiState {
     input: String,
     busy: bool,
     status: Option<String>,
     error: Option<String>,
+    preview_glb: Option<Vec<u8>>,
+    preview_uri: Option<String>,
+    preview_yaw_deg: f32,
+    preview_gen: u64,
+}
+
+impl Default for BuyHandleUiState {
+    fn default() -> Self {
+        let fallback_glb = crate::handle_card_3d::build_minimal_card_glb();
+        let preview_uri = crate::handle_card_3d::render_glb_to_png_data_uri(&fallback_glb, 320, 200, 22.0, -10.0).ok();
+        Self {
+            input: String::new(),
+            busy: false,
+            status: None,
+            error: None,
+            preview_glb: Some(fallback_glb),
+            preview_uri,
+            preview_yaw_deg: 22.0,
+            preview_gen: 0,
+        }
+    }
 }
 
 /// 1:1 port of `src/components/IdentityPanel.tsx`, `src/components/IdentityCards.tsx`,
@@ -1015,7 +1036,65 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                         aria_label: "Buy a handle",
                         h3 { "Buy a handle" }
                         p { class: "identity-note",
-                            "Priced by length on BRC-CLOUD. You confirm the exact satoshi quote in the wallet payment prompt before paying."
+                            "Preview your live 3D handle card below before confirming. The GLB model and image are embedded on-chain in your minted handle IPT NFT."
+                        }
+                        div {
+                            class: "handle-card-preview-3d",
+                            "data-aeon-part": "handle-card-3d-preview",
+                            div { class: "handle-card-preview-head",
+                                span { class: "handle-card-preview-title", "3D handle IPT preview" }
+                                strong { class: "mono",
+                                    if normalized_input.is_empty() { "$yourhandle" } else { "${normalized_input}" }
+                                }
+                            }
+                            if let Some(ref uri) = buy_state.preview_uri {
+                                img {
+                                    src: "{uri}",
+                                    alt: "3D handle identity key card preview",
+                                    width: "320",
+                                    height: "200",
+                                    style: "width:100%;max-width:320px;height:auto;border-radius:10px;display:block;margin:0 auto;",
+                                }
+                            }
+                            div {
+                                style: "display:flex;gap:6px;justify-content:center;flex-wrap:wrap;",
+                                button::Root {
+                                    variant: button::ButtonVariant::Ghost,
+                                    class: "btn btn-ghost",
+                                    onclick: move |_| {
+                                        let mut st = buy_ui.write();
+                                        st.preview_yaw_deg = (st.preview_yaw_deg - 35.0).rem_euclid(360.0);
+                                        if let Some(ref glb) = st.preview_glb {
+                                            st.preview_uri = crate::handle_card_3d::render_glb_to_png_data_uri(glb, 320, 200, st.preview_yaw_deg, -10.0).ok();
+                                        }
+                                    },
+                                    button::Label { "Rotate left" }
+                                }
+                                button::Root {
+                                    variant: button::ButtonVariant::Ghost,
+                                    class: "btn btn-ghost",
+                                    onclick: move |_| {
+                                        let mut st = buy_ui.write();
+                                        st.preview_yaw_deg = (st.preview_yaw_deg + 180.0).rem_euclid(360.0);
+                                        if let Some(ref glb) = st.preview_glb {
+                                            st.preview_uri = crate::handle_card_3d::render_glb_to_png_data_uri(glb, 320, 200, st.preview_yaw_deg, -10.0).ok();
+                                        }
+                                    },
+                                    button::Label { "Flip card" }
+                                }
+                                button::Root {
+                                    variant: button::ButtonVariant::Ghost,
+                                    class: "btn btn-ghost",
+                                    onclick: move |_| {
+                                        let mut st = buy_ui.write();
+                                        st.preview_yaw_deg = (st.preview_yaw_deg + 35.0).rem_euclid(360.0);
+                                        if let Some(ref glb) = st.preview_glb {
+                                            st.preview_uri = crate::handle_card_3d::render_glb_to_png_data_uri(glb, 320, 200, st.preview_yaw_deg, -10.0).ok();
+                                        }
+                                    },
+                                    button::Label { "Rotate right" }
+                                }
+                            }
                         }
                         div {
                             class: "identity-buy-handle-row",
@@ -1027,10 +1106,37 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                                 aria_label: "Handle to buy",
                                 value: "{buy_state.input}",
                                 disabled: buy_state.busy,
-                                oninput: move |e| {
-                                    let mut st = buy_ui.write();
-                                    st.input = e.value();
-                                    st.error = None;
+                                oninput: {
+                                    let ik_preview = profile.identity_key.clone();
+                                    move |e| {
+                                        let val = e.value();
+                                        let next_gen = {
+                                            let mut st = buy_ui.write();
+                                            st.input = val.clone();
+                                            st.error = None;
+                                            st.preview_gen = st.preview_gen.wrapping_add(1);
+                                            st.preview_gen
+                                        };
+                                        let norm = handcash_engine::handle_market::normalize_handle_name(&val);
+                                        if !norm.is_empty() {
+                                            let ik_task = ik_preview.clone();
+                                            spawn(async move {
+                                                let client = reqwest::Client::builder()
+                                                    .timeout(std::time::Duration::from_secs(8))
+                                                    .build()
+                                                    .unwrap_or_else(|_| reqwest::Client::new());
+                                                let base = crate::health::PUBLIC_BRC_CLOUD_ORIGIN;
+                                                if let Ok(glb) = crate::handle_card_3d::fetch_handle_card_glb(&client, base, &norm, &ik_task).await {
+                                                    let mut st = buy_ui.write();
+                                                    if st.preview_gen == next_gen {
+                                                        let yaw = st.preview_yaw_deg;
+                                                        st.preview_uri = crate::handle_card_3d::render_glb_to_png_data_uri(&glb, 320, 200, yaw, -10.0).ok();
+                                                        st.preview_glb = Some(glb);
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
                                 },
                             }
                             button::Root {

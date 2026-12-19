@@ -378,4 +378,35 @@ describe('handles market purchase', () => {
     expect(gatedErr.code).toBe('HANDLE_MARKET_REFUSED')
     expect(gatedErr.message).toContain('Allowlisted identities only.')
   })
+
+  it('passes a live 3D handleCardPreview to the payment confirmation prompt before confirming', async () => {
+    const { subscribePermissionRequests, resolvePermission } = await import('./permissions')
+    let seenPrompt: { handleCardPreview?: { handle: string; identityKey: string; modelUrl: string; imageUrl: string } } | null = null
+    const unsub = subscribePermissionRequests((pending) => {
+      if (pending && pending.kind === 'action') {
+        seenPrompt = pending
+        resolvePermission(pending.id, 'allow')
+      }
+    })
+    try {
+      const deps = walletHandleMarketDeps(() => KEY)
+      const decision = await deps.confirm({
+        id: 'ord-preview-1',
+        handle: 'satoshi',
+        identityKey: KEY,
+        priceSats: 2500,
+        payTo: '1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa',
+        state: 'quoted',
+        expiresAt: Date.now() + 600_000,
+      })
+      expect(decision).toBe('allow')
+      expect(seenPrompt?.handleCardPreview).toBeDefined()
+      expect(seenPrompt?.handleCardPreview?.handle).toBe('satoshi')
+      expect(seenPrompt?.handleCardPreview?.identityKey).toBe(KEY)
+      expect(seenPrompt?.handleCardPreview?.modelUrl).toContain('/v1/handle-market/card.glb?handle=satoshi')
+      expect(seenPrompt?.handleCardPreview?.imageUrl).toContain('/v1/handle-market/card.svg?handle=satoshi')
+    } finally {
+      unsub()
+    }
+  }, 20_000)
 })

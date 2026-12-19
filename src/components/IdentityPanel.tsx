@@ -1,7 +1,11 @@
 import { errorText } from '../wallet/errorText'
 import { Button } from '@aeon-ui/react'
+import { useMachine } from '@xstate/react'
+import { stateToAttr } from '@aeon-ui/core'
+import { handlePurchaseMachine } from '../machines/handlePurchaseMachine'
 import { PublicIdentitiesPanel } from './PublicIdentitiesPanel'
 import { IdentityCards } from './IdentityCards'
+import { HandleCardPreview3d } from './HandleCardPreview3d'
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import type { WalletProfile } from '../machines/appMachine'
 import {
@@ -9,8 +13,14 @@ import {
   subscribeClaimedCloudHandle,
   type ClaimedHandleState,
 } from '../wallet/handleClaim'
-import { formatHandCashHandle } from '../wallet/handleFormat'
+import { formatHandCashHandle, normalizeHandleName } from '../wallet/handleFormat'
 import { handleIptFromClaim } from '../wallet/handleIpt'
+import {
+  buyHandle,
+  HANDLE_MARKET_ENABLED,
+  HANDLE_MARKET_MIN_LENGTH,
+  walletHandleMarketDeps,
+} from '../wallet/handleMarket'
 import { identityQrDataUrl, peekIdentityQrDataUrl } from '../wallet/identityQr'
 import { toastError } from '../wallet/toast'
 import { identityProfilesGeneration, subscribeIdentityProfiles } from '../wallet/identityProfiles'
@@ -42,6 +52,7 @@ export function IdentityPanel({ profile }: Props) {
   const [claimed, setClaimed] = useState<ClaimedHandleState | null>(() =>
     claimedHandleForIdentity(profile.identityKey),
   )
+  const [buyState, sendBuy] = useMachine(handlePurchaseMachine)
   const identities = useSyncExternalStore(subscribePublicIdentities, publicIdentitiesGeneration)
   const profiles = useSyncExternalStore(subscribeIdentityProfiles, identityProfilesGeneration)
   const packages = useSyncExternalStore(subscribeIssuerIdentities, issuerIdentitiesGeneration)
@@ -95,9 +106,37 @@ export function IdentityPanel({ profile }: Props) {
     ? formatHandCashHandle(claimed.handle, null)
     : null
   const handleIpt = useMemo(
-    () => handleIptFromClaim(claimed, handleLabel),
+    () => handleIptFromClaim(claimed, handleLabel, claimed?.ipt),
     [claimed, handleLabel],
   )
+
+  const normalizedBuyHandle = normalizeHandleName(buyState.context.handleInput)
+  const canBuyHandle =
+    HANDLE_MARKET_ENABLED &&
+    !buyState.matches('buying') &&
+    normalizedBuyHandle.length >= HANDLE_MARKET_MIN_LENGTH &&
+    /^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9])?$/.test(normalizedBuyHandle)
+
+  const submitBuyHandle = async () => {
+    if (!canBuyHandle) return
+    sendBuy({ type: 'SUBMIT' })
+    try {
+      const res = await buyHandle(
+        'https://handcash.io',
+        { handle: normalizedBuyHandle, identityKey: profile.identityKey },
+        walletHandleMarketDeps(() => getWalletRuntime()?.instance?.identityKey ?? null),
+      )
+      setClaimed(claimedHandleForIdentity(profile.identityKey))
+      sendBuy({
+        type: 'SUCCEEDED',
+        message: res.priceSats === 0
+          ? `Claimed $${res.handle} with embedded 3D handle IPT`
+          : `Issued $${res.handle} with embedded 3D handle IPT`,
+      })
+    } catch (err) {
+      sendBuy({ type: 'FAILED', error: errorText(err) })
+    }
+  }
 
   const openClaim = () => {
     void window.handcash?.openExternal?.(CLAIM_HANDLE_URL)
@@ -174,6 +213,54 @@ export function IdentityPanel({ profile }: Props) {
               : 'People pay your wallet key, and your profile is signed by it: a copycat can borrow your name and picture, never this key.'}
           </p>
         </section>
+
+        {handleIpt.state === 'empty' && HANDLE_MARKET_ENABLED ? (
+          <section
+            className="identity-card identity-buy-handle"
+            aria-label="Buy or claim a handle"
+            data-aeon-scope="handle-purchase"
+            data-aeon-state={stateToAttr(buyState.value)}
+          >
+            <h3>Buy or claim a handle</h3>
+            <p className="identity-note">
+              Preview your live 3D handle identity card below before confirming. The GLB model and card image are embedded directly into your minted handle IPT NFT.
+            </p>
+            <HandleCardPreview3d
+              handle={normalizedBuyHandle || 'yourname'}
+              identityKey={profile.identityKey}
+            />
+            <div className="identity-buy-handle-row">
+              <input
+                type="text"
+                className="input"
+                placeholder="$yourhandle"
+                aria-label="Handle to buy or claim"
+                value={buyState.context.handleInput}
+                disabled={buyState.matches('buying')}
+                onChange={(event) => sendBuy({ type: 'EDIT', value: event.target.value })}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') void submitBuyHandle()
+                }}
+              />
+              <Button.Root
+                variant="solid"
+                className="btn btn-primary"
+                disabled={!canBuyHandle}
+                onClick={() => void submitBuyHandle()}
+              >
+                <Button.Label>
+                  {buyState.matches('buying') ? 'Buying…' : 'Buy / Claim handle'}
+                </Button.Label>
+              </Button.Root>
+            </div>
+            {buyState.context.status ? (
+              <p className="identity-note">{buyState.context.status}</p>
+            ) : null}
+            {buyState.context.error ? (
+              <p className="error" role="alert">{buyState.context.error}</p>
+            ) : null}
+          </section>
+        ) : null}
 
         <PublicIdentitiesPanel
           key={`${profile.chain}:${profile.identityKey}`}

@@ -12,15 +12,16 @@
 //! - `src/wallet/bsvReceiveAddress.ts`
 
 use crate::coin_tx::{
-    address_to_coin_locking_script, build_and_sign_coin_tx, build_and_sign_sweep_coin_tx,
-    CoinChainClient, CoinUtxo,
+    address_to_coin_locking_script, build_and_sign_coin_tx_with_input_keys,
+    build_and_sign_sweep_coin_tx, CoinChainClient, CoinUtxo,
 };
 use crate::machines::MarketCoin;
 use crate::messagebox::{acknowledge_messages, default_messagebox_base, list_messages, send_message};
 use crate::multicoin::{
-    coin_confirmations, derive_coin_stealth_address, derive_coin_stealth_keys,
-    derive_legacy_brc42_coin_address, derive_legacy_brc42_coin_private_key,
-    derive_native_coin_address, format_coin_units, recover_coin_stealth_key, validate_coin_address,
+    coin_confirmations, derive_coin_private_key, derive_coin_stealth_address,
+    derive_coin_stealth_keys, derive_legacy_brc42_coin_address,
+    derive_legacy_brc42_coin_private_key, derive_native_coin_address, format_coin_units,
+    recover_coin_stealth_key, validate_coin_address,
 };
 use crate::native_services::{open_peer_message, seal_peer_message};
 use crate::state::{now_ms, AppServices, LabFeature, SessionSummary};
@@ -109,6 +110,10 @@ pub struct StoredCoin {
     /// Stealth Address outputs so the receiver can derive `b + H(s*R)` when spending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ephemeral_pub: Option<String>,
+    /// True when this UTXO lives on the read-only pre-migration legacy BRC-42 address
+    /// (change from spending it always moves to the standard BIP-44/84 address).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_brc42: Option<bool>,
 }
 
 fn default_received() -> String {
@@ -217,6 +222,7 @@ fn apply_wltc_migration_from_raw(legacy_raw: Option<&str>, state: &mut StoredCoi
                             gone_at: d.get("goneAt").and_then(Value::as_i64),
                             reference: None,
                             ephemeral_pub: None,
+                            legacy_brc42: Some(true),
                         },
                     );
                 }
@@ -266,6 +272,7 @@ fn apply_wltc_migration_from_raw(legacy_raw: Option<&str>, state: &mut StoredCoi
                             gone_at: None,
                             reference: None,
                             ephemeral_pub: None,
+                            legacy_brc42: Some(true),
                         });
                     }
                     state.payments.insert(txid.clone(), payment);
@@ -438,6 +445,7 @@ pub fn reserve_coin_utxos_pre_broadcast(
                     gone_at: None,
                     reference: None,
                     ephemeral_pub: None,
+                    legacy_brc42: None,
                 },
             );
             StoredCoinChange {
@@ -535,12 +543,24 @@ pub async fn refresh_coin_wallet(
     let root = services
         .active_root_secret()
         .ok_or_else(|| "Account key is not available.".to_string())?;
-    let own_addr = derive_native_coin_address(&root, coin, summary.chain.eq_ignore_ascii_case("test"))?;
+    let testnet = summary.chain.eq_ignore_ascii_case("test");
+    let own_addr = derive_native_coin_address(&root, coin, testnet)?;
+    let legacy_addr = derive_legacy_brc42_coin_address(&root, coin, testnet)
+        .ok()
+        .filter(|addr| !addr.eq_ignore_ascii_case(&own_addr));
     let client = match explorer_base {
         Some(b) => CoinChainClient::with_base_url(b)?,
         None => CoinChainClient::new()?,
     };
-    let utxos = client.address_utxos(coin, &own_addr).await?;
+    let own_utxos = client.address_utxos(coin, &own_addr).await?;
+    let (legacy_utxos, legacy_query_ok) = if let Some(ref laddr) = legacy_addr {
+        match client.address_utxos(coin, laddr).await {
+            Ok(u) => (u, true),
+            Err(_) => (Vec::new(), false),
+        }
+    } else {
+        (Vec::new(), true)
+    };
     let tip_height = client.tip_height(coin).await.unwrap_or(0);
     let needed = coin_confirmations(coin);
     // Refresh unconfirmed payment confirmation statuses without holding the store lock across .await.
@@ -566,7 +586,16 @@ pub async fn refresh_coin_wallet(
             state.discovered_at = Some(now);
         }
         let mut live_outpoints = std::collections::HashSet::<String>::new();
-        for u in &utxos {
+        let mut combined: Vec<(&CoinUtxo, bool)> = own_utxos.iter().map(|u| (u, false)).collect();
+        for u in &legacy_utxos {
+            let k = format!("{}:{}", u.txid, u.vout);
+            if !own_utxos.iter().any(|o| o.txid == u.txid && o.vout == u.vout) {
+                combined.push((u, true));
+            } else {
+                live_outpoints.insert(k);
+            }
+        }
+        for (u, is_legacy) in combined {
             let key = format!("{}:{}", u.txid, u.vout);
             live_outpoints.insert(key.clone());
             let confs = match u.block_height {
@@ -584,9 +613,13 @@ pub async fn refresh_coin_wallet(
                 gone_at: None,
                 reference: None,
                 ephemeral_pub: None,
+                legacy_brc42: is_legacy.then_some(true),
             });
             entry.litoshi = u.value.to_string();
             entry.gone_at = None;
+            if is_legacy {
+                entry.legacy_brc42 = Some(true);
+            }
             if entry.source == "change" || entry.source == "claim" || buried {
                 entry.proven = Some(true);
                 entry.phase = Some(StoredCoinPhase {
@@ -612,7 +645,7 @@ pub async fn refresh_coin_wallet(
             }
         }
 
-        // Mark coins absent from live UTXO set as gone (unless newly created unconfirmed change).
+        // Mark coins absent from live UTXO set as gone (skipping stealth coins and unchecked legacy coins).
         let mut spent_by_payment = std::collections::HashSet::<String>::new();
         for p in state.payments.values() {
             for inp in &p.inputs {
@@ -620,6 +653,12 @@ pub async fn refresh_coin_wallet(
             }
         }
         for (key, c) in state.coins.iter_mut() {
+            if c.ephemeral_pub.is_some() {
+                continue;
+            }
+            if c.legacy_brc42 == Some(true) && !legacy_query_ok {
+                continue;
+            }
             if !live_outpoints.contains(key) && !spent_by_payment.contains(key) {
                 if c.gone_at.is_none() && (now - c.at > 60_000 || c.proven == Some(true)) {
                     c.gone_at = Some(now);
@@ -713,7 +752,8 @@ pub async fn send_coin_payment_async(
     let root = services
         .active_root_secret()
         .ok_or_else(|| "Account key is not available.".to_string())?;
-    let own_addr = derive_native_coin_address(&root, coin, summary.chain.eq_ignore_ascii_case("test"))?;
+    let testnet = summary.chain.eq_ignore_ascii_case("test");
+    let own_addr = derive_native_coin_address(&root, coin, testnet)?;
     if normalized_addr.eq_ignore_ascii_case(&own_addr) {
         return Err("COIN_OWN_ADDRESS: That is this wallet's own coin address.".into());
     }
@@ -724,13 +764,52 @@ pub async fn send_coin_payment_async(
     let raw_utxos: Vec<CoinUtxo> = client.address_utxos(coin, &own_addr).await?;
     let unreserved = filter_unreserved_coin_utxos(services, &summary, coin, raw_utxos);
     let own_script = address_to_coin_locking_script(coin, &own_addr)?;
-    let utxos = client
+    let std_utxos = client
         .verify_utxos_from_prev_txs(coin, &own_script, &unreserved)
         .await?;
+    let std_key = derive_coin_private_key(&root, coin)?;
+    let mut keyed_utxos: Vec<(CoinUtxo, SecretKeyBytes)> = std_utxos
+        .into_iter()
+        .map(|u| (u, std_key.clone()))
+        .collect();
+    // Include read-only pre-migration legacy BRC-42 UTXOs so pre-migration funds remain seamlessly spendable.
+    if let Ok(legacy_addr) = derive_legacy_brc42_coin_address(&root, coin, testnet) {
+        if !legacy_addr.eq_ignore_ascii_case(&own_addr) {
+            if let Ok(raw_legacy) = client.address_utxos(coin, &legacy_addr).await {
+                let unreserved_legacy =
+                    filter_unreserved_coin_utxos(services, &summary, coin, raw_legacy);
+                if !unreserved_legacy.is_empty() {
+                    if let (Ok(legacy_script), Ok(legacy_key)) = (
+                        address_to_coin_locking_script(coin, &legacy_addr),
+                        derive_legacy_brc42_coin_private_key(&root, coin),
+                    ) {
+                        if let Ok(verified_legacy) = client
+                            .verify_utxos_from_prev_txs(coin, &legacy_script, &unreserved_legacy)
+                            .await
+                        {
+                            for u in verified_legacy {
+                                if !keyed_utxos
+                                    .iter()
+                                    .any(|(existing, _)| existing.txid == u.txid && existing.vout == u.vout)
+                                {
+                                    keyed_utxos.push((u, legacy_key.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let dest_script = address_to_coin_locking_script(coin, &normalized_addr)?;
     let fee_rate = client.fee_rate(coin).await;
-    let (tx, raw_hex, local_txid, fee) =
-        build_and_sign_coin_tx(coin, &root, &utxos, &[(dest_script, amount_units)], fee_rate)?;
+    let (tx, raw_hex, local_txid, fee) = build_and_sign_coin_tx_with_input_keys(
+        coin,
+        &keyed_utxos,
+        &own_script,
+        &[(dest_script, amount_units)],
+        fee_rate,
+    )?;
     let change_vout = (tx.outputs.len() > 1).then(|| (1u32, tx.outputs[1].value));
     reserve_coin_utxos_pre_broadcast(
         services,
@@ -777,6 +856,7 @@ pub async fn send_coin_payment_async(
                 gone_at: None,
                 reference: None,
                 ephemeral_pub: None,
+                legacy_brc42: None,
             },
         );
         Some(StoredCoinChange {
@@ -854,6 +934,7 @@ pub async fn send_coin_payment_async(
                 gone_at: None,
                 reference: None,
                 ephemeral_pub: None,
+                legacy_brc42: None,
             },
         )
     });
@@ -968,6 +1049,7 @@ pub async fn poll_coin_payment_box(
                 gone_at: None,
                 reference: None,
                 ephemeral_pub: None,
+                legacy_brc42: None,
             });
             if reference.is_some() {
                 entry.reference = reference;
@@ -1646,5 +1728,117 @@ mod tests {
                 build_and_sign_sweep_coin_tx(coin, &spend_key, &utxos, &dest_script, 2.0).unwrap();
             assert!(!spend_script.is_empty());
         }
+    }
+
+    #[test]
+    fn refresh_coin_wallet_discovers_and_preserves_legacy_brc42_ltc_alongside_bip84() {
+        let (svc, summary) = temp_svc("legacyltc");
+        let root = svc.active_root_secret().unwrap();
+        let legacy_addr = derive_legacy_brc42_coin_address(&root, MarketCoin::Ltc, false).unwrap();
+        let std_addr = derive_native_coin_address(&root, MarketCoin::Ltc, false).unwrap();
+        assert_ne!(legacy_addr, std_addr);
+
+        let legacy_txid = "42".repeat(32);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let legacy_addr_srv = legacy_addr.clone();
+        let legacy_txid_srv = legacy_txid.clone();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
+                let body = if path == "/blocks/tip/height" {
+                    "3000010".to_string()
+                } else if path == format!("/address/{legacy_addr_srv}/utxo") {
+                    format!(
+                        r#"[{{"txid":"{legacy_txid_srv}","vout":0,"value":50000000,"status":{{"confirmed":true,"block_height":3000000}}}}]"#
+                    )
+                } else {
+                    "[]".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let st1 = svc
+            .engine
+            .runtime_handle()
+            .block_on(refresh_coin_wallet(&svc, MarketCoin::Ltc, Some(&base)))
+            .unwrap();
+        assert_eq!(compute_coin_balance(&st1), (50_000_000, 0));
+        let coin_row = st1.coins.get(&format!("{legacy_txid}:0")).unwrap();
+        assert_eq!(coin_row.legacy_brc42, Some(true));
+        assert_eq!(coin_row.gone_at, None);
+        assert_eq!(svc.read_held_coins(&summary).ltc, 50_000_000);
+
+        // Second refresh must keep the legacy coin intact rather than marking it gone.
+        let st2 = svc
+            .engine
+            .runtime_handle()
+            .block_on(refresh_coin_wallet(&svc, MarketCoin::Ltc, Some(&base)))
+            .unwrap();
+        assert_eq!(compute_coin_balance(&st2), (50_000_000, 0));
+        assert_eq!(st2.coins.get(&format!("{legacy_txid}:0")).unwrap().gone_at, None);
+        drop(server);
+    }
+
+    #[test]
+    fn mixed_standard_and_legacy_brc42_ltc_signs_each_input_with_own_key_and_changes_to_bip84() {
+        let (svc, _) = temp_svc("mixedltc");
+        let root = svc.active_root_secret().unwrap();
+        let std_key = derive_coin_private_key(&root, MarketCoin::Ltc).unwrap();
+        let legacy_key = derive_legacy_brc42_coin_private_key(&root, MarketCoin::Ltc).unwrap();
+        let std_addr = derive_native_coin_address(&root, MarketCoin::Ltc, false).unwrap();
+        let change_script = address_to_coin_locking_script(MarketCoin::Ltc, &std_addr).unwrap();
+        let dest_script = address_to_coin_locking_script(
+            MarketCoin::Ltc,
+            "ltc1q6r9l4272gn3ee99lecsdgqyd6ykwxavyttj3ft",
+        )
+        .unwrap();
+        let keyed = vec![
+            (
+                CoinUtxo {
+                    txid: "11".repeat(32),
+                    vout: 0,
+                    value: 600_000,
+                    confirmed: true,
+                    block_height: Some(100),
+                },
+                legacy_key.clone(),
+            ),
+            (
+                CoinUtxo {
+                    txid: "22".repeat(32),
+                    vout: 0,
+                    value: 400_000,
+                    confirmed: true,
+                    block_height: Some(101),
+                },
+                std_key.clone(),
+            ),
+        ];
+        let (tx, _hex, _txid, _fee) = build_and_sign_coin_tx_with_input_keys(
+            MarketCoin::Ltc,
+            &keyed,
+            &change_script,
+            &[(dest_script, 800_000)],
+            2.0,
+        )
+        .unwrap();
+        assert_eq!(tx.inputs.len(), 2);
+        assert_eq!(tx.outputs.len(), 2);
+        assert_eq!(tx.outputs[1].script_pub_key, change_script);
+        assert_eq!(tx.inputs[0].witness[1], legacy_key.public_key_compressed().unwrap().to_vec());
+        assert_eq!(tx.inputs[1].witness[1], std_key.public_key_compressed().unwrap().to_vec());
     }
 }

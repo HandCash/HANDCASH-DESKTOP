@@ -1075,6 +1075,7 @@ pub fn create_direct_offer(
                 ctype: None,
                 c: None,
                 col: None,
+                hdl: None,
             });
             let w_basket = bnt_basket(w_fields.kind, w_fields.mode).to_string();
             let w_script = match bnt_held_lock(asset_id, *amount, &w_fields, &w_pub) {
@@ -1626,6 +1627,7 @@ pub fn buy_direct_offer(
             ctype: None,
             c: None,
             col: None,
+            hdl: None,
         }
     });
 
@@ -1763,6 +1765,7 @@ pub fn buy_direct_offer(
                     ctype: None,
                     c: None,
                     col: None,
+                    hdl: None,
                 });
                 let want_basket = bnt_basket(want_fields.kind, want_fields.mode).to_string();
                 let (chg_prefix, chg_suffix) = fresh_derivation(&format!("direct-offer-buyer-chg:{asset_id}"));
@@ -1872,6 +1875,7 @@ pub fn buy_direct_offer(
                             ctype: None,
                             c: None,
                             col: None,
+                            hdl: None,
                         });
                     new_outputs.push(NewOutputSpec {
                         vout: 0,
@@ -2275,6 +2279,7 @@ pub fn cancel_direct_offer(
         ctype: None,
         c: None,
         col: None,
+        hdl: None,
     });
 
     let (ret_prefix, ret_suffix) =
@@ -2643,6 +2648,7 @@ pub fn collect_direct_offer_proceeds(
                         ctype: None,
                         c: None,
                         col: None,
+                        hdl: None,
                     });
                 let _ = services.engine.runtime_handle().block_on(
                     services.engine.upsert_utxo_with_script(
@@ -3235,6 +3241,7 @@ mod tests {
             ctype: None,
             c: None,
             col: None,
+            hdl: None,
         };
         let held_script = bnt_held_lock(&asset_id, 10, &fields, &seller_pub).unwrap();
         let base_offer = |expires_at: Option<i64>, filing: &str, dec: u64| {

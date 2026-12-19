@@ -35,8 +35,15 @@
       "expectedState": "entry"
     },
     {
+      "name": "onboarding/migration",
+      "about": "BRC-100 secure migration / existing HandCash wallet sign-in screen",
+      "screen": "migration",
+      "expectedScope": "auth-shell",
+      "expectedState": "migration"
+    },
+    {
       "name": "onboarding/create",
-      "about": "Create new wallet empty form",
+      "about": "Create new wallet passwordless form",
       "screen": "create",
       "expectedScope": "auth-shell",
       "expectedState": "create",
@@ -44,7 +51,7 @@
     },
     {
       "name": "onboarding/create-error",
-      "about": "Create new wallet with password validation error",
+      "about": "Create new wallet with validation error banner",
       "screen": "create-error",
       "expectedScope": "auth-shell",
       "expectedState": "create",
@@ -53,32 +60,93 @@
     },
     {
       "name": "onboarding/backup",
-      "about": "Post-create recovery phrase backup screen (initial uncopied)",
+      "about": "Post-create 24-word recovery phrase backup screen (initial uncopied)",
       "screen": "backup",
       "expectedScope": "auth-shell",
       "expectedState": "keys-backup",
-      "expectPhraseGrid": true
+      "expectPhraseGrid": true,
+      "expectPhraseWords": 24
     },
     {
       "name": "onboarding/backup-copied",
-      "about": "Post-create recovery phrase backup after copying",
+      "about": "Post-create 24-word recovery phrase backup after copying",
       "screen": "backup-copied",
       "expectedScope": "auth-shell",
       "expectedState": "keys-backup",
-      "expectPhraseGrid": true
+      "expectPhraseGrid": true,
+      "expectPhraseWords": 24
     },
     {
       "name": "onboarding/backup-error",
-      "about": "Post-create recovery phrase backup error when confirming before saving",
+      "about": "Post-create 24-word recovery phrase backup error when confirming before saving",
       "screen": "backup-error",
       "expectedScope": "auth-shell",
       "expectedState": "keys-backup",
       "expectAlert": true,
-      "expectPhraseGrid": true
+      "expectPhraseGrid": true,
+      "expectPhraseWords": 24
+    },
+    {
+      "name": "onboarding/backup-slices",
+      "about": "Post-create BRC-140 2-of-3 key slices backup tab",
+      "screen": "backup-slices",
+      "expectedScope": "auth-shell",
+      "expectedState": "keys-backup"
+    },
+    {
+      "name": "onboarding/services",
+      "about": "5 HandCash default services configured screen",
+      "screen": "services",
+      "expectedScope": "auth-shell",
+      "expectedState": "services",
+      "expectServiceCount": 5
+    },
+    {
+      "name": "onboarding/backup-options",
+      "about": "History backup options screen (HandCash recommended selected)",
+      "screen": "backup-options",
+      "expectedScope": "auth-shell",
+      "expectedState": "backup-options"
+    },
+    {
+      "name": "onboarding/backup-options-local",
+      "about": "History backup options screen (Local only selected with warning)",
+      "screen": "backup-options-local",
+      "expectedScope": "auth-shell",
+      "expectedState": "backup-options"
+    },
+    {
+      "name": "onboarding/accept",
+      "about": "What do you want to accept? (Just Bitcoin SV vs All supported coins)",
+      "screen": "accept",
+      "expectedScope": "auth-shell",
+      "expectedState": "accept"
+    },
+    {
+      "name": "onboarding/fiat",
+      "about": "Show balances in (25 government currencies selector)",
+      "screen": "fiat",
+      "expectedScope": "auth-shell",
+      "expectedState": "fiat"
+    },
+    {
+      "name": "onboarding/protect",
+      "about": "Protect this device (None / Password / Touch ID / Password + Touch ID)",
+      "screen": "protect",
+      "expectedScope": "auth-shell",
+      "expectedState": "protect"
+    },
+    {
+      "name": "onboarding/protect-password",
+      "about": "Protect this device with Password selected and password fields visible",
+      "screen": "protect-password",
+      "expectedScope": "auth-shell",
+      "expectedState": "protect",
+      "expectLabels": true
     },
     {
       "name": "onboarding/restore",
-      "about": "Restore wallet (phrase method)",
+      "about": "Restore wallet (phrase method + restore role)",
       "screen": "restore",
       "expectedScope": "auth-shell",
       "expectedState": "restore",
@@ -112,6 +180,28 @@
       "expectAlert": true,
       "expectLabels": true,
       "expectRestoreTabs": true
+    },
+    {
+      "name": "onboarding/history-found",
+      "about": "Post-restore history recovery (encrypted cloud backup found)",
+      "screen": "history-found",
+      "expectedScope": "auth-shell",
+      "expectedState": "history-recovery"
+    },
+    {
+      "name": "onboarding/history-restoring",
+      "about": "Post-restore history recovery (6-stage progress bar active)",
+      "screen": "history-restoring",
+      "expectedScope": "auth-shell",
+      "expectedState": "history-recovery"
+    },
+    {
+      "name": "onboarding/history-legacy",
+      "about": "Post-restore history recovery (one-time legacy password prompt)",
+      "screen": "history-legacy",
+      "expectedScope": "auth-shell",
+      "expectedState": "history-recovery",
+      "expectLabels": true
     },
     {
       "name": "onboarding/unlock",
@@ -149,6 +239,15 @@
       "expectedScope": "auth-shell",
       "expectedState": "awaitingDevice",
       "expectUnlockProgress": true
+    },
+    {
+      "name": "onboarding/unlock-holding-blocked",
+      "about": "Unlock holding-blocked alert (Another device holds your wallets)",
+      "screen": "unlock-holding-blocked",
+      "hasVault": true,
+      "expectedScope": "auth-shell",
+      "expectedState": "holding-blocked",
+      "expectAlert": true
     },
     {
       "name": "onboarding/qr-preparing",

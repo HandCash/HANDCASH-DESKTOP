@@ -8,6 +8,7 @@ import {
 } from '../wallet/permissions'
 import { appDisplayName, humanActionCopy } from '../wallet/appIdentity'
 import { AppAvatar } from './AppAvatar'
+import { HandleCardPreview3d } from './HandleCardPreview3d'
 import { PermissionItemPreview } from './PermissionItemPreview'
 import {
   formatPrimaryFromSats,
@@ -169,6 +170,16 @@ export function ActionPermissionDialog({ pending, onAllow, onDeny }: Props) {
                     ) : null}
                   </Prompt.Amount>
                 )}
+
+                {pending.handleCardPreview ? (
+                  <HandleCardPreview3d
+                    handle={pending.handleCardPreview.handle}
+                    identityKey={pending.handleCardPreview.identityKey}
+                    modelUrl={pending.handleCardPreview.modelUrl}
+                    compact
+                    debounceMs={0}
+                  />
+                ) : null}
 
                 {pending.itemOutpoint || pending.tokenId || pending.itemName ? (
                   <PermissionItemPreview

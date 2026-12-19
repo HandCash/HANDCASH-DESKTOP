@@ -3,7 +3,8 @@
 //! titlebar, wallet hero, balance toggle, Send/Receive actions, 6-section nav stage
 //! (`Activity`, `Apps`, `Collectables`, `Friends`, `Identity`, `Settings`), and side column.
 
-use crate::machines::{DisplayCurrency, FiatCode, NavChild, NavSection, ToastNotice};
+use crate::machines::{DisplayCurrency, FiatCode, MarketCoin, NavChild, NavSection, ToastNotice};
+use crate::multicoin::{coin_address_hint, format_coin_units};
 use crate::native_ui::bootstrap::project_brand_header;
 use crate::native_ui::panels::{
     project_burn_collectables, project_collectable_detail, project_collectables_section,
@@ -13,7 +14,10 @@ use crate::native_ui::panels::{
     MessagesState, SettingsSubState, SwapDraft,
 };
 use crate::native_ui::{project_text_overflow, ActionRegistry, InputField, TreeAction};
-use crate::state::{format_bsv, now_ms, AppServices, FxRates, LabFeature, SessionSummary, WalletSnapshot};
+use crate::state::{
+    format_bsv, format_fiat_value, now_ms, AppServices, FxRates, LabFeature, SessionSummary,
+    WalletSnapshot,
+};
 use crate::theme::AppearancePreference;
 use aeon_native::{ImageAttr, NodeId, TreeBuilder};
 
@@ -24,12 +28,37 @@ pub struct SendDraft {
     pub status: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct IdentityHandleDraft {
     pub input: String,
     pub busy: bool,
     pub status: Option<String>,
     pub error: Option<String>,
+    pub preview_handle: Option<String>,
+    pub preview_glb: Option<Vec<u8>>,
+    pub preview_image: Option<ImageAttr>,
+    pub preview_yaw_deg: f32,
+    pub preview_pitch_deg: f32,
+    pub preview_loading: bool,
+    pub preview_gen: u64,
+}
+
+impl Default for IdentityHandleDraft {
+    fn default() -> Self {
+        Self {
+            input: String::new(),
+            busy: false,
+            status: None,
+            error: None,
+            preview_handle: None,
+            preview_glb: None,
+            preview_image: None,
+            preview_yaw_deg: 22.0,
+            preview_pitch_deg: -10.0,
+            preview_loading: false,
+            preview_gen: 0,
+        }
+    }
 }
 
 pub struct DashboardViewModel<'a> {
@@ -41,6 +70,7 @@ pub struct DashboardViewModel<'a> {
     pub nav_section: NavSection,
     pub nav_child: &'a Option<NavChild>,
     pub currency: DisplayCurrency,
+    pub selected_coin: MarketCoin,
     pub fiat_code: FiatCode,
     pub appearance: AppearancePreference,
     pub send_draft: &'a SendDraft,
@@ -74,13 +104,54 @@ pub fn project_dashboard(
     actions: &mut ActionRegistry,
 ) {
     let bsv_label = format_bsv(vm.snap.balance.displayed_sats);
-    let fiat_label = vm
+    let bsv_fiat_label = vm
         .fx
         .format_sats(vm.snap.balance.displayed_sats, vm.fiat_code)
         .unwrap_or_else(|| format!("{}0.00", vm.fiat_code.symbol()));
+    let held_other_coins: Vec<(MarketCoin, u64)> = [
+        MarketCoin::Ltc,
+        MarketCoin::Bch,
+        MarketCoin::Btc,
+        MarketCoin::Doge,
+        MarketCoin::ArcUsd,
+    ]
+    .into_iter()
+    .filter_map(|c| {
+        let u = vm.snap.held_coins.units(c).unwrap_or(0);
+        (u > 0).then_some((c, u))
+    })
+    .collect();
+    let portfolio_fiat_label = if held_other_coins.is_empty() {
+        bsv_fiat_label.clone()
+    } else {
+        let mut total_fiat = vm
+            .fx
+            .coin_fiat_value(MarketCoin::Bsv, vm.snap.balance.displayed_sats, vm.fiat_code);
+        for &(coin, units) in &held_other_coins {
+            match (total_fiat, vm.fx.coin_fiat_value(coin, units, vm.fiat_code)) {
+                (Some(sum), Some(v)) => total_fiat = Some(sum + v),
+                _ => total_fiat = None,
+            }
+        }
+        total_fiat
+            .map(|v| format_fiat_value(v, vm.fiat_code))
+            .unwrap_or_else(|| bsv_fiat_label.clone())
+    };
+    let (active_coin_label, active_fiat_label) = if vm.selected_coin == MarketCoin::Bsv {
+        (bsv_label.clone(), bsv_fiat_label.clone())
+    } else {
+        let units = vm.snap.held_coins.units(vm.selected_coin).unwrap_or(0);
+        let amt = format!("{} {}", format_coin_units(vm.selected_coin, units as u128), vm.selected_coin.code());
+        let fiat = vm
+            .fx
+            .format_coin_fiat(vm.selected_coin, units, vm.fiat_code)
+            .unwrap_or_else(|| format!("{}0.00", vm.fiat_code.symbol()));
+        (amt, fiat)
+    };
+    let fiat_label = active_fiat_label.clone();
     let primary_balance = match vm.currency {
-        DisplayCurrency::Bsv => bsv_label.clone(),
-        DisplayCurrency::Usd => fiat_label.clone(),
+        DisplayCurrency::Bsv => active_coin_label.clone(),
+        DisplayCurrency::Usd => active_fiat_label.clone(),
     };
     let has_child = vm.nav_child.is_some();
 
@@ -146,7 +217,7 @@ pub fn project_dashboard(
                                                 project_text_overflow(b, head, "wallet-hero-identity", &ident, 18);
                                                 b.span(head)
                                                     .class("wallet-hero-metric")
-                                                    .text(fiat_label.clone());
+                                                    .text(portfolio_fiat_label.clone());
                                             });
                                         b.div(hero)
                                             .class("wallet-hero-main")
@@ -211,6 +282,56 @@ pub fn project_dashboard(
                                                         );
                                                     });
                                             });
+                                        if !held_other_coins.is_empty() || vm.selected_coin != MarketCoin::Bsv {
+                                            b.div(hero)
+                                                .class("coin-ticker-strip")
+                                                .attr("data-aeon-part", "coin-ticker")
+                                                .inline_style("display:flex;flex-wrap:wrap;gap:6px;width:100%;margin-top:6px;")
+                                                .children(|b, strip| {
+                                                    let bsv_pill = b
+                                                        .button(strip)
+                                                        .class("btn btn-ghost coin-pill")
+                                                        .state(if vm.selected_coin == MarketCoin::Bsv {
+                                                            "selected"
+                                                        } else {
+                                                            "idle"
+                                                        })
+                                                        .clickable()
+                                                        .inline_style("padding:4px 10px;font-size:12px;")
+                                                        .text(format!("BSV · {bsv_label}"))
+                                                        .finish();
+                                                    actions.on_click(bsv_pill, TreeAction::SelectCoin(MarketCoin::Bsv));
+                                                    for &(coin, units) in &held_other_coins {
+                                                        let amt = format_coin_units(coin, units as u128);
+                                                        let pill = b
+                                                            .button(strip)
+                                                            .class("btn btn-ghost coin-pill")
+                                                            .state(if vm.selected_coin == coin {
+                                                                "selected"
+                                                            } else {
+                                                                "idle"
+                                                            })
+                                                            .clickable()
+                                                            .inline_style("padding:4px 10px;font-size:12px;")
+                                                            .text(format!("{} · {amt}", coin.code()))
+                                                            .finish();
+                                                        actions.on_click(pill, TreeAction::SelectCoin(coin));
+                                                    }
+                                                    if vm.selected_coin != MarketCoin::Bsv
+                                                        && !held_other_coins.iter().any(|(c, _)| *c == vm.selected_coin)
+                                                    {
+                                                        let pill = b
+                                                            .button(strip)
+                                                            .class("btn btn-ghost coin-pill")
+                                                            .state("selected")
+                                                            .clickable()
+                                                            .inline_style("padding:4px 10px;font-size:12px;")
+                                                            .text(format!("{} · 0", vm.selected_coin.code()))
+                                                            .finish();
+                                                        actions.on_click(pill, TreeAction::SelectCoin(vm.selected_coin));
+                                                    }
+                                                });
+                                        }
                                     });
 
                                 b.section(col)
@@ -291,13 +412,34 @@ pub fn project_dashboard(
                                     .scope("what-is-bsv")
                                     .inline_style("padding:14px;display:flex;flex-direction:column;gap:6px;")
                                     .children(|b, card| {
-                                        b.h3(card).inline_style("margin:0;font-size:14px;").text("Bitcoin SV");
+                                        b.h3(card)
+                                            .inline_style("margin:0;font-size:14px;")
+                                            .text(vm.selected_coin.name());
                                         b.p(card)
                                             .inline_style("margin:0;font-size:13px;opacity:0.8;")
-                                            .text(format!("Balance: {bsv_label}"));
+                                            .text(format!("Balance: {active_coin_label}"));
                                         b.p(card)
                                             .inline_style("margin:0;font-size:13px;opacity:0.75;")
                                             .text(format!("Fiat ({}): {fiat_label}", vm.fiat_code.iso()));
+                                        if !held_other_coins.is_empty() {
+                                            b.div(card)
+                                                .inline_style("display:flex;flex-direction:column;gap:4px;margin-top:6px;padding-top:6px;border-top:1px solid rgba(148,163,184,0.2);")
+                                                .children(|b, list| {
+                                                    b.span(list)
+                                                        .inline_style("font-size:11px;font-weight:700;opacity:0.65;")
+                                                        .text("Held coins");
+                                                    for &(coin, units) in &held_other_coins {
+                                                        let amt = format_coin_units(coin, units as u128);
+                                                        let line = match vm.fx.format_coin_fiat(coin, units, vm.fiat_code) {
+                                                            Some(f) => format!("{}: {amt} {} ({f})", coin.code(), coin.code()),
+                                                            None => format!("{}: {amt} {}", coin.code(), coin.code()),
+                                                        };
+                                                        b.p(list)
+                                                            .inline_style("margin:0;font-size:12px;opacity:0.85;")
+                                                            .text(line);
+                                                    }
+                                                });
+                                        }
                                     });
                                 if let Some(ref toast) = vm.toast {
                                     let tone = toast.normalized_tone();
@@ -343,9 +485,14 @@ fn project_child(
             NavChild::Receive => {
                 let recv_addr = vm
                     .services
-                    .derive_account_coin_address(crate::machines::MarketCoin::Bsv)
+                    .derive_account_coin_address(vm.selected_coin)
                     .unwrap_or_else(|_| vm.profile.address.clone());
-                b.h2(panel).inline_style("margin:0;font-size:16px;").text("Receive");
+                let recv_title = if vm.selected_coin == MarketCoin::Bsv {
+                    "Receive".to_string()
+                } else {
+                    format!("Receive {}", vm.selected_coin.code())
+                };
+                b.h2(panel).inline_style("margin:0;font-size:16px;").text(recv_title);
                 b.p(panel)
                     .inline_style("margin:0;font-size:13px;opacity:0.8;")
                     .text(format!("Address: {recv_addr}"));
@@ -354,13 +501,19 @@ fn project_child(
                     .text(format!("Identity: {}", vm.profile.identity_key));
             }
             NavChild::Send(_) => {
-                b.h2(panel).inline_style("margin:0;font-size:16px;").text("Send BSV");
+                let send_title = format!("Send {}", vm.selected_coin.code());
+                let rec_placeholder = if vm.selected_coin == MarketCoin::Bsv {
+                    "Recipient handle, paymail, or address"
+                } else {
+                    coin_address_hint(vm.selected_coin)
+                };
+                b.h2(panel).inline_style("margin:0;font-size:16px;").text(send_title);
                 let rec_id = b
                     .input(panel)
                     .class("field-input")
                     .inline_style("width:100%;min-width:0;max-width:100%;box-sizing:border-box;")
                     .attr("type", "text")
-                    .attr("placeholder", "Recipient handle, paymail, or address")
+                    .attr("placeholder", rec_placeholder)
                     .attr("aria-label", "Recipient")
                     .input_value(vm.send_draft.recipient.clone())
                     .listener("input")
@@ -654,7 +807,60 @@ fn project_section(
                         b.h3(card).inline_style("margin:0;font-size:14px;").text("Buy a handle");
                         b.p(card)
                             .class("muted")
-                            .text("Priced by length on BRC-CLOUD (free tiers supported). Confirm the quote in the wallet prompt before paying.");
+                            .text("Preview your live 3D handle card below before confirming. The GLB model and image are embedded on-chain in your minted handle IPT NFT.");
+                        let preview_clean = handcash_engine::handle_market::normalize_handle_name(&vm.identity_handle.input);
+                        let preview_label = if preview_clean.is_empty() {
+                            "$yourhandle".to_string()
+                        } else {
+                            format!("${preview_clean}")
+                        };
+                        b.div(card)
+                            .attr("data-aeon-part", "handle-card-3d-preview")
+                            .inline_style("display:flex;flex-direction:column;gap:6px;padding:10px;border-radius:12px;border:1px solid rgba(87,255,151,0.22);background:rgba(4,24,14,0.65);")
+                            .children(|b, box_3d| {
+                                b.div(box_3d)
+                                    .inline_style("display:flex;justify-content:space-between;align-items:center;gap:8px;")
+                                    .children(|b, hdr| {
+                                        let title = if vm.identity_handle.preview_loading {
+                                            format!("3D handle card · {preview_label} (updating…)")
+                                        } else {
+                                            format!("3D handle card · {preview_label}")
+                                        };
+                                        b.span(hdr).inline_style("font-size:12px;font-weight:600;").text(title);
+                                    });
+                                if let Some(ref img) = vm.identity_handle.preview_image {
+                                    b.img(box_3d)
+                                        .class("handle-card-preview-img")
+                                        .attr("alt", format!("{preview_label} 3D identity key card"))
+                                        .inline_style("width:320px;height:200px;border-radius:10px;align-self:center;")
+                                        .image(img.clone());
+                                }
+                                b.div(box_3d)
+                                    .inline_style("display:flex;gap:6px;justify-content:center;flex-wrap:wrap;")
+                                    .children(|b, controls| {
+                                        let left_id = b
+                                            .button(controls)
+                                            .class("btn btn-ghost")
+                                            .clickable()
+                                            .text("Rotate left")
+                                            .finish();
+                                        actions.on_click(left_id, TreeAction::RotateHandleCardPreview(-35));
+                                        let flip_id = b
+                                            .button(controls)
+                                            .class("btn btn-ghost")
+                                            .clickable()
+                                            .text("Flip card")
+                                            .finish();
+                                        actions.on_click(flip_id, TreeAction::RotateHandleCardPreview(180));
+                                        let right_id = b
+                                            .button(controls)
+                                            .class("btn btn-ghost")
+                                            .clickable()
+                                            .text("Rotate right")
+                                            .finish();
+                                        actions.on_click(right_id, TreeAction::RotateHandleCardPreview(35));
+                                    });
+                            });
                         b.div(card)
                             .inline_style("display:flex;gap:8px;align-items:center;")
                             .children(|b, row| {

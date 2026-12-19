@@ -3086,6 +3086,10 @@ struct OnboardingFixtureSpec {
     #[serde(default)]
     expect_phrase_grid: bool,
     #[serde(default)]
+    expect_phrase_words: Option<usize>,
+    #[serde(default)]
+    expect_service_count: Option<usize>,
+    #[serde(default)]
     expect_restore_tabs: bool,
     #[serde(default)]
     expect_unlock_progress: bool,
@@ -3310,10 +3314,15 @@ fn eval_onboarding_shot(
     out_dir: &Path,
 ) -> Result<ScreenShotEval, String> {
     use aeon_native::AeonTreeHost;
-    use handcash_app::machines::AuthFormMode;
+    use handcash_app::machines::{
+        AuthFormMode, FiatCode, OnboardBackupMode, OnboardProtectMode, OnboardRoute, OnboardStep,
+    };
+    use handcash_app::native_ui::auth::KeysBackupKind;
     use handcash_app::native_ui::{HandCashTreeApp, OnboardingRsiSeed};
     use handcash_app::scan_login::{ScanLoginEndReason, ScanLoginPhase};
     use handcash_app::startup::StartupPhase;
+    use handcash_app::state::AcceptedCoins;
+    use handcash_machines::history_recovery::{HistoryRecoveryState, HistoryRestoreStage};
 
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3359,7 +3368,23 @@ fn eval_onboarding_shot(
             }
             let mut a = HandCashTreeApp::with_services(svc);
             a.set_appearance(pref);
-            let sample_phrase = "abandon ability able about above absent absorb abstract absurd abuse access accident".to_string();
+            let sample_phrase = "void come effort suffer camp survey warrior heavy shoot primary clutch crush open amazing screen patrol group space point ten exist slush involve unfold".to_string();
+            let sample_brc140 = {
+                let split = handcash_primitives::brc140::create_brc140_shares(
+                    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+                    2,
+                    3,
+                )
+                .expect("deterministic sample BRC-140 shares");
+                handcash_primitives::brc140::Brc140IssuedSet {
+                    threshold: split.threshold,
+                    total_shares: split.total_shares,
+                    shares: split.shares.clone(),
+                    integrity: split.integrity.clone(),
+                    issued_at: 1_735_689_600_000,
+                    origin: "issued".into(),
+                }
+            };
             let sample_qr = "{\"kind\":\"handcash-scan-login\",\"v\":1,\"urls\":[\"http://127.0.0.1:41234\"],\"loginKey\":\"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798\",\"secret\":\"00112233445566778899aabbccddeeff\",\"label\":\"HandCash Desktop\",\"expiresAt\":4102444800000}".to_string();
             let seed = match spec.screen.as_str() {
                 "welcome" => OnboardingRsiSeed {
@@ -3369,6 +3394,11 @@ fn eval_onboarding_shot(
                 },
                 "welcome-existing" => OnboardingRsiSeed {
                     mode: Some(AuthFormMode::Entry),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "migration" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Migration),
                     force_locked: true,
                     ..Default::default()
                 },
@@ -3404,6 +3434,85 @@ fn eval_onboarding_shot(
                     pending_backup_phrase: Some(sample_phrase),
                     pending_backup_copied: false,
                     error: Some("Copy or save your recovery phrase first, or choose 'I'll do this later'.".into()),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "backup-slices" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Create),
+                    pending_backup_phrase: Some(sample_phrase),
+                    backup_kind: Some(KeysBackupKind::Split),
+                    brc140_set: Some(sample_brc140),
+                    saved_slices: vec![0],
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "services" => OnboardingRsiSeed {
+                    onboard_step: Some((OnboardRoute::Create, OnboardStep::Services)),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "backup-options" => OnboardingRsiSeed {
+                    onboard_step: Some((OnboardRoute::Create, OnboardStep::BackupOptions)),
+                    backup_option: Some(OnboardBackupMode::HandCash),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "backup-options-local" => OnboardingRsiSeed {
+                    onboard_step: Some((OnboardRoute::Create, OnboardStep::BackupOptions)),
+                    backup_option: Some(OnboardBackupMode::LocalOnly),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "accept" => OnboardingRsiSeed {
+                    onboard_step: Some((OnboardRoute::Create, OnboardStep::Accept)),
+                    accept_coins: Some(AcceptedCoins::Bitcoin),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "fiat" => OnboardingRsiSeed {
+                    onboard_step: Some((OnboardRoute::Create, OnboardStep::Fiat)),
+                    fiat_code: Some(FiatCode::Usd),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "protect" => OnboardingRsiSeed {
+                    onboard_step: Some((OnboardRoute::Create, OnboardStep::Protect)),
+                    protect_mode: Some(OnboardProtectMode::None),
+                    protect_none_allowed: Some(true),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "protect-password" => OnboardingRsiSeed {
+                    onboard_step: Some((OnboardRoute::Create, OnboardStep::Protect)),
+                    protect_mode: Some(OnboardProtectMode::Password),
+                    protect_none_allowed: Some(true),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "history-found" => OnboardingRsiSeed {
+                    onboard_step: Some((OnboardRoute::Restore, OnboardStep::History)),
+                    history_state: Some(HistoryRecoveryState::Found),
+                    history_bytes: Some(262_144),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "history-restoring" => OnboardingRsiSeed {
+                    onboard_step: Some((OnboardRoute::Restore, OnboardStep::History)),
+                    history_state: Some(HistoryRecoveryState::Restoring(HistoryRestoreStage::Merge)),
+                    history_bytes: Some(262_144),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "history-legacy" => OnboardingRsiSeed {
+                    onboard_step: Some((OnboardRoute::Restore, OnboardStep::History)),
+                    history_state: Some(HistoryRecoveryState::Legacy),
+                    history_bytes: Some(131_072),
+                    force_locked: true,
+                    ..Default::default()
+                },
+                "unlock-holding-blocked" => OnboardingRsiSeed {
+                    mode: Some(AuthFormMode::Unlock),
+                    unlock_holding_blocked: true,
                     force_locked: true,
                     ..Default::default()
                 },
@@ -3763,6 +3872,24 @@ fn eval_onboarding_shot(
         let grid = tree_find_all_class(session, "recovery-phrase-grid");
         if grid.is_empty() {
             component_issues.push("backup phrase missing structured .recovery-phrase-grid word cells".into());
+        }
+    }
+
+    if let Some(expected_words) = spec.expect_phrase_words {
+        let actual_words = tree_find_all_class(session, "recovery-phrase-word").len();
+        if actual_words != expected_words {
+            component_issues.push(format!(
+                "recovery phrase has {actual_words} words, expected {expected_words}"
+            ));
+        }
+    }
+
+    if let Some(expected_services) = spec.expect_service_count {
+        let actual_services = tree_find_all_class(session, "onboard-service-row").len();
+        if actual_services != expected_services {
+            component_issues.push(format!(
+                "services screen has {actual_services} service rows, expected {expected_services}"
+            ));
         }
     }
 

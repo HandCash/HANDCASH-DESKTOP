@@ -9,8 +9,8 @@
 
 use crate::browser_tabs::BrowserTabsStore;
 use crate::icons::{
-    AppsIcon, CodeIcon, CopyIcon, FileIcon, GlobeIcon, KeyIcon, LaunchIcon, SettingsIcon,
-    ViewGridIcon,
+    AppsIcon, CheckIcon, CodeIcon, CopyIcon, EyeIcon, EyeOffIcon, FileIcon, GlobeIcon, KeyIcon,
+    LaunchIcon, SettingsIcon, ViewGridIcon,
 };
 use crate::machines::{CollectionView, NavChild, ToastNotice};
 use crate::state::{
@@ -19,6 +19,7 @@ use crate::state::{
 };
 use crate::ui::chrome::{ActionIcon, ActionTone, DockActionSpec, DockSpec, DockTrigger};
 use crate::ui::collectables::CollectionViewToggle;
+use crate::ui::primitives::{AsyncActionPrompt, AsyncConfirmSpec};
 use crate::ui::EmptyState;
 use aeon_dioxus::{use_aeon_machine, use_aeon_machine_with};
 use aeon_ui::button;
@@ -1195,9 +1196,12 @@ pub fn NotesPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
     }
 }
 
+const DEV_KEY_MASKED_SECRET: &str = "••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum DevKeysPendingAction {
     CopyConfig(u32),
+    CopyPrivateKey(u32),
     RevokeCert(u32),
     Recover(u32),
     Remove(u32),
@@ -1208,12 +1212,30 @@ enum DevKeysPendingAction {
 struct DevKeysUiDraft {
     amount: String,
     pending_action: Option<DevKeysPendingAction>,
+    copied_target: Option<String>,
+    copied_gen: u64,
     rev: u64,
 }
 
 fn bump_dev_keys_rev(mut draft: Signal<DevKeysUiDraft>) {
     let mut d = draft.write();
     d.rev = d.rev.wrapping_add(1);
+}
+
+fn mark_dev_key_copied(mut draft: Signal<DevKeysUiDraft>, target: String) {
+    let gen = {
+        let mut d = draft.write();
+        d.copied_gen = d.copied_gen.wrapping_add(1);
+        d.copied_target = Some(target);
+        d.copied_gen
+    };
+    spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let mut d = draft.write();
+        if d.copied_gen == gen {
+            d.copied_target = None;
+        }
+    });
 }
 
 /// 1:1 port of `src/components/DevKeysPanel.tsx`.
@@ -1255,6 +1277,8 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
     } else {
         None
     };
+    let revealed_key = dev_keys_chart.context().revealed_key;
+    let copied_target = draft.read().copied_target.clone();
     let running = |name: &str| busy && action_ctx.action.as_deref() == Some(name);
     let cur_keys = crate::dev_keys::list_dev_keys(&services);
     let now = now_ms();
@@ -1406,6 +1430,19 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                             let n = key.n;
                             let is_funding = fund_key == Some(n) && key.legacy_stub.is_none();
                             let is_inspecting_cert = inspect_key == Some(n) && key.legacy_stub.is_none();
+                            let is_revealed = revealed_key == Some(n) && key.legacy_stub.is_none();
+                            let is_active_sign = key.sign.as_ref().is_some_and(|s| s.active);
+                            let revealed_secret = if is_revealed {
+                                crate::dev_keys::export_dev_key_private_key(&services, n).unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            let pub_target = format!("pub:{key_id}");
+                            let priv_target = format!("priv:{n}");
+                            let env_target = format!("env:{n}");
+                            let pub_copied = copied_target.as_deref() == Some(pub_target.as_str());
+                            let priv_copied = copied_target.as_deref() == Some(priv_target.as_str());
+                            let env_copied = copied_target.as_deref() == Some(env_target.as_str());
                             let pk_opt = key.public_key.clone();
                             let created_str = if key.created_at > 0 {
                                 Some(format_relative_time(key.created_at, now))
@@ -1434,6 +1471,9 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                             let fund_sats: u64 = amount_val.trim().parse().unwrap_or(0);
                             let svc_fund = Arc::clone(&services);
                             let svc_ref = Arc::clone(&services);
+                            let svc_priv = Arc::clone(&services);
+                            let svc_env = Arc::clone(&services);
+                            let sign_risk_note = crate::dev_keys::dev_key_sign_note(&key);
                             rsx! {
                                 li {
                                     key: "{key_id}",
@@ -1446,29 +1486,6 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                         div { "data-aeon-part": "key-title",
                                             strong { "{title}" }
                                             span { "data-aeon-part": "key-meta",
-                                                if let Some(ref pk) = pk_opt {
-                                                    {
-                                                        let pk_copy = pk.clone();
-                                                        let pk_short = crate::dev_keys::dev_key_short_pubkey(pk);
-                                                        rsx! {
-                                                            button {
-                                                                r#type: "button",
-                                                                "data-aeon-part": "pubkey",
-                                                                title: "{pk}",
-                                                                onclick: move |_| {
-                                                                    if copy_to_clipboard(&pk_copy).is_ok() {
-                                                                        toast.set(Some(ToastNotice {
-                                                                            title: "Public key copied".into(),
-                                                                            body: None,
-                                                                            tone: "success",
-                                                                        }));
-                                                                    }
-                                                                },
-                                                                "{pk_short}"
-                                                            }
-                                                        }
-                                                    }
-                                                }
                                                 if let Some(ref created) = created_str {
                                                     span { "{created}" }
                                                 }
@@ -1527,6 +1544,139 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                     } else {
                                         p { "data-aeon-part": "key-note",
                                             {crate::dev_keys::dev_key_sign_note(&key)}
+                                        }
+                                    }
+
+                                    if let Some(ref pk) = pk_opt {
+                                        {
+                                            let pk_copy = pk.clone();
+                                            let pub_tgt = pub_target.clone();
+                                            let priv_tgt = priv_target.clone();
+                                            let priv_risk = sign_risk_note.clone();
+                                            let secret_display = if is_revealed {
+                                                revealed_secret.clone()
+                                            } else {
+                                                DEV_KEY_MASKED_SECRET.to_string()
+                                            };
+                                            rsx! {
+                                                div { "data-aeon-part": "credentials",
+                                                    div { "data-aeon-part": "credential-row",
+                                                        div { "data-aeon-part": "credential-head",
+                                                            span { "data-aeon-part": "credential-label", "Public key" }
+                                                            div { "data-aeon-part": "credential-actions",
+                                                                button {
+                                                                    r#type: "button",
+                                                                    "data-aeon-part": "credential-btn",
+                                                                    "data-aeon-state": if pub_copied { "copied" } else { "idle" },
+                                                                    onclick: move |_| {
+                                                                        if copy_to_clipboard(&pk_copy).is_ok() {
+                                                                            mark_dev_key_copied(draft, pub_tgt.clone());
+                                                                            toast.set(Some(ToastNotice {
+                                                                                title: "Public key copied".into(),
+                                                                                body: None,
+                                                                                tone: "success",
+                                                                            }));
+                                                                        } else {
+                                                                            toast.set(Some(ToastNotice {
+                                                                                title: "Developer key".into(),
+                                                                                body: Some("Could not copy public key.".into()),
+                                                                                tone: "error",
+                                                                            }));
+                                                                        }
+                                                                    },
+                                                                    if pub_copied { CheckIcon { size: 13 } } else { CopyIcon { size: 13 } }
+                                                                    span { {if pub_copied { "Copied" } else { "Copy" }} }
+                                                                }
+                                                            }
+                                                        }
+                                                        input {
+                                                            id: "dev-key-pubkey-{key_id}",
+                                                            r#type: "text",
+                                                            readonly: true,
+                                                            value: "{pk}",
+                                                            "data-aeon-part": "credential-value",
+                                                            aria_label: "{title} public key",
+                                                        }
+                                                    }
+                                                    if legacy_stub.is_none() {
+                                                        div { "data-aeon-part": "credential-row",
+                                                            div { "data-aeon-part": "credential-head",
+                                                                span { "data-aeon-part": "credential-label", "SERVER_PRIVATE_KEY" }
+                                                                div { "data-aeon-part": "credential-actions",
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        "data-aeon-part": "credential-btn",
+                                                                        aria_pressed: is_revealed,
+                                                                        onclick: move |_| {
+                                                                            dev_keys_chart.send(DevKeysPanelEvent::ToggleReveal { n });
+                                                                        },
+                                                                        if is_revealed { EyeOffIcon { size: 13 } } else { EyeIcon { size: 13 } }
+                                                                        span { {if is_revealed { "Hide" } else { "Reveal" }} }
+                                                                    }
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        "data-aeon-part": "credential-btn",
+                                                                        "data-aeon-state": if priv_copied { "copied" } else { "idle" },
+                                                                        disabled: busy,
+                                                                        onclick: move |_| {
+                                                                            if is_active_sign {
+                                                                                draft.write().pending_action = Some(DevKeysPendingAction::CopyPrivateKey(n));
+                                                                                action_chart.send(AsyncActionEvent::Request {
+                                                                                    action: "copyKey".into(),
+                                                                                    confirm: AsyncActionConfirm {
+                                                                                        title: format!("Copy Key {n} private key?"),
+                                                                                        body: priv_risk.clone(),
+                                                                                        confirm_label: "Copy key".into(),
+                                                                                        cancel_label: None,
+                                                                                        danger: false,
+                                                                                    },
+                                                                                });
+                                                                            } else {
+                                                                                match crate::dev_keys::export_dev_key_private_key(&svc_priv, n) {
+                                                                                    Ok(raw_sk) => {
+                                                                                        if crate::state::copy_secret_to_clipboard(&raw_sk).is_ok() {
+                                                                                            mark_dev_key_copied(draft, priv_tgt.clone());
+                                                                                            toast.set(Some(ToastNotice {
+                                                                                                title: format!("Key {n} private key copied"),
+                                                                                                body: None,
+                                                                                                tone: "success",
+                                                                                            }));
+                                                                                        } else {
+                                                                                            toast.set(Some(ToastNotice {
+                                                                                                title: "Developer key".into(),
+                                                                                                body: Some("Could not copy the private key.".into()),
+                                                                                                tone: "error",
+                                                                                            }));
+                                                                                        }
+                                                                                    }
+                                                                                    Err(err) => {
+                                                                                        toast.set(Some(ToastNotice {
+                                                                                            title: "Developer key".into(),
+                                                                                            body: Some(err),
+                                                                                            tone: "error",
+                                                                                        }));
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                        if priv_copied { CheckIcon { size: 13 } } else { CopyIcon { size: 13 } }
+                                                                        span { {if priv_copied { "Copied" } else { "Copy key" }} }
+                                                                    }
+                                                                }
+                                                            }
+                                                            input {
+                                                                id: "dev-key-secret-{n}",
+                                                                r#type: if is_revealed { "text" } else { "password" },
+                                                                readonly: true,
+                                                                value: "{secret_display}",
+                                                                "data-aeon-part": "credential-value",
+                                                                "data-aeon-state": if is_revealed { "revealed" } else { "masked" },
+                                                                aria_label: "Key {n} SERVER_PRIVATE_KEY",
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
 
@@ -1748,24 +1898,53 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                     }
                                                 }
                                                 button::Root {
-                                                    variant: button::ButtonVariant::Ghost,
-                                                    class: "btn btn-ghost",
+                                                    variant: if wallet_opt.is_some() { button::ButtonVariant::Outline } else { button::ButtonVariant::Solid },
+                                                    class: if wallet_opt.is_some() { "btn" } else { "btn btn-primary" },
+                                                    "data-aeon-state": if env_copied { "copied" } else { "idle" },
                                                     disabled: pk_opt.is_none() || busy,
                                                     onclick: move |_| {
-                                                        draft.write().pending_action = Some(DevKeysPendingAction::CopyConfig(n));
-                                                        action_chart.send(AsyncActionEvent::Request {
-                                                            action: "copy".into(),
-                                                            confirm: AsyncActionConfirm {
-                                                                title: format!("Copy Key {n}?"),
-                                                                body: copy_body_text.clone(),
-                                                                confirm_label: "Copy key".into(),
-                                                                cancel_label: None,
-                                                                danger: false,
-                                                            },
-                                                        });
+                                                        if is_active_sign {
+                                                            draft.write().pending_action = Some(DevKeysPendingAction::CopyConfig(n));
+                                                            action_chart.send(AsyncActionEvent::Request {
+                                                                action: "copy".into(),
+                                                                confirm: AsyncActionConfirm {
+                                                                    title: format!("Copy Key {n} .env?"),
+                                                                    body: copy_body_text.clone(),
+                                                                    confirm_label: "Copy .env".into(),
+                                                                    cancel_label: None,
+                                                                    danger: false,
+                                                                },
+                                                            });
+                                                        } else {
+                                                            match crate::dev_keys::export_dev_key_config(&svc_env, n) {
+                                                                Ok(env_cfg) => {
+                                                                    if crate::state::copy_secret_to_clipboard(&env_cfg).is_ok() {
+                                                                        mark_dev_key_copied(draft, env_target.clone());
+                                                                        toast.set(Some(ToastNotice {
+                                                                            title: format!("Key {n} .env copied"),
+                                                                            body: None,
+                                                                            tone: "success",
+                                                                        }));
+                                                                    } else {
+                                                                        toast.set(Some(ToastNotice {
+                                                                            title: "Developer key".into(),
+                                                                            body: Some("Could not copy the .env config.".into()),
+                                                                            tone: "error",
+                                                                        }));
+                                                                    }
+                                                                }
+                                                                Err(err) => {
+                                                                    toast.set(Some(ToastNotice {
+                                                                        title: "Developer key".into(),
+                                                                        body: Some(err),
+                                                                        tone: "error",
+                                                                    }));
+                                                                }
+                                                            }
+                                                        }
                                                     },
-                                                    CopyIcon { size: 14 }
-                                                    button::Label { {if running("copy") { "Copying…" } else { "Copy .env" }} }
+                                                    if env_copied { CheckIcon { size: 14 } } else { CopyIcon { size: 14 } }
+                                                    button::Label { {if env_copied { "Copied" } else if running("copy") { "Copying…" } else { "Copy .env" }} }
                                                 }
                                                 if has_active_cert {
                                                     button::Root {
@@ -1858,65 +2037,95 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                 }
             }
 
-            if let Some(confirm) = confirm_modal {
-                div {
-                    class: "panel",
-                    "data-aeon-part": "confirm",
-                    style: "padding: 12px; margin-top: 12px; display: flex; flex-direction: column; gap: 8px;",
-                    strong { "{confirm.title}" }
-                    p { class: "settings-row-desc", style: "margin: 0;", "{confirm.body}" }
-                    div { class: "actions", style: "display: flex; gap: 8px;",
-                        button::Root {
-                            variant: button::ButtonVariant::Ghost,
-                            class: "btn btn-ghost",
-                            onclick: move |_| {
-                                draft.write().pending_action = None;
-                                action_chart.send(AsyncActionEvent::Cancel);
-                            },
-                            button::Label { {confirm.cancel_label.clone().unwrap_or_else(|| "Cancel".into())} }
-                        }
-                        button::Root {
-                            variant: button::ButtonVariant::Solid,
-                            class: "btn btn-primary",
-                            onclick: move |_| {
-                                let pending = draft.write().pending_action.take();
-                                let Some(pending) = pending else {
-                                    action_chart.send(AsyncActionEvent::Cancel);
-                                    return;
-                                };
-                                action_chart.send(AsyncActionEvent::Confirm);
-                                let svc_go = Arc::clone(&svc_confirm);
-                                match pending {
-                                    DevKeysPendingAction::CopyConfig(n) => {
-                                        match crate::dev_keys::export_dev_key_config(&svc_go, n) {
-                                            Ok(env_cfg) => {
-                                                if crate::state::copy_secret_to_clipboard(&env_cfg).is_ok() {
-                                                    action_chart.send(AsyncActionEvent::Succeed);
-                                                    toast.set(Some(ToastNotice {
-                                                        title: format!("Copied Key {n} server config"),
-                                                        body: None,
-                                                        tone: "success",
-                                                    }));
-                                                } else {
-                                                    let err = "Could not copy the key.".to_string();
-                                                    action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
-                                                    toast.set(Some(ToastNotice {
-                                                        title: "Developer key".into(),
-                                                        body: Some(err),
-                                                        tone: "error",
-                                                    }));
-                                                }
-                                            }
-                                            Err(err) => {
-                                                action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
-                                                toast.set(Some(ToastNotice {
-                                                    title: "Developer key".into(),
-                                                    body: Some(err),
-                                                    tone: "error",
-                                                }));
-                                            }
-                                        }
+            AsyncActionPrompt {
+                confirm: confirm_modal.map(|c| AsyncConfirmSpec {
+                    title: c.title,
+                    body: c.body,
+                    confirm_label: c.confirm_label,
+                    cancel_label: c.cancel_label,
+                    danger: c.danger,
+                }),
+                state_attr: match action_chart.state() {
+                    AsyncActionState::Idle => "idle",
+                    AsyncActionState::Confirming => "confirming",
+                    AsyncActionState::Busy => "busy",
+                    AsyncActionState::Failure => "failure",
+                },
+                on_cancel: move |_| {
+                    draft.write().pending_action = None;
+                    action_chart.send(AsyncActionEvent::Cancel);
+                },
+                on_confirm: move |_| {
+                    let pending = draft.write().pending_action.take();
+                    let Some(pending) = pending else {
+                        action_chart.send(AsyncActionEvent::Cancel);
+                        return;
+                    };
+                    action_chart.send(AsyncActionEvent::Confirm);
+                    let svc_go = Arc::clone(&svc_confirm);
+                    match pending {
+                        DevKeysPendingAction::CopyConfig(n) => {
+                            match crate::dev_keys::export_dev_key_config(&svc_go, n) {
+                                Ok(env_cfg) => {
+                                    if crate::state::copy_secret_to_clipboard(&env_cfg).is_ok() {
+                                        action_chart.send(AsyncActionEvent::Succeed);
+                                        mark_dev_key_copied(draft, format!("env:{n}"));
+                                        toast.set(Some(ToastNotice {
+                                            title: format!("Key {n} .env copied"),
+                                            body: None,
+                                            tone: "success",
+                                        }));
+                                    } else {
+                                        let err = "Could not copy the .env config.".to_string();
+                                        action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
+                                        toast.set(Some(ToastNotice {
+                                            title: "Developer key".into(),
+                                            body: Some(err),
+                                            tone: "error",
+                                        }));
                                     }
+                                }
+                                Err(err) => {
+                                    action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
+                                    toast.set(Some(ToastNotice {
+                                        title: "Developer key".into(),
+                                        body: Some(err),
+                                        tone: "error",
+                                    }));
+                                }
+                            }
+                        }
+                        DevKeysPendingAction::CopyPrivateKey(n) => {
+                            match crate::dev_keys::export_dev_key_private_key(&svc_go, n) {
+                                Ok(raw_sk) => {
+                                    if crate::state::copy_secret_to_clipboard(&raw_sk).is_ok() {
+                                        action_chart.send(AsyncActionEvent::Succeed);
+                                        mark_dev_key_copied(draft, format!("priv:{n}"));
+                                        toast.set(Some(ToastNotice {
+                                            title: format!("Key {n} private key copied"),
+                                            body: None,
+                                            tone: "success",
+                                        }));
+                                    } else {
+                                        let err = "Could not copy the private key.".to_string();
+                                        action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
+                                        toast.set(Some(ToastNotice {
+                                            title: "Developer key".into(),
+                                            body: Some(err),
+                                            tone: "error",
+                                        }));
+                                    }
+                                }
+                                Err(err) => {
+                                    action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
+                                    toast.set(Some(ToastNotice {
+                                        title: "Developer key".into(),
+                                        body: Some(err),
+                                        tone: "error",
+                                    }));
+                                }
+                            }
+                        }
                                     DevKeysPendingAction::RevokeCert(n) => {
                                         match crate::dev_keys::revoke_dev_key_certificate(&svc_go, n) {
                                             Ok(()) => {
@@ -2005,12 +2214,8 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                             }
                                         }
                                     }
-                                }
-                            },
-                            button::Label { "{confirm.confirm_label}" }
-                        }
                     }
-                }
+                },
             }
         }
     }

@@ -55,6 +55,7 @@ import { grantExpiryMachine } from './grantExpiryMachine'
 import { fiatCurrencyMenuMachine } from './fiatCurrencyMenuMachine'
 import { importWriteGrantMachine } from './importWriteGrantMachine'
 import { iptAcceptRequestMachine } from './iptAcceptRequestMachine'
+import { handlePurchaseMachine } from './handlePurchaseMachine'
 
 /**
  * Executable statechart catalog. Settings and architecture tests consume this
@@ -118,6 +119,7 @@ export const machineManifest = Object.freeze({
   fiatCurrencyMenu: fiatCurrencyMenuMachine,
   importWriteGrant: importWriteGrantMachine,
   iptAcceptRequest: iptAcceptRequestMachine,
+  handlePurchase: handlePurchaseMachine,
 })
 
 export type MachineManifestId = keyof typeof machineManifest

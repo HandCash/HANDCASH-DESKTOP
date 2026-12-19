@@ -1009,6 +1009,29 @@ pub fn AuthFlow(
                     }
                 };
             }
+            OnboardStep::Services | OnboardStep::BackupOptions => {
+                let p_adv = pending.clone();
+                return rsx! {
+                    section {
+                        class: "auth-screen",
+                        "data-aeon-scope": "auth",
+                        "data-aeon-state": pending.step.as_attr(),
+                        div { class: "wallet-setup-config",
+                            h2 { "Wallet services ready" }
+                            button::Root {
+                                variant: button::ButtonVariant::Solid,
+                                class: "btn btn-primary auth-submit",
+                                onclick: move |_| {
+                                    let mut next = p_adv.clone();
+                                    next.step = OnboardStep::Accept;
+                                    pending_onboard.set(Some(next));
+                                },
+                                button::Label { "Continue" }
+                            }
+                        }
+                    }
+                };
+            }
             OnboardStep::Protect => {
                 let none_allowed = services.os_key_storage_available();
                 let cur_mode = protect_mode.read().clone();
@@ -1302,7 +1325,7 @@ pub fn AuthFlow(
             "Create a receiving wallet first. HandCash will open the encrypted legacy migration import next."
         }
         AuthFormMode::Create => "Your keys stay on this device.",
-        AuthFormMode::Unlock | AuthFormMode::Entry | AuthFormMode::Signin => {
+        AuthFormMode::Unlock | AuthFormMode::Entry | AuthFormMode::Signin | AuthFormMode::Migration => {
             if (services.should_auto_unlock() || services.is_no_device_lock())
                 && unlock_chart.state() != MachineUnlockState::Failed
             {
@@ -1366,7 +1389,7 @@ pub fn AuthFlow(
                     });
 
                     match mode {
-                        AuthFormMode::Unlock | AuthFormMode::Entry | AuthFormMode::Signin => {
+                        AuthFormMode::Unlock | AuthFormMode::Entry | AuthFormMode::Signin | AuthFormMode::Migration => {
                             let pw = password.read().clone();
                             let unlock_res = if pw.is_empty() && svc_submit.is_no_device_lock() {
                                 svc_submit.try_auto_unlock().unwrap_or_else(|| {

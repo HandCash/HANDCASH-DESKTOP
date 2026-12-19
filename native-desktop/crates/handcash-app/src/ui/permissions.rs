@@ -290,7 +290,10 @@ pub fn PermissionItemPreview(
             "collectable".to_string()
         }
     });
-    let subtitle = if kind == "token" {
+    let is_handle_card = kind == "handle-card-3d";
+    let subtitle = if is_handle_card {
+        "3D Handle IPT · embedded GLB on-chain".to_string()
+    } else if kind == "token" {
         match token_id.as_deref().filter(|s| !s.is_empty()) {
             Some(id) => {
                 let short = if id.len() > 14 {
@@ -307,6 +310,27 @@ pub fn PermissionItemPreview(
     } else {
         "Collectable".to_string()
     };
+    if is_handle_card {
+        return rsx! {
+            div {
+                class: "permission-item-preview handle-card-preview-3d handle-card-preview-3d-compact",
+                "data-aeon-part": "handle-card-3d-preview",
+                if let Some(ref src) = item_image_url {
+                    img {
+                        src: "{src}",
+                        alt: "{name}",
+                        width: "280",
+                        height: "175",
+                        style: "width:100%;max-width:280px;height:auto;border-radius:10px;display:block;margin:0 auto;",
+                    }
+                }
+                div { class: "permission-item-preview-copy",
+                    span { "{subtitle}" }
+                    strong { title: "{name}", "{name}" }
+                }
+            }
+        };
+    }
     rsx! {
         div { class: "permission-item-preview", "data-aeon-part": "item-preview",
             DeferredImage {

@@ -12731,6 +12731,61 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
   -webkit-backdrop-filter: none;
 }
 
+.handle-card-preview-3d {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--hc-border) 80%, transparent);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--hc-panel) 88%, transparent);
+}
+
+.handle-card-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--hc-text-xs);
+}
+
+.handle-card-preview-title {
+  color: var(--hc-muted);
+  font-weight: 600;
+}
+
+.handle-card-preview-stage {
+  position: relative;
+  width: 100%;
+  height: 196px;
+  border-radius: 12px;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 35%, color-mix(in srgb, var(--hc-accent) 16%, transparent), color-mix(in srgb, var(--hc-bg) 94%, black));
+}
+
+.handle-card-preview-3d-compact .handle-card-preview-stage {
+  height: 164px;
+}
+
+.handle-card-preview-note {
+  margin: 0;
+  color: var(--hc-muted);
+  font-size: var(--hc-text-2xs);
+  line-height: 1.35;
+}
+
+.identity-buy-handle-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.identity-buy-handle-row .input {
+  flex: 1;
+  min-width: 0;
+}
+
 .collectable-details-copy {
   display: grid;
   gap: 2px;

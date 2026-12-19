@@ -575,6 +575,12 @@ function supplySummary(deploy: BntDeploy, rows: BntRow[]): BntSupplySummary {
 }
 
 /** Open BNT assets this wallet holds, from validated rows only. */
+export async function readBntDeployFields(assetId: string): Promise<BntDeployFields | null> {
+  const active = requireActive()
+  const deploy = await deployOf(active, assetId.trim().toLowerCase())
+  return deploy?.fields ?? null
+}
+
 export async function listBntAssets(): Promise<{ assets: BntAssetSummary[] }> {
   const active = requireActive()
   const startedAt = Date.now()
@@ -1024,6 +1030,8 @@ export type IssueBntArgs = {
   size?: unknown
   /** An item's collection: a token asset whose authority this wallet holds. */
   collection?: unknown
+  /** Handle bound to an identity key card IPT item (BRC-255 `hdl`). */
+  hdl?: unknown
   mode?: unknown
   /** Countersigned: issuer identity keys (compressed public keys). */
   iss?: unknown
@@ -1084,6 +1092,7 @@ export function bntIssueFields(args: IssueBntArgs, identityKey: string): { field
   if (kind === 'item' && supplyRaw !== '1') refuse('bad-asset-args', 'An item has a supply of exactly 1.')
   const sym = typeof args.sym === 'string' ? args.sym.trim() : ''
   const name = typeof args.name === 'string' ? args.name.trim() : ''
+  const hdl = typeof args.hdl === 'string' ? args.hdl.trim().replace(/^\$/, '') : ''
   if (kind === 'token' && !sym) refuse('bad-asset-args', 'A token needs a symbol.')
   if (kind === 'item' && !name) refuse('bad-asset-args', 'An item needs a name.')
   const dec = args.dec == null ? undefined : Number(args.dec)
@@ -1190,6 +1199,7 @@ export function bntIssueFields(args: IssueBntArgs, identityKey: string): { field
     ...(icon ? { icon } : {}),
     ...(content ? { ctype: content.mediaType, c: content.bytes } : {}),
     ...(collection ? { col: collection } : {}),
+    ...(hdl ? { hdl } : {}),
     ...(mode === 'countersign'
       ? {
           bcn: args.bcn as string,

@@ -213,14 +213,37 @@ pub fn project_permission_modal(
                     }
 
                     if let Some(ref item_name) = view.item_name {
+                        let is_handle_card = view.preview_kind.as_deref() == Some("handle-card-3d");
                         b.div(dialog)
                             .class("permission-item-preview")
-                            .inline_style("padding:8px 10px;border-radius:8px;font-size:13px;")
+                            .attr("data-aeon-part", if is_handle_card { "handle-card-3d-preview" } else { "item-preview" })
+                            .inline_style("padding:10px 12px;border-radius:10px;font-size:13px;display:flex;flex-direction:column;gap:8px;")
                             .children(|b, item| {
+                                if is_handle_card {
+                                    if let Some(img) = view
+                                        .item_image_url
+                                        .as_deref()
+                                        .and_then(crate::handle_card_3d::decode_png_data_uri_to_image_attr)
+                                    {
+                                        b.img(item)
+                                            .class("handle-card-preview-img")
+                                            .attr("alt", item_name.clone())
+                                            .inline_style("width:280px;height:175px;border-radius:10px;align-self:center;")
+                                            .image(img);
+                                    }
+                                }
                                 b.p(item)
                                     .inline_style("margin:0;font-weight:600;")
-                                    .text(format!("Item: {item_name}"));
-                                if let Some(ref op) = view.item_outpoint {
+                                    .text(if is_handle_card {
+                                        item_name.clone()
+                                    } else {
+                                        format!("Item: {item_name}")
+                                    });
+                                if is_handle_card {
+                                    b.p(item)
+                                        .inline_style("margin:0;font-size:11px;opacity:0.75;")
+                                        .text("Live 3D card preview — GLB model and image are embedded on-chain in your minted handle IPT NFT.");
+                                } else if let Some(ref op) = view.item_outpoint {
                                     b.p(item)
                                         .inline_style("margin:0;font-size:11px;opacity:0.7;")
                                         .text(op.clone());

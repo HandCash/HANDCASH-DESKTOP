@@ -24,6 +24,7 @@ import {
 } from './AutoPayControls'
 import { ConnectScopesList } from './ConnectScopesList'
 import { GrantDurationPicker } from './GrantDurationPicker'
+import { HandleCardPreview3d } from './HandleCardPreview3d'
 import { PermissionItemPreview } from './PermissionItemPreview'
 import { permissionDecisionMachine } from '../machines/permissionDecisionMachine'
 import { CheckIcon, CloseIcon } from './icons'
@@ -227,6 +228,16 @@ export function PermissionRequestPanel({
           </p>
         </div>
       </div>
+
+      {pending.kind === 'action' && pending.handleCardPreview ? (
+        <HandleCardPreview3d
+          handle={pending.handleCardPreview.handle}
+          identityKey={pending.handleCardPreview.identityKey}
+          modelUrl={pending.handleCardPreview.modelUrl}
+          compact
+          debounceMs={0}
+        />
+      ) : null}
 
       {pending.kind === 'action' &&
       (pending.itemOutpoint || pending.tokenId || pending.itemName) ? (

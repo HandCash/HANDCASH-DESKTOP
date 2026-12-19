@@ -277,4 +277,35 @@ describe('native Litecoin', () => {
     ltc.ensureLtcMigrated()
     expect(ltc.readLtcBalance().spendable).toBe('599700')
   })
+
+  it('discovers and spends pre-migration legacy BRC-42 LTC while sending change to standard BIP-84', async () => {
+    const { deriveCoinPrivateKey } = await import('../primitives/coinCrypto')
+    const { p2wpkhScript } = await import('./litecoin')
+    const legacyPub = Uint8Array.from(deriveCoinPrivateKey(root, [2, 'wltc reserve'], '1').toPublicKey().encode(true) as number[])
+    const legacyAddr = p2wpkhAddress(legacyPub)
+    const stdAddr = ownAddress()
+    expect(legacyAddr).not.toBe(stdAddr)
+
+    const legacyTx = tx(42)
+    sightings.set(`${legacyTx}:0`, { kind: 'seen', txid: legacyTx, vout: 0, litoshi: 750_000n })
+    locations.set(legacyTx, { kind: 'in-block', proof: PROOF })
+    ltc.setLtcDepsForTest({
+      chain: {
+        ...chain,
+        addressUtxos: async (address) =>
+          address === legacyAddr ? [{ txid: legacyTx, vout: 0, value: 750_000, confirmed: true }] : [],
+      },
+    })
+
+    await ltc.refreshLtc()
+    expect(ltc.readLtcBalance()).toEqual({ spendable: '750000', confirming: '0' })
+
+    const paid = await ltc.sendLtc({ address: DEST, litoshi: '250000' })
+    expect(paid.status).toBe('sent')
+    const parsed = parseLtcTx(fromHex(paid.rawTx))
+    // Input witness must carry the legacy BRC-42 compressed pubkey, and change must move to standard BIP-84.
+    expect(Buffer.from(parsed.inputs[0]!.witness[1]!).toString('hex')).toBe(Buffer.from(legacyPub).toString('hex'))
+    const stdPub = Uint8Array.from(ltc.ltcKey(root).toPublicKey().encode(true) as number[])
+    expect(Buffer.from(parsed.outputs[1]!.script).toString('hex')).toBe(Buffer.from(p2wpkhScript(stdPub)).toString('hex'))
+  })
 })

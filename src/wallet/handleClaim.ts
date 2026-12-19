@@ -45,6 +45,12 @@ export type ClaimedHandleCertificate = {
   [key: string]: unknown
 }
 
+export type ClaimedHandleIptRef = {
+  assetId: string
+  outpoint: string
+  txid: string
+}
+
 export type ClaimedHandleState = {
   handle: string
   display: string
@@ -52,6 +58,8 @@ export type ClaimedHandleState = {
   claimedAt: number
   /** Registry attestation — present after a successful claim / re-verify. */
   certificate?: ClaimedHandleCertificate | null
+  /** On-chain 3D handle card IPT minted at claim time (embedded GLB + card image). */
+  ipt?: ClaimedHandleIptRef | null
 }
 
 export function isHandleClaimWriteMethod(method: string): boolean {
@@ -94,6 +102,14 @@ export type ClaimCloudHandleArgs = {
   challenge?: string
   /** Optional compressed pubkey; refuses the claim if the active wallet identity does not match. */
   expectedIdentityKey?: string
+  /** Optional BRC-CLOUD base URL override for handle claim & 3D card asset fetch. */
+  baseUrl?: string
+  /** Optional fetch implementation override (tests). */
+  fetchImpl?: typeof fetch
+  /** When true, fail the claim if minting the on-chain 3D handle card IPT fails. */
+  requireCardIpt?: boolean
+  /** Opt-out for callers that explicitly skip on-chain IPT minting. */
+  skipCardIpt?: boolean
 }
 
 function normalizeCloudHandle(raw: string): string {
@@ -234,6 +250,15 @@ export function claimedHandleForAccount(account: BoundAccountKeyScope): ClaimedH
   }
 }
 
+function parseIptRef(raw: unknown): ClaimedHandleIptRef | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Record<string, unknown>
+  if (typeof r.assetId !== 'string' || typeof r.outpoint !== 'string') return null
+  const txid = typeof r.txid === 'string' ? r.txid : r.outpoint.replace('_', '.').split('.')[0] ?? ''
+  if (!r.assetId || !r.outpoint || !txid) return null
+  return { assetId: r.assetId, outpoint: r.outpoint, txid }
+}
+
 function parseClaimedHandle(raw: string | null): ClaimedHandleState | null {
   try {
     if (!raw) return null
@@ -253,6 +278,7 @@ function parseClaimedHandle(raw: string | null): ClaimedHandleState | null {
       identityKey: parsed.identityKey.toLowerCase(),
       claimedAt: parsed.claimedAt,
       certificate: asCertificate(parsed.certificate),
+      ...(parseIptRef(parsed.ipt) ? { ipt: parseIptRef(parsed.ipt) } : {}),
     }
   } catch {
     return null
@@ -389,6 +415,7 @@ export async function claimCloudHandlePayload(args: ClaimCloudHandleArgs): Promi
       rootKeyHex: active.rootKeyHex,
       ...(legacyProof ? { legacyProof } : {}),
       ...(challenge ? { challenge } : {}),
+      ...(args.baseUrl ? { baseUrl: args.baseUrl } : {}),
     })
 
     const state: ClaimedHandleState = {
@@ -408,6 +435,32 @@ export async function claimCloudHandlePayload(args: ClaimCloudHandleArgs): Promi
     persistClaim(state)
     const walletCertificate = asWalletHandleCertificate(result.walletCertificate, state.identityKey)
     if (walletCertificate) await syncHeldHandleCertificate(walletCertificate)
+    const canMintIpt =
+      args.skipCardIpt !== true &&
+      typeof active.wallet?.createAction === 'function' &&
+      typeof active.wallet?.signAction === 'function'
+    if (canMintIpt) {
+      try {
+        const { mintHandleCardIpt } = await import('./bnt/handleCard')
+        const minted = await mintHandleCardIpt({
+          handle,
+          identityKey: activeIdentityKey,
+          ...(args.baseUrl ? { baseUrl: args.baseUrl } : {}),
+          ...(args.fetchImpl ? { fetchImpl: args.fetchImpl } : {}),
+        })
+        if (bindingGeneration === claimBindingGeneration) {
+          state.ipt = {
+            assetId: minted.assetId,
+            outpoint: minted.outpoint,
+            txid: minted.txid,
+          }
+          persistClaim(state)
+        }
+      } catch (err) {
+        if (args.requireCardIpt) throw err
+        console.warn('[handle-claim] 3D handle card IPT mint skipped', errorText(err))
+      }
+    }
     return state
   })()
   claimInFlight = pending

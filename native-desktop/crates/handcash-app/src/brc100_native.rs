@@ -5221,6 +5221,31 @@ pub fn request_wallet_payment_consent(
     details: Vec<String>,
     timeout: std::time::Duration,
 ) -> bool {
+    request_wallet_payment_consent_with_preview(
+        services,
+        title,
+        summary,
+        amount_sats,
+        details,
+        None,
+        None,
+        None,
+        timeout,
+    )
+}
+
+/// Same as `request_wallet_payment_consent`, with an optional visual preview (e.g. live 3D handle card).
+pub fn request_wallet_payment_consent_with_preview(
+    services: &AppServices,
+    title: &str,
+    summary: &str,
+    amount_sats: u64,
+    details: Vec<String>,
+    item_name: Option<String>,
+    item_image_url: Option<String>,
+    preview_kind: Option<String>,
+    timeout: std::time::Duration,
+) -> bool {
     use std::sync::atomic::{AtomicU64, Ordering};
     static WALLET_PAY_ID: AtomicU64 = AtomicU64::new(1_000_000);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -5244,9 +5269,9 @@ pub fn request_wallet_payment_consent(
             amount_note: None,
             item_outpoint: None,
             token_id: None,
-            item_name: None,
-            item_image_url: None,
-            preview_kind: None,
+            item_name,
+            item_image_url,
+            preview_kind,
             monthly_cap: None,
             signing_required: true,
         };

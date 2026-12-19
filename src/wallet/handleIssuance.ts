@@ -15,7 +15,7 @@
 import { errorText } from './errorText'
 import { HOME_HANDLE_DOMAIN } from './handleDomain'
 import { normalizeHandleName } from './handleFormat'
-import type { ClaimedHandleCertificate } from './handleClaim'
+import type { ClaimedHandleCertificate, ClaimedHandleIptRef } from './handleClaim'
 
 export const HANDLE_ISSUE_GRANT_TTL_MS = 120_000
 
@@ -43,6 +43,7 @@ export type HandleIssueResult = {
   display: string
   identityKey: string
   certificate: ClaimedHandleCertificate
+  ipt?: ClaimedHandleIptRef | null
 }
 
 export type HandleIssueErrorCode =
@@ -294,6 +295,7 @@ export function walletHandleIssueDeps(activeIdentityKey: () => string | null, br
           display: claimed.display,
           identityKey: claimed.identityKey,
           certificate: claimed.certificate,
+          ...(claimed.ipt ? { ipt: claimed.ipt } : {}),
         }
       }
     },

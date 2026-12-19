@@ -83,13 +83,20 @@ pub fn save_claimed_handle_record(
         "handcash.brc100.claimedHandle:wallet:{}:{}:{}",
         profile.chain, profile.account_index, ik_lower
     );
-    let payload = json!({
+    let mut payload = json!({
         "handle": issued.handle,
         "display": issued.display,
         "identityKey": issued.identity_key,
         "claimedAt": now_ms(),
         "certificate": issued.certificate,
     });
+    if let (Some(asset_id), Some(outpoint)) = (issued.ipt_asset_id.as_deref(), issued.ipt_outpoint.as_deref()) {
+        payload["ipt"] = json!({
+            "assetId": asset_id,
+            "outpoint": outpoint,
+            "txid": issued.ipt_txid.as_deref().unwrap_or_default(),
+        });
+    }
     if let Ok(raw) = serde_json::to_string(&payload) {
         let _ = services.durable.set(&key, &raw, false);
     }
@@ -160,6 +167,7 @@ pub struct WalletHandleMarketProvider {
     sleep_scale_ms: Option<u64>,
     pay_override: Option<PayOverride>,
     pay_beef_override: Option<PayBeefOverride>,
+    require_card_ipt: bool,
 }
 
 impl WalletHandleMarketProvider {
@@ -179,7 +187,14 @@ impl WalletHandleMarketProvider {
             sleep_scale_ms: None,
             pay_override: None,
             pay_beef_override: None,
+            require_card_ipt: false,
         }
+    }
+
+    /// Fail claim if fetching BRC-CLOUD 3D handle card assets or minting the IPT fails.
+    pub fn with_require_card_ipt(mut self, require: bool) -> Self {
+        self.require_card_ipt = require;
+        self
     }
 
     /// Configure a custom BRC-CLOUD base URL (used by integration tests and dev hosts).
@@ -452,12 +467,15 @@ impl HandleMarketProvider for WalletHandleMarketProvider {
 
     fn confirm(&self, order: &HandleMarketOrder) -> BoxFuture<'_, Result<bool, String>> {
         let services = Arc::clone(&self.services);
+        let client = self.client.clone();
+        let base_url = self.base_url.clone();
+        let handle = order.handle.clone();
         let display = display_handle(&order.handle);
         let ik = order.identity_key.clone();
         let short_ik = if ik.len() > 16 {
             format!("{}…{}", &ik[..8], &ik[ik.len() - 8..])
         } else {
-            ik
+            ik.clone()
         };
         let price_sats = order.price_sats;
         let is_free = price_sats == 0;
@@ -471,19 +489,34 @@ impl HandleMarketProvider for WalletHandleMarketProvider {
             format!("Handle: {display}"),
             format!("Owner key: {short_ik}"),
             if is_free {
-                "Issued free to this key (no satoshis paid)".to_string()
+                "Issued free to this key (no satoshis paid) with embedded 3D handle card IPT".to_string()
             } else {
-                "Issued to this key once paid; refunded if HandCash cannot issue it".to_string()
+                "Issued to this key once paid with embedded 3D handle card IPT; refunded if HandCash cannot issue it".to_string()
             },
         ];
         Box::pin(async move {
+            // Fetch buyer's live 3D GLB card from BRC-CLOUD and render 3D preview before showing confirmation.
+            let glb_bytes = tokio::time::timeout(
+                Duration::from_millis(2500),
+                crate::handle_card_3d::fetch_handle_card_glb(&client, &base_url, &handle, &ik),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(crate::handle_card_3d::build_minimal_card_glb);
+            let preview_uri = crate::handle_card_3d::render_glb_to_png_data_uri(&glb_bytes, 320, 200, 22.0, -10.0).ok();
+            let item_name = Some(format!("${handle} 3D Handle IPT"));
+            let preview_kind = Some("handle-card-3d".to_string());
             tokio::task::spawn_blocking(move || {
-                brc100_native::request_wallet_payment_consent(
+                brc100_native::request_wallet_payment_consent_with_preview(
                     &services,
                     title,
                     &summary,
                     price_sats,
                     details,
+                    item_name,
+                    preview_uri,
+                    preview_kind,
                     PAYMENT_PROMPT_TIMEOUT,
                 )
             })
@@ -724,12 +757,82 @@ impl HandleMarketProvider for WalletHandleMarketProvider {
                     ));
                 }
             }
+            let active_deriver = self
+                .services
+                .session
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.deriver.clone()));
+            let mut ipt_asset_id = None;
+            let mut ipt_txid = None;
+            let mut ipt_outpoint = None;
+            if let Some(deriver) = active_deriver {
+                match crate::handle_card_3d::fetch_handle_card_assets(
+                    &self.client,
+                    &self.base_url,
+                    &returned_handle,
+                    &returned_ik,
+                )
+                .await
+                {
+                    Ok(assets) => {
+                        let svc_mint = Arc::clone(&self.services);
+                        let sum_mint = summary.clone();
+                        let h_mint = returned_handle.clone();
+                        let mint_res = tokio::task::spawn_blocking(move || {
+                            crate::bnt_native::issue_handle_card_ipt(
+                                &svc_mint,
+                                &sum_mint,
+                                &deriver,
+                                &h_mint,
+                                assets.glb,
+                                assets.image_media_type,
+                                assets.image_bytes,
+                                Some(WALLET_ORIGIN.to_string()),
+                            )
+                        })
+                        .await
+                        .map_err(|e| format!("Handle card IPT mint task failed: {e}"))
+                        .and_then(|r| r);
+                        match mint_res {
+                            Ok(minted) => {
+                                ipt_asset_id = Some(minted.asset_id);
+                                ipt_txid = Some(minted.txid);
+                                ipt_outpoint = Some(minted.outpoint);
+                            }
+                            Err(err) => {
+                                if self.require_card_ipt {
+                                    return Err(HandleIssueError::new(
+                                        HandleIssueErrorCode::Failed,
+                                        err,
+                                        Some("handle-card-ipt-mint-failed".to_string()),
+                                    ));
+                                }
+                                eprintln!("[handle-claim] 3D handle card IPT mint skipped: {err}");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if self.require_card_ipt {
+                            return Err(HandleIssueError::new(
+                                HandleIssueErrorCode::Failed,
+                                err,
+                                Some("handle-card-assets-failed".to_string()),
+                            ));
+                        }
+                        eprintln!("[handle-claim] 3D handle card asset fetch skipped: {err}");
+                    }
+                }
+            }
             let issued = HandleIssueResult {
                 handle: returned_handle,
                 domain,
                 display,
                 identity_key: returned_ik,
                 certificate: verified_cert,
+                ipt_asset_id,
+                ipt_txid,
+                ipt_outpoint,
             };
             save_claimed_handle_record(&self.services, &summary, &issued);
             Ok(issued)
@@ -1849,6 +1952,173 @@ mod tests {
                 .as_deref(),
             Some("$longfree01")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn buy_handle_shows_3d_card_preview_and_mints_embedded_glb_and_image_ipt_on_claim() {
+        let _perm_lock = brc100_native::lock_pending_permissions_for_test();
+        let (dir, svc, profile, _deriver) = crate::bnt_native::tests::seed_test_funding_wallet("handle-card-ipt-e2e");
+        let expected_glb = crate::handle_card_3d::build_minimal_card_glb();
+        let expected_svg = b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 856 540'><text>$alice</text></svg>".to_vec();
+        let glb_srv = expected_glb.clone();
+        let svg_srv = expected_svg.clone();
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", server.server_addr());
+        let certifier_sk = SecretKeyBytes::from_hex("2641016ccb8e5602f53467fd6a8d91e2c58d44b8f727bd843da3f5f71e79e4c8").unwrap();
+        let certifier_pub = certifier_sk.public_key_hex().unwrap();
+        let certifier_sk_srv = certifier_sk.clone();
+        let glb_fetches = Arc::new(AtomicUsize::new(0));
+        let svg_fetches = Arc::new(AtomicUsize::new(0));
+        let glb_cnt = Arc::clone(&glb_fetches);
+        let svg_cnt = Arc::clone(&svg_fetches);
+
+        let _srv = std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let url = req.url().to_string();
+                let mut body = String::new();
+                let _ = req.as_reader().read_to_string(&mut body);
+                let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                if url.starts_with("/v1/handle-market/card.glb") {
+                    glb_cnt.fetch_add(1, Ordering::SeqCst);
+                    let resp = tiny_http::Response::from_data(glb_srv.clone())
+                        .with_status_code(200)
+                        .with_header(
+                            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"model/gltf-binary"[..]).unwrap(),
+                        );
+                    let _ = req.respond(resp);
+                    continue;
+                }
+                if url.starts_with("/v1/handle-market/card.svg") {
+                    svg_cnt.fetch_add(1, Ordering::SeqCst);
+                    let resp = tiny_http::Response::from_data(svg_srv.clone())
+                        .with_status_code(200)
+                        .with_header(
+                            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"image/svg+xml; charset=utf-8"[..]).unwrap(),
+                        );
+                    let _ = req.respond(resp);
+                    continue;
+                }
+                let (status, resp_body) = if url.starts_with("/.well-known/metanet-handles/resolve") {
+                    (404, json!({ "error": "not-found" }).to_string())
+                } else if url == "/v1/handle-market/quote" {
+                    let h = parsed["handle"].as_str().unwrap_or("");
+                    let ik = parsed["identityKey"].as_str().unwrap_or("");
+                    (200, json!({
+                        "order": {
+                            "id": "ord-card-1",
+                            "handle": h,
+                            "identityKey": ik,
+                            "priceSats": 2500,
+                            "payTo": "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
+                            "state": "quoted",
+                            "expiresAt": now_ms() + 600_000,
+                        }
+                    }).to_string())
+                } else if url.starts_with("/v1/handle-market/orders/") && url.ends_with("/fulfil") {
+                    (200, json!({
+                        "order": {
+                            "id": "ord-card-1",
+                            "handle": "alice",
+                            "identityKey": "02",
+                            "priceSats": 2500,
+                            "payTo": "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
+                            "state": "paid",
+                            "paymentTxid": "b".repeat(64),
+                            "expiresAt": now_ms() + 600_000,
+                        }
+                    }).to_string())
+                } else if url == "/v1/claim/challenge" {
+                    (200, json!({ "challenge": "c".repeat(64) }).to_string())
+                } else if url == "/v1/claim" {
+                    let h = parsed["handle"].as_str().unwrap_or("alice");
+                    let ik = parsed["identityKey"].as_str().unwrap_or("");
+                    let cert = sign_test_brc169_cert(&certifier_sk_srv, h, brc100_native::HOME_HANDLE_DOMAIN, ik);
+                    (200, json!({
+                        "handle": h,
+                        "domain": brc100_native::HOME_HANDLE_DOMAIN,
+                        "identityKey": ik,
+                        "display": format!("@{h}@{}", brc100_native::HOME_HANDLE_DOMAIN),
+                        "certificate": cert,
+                    }).to_string())
+                } else {
+                    (404, json!({ "error": "unknown" }).to_string())
+                };
+                let resp = tiny_http::Response::from_string(resp_body)
+                    .with_status_code(status)
+                    .with_header(
+                        tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap(),
+                    );
+                let _ = req.respond(resp);
+            }
+        });
+
+        let approver = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if let Some(brc100_native::PendingPermissionModal::Action(view)) =
+                    brc100_native::current_pending_permission()
+                {
+                    assert_eq!(view.title, "Buy a handle");
+                    assert_eq!(view.preview_kind.as_deref(), Some("handle-card-3d"));
+                    assert_eq!(view.item_name.as_deref(), Some("$alice 3D Handle IPT"));
+                    let img = view.item_image_url.as_deref().expect("confirmation prompt must show 3D card preview");
+                    assert!(img.starts_with("data:image/png;base64,"));
+                    assert!(brc100_native::resolve_pending_permission(view.id, true));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("handle card preview confirmation prompt never appeared");
+        });
+
+        let provider = WalletHandleMarketProvider::new(Arc::clone(&svc), &profile)
+            .with_base_url(base_url)
+            .with_pinned_certifier(certifier_pub)
+            .with_enabled(true)
+            .with_require_card_ipt(true)
+            .with_sleep_cap_ms(5)
+            .with_pay_beef_override(|_, _, _| Ok(("b".repeat(64), Some("0100beef".to_string()))));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let res = rt
+            .block_on(buy_handle(WALLET_ORIGIN, "$Alice", &profile.identity_key, &provider))
+            .expect("buy_handle with embedded 3D card IPT");
+        approver.join().unwrap();
+
+        let issued = res.issued.expect("issued handle result");
+        let asset_id = issued.ipt_asset_id.as_deref().expect("minted handle IPT assetId");
+        let ipt_txid = issued.ipt_txid.as_deref().expect("minted handle IPT txid");
+        assert_eq!(issued.ipt_outpoint.as_deref(), Some(format!("{ipt_txid}_0").as_str()));
+        assert!(glb_fetches.load(Ordering::SeqCst) >= 2, "GLB fetched for both 3D preview and IPT mint");
+        assert_eq!(svg_fetches.load(Ordering::SeqCst), 1, "SVG card image fetched at claim time");
+
+        // Read back embedded GLB and card image directly from the minted on-chain token.
+        let token = crate::bnt_native::read_handle_card_token(&svc, &profile, asset_id)
+            .expect("read minted handle card IPT token back from wallet");
+        assert_eq!(token.handle, "alice");
+        assert_eq!(token.model_media_type, crate::bnt_native::HANDLE_CARD_MODEL_TYPE);
+        assert_eq!(token.glb, expected_glb);
+        assert_eq!(token.image_media_type, "image/svg+xml");
+        assert_eq!(token.image_bytes, expected_svg);
+
+        // Confirm the raw on-chain deploy tx output 0 also decodes identically.
+        let (_, beef_bytes) = svc
+            .engine
+            .get_tx_source_bytes(&profile.account_id, profile.generation, ipt_txid)
+            .unwrap()
+            .expect("deploy tx beef");
+        let beef = handcash_bitcoin::beef::Beef::from_bytes(&beef_bytes).unwrap();
+        let deploy_tx = beef
+            .txs
+            .values()
+            .find_map(|e| e.tx.as_ref().filter(|t| t.txid_hex().ok().as_deref() == Some(ipt_txid)))
+            .expect("deploy tx in beef");
+        let from_tx = crate::bnt_native::read_handle_card_from_deploy_script(&deploy_tx.outputs[0].locking_script)
+            .expect("decode embedded GLB + image from deploy tx output 0");
+        assert_eq!(from_tx, token);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

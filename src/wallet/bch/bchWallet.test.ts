@@ -111,10 +111,10 @@ describe('native Bitcoin Cash', () => {
       expect(await bchWallet.watch()).toBe('scanned')
       bchWallet.resetWatchForTest()
       expect(await bchWallet.watch()).toBe('idle')
-      expect(reads).toHaveBeenCalledTimes(1)
+      expect(reads).toHaveBeenCalledTimes(2)
       bchWallet.getAddress()
       expect(await bchWallet.watch()).toBe('scanned')
-      expect(reads).toHaveBeenCalledTimes(2)
+      expect(reads).toHaveBeenCalledTimes(4)
     } finally {
       reads.mockRestore()
     }

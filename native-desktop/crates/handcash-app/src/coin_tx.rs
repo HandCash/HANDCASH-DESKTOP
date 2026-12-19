@@ -1291,16 +1291,30 @@ pub fn build_and_sign_coin_tx_with_key(
     outputs: &[(Vec<u8>, u64)],
     fee_rate: f64,
 ) -> Result<(CoinTx, String, String, u64), String> {
+    let keyed: Vec<(CoinUtxo, SecretKeyBytes)> = utxos
+        .iter()
+        .map(|u| (u.clone(), key.clone()))
+        .collect();
+    build_and_sign_coin_tx_with_input_keys(coin, &keyed, change_script, outputs, fee_rate)
+}
+
+/// Build and sign a multi-coin transaction where each UTXO carries its own signing key
+/// (e.g. spending standard BIP-44/84 and read-only pre-migration legacy BRC-42 UTXOs together
+/// while always routing change to the standard BIP-44/84 `change_script`).
+pub fn build_and_sign_coin_tx_with_input_keys(
+    coin: MarketCoin,
+    keyed_utxos: &[(CoinUtxo, SecretKeyBytes)],
+    change_script: &[u8],
+    outputs: &[(Vec<u8>, u64)],
+    fee_rate: f64,
+) -> Result<(CoinTx, String, String, u64), String> {
     if matches!(coin, MarketCoin::Bsv | MarketCoin::ArcUsd | MarketCoin::Sol) {
         return Err(format!("use dedicated wallet path for {}", coin.code()));
     }
     if outputs.is_empty() {
         return Err("transaction requires at least one output".into());
     }
-    let pub33 = key.public_key_compressed().map_err(|e| e.to_string())?;
-    let h160 = hash160(&pub33);
     let change_script = change_script.to_vec();
-    let p2pkh_code = p2pkh_script(&h160);
     let is_segwit = matches!(coin, MarketCoin::Ltc | MarketCoin::Btc);
     let per_in_vbytes: usize = if is_segwit { 68 } else { 148 };
     let dust = coin_dust_limit(coin);
@@ -1311,19 +1325,20 @@ pub fn build_and_sign_coin_tx_with_key(
         .ok_or_else(|| "output sum overflow".to_string())?;
 
     // Prefer confirmed UTXOs first, largest first.
-    let mut sorted: Vec<&CoinUtxo> = utxos.iter().filter(|u| u.value > 0).collect();
-    sorted.sort_by(|a, b| b.confirmed.cmp(&a.confirmed).then_with(|| b.value.cmp(&a.value)));
+    let mut sorted: Vec<&(CoinUtxo, SecretKeyBytes)> =
+        keyed_utxos.iter().filter(|(u, _)| u.value > 0).collect();
+    sorted.sort_by(|(a, _), (b, _)| b.confirmed.cmp(&a.confirmed).then_with(|| b.value.cmp(&a.value)));
 
-    let mut selected: Vec<&CoinUtxo> = Vec::new();
+    let mut selected: Vec<&(CoinUtxo, SecretKeyBytes)> = Vec::new();
     let mut total_in = 0u64;
     let out_bytes: usize = outputs.iter().map(|(s, _)| 9 + s.len()).sum();
     let change_bytes: usize = 9 + change_script.len();
 
     let mut final_fee = 0u64;
     let mut change_val = 0u64;
-    for u in sorted {
-        selected.push(u);
-        total_in = total_in.saturating_add(u.value);
+    for item in sorted {
+        selected.push(item);
+        total_in = total_in.saturating_add(item.0.value);
         let base_vb = 11 + selected.len() * per_in_vbytes + out_bytes;
         let fee_no_change = ((base_vb as f64) * fee_rate).ceil().max(1.0) as u64;
         if total_in >= target_out.saturating_add(fee_no_change) {
@@ -1361,7 +1376,7 @@ pub fn build_and_sign_coin_tx_with_key(
         version: 2,
         inputs: selected
             .iter()
-            .map(|u| CoinTxInput {
+            .map(|(u, _)| CoinTxInput {
                 txid: u.txid.clone(),
                 vout: u.vout,
                 script_sig: Vec::new(),
@@ -1373,8 +1388,10 @@ pub fn build_and_sign_coin_tx_with_key(
         locktime: 0,
     };
 
-    for (vin, u) in selected.iter().enumerate() {
-        let sig = htlc_signature(coin, &tx, vin, &p2pkh_code, u.value, &key)?;
+    for (vin, (u, key)) in selected.iter().enumerate() {
+        let pub33 = key.public_key_compressed().map_err(|e| e.to_string())?;
+        let p2pkh_code = p2pkh_script(&hash160(&pub33));
+        let sig = htlc_signature(coin, &tx, vin, &p2pkh_code, u.value, key)?;
         if is_segwit {
             tx.inputs[vin].witness = vec![sig, pub33.to_vec()];
         } else {

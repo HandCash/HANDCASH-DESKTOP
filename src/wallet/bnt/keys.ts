@@ -31,6 +31,16 @@ export function bntIssuerKeyOf(identityKeyHex: string, mode: BntMode = 'open'): 
     .toString()
 }
 
+/** Default BRC-253 release public key disjoint from both identity key and derived IPT issuer key. */
+export function bntDefaultReleaseKeyOf(identityKeyHex: string): string {
+  const identity = identityKeyHex.trim().toLowerCase()
+  if (!KEY_RE.test(identity)) throw new Error('An issuer identity is a compressed public key')
+  return PublicKey.fromString(identity)
+    .deriveChild(ANYONE, '2-ipt release-1')
+    .toString()
+    .toLowerCase()
+}
+
 /** This wallet's issuer key, as the wallet signs with it. */
 export const BNT_ISSUER_SIGNER: WalletSigner = { protocolID: BNT_ISSUER_PROTOCOL, keyID: ISSUER_KEY_ID, counterparty: 'anyone' }
 

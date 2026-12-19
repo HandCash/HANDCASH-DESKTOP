@@ -455,7 +455,10 @@ export function walletHandleMarketDeps(activeIdentityKey: () => string | null): 
     quote: async (scope) =>
       (await marketPost<{ order: HandleMarketOrder }>('/quote', scope, { handle: scope.handle, identityKey: scope.identityKey })).order,
     confirm: async (order) => {
-      const { approveWalletPayment, WalletPaymentDenied } = await import('./permissions')
+      const [{ approveWalletPayment, WalletPaymentDenied }, { handleCardGlbUrl, handleCardImageUrl }] = await Promise.all([
+        import('./permissions'),
+        import('./bnt/handleCard'),
+      ])
       const isFree = order.priceSats === 0
       try {
         await approveWalletPayment({
@@ -466,9 +469,15 @@ export function walletHandleMarketDeps(activeIdentityKey: () => string | null): 
             `Handle: ${display(order.handle)}`,
             `Owner key: ${order.identityKey.slice(0, 8)}…${order.identityKey.slice(-8)}`,
             isFree
-              ? 'Issued free to this key (no satoshis paid)'
-              : 'Issued to this key once paid; refunded if HandCash cannot issue it',
+              ? 'Issued free to this key (no satoshis paid) with embedded 3D handle card IPT'
+              : 'Issued to this key once paid with embedded 3D handle card IPT; refunded if HandCash cannot issue it',
           ],
+          handleCardPreview: {
+            handle: order.handle,
+            identityKey: order.identityKey,
+            modelUrl: handleCardGlbUrl(order.handle, order.identityKey),
+            imageUrl: handleCardImageUrl(order.handle, order.identityKey),
+          },
         })
         return 'allow'
       } catch (err) {
