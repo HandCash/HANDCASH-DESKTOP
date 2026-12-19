@@ -60,6 +60,21 @@ xattr -cr /Applications/HandCash.app
 codesign --force --deep --sign - /Applications/HandCash.app
 ```
 
+## Linux install (prebuilt beta ZIP)
+
+> **BETA — portable ZIP.** No `.deb`, AppImage, or Flatpak wrapper yet. Release builds are compiled on Ubuntu 24.04 and require **glibc 2.39+** (e.g., Ubuntu 24.04+, Linux Mint 22+, Fedora 40+, Arch/Omarchy).
+
+1. Download the ZIP for your architecture from [GitHub Releases](https://github.com/HandCash/HANDCASH-DESKTOP/releases) (no repo clone needed):
+   - **x86_64 (Intel/AMD):** `HandCash-<version>-x64-linux.zip`
+   - **arm64 (aarch64):** `HandCash-<version>-arm64-linux.zip`
+2. Check your glibc version if unsure (`ldd --version`), and check your architecture with `uname -m`.
+3. Extract the archive and launch the app:
+
+```bash
+unzip HandCash-<version>-<arch>-linux.zip
+./HandCash/HandCash
+```
+
 ## Develop
 
 ```bash
