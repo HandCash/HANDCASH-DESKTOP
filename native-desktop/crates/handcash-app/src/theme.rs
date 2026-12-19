@@ -2252,8 +2252,31 @@ textarea,
 }}
 .nav-child-panel.app-browser-panel {{
   flex: 1 1 0;
+  width: 100%;
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
+  background: var(--hc-bg);
+}}
+.app-browser-stage {{
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--hc-bg);
+}}
+.app-browser-content {{
+  display: flex;
+  flex: 1 1 0;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--hc-bg);
 }}
 .nav-section-scroll-body,
 .settings-scroll-body {{
@@ -2759,6 +2782,60 @@ textarea,
   gap: 14px;
   width: 100%;
   min-width: 0;
+}}
+.collectable-details-hero.is-model {{
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 14px;
+}}
+.collectable-model-stage {{
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-height: 280px;
+  border: 1px solid color-mix(in srgb, var(--hc-accent) 24%, var(--hc-border));
+  border-radius: var(--hc-radius);
+  background: var(--hc-sunken-strong);
+  overflow: hidden;
+}}
+.collectable-model-viewer {{
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  width: 100%;
+  min-height: 280px;
+  gap: 10px;
+  padding: 12px;
+  box-sizing: border-box;
+}}
+.collectable-model-preview {{
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 240px;
+  min-height: 200px;
+  overflow: hidden;
+}}
+.collectable-model-fallback {{
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  text-align: center;
+}}
+.collectable-model-fallback .actions {{
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
 }}
 .collectable-details-copy {{
   display: flex;

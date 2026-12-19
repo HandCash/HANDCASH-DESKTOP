@@ -10,7 +10,7 @@
 //! - `src/components/BurnAssetPanel.tsx`
 
 use crate::icons::{
-    CheckIcon, CollectablesIcon, CopyIcon, ExpandMoreIcon, FireIcon, LaunchIcon, SendIcon,
+    CheckIcon, CollectablesIcon, CopyIcon, ExpandMoreIcon, FireIcon, SendIcon,
     VerifiedIcon, ViewGridIcon, ViewListIcon, WarningIcon,
 };
 use crate::machines::{classify_recipient, CollectionView, NavChild, RecipientKind, ToastNotice};
@@ -24,7 +24,7 @@ use crate::ui::EmptyState;
 use crate::ui::artwork::{ArtworkImage, SharedArtworkImage, SharedArtworkSrc};
 use crate::ui::collectables_extra::{
     bnt_asset_view_from_snapshot, AssetHistoryList, BntAssetView, DeferredModelViewer,
-    ItemHistoryEventView, TokenShelf, HANDCASH_MARKET_INVENTORY_URL,
+    ItemHistoryEventView, TokenShelf,
 };
 use aeon_dioxus::use_aeon_machine;
 use base64::Engine as _;
@@ -2228,7 +2228,7 @@ pub(crate) fn save_image(art_url: String, name: String, mut toast: Signal<Option
     });
 }
 
-fn is_glb_model_item(mime: &str, art_url: Option<&str>) -> bool {
+pub(crate) fn is_glb_model_item(mime: &str, art_url: Option<&str>) -> bool {
     let m = mime.to_ascii_lowercase();
     if m.contains("gltf") || m.contains("glb") {
         return true;
@@ -2417,7 +2417,6 @@ pub fn CollectableDetailsPanel(
         })
         .collect();
     let art_for_copy = art_url.clone();
-    let mut toast_market = toast;
 
     rsx! {
         div {
@@ -2425,8 +2424,18 @@ pub fn CollectableDetailsPanel(
             "data-aeon-scope": "collectable-details",
             "data-aeon-state": "ready",
 
-            div { class: "collectable-details-hero",
-                div { class: "collectable-media collectable-media-md",
+            div {
+                class: if is_glb_model {
+                    "collectable-details-hero is-model"
+                } else {
+                    "collectable-details-hero"
+                },
+                div {
+                    class: if is_glb_model {
+                        "collectable-model-stage"
+                    } else {
+                        "collectable-media collectable-media-md"
+                    },
                     if is_glb_model {
                         if let Some(ref art) = art_url {
                             DeferredModelViewer {
@@ -2529,35 +2538,6 @@ pub fn CollectableDetailsPanel(
                                     }
                                 }
                             }
-                        }
-                        button {
-                            r#type: "button",
-                            class: "btn btn-ghost btn-icon",
-                            "data-aeon-part": "open-in-market",
-                            onclick: {
-                                let svc_market = try_use_context::<Arc<AppServices>>();
-                                move |_| {
-                                    let res = if let Some(ref svc) = svc_market {
-                                        crate::ui::app_browser::open_url_with_preference(
-                                            svc,
-                                            HANDCASH_MARKET_INVENTORY_URL,
-                                            Some("HandCash Market"),
-                                            Some(nav_child),
-                                        )
-                                    } else {
-                                        crate::state::open_external_url(HANDCASH_MARKET_INVENTORY_URL)
-                                    };
-                                    if let Err(e) = res {
-                                        toast_market.set(Some(ToastNotice {
-                                            title: "Could not open Market".into(),
-                                            body: Some(e),
-                                            tone: "error",
-                                        }));
-                                    }
-                                }
-                            },
-                            LaunchIcon { size: 14 }
-                            span { "Open in Market" }
                         }
                     }
                 }

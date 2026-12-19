@@ -8,7 +8,7 @@
 //! - `src/components/BntShelf.tsx`
 
 use crate::icons::{
-    CheckIcon, CloseIcon, CollectablesIcon, CopyIcon, FireIcon, LaunchIcon, ListingIcon, PayIcon,
+    CheckIcon, CloseIcon, CollectablesIcon, CopyIcon, FireIcon, ListingIcon, PayIcon,
     ReceiveIcon, SendIcon, VerifiedIcon,
 };
 use crate::machines::{NavChild, ToastNotice};
@@ -1256,6 +1256,8 @@ pub fn BntAssetDetailsPanel(
     let deploy_meta = asset.deploy.clone();
     let col_meta = asset.collection.clone();
     let first_issuer_meta = asset.issuers.first().cloned();
+    let is_glb_model = is_item
+        && crate::ui::collectables::is_glb_model_item("", asset.image_url.as_deref());
 
     rsx! {
         div {
@@ -1263,13 +1265,55 @@ pub fn BntAssetDetailsPanel(
             "data-aeon-scope": "collectable-details",
             "data-aeon-state": "ready",
 
-            div { class: "collectable-details-hero",
-                div { class: "collectable-media collectable-media-md",
-                    FungibleTokenFace {
-                        token_id: asset.asset_id.clone(),
-                        sym: label.clone(),
-                        icon_url: asset.image_url.clone(),
-                        size: 96,
+            div {
+                class: if is_glb_model {
+                    "collectable-details-hero is-model"
+                } else {
+                    "collectable-details-hero"
+                },
+                div {
+                    class: if is_glb_model {
+                        "collectable-model-stage"
+                    } else {
+                        "collectable-media collectable-media-md"
+                    },
+                    if is_glb_model {
+                        if let Some(ref model_src) = asset.image_url {
+                            DeferredModelViewer {
+                                src: model_src.clone(),
+                                alt: label.clone(),
+                                on_open_external: Some(EventHandler::new({
+                                    let svc_model = try_use_context::<Arc<crate::state::AppServices>>();
+                                    let model_alt = label.clone();
+                                    move |u: String| {
+                                        if let Some(ref svc) = svc_model {
+                                            let _ = crate::ui::app_browser::open_url_with_preference(
+                                                svc,
+                                                &u,
+                                                Some(&model_alt),
+                                                None,
+                                            );
+                                        } else {
+                                            let _ = crate::state::open_external_url(&u);
+                                        }
+                                    }
+                                })),
+                            }
+                        } else {
+                            FungibleTokenFace {
+                                token_id: asset.asset_id.clone(),
+                                sym: label.clone(),
+                                icon_url: asset.image_url.clone(),
+                                size: 96,
+                            }
+                        }
+                    } else {
+                        FungibleTokenFace {
+                            token_id: asset.asset_id.clone(),
+                            sym: label.clone(),
+                            icon_url: asset.image_url.clone(),
+                            size: 96,
+                        }
                     }
                 }
                 div { class: "collectable-details-copy",
@@ -1314,35 +1358,6 @@ pub fn BntAssetDetailsPanel(
                             },
                             CopyIcon { size: 14 }
                             span { "Copy ID" }
-                        }
-                        button {
-                            r#type: "button",
-                            class: "btn btn-ghost btn-icon",
-                            "data-aeon-part": "open-in-market",
-                            onclick: {
-                                let svc_market = try_use_context::<Arc<crate::state::AppServices>>();
-                                move |_| {
-                                    let res = if let Some(ref svc) = svc_market {
-                                        crate::ui::app_browser::open_url_with_preference(
-                                            svc,
-                                            HANDCASH_MARKET_INVENTORY_URL,
-                                            Some("HandCash Market"),
-                                            None,
-                                        )
-                                    } else {
-                                        crate::state::open_external_url(HANDCASH_MARKET_INVENTORY_URL)
-                                    };
-                                    if let Err(e) = res {
-                                        toast.set(Some(ToastNotice {
-                                            title: "Could not open Market".into(),
-                                            body: Some(e),
-                                            tone: "error",
-                                        }));
-                                    }
-                                }
-                            },
-                            LaunchIcon { size: 14 }
-                            span { "Open in Market" }
                         }
                     }
                 }
