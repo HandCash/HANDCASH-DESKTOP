@@ -1256,8 +1256,28 @@ pub fn BntAssetDetailsPanel(
     let deploy_meta = asset.deploy.clone();
     let col_meta = asset.collection.clone();
     let first_issuer_meta = asset.issuers.first().cloned();
-    let is_glb_model = is_item
-        && crate::ui::collectables::is_glb_model_item("", asset.image_url.as_deref());
+    let inline_glb_src = {
+        let svc_glb = Arc::clone(&services);
+        let aid_glb = asset.asset_id.clone();
+        let img_glb = asset.image_url.clone();
+        use_hook(move || {
+            if !is_item {
+                return None;
+            }
+            if crate::ui::collectables::is_glb_model_item("", img_glb.as_deref()) {
+                return img_glb.clone();
+            }
+            let summary = svc_glb.current_session_summary()?;
+            let token = crate::bnt_native::read_handle_card_token(&svc_glb, &summary, &aid_glb)?;
+            if token.glb.is_empty() {
+                return None;
+            }
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&token.glb);
+            Some(format!("data:model/gltf-binary;base64,{b64}"))
+        })
+    };
+    let is_glb_model = is_item && inline_glb_src.is_some();
 
     rsx! {
         div {
@@ -1278,7 +1298,7 @@ pub fn BntAssetDetailsPanel(
                         "collectable-media collectable-media-md"
                     },
                     if is_glb_model {
-                        if let Some(ref model_src) = asset.image_url {
+                        if let Some(ref model_src) = inline_glb_src {
                             DeferredModelViewer {
                                 src: model_src.clone(),
                                 alt: label.clone(),
