@@ -1074,6 +1074,9 @@ pub fn derive_utxo_signing_key_with_bill_root(
 
 /// Derive the BRC-265 / BRC-42 / BRC-29 private signing key for `utxo` from its `derivation_json`.
 /// Falls back to the account's root key when no derivation instructions are stored.
+#[deprecated(
+    note = "Use derive_utxo_signing_key_with_bill_root so BRC-265 bill UTXOs are not silently rejected"
+)]
 pub fn derive_utxo_signing_key(
     deriver: &KeyDeriver,
     utxo: &UtxoRecord,
@@ -1176,6 +1179,82 @@ fn check_utxo_signing_key_matches_script(
             "Derived signing key for input {} does not match its locking script (missing or mismatched derivation metadata)",
             utxo.outpoint
         ));
+    }
+    Ok(())
+}
+
+/// Filter funding candidates to those not excluded and whose stored script matches their derived key
+/// (including BRC-265 `UnexposedBillRoot` when active).
+fn filter_keyed_funding_candidates(
+    store: &AccountStore,
+    deriver: &KeyDeriver,
+    bill_root: Option<&UnexposedBillRoot>,
+    all_candidates: &[UtxoRecord],
+    excluded_txids: &HashSet<String>,
+    excluded_outpoints: &mut HashSet<String>,
+    last_key_mismatch_err: &mut Option<EngineError>,
+) -> Vec<UtxoRecord> {
+    let mut candidates: Vec<UtxoRecord> = Vec::with_capacity(all_candidates.len());
+    for u in all_candidates {
+        if excluded_txids.contains(&u.txid.trim().to_ascii_lowercase())
+            || excluded_outpoints.contains(&u.outpoint)
+        {
+            continue;
+        }
+        if let Some(hash) = u.script_blob_hash.as_deref() {
+            if let Ok(Some(script)) = store.get_blob(hash) {
+                if let Err(reason) =
+                    check_utxo_signing_key_matches_script(deriver, bill_root, u, &script)
+                {
+                    excluded_outpoints.insert(u.outpoint.clone());
+                    if last_key_mismatch_err.is_none() {
+                        *last_key_mismatch_err = Some(EngineError::InvalidParam(reason));
+                    }
+                    continue;
+                }
+            }
+        }
+        candidates.push(u.clone());
+    }
+    candidates
+}
+
+/// Sign and locally self-verify every wallet funding input in `tx` using `beef` and the active
+/// `(KeyDeriver, Option<&UnexposedBillRoot>)`.
+fn sign_and_verify_funding_inputs(
+    tx: &mut Transaction,
+    beef: &Beef,
+    deriver: &KeyDeriver,
+    bill_root: Option<&UnexposedBillRoot>,
+    funding_utxos: &[UtxoRecord],
+    vin_for_idx: impl Fn(usize) -> usize,
+    label: &str,
+) -> Result<(), EngineError> {
+    for (idx, utxo) in funding_utxos.iter().enumerate() {
+        let vin = vin_for_idx(idx);
+        let parent = beef.find_tx(&utxo.txid).ok_or_else(|| {
+            EngineError::InvalidParam(format!("Hydrated parent tx {} missing from BEEF", utxo.txid))
+        })?;
+        let prev_out = parent.outputs.get(utxo.vout as usize).ok_or_else(|| {
+            EngineError::InvalidParam(format!("Parent output {}:{} out of range", utxo.txid, utxo.vout))
+        })?;
+        let privkey = derive_utxo_signing_key_with_bill_root(deriver, bill_root, utxo)?;
+        sign_p2pkh_input(
+            tx,
+            vin,
+            &privkey,
+            &prev_out.locking_script,
+            prev_out.satoshis,
+            SIGHASH_ALL_FORKID,
+        )
+        .map_err(|e| EngineError::InvalidParam(format!("sign_p2pkh_input failed: {e}")))?;
+        let valid = verify_p2pkh_input(tx, vin, &prev_out.locking_script, prev_out.satoshis)
+            .map_err(|e| EngineError::InvalidParam(format!("verify_p2pkh_input failed: {e}")))?;
+        if !valid {
+            return Err(EngineError::InvalidParam(format!(
+                "Signed {label} {vin} failed verification"
+            )));
+        }
     }
     Ok(())
 }
@@ -2072,28 +2151,15 @@ impl WalletEngine {
             let mut hydrate_attempts = 0usize;
             let mut mismatch_attempts = 0usize;
             loop {
-                let mut candidates: Vec<UtxoRecord> = Vec::with_capacity(all_candidates.len());
-                for u in &all_candidates {
-                    if excluded_funding_txids.contains(&u.txid.trim().to_ascii_lowercase())
-                        || excluded_funding_outpoints.contains(&u.outpoint)
-                    {
-                        continue;
-                    }
-                    if let Some(hash) = u.script_blob_hash.as_deref() {
-                        if let Ok(Some(script)) = store.get_blob(hash) {
-                            if let Err(reason) =
-                                check_utxo_signing_key_matches_script(deriver, bill_root_ref, u, &script)
-                            {
-                                excluded_funding_outpoints.insert(u.outpoint.clone());
-                                if last_key_mismatch_err.is_none() {
-                                    last_key_mismatch_err = Some(EngineError::InvalidParam(reason));
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    candidates.push(u.clone());
-                }
+                let mut candidates = filter_keyed_funding_candidates(
+                    &store,
+                    deriver,
+                    bill_root_ref,
+                    &all_candidates,
+                    &excluded_funding_txids,
+                    &mut excluded_funding_outpoints,
+                    &mut last_key_mismatch_err,
+                );
 
                 // Ensure at least 3 usable funding UTXOs (2 small ordinal pads + >=1 funding input).
                 if candidates.len() < 3 {
@@ -2390,37 +2456,15 @@ impl WalletEngine {
         };
 
         // Sign and self-verify every buyer input (vin 0, vin 1, vin 4..).
-        for (buyer_idx, utxo) in buyer_utxos.iter().enumerate() {
-            let vin = if buyer_idx < 2 { buyer_idx } else { buyer_idx + 2 };
-            let parent = beef.find_tx(&utxo.txid).ok_or_else(|| {
-                EngineError::InvalidParam(format!("Hydrated parent tx {} missing from BEEF", utxo.txid))
-            })?;
-            let prev_out = parent.outputs.get(utxo.vout as usize).ok_or_else(|| {
-                EngineError::InvalidParam(format!("Parent output {}:{} out of range", utxo.txid, utxo.vout))
-            })?;
-            let privkey = derive_utxo_signing_key_with_bill_root(deriver, bill_root_ref, utxo)?;
-            sign_p2pkh_input(
-                &mut tx,
-                vin,
-                &privkey,
-                &prev_out.locking_script,
-                prev_out.satoshis,
-                SIGHASH_ALL_FORKID,
-            )
-            .map_err(|e| EngineError::InvalidParam(format!("sign_p2pkh_input failed: {e}")))?;
-            let valid = verify_p2pkh_input(
-                &tx,
-                vin,
-                &prev_out.locking_script,
-                prev_out.satoshis,
-            )
-            .map_err(|e| EngineError::InvalidParam(format!("verify_p2pkh_input failed: {e}")))?;
-            if !valid {
-                return Err(EngineError::InvalidParam(format!(
-                    "Signed market buyer input {vin} failed local signature verification"
-                )));
-            }
-        }
+        sign_and_verify_funding_inputs(
+            &mut tx,
+            &beef,
+            deriver,
+            bill_root_ref,
+            &buyer_utxos,
+            |buyer_idx| if buyer_idx < 2 { buyer_idx } else { buyer_idx + 2 },
+            "market buyer input",
+        )?;
 
         let raw_tx = tx
             .to_bytes()
@@ -2542,28 +2586,15 @@ impl WalletEngine {
             let mut hydrate_attempts = 0usize;
             let mut mismatch_attempts = 0usize;
             loop {
-                let mut candidates: Vec<UtxoRecord> = Vec::with_capacity(all_candidates.len());
-                for u in &all_candidates {
-                    if excluded_funding_txids.contains(&u.txid.trim().to_ascii_lowercase())
-                        || excluded_funding_outpoints.contains(&u.outpoint)
-                    {
-                        continue;
-                    }
-                    if let Some(hash) = u.script_blob_hash.as_deref() {
-                        if let Ok(Some(script)) = store.get_blob(hash) {
-                            if let Err(reason) =
-                                check_utxo_signing_key_matches_script(deriver, bill_root_ref, u, &script)
-                            {
-                                excluded_funding_outpoints.insert(u.outpoint.clone());
-                                if last_key_mismatch_err.is_none() {
-                                    last_key_mismatch_err = Some(EngineError::InvalidParam(reason));
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    candidates.push(u.clone());
-                }
+                let mut candidates = filter_keyed_funding_candidates(
+                    &store,
+                    deriver,
+                    bill_root_ref,
+                    &all_candidates,
+                    &excluded_funding_txids,
+                    &mut excluded_funding_outpoints,
+                    &mut last_key_mismatch_err,
+                );
 
                 if candidates.is_empty() {
                     if let Some(err) = last_missing_err {
@@ -2754,23 +2785,15 @@ impl WalletEngine {
         };
 
         // Sign and verify buyer funding inputs (vin 2..).
-        for (idx, utxo) in buyer_utxos.iter().enumerate() {
-            let vin = idx + 2;
-            let parent = beef.find_tx(&utxo.txid).ok_or_else(|| {
-                EngineError::InvalidParam(format!("Hydrated parent tx {} missing from BEEF", utxo.txid))
-            })?;
-            let prev_out = parent.outputs.get(utxo.vout as usize).ok_or_else(|| {
-                EngineError::InvalidParam(format!("Parent output {}:{} out of range", utxo.txid, utxo.vout))
-            })?;
-            let privkey = derive_utxo_signing_key_with_bill_root(deriver, bill_root_ref, utxo)?;
-            sign_p2pkh_input(&mut tx, vin, &privkey, &prev_out.locking_script, prev_out.satoshis, SIGHASH_ALL_FORKID)
-                .map_err(|e| EngineError::InvalidParam(format!("sign_p2pkh_input failed: {e}")))?;
-            let valid = verify_p2pkh_input(&tx, vin, &prev_out.locking_script, prev_out.satoshis)
-                .map_err(|e| EngineError::InvalidParam(format!("verify_p2pkh_input failed: {e}")))?;
-            if !valid {
-                return Err(EngineError::InvalidParam(format!("Signed token market buyer input {vin} failed verification")));
-            }
-        }
+        sign_and_verify_funding_inputs(
+            &mut tx,
+            &beef,
+            deriver,
+            bill_root_ref,
+            &buyer_utxos,
+            |idx| idx + 2,
+            "token market buyer input",
+        )?;
 
         if let Some(ref ipt_auth) = req.ipt_item_auth {
             let item_tid = req.item_txid.trim().to_ascii_lowercase();
@@ -2895,26 +2918,15 @@ impl WalletEngine {
             let mut hydrate_attempts = 0usize;
             let mut mismatch_attempts = 0usize;
             loop {
-                let mut candidates: Vec<UtxoRecord> = Vec::with_capacity(all_candidates.len());
-                for u in &all_candidates {
-                    if excluded_funding_txids.contains(&u.txid.trim().to_ascii_lowercase())
-                        || excluded_funding_outpoints.contains(&u.outpoint)
-                    {
-                        continue;
-                    }
-                    if let Some(hash) = u.script_blob_hash.as_deref() {
-                        if let Ok(Some(script)) = store.get_blob(hash) {
-                            if let Err(reason) = check_utxo_signing_key_matches_script(deriver, bill_root_ref, u, &script) {
-                                excluded_funding_outpoints.insert(u.outpoint.clone());
-                                if last_key_mismatch_err.is_none() {
-                                    last_key_mismatch_err = Some(EngineError::InvalidParam(reason));
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    candidates.push(u.clone());
-                }
+                let mut candidates = filter_keyed_funding_candidates(
+                    &store,
+                    deriver,
+                    bill_root_ref,
+                    &all_candidates,
+                    &excluded_funding_txids,
+                    &mut excluded_funding_outpoints,
+                    &mut last_key_mismatch_err,
+                );
 
                 // Select >=1 funding UTXO to pay the network fee (the 2 input sats cover the 1-sat return + 1 sat).
                 let mut selected: Vec<UtxoRecord> = Vec::new();
@@ -3136,23 +3148,15 @@ impl WalletEngine {
         }
 
         // Sign funding inputs (vin 2..).
-        for (idx, utxo) in funding_utxos.iter().enumerate() {
-            let vin = idx + 2;
-            let parent = beef.find_tx(&utxo.txid).ok_or_else(|| {
-                EngineError::InvalidParam(format!("Hydrated parent tx {} missing from BEEF", utxo.txid))
-            })?;
-            let prev_out = parent.outputs.get(utxo.vout as usize).ok_or_else(|| {
-                EngineError::InvalidParam(format!("Parent output {}:{} out of range", utxo.txid, utxo.vout))
-            })?;
-            let privkey = derive_utxo_signing_key_with_bill_root(deriver, bill_root_ref, utxo)?;
-            sign_p2pkh_input(&mut tx, vin, &privkey, &prev_out.locking_script, prev_out.satoshis, SIGHASH_ALL_FORKID)
-                .map_err(|e| EngineError::InvalidParam(format!("sign_p2pkh_input failed: {e}")))?;
-            let valid = verify_p2pkh_input(&tx, vin, &prev_out.locking_script, prev_out.satoshis)
-                .map_err(|e| EngineError::InvalidParam(format!("verify_p2pkh_input failed: {e}")))?;
-            if !valid {
-                return Err(EngineError::InvalidParam(format!("Signed cancel funding input {vin} failed verification")));
-            }
-        }
+        sign_and_verify_funding_inputs(
+            &mut tx,
+            &beef,
+            deriver,
+            bill_root_ref,
+            &funding_utxos,
+            |idx| idx + 2,
+            "cancel funding input",
+        )?;
 
         let raw_tx = tx.to_bytes().map_err(|e| EngineError::InvalidParam(format!("tx serialization failed: {e}")))?;
         let txid = beef.merge_raw_tx(&raw_tx).map_err(|e| EngineError::InvalidParam(format!("BEEF merge failed: {e}")))?;
@@ -3358,28 +3362,15 @@ impl WalletEngine {
             let mut hydrate_attempts = 0usize;
             let mut mismatch_attempts = 0usize;
             loop {
-                let mut candidates: Vec<UtxoRecord> = Vec::with_capacity(all_candidates.len());
-                for u in &all_candidates {
-                    if excluded_funding_txids.contains(&u.txid.trim().to_ascii_lowercase())
-                        || excluded_funding_outpoints.contains(&u.outpoint)
-                    {
-                        continue;
-                    }
-                    if let Some(hash) = u.script_blob_hash.as_deref() {
-                        if let Ok(Some(script)) = store.get_blob(hash) {
-                            if let Err(reason) =
-                                check_utxo_signing_key_matches_script(deriver, bill_root_ref, u, &script)
-                            {
-                                excluded_funding_outpoints.insert(u.outpoint.clone());
-                                if last_key_mismatch_err.is_none() {
-                                    last_key_mismatch_err = Some(EngineError::InvalidParam(reason));
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    candidates.push(u.clone());
-                }
+                let mut candidates = filter_keyed_funding_candidates(
+                    &store,
+                    deriver,
+                    bill_root_ref,
+                    &all_candidates,
+                    &excluded_funding_txids,
+                    &mut excluded_funding_outpoints,
+                    &mut last_key_mismatch_err,
+                );
 
                 if candidates.is_empty() {
                     if let Some(err) = last_missing_err {
@@ -3797,23 +3788,15 @@ impl WalletEngine {
 
         // Sign and verify wallet funding inputs.
         let funding_offset = req.custom_inputs.len();
-        for (idx, utxo) in funding_utxos.iter().enumerate() {
-            let vin = funding_offset + idx;
-            let parent = beef.find_tx(&utxo.txid).ok_or_else(|| {
-                EngineError::InvalidParam(format!("Hydrated parent tx {} missing from BEEF", utxo.txid))
-            })?;
-            let prev_out = parent.outputs.get(utxo.vout as usize).ok_or_else(|| {
-                EngineError::InvalidParam(format!("Parent output {}:{} out of range", utxo.txid, utxo.vout))
-            })?;
-            let privkey = derive_utxo_signing_key_with_bill_root(deriver, bill_root_ref, utxo)?;
-            sign_p2pkh_input(&mut tx, vin, &privkey, &prev_out.locking_script, prev_out.satoshis, SIGHASH_ALL_FORKID)
-                .map_err(|e| EngineError::InvalidParam(format!("sign_p2pkh_input failed: {e}")))?;
-            let valid = verify_p2pkh_input(&tx, vin, &prev_out.locking_script, prev_out.satoshis)
-                .map_err(|e| EngineError::InvalidParam(format!("verify_p2pkh_input failed: {e}")))?;
-            if !valid {
-                return Err(EngineError::InvalidParam(format!("Signed funding input {vin} failed verification")));
-            }
-        }
+        sign_and_verify_funding_inputs(
+            &mut tx,
+            &beef,
+            deriver,
+            bill_root_ref,
+            &funding_utxos,
+            |idx| funding_offset + idx,
+            "funding input",
+        )?;
 
         let raw_tx = tx.to_bytes().map_err(|e| EngineError::InvalidParam(format!("tx serialization failed: {e}")))?;
         let txid = beef.merge_raw_tx(&raw_tx).map_err(|e| EngineError::InvalidParam(format!("BEEF merge failed: {e}")))?;
@@ -4050,7 +4033,7 @@ mod tests {
         })
         .to_string();
         let utxo = make_utxo(&"aa".repeat(32), 0, 25_000, Some(deriv));
-        let sk = derive_utxo_signing_key(&deriver, &utxo).unwrap();
+        let sk = derive_utxo_signing_key_with_bill_root(&deriver, None, &utxo).unwrap();
         let pk_expected = deriver
             .derive_public_key(BRC29_PROTOCOL, "cHJlZml4 c3VmZml4", Counterparty::SelfParty, true)
             .unwrap();

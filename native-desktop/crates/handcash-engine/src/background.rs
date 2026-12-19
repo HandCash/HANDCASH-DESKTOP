@@ -2728,7 +2728,7 @@ mod tests {
         // Verify the recovered UTXO's derivation_json derives the exact signing key for self_script.
         let op = format!("{txid}.1");
         let utxo = store.get_utxos_by_outpoints(std::slice::from_ref(&op)).unwrap().remove(0);
-        let signing_sk = crate::send::derive_utxo_signing_key(&deriver, &utxo).unwrap();
+        let signing_sk = crate::send::derive_utxo_signing_key_with_bill_root(&deriver, None, &utxo).unwrap();
         let signing_pk = signing_sk.public_key_compressed().unwrap();
         assert_eq!(p2pkh_locking_script_from_pubkey(&signing_pk), self_script);
 
