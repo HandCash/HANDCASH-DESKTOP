@@ -1575,6 +1575,9 @@ fn eval_screen_shot(
                 "Self-custodial BRC-100 wallet.",
                 None,
             );
+            if spec.name == "screens/developer-keys" {
+                let _ = handcash_app::dev_keys::generate_dev_key(&svc);
+            }
         }
         "locked" => {
             let (_summary, _phrase) = svc.create_vault("alice", "rsi-fixture-pass", "main")?;

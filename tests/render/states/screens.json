@@ -55,6 +55,24 @@
       ]
     },
     {
+      "name": "screens/apps-populated",
+      "about": "Connect (Apps) tab in list view showing populated apps, bridge state, and Developer keys button",
+      "vault": "unlocked",
+      "steps": [
+        { "clickTab": "Connect" },
+        { "clickTitle": "List" }
+      ]
+    },
+    {
+      "name": "screens/developer-keys",
+      "about": "Connect -> Developer keys panel with synthetic developer key, masked SERVER_PRIVATE_KEY, and key controls",
+      "vault": "unlocked",
+      "steps": [
+        { "clickTab": "Connect" },
+        { "clickTitle": "Developer keys" }
+      ]
+    },
+    {
       "name": "screens/collectables",
       "about": "Collect (Collectables) tab",
       "vault": "unlocked",
