@@ -69,7 +69,7 @@ impl SpendLedger {
     }
 
     pub fn begin(&self, key: String, request_id: u64) -> SpendBegin {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_locked(&mut inner, self.ttl);
 
         if let Some(run) = inner.runs.get_mut(&key) {
@@ -83,12 +83,9 @@ impl SpendLedger {
             let (tx, rx) = mpsc::channel();
             let waiter_id = inner.next_waiter_id;
             inner.next_waiter_id += 1;
-            inner
-                .runs
-                .get_mut(&key)
-                .unwrap()
-                .waiters
-                .push((waiter_id, tx));
+            if let Some(run) = inner.runs.get_mut(&key) {
+                run.waiters.push((waiter_id, tx));
+            }
             return SpendBegin::Join { waiter_id, key, rx };
         }
 
@@ -108,14 +105,14 @@ impl SpendLedger {
     }
 
     pub fn leave_waiter(&self, key: &str, waiter_id: u64) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(run) = inner.runs.get_mut(key) {
             run.waiters.retain(|(id, _)| *id != waiter_id);
         }
     }
 
     pub fn settle(&self, request_id: u64, reply: BridgeReply) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(key) = inner.key_by_id.get(&request_id).cloned() else {
             return;
         };
@@ -143,7 +140,7 @@ impl SpendLedger {
     }
 
     pub fn orphan(&self, request_id: u64) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(key) = inner.key_by_id.get(&request_id).cloned() else {
             return;
         };
@@ -156,14 +153,14 @@ impl SpendLedger {
     }
 
     pub fn done(&self, request_id: u64) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(key) = inner.key_by_id.get(&request_id).cloned() {
             Self::forget_locked(&mut inner, &key);
         }
     }
 
     pub fn lose_all(&self, reply: BridgeReply) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         for run in inner.runs.values_mut() {
             if run.settled.is_some() {

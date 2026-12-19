@@ -268,18 +268,18 @@ impl Brc100Bridge {
             Some(raw) => validate_manifest_public_key(raw)?,
             None => generate_ephemeral_manifest_public_key(),
         };
-        *self.manifest_public_key.lock().unwrap() = next;
+        *self.manifest_public_key.lock().unwrap_or_else(|e| e.into_inner()) = next;
         Ok(())
     }
 
     /// Current non-generator identity public key advertised in `/manifest.json`.
     pub fn manifest_public_key(&self) -> String {
-        let key = self.manifest_public_key.lock().unwrap().clone();
+        let key = self.manifest_public_key.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if validate_manifest_public_key(&key).is_ok() {
             key
         } else {
             let fresh = generate_ephemeral_manifest_public_key();
-            *self.manifest_public_key.lock().unwrap() = fresh.clone();
+            *self.manifest_public_key.lock().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
             fresh
         }
     }
@@ -308,7 +308,7 @@ impl Brc100Bridge {
 
     /// Configure the upper bound for extending request deadlines while a permission prompt is open.
     pub fn set_max_prompt_wait(&self, wait: Duration) {
-        *self.max_prompt_wait.lock().unwrap() = wait;
+        *self.max_prompt_wait.lock().unwrap_or_else(|e| e.into_inner()) = wait;
     }
 
     pub fn active_brc100_connections(&self) -> usize {
