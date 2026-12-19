@@ -350,9 +350,14 @@ fn all_wallet_activity_and_approval_flows_dock_into_unified_action_bar() {
     assert_eq!(docked_button_labels(&s), vec!["Back", "Confirm burn"]);
     assert!(!has_inline_action_bar(&s));
 
-    // 5. SwapPanel docks Cancel | Browse swap offers | Enter an amount (zero inline footer)
+    // 5. SwapPanel docks Cancel | Enter an amount by default when P2pAtomicSwaps lab flag is off (zero inline footer)
     let s = run_case(&services, FlowCase::Swap, None);
-    assert_eq!(docked_button_labels(&s), vec!["Cancel", "Browse swap offers", "Enter an amount"]);
+    let expected_swap_dock = if services.lab_enabled(handcash_app::state::LabFeature::P2pAtomicSwaps) {
+        vec!["Cancel", "Browse swap offers", "Enter an amount"]
+    } else {
+        vec!["Cancel", "Enter an amount"]
+    };
+    assert_eq!(docked_button_labels(&s), expected_swap_dock);
     assert!(!has_inline_action_bar(&s));
 
     // 6. AppLaunchPanel docks Cancel | Open in-app | Open in browser (and promotes Open in-app when preferred)
