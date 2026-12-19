@@ -12,4 +12,3 @@ publish.workspace = true
 aeon-core.workspace = true
 aeon-primitives.workspace = true
 serde.workspace = true
-serde_json.workspace = true
