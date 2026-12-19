@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   Beef,
+  KeyDeriver,
   LockingScript,
   MerklePath,
   P2PKH,
@@ -43,6 +44,54 @@ describe('parseInternalizedItemTips', () => {
     expect(tips[0]?.outpoint).toBe(`${TXID}.0`)
     expect(tips[0]?.name).toBe('Lab Item')
     expect(tips[0]?.app).toBe('app-lab')
+  })
+
+  it('recognizes a BRC-29 derived child output from paymentRemittance in the AtomicBEEF fallback', () => {
+    const key = PrivateKey.fromRandom()
+    const identityKey = key.toPublicKey().toString()
+    const derivationPrefix = 'item-receive'
+    const derivationSuffix = 'suffix-ladybug'
+    const anyonePub = '0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798'
+    const derived = new KeyDeriver('anyone').derivePublicKey(
+      [2, '3241645161d8'],
+      `${derivationPrefix} ${derivationSuffix}`,
+      identityKey,
+    )
+    const tx = new Transaction()
+    tx.addInput({
+      sourceTXID: 'b'.repeat(64),
+      sourceOutputIndex: 0,
+      unlockingScript: new UnlockingScript(),
+      sequence: 0xffffffff,
+    })
+    tx.addOutput({
+      satoshis: 1,
+      lockingScript: LockingScript.fromHex(ORD_ENVELOPE + p2pkhScriptHex(derived.toAddress())),
+    })
+    const txid = tx.id('hex')
+    const atomic = Array.from(tx.toAtomicBEEF())
+
+    const tips = parseInternalizedItemTips(
+      { address: key.toAddress(), identityKey, rootKeyHex: key.toHex(), chain: 'main' } as never,
+      {
+        tx: atomic,
+        labels: ['1sat'],
+        outputs: [
+          {
+            outputIndex: 0,
+            protocol: 'wallet payment',
+            paymentRemittance: {
+              derivationPrefix,
+              derivationSuffix,
+              senderIdentityKey: anyonePub,
+            },
+          },
+        ],
+      },
+      { txid },
+    )
+    expect(tips).toHaveLength(1)
+    expect(tips[0]).toMatchObject({ outpoint: `${txid}.0`, origin: `${txid}_0` })
   })
 })
 
@@ -141,6 +190,53 @@ describe('paintAfterCreateActionIssuance', () => {
     })
     clearAppActivity()
     resetProvenCacheForTests()
+  })
+
+  it('paints a self-mint locked to a BRC-29 derived child key named in customInstructions', () => {
+    clearAppActivity()
+    const key = PrivateKey.fromRandom()
+    const identityKey = key.toPublicKey().toString()
+    const derivationPrefix = 'mint-studio'
+    const derivationSuffix = 'ladybug-01'
+    const anyonePub = '0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798'
+    const derived = new KeyDeriver('anyone').derivePublicKey(
+      [2, '3241645161d8'],
+      `${derivationPrefix} ${derivationSuffix}`,
+      identityKey,
+    )
+    const derivedHex = ORD_ENVELOPE + p2pkhScriptHex(derived.toAddress())
+
+    const painted = paintAfterCreateActionIssuance(
+      { address: key.toAddress(), identityKey, rootKeyHex: key.toHex(), chain: 'main' } as never,
+      'https://mint.example',
+      {
+        labels: ['1sat', 'mint-studio'],
+        outputs: [
+          {
+            satoshis: 1,
+            basket: '1sat',
+            lockingScript: derivedHex,
+            tags: ['ordinal', 'name:Golden Ladybug', 'app:mint-studio'],
+            customInstructions: JSON.stringify({
+              name: 'Golden Ladybug',
+              app: 'mint-studio',
+              derivationPrefix,
+              derivationSuffix,
+              senderIdentityKey: anyonePub,
+            }),
+          },
+        ],
+      },
+      { txid: TXID },
+    )
+
+    expect(painted).toBe(1)
+    expect(
+      listRecentActivity()
+        .filter((entry) => entry.txid === TXID)
+        .map((entry) => entry.item?.name),
+    ).toEqual(['Golden Ladybug'])
+    clearAppActivity()
   })
 })
 

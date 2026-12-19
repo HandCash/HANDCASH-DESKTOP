@@ -13,7 +13,8 @@ import {
   isItemIssuanceArgs,
   isItemReceiveArgs,
 } from './itemAccess'
-import { isTokenScript, scriptPaysAddress } from './ordinalOwnership'
+import { isTokenScript } from './ordinalOwnership'
+import { ownsTokenLock, tipKeyFromInstructions, tipKeyFromTags } from './tipKeys'
 import { looksLikeRetiredFungibleTip } from './retiredFungible'
 import {
   hasSettledActivityItemOutpoint,
@@ -139,12 +140,46 @@ function tipsFromInsertionOutputs(
   return tips
 }
 
+function rememberOutputTipKeys(active: ActiveWallet, outputs: unknown[]): void {
+  if (!active.rootKeyHex) return
+  for (const raw of outputs) {
+    const out = asRecord(raw)
+    if (!out) continue
+    if (out.customInstructions != null) {
+      tipKeyFromInstructions(active, out.customInstructions)
+    }
+    if (out.paymentRemittance != null) {
+      tipKeyFromInstructions(active, out.paymentRemittance)
+    }
+    const rem = asRecord(out.insertionRemittance)
+    if (rem) {
+      if (rem.customInstructions != null) {
+        tipKeyFromInstructions(active, rem.customInstructions)
+      }
+      if (Array.isArray(rem.tags)) {
+        tipKeyFromTags(
+          active,
+          rem.tags.filter((t): t is string => typeof t === 'string'),
+        )
+      }
+    }
+    if (Array.isArray(out.tags)) {
+      tipKeyFromTags(
+        active,
+        out.tags.filter((t): t is string => typeof t === 'string'),
+      )
+    }
+  }
+}
+
 function tipsFromAtomicBeef(
   active: ActiveWallet,
   txid: string,
   atomic: number[],
+  outputsArgs: unknown[] = [],
 ): InternalizedItemTip[] {
   try {
+    rememberOutputTipKeys(active, outputsArgs)
     const beef = Beef.fromBinary(atomic)
     const tx = beef.findTxid(txid)?.tx ?? beef.findAtomicTransaction(txid)
     if (!tx) return []
@@ -154,7 +189,7 @@ function tipsFromAtomicBeef(
       const out = outputs[i]
       const sats = out?.satoshis
       const hex = out?.lockingScript?.toHex()
-      if (sats !== 1 || !hex || !scriptPaysAddress(hex, active.address)) continue
+      if (sats !== 1 || !hex || !ownsTokenLock(active, hex)) continue
       if (isTokenScript(hex) || looksLikeRetiredFungibleTip({ lockingScriptHex: hex })) continue
       tips.push({
         outpoint: `${txid}.${i}`,
@@ -186,7 +221,7 @@ export function parseInternalizedItemTips(
     : Array.isArray(result) && (result as unknown[]).every((x) => typeof x === 'number')
       ? (result as number[])
       : null
-  if (atomic?.length) return tipsFromAtomicBeef(active, txid, atomic)
+  if (atomic?.length) return tipsFromAtomicBeef(active, txid, atomic, outputs)
   return []
 }
 
@@ -374,12 +409,14 @@ export function paintAfterCreateActionIssuance(
       .filter((s) => s.satoshis === 1 && isTokenScript(s.hex))
       .map((s) => `${txid}.${s.vout}`),
   )
+  const bodyOutputs = asRecord(args)?.outputs
+  rememberOutputTipKeys(active, Array.isArray(bodyOutputs) ? bodyOutputs : [])
   const itemTips: InternalizedItemTip[] = []
   for (const out of scripts) {
     if (out.satoshis !== 1) continue
     const op = `${txid}.${out.vout}`
     if (tokenOps.has(op)) continue
-    if (!scriptPaysAddress(out.hex, active.address)) continue
+    if (!ownsTokenLock(active, out.hex)) continue
     const origin = `${txid}_${out.vout}`
     // The mint we just signed carries its own art. Keep it now: the indexer has
     // never heard of this transaction, so `/content/` would 404 for as long as
