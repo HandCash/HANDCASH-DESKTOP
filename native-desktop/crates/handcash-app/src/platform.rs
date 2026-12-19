@@ -265,6 +265,56 @@ fn run_hyprctl_stdout(args: &[&str]) -> Option<String> {
     String::from_utf8(out.stdout).ok()
 }
 
+/// Build a Hyprland 0.57+ Lua script executed via `hyprctl eval` that pulls HandCash
+/// onto the active workspace (if floating or hidden in a special workspace), focuses it,
+/// raises its z-order to the top, and pins it while dominant so nothing covers it.
+#[cfg(any(test, target_os = "linux"))]
+fn build_hyprland_raise_lua(
+    pid: u32,
+    client: Option<&HyprClientInfo>,
+    active_ws_id: Option<i64>,
+    dominant: bool,
+) -> (String, bool) {
+    let target = match client {
+        Some(c) => format!("address:{}", c.address),
+        None => format!("pid:{pid}"),
+    };
+    let mut cmds: Vec<String> = Vec::with_capacity(5);
+    if let (Some(c), Some(aws)) = (client, active_ws_id) {
+        if aws > 0 && c.workspace_id != aws && (c.floating || c.workspace_id < 0) {
+            cmds.push(format!(
+                "hl.dispatch(hl.dsp.window.move({{workspace=\"{aws}\",window=\"{target}\",silent=true}}))"
+            ));
+        }
+    }
+    cmds.push(format!(
+        "hl.dispatch(hl.dsp.focus({{window=\"{target}\"}}))"
+    ));
+    cmds.push(format!(
+        "hl.dispatch(hl.dsp.window.alter_zorder({{position=\"top\",window=\"{target}\"}}))"
+    ));
+    cmds.push("hl.dispatch(hl.dsp.window.bring_to_top())".to_string());
+    let mut pinned_by_us = false;
+    if dominant && client.is_some_and(|c| c.floating && !c.pinned) {
+        cmds.push(format!(
+            "hl.dispatch(hl.dsp.window.pin({{window=\"{target}\"}}))"
+        ));
+        pinned_by_us = true;
+    }
+    (cmds.join(" ; "), pinned_by_us)
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn run_hyprctl_eval(lua: &str) -> bool {
+    std::process::Command::new("hyprctl")
+        .args(["eval", lua])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 #[cfg(all(target_os = "linux", not(test)))]
 fn run_hyprctl_batch(batch: &str) {
     let _ = std::process::Command::new("hyprctl")
@@ -273,6 +323,15 @@ fn run_hyprctl_batch(batch: &str) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn run_hyprctl_raise(lua: &str, legacy_batch: &str) {
+    // Hyprland 0.57+ replaced string `dispatch` syntax with Lua `hl.dispatch(...)`.
+    // Try `hyprctl eval` first; fall back to legacy `--batch` on older Hyprland (< 0.57).
+    if !run_hyprctl_eval(lua) {
+        run_hyprctl_batch(legacy_batch);
+    }
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
@@ -300,8 +359,12 @@ fn raise_linux_compositor_window(dominant: Option<bool>, gen: u64) {
                         if let Some(clients_json) = run_hyprctl_stdout(&["-j", "clients"]) {
                             if let Some(client) = parse_hypr_client_for_pid(&clients_json, pid) {
                                 if client.pinned {
+                                    let lua = format!(
+                                        "hl.dispatch(hl.dsp.window.pin({{window=\"address:{}\"}}))",
+                                        client.address
+                                    );
                                     let batch = format!("dispatch pin address:{}", client.address);
-                                    run_hyprctl_batch(&batch);
+                                    run_hyprctl_raise(&lua, &batch);
                                 }
                             }
                         }
@@ -316,12 +379,14 @@ fn raise_linux_compositor_window(dominant: Option<bool>, gen: u64) {
                     let client = run_hyprctl_stdout(&["-j", "clients"])
                         .and_then(|s| parse_hypr_client_for_pid(&s, pid));
                     let want_dominant = dominant.unwrap_or(false);
+                    let (lua, _) =
+                        build_hyprland_raise_lua(pid, client.as_ref(), active_ws, want_dominant);
                     let (batch, pinned_by_us) =
                         build_hyprland_raise_batch(pid, client.as_ref(), active_ws, want_dominant);
                     if pinned_by_us {
                         HYPR_PINNED_BY_US.store(true, Ordering::Release);
                     }
-                    run_hyprctl_batch(&batch);
+                    run_hyprctl_raise(&lua, &batch);
                     (client, want_dominant)
                 };
                 // Guard against late browser focus-steal right after sending an HTTP request.
@@ -338,10 +403,13 @@ fn raise_linux_compositor_window(dominant: Option<bool>, gen: u64) {
                                 Some(c) => format!("address:{}", c.address),
                                 None => format!("pid:{pid}"),
                             };
+                            let re_raise_lua = format!(
+                                "hl.dispatch(hl.dsp.focus({{window=\"{target}\"}})) ; hl.dispatch(hl.dsp.window.alter_zorder({{position=\"top\",window=\"{target}\"}})) ; hl.dispatch(hl.dsp.window.bring_to_top())"
+                            );
                             let re_raise = format!(
                                 "dispatch focuswindow {target} ; dispatch alterzorder top,{target} ; dispatch bringactivetotop"
                             );
-                            run_hyprctl_batch(&re_raise);
+                            run_hyprctl_raise(&re_raise_lua, &re_raise);
                         }
                     }
                 }
@@ -794,6 +862,29 @@ mod tests {
         assert!(batch2.contains("dispatch movetoworkspacesilent 1,address:0x222"));
         assert!(batch2.contains("dispatch focuswindow address:0x222"));
         assert!(batch2.contains("dispatch alterzorder top,address:0x222"));
+    }
+
+    #[test]
+    fn hyprland_raise_lua_uses_v57_dispatchers() {
+        let client = HyprClientInfo {
+            address: "0xbbb".into(),
+            workspace_id: 3,
+            floating: true,
+            pinned: false,
+        };
+        let (lua, pinned) = build_hyprland_raise_lua(4242, Some(&client), Some(1), true);
+        assert!(pinned);
+        assert_eq!(
+            lua,
+            "hl.dispatch(hl.dsp.window.move({workspace=\"1\",window=\"address:0xbbb\",silent=true})) ; hl.dispatch(hl.dsp.focus({window=\"address:0xbbb\"})) ; hl.dispatch(hl.dsp.window.alter_zorder({position=\"top\",window=\"address:0xbbb\"})) ; hl.dispatch(hl.dsp.window.bring_to_top()) ; hl.dispatch(hl.dsp.window.pin({window=\"address:0xbbb\"}))"
+        );
+
+        let (lua_unpinned, pinned2) = build_hyprland_raise_lua(4242, None, Some(1), false);
+        assert!(!pinned2);
+        assert_eq!(
+            lua_unpinned,
+            "hl.dispatch(hl.dsp.focus({window=\"pid:4242\"})) ; hl.dispatch(hl.dsp.window.alter_zorder({position=\"top\",window=\"pid:4242\"})) ; hl.dispatch(hl.dsp.window.bring_to_top())"
+        );
     }
 
     #[test]
