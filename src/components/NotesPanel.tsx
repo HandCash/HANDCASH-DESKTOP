@@ -3,6 +3,7 @@ import { stateToAttr } from '@aeon-ui/core'
 import { useMachine } from '@xstate/react'
 import { useEffect } from 'react'
 import { notesMachine, type NotesPorts } from '../machines/notesMachine'
+import { onAccountMetadataImported } from '../wallet/accountMetadata'
 import { deleteNote, noteTitle, openNotes, saveNote } from '../wallet/notes/noteStore'
 import { FileIcon } from './icons'
 import { SettingsNavRow } from './settings'
@@ -19,6 +20,16 @@ export function NotesPanel() {
   const { notes, unreadable, draft, error } = snapshot.context
   const busy = snapshot.matches('saving') || snapshot.matches('deleting')
   const editing = snapshot.matches('editing') || busy
+
+  // Refresh the list immediately when remote notes arrive from another device.
+  useEffect(() => {
+    return onAccountMetadataImported((_owner, doc) => {
+      if (!doc.privateNotes) return
+      if (actor.getSnapshot().matches('list')) {
+        send({ type: 'RELOAD' })
+      }
+    })
+  }, [actor, send])
 
   // Leaving mid-edit keeps a changed draft rather than dropping it.
   useEffect(

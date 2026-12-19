@@ -26,13 +26,14 @@ import { canonicalJson } from './accountMetadata'
 import { base64ToBytes, bytesToBase64 } from './base64Binary'
 import { durableGetItem, durableRemoveItem, durableSetItem } from './durableStorage'
 import { errorText } from './errorText'
-import { resolveHistoryBackupBaseUrl } from './historyBackupPrefs'
 import { ifMatchEtag } from './httpEtag'
 import { signedIdentityFetch } from './identityRequestAuth'
 import { isNetworkDisabled } from './networkPrefs'
+import { resolveHandCashHistoryBackupUrl } from './serviceDirectory'
 import type { ActiveWallet } from './session'
 import type { VaultAccountStore } from './vaultAccounts'
 import { rootKeyHexForAccount } from './vaultAccounts'
+import { PUBLIC_BRC_CLOUD_ORIGIN } from './walletConfig'
 import { vaultIdentityKey, type VaultMaster } from './vaultMaster'
 import { getWalletRuntime } from './walletRuntime'
 
@@ -151,6 +152,29 @@ export function writeVaultTombstones(
   tombstones: VaultMetaTombstones,
 ): void {
   durableSetItem(vKey(storageRegistry.vaultMetaTombstones.key, masterIdentityKey, chain), JSON.stringify(tombstones))
+}
+
+export function recordVaultAcceptedCoinsUpdated(
+  masterIdentityKey: string,
+  chain: 'main' | 'test',
+  at = Date.now(),
+): void {
+  const master = masterIdentityKey.trim().toLowerCase()
+  if (!master) return
+  const current = readVaultTombstones(master, chain)
+  current.acceptedCoinsUpdatedAt = Math.max(current.acceptedCoinsUpdatedAt ?? 0, Math.trunc(at))
+  writeVaultTombstones(master, chain, current)
+  scheduleVaultMetadataSync('accepted-coins')
+}
+
+const vaultImportListeners = new Set<(masterIdentityKey: string, doc: VaultMetadataDocument) => void>()
+
+/** Subscribe to live vault-meta imports so open views (e.g. acceptedCoins) refresh immediately. */
+export function onVaultMetadataImported(
+  listener: (masterIdentityKey: string, doc: VaultMetadataDocument) => void,
+): () => void {
+  vaultImportListeners.add(listener)
+  return () => vaultImportListeners.delete(listener)
 }
 
 export function mergeVaultTombstones(a: VaultMetaTombstones, b: VaultMetaTombstones): VaultMetaTombstones {
@@ -441,6 +465,13 @@ export function importVaultMetadata(
   if (merged.acceptedCoins !== undefined) {
     durableSetItem(storageRegistry.acceptedCoins.key, merged.acceptedCoins)
   }
+  for (const listener of vaultImportListeners) {
+    try {
+      listener(master, merged)
+    } catch {
+      // Never let a UI subscriber abort metadata persistence.
+    }
+  }
   return { merged, changed: true }
 }
 
@@ -523,7 +554,10 @@ let syncTimer: ReturnType<typeof setTimeout> | null = null
 let pendingReason = 'mutation'
 
 export function vaultMetadataObjectUrl(masterIdentityKey: string, baseUrl?: string | null): string | null {
-  const base = (baseUrl ?? resolveHistoryBackupBaseUrl())?.trim().replace(/[/]+$/, '')
+  const raw = baseUrl !== undefined && baseUrl !== null
+    ? baseUrl
+    : resolveHandCashHistoryBackupUrl(PUBLIC_BRC_CLOUD_ORIGIN)
+  const base = raw.trim().replace(/[/]+$/, '')
   if (!base) return null
   return `${base}/v1/wallets/${encodeURIComponent(masterIdentityKey.trim().toLowerCase())}/${VAULT_META_OBJECT}`
 }

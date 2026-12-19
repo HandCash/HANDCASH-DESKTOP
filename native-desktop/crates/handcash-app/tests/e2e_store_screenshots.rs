@@ -1063,6 +1063,7 @@ fn e2e_vacuum_conformance_and_genuine_store_screenshots() {
 
     svc.save_history_backup_prefs(&HistoryBackupPrefs {
         base_url: String::new(),
+        service_identity_key: None,
         last_uploaded_at: Some(now - 10 * 60_000),
         last_error: None,
         high_water_spendable_sats: Some(1_482_540_000),

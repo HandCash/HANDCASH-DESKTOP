@@ -25,6 +25,259 @@ pub struct Brc38ImportStats {
     pub skipped_unverified_outputs: usize,
 }
 
+/// Summary of non-destructive custody-journal replay into SQLite (`utxos` + `items`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustodyReplayStats {
+    pub utxos_upserted: usize,
+    pub items_upserted: usize,
+    pub skipped_spent: usize,
+    pub skipped_released: usize,
+    pub skipped_other: usize,
+}
+
+fn is_asset_item_basket(basket: &str) -> bool {
+    matches!(basket, "1sat" | "bntft" | "bntnft" | "iptft" | "iptnft")
+}
+
+fn extract_item_catalog_metadata(
+    derivation_json: Option<&str>,
+    tags: &[String],
+    fallback_outpoint: &str,
+) -> (String, String, String, Option<String>) {
+    let mut origin: Option<String> = None;
+    let mut name = String::new();
+    let mut mime = String::new();
+    let mut issuer: Option<String> = None;
+
+    if let Some(raw) = derivation_json {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
+            if let Some(v) = map.get("origin").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                origin = Some(v.to_string());
+            }
+            if let Some(v) = map.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                name = v.to_string();
+            }
+            if let Some(v) = map
+                .get("mimeType")
+                .or_else(|| map.get("mime"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                mime = v.to_string();
+            }
+            if let Some(v) = map
+                .get("issuer")
+                .or_else(|| map.get("issuerKey"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                issuer = Some(v.to_ascii_lowercase());
+            }
+        }
+    }
+
+    for tag in tags {
+        if origin.is_none() {
+            if let Some(rest) = tag.strip_prefix("origin:").map(str::trim).filter(|s| !s.is_empty()) {
+                origin = Some(rest.to_string());
+            }
+        }
+        if name.is_empty() {
+            if let Some(rest) = tag.strip_prefix("name:").map(str::trim).filter(|s| !s.is_empty()) {
+                name = rest.to_string();
+            }
+        }
+    }
+
+    (origin.unwrap_or_else(|| fallback_outpoint.to_string()), name, mime, issuer)
+}
+
+fn normalize_journal_outpoint(raw: &str) -> Option<(String, String, u32)> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let (txid, vout_str) = trimmed.rsplit_once('.').or_else(|| trimmed.rsplit_once('_'))?;
+    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let vout: u32 = vout_str.parse().ok()?;
+    Some((format!("{txid}.{vout}"), txid.to_string(), vout))
+}
+
+/// Replay `custody.journal` entries (`wallet payment` and `basket insertion` recipes) into
+/// SQLite `utxos` and `items` non-destructively. Never resurrects already-spent UTXOs or
+/// downgrades `proven_brc150` authenticity.
+pub fn replay_custody_journal_entries(
+    store: &AccountStore,
+    entries: &[Value],
+    now_ms: i64,
+) -> Result<CustodyReplayStats, StorageError> {
+    use std::collections::HashSet;
+    let mut stats = CustodyReplayStats::default();
+    if entries.is_empty() {
+        return Ok(stats);
+    }
+
+    let mut spent: HashSet<String> = HashSet::new();
+    let mut released: HashSet<String> = HashSet::new();
+    for entry in entries {
+        let kind = entry.get("k").and_then(Value::as_str).unwrap_or("");
+        let Some(op_raw) = entry.get("op").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some((op, _, _)) = normalize_journal_outpoint(op_raw) else {
+            continue;
+        };
+        match kind {
+            "spent" => { spent.insert(op); }
+            "released" => { released.insert(op); }
+            _ => {}
+        }
+    }
+
+    store.with_writer(|conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (idx, entry) in entries.iter().enumerate() {
+            if entry.get("k").and_then(Value::as_str) != Some("out") {
+                continue;
+            }
+            let Some(op_raw) = entry.get("op").and_then(Value::as_str) else {
+                stats.skipped_other += 1;
+                continue;
+            };
+            let Some((outpoint, txid, vout)) = normalize_journal_outpoint(op_raw) else {
+                stats.skipped_other += 1;
+                continue;
+            };
+            if spent.contains(&outpoint) {
+                stats.skipped_spent += 1;
+                continue;
+            }
+            let satoshis = entry.get("sats").and_then(Value::as_i64).unwrap_or(0).max(0);
+            let Some(recipe) = entry.get("r").and_then(Value::as_object) else {
+                stats.skipped_other += 1;
+                continue;
+            };
+            let protocol = recipe.get("p").and_then(Value::as_str).unwrap_or("");
+            let (basket, is_change, derivation_json, tags): (String, i64, Option<String>, Vec<String>) = match protocol {
+                "wallet payment" => {
+                    let prefix = recipe.get("prefix").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                    let suffix = recipe.get("suffix").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                    if prefix.is_empty() || suffix.is_empty() {
+                        stats.skipped_other += 1;
+                        continue;
+                    }
+                    let mut map = serde_json::Map::new();
+                    map.insert("type".into(), Value::String("brc29".into()));
+                    map.insert("derivationPrefix".into(), Value::String(prefix.to_string()));
+                    map.insert("derivationSuffix".into(), Value::String(suffix.to_string()));
+                    if let Some(sender) = recipe.get("sender").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                        map.insert("senderIdentityKey".into(), Value::String(sender.to_ascii_lowercase()));
+                    }
+                    ("default".to_string(), 1, Some(Value::Object(map).to_string()), Vec::new())
+                }
+                "basket insertion" => {
+                    if released.contains(&outpoint) {
+                        stats.skipped_released += 1;
+                        continue;
+                    }
+                    let basket = recipe
+                        .get("basket")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("default")
+                        .to_string();
+                    let ci = recipe
+                        .get("ci")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let tags: Vec<String> = recipe
+                        .get("tags")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let dj = merge_output_tags_into_derivation_json(ci, &tags);
+                    (basket, 0, dj, tags)
+                }
+                _ => {
+                    stats.skipped_other += 1;
+                    continue;
+                }
+            };
+
+            tx.execute(
+                "INSERT INTO utxos (
+                    outpoint, txid, vout, satoshis, basket, state, is_change,
+                    derivation_json, script_blob_hash, spent_by_txid, created_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'spendable', ?6, ?7, NULL, NULL, ?8, ?9)
+                 ON CONFLICT(outpoint) DO UPDATE SET
+                    derivation_json = CASE
+                        WHEN utxos.derivation_json IS NULL OR TRIM(utxos.derivation_json) = '' THEN excluded.derivation_json
+                        ELSE utxos.derivation_json
+                    END,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![
+                    outpoint,
+                    txid,
+                    vout,
+                    satoshis,
+                    basket,
+                    is_change,
+                    derivation_json,
+                    now_ms + idx as i64,
+                    now_ms,
+                ],
+            )?;
+            stats.utxos_upserted += 1;
+
+            if is_asset_item_basket(&basket) {
+                let (origin_outpoint, name, mime, issuer_key) =
+                    extract_item_catalog_metadata(derivation_json.as_deref(), &tags, &outpoint);
+                tx.execute(
+                    "INSERT INTO items (
+                        outpoint, origin_outpoint, basket, authenticity_status,
+                        authenticity_reason, issuer_key, name, mime, sort_key, updated_at_ms
+                     ) VALUES (?1, ?2, ?3, 'unproven', 'replayed_custody_journal', ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(outpoint) DO UPDATE SET
+                        origin_outpoint = CASE
+                            WHEN items.origin_outpoint = items.outpoint AND excluded.origin_outpoint != items.outpoint
+                                THEN excluded.origin_outpoint
+                            ELSE items.origin_outpoint
+                        END,
+                        issuer_key = COALESCE(items.issuer_key, excluded.issuer_key),
+                        name = CASE WHEN items.name = '' AND excluded.name != '' THEN excluded.name ELSE items.name END,
+                        mime = CASE WHEN items.mime = '' AND excluded.mime != '' THEN excluded.mime ELSE items.mime END,
+                        updated_at_ms = excluded.updated_at_ms",
+                    params![
+                        outpoint,
+                        origin_outpoint,
+                        basket,
+                        issuer_key,
+                        name,
+                        mime,
+                        now_ms + idx as i64,
+                        now_ms,
+                    ],
+                )?;
+                stats.items_upserted += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(stats)
+    })
+}
+
 /// Optional SPV verifier callback `(txid, raw_tx_opt, merkle_path_opt, height_opt) -> bool`.
 pub type VerifyProvenTxFn<'a> = &'a dyn Fn(&str, Option<&[u8]>, Option<&[u8]>, Option<i64>) -> bool;
 /// Optional output ownership verifier callback `(txid, vout, satoshis, locking_script_opt, derivation_json_opt) -> bool`.
@@ -325,7 +578,7 @@ pub fn import_brc38_json_authenticated(
             }
         }
         let mut tags_by_output_id: HashMap<i64, Vec<String>> = HashMap::new();
-        for map_key in ["outputTagMap", "outputTagsMap"] {
+        for map_key in ["outputTagMaps", "outputTagMap", "outputTagsMap"] {
             if let Some(rows) = tables.get(map_key).and_then(|v| v.as_array()) {
                 for row in rows {
                     let deleted = row.get("isDeleted").and_then(|v| v.as_bool()).unwrap_or(false)
@@ -742,13 +995,34 @@ pub fn import_brc38_json_authenticated(
                 )?;
                 stats.utxos += 1;
 
-                if matches!(basket.as_str(), "1sat" | "bntft" | "bntnft") {
+                if is_asset_item_basket(basket.as_str()) {
+                    let (origin_outpoint, item_name, item_mime, item_issuer) =
+                        extract_item_catalog_metadata(derivation_json.as_deref(), row_tags, &outpoint);
                     tx.execute(
-                        "INSERT OR IGNORE INTO items (
+                        "INSERT INTO items (
                             outpoint, origin_outpoint, basket, authenticity_status,
-                            authenticity_reason, name, mime, sort_key, updated_at_ms
-                         ) VALUES (?1, ?1, ?2, 'unproven', 'imported_brc38', '', '', ?3, ?4)",
-                        params![outpoint, basket, output_id, now_ms],
+                            authenticity_reason, issuer_key, name, mime, sort_key, updated_at_ms
+                         ) VALUES (?1, ?2, ?3, 'unproven', 'imported_brc38', ?4, ?5, ?6, ?7, ?8)
+                         ON CONFLICT(outpoint) DO UPDATE SET
+                            origin_outpoint = CASE
+                                WHEN items.origin_outpoint = items.outpoint AND excluded.origin_outpoint != items.outpoint
+                                    THEN excluded.origin_outpoint
+                                ELSE items.origin_outpoint
+                            END,
+                            issuer_key = COALESCE(items.issuer_key, excluded.issuer_key),
+                            name = CASE WHEN items.name = '' AND excluded.name != '' THEN excluded.name ELSE items.name END,
+                            mime = CASE WHEN items.mime = '' AND excluded.mime != '' THEN excluded.mime ELSE items.mime END,
+                            updated_at_ms = excluded.updated_at_ms",
+                        params![
+                            outpoint,
+                            origin_outpoint,
+                            basket,
+                            item_issuer,
+                            item_name,
+                            item_mime,
+                            output_id,
+                            now_ms
+                        ],
                     )?;
                     stats.items += 1;
                 }
@@ -1157,6 +1431,165 @@ mod tests {
         });
         import_brc38_json(&store, &doc.to_string(), 1_000).unwrap();
         assert_eq!(store.balance_summary().unwrap().spendable_sats, 30_000);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn imports_canonical_ts_output_tag_maps_and_migrated_item_metadata_and_ipt_baskets() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hc-brc38-tagmaps-{nanos}.sqlite3"));
+        let store = AccountStore::open(&path, 2).unwrap();
+
+        let txid = "e1".repeat(32);
+        let origin_txid = "f2".repeat(32);
+        let origin = format!("{origin_txid}_0");
+        let ipt_txid = "a3".repeat(32);
+        let asset_id = "bc".repeat(20);
+        let doc = serde_json::json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "tables": {
+                "outputBaskets": [
+                    { "basketId": 2, "name": "1sat" },
+                    { "basketId": 9, "name": "iptnft" }
+                ],
+                "outputTags": [
+                    { "outputTagId": 1, "tag": "ordinal", "isDeleted": false },
+                    { "outputTagId": 2, "tag": "phrase-migrate", "isDeleted": false },
+                    { "outputTagId": 3, "tag": format!("origin:{origin}"), "isDeleted": false },
+                    { "outputTagId": 4, "tag": format!("iptnft:{asset_id}"), "isDeleted": false }
+                ],
+                "outputTagMaps": [
+                    { "outputId": 10, "outputTagId": 1, "isDeleted": false },
+                    { "outputId": 10, "outputTagId": 2, "isDeleted": false },
+                    { "outputId": 10, "outputTagId": 3, "isDeleted": false },
+                    { "outputId": 11, "outputTagId": 4, "isDeleted": false }
+                ],
+                "transactions": [
+                    { "transactionId": 1, "txid": txid, "status": "completed", "isOutgoing": true, "satoshis": -10, "description": "Migrate items" },
+                    { "transactionId": 2, "txid": ipt_txid, "status": "completed", "isOutgoing": false, "satoshis": 1, "description": "Handle IPT" }
+                ],
+                "outputs": [
+                    {
+                        "outputId": 10,
+                        "transactionId": 1,
+                        "vout": 0,
+                        "satoshis": 1,
+                        "basketId": 2,
+                        "spendable": true,
+                        "change": false,
+                        "customInstructions": serde_json::json!({
+                            "name": "Migrated Pixel Fox #7",
+                            "mimeType": "image/png",
+                            "derivationPrefix": "cHJl",
+                            "derivationSuffix": "c3Vm"
+                        }).to_string()
+                    },
+                    {
+                        "outputId": 11,
+                        "transactionId": 2,
+                        "vout": 0,
+                        "satoshis": 1,
+                        "basketId": 9,
+                        "spendable": true,
+                        "change": false,
+                        "customInstructions": serde_json::json!({ "name": "$alice" }).to_string()
+                    }
+                ]
+            }
+        });
+
+        let stats = import_brc38_json(&store, &doc.to_string(), 5_000).unwrap();
+        assert_eq!(stats.items, 2);
+
+        let page_1sat = store.read_items_page("1sat", None, 10).unwrap();
+        assert_eq!(page_1sat.items.len(), 1);
+        assert_eq!(page_1sat.items[0].origin_outpoint, origin);
+        assert_eq!(page_1sat.items[0].name, "Migrated Pixel Fox #7");
+        assert_eq!(page_1sat.items[0].mime, "image/png");
+
+        let utxos = store.list_utxos_by_basket("1sat").unwrap();
+        let dj: Value = serde_json::from_str(utxos[0].0.derivation_json.as_deref().unwrap()).unwrap();
+        let tags: Vec<&str> = dj["tags"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(tags.contains(&"phrase-migrate"));
+        assert!(tags.contains(&format!("origin:{origin}").as_str()));
+
+        let page_ipt = store.read_items_page("iptnft", None, 10).unwrap();
+        assert_eq!(page_ipt.items.len(), 1);
+        assert_eq!(page_ipt.items[0].name, "$alice");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn replays_mobile_custody_journal_migrated_items_and_respects_tombstones() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hc-custody-replay-{nanos}.sqlite3"));
+        let store = AccountStore::open(&path, 2).unwrap();
+
+        let live_tx = "11".repeat(32);
+        let spent_tx = "22".repeat(32);
+        let released_tx = "33".repeat(32);
+        let change_tx = "44".repeat(32);
+        let origin = format!("{}_0", "99".repeat(32));
+        let entries = vec![
+            serde_json::json!({
+                "k": "out",
+                "op": format!("{live_tx}.0"),
+                "sats": 1,
+                "r": {
+                    "p": "basket insertion",
+                    "basket": "1sat",
+                    "ci": serde_json::json!({
+                        "origin": origin,
+                        "name": "Post-Migration Card",
+                        "derivationPrefix": "cHJl",
+                        "derivationSuffix": "c3Vm"
+                    }).to_string(),
+                    "tags": ["ordinal", "phrase-migrate", format!("origin:{origin}")]
+                }
+            }),
+            serde_json::json!({
+                "k": "out",
+                "op": format!("{spent_tx}.0"),
+                "sats": 1,
+                "r": { "p": "basket insertion", "basket": "1sat" }
+            }),
+            serde_json::json!({ "k": "spent", "op": format!("{spent_tx}.0") }),
+            serde_json::json!({
+                "k": "out",
+                "op": format!("{released_tx}.0"),
+                "sats": 1,
+                "r": { "p": "basket insertion", "basket": "1sat" }
+            }),
+            serde_json::json!({ "k": "released", "op": format!("{released_tx}.0") }),
+            serde_json::json!({
+                "k": "out",
+                "op": format!("{change_tx}.1"),
+                "sats": 5000,
+                "r": { "p": "wallet payment", "prefix": "cA==", "suffix": "cw==" }
+            }),
+        ];
+
+        let stats = replay_custody_journal_entries(&store, &entries, 10_000).unwrap();
+        assert_eq!(stats.utxos_upserted, 2);
+        assert_eq!(stats.items_upserted, 1);
+        assert_eq!(stats.skipped_spent, 1);
+        assert_eq!(stats.skipped_released, 1);
+
+        let items = store.read_items_page("1sat", None, 10).unwrap();
+        assert_eq!(items.items.len(), 1);
+        assert_eq!(items.items[0].outpoint, format!("{live_tx}.0"));
+        assert_eq!(items.items[0].origin_outpoint, origin);
+        assert_eq!(items.items[0].name, "Post-Migration Card");
+        assert_eq!(store.balance_summary().unwrap().spendable_sats, 5000);
 
         let _ = std::fs::remove_file(&path);
     }

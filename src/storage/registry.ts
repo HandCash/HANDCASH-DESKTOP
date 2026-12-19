@@ -104,6 +104,11 @@ export const storageRegistry = Object.freeze({
     persistenceScope: 'device', layer: 'health', replication: deriv('Signed HandCash service directory fetched from trust root'),
     retention: 'rebuildable',
   }),
+  reachabilityManifests: defineStorage({
+    key: 'handcash.reachabilityManifests.v1', owner: 'identity', scope: 'device', version: 1,
+    persistenceScope: 'device', layer: 'health', replication: deriv('Signed BRC-211 service reachability manifests with monotonic seq floor'),
+    retention: 'rebuildable',
+  }),
   toolboxDatabasePointer: defineStorage({
     key: 'handcash.toolboxDatabasePointer.v1:', owner: 'history', scope: 'device', version: 1,
     persistenceScope: 'device', layer: 'localState', replication: devOnly('Device-local active IndexedDB database name pointer after restore/migration'),

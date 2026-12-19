@@ -1082,6 +1082,7 @@ fn seed_demo_services(
         last_error: None,
         high_water_spendable_sats: Some(1_482_540_000),
         high_water_action_count: Some(14),
+        ..Default::default()
     });
 
     svc.bump_patch();

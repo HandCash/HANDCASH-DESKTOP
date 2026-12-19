@@ -11,12 +11,12 @@ use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use handcash_primitives::encoding::{decode_hex, encode_hex, sha256};
 use handcash_primitives::keys::{
-    anyone_private_key, sign_ecdsa_compact, verify_ecdsa_der, Counterparty, KeyDeriver,
-    SecretKeyBytes,
+    anyone_private_key, sign_ecdsa_compact, sign_ecdsa_der, verify_ecdsa_der, Counterparty,
+    KeyDeriver, SecretKeyBytes,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 /// Pinned HandCash root authority public key (6th derived HandCash Vault Account).
@@ -38,6 +38,67 @@ pub const HANDCASH_TRUST_ROOT_KEY_ID: &str = "1";
 
 pub const HANDCASH_BACKUP_SERVICE_ID: &str = "handcash-brc39-backup";
 
+/// BRC-211 service ids for HandCash-hosted Toolbox wallet storage (main / test).
+pub const HANDCASH_WALLET_STORAGE_SERVICE_ID_MAIN: &str = "handcash-wallet-storage";
+pub const HANDCASH_WALLET_STORAGE_SERVICE_ID_TEST: &str = "handcash-wallet-storage-test";
+
+/// Verified live Cloudflare HandCash wallet-storage identity public keys
+/// (returned in BRC-103/104 `initialResponse.identityKey` and Toolbox `makeAvailable().storageIdentityKey`).
+pub const HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN: &str =
+    "0219f4d6dd298ff417997787de5ab7704630c4f6c3d4421d77647f8b2e3b7086bf";
+pub const HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST: &str =
+    "0268c52d48e5ba57fa21b2369d79cda201646e4a8ea01d64bfa9821f61fff7f9dc";
+
+/// Bootstrap transport hints for first-party HandCash wallet-storage identities.
+/// Never a trust anchor: connections pin the target identity key on BRC-103/104
+/// and `makeAvailable().storageIdentityKey`, and signed BRC-211 manifests or
+/// pluggable providers take precedence.
+pub const BOOTSTRAP_WALLET_STORAGE_URL_MAIN: &str =
+    "https://handcash-wallet-storage.bcryderman.workers.dev";
+pub const BOOTSTRAP_WALLET_STORAGE_URL_TEST: &str =
+    "https://handcash-wallet-storage-test.bcryderman.workers.dev";
+
+pub fn default_handcash_wallet_storage_identity_key(chain: &str) -> &'static str {
+    if chain == "main" {
+        HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN
+    } else {
+        HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST
+    }
+}
+
+pub fn wallet_storage_service_id_for_chain(chain: &str) -> &'static str {
+    if chain == "main" {
+        HANDCASH_WALLET_STORAGE_SERVICE_ID_MAIN
+    } else {
+        HANDCASH_WALLET_STORAGE_SERVICE_ID_TEST
+    }
+}
+
+pub fn bootstrap_wallet_storage_endpoints_by_identity(identity_key: &str) -> &'static [&'static str] {
+    let lower = identity_key.trim();
+    if lower.eq_ignore_ascii_case(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN) {
+        &[BOOTSTRAP_WALLET_STORAGE_URL_MAIN]
+    } else if lower.eq_ignore_ascii_case(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST) {
+        &[BOOTSTRAP_WALLET_STORAGE_URL_TEST]
+    } else {
+        &[]
+    }
+}
+
+/// Map a previously persisted HandCash wallet-storage URL (including legacy
+/// `workers.dev` or nonexistent `wallet-storage.handcash.io` entries) to its
+/// canonical identity public key.
+pub fn known_wallet_storage_identity_key_for_url(url: &str) -> Option<&'static str> {
+    let norm = normalize_https_service_base_url(url)?;
+    match norm.to_ascii_lowercase().as_str() {
+        "https://handcash-wallet-storage.bcryderman.workers.dev"
+        | "https://wallet-storage.handcash.io" => Some(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN),
+        "https://handcash-wallet-storage-test.bcryderman.workers.dev"
+        | "https://wallet-storage-test.handcash.io" => Some(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST),
+        _ => None,
+    }
+}
+
 /// Known HandCash backup origins (canonical default + production domain).
 pub const KNOWN_HANDCASH_BACKUP_ORIGINS: &[&str] = &[
     crate::health::PUBLIC_BRC_CLOUD_ORIGIN,
@@ -45,7 +106,10 @@ pub const KNOWN_HANDCASH_BACKUP_ORIGINS: &[&str] = &[
 ];
 
 const STORAGE_KEY: &str = "handcash.serviceDirectory.v1";
+const REACHABILITY_STORAGE_KEY: &str = "handcash.reachabilityManifests.v1";
 const DIRECTORY_PATH: &str = "/.well-known/handcash-service.json";
+const REACHABILITY_DOMAIN: &str = "bsv-reachability-v1";
+const REACHABILITY_READER_VERSION: i64 = 1;
 const MAX_DIRECTORY_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -585,6 +649,555 @@ pub async fn refresh_handcash_service_directory(
     load_cached_service_directory(services)
 }
 
+// ── BRC-211 Signed Reachability Manifests ────────────────────────────────────
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReachabilityEndpoint {
+    pub kind: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReachabilityManifestPayload {
+    pub v: i64,
+    pub service: String,
+    pub seq: i64,
+    pub updated_at: i64,
+    pub endpoints: Vec<ReachabilityEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_reader: Option<i64>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredReachabilityEntry {
+    token: String,
+    service: String,
+    identity_key: String,
+    seq: i64,
+    updated_at: i64,
+}
+
+const JS_MAX_SAFE_INT: i64 = (1i64 << 53) - 1;
+
+fn reachability_kind_rank(kind: &str) -> u8 {
+    match kind {
+        "bsv" => 0,
+        "onion" => 1,
+        "https" => 2,
+        "ip" => 3,
+        "ipfs" => 4,
+        "nostr" => 5,
+        _ => 99,
+    }
+}
+
+/// BRC-211 §5 canonical JSON: recursively sorted object keys (UTF-16 code unit order),
+/// no whitespace, raw UTF-8 non-ASCII, and safe-integer-only numbers.
+pub fn canonicalize_reachability_json(value: &Value) -> Result<String, &'static str> {
+    match value {
+        Value::Null => Ok("null".to_string()),
+        Value::Bool(b) => Ok(if *b { "true" } else { "false" }.to_string()),
+        Value::Number(n) => {
+            let i = n.as_i64().ok_or("malformed manifest")?;
+            if !(-JS_MAX_SAFE_INT..=JS_MAX_SAFE_INT).contains(&i) {
+                return Err("malformed manifest");
+            }
+            Ok(i.to_string())
+        }
+        Value::String(s) => serde_json::to_string(s).map_err(|_| "malformed manifest"),
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonicalize_reachability_json(item)?);
+            }
+            out.push(']');
+            Ok(out)
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            let mut out = String::from("{");
+            for (idx, k) in keys.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let k_json = serde_json::to_string(k).map_err(|_| "malformed manifest")?;
+                out.push_str(&k_json);
+                out.push(':');
+                out.push_str(&canonicalize_reachability_json(&map[*k])?);
+            }
+            out.push('}');
+            Ok(out)
+        }
+    }
+}
+
+/// BRC-211 §6 signed message bytes: `bsv-reachability-v1 || 0x00 || canonical(P)`.
+pub fn reachability_signed_bytes(value: &Value) -> Result<Vec<u8>, &'static str> {
+    let canonical = canonicalize_reachability_json(value)?;
+    let mut out = Vec::with_capacity(REACHABILITY_DOMAIN.len() + 1 + canonical.len());
+    out.extend_from_slice(REACHABILITY_DOMAIN.as_bytes());
+    out.push(0x00);
+    out.extend_from_slice(canonical.as_bytes());
+    Ok(out)
+}
+
+/// Sign a BRC-211 reachability manifest payload into `BASE64URL_NOPAD(wire_json).DER_SIG_HEX`.
+pub fn sign_reachability_manifest(
+    issuer_key: &SecretKeyBytes,
+    payload: &ReachabilityManifestPayload,
+) -> Result<String, String> {
+    let val = serde_json::to_value(payload).map_err(|e| e.to_string())?;
+    let signed = reachability_signed_bytes(&val).map_err(|e| e.to_string())?;
+    let digest = sha256(&signed);
+    let der = sign_ecdsa_der(issuer_key, &digest).map_err(|e| e.to_string())?;
+    let wire = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    Ok(format!("{}.{}", URL_SAFE_NO_PAD.encode(&wire), encode_hex(&der)))
+}
+
+/// BRC-211 §7 verification against one or more pinned issuer public keys.
+pub fn verify_reachability_manifest(
+    token: &str,
+    issuer_keys: &[String],
+    expected_service: Option<&str>,
+    min_seq: Option<i64>,
+) -> Result<(ReachabilityManifestPayload, String), &'static str> {
+    let dot = token.rfind('.').ok_or("malformed manifest")?;
+    if dot == 0 || dot + 1 >= token.len() {
+        return Err("malformed manifest");
+    }
+    let payload_b64 = &token[..dot];
+    let sig_hex = &token[dot + 1..];
+    if sig_hex.is_empty() || sig_hex.len() % 2 != 0 || !sig_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("malformed manifest");
+    }
+    if payload_b64.is_empty()
+        || !payload_b64
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("malformed manifest");
+    }
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(payload_b64.as_bytes())
+        .map_err(|_| "malformed manifest")?;
+    if payload_bytes.len() > MAX_DIRECTORY_BYTES {
+        return Err("malformed manifest");
+    }
+    let raw_val: Value = serde_json::from_slice(&payload_bytes).map_err(|_| "malformed manifest")?;
+    if !raw_val.is_object() {
+        return Err("malformed manifest");
+    }
+    let signed = reachability_signed_bytes(&raw_val)?;
+    let digest = sha256(&signed);
+    let sig_der = decode_hex(sig_hex).map_err(|_| "manifest signature does not verify")?;
+
+    let mut matched_signer: Option<String> = None;
+    for raw_key in issuer_keys {
+        let key_lower = raw_key.trim().to_ascii_lowercase();
+        if !is_compressed_secp256k1_hex(&key_lower) {
+            continue;
+        }
+        let Ok(pk) = decode_hex(&key_lower) else {
+            continue;
+        };
+        if verify_ecdsa_der(&pk, &digest, &sig_der).unwrap_or(false) {
+            matched_signer = Some(key_lower);
+            break;
+        }
+    }
+    let signer = matched_signer.ok_or("manifest signature does not verify")?;
+
+    let v = raw_val
+        .get("v")
+        .and_then(Value::as_i64)
+        .ok_or("unsupported manifest version")?;
+    if v < 1 {
+        return Err("unsupported manifest version");
+    }
+    if let Some(min_reader_val) = raw_val.get("min_reader").filter(|v| !v.is_null()) {
+        let min_reader = min_reader_val.as_i64().ok_or("newer reader required")?;
+        if min_reader > REACHABILITY_READER_VERSION {
+            return Err("newer reader required");
+        }
+    }
+    let service = raw_val
+        .get("service")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("malformed manifest")?;
+    if raw_val.get("endpoints").and_then(Value::as_array).is_none() {
+        return Err("malformed manifest");
+    }
+    if let Some(exp) = expected_service {
+        if service != exp {
+            return Err("manifest is for a different service");
+        }
+    }
+    let seq = raw_val
+        .get("seq")
+        .and_then(Value::as_i64)
+        .ok_or("malformed manifest")?;
+    if let Some(min) = min_seq {
+        if seq < min {
+            return Err("manifest is older than the last-seen (rollback rejected)");
+        }
+    }
+    let manifest: ReachabilityManifestPayload =
+        serde_json::from_value(raw_val).map_err(|_| "malformed manifest")?;
+    Ok((manifest, signer))
+}
+
+/// BRC-211 §8 highest-valid-seq selection across candidate tokens.
+pub fn select_current_reachability_manifest(
+    tokens: &[String],
+    issuer_keys: &[String],
+    expected_service: &str,
+    min_seq: Option<i64>,
+) -> Option<(ReachabilityManifestPayload, String, String)> {
+    let mut best: Option<(ReachabilityManifestPayload, String, String)> = None;
+    for token in tokens {
+        let Ok((manifest, signer)) =
+            verify_reachability_manifest(token, issuer_keys, Some(expected_service), min_seq)
+        else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|b| manifest.seq > b.0.seq) {
+            best = Some((manifest, token.clone(), signer));
+        }
+    }
+    best
+}
+
+fn normalize_reachability_https_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    normalize_https_service_base_url(&candidate)
+}
+
+/// BRC-211 §10 endpoint ordering: filter allowed kinds, sort by `(priority, kind rank, url)`.
+pub fn order_reachability_endpoints(
+    manifest: &ReachabilityManifestPayload,
+    allowed_kinds: Option<&[&str]>,
+) -> Vec<ReachabilityEndpoint> {
+    let mut out: Vec<ReachabilityEndpoint> = manifest
+        .endpoints
+        .iter()
+        .filter(|ep| !ep.kind.is_empty() && !ep.url.trim().is_empty())
+        .filter(|ep| allowed_kinds.is_none_or(|allowed| allowed.contains(&ep.kind.as_str())))
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| {
+        let pa = a.priority.unwrap_or(100);
+        let pb = b.priority.unwrap_or(100);
+        pa.cmp(&pb)
+            .then_with(|| reachability_kind_rank(&a.kind).cmp(&reachability_kind_rank(&b.kind)))
+            .then_with(|| a.url.cmp(&b.url))
+    });
+    out
+}
+
+fn reachability_slot(identity_key: &str, service: &str) -> String {
+    format!("{}:{}", identity_key.trim().to_ascii_lowercase(), service.trim())
+}
+
+fn read_reachability_store(services: &AppServices) -> BTreeMap<String, StoredReachabilityEntry> {
+    services
+        .durable
+        .get(REACHABILITY_STORAGE_KEY)
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn trusted_signers_for_service_identity(
+    services: &AppServices,
+    identity_key: &str,
+    now: i64,
+) -> Vec<String> {
+    let lower = identity_key.trim().to_ascii_lowercase();
+    let mut keys = Vec::new();
+    if is_compressed_secp256k1_hex(&lower) {
+        keys.push(lower.clone());
+    }
+    let backup_id = load_cached_service_directory(services)
+        .map(|d| d.services.history_backup.identity_key)
+        .unwrap_or_else(|| HANDCASH_SERVICE_ROOT_KEY.to_string());
+    let is_first_party = !bootstrap_wallet_storage_endpoints_by_identity(&lower).is_empty()
+        || lower.eq_ignore_ascii_case(HANDCASH_SERVICE_ROOT_KEY)
+        || lower.eq_ignore_ascii_case(&backup_id);
+    if is_first_party {
+        for root in active_trusted_roots(services, now) {
+            if !keys.contains(&root) {
+                keys.push(root);
+            }
+        }
+    }
+    keys
+}
+
+/// Verify and persist a BRC-211 reachability manifest for `(identity_key, expected_service)`.
+/// Enforces a monotonic `seq` floor per slot so older manifests cannot roll back endpoints.
+pub fn apply_reachability_manifest(
+    services: &AppServices,
+    token: &str,
+    identity_key: &str,
+    expected_service: &str,
+    trusted_keys: Option<&[String]>,
+    now: i64,
+) -> Result<(ReachabilityManifestPayload, String), &'static str> {
+    let mut store = read_reachability_store(services);
+    let slot = reachability_slot(identity_key, expected_service);
+    let min_seq = store.get(&slot).map(|e| e.seq);
+    let signers = match trusted_keys {
+        Some(k) if !k.is_empty() => k.to_vec(),
+        _ => trusted_signers_for_service_identity(services, identity_key, now),
+    };
+    let (manifest, signer) =
+        verify_reachability_manifest(token, &signers, Some(expected_service), min_seq)?;
+    store.insert(
+        slot,
+        StoredReachabilityEntry {
+            token: token.to_string(),
+            service: expected_service.to_string(),
+            identity_key: identity_key.trim().to_ascii_lowercase(),
+            seq: manifest.seq,
+            updated_at: now,
+        },
+    );
+    if let Ok(json_str) = serde_json::to_string(&store) {
+        let _ = services.durable.set(REACHABILITY_STORAGE_KEY, &json_str, false);
+    }
+    Ok((manifest, signer))
+}
+
+/// Return the verified cached BRC-211 manifest for `(identity_key, expected_service)`, re-verifying on load.
+pub fn get_cached_reachability_manifest(
+    services: &AppServices,
+    identity_key: &str,
+    expected_service: &str,
+    trusted_keys: Option<&[String]>,
+) -> Option<ReachabilityManifestPayload> {
+    let store = read_reachability_store(services);
+    let entry = store.get(&reachability_slot(identity_key, expected_service))?;
+    let signers = match trusted_keys {
+        Some(k) if !k.is_empty() => k.to_vec(),
+        _ => trusted_signers_for_service_identity(services, identity_key, now_ms()),
+    };
+    verify_reachability_manifest(&entry.token, &signers, Some(expected_service), None)
+        .ok()
+        .map(|(m, _)| m)
+}
+
+// ── Modular Identity -> Endpoint Resolver ────────────────────────────────────
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceEndpointQuery {
+    pub identity_key: String,
+    pub service_type: String,
+    pub chain: Option<String>,
+    pub fallback_url: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceEndpointSource {
+    ReachabilityManifest,
+    ServiceDirectory,
+    Provider,
+    Bootstrap,
+    LegacyUrl,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedServiceEndpoint {
+    pub identity_key: Option<String>,
+    pub url: String,
+    pub candidates: Vec<String>,
+    pub source: ServiceEndpointSource,
+}
+
+/// Pluggable resolver provider hook (e.g. future BRC-88/BRC-24 SLAP overlay or
+/// BRC-180 `/manifest.json` lookup) registered without changing callers.
+pub trait ServiceEndpointProvider: Send + Sync {
+    fn name(&self) -> &str;
+    fn resolve(&self, query: &ServiceEndpointQuery) -> Option<Vec<String>>;
+}
+
+fn dedupe_https<'a, I>(urls: I, allow_bare_locator: bool) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut out = Vec::new();
+    for raw in urls {
+        let norm = if allow_bare_locator {
+            normalize_reachability_https_url(raw)
+        } else {
+            normalize_https_service_base_url(raw)
+        };
+        if let Some(u) = norm {
+            if !out.contains(&u) {
+                out.push(u);
+            }
+        }
+    }
+    out
+}
+
+/// Resolve HTTPS endpoint(s) for a service identity key through the modular chain:
+/// 1. Verified BRC-211 reachability manifest (signed by service key or pinned trust root).
+/// 2. Verified HandCash signed service directory (v1 `historyBackup` compatibility).
+/// 3. Optional pluggable providers (e.g. future BRC-88/24 SLAP overlay).
+/// 4. First-party bootstrap transport hint (still BRC-103/104 identity-pinned on connect).
+/// 5. Caller-supplied `fallback_url` (legacy/custom URL).
+pub fn resolve_service_endpoint_with_providers(
+    services: &AppServices,
+    query: &ServiceEndpointQuery,
+    providers: &[&dyn ServiceEndpointProvider],
+) -> ResolvedServiceEndpoint {
+    let identity_key = query.identity_key.trim().to_ascii_lowercase();
+    if !is_compressed_secp256k1_hex(&identity_key) {
+        let legacy = dedupe_https(query.fallback_url.as_deref(), false);
+        return ResolvedServiceEndpoint {
+            identity_key: None,
+            url: legacy.first().cloned().unwrap_or_default(),
+            candidates: legacy,
+            source: ServiceEndpointSource::LegacyUrl,
+        };
+    }
+
+    if let Some(manifest) =
+        get_cached_reachability_manifest(services, &identity_key, &query.service_type, None)
+    {
+        let ordered = order_reachability_endpoints(&manifest, Some(&["https"]));
+        let candidates = dedupe_https(ordered.iter().map(|e| e.url.as_str()), true);
+        if !candidates.is_empty() {
+            return ResolvedServiceEndpoint {
+                identity_key: Some(identity_key),
+                url: candidates[0].clone(),
+                candidates,
+                source: ServiceEndpointSource::ReachabilityManifest,
+            };
+        }
+    }
+
+    if query.service_type == HANDCASH_BACKUP_SERVICE_ID {
+        if let Some(dir) = load_cached_service_directory(services) {
+            if dir.services.history_backup.identity_key.eq_ignore_ascii_case(&identity_key) {
+                let mut raw_urls = vec![dir.services.history_backup.base_url.as_str()];
+                raw_urls.extend(dir.services.history_backup.fallback_urls.iter().map(String::as_str));
+                let candidates = dedupe_https(raw_urls, false);
+                if !candidates.is_empty() {
+                    return ResolvedServiceEndpoint {
+                        identity_key: Some(identity_key),
+                        url: candidates[0].clone(),
+                        candidates,
+                        source: ServiceEndpointSource::ServiceDirectory,
+                    };
+                }
+            }
+        }
+    }
+
+    let norm_query = ServiceEndpointQuery {
+        identity_key: identity_key.clone(),
+        service_type: query.service_type.clone(),
+        chain: query.chain.clone(),
+        fallback_url: query.fallback_url.clone(),
+    };
+    for provider in providers {
+        if let Some(found) = provider.resolve(&norm_query) {
+            let candidates = dedupe_https(found.iter().map(String::as_str), false);
+            if !candidates.is_empty() {
+                return ResolvedServiceEndpoint {
+                    identity_key: Some(identity_key),
+                    url: candidates[0].clone(),
+                    candidates,
+                    source: ServiceEndpointSource::Provider,
+                };
+            }
+        }
+    }
+
+    let bootstrap = dedupe_https(
+        bootstrap_wallet_storage_endpoints_by_identity(&identity_key).iter().copied(),
+        false,
+    );
+    if !bootstrap.is_empty() {
+        return ResolvedServiceEndpoint {
+            identity_key: Some(identity_key),
+            url: bootstrap[0].clone(),
+            candidates: bootstrap,
+            source: ServiceEndpointSource::Bootstrap,
+        };
+    }
+
+    let fallback = dedupe_https(query.fallback_url.as_deref(), false);
+    ResolvedServiceEndpoint {
+        identity_key: Some(identity_key),
+        url: fallback.first().cloned().unwrap_or_default(),
+        candidates: fallback,
+        source: ServiceEndpointSource::LegacyUrl,
+    }
+}
+
+pub fn resolve_service_endpoint(
+    services: &AppServices,
+    query: &ServiceEndpointQuery,
+) -> ResolvedServiceEndpoint {
+    resolve_service_endpoint_with_providers(services, query, &[])
+}
+
+/// Resolve a developer-key wallet storage target from its persisted identity key
+/// (or heal a previously saved HandCash storage URL to its identity key).
+pub fn resolve_wallet_storage_endpoint(
+    services: &AppServices,
+    storage_identity_key: Option<&str>,
+    storage_url: Option<&str>,
+    chain: &str,
+) -> ResolvedServiceEndpoint {
+    let explicit_key = storage_identity_key
+        .map(str::trim)
+        .filter(|s| is_compressed_secp256k1_hex(s))
+        .map(str::to_ascii_lowercase);
+    let known_from_url = storage_url.and_then(known_wallet_storage_identity_key_for_url);
+    if let Some(healed_key) = explicit_key.or_else(|| known_from_url.map(str::to_string)) {
+        return resolve_service_endpoint(
+            services,
+            &ServiceEndpointQuery {
+                identity_key: healed_key,
+                service_type: wallet_storage_service_id_for_chain(chain).to_string(),
+                chain: Some(chain.to_string()),
+                fallback_url: if known_from_url.is_some() {
+                    None
+                } else {
+                    storage_url.map(str::to_string)
+                },
+            },
+        );
+    }
+    let legacy = dedupe_https(storage_url, false);
+    ResolvedServiceEndpoint {
+        identity_key: None,
+        url: legacy.first().cloned().unwrap_or_default(),
+        candidates: legacy,
+        source: ServiceEndpointSource::LegacyUrl,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,6 +1294,162 @@ mod tests {
             resolve_history_backup_url(&svc, "https://brc-cloud.bcryderman.workers.dev"),
             "https://brc-cloud.bcryderman.workers.dev"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct MockOverlayProvider;
+    impl ServiceEndpointProvider for MockOverlayProvider {
+        fn name(&self) -> &str {
+            "mock-slap-overlay"
+        }
+        fn resolve(&self, query: &ServiceEndpointQuery) -> Option<Vec<String>> {
+            if query.identity_key == HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN {
+                Some(vec!["https://slap-storage.handcash.io".into()])
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn brc211_reachability_manifest_and_modular_resolver_work_and_block_rollback() {
+        let canonical = canonicalize_reachability_json(&json!({
+            "z": 1,
+            "a": { "c": 2, "b": [true, null, "hi"] }
+        }))
+        .unwrap();
+        assert_eq!(canonical, "{\"a\":{\"b\":[true,null,\"hi\"],\"c\":2},\"z\":1}");
+        assert!(canonicalize_reachability_json(&json!({ "bad": 1.5 })).is_err());
+
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc211-{nanos}"));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+
+        // Legacy wallet-storage.handcash.io heals to live Cloudflare mainnet identity key
+        let healed = resolve_wallet_storage_endpoint(
+            &svc,
+            None,
+            Some("https://wallet-storage.handcash.io"),
+            "main",
+        );
+        assert_eq!(
+            healed.identity_key.as_deref(),
+            Some(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN)
+        );
+        assert_eq!(healed.url, BOOTSTRAP_WALLET_STORAGE_URL_MAIN);
+        assert_eq!(healed.source, ServiceEndpointSource::Bootstrap);
+
+        // Legacy Babbage stays legacy-url with no HandCash identity key
+        let babbage = resolve_wallet_storage_endpoint(
+            &svc,
+            None,
+            Some("https://storage.babbage.systems"),
+            "main",
+        );
+        assert_eq!(babbage.identity_key, None);
+        assert_eq!(babbage.url, "https://storage.babbage.systems");
+        assert_eq!(babbage.source, ServiceEndpointSource::LegacyUrl);
+
+        // Pluggable provider overrides bootstrap
+        let provider = MockOverlayProvider;
+        let providers: [&dyn ServiceEndpointProvider; 1] = [&provider];
+        let from_provider = resolve_service_endpoint_with_providers(
+            &svc,
+            &ServiceEndpointQuery {
+                identity_key: HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN.into(),
+                service_type: HANDCASH_WALLET_STORAGE_SERVICE_ID_MAIN.into(),
+                chain: Some("main".into()),
+                fallback_url: None,
+            },
+            &providers,
+        );
+        assert_eq!(from_provider.source, ServiceEndpointSource::Provider);
+        assert_eq!(from_provider.url, "https://slap-storage.handcash.io");
+
+        // Verified BRC-211 reachability manifest takes top precedence and enforces monotonic seq
+        let svc_sk = SecretKeyBytes::random();
+        let svc_pk = svc_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let payload_v2 = ReachabilityManifestPayload {
+            v: 1,
+            service: HANDCASH_WALLET_STORAGE_SERVICE_ID_MAIN.into(),
+            seq: 2,
+            updated_at: 1_760_000_000,
+            endpoints: vec![
+                ReachabilityEndpoint {
+                    kind: "https".into(),
+                    url: "storage-b.example".into(),
+                    priority: Some(20),
+                },
+                ReachabilityEndpoint {
+                    kind: "onion".into(),
+                    url: "example.onion".into(),
+                    priority: Some(5),
+                },
+                ReachabilityEndpoint {
+                    kind: "https".into(),
+                    url: "https://storage-a.example".into(),
+                    priority: Some(10),
+                },
+            ],
+            min_reader: None,
+            extra: BTreeMap::new(),
+        };
+        let token_v2 = sign_reachability_manifest(&svc_sk, &payload_v2).unwrap();
+        assert!(apply_reachability_manifest(
+            &svc,
+            &token_v2,
+            &svc_pk,
+            HANDCASH_WALLET_STORAGE_SERVICE_ID_MAIN,
+            None,
+            1_760_000_001_000,
+        )
+        .is_ok());
+
+        let resolved = resolve_wallet_storage_endpoint(&svc, Some(&svc_pk), None, "main");
+        assert_eq!(resolved.source, ServiceEndpointSource::ReachabilityManifest);
+        assert_eq!(resolved.url, "https://storage-a.example");
+        assert_eq!(
+            resolved.candidates,
+            vec![
+                "https://storage-a.example".to_string(),
+                "https://storage-b.example".to_string()
+            ]
+        );
+
+        // Rollback to seq=1 rejected
+        let mut payload_v1 = payload_v2.clone();
+        payload_v1.seq = 1;
+        let token_v1 = sign_reachability_manifest(&svc_sk, &payload_v1).unwrap();
+        assert!(apply_reachability_manifest(
+            &svc,
+            &token_v1,
+            &svc_pk,
+            HANDCASH_WALLET_STORAGE_SERVICE_ID_MAIN,
+            None,
+            1_760_000_002_000,
+        )
+        .is_err());
+
+        // Wrong service & unsupported min_reader rejected
+        assert!(verify_reachability_manifest(
+            &token_v2,
+            std::slice::from_ref(&svc_pk),
+            Some("other-service"),
+            None,
+        )
+        .is_err());
+        let mut future_reader = payload_v2;
+        future_reader.seq = 3;
+        future_reader.min_reader = Some(99);
+        let future_token = sign_reachability_manifest(&svc_sk, &future_reader).unwrap();
+        assert!(verify_reachability_manifest(
+            &future_token,
+            std::slice::from_ref(&svc_pk),
+            Some(HANDCASH_WALLET_STORAGE_SERVICE_ID_MAIN),
+            None,
+        )
+        .is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -30,12 +30,14 @@ import {
 } from './accountLocalKeys'
 import { base64ToBytes, bytesToBase64 } from './base64Binary'
 import { durableGetItem, durableSetItem } from './durableStorage'
+import { knownWalletStorageIdentityKeyForUrl } from './handcashTrustRoot'
 import { errorText } from './errorText'
-import { resolveHistoryBackupBaseUrl } from './historyBackupPrefs'
 import { ifMatchEtag } from './httpEtag'
 import { signedIdentityFetch } from './identityRequestAuth'
 import { isNetworkDisabled } from './networkPrefs'
+import { resolveHandCashHistoryBackupUrl } from './serviceDirectory'
 import type { ActiveWallet } from './session'
+import { PUBLIC_BRC_CLOUD_ORIGIN } from './walletConfig'
 import { getWalletRuntime } from './walletRuntime'
 
 export const ACCOUNT_META_OBJECT = 'account-meta.json'
@@ -121,7 +123,8 @@ export type DevKeyLedgerSnapshot = {
     n: number
     material: { kind: 'derived' } | { kind: 'bap'; bapId: string; seq: number }
     wallet: {
-      storageUrl: string
+      storageIdentityKey?: string
+      storageUrl?: string
       pendingFunds: Array<{
         txid: string
         outputIndex: number
@@ -154,6 +157,17 @@ export type SealedNotesSnapshot = {
   notes: Array<{ id: string; savedAt: number; sealed: string }>
 }
 
+export type SealedImportedSourceEntry = {
+  id: string
+  updatedAt: number
+  iv: string
+  ct: string
+}
+
+export type SealedImportedSourcesSnapshot =
+  | { v: 2; sources: SealedImportedSourceEntry[] }
+  | { v: 1; iv: string; ct: string; updatedAt?: number }
+
 export type BsvReceiveAddressSnapshot = {
   nextIndex: number
   issuedCount: number
@@ -183,6 +197,7 @@ export type AccountMetadataDocument = {
   callHistory?: Array<Record<string, unknown>>
   bsvReceiveAddresses?: BsvReceiveAddressSnapshot
   importedSources?: Array<Record<string, unknown>>
+  sealedImportedSources?: SealedImportedSourcesSnapshot
   importCheckpoint?: unknown[]
   migrationTxids?: string[]
   listingAuthorizations?: Array<Record<string, unknown>>
@@ -363,7 +378,19 @@ export function mergeDevKeyLedgers(
       w.pendingRecover && !settledRecovers[w.pendingRecover.txid.toLowerCase()]
         ? w.pendingRecover
         : null
-    return { storageUrl: w.storageUrl, pendingFunds, pendingRecover }
+    const rawKey = typeof w.storageIdentityKey === 'string' && w.storageIdentityKey.trim()
+      ? w.storageIdentityKey.trim().toLowerCase()
+      : undefined
+    const rawUrl = typeof w.storageUrl === 'string' && w.storageUrl.trim() ? w.storageUrl.trim() : undefined
+    const knownKey = knownWalletStorageIdentityKeyForUrl(rawUrl)
+    const storageIdentityKey = rawKey ?? knownKey ?? undefined
+    const storageUrl = storageIdentityKey && knownKey ? undefined : rawUrl
+    return {
+      ...(storageIdentityKey ? { storageIdentityKey } : {}),
+      ...(storageUrl ? { storageUrl } : {}),
+      pendingFunds,
+      pendingRecover,
+    }
   }
   const byN = new Map<number, DevKeyLedgerSnapshot['keys'][number]>()
   const insert = (rec: DevKeyLedgerSnapshot['keys'][number]) => {
@@ -396,8 +423,19 @@ export function mergeDevKeyLedgers(
         fundsByKey.set(fk, f)
       }
       const pr = existing.wallet.pendingRecover ?? cleanRec.wallet.pendingRecover ?? null
+      const keyA = existing.wallet.storageIdentityKey
+      const keyB = cleanRec.wallet.storageIdentityKey
+      const mergedIdentityKey = keyA && keyB ? (keyA <= keyB ? keyA : keyB) : (keyA ?? keyB)
+      const urlA = existing.wallet.storageUrl
+      const urlB = cleanRec.wallet.storageUrl
+      const rawMergedUrl = urlA && urlB ? (urlA <= urlB ? urlA : urlB) : (urlA ?? urlB)
+      const mergedUrl =
+        mergedIdentityKey && knownWalletStorageIdentityKeyForUrl(rawMergedUrl) !== null
+          ? undefined
+          : rawMergedUrl
       wallet = {
-        storageUrl: existing.wallet.storageUrl || cleanRec.wallet.storageUrl,
+        ...(mergedIdentityKey ? { storageIdentityKey: mergedIdentityKey } : {}),
+        ...(mergedUrl ? { storageUrl: mergedUrl } : {}),
         pendingFunds: [...fundsByKey.values()].sort((x, y) =>
           x.txid.localeCompare(y.txid) || x.outputIndex - y.outputIndex,
         ),
@@ -454,6 +492,53 @@ export function mergePrivateNotes(
     v: storageRegistry.privateNotes.version,
     notes: [...byId.values()].sort((x, y) => y.savedAt - x.savedAt || x.id.localeCompare(y.id)),
   }
+}
+
+/** Merge sealed saved-import snapshots (v2 per-source CRDT with tombstones, plus v1 legacy fallback). */
+export function mergeSealedImportedSources(
+  a: SealedImportedSourcesSnapshot | undefined,
+  b: SealedImportedSourcesSnapshot | undefined,
+  deleted: Record<string, number>,
+): SealedImportedSourcesSnapshot | undefined {
+  if (!a && !b) return undefined
+  const isV2 = (s: SealedImportedSourcesSnapshot | undefined): s is { v: 2; sources: SealedImportedSourceEntry[] } =>
+    Boolean(s && s.v === 2 && Array.isArray((s as { sources?: unknown }).sources))
+  const isV1 = (s: SealedImportedSourcesSnapshot | undefined): s is { v: 1; iv: string; ct: string; updatedAt?: number } =>
+    Boolean(s && s.v === 1 && typeof (s as { iv?: unknown }).iv === 'string' && typeof (s as { ct?: unknown }).ct === 'string')
+
+  if (isV2(a) || isV2(b)) {
+    const byId = new Map<string, SealedImportedSourceEntry>()
+    for (const src of [a, b]) {
+      if (!isV2(src)) continue
+      for (const item of src.sources) {
+        if (!item || typeof item.id !== 'string' || typeof item.iv !== 'string' || typeof item.ct !== 'string') continue
+        const updatedAt = typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? Math.trunc(item.updatedAt) : 0
+        const delAt = deleted[item.id] ?? 0
+        if (delAt > 0 && delAt >= updatedAt) continue
+        const prior = byId.get(item.id)
+        if (!prior || updatedAt > prior.updatedAt || (updatedAt === prior.updatedAt && item.ct > prior.ct)) {
+          byId.set(item.id, { id: item.id, updatedAt, iv: item.iv, ct: item.ct })
+        }
+      }
+    }
+    // If v2 side is empty with no tombstones and the other side carries a legacy v1 blob, preserve the v1 blob until upgraded.
+    if (byId.size === 0 && Object.keys(deleted).length === 0) {
+      if (isV1(a)) return a
+      if (isV1(b)) return b
+    }
+    return {
+      v: 2,
+      sources: [...byId.values()].sort((x, y) => y.updatedAt - x.updatedAt || x.id.localeCompare(y.id)),
+    }
+  }
+  if (isV1(a) && isV1(b)) {
+    const ta = typeof a.updatedAt === 'number' ? a.updatedAt : 0
+    const tb = typeof b.updatedAt === 'number' ? b.updatedAt : 0
+    if (tb > ta) return b
+    if (ta > tb) return a
+    return b.ct > a.ct ? b : a
+  }
+  return isV1(a) ? a : isV1(b) ? b : undefined
 }
 
 function normalizedHandleKey(friend: Record<string, unknown>): string | null {
@@ -821,6 +906,9 @@ function mergeRecordsById(
   tombstones?: Record<string, number>,
 ): Array<Record<string, unknown>> | undefined {
   if (!a && !b) return undefined
+  const listA = Array.isArray(a) ? a : []
+  const listB = Array.isArray(b) ? b : []
+  if (listA.length === 0 && listB.length === 0 && !Array.isArray(a) && !Array.isArray(b)) return undefined
   const byId = new Map<string, Record<string, unknown>>()
   const idOf = (rec: Record<string, unknown>): string => {
     for (const f of idFields) {
@@ -829,7 +917,7 @@ function mergeRecordsById(
     }
     return ''
   }
-  for (const rec of [...(a ?? []), ...(b ?? [])]) {
+  for (const rec of [...listA, ...listB]) {
     if (!rec || typeof rec !== 'object') continue
     const id = idOf(rec)
     if (!id) continue
@@ -972,6 +1060,10 @@ export function mergeAccountMetadataDocuments(
     'importedSources',
     mergeRecordsById(local.importedSources, remote.importedSources, ['id'], tombstones.importedSources),
   )
+  assign(
+    'sealedImportedSources',
+    mergeSealedImportedSources(local.sealedImportedSources, remote.sealedImportedSources, tombstones.importedSources),
+  )
   assign('importCheckpoint', mergeAppendOnlyArray(local.importCheckpoint, remote.importCheckpoint))
   assign('migrationTxids', mergeStringSet(local.migrationTxids, remote.migrationTxids))
   assign(
@@ -1056,6 +1148,7 @@ function normalizeLegacyDevKeyLedger(raw: Record<string, unknown> | undefined, o
   if ((raw.v === 1 || raw.v === 2) && typeof raw.generation === 'number' && Number.isInteger(raw.generation)) {
     const fallbackStorage = `https://${owner.chain === 'main' ? '' : 'staging-'}storage.babbage.systems`
     const storageUrl = raw.v === 2 && typeof raw.storageUrl === 'string' && raw.storageUrl.trim() ? raw.storageUrl.trim() : fallbackStorage
+    const healedKey = knownWalletStorageIdentityKeyForUrl(storageUrl)
     const pendingFunds: NonNullable<DevKeyLedgerSnapshot['keys'][number]['wallet']>['pendingFunds'] = []
     if (raw.v === 2 && Array.isArray(raw.pendingFunds)) {
       for (const f of raw.pendingFunds as Array<Record<string, unknown>>) {
@@ -1102,7 +1195,11 @@ function normalizeLegacyDevKeyLedger(raw: Record<string, unknown> | undefined, o
       keys: [{
         n: raw.generation,
         material: { kind: 'derived' },
-        wallet: { storageUrl, pendingFunds, pendingRecover: pr },
+        wallet: {
+          ...(healedKey ? { storageIdentityKey: healedKey } : { storageUrl }),
+          pendingFunds,
+          pendingRecover: pr,
+        },
         createdAt: 0,
       }],
     }
@@ -1173,7 +1270,18 @@ export function exportAccountMetadata(owner: BoundAccountKeyScope): AccountMetad
   }
   set('callHistory', readJson<Array<Record<string, unknown>>>(k(storageRegistry.callHistory.key)))
   set('bsvReceiveAddresses', readJson<BsvReceiveAddressSnapshot>(bsvReceiveKey(owner)))
-  set('importedSources', readJson<Array<Record<string, unknown>>>(k(storageRegistry.importedSources.key)))
+  const rawImportedSources = readJson<unknown>(k(storageRegistry.importedSources.key))
+  if (Array.isArray(rawImportedSources)) {
+    set('importedSources', rawImportedSources as Array<Record<string, unknown>>)
+  } else if (rawImportedSources && typeof rawImportedSources === 'object') {
+    const obj = rawImportedSources as Partial<SealedImportedSourcesSnapshot>
+    if (
+      (obj.v === 2 && Array.isArray((obj as { sources?: unknown }).sources)) ||
+      (obj.v === 1 && typeof (obj as { iv?: unknown }).iv === 'string' && typeof (obj as { ct?: unknown }).ct === 'string')
+    ) {
+      set('sealedImportedSources', rawImportedSources as SealedImportedSourcesSnapshot)
+    }
+  }
   set('importCheckpoint', readImportCheckpoint(owner))
   set('migrationTxids', readJson<string[]>(k(storageRegistry.migrationTxids.key)))
   set('listingAuthorizations', readJson<Array<Record<string, unknown>>>(k(storageRegistry.listingAuthorizations.key)))
@@ -1236,7 +1344,11 @@ export function importAccountMetadata(
   if (merged.bsvReceiveAddresses !== undefined) {
     durableSetItem(bsvReceiveKey(owner), JSON.stringify(merged.bsvReceiveAddresses))
   }
-  if (merged.importedSources !== undefined) durableSetItem(k(storageRegistry.importedSources.key), JSON.stringify(merged.importedSources))
+  if (merged.sealedImportedSources !== undefined) {
+    durableSetItem(k(storageRegistry.importedSources.key), JSON.stringify(merged.sealedImportedSources))
+  } else if (merged.importedSources !== undefined) {
+    durableSetItem(k(storageRegistry.importedSources.key), JSON.stringify(merged.importedSources))
+  }
   if (merged.importCheckpoint !== undefined) writeImportCheckpoint(owner, merged.importCheckpoint)
   if (merged.migrationTxids !== undefined) durableSetItem(k(storageRegistry.migrationTxids.key), JSON.stringify(merged.migrationTxids))
   if (merged.listingAuthorizations !== undefined) durableSetItem(k(storageRegistry.listingAuthorizations.key), JSON.stringify(merged.listingAuthorizations))
@@ -1333,7 +1445,10 @@ let syncTimer: ReturnType<typeof setTimeout> | null = null
 let pendingReason = 'mutation'
 
 export function accountMetadataObjectUrl(identityKey: string, baseUrl?: string | null): string | null {
-  const base = (baseUrl ?? resolveHistoryBackupBaseUrl())?.trim().replace(/[/]+$/, '')
+  const raw = baseUrl !== undefined && baseUrl !== null
+    ? baseUrl
+    : resolveHandCashHistoryBackupUrl(PUBLIC_BRC_CLOUD_ORIGIN)
+  const base = raw.trim().replace(/[/]+$/, '')
   if (!base) return null
   return `${base}/v1/wallets/${encodeURIComponent(identityKey.trim().toLowerCase())}/${ACCOUNT_META_OBJECT}`
 }

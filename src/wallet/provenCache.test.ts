@@ -199,4 +199,39 @@ describe('genesis attempt cooldown', () => {
     )
     expect(cache.shouldAttemptGenesis(tip)).toBe(false)
   })
+
+  it('exports only proven BRC-150 verdicts and skips re-walking after same-vault sync import', async () => {
+    const cache = await import('./provenCache')
+    const provenTip = `${'aa'.repeat(32)}.0`
+    const unprovenTip = `${'bb'.repeat(32)}.1`
+    const origin = `${'cc'.repeat(32)}_0`
+    const hash = 'dd'.repeat(32)
+
+    cache.rememberProvenVerdict(provenTip, {
+      tier: 'brc150',
+      origin,
+      originScriptHash: hash,
+      path: [provenTip.replace('.', '_'), origin],
+      verifiedAt: 5000,
+    })
+    cache.rememberProvenVerdict(unprovenTip, false)
+    cache.rememberOriginCommitment(origin, hash)
+
+    const exported = cache.exportProvenVerdictsForSync()
+    expect(Object.keys(exported.verdicts)).toEqual([provenTip])
+    expect(exported.originCommitments[origin]).toBe(hash)
+
+    // Simulate a second device of the same vault with a stale genesis failure.
+    store.clear()
+    cache.resetProvenCacheForTests()
+    cache.rememberGenesisFailure(provenTip, 'unavailable', 'offline hop', Date.now() - 1000)
+    expect(cache.isItemProven(provenTip)).toBe(false)
+
+    const imported = cache.importProvenVerdictsFromSync(exported)
+    expect(imported).toEqual({ importedVerdicts: 1, importedCommitments: 1 })
+    expect(cache.isItemProven(provenTip)).toBe(true)
+    expect(cache.shouldAttemptGenesis(provenTip)).toBe(false)
+    expect(cache.getGenesisFailure(provenTip)).toBeNull()
+    expect(cache.getOriginCommitment(origin)).toBe(hash)
+  })
 })

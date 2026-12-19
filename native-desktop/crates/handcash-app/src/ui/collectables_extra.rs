@@ -2049,7 +2049,25 @@ pub fn BurnBntPanel(
                             Some("handcash".to_string()),
                         );
                         if reply.status == 200 {
-                            Ok(())
+                            let parsed = serde_json::from_str::<serde_json::Value>(&reply.body).ok();
+                            let is_proposal = parsed
+                                .as_ref()
+                                .and_then(|v| v.get("status").and_then(|s| s.as_str()))
+                                == Some("proposal");
+                            let txid = parsed
+                                .as_ref()
+                                .and_then(|v| {
+                                    v.get("txid")
+                                        .or_else(|| v.get("requestId"))
+                                        .and_then(|s| s.as_str())
+                                })
+                                .unwrap_or_default()
+                                .to_string();
+                            let submitted = parsed
+                                .as_ref()
+                                .and_then(|v| v.get("submitted").and_then(|b| b.as_bool()))
+                                .unwrap_or(false);
+                            Ok((txid, is_proposal, submitted))
                         } else {
                             let desc = serde_json::from_str::<serde_json::Value>(&reply.body)
                                 .ok()
@@ -2061,15 +2079,30 @@ pub fn BurnBntPanel(
                     .await
                     .unwrap_or_else(|e| Err(format!("Burn task failed: {e}")));
                 match res {
-                    Ok(()) => {
+                    Ok((txid, is_proposal, submitted)) => {
                         burn_chart.send(AssetBurnUiEvent::Success {
-                            txid: String::new(),
+                            txid,
                             recovered_satoshis: 0,
                         });
-                        toast.set(Some(ToastNotice {
-                            title: format!("Burned {lbl}"),
-                            body: Some("It can never move again.".into()),
-                            tone: "success",
+                        toast.set(Some(if is_proposal {
+                            ToastNotice {
+                                title: format!("Burn proposal sent for {lbl}"),
+                                body: Some(
+                                    if submitted {
+                                        "Waiting for the issuer to countersign before these units are burned."
+                                    } else {
+                                        "Saved locally. Waiting for issuer countersignature to finalize the burn."
+                                    }
+                                    .into(),
+                                ),
+                                tone: "success",
+                            }
+                        } else {
+                            ToastNotice {
+                                title: format!("Burned {lbl}"),
+                                body: Some("It can never move again.".into()),
+                                tone: "success",
+                            }
                         }));
                         dock_spec.set(None);
                         nav_child.set(None);
@@ -2145,7 +2178,11 @@ pub fn BurnBntPanel(
                                 "Permanently destroy {qty_display}?"
                             }
                             p { class: "burn-note",
-                                "Destroyed on chain for good — no undo, and History backup cannot bring it back."
+                                if asset.mode == "countersign" && !asset.ipt_is_issuer && asset.ipt_phase.as_deref() != Some("released") {
+                                    "Countersigned IPT asset — confirming submits a burn proposal for issuer countersignature. Once accepted on chain, it cannot be undone."
+                                } else {
+                                    "Destroyed on chain for good — no undo, and History backup cannot bring it back."
+                                }
                             }
                         }
                     }

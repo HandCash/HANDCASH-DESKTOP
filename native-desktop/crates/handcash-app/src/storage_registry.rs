@@ -121,6 +121,7 @@ pub const RUST_STORAGE_REGISTRY: &[RustStorageEntry] = &[
     entry("handcash.identityCards.v1:", Device, ChainIngest, Rederivable("Peer-exchanged identity cards re-fetched over messagebox/vault link")),
     entry("handcash.verifiedIssuers.v1", Device, ChainIngest, Rederivable("Signed verified-issuer directory fetched from trust root")),
     entry("handcash.serviceDirectory.v1", Device, Health, Rederivable("Signed HandCash service directory fetched from trust root")),
+    entry("handcash.reachabilityManifests.v1", Device, Health, Rederivable("BRC-211 signed reachability manifests cached per service identity")),
     entry("handcash.collectables.list.v1:wallet:", Account, BalanceView, Rederivable("UI collectable list projection rebuilt from SQLite 1sat basket")),
     entry("handcash.collectables.proven.v2", Device, ChainIngest, Rederivable("BRC-150 v2 provenance verified from 1sat customInstructions and chain")),
     entry("handcash.collectables.proven.v1", Device, ChainIngest, Rederivable("Legacy BRC-150 verification cache rebuilt into v2")),

@@ -269,6 +269,35 @@ pub struct FactSegment {
     pub uploaded_at_ms: Option<i64>,
 }
 
+/// Compact BRC-150 provenance verdict outcome replicated across devices of the same vault
+/// (never carries raw BEEF or proof bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplicatedProvenItem {
+    pub outpoint: String,
+    pub origin_outpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_key: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mime: String,
+    pub verified_at_ms: i64,
+}
+
+/// Compact validated BNT/IPT token transaction verdict replicated across devices of the same vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplicatedValidatedToken {
+    pub asset_id: String,
+    pub txid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_txid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_vout: Option<u32>,
+    pub verified_at_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BlockHeaderRow {
@@ -3782,6 +3811,195 @@ impl AccountStore {
             Ok(())
         })
     }
+
+    /// Export compact `proven_brc150` verdict outcomes for same-vault cross-device replication
+    /// (never exports unproven rows or raw BEEF blobs).
+    pub fn export_proven_items(&self) -> Result<Vec<ReplicatedProvenItem>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT outpoint, origin_outpoint, issuer_key, name, mime, COALESCE(verified_at_ms, updated_at_ms)
+                 FROM items
+                 WHERE authenticity_status = 'proven_brc150'
+                 ORDER BY outpoint ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(ReplicatedProvenItem {
+                    outpoint: r.get(0)?,
+                    origin_outpoint: r.get(1)?,
+                    issuer_key: r.get(2)?,
+                    name: r.get(3)?,
+                    mime: r.get(4)?,
+                    verified_at_ms: r.get(5)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Apply vault-authenticated `proven_brc150` verdicts from another device of the same vault
+    /// so this device skips redundant BRC-150 re-validation. Monotonic: never downgrades an
+    /// already-proven item and preserves richer local display fields.
+    pub fn apply_replicated_proven_items(
+        &self,
+        incoming: &[ReplicatedProvenItem],
+        now_ms: i64,
+    ) -> Result<usize, StorageError> {
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut upgraded = 0usize;
+            for item in incoming {
+                let outpoint = item.outpoint.trim().to_ascii_lowercase().replace('_', ".");
+                let origin = item.origin_outpoint.trim().to_ascii_lowercase();
+                if outpoint.is_empty() || origin.is_empty() {
+                    continue;
+                }
+                let verified_at = if item.verified_at_ms > 0 { item.verified_at_ms } else { now_ms };
+                let changed = tx.execute(
+                    "UPDATE items
+                     SET origin_outpoint = CASE
+                             WHEN authenticity_status != 'proven_brc150' OR origin_outpoint = outpoint THEN ?1
+                             ELSE origin_outpoint
+                         END,
+                         authenticity_status = 'proven_brc150',
+                         authenticity_reason = CASE
+                             WHEN authenticity_status = 'proven_brc150' THEN authenticity_reason
+                             ELSE 'verified_on_sibling_device'
+                         END,
+                         verified_at_ms = COALESCE(verified_at_ms, ?2),
+                         issuer_key = COALESCE(issuer_key, ?3),
+                         name = CASE WHEN name = '' AND ?4 != '' THEN ?4 ELSE name END,
+                         mime = CASE WHEN mime = '' AND ?5 != '' THEN ?5 ELSE mime END,
+                         updated_at_ms = ?6
+                     WHERE outpoint = ?7 AND authenticity_status != 'proven_brc150'",
+                    params![
+                        origin,
+                        verified_at,
+                        item.issuer_key.as_deref().filter(|s| !s.trim().is_empty()),
+                        item.name.trim(),
+                        item.mime.trim(),
+                        now_ms,
+                        outpoint,
+                    ],
+                )?;
+                if changed > 0 {
+                    upgraded += 1;
+                }
+            }
+            tx.commit()?;
+            Ok(upgraded)
+        })
+    }
+
+    /// Record a validated BNT/IPT `(asset_id, txid)` pair (and optional deploy outpoint) so
+    /// neither this device nor sibling devices of the same vault need to re-validate it.
+    pub fn mark_token_validated(
+        &self,
+        asset_id: &str,
+        txid: &str,
+        deploy_txid: Option<&str>,
+        deploy_vout: Option<u32>,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let asset = asset_id.trim().to_ascii_lowercase();
+        let tx = txid.trim().to_ascii_lowercase();
+        if asset.is_empty() || tx.len() != 64 || !tx.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StorageError::InvalidInput("invalid asset_id or txid".into()));
+        }
+        let deploy_tx = deploy_txid.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        self.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO validated_tokens (asset_id, txid, deploy_txid, deploy_vout, verified_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(asset_id, txid) DO UPDATE SET
+                    deploy_txid = COALESCE(validated_tokens.deploy_txid, excluded.deploy_txid),
+                    deploy_vout = COALESCE(validated_tokens.deploy_vout, excluded.deploy_vout)",
+                params![asset, tx, deploy_tx, deploy_vout.map(i64::from), now_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// True when `(asset_id, txid)` was already validated locally or on a same-vault sibling device.
+    pub fn is_token_validated(&self, asset_id: &str, txid: &str) -> Result<bool, StorageError> {
+        let asset = asset_id.trim().to_ascii_lowercase();
+        let tx = txid.trim().to_ascii_lowercase();
+        self.with_reader(|conn| {
+            let hit: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM validated_tokens WHERE asset_id = ?1 AND txid = ?2",
+                    params![asset, tx],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(hit.is_some())
+        })
+    }
+
+    /// Export validated BNT/IPT token verdicts for same-vault cross-device replication.
+    pub fn export_validated_tokens(&self) -> Result<Vec<ReplicatedValidatedToken>, StorageError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT asset_id, txid, deploy_txid, deploy_vout, verified_at_ms
+                 FROM validated_tokens
+                 ORDER BY asset_id ASC, txid ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(ReplicatedValidatedToken {
+                    asset_id: r.get(0)?,
+                    txid: r.get(1)?,
+                    deploy_txid: r.get(2)?,
+                    deploy_vout: r.get::<_, Option<i64>>(3)?.and_then(|v| u32::try_from(v).ok()),
+                    verified_at_ms: r.get(4)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Grow-only union of validated BNT/IPT token verdicts from a same-vault sibling device.
+    pub fn apply_replicated_validated_tokens(
+        &self,
+        incoming: &[ReplicatedValidatedToken],
+        now_ms: i64,
+    ) -> Result<usize, StorageError> {
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut added = 0usize;
+            for tok in incoming {
+                let asset = tok.asset_id.trim().to_ascii_lowercase();
+                let txid = tok.txid.trim().to_ascii_lowercase();
+                if asset.is_empty() || txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    continue;
+                }
+                let deploy_tx = tok.deploy_txid.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+                let verified_at = if tok.verified_at_ms > 0 { tok.verified_at_ms } else { now_ms };
+                let inserted = tx.execute(
+                    "INSERT OR IGNORE INTO validated_tokens (asset_id, txid, deploy_txid, deploy_vout, verified_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![asset, txid, deploy_tx, tok.deploy_vout.map(i64::from), verified_at],
+                )?;
+                if inserted > 0 {
+                    added += 1;
+                }
+            }
+            tx.commit()?;
+            Ok(added)
+        })
+    }
 }
 
 fn insert_fact_in_tx(
@@ -5268,5 +5486,82 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn replicated_proven_items_and_validated_tokens_skip_revalidation_across_devices() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p1 = std::env::temp_dir().join(format!("hc-rep-dev1-{nanos}.sqlite3"));
+        let p2 = std::env::temp_dir().join(format!("hc-rep-dev2-{nanos}.sqlite3"));
+        let dev1 = AccountStore::open(&p1, 2).unwrap();
+        let dev2 = AccountStore::open(&p2, 2).unwrap();
+
+        let tip_tx = "aa".repeat(32);
+        let origin_tx = "bb".repeat(32);
+        let tip_op = format!("{tip_tx}.0");
+        let origin_op = format!("{origin_tx}_0");
+        for dev in [&dev1, &dev2] {
+            dev.upsert_utxo(&UtxoRecord {
+                outpoint: tip_op.clone(),
+                txid: tip_tx.clone(),
+                vout: 0,
+                satoshis: 1,
+                basket: "1sat".into(),
+                state: UtxoState::Spendable,
+                is_change: false,
+                derivation_json: None,
+                script_blob_hash: None,
+                spent_by_txid: None,
+            }, 1_000).unwrap();
+            dev.upsert_item(&ItemCardRow {
+                outpoint: tip_op.clone(),
+                origin_outpoint: tip_op.clone(),
+                basket: "1sat".into(),
+                authenticity_status: "unproven".into(),
+                authenticity_reason: Some("imported_brc38".into()),
+                verified_at_ms: None,
+                issuer_key: None,
+                name: String::new(),
+                mime: String::new(),
+                art_blob_hash: None,
+                sort_key: 1,
+            }, 1_000).unwrap();
+        }
+
+        // Device 1 cryptographically validates the item and a BNT token tx.
+        dev1.mark_item_proven_brc150(&tip_op, &origin_op, "image/png", Some("Fox #1"), None, None, 2_000).unwrap();
+        let asset_id = "cc".repeat(20);
+        let tok_tx = "dd".repeat(32);
+        let dep_tx = "ee".repeat(32);
+        dev1.mark_token_validated(&asset_id, &tok_tx, Some(&dep_tx), Some(0), 2_000).unwrap();
+
+        // Replicate compact proof outcomes to Device 2.
+        assert_eq!(dev2.list_unproven_items(10).unwrap().len(), 1);
+        assert!(!dev2.is_token_validated(&asset_id, &tok_tx).unwrap());
+
+        let exported_items = dev1.export_proven_items().unwrap();
+        assert_eq!(exported_items.len(), 1);
+        assert_eq!(dev2.apply_replicated_proven_items(&exported_items, 3_000).unwrap(), 1);
+        assert_eq!(dev2.list_unproven_items(10).unwrap().len(), 0);
+        let page = dev2.read_items_page("1sat", None, 10).unwrap();
+        assert_eq!(page.items[0].authenticity_status, "proven_brc150");
+        assert_eq!(page.items[0].origin_outpoint, origin_op);
+        assert_eq!(page.items[0].name, "Fox #1");
+
+        let exported_tokens = dev1.export_validated_tokens().unwrap();
+        assert_eq!(exported_tokens.len(), 1);
+        assert_eq!(dev2.apply_replicated_validated_tokens(&exported_tokens, 3_000).unwrap(), 1);
+        assert!(dev2.is_token_validated(&asset_id, &tok_tx).unwrap());
+        // Idempotent on repeat.
+        assert_eq!(dev2.apply_replicated_validated_tokens(&exported_tokens, 4_000).unwrap(), 0);
+
+        for p in [&p1, &p2] {
+            let _ = std::fs::remove_file(p);
+            let _ = std::fs::remove_file(format!("{}-wal", p.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", p.display()));
+        }
     }
 }

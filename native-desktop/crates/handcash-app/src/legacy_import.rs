@@ -6,7 +6,7 @@
 
 use crate::state::{AppServices, SessionSummary};
 use crate::ui::import::{ImportBrowserItem, ImportSourceKind, ImportedSourceView, SecretFields};
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -20,7 +20,7 @@ use handcash_bitcoin::tx::TxOutput;
 use handcash_engine::send::DEFAULT_SAT_PER_KB;
 use handcash_primitives::encoding::encode_hex;
 use handcash_primitives::keys::{
-    decode_p2pkh_address, decrypt_brc2, derive_mnemonic_hd_path, encrypt_brc2, hash160,
+    decode_p2pkh_address, decrypt_brc2, derive_mnemonic_hd_path, hash160,
     parse_mnemonic, Bip32Node, SecretKeyBytes,
 };
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const LEGACY_IMPORT_STORE_PREFIX: &str = "handcash.brc100.vault.legacy_imports";
 const JS_IMPORT_STORE_KEY: &str = "handcash.import.sources.v1";
 const LEGACY_IMPORT_ENVELOPE_VERSION: u32 = 1;
+const LEGACY_IMPORT_ENVELOPE_V2: u32 = 2;
 const SCAN_CONCURRENCY: usize = 4;
 
 /// Account boundary captured before any async scan/sweep or persistence write.
@@ -55,17 +56,43 @@ impl AccountScope {
         format!("{LEGACY_IMPORT_STORE_PREFIX}::{}::{}", self.identity_key, self.chain)
     }
 
-    /// Exact durable key written by JS `src/wallet/import/store.ts` (`accountLocalKeyFor`).
-    pub fn js_storage_key(&self) -> String {
-        format!("{JS_IMPORT_STORE_KEY}:wallet:{}:{}:{}", self.chain, self.account_index, self.identity_key)
+    /// Candidate Rust durable keys (canonical legacy key + lowercase + account-meta scoped key).
+    pub fn storage_key_candidates(&self) -> Vec<String> {
+        let ik_lower = self.identity_key.trim().to_ascii_lowercase();
+        let ch = if self.chain.trim().eq_ignore_ascii_case("test") { "test" } else { "main" };
+        let mut keys = vec![self.storage_key()];
+        let lower_key = format!("{LEGACY_IMPORT_STORE_PREFIX}::{ik_lower}::{ch}");
+        if !keys.contains(&lower_key) {
+            keys.push(lower_key);
+        }
+        let scoped_key = format!("{LEGACY_IMPORT_STORE_PREFIX}:wallet:{ch}:{}:{ik_lower}", self.account_index);
+        if !keys.contains(&scoped_key) {
+            keys.push(scoped_key);
+        }
+        keys
     }
 
-    /// Candidate JS durable keys in priority order (current scoped key, plus historical formats).
+    /// Exact durable key written by JS `src/wallet/import/store.ts` (`accountLocalKeyFor`).
+    pub fn js_storage_key(&self) -> String {
+        format!("{JS_IMPORT_STORE_KEY}:wallet:{}:{}:{}", self.chain, self.account_index, self.identity_key.trim().to_ascii_lowercase())
+    }
+
+    /// Candidate JS durable keys in priority order (current scoped key, exact-case key, plus historical formats).
     pub fn js_storage_candidate_keys(&self) -> Vec<String> {
-        let mut keys = vec![
-            self.js_storage_key(),
-            format!("{JS_IMPORT_STORE_KEY}:{}", self.identity_key),
-        ];
+        let ik_lower = self.identity_key.trim().to_ascii_lowercase();
+        let mut keys = vec![self.js_storage_key()];
+        let raw_scoped = format!("{JS_IMPORT_STORE_KEY}:wallet:{}:{}:{}", self.chain, self.account_index, self.identity_key);
+        if !keys.contains(&raw_scoped) {
+            keys.push(raw_scoped);
+        }
+        let legacy_lower = format!("{JS_IMPORT_STORE_KEY}:{ik_lower}");
+        if !keys.contains(&legacy_lower) {
+            keys.push(legacy_lower);
+        }
+        let legacy_raw = format!("{JS_IMPORT_STORE_KEY}:{}", self.identity_key);
+        if !keys.contains(&legacy_raw) {
+            keys.push(legacy_raw);
+        }
         if self.account_index == 0 {
             keys.push(JS_IMPORT_STORE_KEY.to_string());
         }
@@ -116,6 +143,10 @@ pub struct StoredLegacySource {
     pub label: String,
     pub handle: Option<String>,
     pub testnet: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    /// Canonical TS-compatible `ImportSecret` JSON so saved sources transfer seamlessly to TS/Mobile.
+    pub js_secret: Option<serde_json::Value>,
     pub keys: Vec<DerivedLegacyKey>,
     pub handcash_shares: Option<(String, String)>,
     pub cash_utxos: Vec<LegacyUtxo>,
@@ -231,6 +262,12 @@ struct PersistedSource {
     #[serde(default)]
     handle: Option<String>,
     testnet: bool,
+    #[serde(default)]
+    created_at: i64,
+    #[serde(default)]
+    updated_at: i64,
+    #[serde(default)]
+    js_secret: Option<serde_json::Value>,
     keys: Vec<PersistedKey>,
     handcash_shares: Option<(String, String)>,
     cash_utxos: Vec<LegacyUtxo>,
@@ -255,6 +292,8 @@ struct SealedSourcesEnvelope {
     v: u32,
     identity_key: String,
     chain: String,
+    #[serde(default)]
+    iv_b64: String,
     sealed_b64: String,
 }
 
@@ -275,6 +314,9 @@ fn to_persisted(src: &StoredLegacySource) -> PersistedSource {
         label: src.label.clone(),
         handle: src.handle.clone(),
         testnet: src.testnet,
+        created_at: src.created_at,
+        updated_at: src.updated_at,
+        js_secret: src.js_secret.clone(),
         keys: src.keys.iter().map(|k| PersistedKey {
             address: k.address.clone(),
             privkey_hex: k.privkey.to_hex().to_string(),
@@ -307,6 +349,9 @@ fn from_persisted(p: PersistedSource) -> Result<StoredLegacySource, String> {
         label: p.label,
         handle: p.handle,
         testnet: p.testnet,
+        created_at: p.created_at,
+        updated_at: p.updated_at,
+        js_secret: p.js_secret,
         keys,
         handcash_shares: p.handcash_shares,
         cash_utxos: p.cash_utxos,
@@ -325,7 +370,9 @@ fn from_persisted(p: PersistedSource) -> Result<StoredLegacySource, String> {
 fn active_root_key_bytes(services: &AppServices, scope: &AccountScope) -> Result<[u8; 32], String> {
     let guard = services.session.lock().map_err(|_| "Session lock poisoned.".to_string())?;
     let active = guard.as_ref().ok_or_else(|| "Unlock your wallet to access imported sources.".to_string())?;
-    if active.summary.identity_key != scope.identity_key || active.summary.chain != scope.chain {
+    if !active.summary.identity_key.eq_ignore_ascii_case(&scope.identity_key)
+        || !active.summary.chain.eq_ignore_ascii_case(&scope.chain)
+    {
         return Err("Active account does not match legacy import scope.".into());
     }
     Ok(*active.deriver.root_key().as_bytes())
@@ -346,60 +393,172 @@ fn account_sealing_key(services: &AppServices, scope: &AccountScope) -> Result<[
 }
 
 /// Exact HKDF-SHA256 key derivation from JS `src/wallet/import/store.ts` (`sealKey`).
-fn js_import_sealing_key(services: &AppServices, scope: &AccountScope) -> Result<[u8; 32], String> {
+fn js_import_sealing_key_for_id(services: &AppServices, scope: &AccountScope, identity_key: &str) -> Result<[u8; 32], String> {
     let root_bytes = active_root_key_bytes(services, scope)?;
     let hk = Hkdf::<Sha256>::new(Some(JS_IMPORT_STORE_KEY.as_bytes()), &root_bytes);
-    let info = format!("{}:{}", scope.chain, scope.identity_key);
+    let info = format!("{}:{}", scope.chain, identity_key.trim());
     let mut okm = [0u8; 32];
     hk.expand(info.as_bytes(), &mut okm)
         .map_err(|_| "HKDF key derivation failed for JS import store.".to_string())?;
     Ok(okm)
 }
 
+fn js_import_sealing_key(services: &AppServices, scope: &AccountScope) -> Result<[u8; 32], String> {
+    js_import_sealing_key_for_id(services, scope, &scope.identity_key.trim().to_ascii_lowercase())
+}
+
 #[derive(Serialize, Deserialize)]
-struct JsSealedRecord {
+struct JsSealedRecordV1 {
     v: u32,
     iv: String,
     ct: String,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct JsSealedSourceEntryV2 {
+    id: String,
+    #[serde(rename = "updatedAt")]
+    updated_at: i64,
+    iv: String,
+    ct: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct JsSealedRecordV2 {
+    v: u32,
+    sources: Vec<JsSealedSourceEntryV2>,
+}
+
+fn js_import_v2_aad(id: &str, updated_at: i64) -> Vec<u8> {
+    format!("hc-import/2 {id} {updated_at}").into_bytes()
+}
+
 fn decode_js_sources_raw(services: &AppServices, scope: &AccountScope, raw: &str) -> Result<Vec<serde_json::Value>, String> {
-    let record: JsSealedRecord = serde_json::from_str(raw)
+    let val: serde_json::Value = serde_json::from_str(raw)
         .map_err(|_| "JS imported sources record is malformed.".to_string())?;
-    if record.v != 1 {
-        return Err("Saved imports were written by a newer version.".into());
-    }
-    let iv = BASE64.decode(record.iv.trim()).map_err(|_| "Invalid JS import IV.".to_string())?;
-    if iv.len() != 12 {
-        return Err("Invalid JS import nonce length.".into());
-    }
-    let ct = BASE64.decode(record.ct.trim()).map_err(|_| "Invalid JS import ciphertext.".to_string())?;
+    let version = val.get("v").and_then(|v| v.as_u64()).unwrap_or(0);
     let key = js_import_sealing_key(services, scope)?;
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "Invalid AES-GCM key.".to_string())?;
-    let plain = cipher
-        .decrypt(Nonce::from_slice(&iv), ct.as_slice())
-        .map_err(|_| "Could not decrypt JS imported sources for this account.".to_string())?;
-    let parsed: serde_json::Value = serde_json::from_slice(&plain)
-        .map_err(|_| "Could not parse decrypted JS imported sources.".to_string())?;
-    Ok(parsed.as_array().cloned().unwrap_or_default())
+    if version == 1 {
+        let record: JsSealedRecordV1 = serde_json::from_value(val)
+            .map_err(|_| "JS imported sources v1 record is malformed.".to_string())?;
+        let iv = BASE64.decode(record.iv.trim()).map_err(|_| "Invalid JS import IV.".to_string())?;
+        if iv.len() != 12 {
+            return Err("Invalid JS import nonce length.".into());
+        }
+        let ct = BASE64.decode(record.ct.trim()).map_err(|_| "Invalid JS import ciphertext.".to_string())?;
+        let plain = cipher
+            .decrypt(Nonce::from_slice(&iv), ct.as_slice())
+            .map_err(|_| "Could not decrypt JS imported sources for this account.".to_string())?;
+        let parsed: serde_json::Value = serde_json::from_slice(&plain)
+            .map_err(|_| "Could not parse decrypted JS imported sources.".to_string())?;
+        return Ok(parsed.as_array().cloned().unwrap_or_default());
+    }
+    if version == 2 {
+        let record: JsSealedRecordV2 = serde_json::from_value(val)
+            .map_err(|_| "JS imported sources v2 record is malformed.".to_string())?;
+        let mut out = Vec::new();
+        for entry in record.sources {
+            let iv = BASE64.decode(entry.iv.trim()).map_err(|_| "Invalid JS import IV.".to_string())?;
+            if iv.len() != 12 { continue; }
+            let ct = BASE64.decode(entry.ct.trim()).map_err(|_| "Invalid JS import ciphertext.".to_string())?;
+            let aad = js_import_v2_aad(&entry.id, entry.updated_at);
+            let plain = cipher
+                .decrypt(Nonce::from_slice(&iv), Payload { msg: ct.as_slice(), aad: &aad })
+                .map_err(|_| "Could not decrypt JS imported source for this account.".to_string())?;
+            if let Ok(item) = serde_json::from_slice::<serde_json::Value>(&plain) {
+                out.push(item);
+            }
+        }
+        return Ok(out);
+    }
+    Err("Saved imports were written by a newer version.".into())
 }
 
 fn encode_js_sources_raw(services: &AppServices, scope: &AccountScope, items: &[serde_json::Value]) -> Result<String, String> {
     let key = js_import_sealing_key(services, scope)?;
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "Invalid AES-GCM key.".to_string())?;
-    let mut iv = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut iv);
-    let mut plain = serde_json::to_vec(items).map_err(|e| format!("Could not serialize JS import sources: {e}"))?;
-    let ct = cipher
-        .encrypt(Nonce::from_slice(&iv), plain.as_slice())
-        .map_err(|_| "Could not encrypt JS import sources.".to_string())?;
-    for b in &mut plain { *b = 0; }
-    let record = JsSealedRecord {
-        v: 1,
-        iv: BASE64.encode(iv),
-        ct: BASE64.encode(ct),
-    };
+    let mut sources = Vec::with_capacity(items.len());
+    for item in items {
+        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        if id.is_empty() { continue; }
+        let updated_at = item
+            .get("updatedAt")
+            .or_else(|| item.get("createdAt"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or_else(now_ms);
+        let mut iv = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut iv);
+        let mut plain = serde_json::to_vec(item).map_err(|e| format!("Could not serialize JS import source: {e}"))?;
+        let aad = js_import_v2_aad(&id, updated_at);
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&iv), Payload { msg: plain.as_slice(), aad: &aad })
+            .map_err(|_| "Could not encrypt JS import source.".to_string())?;
+        for b in &mut plain { *b = 0; }
+        sources.push(JsSealedSourceEntryV2 {
+            id,
+            updated_at,
+            iv: BASE64.encode(iv),
+            ct: BASE64.encode(ct),
+        });
+    }
+    let record = JsSealedRecordV2 { v: 2, sources };
     serde_json::to_string(&record).map_err(|e| format!("Could not encode JS import record: {e}"))
+}
+
+fn to_js_source_value(src: &StoredLegacySource) -> Option<serde_json::Value> {
+    let secret = src.js_secret.clone().or_else(|| {
+        if let Some((ref first, ref second)) = src.handcash_shares {
+            Some(serde_json::json!({ "kind": "handcash", "first": first, "second": second }))
+        } else {
+            None
+        }
+    })?;
+    let fingerprint = src.keys.first().map(|k| k.address.clone()).unwrap_or_default();
+    let created_at = if src.created_at > 0 { src.created_at } else { now_ms() };
+    let updated_at = if src.updated_at > 0 { src.updated_at } else { created_at };
+    let handle = src.handle.as_ref().map(|h| serde_json::json!({
+        "handle": h,
+        "pubkey": null,
+        "match": null,
+        "checkedAt": updated_at,
+        "error": null,
+    }));
+    let scan = if src.has_scan || src.scan_complete || src.cash_sats() > 0 || src.item_count() > 0 {
+        let addresses: Vec<serde_json::Value> = src.keys.iter().map(|k| {
+            serde_json::json!({ "address": k.address, "path": k.path })
+        }).collect();
+        let holdings = if src.cash_sats() > 0 || src.item_count() > 0 {
+            vec![serde_json::json!({
+                "address": fingerprint,
+                "cashSats": src.cash_sats(),
+                "itemCount": src.item_count(),
+            })]
+        } else {
+            Vec::new()
+        };
+        Some(serde_json::json!({
+            "at": updated_at,
+            "complete": src.scan_complete,
+            "checked": src.keys.len(),
+            "addresses": addresses,
+            "holdings": holdings,
+        }))
+    } else {
+        None
+    };
+    Some(serde_json::json!({
+        "id": src.id,
+        "kind": src.kind.as_str(),
+        "label": src.label,
+        "createdAt": created_at,
+        "updatedAt": updated_at,
+        "fingerprint": fingerprint,
+        "secret": secret,
+        "handle": handle,
+        "scan": scan,
+        "lastSweep": null,
+    }))
 }
 
 fn decode_js_sources_at_key(services: &AppServices, scope: &AccountScope, storage_key: &str) -> Result<Vec<serde_json::Value>, String> {
@@ -515,6 +674,15 @@ fn convert_js_source(val: &serde_json::Value, testnet: bool) -> Option<StoredLeg
     src.id = id;
     src.label = label;
     src.handle = handle;
+    src.js_secret = Some(secret.clone());
+    if let Some(ca) = val.get("createdAt").and_then(|v| v.as_i64()) {
+        src.created_at = ca;
+    }
+    if let Some(ua) = val.get("updatedAt").and_then(|v| v.as_i64()) {
+        src.updated_at = ua;
+    } else if src.created_at > 0 {
+        src.updated_at = src.created_at;
+    }
 
     // Preserve any extra HandCash paths discovered during the JS scan so rescans/sweeps cover them.
     if let Some(scan) = val.get("scan").filter(|s| !s.is_null()) {
@@ -571,12 +739,27 @@ fn convert_js_source(val: &serde_json::Value, testnet: bool) -> Option<StoredLeg
 fn decode_rust_account_map_raw(services: &AppServices, scope: &AccountScope, raw: &str) -> Result<BTreeMap<String, StoredLegacySource>, String> {
     let env: SealedSourcesEnvelope = serde_json::from_str(raw)
         .map_err(|_| "Persisted legacy import store is malformed.".to_string())?;
-    if env.v != LEGACY_IMPORT_ENVELOPE_VERSION || env.identity_key != scope.identity_key || env.chain != scope.chain {
+    if (env.v != LEGACY_IMPORT_ENVELOPE_VERSION && env.v != LEGACY_IMPORT_ENVELOPE_V2)
+        || !env.identity_key.eq_ignore_ascii_case(&scope.identity_key)
+        || !env.chain.eq_ignore_ascii_case(&scope.chain)
+    {
         return Err("Legacy import store account scope mismatch.".into());
     }
     let sealing_key = account_sealing_key(services, scope)?;
     let cipher_bytes = BASE64.decode(env.sealed_b64.trim()).map_err(|_| "Corrupted sealed legacy import payload.".to_string())?;
-    let plaintext = decrypt_brc2(&sealing_key, &cipher_bytes).map_err(|_| "Could not unseal legacy import store for this account.".to_string())?;
+    let plaintext = if env.v == LEGACY_IMPORT_ENVELOPE_V2 {
+        let iv = BASE64.decode(env.iv_b64.trim()).map_err(|_| "Corrupted legacy import IV.".to_string())?;
+        if iv.len() != 12 {
+            return Err("Invalid legacy import nonce length.".into());
+        }
+        let cipher = Aes256Gcm::new_from_slice(&sealing_key).map_err(|_| "Invalid AES-GCM key.".to_string())?;
+        let aad = format!("hc-legacy-imports/2:{}:{}", scope.chain, scope.identity_key);
+        cipher
+            .decrypt(Nonce::from_slice(&iv), Payload { msg: cipher_bytes.as_slice(), aad: aad.as_bytes() })
+            .map_err(|_| "Could not unseal legacy import store for this account.".to_string())?
+    } else {
+        decrypt_brc2(&sealing_key, &cipher_bytes).map_err(|_| "Could not unseal legacy import store for this account.".to_string())?
+    };
     let persisted: Vec<PersistedSource> = serde_json::from_slice(&plaintext).map_err(|_| "Could not parse unsealed legacy import store.".to_string())?;
     let mut map = BTreeMap::new();
     for item in persisted {
@@ -590,22 +773,55 @@ fn encode_rust_account_map_raw(services: &AppServices, scope: &AccountScope, map
     let sealing_key = account_sealing_key(services, scope)?;
     let persisted: Vec<PersistedSource> = map.values().map(to_persisted).collect();
     let mut plaintext = serde_json::to_vec(&persisted).map_err(|e| format!("Could not serialize legacy import sources: {e}"))?;
-    let sealed = encrypt_brc2(&sealing_key, &plaintext).map_err(|e| format!("Could not seal legacy import sources: {e}"))?;
+    let cipher = Aes256Gcm::new_from_slice(&sealing_key).map_err(|_| "Invalid AES-GCM key.".to_string())?;
+    let mut iv = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut iv);
+    let aad = format!("hc-legacy-imports/2:{}:{}", scope.chain, scope.identity_key);
+    let sealed = cipher
+        .encrypt(Nonce::from_slice(&iv), Payload { msg: plaintext.as_slice(), aad: aad.as_bytes() })
+        .map_err(|_| "Could not seal legacy import sources.".to_string())?;
     for b in &mut plaintext { *b = 0; }
     let env = SealedSourcesEnvelope {
-        v: LEGACY_IMPORT_ENVELOPE_VERSION,
+        v: LEGACY_IMPORT_ENVELOPE_V2,
         identity_key: scope.identity_key.clone(),
         chain: scope.chain.clone(),
+        iv_b64: BASE64.encode(iv),
         sealed_b64: BASE64.encode(sealed),
     };
     serde_json::to_string(&env).map_err(|e| format!("Could not encode legacy import envelope: {e}"))
 }
 
 fn load_rust_account_map_locked(services: &AppServices, scope: &AccountScope) -> Result<BTreeMap<String, StoredLegacySource>, String> {
-    let Some(raw) = services.durable.try_get(&scope.storage_key())? else {
-        return Ok(BTreeMap::new());
-    };
-    decode_rust_account_map_raw(services, scope, &raw)
+    let mut combined = BTreeMap::new();
+    for storage_key in scope.storage_key_candidates() {
+        let Some(raw) = services.durable.try_get(&storage_key)? else {
+            continue;
+        };
+        if let Ok(part) = decode_rust_account_map_raw(services, scope, &raw) {
+            for (id, src) in part {
+                let replace = combined
+                    .get(&id)
+                    .map(|prev: &StoredLegacySource| src.updated_at >= prev.updated_at)
+                    .unwrap_or(true);
+                if replace {
+                    combined.insert(id, src);
+                }
+            }
+        }
+    }
+    Ok(combined)
+}
+
+fn imported_source_tombstones(services: &AppServices, scope: &AccountScope) -> BTreeMap<String, i64> {
+    let ik = scope.identity_key.trim().to_ascii_lowercase();
+    let ch = if scope.chain.trim().eq_ignore_ascii_case("test") { "test" } else { "main" };
+    let key = format!("{}:wallet:{ch}:{}:{ik}", crate::account_metadata::KEY_ACCOUNT_TOMBSTONES, scope.account_index);
+    services
+        .durable
+        .get(&key)
+        .and_then(|raw| serde_json::from_str::<crate::account_metadata::AccountMetaTombstones>(&raw).ok())
+        .map(|ts| ts.imported_sources)
+        .unwrap_or_default()
 }
 
 fn load_account_map_locked(services: &AppServices, scope: &AccountScope) -> Result<BTreeMap<String, StoredLegacySource>, String> {
@@ -614,17 +830,34 @@ fn load_account_map_locked(services: &AppServices, scope: &AccountScope) -> Resu
     if let Ok(js_items) = decode_js_sources_json(services, scope) {
         for val in &js_items {
             if let Some(src) = convert_js_source(val, testnet) {
-                map.entry(src.id.clone()).or_insert(src);
+                let replace = map
+                    .get(&src.id)
+                    .map(|prev| src.updated_at > prev.updated_at)
+                    .unwrap_or(true);
+                if replace {
+                    map.insert(src.id.clone(), src);
+                }
             }
         }
+    }
+    let tombstones = imported_source_tombstones(services, scope);
+    if !tombstones.is_empty() {
+        map.retain(|id, src| {
+            let del_at = tombstones.get(id).copied().unwrap_or(0);
+            !(del_at > 0 && del_at >= src.updated_at)
+        });
     }
     Ok(map)
 }
 
-pub fn save_source_for_account(services: &AppServices, scope: &AccountScope, src: StoredLegacySource) -> Result<bool, String> {
+pub fn save_source_for_account(services: &AppServices, scope: &AccountScope, mut src: StoredLegacySource) -> Result<bool, String> {
     let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let now = now_ms();
+    if src.created_at <= 0 { src.created_at = now; }
+    src.updated_at = now;
+    let js_val = to_js_source_value(&src);
     let key = scope.storage_key();
-    services.durable.update_with(&key, |current| {
+    let existing = services.durable.update_with(&key, |current| {
         let mut map = match current {
             Some(raw) => decode_rust_account_map_raw(services, scope, &raw)?,
             None => BTreeMap::new(),
@@ -633,28 +866,53 @@ pub fn save_source_for_account(services: &AppServices, scope: &AccountScope, src
         map.insert(src.id.clone(), src);
         let encoded = encode_rust_account_map_raw(services, scope, &map)?;
         Ok((Some(encoded), existing))
-    })
+    })?;
+    // Also mirror into wire-compatible v2 per-source sealed `handcash.import.sources.v1` so
+    // saved imports replicate seamlessly across Rust Desktop, TS Desktop, and Mobile.
+    if let Some(js_item) = js_val {
+        let js_key = scope.js_storage_key();
+        let item_id = js_item.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let _ = services.durable.update_with(&js_key, |current| {
+            let mut items = match current {
+                Some(raw) => decode_js_sources_raw(services, scope, &raw).unwrap_or_default(),
+                None => Vec::new(),
+            };
+            items.retain(|v| v.get("id").and_then(|s| s.as_str()) != Some(item_id.as_str()));
+            items.push(js_item.clone());
+            let encoded = encode_js_sources_raw(services, scope, &items)?;
+            Ok((Some(encoded), ()))
+        });
+    }
+    services.schedule_account_metadata_sync();
+    Ok(existing)
 }
 
 /// Delete a saved legacy import source from both Rust and JS durable stores for this account.
 pub fn remove_source_for_account(services: &AppServices, scope: &AccountScope, id: &str) -> Result<bool, String> {
     let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let key = scope.storage_key();
-    let mut removed = services.durable.update_with(&key, |current| {
-        let Some(raw) = current else {
-            return Ok((None, false));
-        };
-        let mut rust_map = decode_rust_account_map_raw(services, scope, &raw)?;
-        if rust_map.remove(id).is_none() {
-            return Ok((Some(raw), false));
+    let mut removed = false;
+    for key in scope.storage_key_candidates() {
+        let key_removed = services.durable.update_with(&key, |current| {
+            let Some(raw) = current else {
+                return Ok((None, false));
+            };
+            let Ok(mut rust_map) = decode_rust_account_map_raw(services, scope, &raw) else {
+                return Ok((Some(raw), false));
+            };
+            if rust_map.remove(id).is_none() {
+                return Ok((Some(raw), false));
+            }
+            if rust_map.is_empty() {
+                Ok((None, true))
+            } else {
+                let encoded = encode_rust_account_map_raw(services, scope, &rust_map)?;
+                Ok((Some(encoded), true))
+            }
+        })?;
+        if key_removed {
+            removed = true;
         }
-        if rust_map.is_empty() {
-            Ok((None, true))
-        } else {
-            let encoded = encode_rust_account_map_raw(services, scope, &rust_map)?;
-            Ok((Some(encoded), true))
-        }
-    })?;
+    }
     for storage_key in scope.js_storage_candidate_keys() {
         let js_removed = services.durable.update_with(&storage_key, |current| {
             let Some(raw) = current else {
@@ -678,6 +936,17 @@ pub fn remove_source_for_account(services: &AppServices, scope: &AccountScope, i
         if js_removed {
             removed = true;
         }
+    }
+    if removed {
+        crate::account_metadata::record_account_tombstone(
+            &services.durable,
+            &scope.chain,
+            scope.account_index,
+            &scope.identity_key,
+            "importedSources",
+            id,
+        );
+        services.schedule_account_metadata_sync();
     }
     Ok(removed)
 }
@@ -1311,6 +1580,7 @@ pub fn parse_import_secret(
     let mut keys: Vec<DerivedLegacyKey> = Vec::new();
     let mut seen = BTreeSet::new();
     let mut handcash_shares: Option<(String, String)> = None;
+    let js_secret: Option<serde_json::Value>;
     let mut push_key = |sk: SecretKeyBytes, path: String, net: bool| -> Result<(), String> {
         let addr = sk.p2pkh_address(net).map_err(|e| e.to_string())?;
         if seen.insert(addr.clone()) {
@@ -1338,9 +1608,16 @@ pub fn parse_import_secret(
                 let (sk, wif_testnet) = parse_wif(tok)?;
                 push_key(sk, format!("wif[{idx}]"), wif_testnet)?;
             }
+            js_secret = Some(serde_json::json!({ "kind": "wif", "wifs": tokens }));
         }
         ImportSourceKind::Phrase | ImportSourceKind::Twetch => {
             keys = derive_phrase_keys(&fields.primary, &fields.passphrase, testnet)?;
+            let norm_phrase = fields.primary.trim().to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+            js_secret = Some(serde_json::json!({
+                "kind": kind.as_str(),
+                "mnemonic": norm_phrase,
+                "passphrase": fields.passphrase,
+            }));
         }
         ImportSourceKind::HandCash => {
             let mut xprvs = extract_extended_keys(&fields.primary);
@@ -1354,21 +1631,26 @@ pub fn parse_import_secret(
             let second = xprvs[1].clone();
             let mut keyring = HandCashKeyring::from_extended_keys(&first, &second)?;
             keys = keyring.derive_initial_keys(testnet)?;
+            js_secret = Some(serde_json::json!({ "kind": "handcash", "first": first, "second": second }));
             handcash_shares = Some((first, second));
         }
         ImportSourceKind::Yours => {
             let val: serde_json::Value = serde_json::from_str(fields.primary.trim())
                 .map_err(|_| "Yours backup must be valid JSON.".to_string())?;
-            for field_name in ["payPk", "ordPk", "identityPk"] {
+            let mut yours_keys = Vec::new();
+            for (field_name, role) in [("payPk", "pay"), ("ordPk", "ord"), ("identityPk", "identity")] {
                 if let Some(wif) = val.get(field_name).and_then(|v| v.as_str()) {
                     if !wif.trim().is_empty() {
                         let (sk, wif_testnet) = parse_wif(wif)?;
                         push_key(sk, format!("yours:{field_name}"), wif_testnet)?;
+                        yours_keys.push(serde_json::json!({ "role": role, "wif": wif.trim(), "path": null }));
                     }
                 }
             }
+            let mut yours_mnemonic: Option<String> = None;
             if let Some(phrase) = val.get("mnemonic").and_then(|v| v.as_str()) {
                 if !phrase.trim().is_empty() {
+                    yours_mnemonic = Some(phrase.trim().to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" "));
                     for dk in derive_phrase_keys(phrase, &fields.passphrase, testnet)? {
                         if seen.insert(dk.address.clone()) {
                             keys.push(dk);
@@ -1379,6 +1661,11 @@ pub fn parse_import_secret(
             if keys.is_empty() {
                 return Err("No payPk, ordPk, or mnemonic found in Yours backup JSON.".into());
             }
+            js_secret = Some(serde_json::json!({
+                "kind": "yours",
+                "mnemonic": yours_mnemonic,
+                "keys": yours_keys,
+            }));
         }
     }
 
@@ -1394,7 +1681,8 @@ pub fn parse_import_secret(
         format!("{} ({short})", kind.label())
     };
     let id = format!("legacy-{}-{}", kind.as_str(), &first_addr[..first_addr.len().min(10)]);
-    let mut checkpoint = ScanCheckpoint { updated_at_ms: now_ms(), ..Default::default() };
+    let now = now_ms();
+    let mut checkpoint = ScanCheckpoint { updated_at_ms: now, ..Default::default() };
     for k in &keys {
         checkpoint.verified_paths.insert(k.path.clone(), k.address.clone());
     }
@@ -1404,6 +1692,9 @@ pub fn parse_import_secret(
         label,
         handle: None,
         testnet,
+        created_at: now,
+        updated_at: now,
+        js_secret,
         keys,
         handcash_shares,
         cash_utxos: Vec::new(),

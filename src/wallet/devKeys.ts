@@ -54,15 +54,35 @@ import {
 } from './walletRuntime'
 
 import { estimateBsvFeeSats } from './feeModel'
+import {
+  defaultHandCashWalletStorageIdentityKey,
+  isCompressedSecp256k1Hex,
+  knownWalletStorageIdentityKeyForUrl,
+  walletStorageServiceIdForChain,
+} from './handcashTrustRoot'
+import {
+  resolveServiceEndpoint,
+  resolveWalletStorageEndpoint,
+  subscribeServiceDirectory,
+} from './serviceDirectory'
 
 export const DEV_KEY_PROTOCOL: WalletProtocol = [2, 'handcash server wallet']
 const PAGE = 1000
 
 const KEY = storageRegistry.devKeys.key
 
-/** HandCash's own Toolbox storage server (BRC-CLOUD workers/handcash-wallet-storage), for new keys. */
+/** Pinned HandCash Toolbox storage identity public key for new keys. */
+export function defaultDevWalletStorageIdentityKey(chain: ActiveWallet['chain']): string {
+  return defaultHandCashWalletStorageIdentityKey(chain)
+}
+
+/** Resolved HTTPS endpoint for HandCash's own Toolbox storage server (via BRC-211 / modular resolver). */
 export function defaultDevWalletStorageUrl(chain: ActiveWallet['chain']): string {
-  return `https://handcash-wallet-storage${chain === 'main' ? '' : '-test'}.bcryderman.workers.dev`
+  return resolveServiceEndpoint({
+    identityKey: defaultHandCashWalletStorageIdentityKey(chain),
+    serviceType: walletStorageServiceIdForChain(chain),
+    chain,
+  }).url
 }
 
 /**
@@ -96,7 +116,10 @@ export type DevKeyMaterial =
   | { kind: 'bap'; bapId: string; seq: number }
 
 export type DevKeyWallet = {
-  storageUrl: string
+  /** Pinned storage service identity public key (source of truth for identity-routed storage). */
+  storageIdentityKey?: string
+  /** Legacy/custom HTTPS endpoint URL (preserved for third-party/Babbage servers or fallback). */
+  storageUrl?: string
   pendingFunds: PendingDevFund[]
   pendingRecover: PendingDevRecover | null
 }
@@ -249,6 +272,11 @@ onAccountMetadataImported((_owner, doc) => {
   if (doc.devKeys !== undefined) notify()
 })
 
+subscribeServiceDirectory(() => {
+  opened.clear()
+  notify()
+})
+
 type V1Ledger = {
   v: 1
   generation: number
@@ -303,14 +331,39 @@ function v1Funds(raw: V1Ledger, active: ActiveWallet): PendingDevFund[] {
   return funds
 }
 
+/**
+ * Normalize a persisted DevKeyWallet: heal known HandCash storage URLs
+ * (including legacy `wallet-storage.handcash.io` and `workers.dev`) to their
+ * pinned `storageIdentityKey`, while preserving third-party/Babbage URLs verbatim.
+ */
+function normalizeDevKeyWallet(wallet: DevKeyWallet): DevKeyWallet {
+  const explicitKey =
+    typeof wallet.storageIdentityKey === 'string' && isCompressedSecp256k1Hex(wallet.storageIdentityKey)
+      ? wallet.storageIdentityKey.trim().toLowerCase()
+      : undefined
+  const rawUrl =
+    typeof wallet.storageUrl === 'string' && wallet.storageUrl.trim()
+      ? wallet.storageUrl.trim()
+      : undefined
+  const knownKey = knownWalletStorageIdentityKeyForUrl(rawUrl)
+  const storageIdentityKey = explicitKey ?? knownKey ?? undefined
+  const storageUrl = storageIdentityKey && knownKey !== null ? undefined : rawUrl
+  return {
+    ...(storageIdentityKey ? { storageIdentityKey } : {}),
+    ...(storageUrl ? { storageUrl } : {}),
+    pendingFunds: Array.isArray(wallet.pendingFunds) ? wallet.pendingFunds : [],
+    pendingRecover: wallet.pendingRecover ?? null,
+  }
+}
+
 /** v1/v2 held one server wallet at keyID = generation: it is that numbered key. */
 function migrate(raw: V1Ledger | V2Ledger, active: ActiveWallet): DevKeyLedger {
-  const wallet: DevKeyWallet = {
+  const wallet = normalizeDevKeyWallet({
     storageUrl: (raw.v === 2 && raw.storageUrl) || babbageDevWalletStorageUrl(active.chain),
     pendingFunds:
       raw.v === 1 ? v1Funds(raw, active) : Array.isArray(raw.pendingFunds) ? raw.pendingFunds : [],
     pendingRecover: raw.pendingRecover ?? null,
-  }
+  })
   return {
     v: 3,
     next: raw.generation + 1,
@@ -325,7 +378,11 @@ export function readDevKeyLedger(active: ActiveWallet): DevKeyLedger {
   try {
     const parsed = JSON.parse(raw) as DevKeyLedger | V1Ledger | V2Ledger
     if (parsed.v === 3) {
-      return Array.isArray(parsed.keys) && Number.isInteger(parsed.next) ? parsed : empty
+      if (!Array.isArray(parsed.keys) || !Number.isInteger(parsed.next)) return empty
+      return {
+        ...parsed,
+        keys: parsed.keys.map((k) => (k.wallet ? { ...k, wallet: normalizeDevKeyWallet(k.wallet) } : k)),
+      }
     }
     if ((parsed.v === 1 || parsed.v === 2) && Number.isInteger(parsed.generation)) {
       return migrate(parsed, active)
@@ -411,7 +468,7 @@ export async function generateDevKey(runtime: WalletRuntime): Promise<number> {
   const n = ledger.next
   const material: DevKeyMaterial = { kind: 'derived' }
   const wallet: DevKeyWallet = {
-    storageUrl: defaultDevWalletStorageUrl(active.chain),
+    storageIdentityKey: defaultHandCashWalletStorageIdentityKey(active.chain),
     pendingFunds: [],
     pendingRecover: null,
   }
@@ -450,9 +507,11 @@ export function exportDevKeyConfig(runtime: WalletRuntime, n: number): string {
   const record = requireRecord(active, n)
   const key = requireKey(runtime, record)
   console.info(`[dev-key] exported key=${n}`)
+  const resolved = record.wallet ? resolveWalletStorageEndpoint(record.wallet, active.chain) : null
   const lines = [
     `SERVER_PRIVATE_KEY=${key.toHex().padStart(64, '0')}`,
-    ...(record.wallet ? [`WALLET_STORAGE_URL=${record.wallet.storageUrl}`] : []),
+    ...(resolved?.identityKey ? [`WALLET_STORAGE_IDENTITY_KEY=${resolved.identityKey}`] : []),
+    ...(resolved?.url ? [`WALLET_STORAGE_URL=${resolved.url}`] : []),
     `BSV_NETWORK=${active.chain === 'main' ? 'main' : 'test'}`,
   ]
   if (record.material.kind === 'bap') lines.push(`BAP_ID=${record.material.bapId}`)
@@ -534,7 +593,8 @@ function exclusive<T>(task: () => Promise<T>): Promise<T> {
 }
 
 function slot(active: ActiveWallet, n: number, wallet: DevKeyWallet): string {
-  return `${active.chain}:${active.identityKey}:${n}:${wallet.storageUrl}`
+  const resolved = resolveWalletStorageEndpoint(wallet, active.chain)
+  return `${active.chain}:${active.identityKey}:${n}:${resolved.identityKey ?? ''}:${resolved.url}`
 }
 
 /** The opened wallet holds the server key; it does not outlive an unlock. */
@@ -572,21 +632,44 @@ async function openDevWallet(runtime: WalletRuntime, n: number): Promise<WalletI
         import('@handcash/wallet-engine'),
         import('./cryptoBackend'),
       ])
+      const resolved = resolveWalletStorageEndpoint(config, active.chain)
+      const candidates =
+        resolved.candidates.length > 0 ? resolved.candidates : resolved.url ? [resolved.url] : []
+      if (candidates.length === 0) {
+        throw new Error(`No wallet storage endpoint resolved for Key ${n}`)
+      }
+      const storageOpts = resolved.identityKey
+        ? {
+            serverIdentityKey: resolved.identityKey,
+            storageIdentityKey: resolved.identityKey,
+          }
+        : undefined
       const keyDeriver = new CachedKeyDeriver(rootKey)
-      const storage = new WalletStorageManager(keyDeriver.identityKey)
-      const server = new Wallet({
-        chain: active.chain,
-        keyDeriver,
-        storage,
-        services: active.services,
-        scriptVerifier: walletCryptoBackend(active.chain),
-        actionBatchMode: 'legacy',
-      })
-      await storage.addWalletStorageProvider(new StorageClient(server, config.storageUrl))
-      await storage.makeAvailable()
-      const ms = Date.now() - started
-      if (ms >= 250) console.info(`[dev-key] open done ${ms}ms`)
-      return server as WalletInterface
+      let lastError: unknown
+      for (const candidateUrl of candidates) {
+        const storage = new WalletStorageManager(keyDeriver.identityKey)
+        const server = new Wallet({
+          chain: active.chain,
+          keyDeriver,
+          storage,
+          services: active.services,
+          scriptVerifier: walletCryptoBackend(active.chain),
+          actionBatchMode: 'legacy',
+        })
+        try {
+          const client = storageOpts
+            ? new StorageClient(server, candidateUrl, storageOpts)
+            : new StorageClient(server, candidateUrl)
+          await storage.addWalletStorageProvider(client)
+          await storage.makeAvailable()
+          const ms = Date.now() - started
+          if (ms >= 250) console.info(`[dev-key] open done ${ms}ms`)
+          return server as WalletInterface
+        } catch (err) {
+          lastError = err
+        }
+      }
+      throw lastError instanceof Error ? lastError : new Error(errorText(lastError))
     })()
     opened.set(key, wallet)
     wallet.catch(() => opened.delete(key))
@@ -636,6 +719,7 @@ export function listDevKeys(runtime: WalletRuntime): DevKeyView[] {
   return readDevKeyLedger(active).keys.map((record) => {
     const key = record.wallet ? slot(active, record.n, record.wallet) : null
     const refreshingNow = key != null && refreshing.has(key)
+    const resolved = record.wallet ? resolveWalletStorageEndpoint(record.wallet, active.chain) : null
     return {
       n: record.n,
       publicKey: privateKeyOf(runtime, record)?.toPublicKey().toString() ?? null,
@@ -654,10 +738,10 @@ export function listDevKeys(runtime: WalletRuntime): DevKeyView[] {
           }
         : null,
       wallet:
-        record.wallet && key
+        record.wallet && key && resolved
           ? {
               status: devWalletStatus(record.wallet, summaries.get(key), refreshingNow),
-              storageHost: hostOf(record.wallet.storageUrl),
+              storageHost: hostOf(resolved.url),
               refreshing: refreshingNow,
             }
           : null,

@@ -215,6 +215,18 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             ON spending_keys (role, derivation_index DESC) WHERE derivation_index IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_spending_keys_state
             ON spending_keys (lifecycle_state, hygiene_tier);
+
+        -- Cross-device validated BNT/IPT token transactions (compact verdicts only).
+        CREATE TABLE IF NOT EXISTS validated_tokens (
+            asset_id TEXT NOT NULL,
+            txid TEXT NOT NULL,
+            deploy_txid TEXT,
+            deploy_vout INTEGER,
+            verified_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (asset_id, txid)
+        );
+        CREATE INDEX IF NOT EXISTS idx_validated_tokens_asset
+            ON validated_tokens (asset_id);
         ",
     )?;
     ensure_column(conn, "transactions", "failure_reason", "TEXT")?;

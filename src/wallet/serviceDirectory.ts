@@ -13,24 +13,30 @@
  * - Strict `https://` validation for all discovered endpoints.
  * - Never overrides a user's explicit custom (non-HandCash) backup host.
  */
-import { PrivateKey, Signature, Utils } from '@bsv/sdk'
+import { PrivateKey, PublicKey, Signature, Utils } from '@bsv/sdk'
 import { storageRegistry } from '../storage/registry'
 import { durableGetItem, durableSetItem } from './durableStorage'
 import { isNetworkDisabled } from './networkPrefs'
 import { timeoutSignal } from './timing'
 import {
+  BOOTSTRAP_WALLET_STORAGE_ENDPOINTS_BY_IDENTITY,
   HANDCASH_BACKUP_SERVICE_ID,
   HANDCASH_BACKUP_SERVICE_IDENTITY_KEY,
   HANDCASH_PINNED_ROOT_KEYS,
   KNOWN_HANDCASH_BACKUP_ORIGINS,
   isCompressedSecp256k1Hex,
+  knownWalletStorageIdentityKeyForUrl,
   normalizeHttpsServiceBaseUrl,
   verifyTrustRootOrCompactSignature,
+  walletStorageServiceIdForChain,
 } from './handcashTrustRoot'
 import { PUBLIC_BRC_CLOUD_ORIGIN } from './walletConfig'
 
 const STORAGE_KEY = storageRegistry.serviceDirectory.key
+const REACHABILITY_STORAGE_KEY = storageRegistry.reachabilityManifests.key
 const DIRECTORY_PATH = '/.well-known/handcash-service.json'
+const REACHABILITY_DOMAIN = 'bsv-reachability-v1'
+const REACHABILITY_READER_VERSION = 1
 const MAX_DIRECTORY_BYTES = 32 * 1024
 const REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000
 const FETCH_TIMEOUT_MS = 6_000
@@ -551,4 +557,494 @@ export async function refreshHandCashServiceDirectory(
 export function resetServiceDirectoryCacheForTests(): void {
   cached = undefined
   inFlightRefresh = null
+  reachabilityCache = undefined
+  endpointProviders.length = 0
+}
+
+// ── BRC-211 Signed Reachability Manifests ────────────────────────────────────
+
+export type ReachabilityEndpointKind = 'bsv' | 'onion' | 'https' | 'ip' | 'ipfs' | 'nostr' | (string & {})
+
+export type ReachabilityEndpoint = {
+  kind: ReachabilityEndpointKind
+  url: string
+  priority?: number
+}
+
+export type ReachabilityManifestPayload = {
+  v: number
+  service: string
+  seq: number
+  updated_at: number
+  endpoints: ReachabilityEndpoint[]
+  min_reader?: number
+  [extra: string]: unknown
+}
+
+export type ReachabilityVerifyResult =
+  | { ok: true; manifest: ReachabilityManifestPayload; reason: 'valid'; signer: string }
+  | { ok: false; manifest?: ReachabilityManifestPayload; reason: string }
+
+const REACHABILITY_KIND_RANK: Record<string, number> = {
+  bsv: 0,
+  onion: 1,
+  https: 2,
+  ip: 3,
+  ipfs: 4,
+  nostr: 5,
+}
+
+function toBase64UrlNoPad(bytes: number[]): string {
+  return Utils.toBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
+}
+
+function fromBase64UrlNoPad(raw: string): number[] | null {
+  if (!raw || !/^[A-Za-z0-9_-]+$/.test(raw)) return null
+  const padded = raw.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (raw.length % 4)) % 4)
+  try {
+    return Utils.toArray(padded, 'base64')
+  } catch {
+    return null
+  }
+}
+
+/**
+ * BRC-211 §5 canonical JSON: recursively sorted object keys, no whitespace,
+ * raw UTF-8 non-ASCII, and integer-only safe numbers.
+ */
+export function canonicalizeReachabilityJson(value: unknown): string {
+  if (value === null) return 'null'
+  if (typeof value === 'boolean') return value ? 'true' : 'false'
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value)) {
+      throw new Error('BRC-211 payload numbers must be safe integers')
+    }
+    return String(value)
+  }
+  if (typeof value === 'string') return JSON.stringify(value)
+  if (Array.isArray(value)) {
+    return '[' + value.map((item) => canonicalizeReachabilityJson(item)).join(',') + ']'
+  }
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>
+    const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort()
+    return '{' + keys.map((k) => `${JSON.stringify(k)}:${canonicalizeReachabilityJson(obj[k])}`).join(',') + '}'
+  }
+  throw new Error('Unsupported value in BRC-211 payload')
+}
+
+/** BRC-211 §6 signed message bytes: `bsv-reachability-v1 || 0x00 || canonical(P)`. */
+export function reachabilitySignedBytes(payload: ReachabilityManifestPayload): number[] {
+  const domain = Utils.toArray(REACHABILITY_DOMAIN, 'utf8')
+  const body = Utils.toArray(canonicalizeReachabilityJson(payload), 'utf8')
+  return [...domain, 0x00, ...body]
+}
+
+/** Sign a BRC-211 reachability manifest payload into `BASE64URL_NOPAD(wire_json).DER_SIG_HEX`. */
+export function signReachabilityManifest(
+  issuerPrivateKeyHex: string,
+  payload: ReachabilityManifestPayload,
+): string {
+  const priv = PrivateKey.fromHex(issuerPrivateKeyHex.trim())
+  const signed = reachabilitySignedBytes(payload)
+  const sig = priv.sign(signed)
+  const derHex = Utils.toHex(sig.toDER() as number[])
+  const wireBytes = Utils.toArray(JSON.stringify(payload), 'utf8')
+  return `${toBase64UrlNoPad(wireBytes)}.${derHex}`
+}
+
+/**
+ * BRC-211 §7 verification against one or more pinned issuer public keys
+ * (e.g. the service's own identity key or active HandCash trust root keys).
+ * Never throws.
+ */
+export function verifyReachabilityManifest(
+  token: string,
+  issuerKeyHex: string | readonly string[],
+  expectedService?: string,
+  minSeq?: number,
+): ReachabilityVerifyResult {
+  if (typeof token !== 'string') return { ok: false, reason: 'malformed manifest' }
+  const dot = token.lastIndexOf('.')
+  if (dot <= 0 || dot === token.length - 1) return { ok: false, reason: 'malformed manifest' }
+  const payloadB64 = token.slice(0, dot)
+  const sigHex = token.slice(dot + 1)
+  if (!sigHex || sigHex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(sigHex)) {
+    return { ok: false, reason: 'malformed manifest' }
+  }
+  const payloadBytes = fromBase64UrlNoPad(payloadB64)
+  if (!payloadBytes || payloadBytes.length > MAX_DIRECTORY_BYTES) {
+    return { ok: false, reason: 'malformed manifest' }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(Utils.toUTF8(payloadBytes))
+  } catch {
+    return { ok: false, reason: 'malformed manifest' }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, reason: 'malformed manifest' }
+  }
+  const manifest = parsed as ReachabilityManifestPayload
+  let signed: number[]
+  try {
+    signed = reachabilitySignedBytes(manifest)
+  } catch {
+    return { ok: false, reason: 'malformed manifest' }
+  }
+  let derSig: Signature
+  try {
+    derSig = Signature.fromDER(Utils.toArray(sigHex, 'hex'))
+  } catch {
+    return { ok: false, reason: 'manifest signature does not verify' }
+  }
+  const candidates = (Array.isArray(issuerKeyHex) ? issuerKeyHex : [issuerKeyHex])
+    .map((k) => k.trim().toLowerCase())
+    .filter((k) => isCompressedSecp256k1Hex(k))
+  let matchedSigner: string | null = null
+  for (const keyHex of candidates) {
+    try {
+      if (PublicKey.fromString(keyHex).verify(signed, derSig)) {
+        matchedSigner = keyHex
+        break
+      }
+    } catch {
+      // invalid curve point
+    }
+  }
+  if (!matchedSigner) {
+    return { ok: false, reason: 'manifest signature does not verify' }
+  }
+  if (typeof manifest.v !== 'number' || !Number.isInteger(manifest.v) || manifest.v < 1) {
+    return { ok: false, reason: 'unsupported manifest version' }
+  }
+  if ('min_reader' in manifest && manifest.min_reader !== undefined) {
+    if (typeof manifest.min_reader !== 'number' || !Number.isInteger(manifest.min_reader)) {
+      return { ok: false, reason: 'newer reader required' }
+    }
+    if (manifest.min_reader > REACHABILITY_READER_VERSION) {
+      return { ok: false, reason: 'newer reader required' }
+    }
+  }
+  if (typeof manifest.service !== 'string' || !manifest.service.trim() || !Array.isArray(manifest.endpoints)) {
+    return { ok: false, reason: 'malformed manifest' }
+  }
+  if (expectedService && manifest.service !== expectedService) {
+    return { ok: false, manifest, reason: 'manifest is for a different service' }
+  }
+  if (typeof manifest.seq !== 'number' || !Number.isInteger(manifest.seq)) {
+    return { ok: false, reason: 'malformed manifest' }
+  }
+  if (minSeq !== undefined) {
+    if (typeof minSeq !== 'number' || !Number.isFinite(minSeq) || manifest.seq < minSeq) {
+      return { ok: false, manifest, reason: 'manifest is older than the last-seen (rollback rejected)' }
+    }
+  }
+  return { ok: true, manifest, reason: 'valid', signer: matchedSigner }
+}
+
+/** BRC-211 §8 highest-valid-seq selection across candidate tokens. */
+export function selectCurrentReachabilityManifest(
+  tokens: readonly string[],
+  issuerKeyHex: string | readonly string[],
+  expectedService: string,
+  minSeq?: number,
+): { manifest: ReachabilityManifestPayload; token: string; signer: string } | null {
+  let best: { manifest: ReachabilityManifestPayload; token: string; signer: string } | null = null
+  for (const token of tokens) {
+    const res = verifyReachabilityManifest(token, issuerKeyHex, expectedService, minSeq)
+    if (!res.ok) continue
+    if (!best || res.manifest.seq > best.manifest.seq) {
+      best = { manifest: res.manifest, token, signer: res.signer }
+    }
+  }
+  return best
+}
+
+function normalizeReachabilityHttpsUrl(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  // BRC-211 §3 locators may omit the scheme (`host[:port][/path]`) or include `https://`.
+  const candidate = trimmed.includes('://') ? trimmed : `https://${trimmed}`
+  return normalizeHttpsServiceBaseUrl(candidate)
+}
+
+/** BRC-211 §10 endpoint ordering: filter allowed kinds, sort by `(priority, kind rank, url)`. */
+export function orderReachabilityEndpoints(
+  manifest: Pick<ReachabilityManifestPayload, 'endpoints'>,
+  allowedKinds: readonly string[] | null = ['https'],
+): ReachabilityEndpoint[] {
+  const allowed = allowedKinds ? new Set(allowedKinds) : null
+  return manifest.endpoints
+    .filter((ep) => ep && typeof ep.kind === 'string' && typeof ep.url === 'string' && ep.url.trim().length > 0)
+    .filter((ep) => !allowed || allowed.has(ep.kind))
+    .slice()
+    .sort((a, b) => {
+      const pa = typeof a.priority === 'number' && Number.isInteger(a.priority) ? a.priority : 100
+      const pb = typeof b.priority === 'number' && Number.isInteger(b.priority) ? b.priority : 100
+      if (pa !== pb) return pa - pb
+      const ra = REACHABILITY_KIND_RANK[a.kind] ?? 99
+      const rb = REACHABILITY_KIND_RANK[b.kind] ?? 99
+      if (ra !== rb) return ra - rb
+      return a.url < b.url ? -1 : a.url > b.url ? 1 : 0
+    })
+}
+
+type StoredReachabilityEntry = {
+  token: string
+  service: string
+  identityKey: string
+  seq: number
+  updatedAt: number
+}
+
+let reachabilityCache: Record<string, StoredReachabilityEntry> | null | undefined
+
+function reachabilitySlot(identityKey: string, service: string): string {
+  return `${identityKey.trim().toLowerCase()}:${service.trim()}`
+}
+
+function readReachabilityStore(): Record<string, StoredReachabilityEntry> {
+  if (reachabilityCache !== undefined) return reachabilityCache ?? {}
+  try {
+    const raw = durableGetItem(REACHABILITY_STORAGE_KEY)
+    if (!raw) {
+      reachabilityCache = {}
+      return reachabilityCache
+    }
+    const parsed = JSON.parse(raw) as Record<string, StoredReachabilityEntry>
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      reachabilityCache = {}
+      return reachabilityCache
+    }
+    reachabilityCache = parsed
+    return reachabilityCache
+  } catch {
+    reachabilityCache = {}
+    return reachabilityCache
+  }
+}
+
+function writeReachabilityStore(store: Record<string, StoredReachabilityEntry>): void {
+  reachabilityCache = store
+  durableSetItem(REACHABILITY_STORAGE_KEY, JSON.stringify(store))
+}
+
+function trustedSignersForServiceIdentity(identityKey: string, now = Date.now()): string[] {
+  const lower = identityKey.trim().toLowerCase()
+  const keys = new Set<string>()
+  if (isCompressedSecp256k1Hex(lower)) keys.add(lower)
+  // First-party HandCash services may also be signed by the pinned HandCash trust root.
+  const isKnownFirstParty =
+    lower in BOOTSTRAP_WALLET_STORAGE_ENDPOINTS_BY_IDENTITY ||
+    lower === HANDCASH_BACKUP_SERVICE_IDENTITY_KEY ||
+    lower === activeHandCashBackupServiceIdentityKey()
+  if (isKnownFirstParty) {
+    for (const root of activeTrustedRootKeys(now)) keys.add(root)
+  }
+  return [...keys]
+}
+
+/**
+ * Verify and persist a BRC-211 reachability manifest for `(identityKey, expectedService)`.
+ * Enforces a monotonic `seq` floor per slot so older manifests cannot roll back endpoints.
+ */
+export function applyReachabilityManifest(
+  token: string,
+  opts: {
+    identityKey: string
+    expectedService: string
+    trustedKeys?: readonly string[]
+    now?: number
+  },
+): ReachabilityVerifyResult {
+  const store = readReachabilityStore()
+  const slot = reachabilitySlot(opts.identityKey, opts.expectedService)
+  const existing = store[slot]
+  const trusted = opts.trustedKeys?.length
+    ? opts.trustedKeys
+    : trustedSignersForServiceIdentity(opts.identityKey, opts.now)
+  const res = verifyReachabilityManifest(token, trusted, opts.expectedService, existing?.seq)
+  if (!res.ok) return res
+  store[slot] = {
+    token,
+    service: opts.expectedService,
+    identityKey: opts.identityKey.trim().toLowerCase(),
+    seq: res.manifest.seq,
+    updatedAt: opts.now ?? Date.now(),
+  }
+  writeReachabilityStore(store)
+  emitDirectoryChange()
+  return res
+}
+
+/** Return the verified cached BRC-211 manifest for `(identityKey, expectedService)`, re-verifying on load. */
+export function getCachedReachabilityManifest(
+  identityKey: string,
+  expectedService: string,
+  trustedKeys?: readonly string[],
+): ReachabilityManifestPayload | null {
+  const store = readReachabilityStore()
+  const entry = store[reachabilitySlot(identityKey, expectedService)]
+  if (!entry) return null
+  const trusted = trustedKeys?.length
+    ? trustedKeys
+    : trustedSignersForServiceIdentity(identityKey)
+  const res = verifyReachabilityManifest(entry.token, trusted, expectedService)
+  return res.ok ? res.manifest : null
+}
+
+// ── Modular Identity → Endpoint Resolver ─────────────────────────────────────
+
+export type ServiceEndpointQuery = {
+  /** Compressed 33-byte secp256k1 identity public key of the target service. */
+  identityKey: string
+  /** BRC-211 / logical service id (e.g. `handcash-wallet-storage`, `handcash-brc39-backup`). */
+  serviceType: string
+  chain?: 'main' | 'test'
+  /** Optional legacy/custom HTTPS fallback when no signed/overlay record exists. */
+  fallbackUrl?: string | null
+}
+
+export type ServiceEndpointSource =
+  | 'reachability-manifest'
+  | 'service-directory'
+  | 'provider'
+  | 'bootstrap'
+  | 'legacy-url'
+
+export type ResolvedServiceEndpoint = {
+  identityKey: string | null
+  /** Highest-priority HTTPS base URL, or empty string if unresolved. */
+  url: string
+  /** Ordered, deduplicated candidate HTTPS base URLs to try. */
+  candidates: string[]
+  source: ServiceEndpointSource
+}
+
+/**
+ * Pluggable resolver provider hook (e.g. future BRC-88/BRC-24 SLAP overlay or
+ * BRC-180 `/manifest.json` lookup) registered without changing callers.
+ */
+export type ServiceEndpointProvider = {
+  name: string
+  resolve(query: ServiceEndpointQuery): string[] | null | undefined
+}
+
+const endpointProviders: ServiceEndpointProvider[] = []
+
+export function registerServiceEndpointProvider(provider: ServiceEndpointProvider): () => void {
+  endpointProviders.push(provider)
+  return () => {
+    const idx = endpointProviders.indexOf(provider)
+    if (idx >= 0) endpointProviders.splice(idx, 1)
+  }
+}
+
+function dedupeHttps(urls: Iterable<string | null | undefined>, allowBareLocator = false): string[] {
+  const out: string[] = []
+  for (const raw of urls) {
+    if (!raw) continue
+    const norm = allowBareLocator
+      ? normalizeReachabilityHttpsUrl(raw)
+      : normalizeHttpsServiceBaseUrl(raw)
+    if (norm && !out.includes(norm)) out.push(norm)
+  }
+  return out
+}
+
+/**
+ * Resolve HTTPS endpoint(s) for a service identity key through the modular chain:
+ * 1. Verified BRC-211 reachability manifest (signed by service key or pinned trust root).
+ * 2. Verified HandCash signed service directory (v1 `historyBackup` compatibility).
+ * 3. Registered pluggable providers (e.g. future BRC-88/24 SLAP overlay).
+ * 4. First-party bootstrap transport hint (still BRC-103/104 identity-pinned on connect).
+ * 5. Caller-supplied fallbackUrl (legacy/custom URL).
+ */
+export function resolveServiceEndpoint(query: ServiceEndpointQuery): ResolvedServiceEndpoint {
+  const identityKey = query.identityKey.trim().toLowerCase()
+  if (!isCompressedSecp256k1Hex(identityKey)) {
+    const legacy = dedupeHttps([query.fallbackUrl])
+    return { identityKey: null, url: legacy[0] ?? '', candidates: legacy, source: 'legacy-url' }
+  }
+
+  const manifest = getCachedReachabilityManifest(identityKey, query.serviceType)
+  if (manifest) {
+    const ordered = orderReachabilityEndpoints(manifest, ['https']).map((e) => e.url)
+    const candidates = dedupeHttps(ordered, true)
+    if (candidates.length > 0) {
+      return { identityKey, url: candidates[0]!, candidates, source: 'reachability-manifest' }
+    }
+  }
+
+  const dir = getCachedServiceDirectory()
+  if (
+    dir &&
+    dir.services.historyBackup.identityKey.toLowerCase() === identityKey &&
+    query.serviceType === HANDCASH_BACKUP_SERVICE_ID
+  ) {
+    const candidates = dedupeHttps([
+      dir.services.historyBackup.baseUrl,
+      ...(dir.services.historyBackup.fallbackUrls ?? []),
+    ])
+    if (candidates.length > 0) {
+      return { identityKey, url: candidates[0]!, candidates, source: 'service-directory' }
+    }
+  }
+
+  for (const provider of endpointProviders) {
+    try {
+      const found = provider.resolve({ ...query, identityKey })
+      const candidates = dedupeHttps(found ?? [])
+      if (candidates.length > 0) {
+        return { identityKey, url: candidates[0]!, candidates, source: 'provider' }
+      }
+    } catch {
+      // A failing provider never blocks later resolvers.
+    }
+  }
+
+  const bootstrap = dedupeHttps(BOOTSTRAP_WALLET_STORAGE_ENDPOINTS_BY_IDENTITY[identityKey] ?? [])
+  if (bootstrap.length > 0) {
+    return { identityKey, url: bootstrap[0]!, candidates: bootstrap, source: 'bootstrap' }
+  }
+
+  const fallback = dedupeHttps([query.fallbackUrl])
+  return {
+    identityKey,
+    url: fallback[0] ?? '',
+    candidates: fallback,
+    source: 'legacy-url',
+  }
+}
+
+/**
+ * Resolve a developer-key wallet storage target from its persisted identity key
+ * (or heal a previously saved HandCash storage URL to its identity key).
+ */
+export function resolveWalletStorageEndpoint(
+  wallet: { storageIdentityKey?: string | null; storageUrl?: string | null },
+  chain: 'main' | 'test',
+): ResolvedServiceEndpoint {
+  const explicitKey =
+    typeof wallet.storageIdentityKey === 'string' && isCompressedSecp256k1Hex(wallet.storageIdentityKey)
+      ? wallet.storageIdentityKey.trim().toLowerCase()
+      : null
+  const healedKey = explicitKey ?? knownWalletStorageIdentityKeyForUrl(wallet.storageUrl)
+  if (healedKey) {
+    const isKnownLegacyUrl = knownWalletStorageIdentityKeyForUrl(wallet.storageUrl) !== null
+    return resolveServiceEndpoint({
+      identityKey: healedKey,
+      serviceType: walletStorageServiceIdForChain(chain),
+      chain,
+      fallbackUrl: isKnownLegacyUrl ? null : wallet.storageUrl,
+    })
+  }
+  const legacy = dedupeHttps([wallet.storageUrl])
+  return {
+    identityKey: null,
+    url: legacy[0] ?? '',
+    candidates: legacy,
+    source: 'legacy-url',
+  }
 }

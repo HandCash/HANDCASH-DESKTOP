@@ -26,6 +26,7 @@ export type DeployRecord = { assetId: string; txid: string; vout: number }
 
 const memoryTxs = new Map<string, Transaction>()
 const memoryValid = new Set<string>()
+const memoryDeploys = new Map<string, DeployRecord>()
 const memoryBacking = new Map<string, BntBackingProof>()
 const memoryDeposits = new Map<string, string>()
 let opening: Promise<IDBDatabase> | null = null
@@ -137,11 +138,22 @@ export async function markBntValidated(txids: readonly string[], assetId: string
 }
 
 export async function putBntDeployRecord(record: DeployRecord): Promise<void> {
-  await request(DEPLOYS, 'readwrite', (s) => s.put(record)).catch(() => {})
+  const normalized: DeployRecord = {
+    assetId: record.assetId.toLowerCase(),
+    txid: record.txid.toLowerCase(),
+    vout: record.vout,
+  }
+  memoryDeploys.set(normalized.assetId, normalized)
+  await request(DEPLOYS, 'readwrite', (s) => s.put(normalized)).catch(() => {})
 }
 
 export async function getBntDeployRecord(assetId: string): Promise<DeployRecord | null> {
-  return (await request<DeployRecord>(DEPLOYS, 'readonly', (s) => s.get(assetId.toLowerCase())).catch(() => undefined)) ?? null
+  const key = assetId.toLowerCase()
+  const cached = memoryDeploys.get(key)
+  if (cached) return cached
+  const found = (await request<DeployRecord>(DEPLOYS, 'readonly', (s) => s.get(key)).catch(() => undefined)) ?? null
+  if (found) memoryDeploys.set(key, found)
+  return found
 }
 
 /** Keep a burial proof the caller has checked against the backed transaction `txid`, and the deposit (`backingDepositKey`) it backs. */
@@ -176,10 +188,108 @@ export async function getBntBacking(txid: string): Promise<BntBackingProof | nul
   return proof
 }
 
+export type ReplicatedBntValidationSnapshot = {
+  /** assetId -> validated txids on a sibling device of the same vault. */
+  validated: Record<string, string[]>
+  /** assetId -> deploy outpoint (`txid`, `vout`). */
+  deploys: Record<string, { txid: string; vout: number }>
+}
+
+/**
+ * Export compact validated `(assetId, txid)` token verdicts and deploy pointers
+ * for same-vault cross-device replication (zero raw EF transaction blobs).
+ */
+export async function exportValidatedBntForSync(): Promise<ReplicatedBntValidationSnapshot> {
+  const byAsset = new Map<string, Set<string>>()
+  const addValid = (rawKey: string) => {
+    const sep = rawKey.indexOf(':')
+    if (sep <= 0) return
+    const txid = rawKey.slice(0, sep).trim().toLowerCase()
+    const assetId = rawKey.slice(sep + 1).trim().toLowerCase()
+    if (!/^[0-9a-f]{64}$/.test(txid) || !assetId) return
+    let set = byAsset.get(assetId)
+    if (!set) {
+      set = new Set()
+      byAsset.set(assetId, set)
+    }
+    set.add(txid)
+  }
+  for (const k of memoryValid) addValid(k)
+  const diskValid = await request<ValidRecord[]>(VALID, 'readonly', (s) => s.getAll()).catch(() => undefined)
+  if (Array.isArray(diskValid)) {
+    for (const rec of diskValid) if (typeof rec?.key === 'string') addValid(rec.key)
+  }
+
+  const deploys: Record<string, { txid: string; vout: number }> = {}
+  for (const [assetId, rec] of memoryDeploys.entries()) {
+    deploys[assetId] = { txid: rec.txid, vout: rec.vout }
+  }
+  const diskDeploys = await request<DeployRecord[]>(DEPLOYS, 'readonly', (s) => s.getAll()).catch(() => undefined)
+  if (Array.isArray(diskDeploys)) {
+    for (const rec of diskDeploys) {
+      if (typeof rec?.assetId === 'string' && typeof rec?.txid === 'string' && Number.isInteger(rec?.vout)) {
+        deploys[rec.assetId.toLowerCase()] = { txid: rec.txid.toLowerCase(), vout: rec.vout }
+      }
+    }
+  }
+
+  const validated: Record<string, string[]> = {}
+  for (const [assetId, set] of byAsset.entries()) {
+    validated[assetId] = [...set].sort()
+  }
+  return { validated, deploys }
+}
+
+/**
+ * Merge validated BNT/IPT token verdicts from a sibling device of the same vault
+ * so `isBntValidated` / `walkBnt` skips re-validating already-proven token history.
+ */
+export async function importValidatedBntFromSync(
+  incoming: Partial<ReplicatedBntValidationSnapshot> | null | undefined,
+): Promise<{ importedTxids: number; importedDeploys: number }> {
+  if (!incoming || typeof incoming !== 'object') return { importedTxids: 0, importedDeploys: 0 }
+  let importedTxids = 0
+  let importedDeploys = 0
+  if (incoming.validated && typeof incoming.validated === 'object') {
+    for (const [rawAsset, txids] of Object.entries(incoming.validated)) {
+      const assetId = rawAsset.trim().toLowerCase()
+      if (!assetId || !Array.isArray(txids)) continue
+      const fresh: string[] = []
+      for (const rawTx of txids) {
+        if (typeof rawTx !== 'string') continue
+        const txid = rawTx.trim().toLowerCase()
+        if (!/^[0-9a-f]{64}$/.test(txid)) continue
+        if (!memoryValid.has(validKey(txid, assetId))) {
+          fresh.push(txid)
+        }
+      }
+      if (fresh.length > 0) {
+        await markBntValidated(fresh, assetId)
+        importedTxids += fresh.length
+      }
+    }
+  }
+  if (incoming.deploys && typeof incoming.deploys === 'object') {
+    for (const [rawAsset, rec] of Object.entries(incoming.deploys)) {
+      const assetId = rawAsset.trim().toLowerCase()
+      if (!assetId || !rec || typeof rec !== 'object') continue
+      const txid = typeof rec.txid === 'string' ? rec.txid.trim().toLowerCase() : ''
+      const vout = Number(rec.vout)
+      if (!/^[0-9a-f]{64}$/.test(txid) || !Number.isInteger(vout) || vout < 0) continue
+      if (!memoryDeploys.has(assetId)) {
+        await putBntDeployRecord({ assetId, txid, vout })
+        importedDeploys += 1
+      }
+    }
+  }
+  return { importedTxids, importedDeploys }
+}
+
 export function resetBntStoreForTests(): void {
   opening = null
   memoryTxs.clear()
   memoryValid.clear()
+  memoryDeploys.clear()
   memoryBacking.clear()
   memoryDeposits.clear()
 }

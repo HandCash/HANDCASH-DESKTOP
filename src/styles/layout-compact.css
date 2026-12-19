@@ -912,6 +912,9 @@ html:is(.platform-mobile, .layout-compact) .nav-breadcrumb-head .nav-breadcrumb-
 html:is(.platform-mobile, .layout-compact) .connected-panel-head:not(.wallet-hero-head) .wallet-nav-chrome-btn svg {
   width: 17px;
   height: 17px;
+  min-width: 17px;
+  min-height: 17px;
+  flex-shrink: 0;
 }
 
 /* Request dock: flush square joins; outer radius lives on the bar/slots. */

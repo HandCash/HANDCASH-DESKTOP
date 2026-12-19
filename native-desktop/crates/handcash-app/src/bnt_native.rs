@@ -3504,6 +3504,12 @@ fn plan_transfer_bnt(
         .find(|d| deploy_matches_asset_id(d, &asset_id))
         .cloned()
         .ok_or_else(|| BntRefusal::new("not-held", "This wallet does not know that asset."))?;
+    if deploy.fields.mode == BntMode::Countersign || deploy.countersigned {
+        return Err(BntRefusal::new(
+            "unsupported-mode",
+            "Countersigned IPT assets must be transferred via transferCountersignedAsset.",
+        ));
+    }
     let amount = match (deploy.fields.kind, body.get("amount")) {
         (BntKind::Item, None | Some(Value::Null)) => 1,
         (_, raw) => parse_positive_u64(raw, "amount")?,
@@ -4383,6 +4389,7 @@ pub fn transfer_bnt_asset(
             source_beef: None,
         });
     }
+    let is_burn = recipient.eq_ignore_ascii_case(BNT_BURN_HOLDER);
     let sent = match services.engine.runtime_handle().block_on(async {
         crate::native_services::ensure_holding_fresh(services).await?;
         services
@@ -4394,7 +4401,11 @@ pub fn transfer_bnt_asset(
                     custom_inputs,
                     outputs,
                     new_outputs: extra_new_outputs,
-                    description: format!("Send {label} (BNT)"),
+                    description: if is_burn {
+                        format!("Burn {label} (BNT)")
+                    } else {
+                        format!("Send {label} (BNT)")
+                    },
                     tx_type: "transfer-bnt".to_string(),
                     app_origin: origin.clone(),
                     sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
@@ -4545,7 +4556,11 @@ pub fn transfer_bnt_asset(
             "txid": sent.txid,
             "sats": 0,
             "status": "complete",
-            "description": format!("Sent {label}"),
+            "description": if is_burn {
+                format!("Burned {label}")
+            } else {
+                format!("Sent {label}")
+            },
             "counterparty": recipient,
             "at": activity_at,
             "item": transfer_item_payload,
@@ -4691,7 +4706,88 @@ fn deliver_bnt_transfer_to_peer_box(
     })
 }
 
-/// Burn open BNT units or an item by sending to `BNT_BURN_HOLDER` (matching TS `burnBntAsset`).
+fn resolve_burn_target(
+    services: &AppServices,
+    summary: &SessionSummary,
+    body: &Value,
+) -> Result<(BntMode, String), BntRefusal> {
+    let raw_asset_id = body
+        .get("assetId")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase().replace('.', "_"))
+        .unwrap_or_default();
+    if !is_countersigned_asset_id(&raw_asset_id) {
+        return Err(BntRefusal::new(
+            "bad-asset-args",
+            "This token cannot be burned: assetId must be a 40-hex BNT asset id or an IPT asset id (<txid>_<vout>).",
+        ));
+    }
+    let ledger = load_effective_ledger(services, summary);
+    let Some(deploy) = ledger
+        .deploys
+        .iter()
+        .find(|d| deploy_matches_asset_id(d, &raw_asset_id))
+        .cloned()
+    else {
+        let has_held_row = ledger.rows.iter().any(|r| {
+            !r.spent
+                && r.asset_id
+                    .trim()
+                    .to_ascii_lowercase()
+                    .replace('.', "_")
+                    == raw_asset_id
+        });
+        if has_held_row {
+            return Err(BntRefusal::new(
+                "missing-deploy",
+                "This token cannot be burned yet because its deploy metadata is missing from the wallet. Refresh or re-import its deploy record first.",
+            ));
+        }
+        return Err(BntRefusal::new(
+            "not-held",
+            "This wallet does not know that asset.",
+        ));
+    };
+    if deploy.fields.mode == BntMode::Countersign || deploy.countersigned {
+        return Ok((BntMode::Countersign, deploy.asset_id));
+    }
+    let canonical_id = if is_bnt_asset_id(&deploy.asset_id) {
+        deploy.asset_id.to_ascii_lowercase()
+    } else if deploy.txid.len() == 64 && deploy.vout <= u8::MAX as u32 {
+        bnt_asset_id(&deploy.txid, deploy.vout as u8)?
+    } else {
+        return Err(BntRefusal::new(
+            "bad-asset-args",
+            "This token cannot be burned: missing 40-hex BNT asset id.",
+        ));
+    };
+    Ok((BntMode::Open, canonical_id))
+}
+
+/// Preflight a BNT or countersigned IPT burn before execution.
+pub fn preflight_burn_bnt(
+    services: &AppServices,
+    summary: &SessionSummary,
+    body: &Value,
+) -> Result<BntMode, BntRefusal> {
+    let (mode, resolved_id) = resolve_burn_target(services, summary, body)?;
+    let mut req = match body.as_object() {
+        Some(map) => map.clone(),
+        None => serde_json::Map::new(),
+    };
+    req.insert("assetId".to_string(), Value::String(resolved_id));
+    req.insert(
+        "recipient".to_string(),
+        Value::String(BNT_BURN_HOLDER.to_string()),
+    );
+    let req_val = Value::Object(req);
+    match mode {
+        BntMode::Countersign => plan_transfer_countersigned(services, summary, &req_val).map(|_| mode),
+        BntMode::Open => plan_transfer_bnt(services, summary, &req_val).map(|_| mode),
+    }
+}
+
+/// Burn open BNT or countersigned IPT units/items by sending to `BNT_BURN_HOLDER`.
 pub fn burn_bnt_asset(
     services: &AppServices,
     summary: &SessionSummary,
@@ -4699,15 +4795,26 @@ pub fn burn_bnt_asset(
     body: &Value,
     origin: Option<String>,
 ) -> BridgeReply {
+    let (mode, resolved_id) = match resolve_burn_target(services, summary, body) {
+        Ok(v) => v,
+        Err(refusal) => return refusal.to_reply(),
+    };
     let mut req = match body.as_object() {
         Some(map) => map.clone(),
         None => serde_json::Map::new(),
     };
+    req.insert("assetId".to_string(), Value::String(resolved_id));
     req.insert(
         "recipient".to_string(),
         Value::String(BNT_BURN_HOLDER.to_string()),
     );
-    transfer_bnt_asset(services, summary, deriver, &Value::Object(req), origin)
+    let req_val = Value::Object(req);
+    match mode {
+        BntMode::Countersign => {
+            transfer_countersigned_asset(services, summary, deriver, &req_val, origin)
+        }
+        BntMode::Open => transfer_bnt_asset(services, summary, deriver, &req_val, origin),
+    }
 }
 
 struct AggBntAsset {
@@ -6847,9 +6954,19 @@ pub fn transfer_countersigned_asset(
             Ok(v) => v,
             Err(refusal) => return refusal.to_reply(),
         };
-    let script_asset_id = match bnt_asset_id(&deploy.txid, deploy.vout as u8) {
-        Ok(id) => id,
-        Err(refusal) => return refusal.to_reply(),
+    let script_asset_id = if deploy.txid.len() == 64 && deploy.vout <= u8::MAX as u32 {
+        match bnt_asset_id(&deploy.txid, deploy.vout as u8) {
+            Ok(id) => id,
+            Err(refusal) => return refusal.to_reply(),
+        }
+    } else if is_bnt_asset_id(&deploy.asset_id) {
+        deploy.asset_id.to_ascii_lowercase()
+    } else {
+        return BntRefusal::new(
+            "invalid-build",
+            "Countersigned IPT deploy is missing its deploy outpoint.",
+        )
+        .to_reply();
     };
     let total: u64 = chosen.iter().map(|r| r.amount).sum();
     let to_self = recipient.eq_ignore_ascii_case(&summary.identity_key);
@@ -7194,6 +7311,7 @@ pub fn transfer_countersigned_asset(
         })
         .collect();
 
+    let is_burn = recipient.eq_ignore_ascii_case(BNT_BURN_HOLDER);
     let sent = match services.engine.runtime_handle().block_on(async {
         crate::native_services::ensure_holding_fresh(services).await?;
         services
@@ -7205,7 +7323,11 @@ pub fn transfer_countersigned_asset(
                     custom_inputs,
                     outputs,
                     new_outputs: extra_new_outputs,
-                    description: format!("Send {label} (IPT)"),
+                    description: if is_burn {
+                        format!("Burn {label} (IPT)")
+                    } else {
+                        format!("Send {label} (IPT)")
+                    },
                     tx_type: "transfer-ipt".to_string(),
                     app_origin: origin.clone(),
                     sat_per_kb: handcash_engine::send::DEFAULT_SAT_PER_KB,
@@ -7357,7 +7479,11 @@ pub fn transfer_countersigned_asset(
             "txid": sent.txid,
             "sats": 0,
             "status": "complete",
-            "description": format!("Sent {label}"),
+            "description": if is_burn {
+                format!("Burned {label}")
+            } else {
+                format!("Sent {label}")
+            },
             "counterparty": recipient,
             "at": activity_at,
             "item": transfer_item_payload,
@@ -9567,6 +9693,7 @@ fn finalize_accepted_ipt_proposal(
     } else {
         "send-token"
     };
+    let is_burn = pending.recipient.eq_ignore_ascii_case(BNT_BURN_HOLDER);
     services.record_app_activity(
         summary,
         json!({
@@ -9577,7 +9704,11 @@ fn finalize_accepted_ipt_proposal(
             "txid": txid,
             "sats": 0,
             "status": "complete",
-            "description": format!("Sent {} {label}", pending.amount),
+            "description": if is_burn {
+                format!("Burned {} {label}", pending.amount)
+            } else {
+                format!("Sent {} {label}", pending.amount)
+            },
             "counterparty": pending.recipient,
             "at": now_ms(),
         }),
@@ -13383,6 +13514,267 @@ pub(crate) mod tests {
             .expect("decode embedded GLB + image from deploy output 0");
         assert_eq!(from_tx, from_ledger);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn burn_bnt_asset_routes_countersigned_ipt_by_outpoint_and_hash_id() {
+        let (dir, services, summary, deriver) = seed_test_funding_wallet("burn-ipt-routing");
+
+        let issue_reply = issue_countersigned_asset(
+            &services,
+            &summary,
+            &deriver,
+            &json!({ "kind": "token", "sym": "CLOWN", "name": "The Clown Corporation", "supply": "1000" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(issue_reply.status, 200, "ipt issue failed: {}", issue_reply.body);
+        let issue_v: Value = serde_json::from_str(&issue_reply.body).unwrap();
+        let outpoint_id = issue_v["assetId"].as_str().unwrap().to_string();
+        let deploy_txid = issue_v["txid"].as_str().unwrap().to_string();
+        assert!(!is_bnt_asset_id(&outpoint_id), "IPT canonical assetId is <txid>_0");
+        assert!(is_countersigned_asset_id(&outpoint_id));
+        let hash_id = bnt_asset_id(&deploy_txid, 0).unwrap();
+
+        // Preflight accepts both <txid>_0 and 40-hex hash and routes both as Countersign.
+        assert_eq!(
+            preflight_burn_bnt(&services, &summary, &json!({ "assetId": outpoint_id, "amount": "250" })).unwrap(),
+            BntMode::Countersign
+        );
+        assert_eq!(
+            preflight_burn_bnt(&services, &summary, &json!({ "assetId": hash_id, "amount": "250" })).unwrap(),
+            BntMode::Countersign
+        );
+
+        // Burning by canonical IPT <txid>_0 succeeds instead of failing 40-hex validation.
+        let burn_outpoint = burn_bnt_asset(
+            &services,
+            &summary,
+            &deriver,
+            &json!({ "assetId": outpoint_id, "amount": "250" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(burn_outpoint.status, 200, "ipt burn by outpoint failed: {}", burn_outpoint.body);
+        let snap_after_first = read_bnt_assets_for_snapshot(&services, &summary);
+        let held_first = snap_after_first
+            .iter()
+            .find(|a| a.asset_id.eq_ignore_ascii_case(&outpoint_id))
+            .expect("remaining IPT asset after first burn");
+        assert_eq!(held_first.balance, "750");
+
+        // Burning by 40-hex hash ALSO routes through transfer_countersigned_asset and succeeds.
+        let burn_hash = burn_bnt_asset(
+            &services,
+            &summary,
+            &deriver,
+            &json!({ "assetId": hash_id, "amount": "250" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(burn_hash.status, 200, "ipt burn by 40-hex hash failed: {}", burn_hash.body);
+        let snap_after_second = read_bnt_assets_for_snapshot(&services, &summary);
+        let held_second = snap_after_second
+            .iter()
+            .find(|a| a.asset_id.eq_ignore_ascii_case(&outpoint_id))
+            .expect("remaining IPT asset after second burn");
+        assert_eq!(held_second.balance, "500");
+
+        // Direct open-mode transfer_bnt_asset must refuse countersigned IPT even by 40-hex hash.
+        let open_refusal = transfer_bnt_asset(
+            &services,
+            &summary,
+            &deriver,
+            &json!({ "assetId": hash_id, "recipient": BNT_BURN_HOLDER, "amount": "10" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(open_refusal.status, 400);
+        let open_v: Value = serde_json::from_str(&open_refusal.body).unwrap();
+        assert_eq!(open_v["code"].as_str(), Some("BNT_UNSUPPORTED_MODE"));
+
+        services.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn burn_bnt_asset_handles_open_outpoint_invalid_id_and_missing_deploy() {
+        let (dir, services, summary, deriver) = seed_test_funding_wallet("burn-open-and-errors");
+
+        // 1. Open BNT token can be burned using <txid>_0 or <txid>.0 as well as 40-hex id.
+        let issue_reply = issue_bnt_asset(
+            &services,
+            &summary,
+            &deriver,
+            &json!({ "kind": "token", "sym": "OPEN", "supply": "500" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(issue_reply.status, 200, "open issue failed: {}", issue_reply.body);
+        let issue_v: Value = serde_json::from_str(&issue_reply.body).unwrap();
+        let asset_id = issue_v["assetId"].as_str().unwrap().to_string();
+        let deploy_txid = issue_v["txid"].as_str().unwrap().to_string();
+
+        let burn_by_underscore = burn_bnt_asset(
+            &services,
+            &summary,
+            &deriver,
+            &json!({ "assetId": format!("{deploy_txid}_0"), "amount": "100" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(burn_by_underscore.status, 200, "open burn by <txid>_0 failed: {}", burn_by_underscore.body);
+
+        let burn_by_dot = burn_bnt_asset(
+            &services,
+            &summary,
+            &deriver,
+            &json!({ "assetId": format!("{deploy_txid}.0"), "amount": "100" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(burn_by_dot.status, 200, "open burn by <txid>.0 failed: {}", burn_by_dot.body);
+        let snap = read_bnt_assets_for_snapshot(&services, &summary);
+        let open_asset = snap.iter().find(|a| a.asset_id == asset_id).expect("open asset");
+        assert_eq!(open_asset.balance, "300");
+
+        // 2. Invalid/non-BNT/non-IPT id returns clear bad-asset-args refusal.
+        let bad_reply = burn_bnt_asset(
+            &services,
+            &summary,
+            &deriver,
+            &json!({ "assetId": "https://example.com/clown-corp", "amount": "1" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(bad_reply.status, 400);
+        let bad_v: Value = serde_json::from_str(&bad_reply.body).unwrap();
+        assert_eq!(bad_v["code"].as_str(), Some("BNT_BAD_ASSET_ARGS"));
+        assert!(
+            bad_v["description"].as_str().unwrap_or_default().contains("cannot be burned"),
+            "expected clear user-facing error, got {}",
+            bad_reply.body
+        );
+
+        // 3. Valid format but unknown asset returns not-held.
+        let unknown_id = format!("{}_0", "11".repeat(32));
+        let unknown_reply = burn_bnt_asset(
+            &services,
+            &summary,
+            &deriver,
+            &json!({ "assetId": unknown_id, "amount": "1" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(unknown_reply.status, 400);
+        assert_eq!(serde_json::from_str::<Value>(&unknown_reply.body).unwrap()["code"].as_str(), Some("BNT_NOT_HELD"));
+
+        // 4. Held row with missing deploy metadata returns missing-deploy refusal.
+        let orphan_id = format!("{}_0", "22".repeat(32));
+        update_ledger(&services, &summary, |led| {
+            led.rows.push(StoredBntRow {
+                outpoint: format!("{}.0", "33".repeat(32)),
+                txid: "33".repeat(32),
+                vout: 0,
+                satoshis: 1,
+                asset_id: orphan_id.clone(),
+                basket: "iptft".to_string(),
+                form: "held".to_string(),
+                amount: 50,
+                authority: false,
+                issued: None,
+                locking_script_hex: String::new(),
+                derivation_prefix: "p".to_string(),
+                derivation_suffix: "s".to_string(),
+                spent: false,
+            });
+            Ok(())
+        })
+        .unwrap();
+        let orphan_reply = burn_bnt_asset(
+            &services,
+            &summary,
+            &deriver,
+            &json!({ "assetId": orphan_id, "amount": "10" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(orphan_reply.status, 400);
+        assert_eq!(serde_json::from_str::<Value>(&orphan_reply.body).unwrap()["code"].as_str(), Some("BNT_MISSING_DEPLOY"));
+
+        services.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn burn_bnt_asset_submits_proposal_for_non_issuer_ipt_holder() {
+        let (dir, services, summary, deriver) = seed_test_funding_wallet("burn-ipt-holder-prop");
+        let deploy_txid = "aa".repeat(32);
+        let outpoint_id = format!("{deploy_txid}_0");
+        let script_asset_id = bnt_asset_id(&deploy_txid, 0).unwrap();
+        let fields = BntDeployFields {
+            mode: BntMode::Countersign,
+            kind: BntKind::Token,
+            iss: vec![TEST_IK.to_string()],
+            m: 1,
+            bcn: Some(format!("{}_0", "bb".repeat(32))),
+            rel: Some("cc".repeat(20)),
+            relk: None,
+            k: None,
+            sil: Some(BNT_MIN_SILENCE_SECONDS),
+            auth: false,
+            max: None,
+            size: None,
+            sym: Some("CLOWN".to_string()),
+            name: Some("The Clown Corporation".to_string()),
+            dec: Some(0),
+            icon: None,
+            ctype: None,
+            c: None,
+            col: None,
+            hdl: None,
+        };
+        let (prefix, suffix) = fresh_derivation("holder-seed");
+        let holder_pub = derive_holder_pub(&deriver, BntMode::Countersign, &prefix, &suffix, None).unwrap();
+        let held_script = bnt_held_lock(&script_asset_id, 100, &fields, &holder_pub).unwrap();
+        update_ledger(&services, &summary, |led| {
+            led.deploys.push(StoredBntDeploy {
+                asset_id: outpoint_id.clone(),
+                txid: deploy_txid.clone(),
+                vout: 0,
+                fields: fields.clone(),
+                supply: 100,
+                created_at_ms: now_ms(),
+                countersigned: true,
+                phase: Some("active".to_string()),
+                release_custody: Some("issuer-only".to_string()),
+            });
+            led.rows.push(StoredBntRow {
+                outpoint: format!("{}.0", "dd".repeat(32)),
+                txid: "dd".repeat(32),
+                vout: 0,
+                satoshis: 1,
+                asset_id: outpoint_id.clone(),
+                basket: "iptft".to_string(),
+                form: "held".to_string(),
+                amount: 100,
+                authority: false,
+                issued: None,
+                locking_script_hex: encode_hex(&held_script),
+                derivation_prefix: prefix,
+                derivation_suffix: suffix,
+                spent: false,
+            });
+            Ok(())
+        })
+        .unwrap();
+
+        let reply = burn_bnt_asset(
+            &services,
+            &summary,
+            &deriver,
+            &json!({ "assetId": outpoint_id, "amount": "40" }),
+            Some("handcash".into()),
+        );
+        assert_eq!(reply.status, 200, "non-issuer IPT burn proposal failed: {}", reply.body);
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(body["status"].as_str(), Some("proposal"));
+        assert_eq!(body["recipient"].as_str(), Some(BNT_BURN_HOLDER));
+        assert_eq!(body["acceptedBy"].as_str(), Some("pending-issuer"));
+        assert_eq!(body["amount"].as_str(), Some("40"));
+
+        services.lock();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

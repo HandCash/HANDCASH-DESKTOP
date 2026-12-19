@@ -35,7 +35,8 @@ export const notesMachine = setup({
       | { type: 'EDIT'; body: string }
       | { type: 'DONE' }
       | { type: 'DELETE' }
-      | { type: 'RETRY' },
+      | { type: 'RETRY' }
+      | { type: 'RELOAD' },
   },
   actors: {
     open: fromPromise(({ input }: { input: NotesPorts }) => input.open()),
@@ -77,6 +78,7 @@ export const notesMachine = setup({
       entry: assign({ noteId: null, draft: '', original: '', error: null }),
       on: {
         NEW: 'editing',
+        RELOAD: 'opening',
         OPEN: {
           target: 'editing',
           actions: assign(({ context, event }) => {

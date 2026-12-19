@@ -464,6 +464,100 @@ export function clearGenesisFailure(outpoint: string): void {
   persistGenesisFailures(map)
 }
 
+export type ReplicatedProvenCacheSnapshot = {
+  verdicts: Record<string, ProvenVerdict>
+  originCommitments: Record<string, string>
+}
+
+/**
+ * Export only cryptographically proven BRC-150 verdicts and origin commitments
+ * for same-vault cross-device replication (compact outcomes only — never raw BEEF
+ * or unproven cache noise).
+ */
+export function exportProvenVerdictsForSync(): ReplicatedProvenCacheSnapshot {
+  const verdictsOut: Record<string, ProvenVerdict> = {}
+  for (const [op, v] of load().entries()) {
+    if (v.tier !== 'brc150') continue
+    verdictsOut[op] = {
+      tier: 'brc150',
+      ...(v.origin ? { origin: v.origin } : {}),
+      ...(v.originScriptHash ? { originScriptHash: v.originScriptHash } : {}),
+      ...(v.path?.length ? { path: [...v.path] } : {}),
+      verifiedAt: v.verifiedAt || 0,
+    }
+  }
+  const commitmentsOut: Record<string, string> = {}
+  for (const [origin, hash] of loadOriginCommitments().entries()) {
+    commitmentsOut[origin] = hash
+  }
+  return { verdicts: verdictsOut, originCommitments: commitmentsOut }
+}
+
+/**
+ * Merge vault-authenticated BRC-150 verdicts from a sibling device of the same
+ * vault so this device skips redundant lineage re-validation. Monotonic: ignores
+ * non-proven entries, never downgrades local `brc150` verdicts, preserves richer
+ * local fields, and clears stale genesis failures for newly-proven tips.
+ */
+export function importProvenVerdictsFromSync(
+  incoming: Partial<ReplicatedProvenCacheSnapshot> | null | undefined,
+): { importedVerdicts: number; importedCommitments: number } {
+  if (!incoming || typeof incoming !== 'object') {
+    return { importedVerdicts: 0, importedCommitments: 0 }
+  }
+  let importedVerdicts = 0
+  let importedCommitments = 0
+  if (incoming.originCommitments && typeof incoming.originCommitments === 'object') {
+    for (const [origin, hash] of Object.entries(incoming.originCommitments)) {
+      if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/i.test(hash)) continue
+      const existing = getOriginCommitment(origin)
+      if (existing) continue
+      try {
+        rememberOriginCommitment(origin, hash)
+        importedCommitments += 1
+      } catch {
+        // Never overwrite a conflicting origin script commitment.
+      }
+    }
+  }
+  if (incoming.verdicts && typeof incoming.verdicts === 'object') {
+    for (const [rawOp, rawVal] of Object.entries(incoming.verdicts)) {
+      if (!rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) continue
+      if (rawVal.tier !== 'brc150') continue
+      const k = key(rawOp)
+      const prev = getProvenVerdict(k)
+      const nextPath =
+        Array.isArray(rawVal.path) && rawVal.path.every((x) => typeof x === 'string') && rawVal.path.length > 0
+          ? (rawVal.path as string[])
+          : undefined
+      const nextOrigin = typeof rawVal.origin === 'string' && rawVal.origin.trim() ? rawVal.origin.trim() : undefined
+      const nextHash =
+        typeof rawVal.originScriptHash === 'string' && /^[0-9a-f]{64}$/i.test(rawVal.originScriptHash)
+          ? rawVal.originScriptHash.toLowerCase()
+          : undefined
+      const upgraded =
+        prev?.tier !== 'brc150' ||
+        (!prev.origin && Boolean(nextOrigin)) ||
+        (!prev.originScriptHash && Boolean(nextHash)) ||
+        (!prev.path?.length && Boolean(nextPath))
+      if (!upgraded) continue
+      rememberProvenVerdict(k, {
+        tier: 'brc150',
+        origin: prev?.origin ?? nextOrigin,
+        originScriptHash: prev?.originScriptHash ?? nextHash,
+        path: prev?.path?.length ? prev.path : nextPath,
+        verifiedAt:
+          typeof rawVal.verifiedAt === 'number' && rawVal.verifiedAt > 0
+            ? rawVal.verifiedAt
+            : prev?.verifiedAt || Date.now(),
+      })
+      clearGenesisFailure(k)
+      importedVerdicts += 1
+    }
+  }
+  return { importedVerdicts, importedCommitments }
+}
+
 export function resetProvenCacheForTests(): void {
   verdicts = null
   originCommitments = null

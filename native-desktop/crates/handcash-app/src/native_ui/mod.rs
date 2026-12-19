@@ -829,6 +829,7 @@ impl HandCashTreeApp {
         if let Some(ref svc) = self.services {
             svc.spawn_holding_service();
             svc.spawn_poll_brc29_inbox();
+            svc.spawn_recompose_if_empty(false);
         }
     }
 
@@ -2260,12 +2261,18 @@ impl HandCashTreeApp {
                     match *self.onboard_flow.state() {
                         OnboardFlowState::Step(OnboardStep::BackupOptions) => {
                             let mut prefs = svc.load_history_backup_prefs();
-                            prefs.base_url = match self.auth_form.backup_option {
+                            match self.auth_form.backup_option {
                                 OnboardBackupMode::HandCash => {
-                                    crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string()
+                                    prefs.base_url =
+                                        crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string();
+                                    prefs.service_identity_key =
+                                        Some(crate::service_directory::HANDCASH_SERVICE_ROOT_KEY.to_string());
                                 }
-                                OnboardBackupMode::LocalOnly => String::new(),
-                            };
+                                OnboardBackupMode::LocalOnly => {
+                                    prefs.base_url.clear();
+                                    prefs.service_identity_key = None;
+                                }
+                            }
                             svc.save_history_backup_prefs(&prefs);
                         }
                         OnboardFlowState::Step(OnboardStep::Accept) => {
@@ -2373,6 +2380,7 @@ impl HandCashTreeApp {
                             self.history_recovery.send(HistoryRecoveryEvent::Missing);
                         }
                         self.onboard_flow.send(OnboardFlowEvent::StartRestore);
+                        svc.spawn_identity_metadata_sync();
                         true
                     }
                     Err(err) => {
@@ -2415,6 +2423,13 @@ impl HandCashTreeApp {
                     self.collectables.send_reviewing = false;
                     self.collectables.send_busy = false;
                     self.collectables.send_status = None;
+                }
+                if matches!(child, NavChild::Setting(SettingSubpage::HistoryBackup)) {
+                    if let Some(ref svc) = self.services {
+                        self.settings_sub.history_url_draft =
+                            svc.load_history_backup_prefs().base_url;
+                    }
+                    self.settings_sub.history_status = None;
                 }
                 let load_offers = matches!(child, NavChild::SwapOffers);
                 let refresh_dev_keys = matches!(child, NavChild::DevKeys);
@@ -3226,8 +3241,11 @@ impl HandCashTreeApp {
                     .trim()
                     .trim_end_matches('/')
                     .to_string();
+                prefs.service_identity_key = None;
                 svc.save_history_backup_prefs(&prefs);
-                self.settings_sub.history_status = Some(if prefs.base_url.is_empty() {
+                let saved = svc.load_history_backup_prefs();
+                self.settings_sub.history_url_draft = saved.base_url.clone();
+                self.settings_sub.history_status = Some(if saved.effective_base_url().is_empty() {
                     "History backup set to file-only (no cloud upload).".to_string()
                 } else {
                     "Saved history backup URL.".to_string()
@@ -3240,6 +3258,7 @@ impl HandCashTreeApp {
                 };
                 let mut prefs = svc.load_history_backup_prefs();
                 prefs.base_url.clear();
+                prefs.service_identity_key = None;
                 self.settings_sub.history_url_draft.clear();
                 svc.save_history_backup_prefs(&prefs);
                 self.settings_sub.history_status =
@@ -3252,8 +3271,11 @@ impl HandCashTreeApp {
                 };
                 let mut prefs = svc.load_history_backup_prefs();
                 prefs.base_url = crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string();
-                self.settings_sub.history_url_draft = prefs.base_url.clone();
+                prefs.service_identity_key =
+                    Some(crate::service_directory::HANDCASH_SERVICE_ROOT_KEY.to_string());
                 svc.save_history_backup_prefs(&prefs);
+                let saved = svc.load_history_backup_prefs();
+                self.settings_sub.history_url_draft = saved.base_url;
                 self.settings_sub.history_status =
                     Some("Configured HandCash cloud history backup.".to_string());
                 true
@@ -5103,6 +5125,163 @@ mod tests {
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pure_aeon_tree_restores_settings_backups_and_imports_by_identity_with_no_url_setup() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        crate::brc100_native::cancel_all_pending_permissions();
+
+        let dir_a = temp_dir("id-restore-aeon-a");
+        let dir_b = temp_dir("id-restore-aeon-b");
+        let svc_a = AppServices::open_in(dir_a.clone(), false).unwrap();
+        let (sum_a, phrase) = svc_a.create_vault("alice", "StrongPass1234!", "main").unwrap();
+
+        let store: Arc<Mutex<HashMap<String, (String, String)>>> = Arc::new(Mutex::new(HashMap::new()));
+        let rt = svc_a.engine.runtime_handle().clone();
+        let (base, server) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let st = Arc::clone(&store);
+            let handle = tokio::spawn(async move {
+                let mut seq = 0u64;
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let st = Arc::clone(&st);
+                    seq += 1;
+                    let next_seq = seq;
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let header_end = loop {
+                            let Ok(n) = sock.read(&mut tmp).await else { return };
+                            if n == 0 { return; }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let mut lines = head.lines();
+                        let req_line = lines.next().unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("").to_string();
+                        let path = parts.next().unwrap_or("").to_string();
+                        let mut content_len = 0usize;
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        while buf.len() < header_end + content_len {
+                            let Ok(n) = sock.read(&mut tmp).await else { return };
+                            if n == 0 { break; }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        let body = String::from_utf8_lossy(&buf[header_end..header_end + content_len.min(buf.len() - header_end)]).to_string();
+                        let (status, extra_hdr, resp_body) = {
+                            let mut g = st.lock().unwrap();
+                            if method == "GET" {
+                                if let Some((b, etag)) = g.get(&path) {
+                                    ("200 OK", format!("ETag: {etag}\r\n"), b.clone())
+                                } else {
+                                    ("404 Not Found", String::new(), "{}".to_string())
+                                }
+                            } else if method == "PUT" {
+                                let etag = format!("\"v{next_seq}\"");
+                                g.insert(path.clone(), (body, etag.clone()));
+                                ("200 OK", format!("ETag: {etag}\r\n"), format!("{{{{\"ok\":true,\"etag\":\"{etag}\"}}}}"))
+                            } else {
+                                ("405 Method Not Allowed", String::new(), "{}".to_string())
+                            }
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (format!("http://{addr}"), handle)
+        });
+
+        // Device A saves Settings backup + saved import with NO backup URL configured.
+        svc_a.set_metadata_base_override(Some(base.clone()));
+        svc_a.save_accepted_coins(crate::state::AcceptedCoins::Bitcoin);
+        assert!(svc_a.mark_keys_backup_confirmed("phrase"));
+        let scope_a = crate::legacy_import::AccountScope {
+            chain: sum_a.chain.clone(),
+            account_index: sum_a.account_index,
+            identity_key: sum_a.identity_key.clone(),
+        };
+        let imp_sk = handcash_primitives::keys::SecretKeyBytes::from_bytes([0x66; 32]).unwrap();
+        let imp_addr = imp_sk.p2pkh_address(false).unwrap();
+        crate::legacy_import::save_source_for_account(&svc_a, &scope_a, crate::legacy_import::StoredLegacySource {
+            id: "aeon-imp-1".into(),
+            kind: crate::ui::import::ImportSourceKind::Wif,
+            label: "Cloud HandCash Import".into(),
+            handle: None,
+            testnet: false,
+            created_at: 1000,
+            updated_at: 2000,
+            js_secret: Some(serde_json::json!({ "kind": "wif", "wifs": ["L1aW4aubDFB7yfras2S1mN3bqg9nwySY8nkoLmJebSLD5BWv3ENZ"] })),
+            keys: vec![crate::legacy_import::DerivedLegacyKey {
+                address: imp_addr,
+                privkey: imp_sk,
+                path: "wif[0]".into(),
+            }],
+            handcash_shares: None,
+            cash_utxos: Vec::new(),
+            item_utxos: Vec::new(),
+            cached_cash_sats: 0,
+            cached_item_count: 0,
+            has_scan: false,
+            scan_complete: false,
+            scan_error: None,
+            last_sweep_txid: None,
+            last_sweep_summary: None,
+            checkpoint: Default::default(),
+        }).unwrap();
+        rt.block_on(crate::native_services::sync_identity_metadata_now(&svc_a)).unwrap();
+
+        // Brand-new Device B Rust/Aeon shell restored from phrase with ZERO URL setup.
+        let svc_b = AppServices::open_in(dir_b.clone(), false).unwrap();
+        let _ = svc_b
+            .restore_vault(
+                "alice",
+                phrase.as_deref().unwrap(),
+                "",
+                "StrongPass1234!",
+                "main",
+                handcash_primitives::keys::MnemonicScheme::Brc157,
+            )
+            .unwrap();
+        assert_eq!(svc_b.load_history_backup_prefs().effective_base_url(), "");
+        svc_b.set_metadata_base_override(Some(base));
+        rt.block_on(crate::native_services::sync_identity_metadata_now(&svc_b)).unwrap();
+
+        let mut host = AeonTreeHost::new(HandCashTreeApp::with_services(svc_b.clone()), 1120.0, 760.0);
+        let settings_btn = find_button_by_text(&host, "Settings");
+        click_node(&mut host, settings_btn);
+        let import_btn = find_button_by_text(&host, SettingSubpage::Import.label());
+        click_node(&mut host, import_btn);
+        assert!(tree_contains_text(&host, "Cloud HandCash Import"));
+        assert_eq!(svc_b.load_accepted_coins(), crate::state::AcceptedCoins::Bitcoin);
+        assert!(svc_b.is_keys_backup_confirmed());
+
+        server.abort();
+        svc_a.lock();
+        svc_b.lock();
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 
     #[test]

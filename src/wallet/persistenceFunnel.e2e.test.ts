@@ -11,6 +11,7 @@ import {
 } from './accountLocalKeys'
 import { durableForgetCached, durableGetItem, durableSetItem } from './durableStorage'
 import {
+  accountMetadataObjectUrl,
   syncAccountMetadataFor,
   accountMetadataRoot,
   exportAccountMetadata,
@@ -24,17 +25,25 @@ import {
   type AccountMetadataDocument,
 } from './accountMetadata'
 import {
+  vaultMetadataObjectUrl,
   syncVaultMetadataFor,
   exportVaultMetadata,
   importVaultMetadata,
   mergeVaultMetadataDocuments,
   openVaultMetadata,
+  recordVaultAcceptedCoinsUpdated,
   resetVaultMetadataSyncForTests,
   sealVaultMetadata,
   vaultMetadataRoot,
 } from './vaultMetadata'
 import { handOverAccounts, receiveHandovers, type HandoverIo, type HandoverPart } from './accountHandover'
 import { createDirectHandover } from './directHandover'
+import {
+  applySignedServiceDirectory,
+  resetServiceDirectoryCacheForTests,
+  signServiceDirectory,
+} from './serviceDirectory'
+import { PUBLIC_BRC_CLOUD_ORIGIN } from './walletConfig'
 import { UNKNOWN_ELSEWHERE } from './accountHolding'
 import { identityKeyForAccount, rootKeyHexForAccount, type VaultAccountStore } from './vaultAccounts'
 import { brc42VaultMaster, vaultIdentityKey } from './vaultMaster'
@@ -579,6 +588,181 @@ describe('persistence funnel E2E (TS)', () => {
       expect(legacy.kind).toBe('unsupported')
     } finally {
       globalThis.fetch = origFetch
+    }
+  })
+
+  it('merges sealed imported sources (v2) across devices with deletion tombstones and handles legacy v1 without crashing', () => {
+    const k = (base: string) => accountLocalKeyFor(base, OWNER)
+    // Device A has source s1 and s2 (v2 per-source sealed)
+    durableSetItem(
+      k(storageRegistry.importedSources.key),
+      JSON.stringify({
+        v: 2,
+        sources: [
+          { id: 's1', updatedAt: 1000, iv: 'aXYx', ct: 'Y3Qx' },
+          { id: 's2', updatedAt: 2000, iv: 'aXYy', ct: 'Y3Qy' },
+        ],
+      }),
+    )
+    const docA = exportAccountMetadata(OWNER)
+    expect(docA.importedSources).toBeUndefined()
+    expect(docA.sealedImportedSources).toEqual({
+      v: 2,
+      sources: [
+        { id: 's1', updatedAt: 1000, iv: 'aXYx', ct: 'Y3Qx' },
+        { id: 's2', updatedAt: 2000, iv: 'aXYy', ct: 'Y3Qy' },
+      ],
+    })
+
+    // Device B has source s3 and deleted s1 at t=2500
+    clearDeviceStorage()
+    bindAccountLocalKeyScope(OWNER)
+    durableSetItem(
+      k(storageRegistry.importedSources.key),
+      JSON.stringify({
+        v: 2,
+        sources: [{ id: 's3', updatedAt: 3000, iv: 'aXYz', ct: 'Y3Qz' }],
+      }),
+    )
+    recordAccountTombstone(OWNER, 'importedSources', 's1', 2500)
+    const res = importAccountMetadata(OWNER, docA)
+    expect(res.changed).toBe(true)
+    const merged = exportAccountMetadata(OWNER).sealedImportedSources
+    expect(merged?.v).toBe(2)
+    if (merged?.v === 2) {
+      expect(merged.sources.map((s) => s.id)).toEqual(['s3', 's2'])
+    }
+
+    // Legacy v1 single-blob object must never throw in mergeAccountMetadataDocuments
+    clearDeviceStorage()
+    bindAccountLocalKeyScope(OWNER)
+    durableSetItem(
+      k(storageRegistry.importedSources.key),
+      JSON.stringify({ v: 1, iv: 'bGVn', ct: 'YmxvYg==' }),
+    )
+    const docV1 = exportAccountMetadata(OWNER)
+    expect(docV1.sealedImportedSources).toEqual({ v: 1, iv: 'bGVn', ct: 'YmxvYg==' })
+    expect(() => mergeAccountMetadataDocuments(docV1, docV1)).not.toThrow()
+  })
+
+  it('transfers acceptedCoins changes across devices using acceptedCoinsUpdatedAt LWW', () => {
+    // Device A starts on 'all' at t=1000
+    durableSetItem(storageRegistry.acceptedCoins.key, 'all')
+    recordVaultAcceptedCoinsUpdated(MASTER_IK, 'main', 1000)
+    const docA = exportVaultMetadata(MASTER_IK, 'main')
+
+    // Device B switches to 'bitcoin' at t=2000 -> must win over stale 'all'
+    clearDeviceStorage()
+    bindAccountLocalKeyScope(OWNER)
+    durableSetItem(storageRegistry.acceptedCoins.key, 'bitcoin')
+    recordVaultAcceptedCoinsUpdated(MASTER_IK, 'main', 2000)
+    const docB = exportVaultMetadata(MASTER_IK, 'main')
+
+    const merged = mergeVaultMetadataDocuments(docA, docB)
+    expect(merged.acceptedCoins).toBe('bitcoin')
+    expect(merged.tombstones.acceptedCoinsUpdatedAt).toBe(2000)
+  })
+
+  it('looks up and syncs Settings backups and imports by wallet identity with no saved backup URL', async () => {
+    resetServiceDirectoryCacheForTests()
+    // With zero HistoryBackupPrefs configured, object URLs still resolve by identity key.
+    expect(accountMetadataObjectUrl(ACC0_IK)).toBe(
+      `${PUBLIC_BRC_CLOUD_ORIGIN}/v1/wallets/${ACC0_IK}/account-meta.json`,
+    )
+    expect(vaultMetadataObjectUrl(MASTER_IK)).toBe(
+      `${PUBLIC_BRC_CLOUD_ORIGIN}/v1/wallets/${MASTER_IK}/vault-meta.json`,
+    )
+
+    // Root-signed Service Directory update (e.g. cloud-storage.handcash.io) redirects identity lookups automatically.
+    const root = PrivateKey.fromRandom()
+    const rootKey = root.toPublicKey().toString().toLowerCase()
+    const signedDir = signServiceDirectory(root.toHex(), {
+      v: 1,
+      seq: 1,
+      updatedAt: '2026-12-19T00:00:00Z',
+      expiresAt: '2027-12-19T00:00:00Z',
+      services: {
+        historyBackup: {
+          serviceId: 'handcash-brc39-backup',
+          identityKey: rootKey,
+          baseUrl: 'https://cloud-storage.handcash.io',
+        },
+      },
+    })
+    const applied = applySignedServiceDirectory(signedDir, {
+      now: Date.parse('2026-12-19T12:00:00Z'),
+      trustedRootKeys: [rootKey],
+    })
+    expect(applied.kind).toBe('verified')
+    expect(accountMetadataObjectUrl(ACC0_IK)).toBe(
+      `https://cloud-storage.handcash.io/v1/wallets/${ACC0_IK}/account-meta.json`,
+    )
+    expect(vaultMetadataObjectUrl(MASTER_IK)).toBe(
+      `https://cloud-storage.handcash.io/v1/wallets/${MASTER_IK}/vault-meta.json`,
+    )
+
+    // Full Device A -> Device B sync with NO baseUrl override and NO saved HistoryBackupPrefs.
+    const objects = new Map<string, { body: string; etag: string }>()
+    let seq = 0
+    const origFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'GET') {
+        const obj = objects.get(url)
+        if (!obj) return new Response(JSON.stringify({ error: 'not-found' }), { status: 404 })
+        return new Response(obj.body, { status: 200, headers: { ETag: obj.etag, 'Content-Type': 'application/json' } })
+      }
+      if (method === 'PUT') {
+        const nextEtag = `"v${++seq}"`
+        objects.set(url, { body: typeof init?.body === 'string' ? init.body : '', etag: nextEtag })
+        return new Response(JSON.stringify({ ok: true, etag: nextEtag }), {
+          status: 200,
+          headers: { ETag: nextEtag, 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response(null, { status: 405 })
+    }) as typeof fetch
+
+    try {
+      const k = (base: string) => accountLocalKeyFor(base, OWNER)
+      durableSetItem(
+        k(storageRegistry.importedSources.key),
+        JSON.stringify({ v: 2, sources: [{ id: 'imp-id-1', updatedAt: 4200, iv: 'aXYx', ct: 'Y3Qx' }] }),
+      )
+      durableSetItem(storageRegistry.acceptedCoins.key, 'bitcoin')
+      recordVaultAcceptedCoinsUpdated(MASTER_IK, 'main', 4200)
+
+      const pushedAcc = await syncAccountMetadataFor({ rootKeyHex: ACC0_ROOT, owner: OWNER }, 'mutation')
+      const pushedVault = await syncVaultMetadataFor(MASTER, 'main', 'mutation')
+      expect(pushedAcc.kind).toBe('synced')
+      expect(pushedVault.kind).toBe('synced')
+
+      // Brand-new Device B with zero local storage and NO saved backup URL.
+      clearDeviceStorage()
+      bindAccountLocalKeyScope(OWNER)
+      applySignedServiceDirectory(signedDir, {
+        now: Date.parse('2026-12-19T12:00:00Z'),
+        trustedRootKeys: [rootKey],
+      })
+      resetAccountMetadataSyncForTests()
+      resetVaultMetadataSyncForTests()
+
+      const pulledAcc = await syncAccountMetadataFor({ rootKeyHex: ACC0_ROOT, owner: OWNER }, 'recompose')
+      const pulledVault = await syncVaultMetadataFor(MASTER, 'main', 'recompose')
+      expect(pulledAcc.kind).toBe('synced')
+      expect(pulledVault.kind).toBe('synced')
+      if (pulledAcc.kind === 'synced') expect(pulledAcc.pulled).toBe(true)
+      if (pulledVault.kind === 'synced') expect(pulledVault.pulled).toBe(true)
+
+      expect(exportAccountMetadata(OWNER).sealedImportedSources).toEqual({
+        v: 2,
+        sources: [{ id: 'imp-id-1', updatedAt: 4200, iv: 'aXYx', ct: 'Y3Qx' }],
+      })
+      expect(exportVaultMetadata(MASTER_IK, 'main').acceptedCoins).toBe('bitcoin')
+    } finally {
+      globalThis.fetch = origFetch
+      resetServiceDirectoryCacheForTests()
     }
   })
 })

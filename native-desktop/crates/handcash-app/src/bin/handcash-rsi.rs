@@ -1955,11 +1955,25 @@ fn eval_screen_shot(
     }
 
     // 3b. Deep component-level polish checks (icon centering, text fit, dropdown bounds, QR, hero buttons, titlebar, bottom nav)
-    // (a) Icon centering in square/icon-only chrome buttons
+    // (a) Icon centering and full-height proportions in square/icon-only chrome buttons
     for cls in ["wallet-nav-chrome-btn", "titlebar-action-btn", "wallet-hero-identity-copy", "password-field-toggle"] {
         for bid in find_all_class(&session, cls) {
             let Some(br) = node_rect(&session, bid) else { continue; };
             if br.w < 14.0 || br.h < 14.0 { continue; }
+            if cls == "wallet-nav-chrome-btn" {
+                if let Some(pill_id) = session.tree.ancestors(bid).into_iter().find(|&aid| {
+                    session.tree.get(aid).and_then(|n| n.attr("class")).is_some_and(|c| c.split_whitespace().any(|tok| tok == "wallet-nav-actions-pill"))
+                }) {
+                    if let Some(pr) = node_rect(&session, pill_id) {
+                        if pr.h >= 26.0 && br.h < pr.h - 8.0 && component_issues.len() < 20 {
+                            component_issues.push(format!(
+                                "squished .wallet-nav-chrome-btn ({:.1}x{:.1}) inside .wallet-nav-actions-pill ({:.1}x{:.1})",
+                                br.w, br.h, pr.w, pr.h
+                            ));
+                        }
+                    }
+                }
+            }
             let svgs: Vec<NodeId> = session.tree.nodes.iter().flatten().filter(|n| {
                 n.tag() == Some("svg") && session.tree.ancestors(n.id).contains(&bid)
             }).map(|n| n.id).collect();
@@ -1971,6 +1985,12 @@ fn eval_screen_shot(
                         component_issues.push(format!(
                             "icon off-center in .{} ({:.1}x{:.1}): svg delta dx={:.1} dy={:.1}",
                             cls, br.w, br.h, dx, dy
+                        ));
+                    }
+                    if ((sr.w - sr.h).abs() > 1.5 || sr.w < 12.0 || sr.h < 12.0) && component_issues.len() < 20 {
+                        component_issues.push(format!(
+                            "squished svg in .{} ({:.1}x{:.1}): svg={:.1}x{:.1}",
+                            cls, br.w, br.h, sr.w, sr.h
                         ));
                     }
                 }

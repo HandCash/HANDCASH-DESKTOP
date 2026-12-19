@@ -15,7 +15,12 @@ vi.stubGlobal('window', { handcash: undefined })
 const h = vi.hoisted(() => ({
   runtime: null as unknown,
   servers: new Map<string, unknown>(),
-  built: [] as Array<{ identityKey: string; services: unknown; storageUrl: string }>,
+  built: [] as Array<{
+    identityKey: string
+    services: unknown
+    storageUrl: string
+    options?: { serverIdentityKey?: string; storageIdentityKey?: string }
+  }>,
   funded: [] as Array<{ txid: string; atomicBeef: number[] }>,
   handcashInternalized: [] as unknown[],
   failHandcashInternalize: false,
@@ -28,8 +33,17 @@ const h = vi.hoisted(() => ({
 vi.mock('@handcash/wallet-engine', async (importOriginal) => {
   class WalletStorageManager {
     constructor(readonly identityKey: string) {}
-    async addWalletStorageProvider(client: { wallet: { identityKey: string; services: unknown }; url: string }) {
-      h.built.push({ identityKey: client.wallet.identityKey, services: client.wallet.services, storageUrl: client.url })
+    async addWalletStorageProvider(client: {
+      wallet: { identityKey: string; services: unknown }
+      url: string
+      options?: { serverIdentityKey?: string; storageIdentityKey?: string }
+    }) {
+      h.built.push({
+        identityKey: client.wallet.identityKey,
+        services: client.wallet.services,
+        storageUrl: client.url,
+        ...(client.options ? { options: client.options } : {}),
+      })
     }
     async makeAvailable() {}
   }
@@ -37,6 +51,7 @@ vi.mock('@handcash/wallet-engine', async (importOriginal) => {
     constructor(
       readonly wallet: unknown,
       readonly url: string,
+      readonly options?: { serverIdentityKey?: string; storageIdentityKey?: string },
     ) {}
   }
   class Wallet {
@@ -133,8 +148,19 @@ import {
   type ListOutputsArgs,
 } from '@bsv/sdk'
 import { bapAddress, bapIdFor, bapKey } from './bapRecords'
+import {
+  HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN,
+  HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST,
+  HANDCASH_WALLET_STORAGE_SERVICE_ID_MAIN,
+} from './handcashTrustRoot'
+import {
+  applyReachabilityManifest,
+  resetServiceDirectoryCacheForTests,
+  signReachabilityManifest,
+} from './serviceDirectory'
 import { durableForgetCached } from './durableStorage'
 import {
+  defaultDevWalletStorageIdentityKey,
   defaultDevWalletStorageUrl,
   derivedDevKey,
   devWalletStatus,
@@ -300,6 +326,7 @@ beforeEach(() => {
   h.handcashInternalized.length = 0
   h.failHandcashInternalize = false
   h.material = null
+  resetServiceDirectoryCacheForTests()
   vi.mocked(approveWalletPayment).mockReset().mockResolvedValue(undefined)
 })
 
@@ -345,6 +372,7 @@ describe('generate', () => {
     expect(env).toContain(
       `SERVER_PRIVATE_KEY=${rawKey}`,
     )
+    expect(env).toContain(`WALLET_STORAGE_IDENTITY_KEY=${HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN}`)
     expect(env).toContain('WALLET_STORAGE_URL=https://handcash-wallet-storage.bcryderman.workers.dev')
     expect(env).toContain('BSV_NETWORK=main')
     expect(env).toContain('SERVER_CERTIFICATE=')
@@ -354,11 +382,17 @@ describe('generate', () => {
         identityKey: derivedDevKey(rootHex, n).toPublicKey().toString(),
         services,
         storageUrl: 'https://handcash-wallet-storage.bcryderman.workers.dev',
+        options: {
+          serverIdentityKey: HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN,
+          storageIdentityKey: HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN,
+        },
       },
     ])
   })
 
-  it('puts a new key on HandCash storage for its network', () => {
+  it('puts a new key on HandCash storage identity for its network and heals legacy wallet-storage.handcash.io', () => {
+    expect(defaultDevWalletStorageIdentityKey('main')).toBe(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN)
+    expect(defaultDevWalletStorageIdentityKey('test')).toBe(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST)
     expect(defaultDevWalletStorageUrl('main')).toBe('https://handcash-wallet-storage.bcryderman.workers.dev')
     expect(defaultDevWalletStorageUrl('test')).toBe('https://handcash-wallet-storage-test.bcryderman.workers.dev')
   })
@@ -372,18 +406,66 @@ describe('generate', () => {
     expect(exportDevKeyConfig(runtime, n)).not.toContain('SERVER_CERTIFICATE=')
   })
 
-  it('keeps an existing key on the storage its ledger saved', async () => {
+  it('keeps an existing Babbage key on its saved storageUrl while healing legacy HandCash URLs and following BRC-211 manifests', async () => {
     const n = await walletKey()
     const ledger = JSON.parse(store.get(ledgerKey())!)
+    delete ledger.keys[0].wallet.storageIdentityKey
     ledger.keys[0].wallet.storageUrl = 'https://storage.babbage.systems'
     store.set(ledgerKey(), JSON.stringify(ledger))
     durableForgetCached()
-    await walletKey()
-    expect(readDevKeyLedger(active).keys.map((k) => k.wallet!.storageUrl)).toEqual([
-      'https://storage.babbage.systems',
-      'https://handcash-wallet-storage.bcryderman.workers.dev',
+    const n2 = await walletKey()
+    expect(readDevKeyLedger(active).keys.map((k) => k.wallet!)).toMatchObject([
+      { storageUrl: 'https://storage.babbage.systems' },
+      { storageIdentityKey: HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN },
     ])
-    expect(exportDevKeyConfig(runtime, n)).toContain('WALLET_STORAGE_URL=https://storage.babbage.systems\n')
+    const babbageEnv = exportDevKeyConfig(runtime, n)
+    expect(babbageEnv).not.toContain('WALLET_STORAGE_IDENTITY_KEY=')
+    expect(babbageEnv).toContain('WALLET_STORAGE_URL=https://storage.babbage.systems\n')
+
+    // Legacy row pointing at nonexistent wallet-storage.handcash.io heals to identity-routed
+    const ledger2 = JSON.parse(store.get(ledgerKey())!)
+    ledger2.keys[1].wallet = {
+      storageUrl: 'https://wallet-storage.handcash.io',
+      pendingFunds: [],
+      pendingRecover: null,
+    }
+    store.set(ledgerKey(), JSON.stringify(ledger2))
+    durableForgetCached()
+    expect(readDevKeyLedger(active).keys[1]!.wallet).toMatchObject({
+      storageIdentityKey: HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN,
+    })
+    expect(readDevKeyLedger(active).keys[1]!.wallet?.storageUrl).toBeUndefined()
+    expect(exportDevKeyConfig(runtime, n2)).toContain(
+      'WALLET_STORAGE_URL=https://handcash-wallet-storage.bcryderman.workers.dev\n',
+    )
+
+    // A signed BRC-211 reachability manifest redirects an identity-routed key without mutating the ledger
+    const customSvcSk = PrivateKey.fromRandom()
+    const customSvcPub = customSvcSk.toPublicKey().toString().toLowerCase()
+    const ledger3 = JSON.parse(store.get(ledgerKey())!)
+    ledger3.keys[1].wallet = {
+      storageIdentityKey: customSvcPub,
+      pendingFunds: [],
+      pendingRecover: null,
+    }
+    store.set(ledgerKey(), JSON.stringify(ledger3))
+    durableForgetCached()
+    const token = signReachabilityManifest(customSvcSk.toHex(), {
+      v: 1,
+      service: HANDCASH_WALLET_STORAGE_SERVICE_ID_MAIN,
+      seq: 1,
+      updated_at: 1_760_000_000,
+      endpoints: [{ kind: 'https', url: 'https://storage-next.handcash.io', priority: 10 }],
+    })
+    expect(
+      applyReachabilityManifest(token, {
+        identityKey: customSvcPub,
+        expectedService: HANDCASH_WALLET_STORAGE_SERVICE_ID_MAIN,
+      }).ok,
+    ).toBe(true)
+    expect(exportDevKeyConfig(runtime, n2)).toContain(`WALLET_STORAGE_IDENTITY_KEY=${customSvcPub}\n`)
+    expect(exportDevKeyConfig(runtime, n2)).toContain('WALLET_STORAGE_URL=https://storage-next.handcash.io\n')
+    expect(listDevKeys(runtime)[1]!.wallet?.storageHost).toBe('storage-next.handcash.io')
   })
 })
 
@@ -745,6 +827,7 @@ describe('replication, backup-restore, two-device merge and lifecycle', () => {
     const merged = mergeAccountMetadataDocuments(docBAfterRecover, docA)
     const mergedK1 = merged.devKeys?.keys.find((k) => k.n === 1)
     expect(mergedK1?.wallet?.pendingRecover).toBeNull()
+    expect(mergedK1?.wallet?.storageIdentityKey).toBe(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN)
     expect(merged.devKeys?.keys.find((k) => k.n === 2)?.revokedAt).toBeTruthy()
     expect(merged.devKeys?.keys.some((k) => k.n === 3)).toBe(false)
     expect(merged.devKeys?.next).toBe(4)

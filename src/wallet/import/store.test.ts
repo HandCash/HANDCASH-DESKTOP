@@ -31,9 +31,32 @@ describe('imported source store', () => {
 
   it('never writes a secret in the clear', async () => {
     await addImportedSource({ kind: 'phrase', mnemonic: PHRASE, passphrase: '' })
-    const raw = [...disk.values()].join('')
+    const sourcesEntry = [...disk.entries()].find(([k]) => k.startsWith('handcash.import.sources.v1'))
+    expect(sourcesEntry).toBeDefined()
+    const raw = sourcesEntry![1]
     expect(raw).not.toContain('abandon')
-    expect(JSON.parse(raw)).toMatchObject({ v: 1 })
+    expect(JSON.parse(raw)).toMatchObject({ v: 2 })
+    expect(JSON.parse(raw).sources).toHaveLength(1)
+  })
+
+  it('still opens legacy v1 whole-list sealed records', async () => {
+    // Simulate a legacy v1 sealed record written before per-source v2.
+    const ikm = await crypto.subtle.importKey('raw', Uint8Array.from(Buffer.from(rootKeyHex, 'hex')), 'HKDF', false, ['deriveKey'])
+    const key = await crypto.subtle.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt: new TextEncoder().encode('handcash.import.sources.v1'), info: new TextEncoder().encode('main:vitest-primary-identity') },
+      ikm,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    )
+    const iv = crypto.getRandomValues(new Uint8Array(12))
+    const legacyItem = { id: 'leg-1', kind: 'phrase', label: 'Legacy', createdAt: 1000, fingerprint: 'fp', secret: { kind: 'phrase', mnemonic: PHRASE, passphrase: '' }, handle: null, scan: null, lastSweep: null }
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify([legacyItem])))
+    const b64 = (u: Uint8Array) => Buffer.from(u).toString('base64')
+    disk.set('handcash.import.sources.v1', JSON.stringify({ v: 1, iv: b64(iv), ct: b64(new Uint8Array(ct)) }))
+    const loaded = await loadImportedSources()
+    expect(loaded).toHaveLength(1)
+    expect(loaded[0]).toMatchObject({ id: 'leg-1', label: 'Legacy', secret: { mnemonic: PHRASE } })
   })
 
   it('round-trips, de-duplicates, updates and removes', async () => {
@@ -47,7 +70,10 @@ describe('imported source store', () => {
     expect(list[0]).toMatchObject({ label: 'Renamed', kind: 'twetch', secret: { mnemonic: PHRASE } })
     await removeImportedSource(first.source.id)
     expect(await loadImportedSources()).toEqual([])
-    expect(disk.size).toBe(0)
+    expect([...disk.keys()].some((k) => k.startsWith('handcash.import.sources.v1'))).toBe(false)
+    const tombKey = [...disk.keys()].find((k) => k.startsWith('handcash.accountMeta.tombstones.v1'))
+    expect(tombKey).toBeDefined()
+    expect(JSON.parse(disk.get(tombKey!)!).importedSources[first.source.id]).toBeGreaterThan(0)
   })
 
   it('a refusing authorize check writes nothing and reports no existing match', async () => {

@@ -198,7 +198,7 @@ pub fn HistoryBackupUrlField(
     #[props(default)] current_url: String,
     #[props(default)] on_saved: Option<EventHandler<String>>,
 ) -> Element {
-    let default_host = "https://history.handcash.io";
+    let default_host = crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL;
     let mut custom_host = use_signal(|| {
         let t = current_url.trim().trim_end_matches('/');
         !t.is_empty() && t != default_host
@@ -4495,10 +4495,13 @@ fn HistoryBackupPanel(
                         variant: button::ButtonVariant::Ghost,
                         class: "btn btn-ghost",
                         onclick: move |_| {
-                            let mut next_p = prefs.read().clone();
-                            next_p.base_url = url_input.read().trim().to_string();
+                            let mut next_p = svc_save_url.load_history_backup_prefs();
+                            next_p.base_url = url_input.read().trim().trim_end_matches('/').to_string();
+                            next_p.service_identity_key = None;
                             svc_save_url.save_history_backup_prefs(&next_p);
-                            prefs.set(next_p);
+                            let saved = svc_save_url.load_history_backup_prefs();
+                            url_input.set(saved.base_url.clone());
+                            prefs.set(saved);
                             toast.set(Some(ToastNotice {
                                 title: "History host updated".into(),
                                 body: None,
@@ -4512,11 +4515,13 @@ fn HistoryBackupPanel(
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
                             onclick: move |_| {
-                                let mut next_p = prefs.read().clone();
+                                let mut next_p = svc_handcash_url.load_history_backup_prefs();
                                 next_p.base_url = crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string();
-                                url_input.set(next_p.base_url.clone());
+                                next_p.service_identity_key = Some(crate::service_directory::HANDCASH_SERVICE_ROOT_KEY.to_string());
                                 svc_handcash_url.save_history_backup_prefs(&next_p);
-                                prefs.set(next_p);
+                                let saved = svc_handcash_url.load_history_backup_prefs();
+                                url_input.set(saved.base_url.clone());
+                                prefs.set(saved);
                                 toast.set(Some(ToastNotice {
                                     title: "HandCash cloud backup enabled".into(),
                                     body: None,
@@ -4531,11 +4536,13 @@ fn HistoryBackupPanel(
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
                             onclick: move |_| {
-                                let mut next_p = prefs.read().clone();
+                                let mut next_p = svc_clear_url.load_history_backup_prefs();
                                 next_p.base_url = String::new();
-                                url_input.set(String::new());
+                                next_p.service_identity_key = None;
                                 svc_clear_url.save_history_backup_prefs(&next_p);
-                                prefs.set(next_p);
+                                let saved = svc_clear_url.load_history_backup_prefs();
+                                url_input.set(saved.base_url.clone());
+                                prefs.set(saved);
                                 toast.set(Some(ToastNotice {
                                     title: "Switched to file-only backup".into(),
                                     body: Some("Cloud history requests are now disabled.".into()),

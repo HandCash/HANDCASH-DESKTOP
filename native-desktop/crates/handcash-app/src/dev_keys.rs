@@ -53,10 +53,20 @@ pub fn dev_server_cert_type() -> String {
     base64::engine::general_purpose::STANDARD.encode(sha256(b"HandCash developer server"))
 }
 
-/// HandCash's own Toolbox storage server for new keys.
+/// Pinned HandCash Toolbox storage identity public key for new keys.
+pub fn default_dev_wallet_storage_identity_key(chain: &str) -> &'static str {
+    crate::service_directory::default_handcash_wallet_storage_identity_key(chain)
+}
+
+/// Bootstrap HTTPS endpoint for HandCash's own Toolbox storage identity.
 pub fn default_dev_wallet_storage_url(chain: &str) -> String {
-    let suffix = if chain == "main" { "" } else { "-test" };
-    format!("https://wallet-storage{suffix}.handcash.io")
+    crate::service_directory::bootstrap_wallet_storage_endpoints_by_identity(
+        default_dev_wallet_storage_identity_key(chain),
+    )
+    .first()
+    .copied()
+    .unwrap_or_default()
+    .to_string()
 }
 
 /// Where a v1 or v2 server wallet that saved no storage URL was opened.
@@ -99,6 +109,9 @@ pub enum DevKeyMaterial {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DevKeyWallet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_identity_key: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub storage_url: String,
     #[serde(default)]
     pub pending_funds: Vec<PendingDevFund>,
@@ -487,6 +500,43 @@ fn parse_v1_funds(raw: &Value, identity_key: &str) -> Vec<PendingDevFund> {
     funds
 }
 
+/// Normalize a persisted `DevKeyWallet`: heal known HandCash storage URLs
+/// (including legacy `wallet-storage.handcash.io` and `workers.dev`) to their
+/// pinned `storage_identity_key`, while preserving third-party/Babbage URLs verbatim.
+fn normalize_dev_key_wallet(mut wallet: DevKeyWallet) -> DevKeyWallet {
+    let explicit_key = wallet
+        .storage_identity_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| crate::service_directory::is_compressed_secp256k1_hex(s))
+        .map(str::to_ascii_lowercase);
+    let raw_url = wallet.storage_url.trim().to_string();
+    let known_from_url = (!raw_url.is_empty())
+        .then(|| crate::service_directory::known_wallet_storage_identity_key_for_url(&raw_url))
+        .flatten();
+    let effective_key = explicit_key.or_else(|| known_from_url.map(str::to_string));
+    wallet.storage_identity_key = effective_key;
+    if wallet.storage_identity_key.is_some() && known_from_url.is_some() {
+        wallet.storage_url.clear();
+    } else {
+        wallet.storage_url = raw_url;
+    }
+    wallet
+}
+
+pub fn resolved_dev_wallet_storage_endpoint(
+    services: &AppServices,
+    wallet: &DevKeyWallet,
+    chain: &str,
+) -> crate::service_directory::ResolvedServiceEndpoint {
+    crate::service_directory::resolve_wallet_storage_endpoint(
+        services,
+        wallet.storage_identity_key.as_deref(),
+        (!wallet.storage_url.is_empty()).then_some(wallet.storage_url.as_str()),
+        chain,
+    )
+}
+
 /// Parse a JSON string as a v1, v2, or v3 `DevKeyLedger` (migrating v1/v2 identically to TS).
 pub fn parse_dev_key_ledger_json(raw: &str, chain: &str, identity_key: &str) -> Option<DevKeyLedger> {
     let val: Value = serde_json::from_str(raw).ok()?;
@@ -495,7 +545,12 @@ pub fn parse_dev_key_ledger_json(raw: &str, chain: &str, identity_key: &str) -> 
     }
     let v = val.get("v").and_then(Value::as_u64)?;
     if v == 3 {
-        let ledger: DevKeyLedger = serde_json::from_value(val).ok()?;
+        let mut ledger: DevKeyLedger = serde_json::from_value(val).ok()?;
+        for rec in &mut ledger.keys {
+            if let Some(w) = rec.wallet.take() {
+                rec.wallet = Some(normalize_dev_key_wallet(w));
+            }
+        }
         return Some(ledger);
     }
     if v == 1 || v == 2 {
@@ -520,17 +575,19 @@ pub fn parse_dev_key_ledger_json(raw: &str, chain: &str, identity_key: &str) -> 
             .get("pendingRecover")
             .and_then(|pr| serde_json::from_value::<Option<PendingDevRecover>>(pr.clone()).ok())
             .flatten();
+        let wallet = normalize_dev_key_wallet(DevKeyWallet {
+            storage_identity_key: None,
+            storage_url,
+            pending_funds,
+            pending_recover,
+        });
         return Some(DevKeyLedger {
             v: 3,
             next: generation.saturating_add(1),
             keys: vec![DevKeyRecord {
                 n: generation,
                 material: DevKeyMaterial::Derived,
-                wallet: Some(DevKeyWallet {
-                    storage_url,
-                    pending_funds,
-                    pending_recover,
-                }),
+                wallet: Some(wallet),
                 created_at: 0,
                 certificate: None,
                 revoked_at: None,
@@ -552,7 +609,7 @@ fn scrub_wallet(
     settled_funds: &BTreeMap<String, i64>,
     settled_recovers: &BTreeMap<String, i64>,
 ) -> Option<DevKeyWallet> {
-    let mut w = wallet?;
+    let mut w = normalize_dev_key_wallet(wallet?);
     w.pending_funds
         .retain(|f| !settled_funds.contains_key(&normalize_fund_key(&f.txid, f.output_index)));
     if let Some(ref pr) = w.pending_recover {
@@ -642,8 +699,29 @@ pub fn merge_dev_key_ledgers(
         };
         match (&mut existing.wallet, clean.wallet) {
             (Some(wa), Some(wb)) => {
-                if wa.storage_url.is_empty() && !wb.storage_url.is_empty() {
-                    wa.storage_url = wb.storage_url;
+                wa.storage_identity_key = match (wa.storage_identity_key.take(), wb.storage_identity_key) {
+                    (Some(ka), Some(kb)) => Some(if ka <= kb { ka } else { kb }),
+                    (a, b) => a.or(b),
+                };
+                let merged_url = match (wa.storage_url.is_empty(), wb.storage_url.is_empty()) {
+                    (false, false) => {
+                        if wa.storage_url <= wb.storage_url {
+                            wa.storage_url.clone()
+                        } else {
+                            wb.storage_url
+                        }
+                    }
+                    (false, true) => wa.storage_url.clone(),
+                    (true, false) => wb.storage_url,
+                    (true, true) => String::new(),
+                };
+                if wa.storage_identity_key.is_some()
+                    && crate::service_directory::known_wallet_storage_identity_key_for_url(&merged_url)
+                        .is_some()
+                {
+                    wa.storage_url.clear();
+                } else {
+                    wa.storage_url = merged_url;
                 }
                 let mut funds: BTreeMap<String, PendingDevFund> = BTreeMap::new();
                 for f in wa.pending_funds.drain(..).chain(wb.pending_funds.into_iter()) {
@@ -1109,8 +1187,14 @@ pub fn serialize_dev_server_certificate(cert: &DevServerCertificate) -> String {
 
 // ── Core key management operations ──────────────────────────────────────────
 
-fn cache_slot(chain: &str, identity_key: &str, n: u32, storage_url: &str) -> String {
-    format!("{chain}:{identity_key}:{n}:{storage_url}")
+fn cache_slot(
+    chain: &str,
+    identity_key: &str,
+    n: u32,
+    storage_identity_key: Option<&str>,
+    storage_url: &str,
+) -> String {
+    format!("{chain}:{identity_key}:{n}:{}:{storage_url}", storage_identity_key.unwrap_or(""))
 }
 
 pub fn list_dev_keys(services: &AppServices) -> Vec<DevKeyView> {
@@ -1149,11 +1233,18 @@ pub fn list_dev_keys(services: &AppServices) -> Vec<DevKeyView> {
                 active: record.revoked_at.is_none(),
             });
             let wallet = record.wallet.as_ref().map(|w| {
-                let slot = cache_slot(&summary.chain, &summary.identity_key, record.n, &w.storage_url);
+                let resolved = resolved_dev_wallet_storage_endpoint(services, w, &summary.chain);
+                let slot = cache_slot(
+                    &summary.chain,
+                    &summary.identity_key,
+                    record.n,
+                    resolved.identity_key.as_deref(),
+                    &resolved.url,
+                );
                 let entry = cache_guard.get(&slot);
                 DevKeyWalletView {
                     status: dev_wallet_status(w, entry),
-                    storage_host: host_of(&w.storage_url),
+                    storage_host: host_of(&resolved.url),
                     refreshing: entry.map(|e| e.refreshing).unwrap_or(false),
                 }
             });
@@ -1202,7 +1293,8 @@ pub fn generate_dev_key(services: &AppServices) -> Result<u32, String> {
     let certificate = issue_dev_server_certificate(&certifier_key, &subject_pubkey, n)?;
 
     let wallet = DevKeyWallet {
-        storage_url: default_dev_wallet_storage_url(&summary.chain),
+        storage_identity_key: Some(default_dev_wallet_storage_identity_key(&summary.chain).to_string()),
+        storage_url: String::new(),
         pending_funds: Vec::new(),
         pending_recover: None,
     };
@@ -1245,7 +1337,13 @@ pub fn export_dev_key_config(services: &AppServices, n: u32) -> Result<String, S
     let mut lines = Vec::new();
     lines.push(format!("SERVER_PRIVATE_KEY={:0>64}", sk_hex.as_str()));
     if let Some(ref w) = record.wallet {
-        lines.push(format!("WALLET_STORAGE_URL={}", w.storage_url));
+        let resolved = resolved_dev_wallet_storage_endpoint(services, w, &summary.chain);
+        if let Some(ref ik) = resolved.identity_key {
+            lines.push(format!("WALLET_STORAGE_IDENTITY_KEY={ik}"));
+        }
+        if !resolved.url.is_empty() {
+            lines.push(format!("WALLET_STORAGE_URL={}", resolved.url));
+        }
     }
     lines.push(format!("BSV_NETWORK={}", if summary.chain == "main" { "main" } else { "test" }));
     if let DevKeyMaterial::Bap { ref bap_id, .. } = record.material {
@@ -1541,11 +1639,14 @@ fn extract_brc103_signature_der(
 }
 
 /// Verify a BRC-103 `initialResponse` server handshake (`HC-S27-01`).
+/// When `expected_peer_identity_key` is provided, fails closed if the server's
+/// `identityKey` does not match before any authenticated RPC data is sent.
 pub fn verify_brc103_initial_response(
     deriver: &KeyDeriver,
     client_session_nonce: &str,
     init_resp: &Value,
     header_sig_hex: Option<&str>,
+    expected_peer_identity_key: Option<&str>,
 ) -> Result<(String, String), String> {
     let msg_type = init_resp
         .get("messageType")
@@ -1565,6 +1666,18 @@ pub fn verify_brc103_initial_response(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| s.len() == 66 && (s.starts_with("02") || s.starts_with("03")))
         .ok_or_else(|| "Storage auth response missing valid identityKey".to_string())?;
+    if let Some(expected) = expected_peer_identity_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !peer_identity_key.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "Storage auth server identityKey mismatch: expected {}, got {}",
+                expected.to_ascii_lowercase(),
+                peer_identity_key
+            ));
+        }
+    }
     parse_public_key_hex(&peer_identity_key)
         .map_err(|_| "Storage auth response identityKey is not a valid secp256k1 point".to_string())?;
 
@@ -1707,7 +1820,35 @@ struct ToolboxStorageClient {
 }
 
 impl ToolboxStorageClient {
-    async fn connect(server_key: SecretKeyBytes, endpoint_url: &str) -> Result<Self, String> {
+    async fn connect_resolved(
+        server_key: SecretKeyBytes,
+        resolved: &crate::service_directory::ResolvedServiceEndpoint,
+    ) -> Result<Self, String> {
+        let candidates: Vec<&str> = if !resolved.candidates.is_empty() {
+            resolved.candidates.iter().map(String::as_str).collect()
+        } else if !resolved.url.is_empty() {
+            vec![resolved.url.as_str()]
+        } else {
+            Vec::new()
+        };
+        if candidates.is_empty() {
+            return Err("No wallet storage endpoint resolved".into());
+        }
+        let mut last_err = String::from("Could not connect to wallet storage");
+        for url in candidates {
+            match Self::connect(server_key.clone(), url, resolved.identity_key.as_deref()).await {
+                Ok(client) => return Ok(client),
+                Err(err) => last_err = err,
+            }
+        }
+        Err(last_err)
+    }
+
+    async fn connect(
+        server_key: SecretKeyBytes,
+        endpoint_url: &str,
+        expected_identity_key: Option<&str>,
+    ) -> Result<Self, String> {
         let (origin, pathname, search) = split_url_parts(endpoint_url)?;
         let identity_key = server_key
             .public_key_hex()
@@ -1758,6 +1899,7 @@ impl ToolboxStorageClient {
             &session_nonce,
             &init_resp,
             header_sig_hex.as_deref(),
+            expected_identity_key,
         )?;
 
         let mut client = Self {
@@ -1772,7 +1914,27 @@ impl ToolboxStorageClient {
             peer_nonce,
             next_id: 1,
         };
-        let _ = client.rpc_call("makeAvailable", json!([])).await?;
+        let avail = client.rpc_call("makeAvailable", json!([])).await?;
+        if let Some(expected) = expected_identity_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let reported = avail
+                .get("storageIdentityKey")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "Storage makeAvailable response missing storageIdentityKey".to_string()
+                })?;
+            if !reported.eq_ignore_ascii_case(expected) {
+                return Err(format!(
+                    "Storage makeAvailable storageIdentityKey mismatch: expected {}, got {}",
+                    expected.to_ascii_lowercase(),
+                    reported.to_ascii_lowercase()
+                ));
+            }
+        }
         let _ = client
             .rpc_call("findOrInsertUser", json!([client.identity_key]))
             .await;
@@ -2316,7 +2478,14 @@ pub async fn refresh_dev_wallet_async(
         .ok_or_else(|| format!("Key {n} has no wallet"))?;
     let server_key = private_key_for_record(services, &record)?
         .ok_or_else(|| format!("Present the identity Key {n} signs as to use it."))?;
-    let slot = cache_slot(&session.chain, &session.identity_key, n, &wallet.storage_url);
+    let resolved = resolved_dev_wallet_storage_endpoint(services, &wallet, &session.chain);
+    let slot = cache_slot(
+        &session.chain,
+        &session.identity_key,
+        n,
+        resolved.identity_key.as_deref(),
+        &resolved.url,
+    );
 
     {
         let mut cache = services
@@ -2328,7 +2497,7 @@ pub async fn refresh_dev_wallet_async(
     }
 
     let result = async {
-        let mut client = ToolboxStorageClient::connect(server_key, &wallet.storage_url).await?;
+        let mut client = ToolboxStorageClient::connect_resolved(server_key, &resolved).await?;
         settle_pending_funds(services, n, &mut client).await?;
         client.summarize().await
     }
@@ -2443,7 +2612,8 @@ pub async fn fund_dev_wallet_async(
 
     // Try immediate internalization into the server's Toolbox storage; if unreachable,
     // it stays in `pending_funds` and settles on the next refresh.
-    if let Ok(mut client) = ToolboxStorageClient::connect(server_key, &wallet.storage_url).await {
+    let resolved = resolved_dev_wallet_storage_endpoint(services, &wallet, &summary.chain);
+    if let Ok(mut client) = ToolboxStorageClient::connect_resolved(server_key, &resolved).await {
         if client
             .internalize_brc29(
                 &send_res.atomic_beef,
@@ -2490,7 +2660,8 @@ pub async fn recover_dev_wallet_async(
         .ok_or_else(|| format!("Present the identity Key {n} signs as to use it."))?;
     let sender_pubkey = server_key.public_key_hex().map_err(|e| e.to_string())?;
 
-    let mut client = ToolboxStorageClient::connect(server_key, &wallet.storage_url).await?;
+    let resolved = resolved_dev_wallet_storage_endpoint(services, &wallet, &summary.chain);
+    let mut client = ToolboxStorageClient::connect_resolved(server_key, &resolved).await?;
     let wallet_summary = if wallet.pending_recover.is_some() {
         DevWalletSummary::default()
     } else {
@@ -2735,7 +2906,7 @@ mod tests {
             Some("Old Staging Key")
         );
 
-        // Generate a new key: allocates n=4, uses pinned wallet-storage.handcash.io, issues BRC-52 cert
+        // Generate a new key: allocates n=4, persists storageIdentityKey, resolves worker URL, issues BRC-52 cert
         let n = generate_dev_key(&svc).unwrap();
         assert_eq!(n, 4);
         let env = export_dev_key_config(&svc, 4).unwrap();
@@ -2743,7 +2914,11 @@ mod tests {
         assert_eq!(raw_sk.len(), 64);
         assert!(raw_sk.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         assert!(env.contains(&format!("SERVER_PRIVATE_KEY={raw_sk}")));
-        assert!(env.contains("WALLET_STORAGE_URL=https://wallet-storage.handcash.io"));
+        assert!(env.contains(&format!(
+            "WALLET_STORAGE_IDENTITY_KEY={}",
+            crate::service_directory::HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN
+        )));
+        assert!(env.contains("WALLET_STORAGE_URL=https://handcash-wallet-storage.bcryderman.workers.dev"));
         assert!(env.contains("BSV_NETWORK=main"));
         assert!(env.contains("SERVER_CERTIFICATE="));
 
@@ -2764,7 +2939,8 @@ mod tests {
     #[test]
     fn recover_plan_and_fee_shortfall_match_ts() {
         let wallet = DevKeyWallet {
-            storage_url: default_dev_wallet_storage_url("main"),
+            storage_identity_key: Some(default_dev_wallet_storage_identity_key("main").to_string()),
+            storage_url: String::new(),
             pending_funds: Vec::new(),
             pending_recover: None,
         };
@@ -2810,11 +2986,33 @@ mod tests {
     }
 
     #[test]
-    fn default_dev_wallet_storage_urls_use_pinned_handcash_domain() {
-        assert_eq!(default_dev_wallet_storage_url("main"), "https://wallet-storage.handcash.io");
-        assert_eq!(default_dev_wallet_storage_url("test"), "https://wallet-storage-test.handcash.io");
-        assert!(!default_dev_wallet_storage_url("main").contains("workers.dev"));
-        assert!(!default_dev_wallet_storage_url("test").contains("workers.dev"));
+    fn default_dev_wallet_storage_uses_identity_keys_and_heals_legacy_handcash_urls() {
+        assert_eq!(
+            default_dev_wallet_storage_identity_key("main"),
+            "0219f4d6dd298ff417997787de5ab7704630c4f6c3d4421d77647f8b2e3b7086bf"
+        );
+        assert_eq!(
+            default_dev_wallet_storage_identity_key("test"),
+            "0268c52d48e5ba57fa21b2369d79cda201646e4a8ea01d64bfa9821f61fff7f9dc"
+        );
+        assert_eq!(
+            default_dev_wallet_storage_url("main"),
+            "https://handcash-wallet-storage.bcryderman.workers.dev"
+        );
+        assert_eq!(
+            default_dev_wallet_storage_url("test"),
+            "https://handcash-wallet-storage-test.bcryderman.workers.dev"
+        );
+
+        // Legacy v3 ledger row that persisted nonexistent wallet-storage.handcash.io heals to identity-routed
+        let legacy_json = r#"{"v":3,"next":2,"keys":[{"n":1,"material":{"kind":"derived"},"wallet":{"storageUrl":"https://wallet-storage.handcash.io","pendingFunds":[],"pendingRecover":null},"createdAt":1000}]}"#;
+        let healed = parse_dev_key_ledger_json(legacy_json, "main", "02aa").unwrap();
+        let w = healed.keys[0].wallet.as_ref().unwrap();
+        assert_eq!(
+            w.storage_identity_key.as_deref(),
+            Some(default_dev_wallet_storage_identity_key("main"))
+        );
+        assert!(w.storage_url.is_empty());
     }
 
     #[test]
@@ -2844,7 +3042,7 @@ mod tests {
             )
             .unwrap();
 
-        // 1. Valid BRC-103 initialResponse (JSON byte-array signature) succeeds.
+        // 1. Valid BRC-103 initialResponse (JSON byte-array signature) succeeds (unpinned and pinned).
         let valid_resp = json!({
             "version": AUTH_VERSION,
             "messageType": "initialResponse",
@@ -2853,9 +3051,15 @@ mod tests {
             "yourNonce": client_nonce,
             "signature": valid_sig.iter().map(|&b| b as u64).collect::<Vec<_>>(),
         });
-        let (ik, pn) = verify_brc103_initial_response(&client_deriver, &client_nonce, &valid_resp, None).unwrap();
+        let (ik, pn) = verify_brc103_initial_response(&client_deriver, &client_nonce, &valid_resp, None, None).unwrap();
         assert_eq!(ik, server_ik);
         assert_eq!(pn, server_nonce);
+        assert!(verify_brc103_initial_response(&client_deriver, &client_nonce, &valid_resp, None, Some(&server_ik)).is_ok());
+
+        // 1b. Pinned identity key mismatch fails closed even on valid signature.
+        let other_ik = SecretKeyBytes::from_hex(&"55".repeat(32)).unwrap().public_key_hex().unwrap().to_ascii_lowercase();
+        let pin_err = verify_brc103_initial_response(&client_deriver, &client_nonce, &valid_resp, None, Some(&other_ik)).unwrap_err();
+        assert!(pin_err.contains("mismatch"), "{pin_err}");
 
         // 2. Missing signature rejected.
         let missing_sig = json!({
@@ -2865,7 +3069,7 @@ mod tests {
             "initialNonce": server_nonce,
             "yourNonce": client_nonce,
         });
-        assert!(verify_brc103_initial_response(&client_deriver, &client_nonce, &missing_sig, None).is_err());
+        assert!(verify_brc103_initial_response(&client_deriver, &client_nonce, &missing_sig, None, None).is_err());
 
         // 3. Forged signature (signed by rogue key claiming server_ik) rejected.
         let rogue_sig = rogue_deriver
@@ -2885,7 +3089,7 @@ mod tests {
             "yourNonce": client_nonce,
             "signature": encode_hex(&rogue_sig),
         });
-        assert!(verify_brc103_initial_response(&client_deriver, &client_nonce, &forged_resp, None).is_err());
+        assert!(verify_brc103_initial_response(&client_deriver, &client_nonce, &forged_resp, None, None).is_err());
 
         // 4. Flipped byte in valid signature rejected.
         let mut flipped = valid_sig.clone();
@@ -2899,11 +3103,11 @@ mod tests {
             "yourNonce": client_nonce,
             "signature": encode_hex(&flipped),
         });
-        assert!(verify_brc103_initial_response(&client_deriver, &client_nonce, &tampered_resp, None).is_err());
+        assert!(verify_brc103_initial_response(&client_deriver, &client_nonce, &tampered_resp, None, None).is_err());
 
         // 5. Echoed yourNonce mismatch rejected.
         let wrong_nonce = base64::engine::general_purpose::STANDARD.encode([0x99u8; 32]);
-        assert!(verify_brc103_initial_response(&client_deriver, &wrong_nonce, &valid_resp, None).is_err());
+        assert!(verify_brc103_initial_response(&client_deriver, &wrong_nonce, &valid_resp, None, None).is_err());
     }
 
     #[test]
@@ -3009,7 +3213,7 @@ mod tests {
 
         let client_sk = SecretKeyBytes::from_hex(&"88".repeat(32)).unwrap();
         let url = format!("http://{addr}/");
-        let err = ToolboxStorageClient::connect(client_sk, &url)
+        let err = ToolboxStorageClient::connect(client_sk, &url, None)
             .await
             .err()
             .expect("forged BRC-103 server handshake must be rejected");
@@ -3018,20 +3222,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn toolbox_storage_client_accepts_valid_brc103_and_rejects_forged_rpc_response() {
-        let run_case = |tamper_rpc_sig: bool| async move {
+    async fn toolbox_storage_client_accepts_valid_brc103_and_enforces_identity_pinning() {
+        let run_case = |tamper_rpc_sig: bool, pin_mode: &'static str| async move {
             let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
             let addr = server.server_addr().to_ip().unwrap();
             let server_sk = SecretKeyBytes::from_hex(&"91".repeat(32)).unwrap();
             let server_ik = server_sk.public_key_hex().unwrap().to_ascii_lowercase();
+            let wrong_ik = SecretKeyBytes::from_hex(&"93".repeat(32))
+                .unwrap()
+                .public_key_hex()
+                .unwrap()
+                .to_ascii_lowercase();
             let server_deriver = KeyDeriver::new(server_sk);
+            let server_ik_for_thread = server_ik.clone();
+            let wrong_ik_for_thread = wrong_ik.clone();
             let handle = std::thread::spawn(move || {
                 let server_nonce_bytes = [0x42u8; 32];
                 let server_nonce =
                     base64::engine::general_purpose::STANDARD.encode(server_nonce_bytes);
                 let mut client_nonce = String::new();
                 let mut client_ik = String::new();
-                let expected_reqs = if tamper_rpc_sig { 2 } else { 3 };
+                let expected_reqs = if pin_mode == "wrong-handshake-pin" {
+                    1
+                } else if tamper_rpc_sig || pin_mode == "wrong-make-available" {
+                    2
+                } else {
+                    3
+                };
                 for _ in 0..expected_reqs {
                     let Ok(mut req) = server.recv() else { break };
                     let path = req.url().to_string();
@@ -3059,7 +3276,7 @@ mod tests {
                         let reply = json!({
                             "version": AUTH_VERSION,
                             "messageType": "initialResponse",
-                            "identityKey": server_ik,
+                            "identityKey": server_ik_for_thread,
                             "initialNonce": server_nonce,
                             "yourNonce": client_nonce,
                             "signature": sig.iter().map(|&b| b as u64).collect::<Vec<_>>(),
@@ -3083,7 +3300,17 @@ mod tests {
                             .decode(&req_id_b64)
                             .unwrap();
                         let req_id: [u8; 32] = req_id_vec.try_into().unwrap();
-                        let rpc_body = r#"{"jsonrpc":"2.0","result":{"ok":true},"id":1}"#;
+                        let reported_ik = if pin_mode == "wrong-make-available" {
+                            &wrong_ik_for_thread
+                        } else {
+                            &server_ik_for_thread
+                        };
+                        let rpc_body = json!({
+                            "jsonrpc": "2.0",
+                            "result": { "ok": true, "storageIdentityKey": reported_ik },
+                            "id": 1,
+                        })
+                        .to_string();
                         let msg_nonce = base64::engine::general_purpose::STANDARD.encode([0x55u8; 32]);
                         let payload = serialize_brc104_response(&req_id, 200, &[], rpc_body.as_bytes());
                         let mut sig = server_deriver
@@ -3102,7 +3329,7 @@ mod tests {
                         let resp = tiny_http::Response::from_string(rpc_body)
                             .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap())
                             .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-version"[..], AUTH_VERSION.as_bytes()).unwrap())
-                            .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-identity-key"[..], server_ik.as_bytes()).unwrap())
+                            .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-identity-key"[..], server_ik_for_thread.as_bytes()).unwrap())
                             .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-nonce"[..], msg_nonce.as_bytes()).unwrap())
                             .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-your-nonce"[..], client_nonce.as_bytes()).unwrap())
                             .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-request-id"[..], req_id_b64.as_bytes()).unwrap())
@@ -3112,14 +3339,25 @@ mod tests {
                 }
             });
             let client_sk = SecretKeyBytes::from_hex(&"92".repeat(32)).unwrap();
-            let res = ToolboxStorageClient::connect(client_sk, &format!("http://{addr}/")).await;
+            let expected_pin = match pin_mode {
+                "none" => None,
+                "match" | "wrong-make-available" => Some(server_ik.as_str()),
+                "wrong-handshake-pin" => Some(wrong_ik.as_str()),
+                _ => None,
+            };
+            let res = ToolboxStorageClient::connect(client_sk, &format!("http://{addr}/"), expected_pin).await;
             let _ = handle.join();
             res
         };
 
-        assert!(run_case(false).await.is_ok(), "valid BRC-103/104 server must succeed");
-        let err = run_case(true).await.err().expect("tampered BRC-104 RPC response must fail");
+        assert!(run_case(false, "none").await.is_ok(), "valid unpinned BRC-103/104 server must succeed");
+        assert!(run_case(false, "match").await.is_ok(), "valid pinned BRC-103/104 server must succeed");
+        let err = run_case(true, "none").await.err().expect("tampered BRC-104 RPC response must fail");
         assert!(err.contains("signature"), "{err}");
+        let hs_err = run_case(false, "wrong-handshake-pin").await.err().expect("wrong BRC-103 server identityKey must fail");
+        assert!(hs_err.contains("identityKey mismatch"), "{hs_err}");
+        let ma_err = run_case(false, "wrong-make-available").await.err().expect("wrong makeAvailable.storageIdentityKey must fail");
+        assert!(ma_err.contains("storageIdentityKey mismatch"), "{ma_err}");
     }
 
     #[test]
@@ -3310,7 +3548,8 @@ mod tests {
                 n: 1,
                 material: DevKeyMaterial::Derived,
                 wallet: Some(DevKeyWallet {
-                    storage_url: default_dev_wallet_storage_url("main"),
+                    storage_identity_key: Some(default_dev_wallet_storage_identity_key("main").to_string()),
+                    storage_url: String::new(),
                     pending_funds: Vec::new(),
                     pending_recover: None,
                 }),
@@ -3333,7 +3572,8 @@ mod tests {
                     n: 1,
                     material: DevKeyMaterial::Derived,
                     wallet: Some(DevKeyWallet {
-                        storage_url: default_dev_wallet_storage_url("main"),
+                        storage_identity_key: None,
+                        storage_url: "https://wallet-storage.handcash.io".into(),
                         pending_funds: vec![PendingDevFund {
                             txid: fund_txid.clone(),
                             output_index: 0,
@@ -3357,6 +3597,7 @@ mod tests {
                     n: 2,
                     material: DevKeyMaterial::Derived,
                     wallet: Some(DevKeyWallet {
+                        storage_identity_key: None,
                         storage_url: "https://storage.babbage.systems".into(),
                         pending_funds: Vec::new(),
                         pending_recover: None,
@@ -3385,11 +3626,17 @@ mod tests {
         assert_eq!(ab, ba, "merge must be strictly commutative");
         assert_eq!(ab.next, 4);
         assert_eq!(ab.keys.iter().map(|k| k.n).collect::<Vec<_>>(), vec![1, 2]);
-        // Key 1 revocation is irreversible and settled pending ops are never resurrected
+        // Key 1 revocation is irreversible, settled ops stay cleared, and legacy HandCash URL heals to identity
         assert_eq!(ab.keys[0].revoked_at, Some(2000));
+        assert_eq!(
+            ab.keys[0].wallet.as_ref().unwrap().storage_identity_key.as_deref(),
+            Some(default_dev_wallet_storage_identity_key("main"))
+        );
+        assert!(ab.keys[0].wallet.as_ref().unwrap().storage_url.is_empty());
         assert!(ab.keys[0].wallet.as_ref().unwrap().pending_funds.is_empty());
         assert!(ab.keys[0].wallet.as_ref().unwrap().pending_recover.is_none());
         // Key 2 preserves its explicit storageUrl
+        assert_eq!(ab.keys[1].wallet.as_ref().unwrap().storage_identity_key, None);
         assert_eq!(ab.keys[1].wallet.as_ref().unwrap().storage_url, "https://storage.babbage.systems");
         // Key 3 tombstone is preserved
         assert_eq!(ab.removed.get("3"), Some(&3000));

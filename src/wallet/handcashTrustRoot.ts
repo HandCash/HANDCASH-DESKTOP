@@ -63,6 +63,89 @@ export const KNOWN_HANDCASH_BACKUP_ORIGINS: readonly string[] = [
   'https://brc-cloud.handcash.io',
 ]
 
+/** BRC-211 service ids for HandCash-hosted Toolbox wallet storage (main / test). */
+export const HANDCASH_WALLET_STORAGE_SERVICE_ID_MAIN = 'handcash-wallet-storage'
+export const HANDCASH_WALLET_STORAGE_SERVICE_ID_TEST = 'handcash-wallet-storage-test'
+
+/**
+ * Verified live Cloudflare HandCash wallet-storage identity public keys
+ * (returned in BRC-103/104 `initialResponse.identityKey` and Toolbox `makeAvailable().storageIdentityKey`).
+ * Override with VITE_HANDCASH_WALLET_STORAGE_IDENTITY_KEY[_TEST] for custom builds.
+ */
+export const DEFAULT_HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN =
+  '0219f4d6dd298ff417997787de5ab7704630c4f6c3d4421d77647f8b2e3b7086bf'
+
+export const DEFAULT_HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST =
+  '0268c52d48e5ba57fa21b2369d79cda201646e4a8ea01d64bfa9821f61fff7f9dc'
+
+export const HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN = (
+  (typeof import.meta !== 'undefined' &&
+    typeof import.meta.env?.VITE_HANDCASH_WALLET_STORAGE_IDENTITY_KEY === 'string' &&
+    import.meta.env.VITE_HANDCASH_WALLET_STORAGE_IDENTITY_KEY.trim()) ||
+  DEFAULT_HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN
+).toLowerCase()
+
+export const HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST = (
+  (typeof import.meta !== 'undefined' &&
+    typeof import.meta.env?.VITE_HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST === 'string' &&
+    import.meta.env.VITE_HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST.trim()) ||
+  DEFAULT_HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST
+).toLowerCase()
+
+export function defaultHandCashWalletStorageIdentityKey(chain: 'main' | 'test'): string {
+  return chain === 'main'
+    ? HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN
+    : HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST
+}
+
+export function walletStorageServiceIdForChain(chain: 'main' | 'test'): string {
+  return chain === 'main'
+    ? HANDCASH_WALLET_STORAGE_SERVICE_ID_MAIN
+    : HANDCASH_WALLET_STORAGE_SERVICE_ID_TEST
+}
+
+/**
+ * Bootstrap transport hints for first-party HandCash wallet-storage identities.
+ * Never a trust anchor: every connection pins the target identity key via BRC-103/104
+ * and `makeAvailable().storageIdentityKey`, and signed BRC-211 reachability manifests
+ * or pluggable overlay providers take precedence.
+ */
+export const BOOTSTRAP_WALLET_STORAGE_ENDPOINTS_BY_IDENTITY: Readonly<Record<string, readonly string[]>> = {
+  [HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN]: [
+    'https://handcash-wallet-storage.bcryderman.workers.dev',
+  ],
+  [HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST]: [
+    'https://handcash-wallet-storage-test.bcryderman.workers.dev',
+  ],
+}
+
+const LEGACY_HANDCASH_WALLET_STORAGE_ORIGINS_MAIN = new Set([
+  'https://handcash-wallet-storage.bcryderman.workers.dev',
+  'https://wallet-storage.handcash.io',
+])
+
+const LEGACY_HANDCASH_WALLET_STORAGE_ORIGINS_TEST = new Set([
+  'https://handcash-wallet-storage-test.bcryderman.workers.dev',
+  'https://wallet-storage-test.handcash.io',
+])
+
+/**
+ * Map a previously persisted HandCash wallet-storage URL (including legacy workers.dev
+ * or nonexistent `wallet-storage.handcash.io` entries) to its canonical identity key.
+ */
+export function knownWalletStorageIdentityKeyForUrl(url: string | null | undefined): string | null {
+  const norm = normalizeHttpsServiceBaseUrl(url)
+  if (!norm) return null
+  const lower = norm.toLowerCase()
+  if (LEGACY_HANDCASH_WALLET_STORAGE_ORIGINS_MAIN.has(lower)) {
+    return HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN
+  }
+  if (LEGACY_HANDCASH_WALLET_STORAGE_ORIGINS_TEST.has(lower)) {
+    return HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST
+  }
+  return null
+}
+
 export function isCompressedSecp256k1Hex(value: unknown): value is string {
   return typeof value === 'string' && COMPRESSED_SECP256K1_HEX.test(value.trim())
 }

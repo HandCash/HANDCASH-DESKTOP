@@ -66,6 +66,7 @@ pub const KEY_SWAP_SETTLE: &str = "handcash.swap.settle.v1";
 pub const KEY_ARC_USDC_WRAP: &str = "handcash.arcUsdcWrap.v1";
 pub const KEY_WALLET_CONFIG: &str = "handcash.brc100.walletConfig.v1";
 pub const KEY_WALLET_CONFIG_SHORT: &str = "handcash.walletConfig.v1";
+pub const KEY_HISTORY_BACKUP: &str = "handcash.brc100.historyBackup.v1";
 pub const KEY_CERTIFICATES_PREFIX: &str = "handcash.brc100.certificates.v1.";
 pub const KEY_RELINQUISHED_PREFIX: &str = "handcash.brc100.relinquished.";
 pub const KEY_CLOUD_HANDLE: &str = "handcash.cloudHandle.v1";
@@ -222,6 +223,8 @@ pub struct AccountMetadataDocument {
     pub bsv_receive_addresses: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_sources: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_imported_sources: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_imports: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -447,6 +450,34 @@ pub fn merge_dev_key_ledger_values(
             return Value::Null;
         };
         let mut out = obj.clone();
+        let raw_key = obj
+            .get("storageIdentityKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let raw_url = obj
+            .get("storageUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let known_key = raw_url
+            .as_deref()
+            .and_then(crate::service_directory::known_wallet_storage_identity_key_for_url);
+        let effective_key = raw_key.or_else(|| known_key.map(str::to_string));
+        if let Some(ref ik) = effective_key {
+            out.insert("storageIdentityKey".into(), Value::String(ik.clone()));
+        } else {
+            out.remove("storageIdentityKey");
+        }
+        if effective_key.is_some() && known_key.is_some() {
+            out.remove("storageUrl");
+        } else if let Some(u) = raw_url {
+            out.insert("storageUrl".into(), Value::String(u));
+        } else {
+            out.remove("storageUrl");
+        }
         if let Some(funds) = obj.get("pendingFunds").and_then(Value::as_array) {
             let kept: Vec<Value> = funds
                 .iter()
@@ -536,17 +567,58 @@ pub fn merge_dev_key_ledger_values(
                             })
                             .cloned()
                             .unwrap_or(Value::Null);
-                        let storage_url = wa
+                        let key_a = wa
+                            .get("storageIdentityKey")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_ascii_lowercase);
+                        let key_b = wb
+                            .get("storageIdentityKey")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_ascii_lowercase);
+                        let storage_identity_key = match (key_a, key_b) {
+                            (Some(ka), Some(kb)) => Some(if ka <= kb { ka } else { kb }),
+                            (a, b) => a.or(b),
+                        };
+                        let url_a = wa
                             .get("storageUrl")
                             .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| wb.get("storageUrl").and_then(Value::as_str))
-                            .unwrap_or("");
-                        json!({
-                            "storageUrl": storage_url,
-                            "pendingFunds": funds_by_key.into_values().collect::<Vec<_>>(),
-                            "pendingRecover": pr,
-                        })
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let url_b = wb
+                            .get("storageUrl")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let raw_url = match (url_a, url_b) {
+                            (Some(ua), Some(ub)) => Some(if ua <= ub { ua } else { ub }),
+                            (a, b) => a.or(b),
+                        };
+                        let storage_url = match (&storage_identity_key, raw_url) {
+                            (Some(_), Some(u))
+                                if crate::service_directory::known_wallet_storage_identity_key_for_url(u)
+                                    .is_some() =>
+                            {
+                                None
+                            }
+                            (_, u) => u,
+                        };
+                        let mut w_out = Map::new();
+                        if let Some(ik) = storage_identity_key {
+                            w_out.insert("storageIdentityKey".into(), Value::String(ik));
+                        }
+                        if let Some(u) = storage_url {
+                            w_out.insert("storageUrl".into(), Value::String(u.to_string()));
+                        }
+                        w_out.insert(
+                            "pendingFunds".into(),
+                            Value::Array(funds_by_key.into_values().collect()),
+                        );
+                        w_out.insert("pendingRecover".into(), pr);
+                        Value::Object(w_out)
                     }
                     (Some(w), None) | (None, Some(w)) => scrub_wallet(w),
                     (None, None) => Value::Null,
@@ -627,6 +699,190 @@ fn merge_private_notes(a: Option<&Value>, b: Option<&Value>, deleted: &BTreeMap<
         })
     });
     Some(json!({ "v": 1, "notes": notes }))
+}
+
+fn merge_sealed_imported_sources(
+    a: Option<&Value>,
+    b: Option<&Value>,
+    deleted: &BTreeMap<String, i64>,
+) -> Option<Value> {
+    if a.is_none() && b.is_none() {
+        return None;
+    }
+    let is_v2 = |v: Option<&Value>| -> bool {
+        v.is_some_and(|x| x.get("v").and_then(Value::as_u64) == Some(2) && x.get("sources").and_then(Value::as_array).is_some())
+    };
+    let is_v1 = |v: Option<&Value>| -> bool {
+        v.is_some_and(|x| x.get("v").and_then(Value::as_u64) == Some(1) && x.get("iv").and_then(Value::as_str).is_some() && x.get("ct").and_then(Value::as_str).is_some())
+    };
+    if is_v2(a) || is_v2(b) {
+        let mut by_id: BTreeMap<String, Value> = BTreeMap::new();
+        for src in [a, b].into_iter().flatten() {
+            let Some(arr) = src.get("sources").and_then(Value::as_array) else { continue };
+            for item in arr {
+                let Some(id) = item.get("id").and_then(Value::as_str) else { continue };
+                let Some(iv) = item.get("iv").and_then(Value::as_str) else { continue };
+                let Some(ct) = item.get("ct").and_then(Value::as_str) else { continue };
+                let updated_at = item.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
+                if deleted.get(id).copied().unwrap_or(0) >= updated_at && deleted.contains_key(id) {
+                    continue;
+                }
+                let replace = match by_id.get(id) {
+                    None => true,
+                    Some(prev) => {
+                        let prev_at = prev.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
+                        updated_at > prev_at
+                            || (updated_at == prev_at && ct > prev.get("ct").and_then(Value::as_str).unwrap_or(""))
+                    }
+                };
+                if replace {
+                    by_id.insert(id.to_string(), json!({ "id": id, "updatedAt": updated_at, "iv": iv, "ct": ct }));
+                }
+            }
+        }
+        if by_id.is_empty() && deleted.is_empty() {
+            if is_v1(a) { return a.cloned(); }
+            if is_v1(b) { return b.cloned(); }
+        }
+        let mut sources: Vec<Value> = by_id.into_values().collect();
+        sources.sort_by(|x, y| {
+            let tx = x.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
+            let ty = y.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
+            ty.cmp(&tx).then_with(|| {
+                x.get("id").and_then(Value::as_str).unwrap_or("")
+                    .cmp(y.get("id").and_then(Value::as_str).unwrap_or(""))
+            })
+        });
+        return Some(json!({ "v": 2, "sources": sources }));
+    }
+    if is_v1(a) && is_v1(b) {
+        let va = a.unwrap();
+        let vb = b.unwrap();
+        let ta = va.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
+        let tb = vb.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
+        if tb > ta { return Some(vb.clone()); }
+        if ta > tb { return Some(va.clone()); }
+        let ca = va.get("ct").and_then(Value::as_str).unwrap_or("");
+        let cb = vb.get("ct").and_then(Value::as_str).unwrap_or("");
+        return Some(if cb > ca { vb.clone() } else { va.clone() });
+    }
+    if is_v1(a) { a.cloned() } else if is_v1(b) { b.cloned() } else { None }
+}
+
+fn merge_wallet_config(local: Option<&Value>, remote: Option<&Value>) -> Option<Value> {
+    match (local, remote) {
+        (None, None) => None,
+        (Some(a), None) => Some(a.clone()),
+        (None, Some(b)) => Some(b.clone()),
+        (Some(a), Some(b)) => {
+            let ts = |v: &Value| -> i64 {
+                v.get("updatedAt")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .max(v.get("configuredAt").and_then(Value::as_i64).unwrap_or(0))
+            };
+            if ts(b) > ts(a) {
+                Some(b.clone())
+            } else {
+                Some(a.clone())
+            }
+        }
+    }
+}
+
+fn synthesize_wallet_config_from_history_backup(raw: &Value) -> Option<Value> {
+    let base_url = raw
+        .get("baseUrl")
+        .or_else(|| raw.get("customBaseUrl"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_end_matches('/').to_string());
+    let service_key = raw
+        .get("serviceIdentityKey")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if base_url.is_none() && service_key.is_none() {
+        return None;
+    }
+    let url = base_url.unwrap_or_default();
+    let mode = if url.is_empty() && service_key.is_none() {
+        "none"
+    } else {
+        "history"
+    };
+    let ts = raw
+        .get("updatedAt")
+        .and_then(Value::as_i64)
+        .or_else(|| raw.get("lastUploadedAt").and_then(Value::as_i64))
+        .unwrap_or(1);
+    let mut obj = Map::new();
+    obj.insert("mode".into(), Value::String(mode.into()));
+    obj.insert("historyBaseUrl".into(), Value::String(url));
+    if let Some(sk) = service_key {
+        obj.insert("serviceIdentityKey".into(), Value::String(sk));
+    }
+    obj.insert("configuredAt".into(), Value::from(ts));
+    obj.insert("updatedAt".into(), Value::from(ts));
+    Some(Value::Object(obj))
+}
+
+fn hydrate_history_backup_from_wallet_config(
+    durable: &DurableStore,
+    ch: &str,
+    account_index: u32,
+    ik: &str,
+    master_ik: Option<&str>,
+    cfg: &Value,
+) {
+    let mode = cfg.get("mode").and_then(Value::as_str).unwrap_or("");
+    if mode != "history" && mode != "recommended" && mode != "none" {
+        return;
+    }
+    let base_url = if mode == "none" {
+        String::new()
+    } else {
+        cfg.get("historyBaseUrl")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .unwrap_or_default()
+    };
+    let service_key = if mode == "none" {
+        None
+    } else {
+        cfg.get("serviceIdentityKey")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    };
+    let mut target_keys = vec![account_scoped_key(KEY_HISTORY_BACKUP, ch, account_index, ik)];
+    if let Some(m) = master_ik.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        let vk = vault_scoped_key(KEY_HISTORY_BACKUP, ch, &m);
+        if !target_keys.contains(&vk) {
+            target_keys.push(vk);
+        }
+    } else if account_index == 0 {
+        let vk = vault_scoped_key(KEY_HISTORY_BACKUP, ch, ik);
+        if !target_keys.contains(&vk) {
+            target_keys.push(vk);
+        }
+    }
+    for key in target_keys {
+        let mut obj = read_json_value(durable, &key)
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        obj.insert("baseUrl".into(), Value::String(base_url.clone()));
+        match &service_key {
+            Some(sk) => {
+                obj.insert("serviceIdentityKey".into(), Value::String(sk.clone()));
+            }
+            None => {
+                obj.remove("serviceIdentityKey");
+            }
+        }
+        if let Ok(encoded) = serde_json::to_string(&Value::Object(obj)) {
+            let _ = durable.try_set(&key, &encoded, false);
+        }
+    }
 }
 
 fn friend_handle_key(v: &Value) -> Option<String> {
@@ -997,6 +1253,7 @@ pub fn merge_account_metadata_documents(
         call_history,
         bsv_receive_addresses: merge_bsv_receive_addresses(local.bsv_receive_addresses.as_ref(), remote.bsv_receive_addresses.as_ref()),
         imported_sources: merge_records_by_id(local.imported_sources.as_deref(), remote.imported_sources.as_deref(), &["id"], Some(&tombstones.imported_sources)),
+        sealed_imported_sources: merge_sealed_imported_sources(local.sealed_imported_sources.as_ref(), remote.sealed_imported_sources.as_ref(), &tombstones.imported_sources),
         legacy_imports: merge_lww_value(local.legacy_imports.as_ref(), remote.legacy_imports.as_ref(), "updatedAt"),
         market_listing_auths: merge_records_by_id(local.market_listing_auths.as_deref(), remote.market_listing_auths.as_deref(), &["offerOutpoint", "outpoint", "nonce", "id"], Some(&tombstones.listing_authorizations)),
         market_receipts: merge_records_by_id(local.market_receipts.as_deref(), remote.market_receipts.as_deref(), &["id", "txid", "outpoint"], None),
@@ -1005,7 +1262,7 @@ pub fn merge_account_metadata_documents(
         swap_exolix: merge_lww_value(local.swap_exolix.as_ref(), remote.swap_exolix.as_ref(), "updatedAt"),
         swap_settle: merge_lww_value(local.swap_settle.as_ref(), remote.swap_settle.as_ref(), "updatedAt"),
         arc_usdc_wrap: merge_lww_value(local.arc_usdc_wrap.as_ref(), remote.arc_usdc_wrap.as_ref(), "updatedAt"),
-        wallet_config: merge_lww_value(local.wallet_config.as_ref(), remote.wallet_config.as_ref(), "updatedAt"),
+        wallet_config: merge_wallet_config(local.wallet_config.as_ref(), remote.wallet_config.as_ref()),
         certificates: merge_records_by_id(local.certificates.as_deref(), remote.certificates.as_deref(), &["serialNumber", "id"], None),
         relinquished: merge_string_vecs(local.relinquished.as_deref(), remote.relinquished.as_deref()),
         tombstones,
@@ -1163,7 +1420,35 @@ pub fn export_account_metadata(
     let claimed = read_json_value(durable, &k(KEY_CLAIMED_HANDLE))
         .or_else(|| read_json_value(durable, &k(KEY_LEGACY_CLAIMED_HANDLE)));
     let wallet_config = read_json_value(durable, &k(KEY_WALLET_CONFIG))
-        .or_else(|| read_json_value(durable, &k(KEY_WALLET_CONFIG_SHORT)));
+        .or_else(|| read_json_value(durable, &k(KEY_WALLET_CONFIG_SHORT)))
+        .or_else(|| read_json_value(durable, KEY_WALLET_CONFIG))
+        .or_else(|| {
+            read_json_value(durable, &vault_scoped_key(KEY_HISTORY_BACKUP, ch, &ik))
+                .or_else(|| read_json_value(durable, &k(KEY_HISTORY_BACKUP)))
+                .or_else(|| read_json_value(durable, KEY_HISTORY_BACKUP))
+                .and_then(|v| synthesize_wallet_config_from_history_backup(&v))
+        });
+    let raw_import_sources = read_json_value(durable, &k(KEY_IMPORT_SOURCES))
+        .or_else(|| read_json_value(durable, &format!("{KEY_IMPORT_SOURCES}:{ik}")))
+        .or_else(|| {
+            if account_index == 0 {
+                read_json_value(durable, KEY_IMPORT_SOURCES)
+            } else {
+                None
+            }
+        });
+    let (imported_sources, sealed_imported_sources) = match raw_import_sources {
+        Some(Value::Array(arr)) => (Some(arr), None),
+        Some(val @ Value::Object(_))
+            if (val.get("v").and_then(Value::as_u64) == Some(2) && val.get("sources").and_then(Value::as_array).is_some())
+                || (val.get("v").and_then(Value::as_u64) == Some(1) && val.get("iv").and_then(Value::as_str).is_some() && val.get("ct").and_then(Value::as_str).is_some()) =>
+        {
+            (None, Some(val))
+        }
+        _ => (None, None),
+    };
+    let legacy_imports = read_json_value(durable, &format!("{KEY_LEGACY_IMPORTS}::{ik}::{ch}"))
+        .or_else(|| read_json_value(durable, &k(KEY_LEGACY_IMPORTS)));
 
     AccountMetadataDocument {
         v: 1,
@@ -1187,8 +1472,9 @@ pub fn export_account_metadata(
         messages: read_json_vec(durable, &msg_key),
         call_history: read_json_vec(durable, &k(KEY_CALL_HISTORY)),
         bsv_receive_addresses: read_json_value(durable, &bsv_recv_key),
-        imported_sources: read_json_vec(durable, &k(KEY_IMPORT_SOURCES)),
-        legacy_imports: read_json_value(durable, &k(KEY_LEGACY_IMPORTS)),
+        imported_sources,
+        sealed_imported_sources,
+        legacy_imports,
         market_listing_auths: read_json_vec(durable, &k(KEY_MARKET_LISTING_AUTHS)),
         market_receipts: read_json_vec(durable, &k(KEY_MARKET_RECEIPTS)),
         direct_offers: read_json_vec(durable, &k(KEY_DIRECT_OFFERS)),
@@ -1261,8 +1547,15 @@ pub fn import_account_metadata(
     if let Some(ref v) = merged.bsv_receive_addresses {
         write_val(&format!("{KEY_BSV_RECEIVE_ADDRESSES}:{ch}:{ik}"), v);
     }
-    if let Some(ref v) = merged.imported_sources { write_val(&k(KEY_IMPORT_SOURCES), &Value::Array(v.clone())); }
-    if let Some(ref v) = merged.legacy_imports { write_val(&k(KEY_LEGACY_IMPORTS), v); }
+    if let Some(ref v) = merged.sealed_imported_sources {
+        write_val(&k(KEY_IMPORT_SOURCES), v);
+    } else if let Some(ref v) = merged.imported_sources {
+        write_val(&k(KEY_IMPORT_SOURCES), &Value::Array(v.clone()));
+    }
+    if let Some(ref v) = merged.legacy_imports {
+        write_val(&k(KEY_LEGACY_IMPORTS), v);
+        write_val(&format!("{KEY_LEGACY_IMPORTS}::{ik}::{ch}"), v);
+    }
     if let Some(ref v) = merged.market_listing_auths { write_val(&k(KEY_MARKET_LISTING_AUTHS), &Value::Array(v.clone())); }
     if let Some(ref v) = merged.market_receipts { write_val(&k(KEY_MARKET_RECEIPTS), &Value::Array(v.clone())); }
     if let Some(ref v) = merged.direct_offers { write_val(&k(KEY_DIRECT_OFFERS), &Value::Array(v.clone())); }
@@ -1270,7 +1563,11 @@ pub fn import_account_metadata(
     if let Some(ref v) = merged.swap_exolix { write_val(&k(KEY_SWAP_EXOLIX), v); }
     if let Some(ref v) = merged.swap_settle { write_val(&k(KEY_SWAP_SETTLE), v); }
     if let Some(ref v) = merged.arc_usdc_wrap { write_val(&k(KEY_ARC_USDC_WRAP), v); }
-    if let Some(ref v) = merged.wallet_config { write_val(&k(KEY_WALLET_CONFIG), v); }
+    if let Some(ref v) = merged.wallet_config {
+        write_val(&k(KEY_WALLET_CONFIG), v);
+        write_val(KEY_WALLET_CONFIG, v);
+        hydrate_history_backup_from_wallet_config(durable, ch, account_index, &ik, None, v);
+    }
     if let Some(ref v) = merged.certificates {
         write_val(&format!("{KEY_CERTIFICATES_PREFIX}{ik}"), &Value::Array(v.clone()));
     }
@@ -1602,6 +1899,7 @@ impl AccountMetadataDocument {
             && self.call_history.is_none()
             && self.bsv_receive_addresses.is_none()
             && self.imported_sources.is_none()
+            && self.sealed_imported_sources.is_none()
             && self.legacy_imports.is_none()
             && self.market_listing_auths.is_none()
             && self.market_receipts.is_none()
@@ -1614,6 +1912,197 @@ impl AccountMetadataDocument {
             && self.certificates.is_none()
             && self.relinquished.is_none()
     }
+}
+
+// ── Tombstone mutation helpers ──────────────────────────────────────────────
+
+pub fn record_account_tombstone(
+    durable: &DurableStore,
+    chain: &str,
+    account_index: u32,
+    identity_key: &str,
+    section: &str,
+    id: &str,
+) {
+    let clean = id.trim();
+    if clean.is_empty() { return; }
+    let ik = identity_key.trim().to_ascii_lowercase();
+    let ch = if chain.trim().eq_ignore_ascii_case("test") { "test" } else { "main" };
+    let key = account_scoped_key(KEY_ACCOUNT_TOMBSTONES, ch, account_index, &ik);
+    let now = now_ms();
+    let mut ts: AccountMetaTombstones = read_json_value(durable, &key)
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    ts.v = 1;
+    let map = match section {
+        "devKeys" => &mut ts.dev_keys,
+        "notes" => &mut ts.notes,
+        "friends" => &mut ts.friends,
+        "blockedSenders" => &mut ts.blocked_senders,
+        "connectedApps" => &mut ts.connected_apps,
+        "spendingAuthorization" => &mut ts.spending_authorization,
+        "messages" => &mut ts.messages,
+        "importedSources" => &mut ts.imported_sources,
+        "handlePurchases" => &mut ts.handle_purchases,
+        "listingAuthorizations" => &mut ts.listing_authorizations,
+        "marketPending" => &mut ts.market_pending,
+        _ => return,
+    };
+    let entry_key = if section == "friends" || section == "blockedSenders" {
+        clean.to_ascii_lowercase()
+    } else {
+        clean.to_string()
+    };
+    map.entry(entry_key).and_modify(|e| *e = (*e).max(now)).or_insert(now);
+    if let Ok(encoded) = serde_json::to_string(&ts) {
+        let _ = durable.try_set(&key, &encoded, false);
+    }
+}
+
+pub fn record_vault_accepted_coins_updated(
+    durable: &DurableStore,
+    master_identity_key: &str,
+    chain: &str,
+) {
+    let master = master_identity_key.trim().to_ascii_lowercase();
+    if master.is_empty() { return; }
+    let ch = if chain.trim().eq_ignore_ascii_case("test") { "test" } else { "main" };
+    let key = vault_scoped_key(KEY_VAULT_TOMBSTONES, ch, &master);
+    let now = now_ms();
+    let mut ts: VaultMetaTombstones = read_json_value(durable, &key)
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    ts.v = 1;
+    ts.accepted_coins_updated_at = Some(ts.accepted_coins_updated_at.unwrap_or(0).max(now));
+    if let Ok(encoded) = serde_json::to_string(&ts) {
+        let _ = durable.try_set(&key, &encoded, false);
+    }
+}
+
+// ── BRC-39 / BRC-38 embedded metadata helpers (null-free for TS validateBRC38) ─
+
+fn strip_json_nulls(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            map.retain(|_, v| !v.is_null());
+            for v in map.values_mut() {
+                strip_json_nulls(v);
+            }
+        }
+        Value::Array(arr) => {
+            arr.retain(|v| !v.is_null());
+            for v in arr.iter_mut() {
+                strip_json_nulls(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Attach a null-free `handcashMetadata` section (carrying `accountMetadata` + `vaultMetadata`)
+/// to an exported BRC-38 JSON document before encrypting it into `.brc39`.
+/// All secrets inside `accountMetadata` (`sealedImportedSources`, `privateNotes`) remain
+/// AES-GCM ciphertext sealed to the account root key.
+pub fn attach_brc38_handcash_metadata(
+    brc38_json: String,
+    durable: &DurableStore,
+    chain: &str,
+    account_index: u32,
+    identity_key: &str,
+    master_identity_key: Option<&str>,
+) -> String {
+    let Ok(mut root) = serde_json::from_str::<Value>(&brc38_json) else {
+        return brc38_json;
+    };
+    let Some(obj) = root.as_object_mut() else {
+        return brc38_json;
+    };
+    let mut acct_doc = export_account_metadata(durable, chain, account_index, identity_key);
+    if acct_doc.wallet_config.is_none() {
+        if let Some(m) = master_identity_key.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+            let ch = if chain.trim().eq_ignore_ascii_case("test") { "test" } else { "main" };
+            if let Some(raw) = read_json_value(durable, &vault_scoped_key(KEY_HISTORY_BACKUP, ch, &m)) {
+                acct_doc.wallet_config = synthesize_wallet_config_from_history_backup(&raw);
+            }
+        }
+    }
+    let mut meta_obj = Map::new();
+    meta_obj.insert("v".into(), Value::from(1u64));
+    if !acct_doc.is_empty() {
+        if let Ok(mut v) = serde_json::to_value(&acct_doc) {
+            strip_json_nulls(&mut v);
+            meta_obj.insert("accountMetadata".into(), v);
+        }
+    }
+    if let Some(master_ik) = master_identity_key.map(str::trim).filter(|s| !s.is_empty()) {
+        let vault_doc = export_vault_metadata(durable, master_ik, chain);
+        if let Ok(mut v) = serde_json::to_value(&vault_doc) {
+            strip_json_nulls(&mut v);
+            meta_obj.insert("vaultMetadata".into(), v);
+        }
+    }
+    if meta_obj.len() <= 1 {
+        return brc38_json;
+    }
+    obj.insert("handcashMetadata".into(), Value::Object(meta_obj));
+    serde_json::to_string(&root).unwrap_or(brc38_json)
+}
+
+/// Extract and CRDT-merge an optional `handcashMetadata` section from a decrypted BRC-38 JSON
+/// document into `durable` (restoring backup URL/provider config, imported sources, accepted coins,
+/// vault accounts, notes, friends, etc.). Returns `true` if any local state changed.
+pub fn apply_brc38_handcash_metadata(
+    brc38_json: &str,
+    durable: &DurableStore,
+    chain: &str,
+    account_index: u32,
+    identity_key: &str,
+    master_identity_key: Option<&str>,
+) -> bool {
+    let Ok(root) = serde_json::from_str::<Value>(brc38_json) else {
+        return false;
+    };
+    let Some(meta) = root.get("handcashMetadata").and_then(Value::as_object) else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(acct_val) = meta.get("accountMetadata") {
+        if let Ok(acct_doc) = serde_json::from_value::<AccountMetadataDocument>(acct_val.clone()) {
+            if let Ok((merged, did_change)) =
+                import_account_metadata(durable, chain, account_index, identity_key, &acct_doc)
+            {
+                if did_change {
+                    changed = true;
+                }
+                if let Some(ref cfg) = merged.wallet_config {
+                    let ch = if chain.trim().eq_ignore_ascii_case("test") { "test" } else { "main" };
+                    let ik = identity_key.trim().to_ascii_lowercase();
+                    hydrate_history_backup_from_wallet_config(
+                        durable,
+                        ch,
+                        account_index,
+                        &ik,
+                        master_identity_key,
+                        cfg,
+                    );
+                }
+            }
+        }
+    }
+    if let Some(master_ik) = master_identity_key.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(vault_val) = meta.get("vaultMetadata") {
+            if let Ok(vault_doc) = serde_json::from_value::<VaultMetadataDocument>(vault_val.clone()) {
+                if let Ok((_, did_change)) =
+                    import_vault_metadata(durable, master_ik, chain, &vault_doc)
+                {
+                    if did_change {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    changed
 }
 
 // ── Handover helpers (`kind = "metadata"`) ──────────────────────────────────
@@ -1864,7 +2353,7 @@ mod tests {
             auto_pay: None, spending_authorization: None, public_identities: None, claimed_handle: None,
             cloud_handle: None, handle_purchases: None, messages: None, call_history: None,
             bsv_receive_addresses: Some(json!({ "nextIndex": 4, "issuedCount": 5 })),
-            imported_sources: None, legacy_imports: None, market_listing_auths: None, market_receipts: None,
+            imported_sources: None, sealed_imported_sources: None, legacy_imports: None, market_listing_auths: None, market_receipts: None,
             direct_offers: None, swap_custody: None, swap_exolix: None, swap_settle: None, arc_usdc_wrap: None,
             wallet_config: None, certificates: None, relinquished: None,
         };
@@ -1893,7 +2382,7 @@ mod tests {
             auto_pay: None, spending_authorization: None, public_identities: None, claimed_handle: None,
             cloud_handle: None, handle_purchases: None, messages: None, call_history: None,
             bsv_receive_addresses: Some(json!({ "nextIndex": 9, "issuedCount": 10 })),
-            imported_sources: None, legacy_imports: None, market_listing_auths: None, market_receipts: None,
+            imported_sources: None, sealed_imported_sources: None, legacy_imports: None, market_listing_auths: None, market_receipts: None,
             direct_offers: None, swap_custody: None, swap_exolix: None, swap_settle: None, arc_usdc_wrap: None,
             wallet_config: None, certificates: None, relinquished: None,
         };

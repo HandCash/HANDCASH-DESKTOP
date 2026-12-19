@@ -2171,6 +2171,10 @@ pub struct AppServices {
     market_board_inflight: std::sync::atomic::AtomicBool,
     /// Per-coin dedup guard for in-flight `/coins/{id}/market_chart` fetches.
     market_chart_inflight: Mutex<HashSet<MarketCoin>>,
+    /// Monotonic counter for debounced identity metadata syncs.
+    metadata_sync_seq: std::sync::atomic::AtomicU64,
+    /// Optional base URL override for identity metadata sync (tests / local mock server).
+    metadata_base_override: Mutex<Option<String>>,
     patch_tx: watch::Sender<u64>,
     theme_tx: watch::Sender<ResolvedTheme>,
     fx_tx: watch::Sender<FxRates>,
@@ -2278,6 +2282,8 @@ impl AppServices {
             market_rate_limited_until_ms: std::sync::atomic::AtomicI64::new(0),
             market_board_inflight: std::sync::atomic::AtomicBool::new(false),
             market_chart_inflight: Mutex::new(HashSet::new()),
+            metadata_sync_seq: std::sync::atomic::AtomicU64::new(0),
+            metadata_base_override: Mutex::new(None),
             patch_tx,
             theme_tx,
             fx_tx,
@@ -2980,6 +2986,14 @@ impl AppServices {
         let _ = self
             .durable
             .set(ACCEPTED_COINS_STORAGE_KEY, next.as_str(), false);
+        let vault_ctx = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|a| (a.vault.record.identity_key.clone(), a.summary.chain.clone()))
+        };
+        if let Some((master_ik, chain)) = vault_ctx {
+            crate::account_metadata::record_vault_accepted_coins_updated(&self.durable, &master_ik, &chain);
+            self.schedule_vault_metadata_sync();
+        }
     }
 
     pub fn sfx_enabled(&self) -> bool {
@@ -4266,6 +4280,7 @@ impl AppServices {
                 self.durable.set(&formats, &json, false);
             }
         }
+        self.schedule_vault_metadata_sync();
         true
     }
 
@@ -4276,6 +4291,7 @@ impl AppServices {
         }
         if let Some(k) = self.vault_local_key(BACKUP_DEFERRED_KEY) {
             self.durable.set(&k, "1", false);
+            self.schedule_vault_metadata_sync();
         }
     }
 
@@ -7310,9 +7326,19 @@ impl AppServices {
     }
 
     pub fn import_brc38_json(&self, json: String) -> Result<String, String> {
-        let summary = self
-            .current_session_summary()
-            .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+        let (summary, master_ik) = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard.as_ref().ok_or_else(|| "Unlock your wallet first.".to_string())?;
+            (active.summary.clone(), active.vault.record.identity_key.clone())
+        };
+        let meta_changed = crate::account_metadata::apply_brc38_handcash_metadata(
+            &json,
+            &self.durable,
+            &summary.chain,
+            summary.account_index,
+            &summary.identity_key,
+            Some(&master_ik),
+        );
         let stats = self
             .engine
             .block_on(
@@ -7320,6 +7346,9 @@ impl AppServices {
                     .import_brc38(&summary.account_id, summary.generation, json),
             )
             .map_err(|e| e.to_string())?;
+        if meta_changed {
+            self.notify_snapshot_changed();
+        }
         Ok(format!(
             "Imported {} UTXOs, {} items, {} transactions.",
             stats.utxos, stats.items, stats.transactions
@@ -9026,7 +9055,151 @@ impl AppServices {
         let Some(vk) = self.vault_local_key(HISTORY_BACKUP_CONFIRMED_KEY) else {
             return false;
         };
-        self.durable.set(&vk, "1", false)
+        let ok = self.durable.set(&vk, "1", false);
+        if ok {
+            self.schedule_vault_metadata_sync();
+        }
+        ok
+    }
+
+    pub fn metadata_base_override(&self) -> Option<String> {
+        self.metadata_base_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_metadata_base_override(&self, base: Option<String>) {
+        let mut guard = self
+            .metadata_base_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = base
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    /// Schedule a debounced identity-keyed sync of `account-meta.json` (Settings backups &
+    /// saved imports) without requiring any saved or configured backup URL.
+    pub fn schedule_account_metadata_sync(&self) {
+        if self.is_network_disabled() {
+            return;
+        }
+        let Some(base) = crate::native_services::resolved_identity_metadata_base_url(self) else {
+            return;
+        };
+        let ctx = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|a| (
+                a.summary.chain.clone(),
+                a.summary.account_index,
+                a.deriver.root_key().clone(),
+                a.summary.identity_key.clone(),
+            ))
+        };
+        let Some((chain, account_index, root_key, identity_key)) = ctx else {
+            return;
+        };
+        let _seq = self.metadata_sync_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let durable = Arc::clone(&self.durable);
+        let patch_tx = self.patch_tx.clone();
+        let host_log = Arc::clone(&self.host_log);
+        self.engine.runtime_handle().spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            match crate::account_metadata::sync_account_metadata_with_base(
+                &durable, &base, &chain, account_index, &root_key, &identity_key,
+            )
+            .await
+            {
+                Ok(crate::account_metadata::MetadataSyncOutcome::Synced { pulled, pushed, .. }) => {
+                    if pulled {
+                        let next = patch_tx.borrow().wrapping_add(1);
+                        let _ = patch_tx.send(next);
+                    }
+                    if pulled || pushed {
+                        host_log.append(
+                            "info",
+                            "account-meta",
+                            &format!("synced a{account_index} pulled={pulled} pushed={pushed}"),
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    host_log.append("warn", "account-meta", &format!("sync a{account_index}: {err}"));
+                }
+            }
+        });
+    }
+
+    /// Schedule a debounced identity-keyed sync of `vault-meta.json` (accepted coins, vault
+    /// accounts, backup confirmations) without requiring any saved or configured backup URL.
+    pub fn schedule_vault_metadata_sync(&self) {
+        if self.is_network_disabled() {
+            return;
+        }
+        let Some(base) = crate::native_services::resolved_identity_metadata_base_url(self) else {
+            return;
+        };
+        let ctx = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|a| {
+                let master_key = a
+                    .vault
+                    .master
+                    .account_private_key(0)
+                    .unwrap_or_else(|_| a.deriver.root_key().clone());
+                (
+                    a.summary.chain.clone(),
+                    master_key,
+                    a.vault.record.identity_key.clone(),
+                )
+            })
+        };
+        let Some((chain, master_key, master_ik)) = ctx else {
+            return;
+        };
+        let durable = Arc::clone(&self.durable);
+        let patch_tx = self.patch_tx.clone();
+        let host_log = Arc::clone(&self.host_log);
+        self.engine.runtime_handle().spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            match crate::account_metadata::sync_vault_metadata_with_base(
+                &durable, &base, &chain, &master_key, &master_ik,
+            )
+            .await
+            {
+                Ok(crate::account_metadata::MetadataSyncOutcome::Synced { pulled, pushed, .. }) => {
+                    if pulled {
+                        let next = patch_tx.borrow().wrapping_add(1);
+                        let _ = patch_tx.send(next);
+                    }
+                    if pulled || pushed {
+                        host_log.append(
+                            "info",
+                            "vault-meta",
+                            &format!("synced vault pulled={pulled} pushed={pushed}"),
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    host_log.append("warn", "vault-meta", &format!("sync vault: {err}"));
+                }
+            }
+        });
+    }
+
+    /// Immediately pull & merge identity-keyed Settings backups and saved imports
+    /// (`account-meta.json` + `vault-meta.json`) in the background with zero URL setup.
+    pub fn spawn_identity_metadata_sync(self: &Arc<Self>) {
+        if self.is_network_disabled() || self.current_session_summary().is_none() {
+            return;
+        }
+        let svc = Arc::clone(self);
+        self.engine.runtime_handle().spawn(async move {
+            let _ = crate::native_services::sync_identity_metadata_now(&svc).await;
+        });
     }
 
     pub fn load_history_backup_prefs(&self) -> HistoryBackupPrefs {
@@ -9050,6 +9223,7 @@ impl AppServices {
         } else {
             let _ = self.durable.set(HISTORY_BACKUP_PREFS_KEY, &json, false);
         }
+        self.schedule_account_metadata_sync();
     }
 
     /// Export live BRC-38 JSON for the active account (prefers `AccountStore`, falls back to `ToolboxDb`
@@ -9102,7 +9276,16 @@ impl AppServices {
             .active_account_root_key_hex()
             .ok_or_else(|| "Unlock the wallet first.".to_string())?;
         let secret = history_crypto_secret(&root_key)?;
-        let json = self.export_live_brc38_json()?;
+        let raw_json = self.export_live_brc38_json()?;
+        let master_ik = self.session.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| a.vault.record.identity_key.clone());
+        let json = crate::account_metadata::attach_brc38_handcash_metadata(
+            raw_json,
+            &self.durable,
+            &summary.chain,
+            summary.account_index,
+            &summary.identity_key,
+            master_ik.as_deref(),
+        );
         let bytes = self
             .engine
             .block_on(self.engine.encrypt_brc39_async(json, secret))
@@ -9156,7 +9339,16 @@ impl AppServices {
             .active_account_root_key_hex()
             .ok_or_else(|| "Unlock the wallet first.".to_string())?;
         let secret = history_crypto_secret(&root_key)?;
-        let json = self.export_live_brc38_json_async().await?;
+        let raw_json = self.export_live_brc38_json_async().await?;
+        let master_ik = self.session.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| a.vault.record.identity_key.clone());
+        let json = crate::account_metadata::attach_brc38_handcash_metadata(
+            raw_json,
+            &self.durable,
+            &summary.chain,
+            summary.account_index,
+            &summary.identity_key,
+            master_ik.as_deref(),
+        );
         let bytes = self
             .engine
             .encrypt_brc39_async(json, secret)
@@ -9290,14 +9482,27 @@ impl AppServices {
         }
         let trimmed_str = std::str::from_utf8(bytes).ok().map(str::trim);
         if let Some(s) = trimmed_str.filter(|s| s.starts_with('{')) {
-            let summary = self
-                .current_session_summary()
-                .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+            let (summary, master_ik) = {
+                let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+                let active = guard.as_ref().ok_or_else(|| "Unlock your wallet first.".to_string())?;
+                (active.summary.clone(), active.vault.record.identity_key.clone())
+            };
+            let meta_changed = crate::account_metadata::apply_brc38_handcash_metadata(
+                s,
+                &self.durable,
+                &summary.chain,
+                summary.account_index,
+                &summary.identity_key,
+                Some(&master_ik),
+            );
             let stats = self
                 .engine
                 .import_brc38(&summary.account_id, summary.generation, s.to_string())
                 .await
                 .map_err(|e| e.to_string())?;
+            if meta_changed {
+                self.notify_snapshot_changed();
+            }
             return Ok(format!(
                 "Imported {} UTXOs, {} items, {} transactions.",
                 stats.utxos, stats.items, stats.transactions
@@ -9342,14 +9547,27 @@ impl AppServices {
                 }
             }
         };
-        let summary = self
-            .current_session_summary()
-            .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+        let (summary, master_ik) = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard.as_ref().ok_or_else(|| "Unlock your wallet first.".to_string())?;
+            (active.summary.clone(), active.vault.record.identity_key.clone())
+        };
+        let meta_changed = crate::account_metadata::apply_brc38_handcash_metadata(
+            &decrypted_json,
+            &self.durable,
+            &summary.chain,
+            summary.account_index,
+            &summary.identity_key,
+            Some(&master_ik),
+        );
         let stats = self
             .engine
             .import_brc38(&summary.account_id, summary.generation, decrypted_json)
             .await
             .map_err(|e| e.to_string())?;
+        if meta_changed {
+            self.notify_snapshot_changed();
+        }
         Ok(format!(
             "Imported {} UTXOs, {} items, {} transactions.",
             stats.utxos, stats.items, stats.transactions
@@ -9457,6 +9675,9 @@ impl AppServices {
                     ),
                 );
             }
+            // Always pull & merge identity-keyed Settings backups and saved imports even when
+            // local chain state is already present and no backup URL was configured.
+            self.spawn_identity_metadata_sync();
             return;
         }
         let svc = Arc::clone(self);
@@ -12328,6 +12549,8 @@ pub fn history_crypto_secret(root_key_hex: &str) -> Result<String, String> {
 #[serde(rename_all = "camelCase")]
 pub struct HistoryBackupPrefs {
     pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_identity_key: Option<String>,
     pub last_uploaded_at: Option<i64>,
     pub last_error: Option<String>,
     pub high_water_spendable_sats: Option<u64>,
@@ -12345,17 +12568,28 @@ impl HistoryBackupPrefs {
                 .and_then(Value::as_str)
                 .map(|s| s.trim().trim_end_matches('/').to_string())
         };
+        let extract_service_key = |v: Option<&Value>| -> Option<String> {
+            let v = v?;
+            v.get("serviceIdentityKey")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        };
         let base_url = extract_url(vault.as_ref())
             .or_else(|| extract_url(own.as_ref()))
             .unwrap_or_default();
+        let service_identity_key = extract_service_key(vault.as_ref())
+            .or_else(|| extract_service_key(own.as_ref()));
         let Some(parsed) = own.or(vault) else {
             return Self {
                 base_url,
+                service_identity_key,
                 ..Default::default()
             };
         };
         Self {
             base_url,
+            service_identity_key,
             last_uploaded_at: parsed.get("lastUploadedAt").and_then(Value::as_i64),
             last_error: parsed
                 .get("lastError")

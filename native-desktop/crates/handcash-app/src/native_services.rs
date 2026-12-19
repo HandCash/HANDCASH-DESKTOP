@@ -270,8 +270,16 @@ pub fn resolved_history_base_url(services: &AppServices) -> Option<String> {
         return None;
     }
     let prefs = services.load_history_backup_prefs();
+    let anchored_to_handcash = prefs
+        .service_identity_key
+        .as_deref()
+        .is_some_and(|k| {
+            crate::service_directory::HANDCASH_PINNED_ROOT_KEYS
+                .iter()
+                .any(|root| root.eq_ignore_ascii_case(k))
+        });
     let configured = if prefs.effective_base_url().is_empty()
-        && vault_has_cloud_holding_without_optout(services)
+        && (anchored_to_handcash || vault_has_cloud_holding_without_optout(services))
     {
         crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL
     } else {
@@ -279,6 +287,92 @@ pub fn resolved_history_base_url(services: &AppServices) -> Option<String> {
     };
     let resolved = crate::service_directory::resolve_history_backup_url(services, configured);
     validate_history_backup_url(&resolved).ok()
+}
+
+/// Resolve the HandCash cloud storage base URL for identity-keyed Settings backups and saved
+/// imports (`account-meta.json` and `vault-meta.json`).
+///
+/// Looked up from the wallet identity against the root-signed HandCash service directory
+/// (never gated on a saved or configured `HistoryBackupPrefs.base_url`), while strictly
+/// respecting `is_network_disabled()`.
+pub fn resolved_identity_metadata_base_url(services: &AppServices) -> Option<String> {
+    if services.is_network_disabled() {
+        return None;
+    }
+    if let Some(override_base) = services.metadata_base_override() {
+        return validate_history_backup_url(&override_base).ok();
+    }
+    let resolved = crate::service_directory::resolve_history_backup_url(
+        services,
+        crate::health::PUBLIC_BRC_CLOUD_ORIGIN,
+    );
+    validate_history_backup_url(&resolved).ok()
+}
+
+/// Pull, CRDT-merge, and push Settings backups and saved imports (`account-meta.json` +
+/// `vault-meta.json`) keyed purely by the active wallet's identity key (zero URL setup).
+pub async fn sync_identity_metadata_with_base(
+    services: &AppServices,
+    base: &str,
+) -> Result<(
+    crate::account_metadata::MetadataSyncOutcome,
+    crate::account_metadata::MetadataSyncOutcome,
+), String> {
+    if services.is_network_disabled() {
+        return Err("Network access is disabled.".into());
+    }
+    let validated_base = validate_history_backup_url(base)?;
+    let meta_ctx = {
+        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|a| {
+            let master_key = a
+                .vault
+                .master
+                .account_private_key(0)
+                .unwrap_or_else(|_| a.deriver.root_key().clone());
+            (
+                a.summary.chain.clone(),
+                a.summary.account_index,
+                a.deriver.root_key().clone(),
+                a.summary.identity_key.clone(),
+                master_key,
+                a.vault.record.identity_key.clone(),
+            )
+        })
+    };
+    let Some((chain, acct_idx, root_k, ik, master_k, master_ik)) = meta_ctx else {
+        return Err("Wallet is locked.".into());
+    };
+    let acc_res = crate::account_metadata::sync_account_metadata_with_base(
+        &services.durable, &validated_base, &chain, acct_idx, &root_k, &ik,
+    )
+    .await;
+    let vault_res = crate::account_metadata::sync_vault_metadata_with_base(
+        &services.durable, &validated_base, &chain, &master_k, &master_ik,
+    )
+    .await;
+    let acc_out = acc_res?;
+    let vault_out = vault_res?;
+    let pulled = matches!(acc_out, crate::account_metadata::MetadataSyncOutcome::Synced { pulled: true, .. })
+        || matches!(vault_out, crate::account_metadata::MetadataSyncOutcome::Synced { pulled: true, .. });
+    if pulled {
+        services.notify_snapshot_changed();
+    }
+    Ok((acc_out, vault_out))
+}
+
+/// Sync identity-keyed Settings backups & imports (`account-meta.json` + `vault-meta.json`)
+/// using the HandCash cloud storage endpoint resolved by identity (no saved URL required).
+pub async fn sync_identity_metadata_now(
+    services: &AppServices,
+) -> Result<(
+    crate::account_metadata::MetadataSyncOutcome,
+    crate::account_metadata::MetadataSyncOutcome,
+), String> {
+    let Some(base) = resolved_identity_metadata_base_url(services) else {
+        return Err("Network access is disabled.".into());
+    };
+    sync_identity_metadata_with_base(services, &base).await
 }
 
 /// Canonical BRC-39 object URL (`src/wallet/historyBackupPrefs.ts:historyBackupObjectUrl`).
@@ -784,6 +878,33 @@ async fn upload_brc39_cloud_for_account_with_base(
         return Err(format!("Cloud backup server returned HTTP {status}"));
     }
     record_history_backup_upload(services, chain, identity_key, ts, bal.spendable_sats, act.total)?;
+    // Also replicate account-meta.json and vault-meta.json alongside wallet.brc39 so Settings
+    // backup config, saved imports, accepted coins, and accounts travel with cloud backups.
+    let meta_ctx = {
+        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|a| {
+            let master_key = a
+                .vault
+                .master
+                .account_private_key(0)
+                .unwrap_or_else(|_| a.deriver.root_key().clone());
+            (
+                a.summary.account_index,
+                master_key,
+                a.vault.record.identity_key.clone(),
+            )
+        })
+    };
+    if let Some((acct_idx, master_k, master_ik)) = meta_ctx {
+        let _ = crate::account_metadata::sync_account_metadata_with_base(
+            &services.durable, &validated_base, chain, acct_idx, root, identity_key,
+        )
+        .await;
+        let _ = crate::account_metadata::sync_vault_metadata_with_base(
+            &services.durable, &validated_base, chain, &master_k, &master_ik,
+        )
+        .await;
+    }
     Ok(format!("Uploaded {} bytes to cloud backup", ciphertext_bytes.len()))
 }
 
@@ -1355,34 +1476,9 @@ pub async fn recompose_wallet(services: &AppServices) -> Result<String, String> 
         Some(a) => format!("{a}; {cloud_note}"),
         None => cloud_note,
     };
-    if let Some(base) = resolved_history_base_url(services) {
-        let meta_ctx = {
-            let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().map(|a| {
-                let master_key = a
-                    .vault
-                    .master
-                    .account_private_key(0)
-                    .unwrap_or_else(|_| a.deriver.root_key().clone());
-                (
-                    a.summary.chain.clone(),
-                    a.summary.account_index,
-                    a.deriver.root_key().clone(),
-                    a.summary.identity_key.clone(),
-                    master_key,
-                    a.vault.record.identity_key.clone(),
-                )
-            })
-        };
-        if let Some((chain, acct_idx, root_k, ik, master_k, master_ik)) = meta_ctx {
-            let _ = crate::account_metadata::sync_account_metadata_with_base(
-                &services.durable, &base, &chain, acct_idx, &root_k, &ik,
-            ).await;
-            let _ = crate::account_metadata::sync_vault_metadata_with_base(
-                &services.durable, &base, &chain, &master_k, &master_ik,
-            ).await;
-        }
-    }
+    // Always sync identity-keyed Settings backups and saved imports (account-meta.json +
+    // vault-meta.json) regardless of whether a History backup URL was configured.
+    let _ = sync_identity_metadata_now(services).await;
     let _ = crate::messagebox::poll_active_account_brc29_inbox(services).await;
     let chain_note = services.sync_now_async().await?;
     services.notify_snapshot_changed();
@@ -6076,5 +6172,232 @@ mod tests {
         assert_eq!(snap.balance.spendable_utxo_count, 3);
         assert!(snap.activity.iter().any(|a| a.txid.as_deref() == Some(root_p2pkh_tx.as_str())));
         assert!(snap.activity.iter().any(|a| a.txid.as_deref() == Some(brc29_tx.as_str()) && a.title == "From Wallet 3"));
+    }
+
+    #[test]
+    fn identity_settings_backup_and_imports_carry_over_to_rust_shell_with_zero_url_setup() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Default)]
+        struct MockMetaCloud {
+            objects: HashMap<String, (String, String)>, // path -> (body, etag)
+            etag_seq: u64,
+            verified_requests: Vec<(String, String)>, // (method, path)
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let state = Arc::new(Mutex::new(MockMetaCloud::default()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://{addr}");
+            let server_state = Arc::clone(&state);
+            let server_base = base.clone();
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let st = Arc::clone(&server_state);
+                    let sbase = server_base.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let header_end = loop {
+                            let Ok(n) = sock.read(&mut tmp).await else { return };
+                            if n == 0 { return; }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let mut lines = head.lines();
+                        let req_line = lines.next().unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("").to_string();
+                        let path = parts.next().unwrap_or("").to_string();
+                        let mut hdrs: HashMap<String, String> = HashMap::new();
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                            }
+                        }
+                        let content_len: usize = hdrs
+                            .get("content-length")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0);
+                        while buf.len() < header_end + content_len {
+                            let Ok(n) = sock.read(&mut tmp).await else { return };
+                            if n == 0 { break; }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        let body = &buf[header_end..header_end + content_len.min(buf.len() - header_end)];
+                        let ik_hdr = hdrs.get("x-handcash-identity").cloned().unwrap_or_default();
+                        let ts_hdr: i64 = hdrs.get("x-handcash-timestamp").and_then(|v| v.parse().ok()).unwrap_or(0);
+                        let nonce_hdr = hdrs.get("x-handcash-nonce").cloned().unwrap_or_default();
+                        let sig_hdr = hdrs.get("x-handcash-request-signature").cloned().unwrap_or_default();
+                        let ct_hdr = hdrs.get("content-type").cloned().unwrap_or_default();
+                        let if_match_hdr = hdrs.get("if-match").cloned().unwrap_or_default();
+                        let full_url = format!("{sbase}{path}");
+                        let sig_ok = verify_identity_request_signature(
+                            &ik_hdr, "history", &method, &full_url, &ct_hdr, body,
+                            ts_hdr, &nonce_hdr, "", "", "", &if_match_hdr, &sig_hdr,
+                        );
+                        let (status, extra_hdr, resp_body) = if !sig_ok {
+                            ("401 Unauthorized", String::new(), "{\"error\":\"bad-sig\"}".to_string())
+                        } else {
+                            let mut g = st.lock().unwrap();
+                            g.verified_requests.push((method.clone(), path.clone()));
+                            if method == "GET" {
+                                if let Some((b, etag)) = g.objects.get(&path) {
+                                    ("200 OK", format!("ETag: {etag}\r\n"), b.clone())
+                                } else {
+                                    ("404 Not Found", String::new(), "{}".to_string())
+                                }
+                            } else if method == "PUT" {
+                                g.etag_seq += 1;
+                                let etag = format!("\"v{}\"", g.etag_seq);
+                                let text = String::from_utf8_lossy(body).to_string();
+                                g.objects.insert(path.clone(), (text, etag.clone()));
+                                ("200 OK", format!("ETag: {etag}\r\n"), json!({ "ok": true, "etag": etag }).to_string())
+                            } else {
+                                ("405 Method Not Allowed", String::new(), "{}".to_string())
+                            }
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let nanos = now_ms();
+            let dir_a = std::env::temp_dir().join(format!("hc-id-meta-a-{nanos}"));
+            let dir_b = std::env::temp_dir().join(format!("hc-id-meta-b-{nanos}"));
+            let _ = std::fs::remove_dir_all(&dir_a);
+            let _ = std::fs::remove_dir_all(&dir_b);
+
+            // Device A: create wallet with ZERO saved backup URL.
+            let svc_a = AppServices::open_in(dir_a.clone(), false).unwrap();
+            let (sum_a, phrase) = svc_a.create_vault("alice", "StrongPass1234!", "main").unwrap();
+            assert_eq!(svc_a.load_history_backup_prefs().effective_base_url(), "");
+            assert_eq!(resolved_history_base_url(&svc_a), None);
+            // Identity metadata base resolves to HandCash cloud storage even with zero URL setup.
+            assert_eq!(
+                resolved_identity_metadata_base_url(&svc_a).as_deref(),
+                Some(crate::health::PUBLIC_BRC_CLOUD_ORIGIN)
+            );
+            svc_a.set_metadata_base_override(Some(base.clone()));
+
+            // Save Settings backups + a Legacy Import source on Device A (still zero backup URL).
+            svc_a.save_accepted_coins(crate::state::AcceptedCoins::Bitcoin);
+            assert!(svc_a.mark_keys_backup_confirmed("phrase"));
+            assert!(svc_a.mark_history_backup_confirmed());
+            let scope_a = crate::legacy_import::AccountScope {
+                chain: sum_a.chain.clone(),
+                account_index: sum_a.account_index,
+                identity_key: sum_a.identity_key.clone(),
+            };
+            let imp_sk = SecretKeyBytes::from_bytes([0x55; 32]).unwrap();
+            let imp_addr = imp_sk.p2pkh_address(false).unwrap();
+            let imp_wif = {
+                let mut raw = Vec::with_capacity(34);
+                raw.push(0x80u8);
+                raw.extend_from_slice(imp_sk.as_bytes());
+                raw.push(0x01u8);
+                let chk = sha256(&sha256(&raw));
+                raw.extend_from_slice(&chk[..4]);
+                bs58::encode(raw).into_string()
+            };
+            let imp_src = crate::legacy_import::StoredLegacySource {
+                id: "imp-wif-id-1".into(),
+                kind: crate::ui::import::ImportSourceKind::Wif,
+                label: "Migrated WIF Vault".into(),
+                handle: None,
+                testnet: false,
+                created_at: 1000,
+                updated_at: 2000,
+                js_secret: Some(json!({ "kind": "wif", "wifs": [imp_wif] })),
+                keys: vec![crate::legacy_import::DerivedLegacyKey {
+                    address: imp_addr.clone(),
+                    privkey: imp_sk,
+                    path: "wif[0]".into(),
+                }],
+                handcash_shares: None,
+                cash_utxos: Vec::new(),
+                item_utxos: Vec::new(),
+                cached_cash_sats: 0,
+                cached_item_count: 0,
+                has_scan: false,
+                scan_complete: false,
+                scan_error: None,
+                last_sweep_txid: None,
+                last_sweep_summary: None,
+                checkpoint: Default::default(),
+            };
+            crate::legacy_import::save_source_for_account(&svc_a, &scope_a, imp_src).unwrap();
+
+            // Sync Device A by identity (zero backup URL saved).
+            let (acc_a, vault_a) = sync_identity_metadata_now(&svc_a).await.unwrap();
+            assert!(matches!(acc_a, crate::account_metadata::MetadataSyncOutcome::Synced { pushed: true, .. }));
+            assert!(matches!(vault_a, crate::account_metadata::MetadataSyncOutcome::Synced { pushed: true, .. }));
+
+            // Device B: brand-new empty Rust/Aeon install restored from same phrase, ZERO URL setup.
+            let svc_b = AppServices::open_in(dir_b.clone(), false).unwrap();
+            let sum_b = svc_b
+                .restore_vault(
+                    "alice",
+                    phrase.as_deref().unwrap(),
+                    "",
+                    "StrongPass1234!",
+                    "main",
+                    handcash_primitives::keys::MnemonicScheme::Brc157,
+                )
+                .unwrap();
+            assert_eq!(sum_b.identity_key, sum_a.identity_key);
+            assert_eq!(svc_b.load_history_backup_prefs().effective_base_url(), "");
+            assert_eq!(resolved_history_base_url(&svc_b), None);
+            assert!(crate::legacy_import::list_sources_for_active(&svc_b).is_empty());
+            assert!(!svc_b.is_keys_backup_confirmed());
+            assert_eq!(svc_b.load_accepted_coins(), crate::state::AcceptedCoins::All);
+
+            svc_b.set_metadata_base_override(Some(base.clone()));
+            let (acc_b, vault_b) = sync_identity_metadata_now(&svc_b).await.unwrap();
+            assert!(matches!(acc_b, crate::account_metadata::MetadataSyncOutcome::Synced { pulled: true, .. }));
+            assert!(matches!(vault_b, crate::account_metadata::MetadataSyncOutcome::Synced { pulled: true, .. }));
+
+            // Verify Settings backups & saved imports restored purely by wallet identity!
+            assert_eq!(svc_b.load_accepted_coins(), crate::state::AcceptedCoins::Bitcoin);
+            assert!(svc_b.is_keys_backup_confirmed());
+            assert!(svc_b.is_history_backup_confirmed());
+            let restored_sources = crate::legacy_import::list_sources_for_active(&svc_b);
+            assert_eq!(restored_sources.len(), 1);
+            assert_eq!(restored_sources[0].id, "imp-wif-id-1");
+            assert_eq!(restored_sources[0].label, "Migrated WIF Vault");
+            assert_eq!(restored_sources[0].keys[0].address, imp_addr);
+
+            // Verify the mock server received identity-authenticated paths under /v1/wallets/{ik}/...
+            let reqs = state.lock().unwrap().verified_requests.clone();
+            let expected_acc_path = format!("/v1/wallets/{}/account-meta.json", sum_a.identity_key);
+            let expected_vault_path = format!("/v1/wallets/{}/vault-meta.json", sum_a.identity_key);
+            assert!(reqs.iter().any(|(m, p)| m == "PUT" && p == &expected_acc_path));
+            assert!(reqs.iter().any(|(m, p)| m == "GET" && p == &expected_acc_path));
+            assert!(reqs.iter().any(|(m, p)| m == "PUT" && p == &expected_vault_path));
+            assert!(reqs.iter().any(|(m, p)| m == "GET" && p == &expected_vault_path));
+
+            // Hard offline kill-switch (P0-4) still disables identity metadata lookup.
+            svc_b.set_network_disabled(true);
+            assert_eq!(resolved_identity_metadata_base_url(&svc_b), None);
+            assert!(sync_identity_metadata_now(&svc_b).await.is_err());
+
+            server.abort();
+            svc_a.lock();
+            svc_b.lock();
+            let _ = std::fs::remove_dir_all(&dir_a);
+            let _ = std::fs::remove_dir_all(&dir_b);
+        });
     }
 }

@@ -2034,6 +2034,21 @@ mod tests {
                     panic!("{tab_title}: missing visible magnifying search button in titlebar");
                 });
                 let trig_r = session.layout.get(trigger_id).unwrap().abs_rect;
+                assert!(
+                    trig_r.width >= 32.0 && trig_r.height >= 28.0,
+                    "{tab_title}: magnifying search button squished: {trig_r:?}"
+                );
+                if let Some(svg_node) = session.tree.nodes.iter().flatten().find(|n| {
+                    n.tag() == Some("svg") && session.tree.ancestors(n.id).contains(&trigger_id)
+                }) {
+                    let svg_r = session.layout.get(svg_node.id).unwrap().abs_rect;
+                    assert!(
+                        svg_r.width >= 15.0
+                            && svg_r.height >= 15.0
+                            && (svg_r.width - svg_r.height).abs() <= 1.0,
+                        "{tab_title}: magnifying search svg distorted: {svg_r:?}"
+                    );
+                }
                 click_id(&mut session, trigger_id);
 
                 // Popover content must open directly below the magnifying trigger within viewport bounds.

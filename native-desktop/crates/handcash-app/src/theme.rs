@@ -1895,7 +1895,19 @@ textarea,
 .panel-search-popover {{
   position: relative;
   display: inline-flex;
-  align-items: center;
+  align-items: stretch;
+  flex-shrink: 0;
+}}
+.wallet-nav-actions-pill .top-bar-popover,
+.wallet-nav-actions-pill .panel-search-popover {{
+  align-self: stretch;
+  height: 100%;
+}}
+.wallet-nav-actions-pill .top-bar-popover > .wallet-nav-chrome-btn,
+.wallet-nav-actions-pill .panel-search-popover > .wallet-nav-chrome-btn {{
+  align-self: stretch;
+  flex-shrink: 0;
+  height: 100%;
 }}
 [data-aeon-scope="popover"][data-aeon-part="content"],
 .panel-search-popover-content {{

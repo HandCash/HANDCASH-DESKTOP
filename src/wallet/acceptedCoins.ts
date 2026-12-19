@@ -2,6 +2,9 @@ import { storageRegistry } from '../storage/registry'
 import { durableGetItem, durableSetItem } from './durableStorage'
 import { COIN_CHAINS, COIN_INFO, type CoinChain } from './coins/coinChains'
 import { getTickerCoin, setTickerCoin } from './tickerCoin'
+import { vaultIdentityKey } from './vaultMaster'
+import { onVaultMetadataImported, recordVaultAcceptedCoinsUpdated } from './vaultMetadata'
+import { getWalletRuntime } from './walletRuntime'
 
 /**
  * What this wallet accepts: Bitcoin SV alone, or Bitcoin SV and the other
@@ -44,8 +47,18 @@ export function getAcceptedCoins(): AcceptedCoins {
 export function setAcceptedCoins(next: AcceptedCoins): void {
   durableSetItem(KEY, next)
   if (next === 'bitcoin' && getTickerCoin() !== 'bsv') setTickerCoin('bsv')
+  const active = getWalletRuntime()?.instance
+  if (active?.vaultMaster) {
+    recordVaultAcceptedCoinsUpdated(vaultIdentityKey(active.vaultMaster), active.chain)
+  }
   for (const listener of listeners) listener()
 }
+
+onVaultMetadataImported((_master, doc) => {
+  if (doc.acceptedCoins === undefined) return
+  if (doc.acceptedCoins === 'bitcoin' && getTickerCoin() !== 'bsv') setTickerCoin('bsv')
+  for (const listener of listeners) listener()
+})
 
 export function subscribeAcceptedCoins(listener: () => void): () => void {
   listeners.add(listener)
