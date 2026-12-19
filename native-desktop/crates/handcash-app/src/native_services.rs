@@ -5441,10 +5441,15 @@ mod tests {
                                 h.push_str("Connection: close\r\n\r\n");
                                 h
                             } else {
-                                g.last_if_match = hdr_str.lines().find_map(|l| {
-                                    let (k, v) = l.split_once(':')?;
-                                    k.eq_ignore_ascii_case("if-match").then(|| v.trim().to_string())
-                                });
+                                // Only capture If-Match for the wallet.brc39 PUT; subsequent
+                                // account-meta.json / vault-meta.json replication PUTs run after it.
+                                let path = first.split_whitespace().nth(1).unwrap_or("");
+                                if path.contains("brc39") || !path.contains("meta.json") {
+                                    g.last_if_match = hdr_str.lines().find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.eq_ignore_ascii_case("if-match").then(|| v.trim().to_string())
+                                    });
+                                }
                                 format!("HTTP/1.1 {} Status\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}", g.put_status)
                             }
                         };

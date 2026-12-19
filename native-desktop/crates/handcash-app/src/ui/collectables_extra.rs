@@ -92,7 +92,6 @@ pub fn DeferredModelViewer(
     #[props(default)] on_open_external: Option<EventHandler<String>>,
 ) -> Element {
     let viewer = use_aeon_machine::<ModelViewerMachine>();
-    let mut yaw_deg = use_signal(|| 25.0_f32);
     let inline_bytes = crate::native_media_auth::decode_glb_data_uri(&src);
     let is_remote = src.starts_with("http://") || src.starts_with("https://");
     let fetch_src = src.clone();
@@ -120,7 +119,7 @@ pub fn DeferredModelViewer(
     let glb_bytes: Option<Vec<u8>> = inline_bytes
         .clone()
         .or_else(|| remote_glb.read().clone().flatten());
-    let cur_yaw = *yaw_deg.read();
+    let cur_yaw = viewer.context().yaw_deg as f32;
     let shaded_uri = glb_bytes.as_deref().and_then(|bytes| {
         crate::handle_card_3d::render_glb_to_png_data_uri(bytes, 420, 320, cur_yaw, -12.0).ok()
     });
@@ -170,23 +169,21 @@ pub fn DeferredModelViewer(
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
                             onclick: move |_| {
-                                let cur = *yaw_deg.read();
-                                yaw_deg.set((cur - 35.0) % 360.0);
+                                viewer.send(ModelViewerEvent::Rotate { delta_deg: -35 });
                             },
                             button::Label { "Rotate left" }
                         }
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
-                            onclick: move |_| yaw_deg.set(25.0),
+                            onclick: move |_| viewer.send(ModelViewerEvent::ResetYaw),
                             button::Label { "Reset" }
                         }
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
                             onclick: move |_| {
-                                let cur = *yaw_deg.read();
-                                yaw_deg.set((cur + 35.0) % 360.0);
+                                viewer.send(ModelViewerEvent::Rotate { delta_deg: 35 });
                             },
                             button::Label { "Rotate right" }
                         }

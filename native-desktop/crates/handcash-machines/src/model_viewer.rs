@@ -20,10 +20,21 @@ impl ModelViewerState {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelViewerContext {
     pub attempt: u32,
     pub error: Option<String>,
+    pub yaw_deg: i32,
+}
+
+impl Default for ModelViewerContext {
+    fn default() -> Self {
+        Self {
+            attempt: 0,
+            error: None,
+            yaw_deg: 25,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +42,8 @@ pub enum ModelViewerEvent {
     Ready,
     Fail { error: String },
     Retry,
+    Rotate { delta_deg: i32 },
+    ResetYaw,
 }
 
 pub struct ModelViewerMachine;
@@ -79,6 +92,14 @@ impl HandCashChart for ModelViewerMachine {
                 ctx.attempt += 1;
                 ctx.error = None;
                 ModelViewerState::Loading
+            }
+            (state, ModelViewerEvent::Rotate { delta_deg }) => {
+                ctx.yaw_deg = (ctx.yaw_deg + delta_deg) % 360;
+                state
+            }
+            (state, ModelViewerEvent::ResetYaw) => {
+                ctx.yaw_deg = 25;
+                state
             }
             _ => return (snapshot.clone(), Vec::new()),
         };
