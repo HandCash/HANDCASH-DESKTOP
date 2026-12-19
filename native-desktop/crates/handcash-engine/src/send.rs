@@ -1161,10 +1161,12 @@ pub fn build_brc29_item_output(
 /// Check whether `utxo`'s derived signing key matches `locking_script`.
 fn check_utxo_signing_key_matches_script(
     deriver: &KeyDeriver,
+    bill_root: Option<&UnexposedBillRoot>,
     utxo: &UtxoRecord,
     locking_script: &[u8],
 ) -> Result<(), String> {
-    let privkey = derive_utxo_signing_key(deriver, utxo).map_err(|e| e.to_string())?;
+    let privkey = derive_utxo_signing_key_with_bill_root(deriver, bill_root, utxo)
+        .map_err(|e| e.to_string())?;
     let pubkey = privkey
         .public_key_compressed()
         .map_err(|e| format!("pubkey derivation failed: {e}"))?;
@@ -2052,6 +2054,8 @@ impl WalletEngine {
         let is_testnet = req.account_id.starts_with("test:") || self.broadcaster.is_testnet();
         let fetcher = self.fetcher.with_testnet(is_testnet);
         let broadcaster = self.broadcaster.with_testnet(is_testnet);
+        let active_bill_root = self.active_bill_root(&req.account_id, req.generation);
+        let bill_root_ref = active_bill_root.as_ref();
 
         let mut all_candidates = store.list_spendable_funding_utxos_including_market_pads()?;
         let mut excluded_funding_txids: HashSet<String> = HashSet::new();
@@ -2078,7 +2082,7 @@ impl WalletEngine {
                     if let Some(hash) = u.script_blob_hash.as_deref() {
                         if let Ok(Some(script)) = store.get_blob(hash) {
                             if let Err(reason) =
-                                check_utxo_signing_key_matches_script(deriver, u, &script)
+                                check_utxo_signing_key_matches_script(deriver, bill_root_ref, u, &script)
                             {
                                 excluded_funding_outpoints.insert(u.outpoint.clone());
                                 if last_key_mismatch_err.is_none() {
@@ -2284,7 +2288,7 @@ impl WalletEngine {
                         continue;
                     }
                     if let Err(reason) =
-                        check_utxo_signing_key_matches_script(deriver, utxo, &prev_out.locking_script)
+                        check_utxo_signing_key_matches_script(deriver, bill_root_ref, utxo, &prev_out.locking_script)
                     {
                         mismatched_funding.push(utxo.outpoint.clone());
                         if mismatch_reason.is_none() {
@@ -2394,7 +2398,7 @@ impl WalletEngine {
             let prev_out = parent.outputs.get(utxo.vout as usize).ok_or_else(|| {
                 EngineError::InvalidParam(format!("Parent output {}:{} out of range", utxo.txid, utxo.vout))
             })?;
-            let privkey = derive_utxo_signing_key(deriver, utxo)?;
+            let privkey = derive_utxo_signing_key_with_bill_root(deriver, bill_root_ref, utxo)?;
             sign_p2pkh_input(
                 &mut tx,
                 vin,
@@ -2521,6 +2525,8 @@ impl WalletEngine {
         let is_testnet = req.account_id.starts_with("test:") || self.broadcaster.is_testnet();
         let fetcher = self.fetcher.with_testnet(is_testnet);
         let broadcaster = self.broadcaster.with_testnet(is_testnet);
+        let active_bill_root = self.active_bill_root(&req.account_id, req.generation);
+        let bill_root_ref = active_bill_root.as_ref();
 
         let all_candidates = store.list_spendable_funding_utxos()?;
         let mut excluded_funding_txids: HashSet<String> = HashSet::new();
@@ -2546,7 +2552,7 @@ impl WalletEngine {
                     if let Some(hash) = u.script_blob_hash.as_deref() {
                         if let Ok(Some(script)) = store.get_blob(hash) {
                             if let Err(reason) =
-                                check_utxo_signing_key_matches_script(deriver, u, &script)
+                                check_utxo_signing_key_matches_script(deriver, bill_root_ref, u, &script)
                             {
                                 excluded_funding_outpoints.insert(u.outpoint.clone());
                                 if last_key_mismatch_err.is_none() {
@@ -2670,7 +2676,7 @@ impl WalletEngine {
                         }
                         continue;
                     }
-                    if let Err(reason) = check_utxo_signing_key_matches_script(deriver, utxo, &prev_out.locking_script) {
+                    if let Err(reason) = check_utxo_signing_key_matches_script(deriver, bill_root_ref, utxo, &prev_out.locking_script) {
                         mismatched_funding.push(utxo.outpoint.clone());
                         if mismatch_reason.is_none() {
                             mismatch_reason = Some(reason);
@@ -2756,7 +2762,7 @@ impl WalletEngine {
             let prev_out = parent.outputs.get(utxo.vout as usize).ok_or_else(|| {
                 EngineError::InvalidParam(format!("Parent output {}:{} out of range", utxo.txid, utxo.vout))
             })?;
-            let privkey = derive_utxo_signing_key(deriver, utxo)?;
+            let privkey = derive_utxo_signing_key_with_bill_root(deriver, bill_root_ref, utxo)?;
             sign_p2pkh_input(&mut tx, vin, &privkey, &prev_out.locking_script, prev_out.satoshis, SIGHASH_ALL_FORKID)
                 .map_err(|e| EngineError::InvalidParam(format!("sign_p2pkh_input failed: {e}")))?;
             let valid = verify_p2pkh_input(&tx, vin, &prev_out.locking_script, prev_out.satoshis)
@@ -2880,6 +2886,8 @@ impl WalletEngine {
         excluded_funding_outpoints.insert(format!("{}.{}", req.offer_txid, req.offer_vout));
         let mut last_missing_err: Option<SpendPipelineError> = None;
         let mut last_key_mismatch_err: Option<EngineError> = None;
+        let active_bill_root = self.active_bill_root(&req.account_id, req.generation);
+        let bill_root_ref = active_bill_root.as_ref();
         const MAX_HYDRATE_RETRIES: usize = 8;
         const MAX_MISMATCH_RETRIES: usize = 64;
 
@@ -2896,7 +2904,7 @@ impl WalletEngine {
                     }
                     if let Some(hash) = u.script_blob_hash.as_deref() {
                         if let Ok(Some(script)) = store.get_blob(hash) {
-                            if let Err(reason) = check_utxo_signing_key_matches_script(deriver, u, &script) {
+                            if let Err(reason) = check_utxo_signing_key_matches_script(deriver, bill_root_ref, u, &script) {
                                 excluded_funding_outpoints.insert(u.outpoint.clone());
                                 if last_key_mismatch_err.is_none() {
                                     last_key_mismatch_err = Some(EngineError::InvalidParam(reason));
@@ -3003,7 +3011,7 @@ impl WalletEngine {
                         }
                         continue;
                     }
-                    if let Err(reason) = check_utxo_signing_key_matches_script(deriver, utxo, &prev_out.locking_script) {
+                    if let Err(reason) = check_utxo_signing_key_matches_script(deriver, bill_root_ref, utxo, &prev_out.locking_script) {
                         mismatched_funding.push(utxo.outpoint.clone());
                         if mismatch_reason.is_none() {
                             mismatch_reason = Some(reason);
@@ -3136,7 +3144,7 @@ impl WalletEngine {
             let prev_out = parent.outputs.get(utxo.vout as usize).ok_or_else(|| {
                 EngineError::InvalidParam(format!("Parent output {}:{} out of range", utxo.txid, utxo.vout))
             })?;
-            let privkey = derive_utxo_signing_key(deriver, utxo)?;
+            let privkey = derive_utxo_signing_key_with_bill_root(deriver, bill_root_ref, utxo)?;
             sign_p2pkh_input(&mut tx, vin, &privkey, &prev_out.locking_script, prev_out.satoshis, SIGHASH_ALL_FORKID)
                 .map_err(|e| EngineError::InvalidParam(format!("sign_p2pkh_input failed: {e}")))?;
             let valid = verify_p2pkh_input(&tx, vin, &prev_out.locking_script, prev_out.satoshis)
@@ -3339,6 +3347,8 @@ impl WalletEngine {
         for ci in &req.custom_inputs {
             excluded_funding_outpoints.insert(format!("{}.{}", ci.txid.trim().to_ascii_lowercase(), ci.vout));
         }
+        let active_bill_root = self.active_bill_root(&req.account_id, req.generation);
+        let bill_root_ref = active_bill_root.as_ref();
         let mut last_missing_err: Option<SpendPipelineError> = None;
         let mut last_key_mismatch_err: Option<EngineError> = None;
         const MAX_HYDRATE_RETRIES: usize = 8;
@@ -3358,7 +3368,7 @@ impl WalletEngine {
                     if let Some(hash) = u.script_blob_hash.as_deref() {
                         if let Ok(Some(script)) = store.get_blob(hash) {
                             if let Err(reason) =
-                                check_utxo_signing_key_matches_script(deriver, u, &script)
+                                check_utxo_signing_key_matches_script(deriver, bill_root_ref, u, &script)
                             {
                                 excluded_funding_outpoints.insert(u.outpoint.clone());
                                 if last_key_mismatch_err.is_none() {
@@ -3486,7 +3496,7 @@ impl WalletEngine {
                         }
                         continue;
                     }
-                    if let Err(reason) = check_utxo_signing_key_matches_script(deriver, utxo, &prev_out.locking_script) {
+                    if let Err(reason) = check_utxo_signing_key_matches_script(deriver, bill_root_ref, utxo, &prev_out.locking_script) {
                         mismatched_funding.push(utxo.outpoint.clone());
                         if mismatch_reason.is_none() {
                             mismatch_reason = Some(reason);
@@ -3795,7 +3805,7 @@ impl WalletEngine {
             let prev_out = parent.outputs.get(utxo.vout as usize).ok_or_else(|| {
                 EngineError::InvalidParam(format!("Parent output {}:{} out of range", utxo.txid, utxo.vout))
             })?;
-            let privkey = derive_utxo_signing_key(deriver, utxo)?;
+            let privkey = derive_utxo_signing_key_with_bill_root(deriver, bill_root_ref, utxo)?;
             sign_p2pkh_input(&mut tx, vin, &privkey, &prev_out.locking_script, prev_out.satoshis, SIGHASH_ALL_FORKID)
                 .map_err(|e| EngineError::InvalidParam(format!("sign_p2pkh_input failed: {e}")))?;
             let valid = verify_p2pkh_input(&tx, vin, &prev_out.locking_script, prev_out.satoshis)
@@ -5071,7 +5081,7 @@ mod tests {
             "derivationSuffix": "abcd1234",
             "senderIdentityKey": GENERATOR_HEX,
         }).to_string());
-        check_utxo_signing_key_matches_script(&deriver, &u_gen, &ord_script).unwrap();
+        check_utxo_signing_key_matches_script(&deriver, None, &u_gen, &ord_script).unwrap();
 
         // 2. senderIdentityKey = "anyone"
         let u_anyone = mk_utxo(serde_json::json!({
@@ -5079,7 +5089,7 @@ mod tests {
             "derivationSuffix": "abcd1234",
             "senderIdentityKey": "anyone",
         }).to_string());
-        check_utxo_signing_key_matches_script(&deriver, &u_anyone, &ord_script).unwrap();
+        check_utxo_signing_key_matches_script(&deriver, None, &u_anyone, &ord_script).unwrap();
 
         // 3. counterparty = "anyone"
         let u_cp = mk_utxo(serde_json::json!({
@@ -5087,7 +5097,7 @@ mod tests {
             "derivationSuffix": "abcd1234",
             "counterparty": "anyone",
         }).to_string());
-        check_utxo_signing_key_matches_script(&deriver, &u_cp, &ord_script).unwrap();
+        check_utxo_signing_key_matches_script(&deriver, None, &u_cp, &ord_script).unwrap();
 
         // 4. Nested inside customInstructions JSON string
         let nested_ci = serde_json::json!({
@@ -5099,7 +5109,7 @@ mod tests {
         let u_nested = mk_utxo(serde_json::json!({
             "customInstructions": nested_ci,
         }).to_string());
-        check_utxo_signing_key_matches_script(&deriver, &u_nested, &ord_script).unwrap();
+        check_utxo_signing_key_matches_script(&deriver, None, &u_nested, &ord_script).unwrap();
 
         // 5. Encoded only as a `brc29:<prefixHex>.<suffixHex>.<sender>` tag
         let brc29_tag = format!(
@@ -5111,7 +5121,19 @@ mod tests {
         let u_tag = mk_utxo(serde_json::json!({
             "tags": ["ordinal", brc29_tag],
         }).to_string());
-        check_utxo_signing_key_matches_script(&deriver, &u_tag, &ord_script).unwrap();
+        check_utxo_signing_key_matches_script(&deriver, None, &u_tag, &ord_script).unwrap();
+
+        // 6. BRC-265 bill UTXO matches when bill_root is supplied and fails closed without it.
+        let bill_root = UnexposedBillRoot::from_seed(&[0x55u8; 64], 0).unwrap();
+        let (bill_script, _) = bill_root.derive_bill_p2pkh_script(BillRole::VaultBills, 7).unwrap();
+        let u_bill = mk_utxo(serde_json::json!({
+            "type": "brc265_bill",
+            "role": "vault_bills",
+            "index": 7,
+        }).to_string());
+        check_utxo_signing_key_matches_script(&deriver, Some(&bill_root), &u_bill, &bill_script).unwrap();
+        let err = check_utxo_signing_key_matches_script(&deriver, None, &u_bill, &bill_script).unwrap_err();
+        assert!(err.contains("BRC-265 bill root is not initialized"), "unexpected error: {err}");
     }
 
     #[test]
