@@ -26,7 +26,16 @@ concurrency:
 
 jobs:
   windows:
-    runs-on: windows-latest
+    name: Windows ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -67,11 +76,12 @@ jobs:
           rm -rf release
           npm run package:win
           VERSION="${{ steps.meta.outputs.version }}"
-          DIR=release/win-x64/HandCash
+          ARCH="${{ matrix.arch }}"
+          DIR="release/win-${ARCH}/HandCash"
           for f in handcash-aeon.exe HandCash.cmd; do
             test -f "$DIR/$f" || { echo "missing $DIR/$f" >&2; exit 1; }
           done
-          test -f "release/HandCash-${VERSION}-x64-win.zip"
+          test -f "release/HandCash-${VERSION}-${ARCH}-win.zip"
 
       - name: Ensure GitHub Release exists
         env:
@@ -96,7 +106,8 @@ jobs:
         shell: bash
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
-          f="release/HandCash-${{ steps.meta.outputs.version }}-x64-win.zip"
+          ARCH="${{ matrix.arch }}"
+          f="release/HandCash-${{ steps.meta.outputs.version }}-${ARCH}-win.zip"
           test -f "$f" || { echo "No Windows zip at $f" >&2; ls -la release/ || true; exit 1; }
           gh release upload "$TAG" "$f" --repo "${{ github.repository }}" --clobber
           echo "Uploaded $f to $TAG"

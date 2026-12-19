@@ -27,7 +27,16 @@ concurrency:
 
 jobs:
   mac:
-    runs-on: macos-latest
+    name: macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-latest
+          - arch: x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -152,6 +161,8 @@ jobs:
           # Publish immutable versioned files first. Channel metadata must become
           # visible only after every referenced asset is fully available.
           gh release upload "$TAG" "${artifacts[@]}" --repo "${{ github.repository }}" --clobber
-          gh release upload "$TAG" "$metadata" --repo "${{ github.repository }}" --clobber
+          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
+            gh release upload "$TAG" "$metadata" --repo "${{ github.repository }}" --clobber
+          fi
           echo "Uploaded to $TAG:"
-          printf '  %s\n' "${artifacts[@]}" "$metadata"
+          printf '  %s\n' "${artifacts[@]}"
