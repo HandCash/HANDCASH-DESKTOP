@@ -520,18 +520,18 @@ impl ReleaseUpdater {
     /// Configure a pinned 32-byte Ed25519 release-signing public key (hex).
     pub fn set_signing_public_key(&self, key_hex: &str) -> Result<(), String> {
         let key = parse_signing_public_key(key_hex)?;
-        *self.signing_public_key.lock().unwrap() = key;
+        *self.signing_public_key.lock().unwrap_or_else(|e| e.into_inner()) = key;
         Ok(())
     }
 
     pub fn set_push(&self, push: impl Fn(Value) + Send + Sync + 'static) {
-        *self.push.lock().unwrap() = Some(Arc::new(push));
+        *self.push.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(push));
     }
 
     fn publish(&self, status: Value) -> Value {
         // Serialize delivery and skip snapshots superseded before publication.
         // The handler only queues a host event; it must not reenter this updater.
-        let push = self.push.lock().unwrap();
+        let push = self.push.lock().unwrap_or_else(|e| e.into_inner());
         if self.status() == status {
             if let Some(push) = push.as_ref() {
                 push(status.clone());
@@ -541,14 +541,14 @@ impl ReleaseUpdater {
     }
 
     pub fn status(&self) -> Value {
-        self.state.lock().unwrap().status.clone()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).status.clone()
     }
 
     pub fn mode(&self, mode: &str) -> Result<Value, String> {
         if !["default", "manual", "none"].contains(&mode) {
             return Err("Invalid update mode".into());
         }
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !self.store.set(KEY, mode, false) {
             return Err("Update mode could not be saved".into());
         }
@@ -566,7 +566,7 @@ impl ReleaseUpdater {
     }
 
     pub fn check(&self, auto: bool) -> Value {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.checking || (auto && s.status["mode"] != "default") {
             return s.status.clone();
         }
@@ -591,7 +591,7 @@ impl ReleaseUpdater {
         self.publish(status);
 
         // No wallet/storage lock, or updater mutex, is held during HTTP or signature verification.
-        let verify_key = *self.signing_public_key.lock().unwrap();
+        let verify_key = *self.signing_public_key.lock().unwrap_or_else(|e| e.into_inner());
         let verified: Result<Option<PendingRelease>, String> = (self.fetch)().and_then(|releases| {
             let Some(cand) = select_candidate(&releases, &current_version, &self.os, &self.arch) else {
                 return Ok(None);
@@ -615,7 +615,7 @@ impl ReleaseUpdater {
             }))
         });
 
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.checking = false;
         if generation != s.generation {
             return s.status.clone();
@@ -652,7 +652,7 @@ impl ReleaseUpdater {
     /// Download the verified release artifact, verify its SHA-256 against the signed manifest
     /// before persisting or revealing it, and fail closed on any mismatch.
     pub fn download(&self) -> Value {
-        let s = self.state.lock().unwrap();
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let generation = s.generation;
         let pending = if s.status["mode"] == "none" {
             None
@@ -686,7 +686,7 @@ impl ReleaseUpdater {
         } else {
             Err("Check for updates first.".into())
         };
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if generation != s.generation {
             return s.status.clone();
         }

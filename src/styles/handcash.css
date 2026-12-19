@@ -5070,8 +5070,21 @@ html:not(.platform-mobile):not(.layout-compact) .wallet-hero-identity-chrome .wa
   left: auto;
   right: 0;
   z-index: 60;
-  min-width: 220px;
+  min-width: 0;
   width: min(280px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: min(320px, calc(100vh - 140px));
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.wallet-account-dropdown.settings-fiat-dropdown > .wallet-account-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 240px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 html:is(.platform-mobile, .layout-compact) .wallet-account-dropdown.settings-fiat-dropdown {
@@ -17414,10 +17427,11 @@ html[data-aeon-mode='light'] .receive-mode-opt[data-active] {
 }
 
 .burn-hero-image,
-.burn-hero-media:not(.burn-hero-media--batch):not(:has(.burn-batch-preview)) .deferred-image img {
+.burn-hero-media:not(.burn-hero-media--batch):not(:has(.burn-batch-preview)) .deferred-image img,
+.burn-hero-media:not(.burn-hero-media--batch):not(:has(.burn-batch-preview)) img {
   width: 48px;
   height: 48px;
-  object-fit: cover;
+  object-fit: contain;
   border-radius: var(--hc-radius);
 }
 
@@ -17460,7 +17474,7 @@ html[data-aeon-mode='light'] .receive-mode-opt[data-active] {
 .burn-batch-preview img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
 }
 
 .send-collectable-preview:has(> .collectable-media + .collectable-media)
@@ -21283,6 +21297,18 @@ html[data-aeon-mode='light'] .wallet-hero .wallet-nav-actions-pill .wallet-balan
   right: auto;
   min-width: 0;
   width: min(300px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: min(320px, calc(100vh - 140px));
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.wallet-account-dropdown.fiat-currency-menu-dropdown > .wallet-account-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 240px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .wallet-account-option-lead {
   display: inline-flex;

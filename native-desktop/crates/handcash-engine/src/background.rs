@@ -1239,7 +1239,7 @@ pub async fn ingest_receive_address_utxos_with_derivation(
             break;
         }
         let Ok(src) = fetcher.fetch_tx_source(&row.txid, true).await else {
-            eprintln!("[address-scan] failed to fetch tx source for {}", &row.txid[..row.txid.len().min(12)]);
+            eprintln!("[address-scan] failed to fetch tx source");
             continue;
         };
         // Pre-fetch verified headers for any BUMPs in the fetched BEEF so SPV verification
@@ -1269,7 +1269,7 @@ pub async fn ingest_receive_address_utxos_with_derivation(
             }
             Ok(false) => {}
             Err(err) => {
-                eprintln!("[address-scan] output ingest failed for {}: {err}", &row.txid[..row.txid.len().min(12)]);
+                eprintln!("[address-scan] output ingest failed: {err}");
             }
         }
     }

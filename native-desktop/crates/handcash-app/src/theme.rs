@@ -1768,7 +1768,22 @@ textarea,
   margin-left: auto;
   overflow: visible;
 }}
+.bsv-logo-btn {{
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  overflow: visible;
+  border-radius: 0;
+}}
 .bsv-logo-stack {{
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
   overflow: visible;
   border-radius: 0;
 }}
@@ -1777,6 +1792,9 @@ textarea,
   border-radius: 0;
   object-fit: contain;
   user-select: none;
+  max-width: 100%;
+  max-height: 100%;
+  flex-shrink: 0;
 }}
 [data-aeon-scope="what-is-bsv"] button.bsv-asset-trigger[data-aeon-part="coin-trigger"],
 .bsv-asset-trigger {{
@@ -1983,11 +2001,23 @@ textarea,
 .wallet-account-dropdown.ticker-coin-dropdown {{
   left: 0;
   right: auto;
-  width: 260px;
-  min-width: 240px;
-  max-height: 320px;
-  overflow-y: auto;
+  width: min(260px, calc(100vw - 24px));
+  min-width: 0;
+  max-width: calc(100vw - 24px);
+  max-height: min(320px, calc(100vh - 140px));
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
   z-index: 100;
+}}
+.wallet-account-dropdown.fiat-currency-menu-dropdown > .wallet-account-list,
+.wallet-account-dropdown.ticker-coin-dropdown > .wallet-account-list,
+.wallet-account-dropdown.settings-fiat-dropdown > .wallet-account-list {{
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 240px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }}
 .wallet-account-dropdown.settings-fiat-dropdown {{
   top: 100%;
@@ -1996,8 +2026,13 @@ textarea,
   margin-bottom: 0;
   right: 0;
   left: auto;
-  max-height: 260px;
-  overflow-y: auto;
+  width: min(260px, calc(100vw - 24px));
+  min-width: 0;
+  max-width: calc(100vw - 24px);
+  max-height: min(320px, calc(100vh - 140px));
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
   z-index: 120;
 }}
 .wallet-account-dropdown.identity-more-dropdown,
@@ -3698,7 +3733,11 @@ button.collection-grid-main *,
 .collect-facepile-face > .deferred-image > img,
 .fungible-avatar > .deferred-image > img,
 .fungible-avatar > img.fungible-avatar-image,
-.fungible-avatar > img {{
+.fungible-avatar > img,
+.burn-hero-media > img,
+.burn-hero-image,
+.burn-batch-preview img,
+.send-collectable-preview .collectable-media > img {{
   display: block;
   width: 100%;
   height: 100%;

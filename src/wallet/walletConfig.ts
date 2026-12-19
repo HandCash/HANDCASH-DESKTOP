@@ -92,24 +92,24 @@ export const ADD_MONEY_URL = `${DEFAULT_MARKET_BASE_URL.replace(/\/+$/, '')}/wal
 
 /**
  * Claim $handle → identityKey (items-market `/claim-handle`).
- * Default: preprod until prod secrets are live; override with VITE_CLAIM_HANDLE_URL.
+ * Override with VITE_CLAIM_HANDLE_URL when targeting a non-default host.
  */
 export const CLAIM_HANDLE_URL =
   (typeof import.meta !== 'undefined' &&
     typeof import.meta.env?.VITE_CLAIM_HANDLE_URL === 'string' &&
     import.meta.env.VITE_CLAIM_HANDLE_URL.trim()) ||
-  'https://preprod-market.handcash.io/claim-handle'
+  `${DEFAULT_MARKET_BASE_URL.replace(/\/+$/, '')}/claim-handle`
 
 /**
  * HandCash key recovery (items-market `/migrate`). Opened from Settings →
  * Import so a signed-in HandCash account can hand its history to the scan.
- * Default: preprod until it ships to production; override with VITE_MIGRATE_URL.
+ * Override with VITE_MIGRATE_URL when targeting a non-default host.
  */
 export const MIGRATE_URL =
   (typeof import.meta !== 'undefined' &&
     typeof import.meta.env?.VITE_MIGRATE_URL === 'string' &&
     import.meta.env.VITE_MIGRATE_URL.trim()) ||
-  'https://preprod-market.handcash.io/migrate'
+  `${DEFAULT_MARKET_BASE_URL.replace(/\/+$/, '')}/migrate`
 
 /** `/migrate` opened by a saved import that is waiting for the account's history. */
 export const MIGRATE_HINTS_URL = `${MIGRATE_URL}?from=wallet-import`
