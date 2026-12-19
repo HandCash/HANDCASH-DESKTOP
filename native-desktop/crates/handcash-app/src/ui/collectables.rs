@@ -2228,6 +2228,24 @@ pub(crate) fn save_image(art_url: String, name: String, mut toast: Signal<Option
     });
 }
 
+fn is_glb_model_item(mime: &str, art_url: Option<&str>) -> bool {
+    let m = mime.to_ascii_lowercase();
+    if m.contains("gltf") || m.contains("glb") {
+        return true;
+    }
+    art_url.is_some_and(|u| {
+        let low = u.to_ascii_lowercase();
+        let path = low
+            .split('?')
+            .next()
+            .unwrap_or(&low)
+            .split('#')
+            .next()
+            .unwrap_or(&low);
+        low.starts_with("data:model/gltf") || path.ends_with(".glb") || path.ends_with(".gltf")
+    })
+}
+
 /// 1:1 port of `src/components/CollectableDetailsPanel.tsx` with CTAs baked into the WalletNav action bar.
 #[component]
 pub fn CollectableDetailsPanel(
@@ -2248,9 +2266,7 @@ pub fn CollectableDetailsPanel(
         .and_then(|i| snap.item_art.get(&i.outpoint).cloned());
 
     let desired_dock = item.as_ref().map(|it| {
-        let is_model = it.mime.to_ascii_lowercase().contains("gltf")
-            || it.mime.to_ascii_lowercase().contains("glb")
-            || art_url.as_deref().is_some_and(|u| u.starts_with("data:model/gltf"));
+        let is_model = is_glb_model_item(&it.mime, art_url.as_deref());
         let burn = DockActionSpec::new("burn", "Burn item", ActionTone::Danger, ActionIcon::Fire)
             .short_label("Burn");
         let send = DockActionSpec::new("send", "Send item", ActionTone::Primary, ActionIcon::Send)
@@ -2375,9 +2391,7 @@ pub fn CollectableDetailsPanel(
         .map(|v| (v.state, v.title()));
     let svc_sync = Arc::clone(&services);
     let mut toast_sync = toast;
-    let is_glb_model = item.mime.to_ascii_lowercase().contains("gltf")
-        || item.mime.to_ascii_lowercase().contains("glb")
-        || art_url.as_deref().is_some_and(|u| u.starts_with("data:model/gltf"));
+    let is_glb_model = is_glb_model_item(&item.mime, art_url.as_deref());
     let now_ts = crate::state::now_ms();
     let item_txid_prefix = item.outpoint.split('.').next().unwrap_or("");
     let history_events: Vec<ItemHistoryEventView> = snap

@@ -1306,6 +1306,106 @@ pub fn signed_amount_label(
     format!("{sign}{}", format_bsv_significant(abs_sats, 4))
 }
 
+/// Time window used to fold companion BNT `Issue <label> (BNT)` and fee `Sent coins`
+/// rows into their primary `Minted ...` row in the Activity feed projection.
+const BNT_MINT_GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
+const BNT_MINT_FEE_MAX_SATS: i64 = 5_000;
+
+fn bnt_issue_label(row: &ActivityRow) -> Option<String> {
+    let title = row.title.trim();
+    let inner = title.strip_prefix("Issue ")?.strip_suffix(" (BNT)")?.trim();
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner.to_ascii_lowercase())
+    }
+}
+
+fn bnt_mint_subject_lower(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> Option<String> {
+    let rendered = activity_row_title(row, meta);
+    let subject = rendered.strip_prefix("Minted ")?.trim();
+    if subject.is_empty() {
+        None
+    } else {
+        Some(subject.to_ascii_lowercase())
+    }
+}
+
+fn bnt_label_matches_mint(issue_label: &str, mint_subject: &str, meta: Option<&ActivityDisplayMeta>) -> bool {
+    if mint_subject.contains(issue_label) || issue_label.contains(mint_subject) {
+        return true;
+    }
+    if let Some(m) = meta {
+        for field in [m.item_name.as_deref(), m.token_symbol.as_deref()].into_iter().flatten() {
+            let f = field.trim().to_ascii_lowercase();
+            if !f.is_empty() && (f.contains(issue_label) || issue_label.contains(&f)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_tiny_wallet_fee_row(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> bool {
+    row.direction == "out"
+        && row.satoshis.abs() <= BNT_MINT_FEE_MAX_SATS
+        && is_wallet_origin(row.app_origin.as_deref())
+        && activity_row_title(row, meta) == "Sent coins"
+}
+
+/// Group BNT mint companion rows (`Issue <label> (BNT)` and adjacent tiny `Sent coins`
+/// fee tx) under the primary `Minted ...` row at feed-projection time.
+/// Underlying SQLite records remain untouched for accounting and tx history.
+fn group_bnt_mint_rows<'a>(
+    rows: Vec<&'a ActivityRow>,
+    meta_map: &std::collections::HashMap<String, ActivityDisplayMeta>,
+) -> Vec<&'a ActivityRow> {
+    let mut folded = vec![false; rows.len()];
+    for (i, mint_row) in rows.iter().enumerate() {
+        let mint_meta = meta_map.get(&mint_row.activity_id);
+        let Some(subject) = bnt_mint_subject_lower(mint_row, mint_meta) else {
+            continue;
+        };
+        let mut matched_issue_ts: Option<i64> = None;
+        for (j, cand) in rows.iter().enumerate() {
+            if j == i || folded[j] {
+                continue;
+            }
+            if (cand.sort_ts_ms - mint_row.sort_ts_ms).abs() > BNT_MINT_GROUP_WINDOW_MS {
+                continue;
+            }
+            let Some(issue_label) = bnt_issue_label(cand) else {
+                continue;
+            };
+            if bnt_label_matches_mint(&issue_label, &subject, mint_meta) {
+                folded[j] = true;
+                matched_issue_ts = Some(cand.sort_ts_ms);
+                break;
+            }
+        }
+        if let Some(issue_ts) = matched_issue_ts {
+            let lo = mint_row.sort_ts_ms.min(issue_ts) - BNT_MINT_GROUP_WINDOW_MS;
+            let hi = mint_row.sort_ts_ms.max(issue_ts) + BNT_MINT_GROUP_WINDOW_MS;
+            for (k, cand) in rows.iter().enumerate() {
+                if k == i || folded[k] {
+                    continue;
+                }
+                if cand.sort_ts_ms < lo || cand.sort_ts_ms > hi {
+                    continue;
+                }
+                if is_tiny_wallet_fee_row(cand, meta_map.get(&cand.activity_id)) {
+                    folded[k] = true;
+                    break;
+                }
+            }
+        }
+    }
+    rows.into_iter()
+        .enumerate()
+        .filter_map(|(i, row)| (!folded[i]).then_some(row))
+        .collect()
+}
+
 /// 1:1 port of `src/components/PaymentFiltersPanel.tsx`.
 #[component]
 pub fn PaymentFiltersPanel(mut filters: Signal<PaymentFilters>, origins: Vec<String>) -> Element {
@@ -1482,11 +1582,13 @@ pub fn ActivityFeed(
         set.into_iter().collect()
     };
 
-    let all_filtered: Vec<&ActivityRow> = snap
-        .activity
-        .iter()
-        .filter(|r| !show_filters || cur_filters.matches(r, now))
-        .collect();
+    let all_filtered: Vec<&ActivityRow> = group_bnt_mint_rows(
+        snap.activity
+            .iter()
+            .filter(|r| !show_filters || cur_filters.matches(r, now))
+            .collect(),
+        &snap.activity_meta,
+    );
     let hidden_loaded_count = all_filtered.len().saturating_sub(limit);
     let filtered_rows: Vec<&ActivityRow> = all_filtered.into_iter().take(limit).collect();
 
@@ -3781,5 +3883,48 @@ mod activity_subcomponent_tests {
         assert_eq!(format_activity_when(now - 30 * 86_400_000, now), "1 month ago");
         assert_eq!(format_activity_when(now - 65 * 86_400_000, now), "2 months ago");
         assert_eq!(format_activity_when(now - 400 * 86_400_000, now), "1 year ago");
+    }
+
+    #[test]
+    fn groups_bnt_mint_with_issue_and_tiny_fee_row() {
+        let base = 1_750_000_000_000i64;
+        let mk = |id: &str, dir: &str, sats: i64, title: &str, origin: Option<&str>, ts: i64| ActivityRow {
+            activity_id: id.into(),
+            txid: Some("aa".repeat(32)),
+            kind: "payment".into(),
+            direction: dir.into(),
+            satoshis: sats,
+            status: "broadcast".into(),
+            title: title.into(),
+            counterparty: None,
+            app_origin: origin.map(ToString::to_string),
+            sort_ts_ms: ts,
+        };
+        let fee = mk("fee-1", "out", -500, "Sent BSV", None, base + 2_000);
+        let mint = mk("mint-1", "in", 1, "Minted 1 Golden Ladybug GLB-0001", None, base + 1_000);
+        let issue = mk("issue-1", "out", -20_000, "Issue Golden Ladybug GLB-0001 (BNT)", Some("app"), base);
+        let unrelated = mk("other-1", "out", -1_000, "Sent BSV", None, base - 10 * 60 * 1000);
+
+        let mut meta = std::collections::HashMap::new();
+        meta.insert(
+            "mint-1".to_string(),
+            ActivityDisplayMeta {
+                is_item: true,
+                item_name: Some("Golden Ladybug GLB-0001".into()),
+                method: Some("mint-collectable".into()),
+                ..Default::default()
+            },
+        );
+        meta.insert(
+            "issue-1".to_string(),
+            ActivityDisplayMeta {
+                method: Some("createAction".into()),
+                ..Default::default()
+            },
+        );
+
+        let grouped = group_bnt_mint_rows(vec![&fee, &mint, &issue, &unrelated], &meta);
+        let ids: Vec<&str> = grouped.iter().map(|r| r.activity_id.as_str()).collect();
+        assert_eq!(ids, vec!["mint-1", "other-1"]);
     }
 }

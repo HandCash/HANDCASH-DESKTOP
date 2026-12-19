@@ -82,7 +82,9 @@ pub fn FungibleTokenFace(
 }
 
 /// 1:1 port of `src/components/DeferredModelViewer.tsx`.
-/// Renders an orthographic native SVG wireframe preview plus Open externally action.
+/// Renders a shaded native 3D PNG preview with yaw rotation controls (reusing
+/// `handle_card_3d::render_glb_to_png_data_uri`), supporting both inline `data:`
+/// URIs and remote `http(s)://` GLB URLs. Falls back to the SVG wireframe when needed.
 #[component]
 pub fn DeferredModelViewer(
     src: String,
@@ -90,13 +92,49 @@ pub fn DeferredModelViewer(
     #[props(default)] on_open_external: Option<EventHandler<String>>,
 ) -> Element {
     let viewer = use_aeon_machine::<ModelViewerMachine>();
-    let decoded = crate::native_media_auth::decode_glb_data_uri(&src)
-        .map(|bytes| crate::native_media_auth::render_glb_wireframe_svg(&bytes, &alt));
-    let has_valid_glb = matches!(&decoded, Some(Ok(_)));
-    let err_msg = match &decoded {
+    let mut yaw_deg = use_signal(|| 25.0_f32);
+    let inline_bytes = crate::native_media_auth::decode_glb_data_uri(&src);
+    let is_remote = src.starts_with("http://") || src.starts_with("https://");
+    let fetch_src = src.clone();
+    let remote_glb = use_resource(move || {
+        let url = fetch_src.clone();
+        async move {
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return None;
+            }
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()
+                .ok()?;
+            let resp = client.get(&url).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let bytes = resp.bytes().await.ok()?;
+            if bytes.is_empty() || bytes.len() > 20 * 1024 * 1024 {
+                return None;
+            }
+            Some(bytes.to_vec())
+        }
+    });
+    let glb_bytes: Option<Vec<u8>> = inline_bytes
+        .clone()
+        .or_else(|| remote_glb.read().clone().flatten());
+    let cur_yaw = *yaw_deg.read();
+    let shaded_uri = glb_bytes.as_deref().and_then(|bytes| {
+        crate::handle_card_3d::render_glb_to_png_data_uri(bytes, 420, 320, cur_yaw, -12.0).ok()
+    });
+    let wireframe = glb_bytes
+        .as_deref()
+        .map(|bytes| crate::native_media_auth::render_glb_wireframe_svg(bytes, &alt));
+    let has_valid_glb = shaded_uri.is_some() || matches!(&wireframe, Some(Ok(_)));
+    let still_fetching = is_remote && glb_bytes.is_none() && remote_glb.read().is_none();
+    let err_msg = match &wireframe {
         Some(Err(e)) => Some(e.clone()),
-        None => Some("Interactive 3D preview requires inline GLB data or opening externally.".to_string()),
-        Some(Ok(_)) => None,
+        None if !still_fetching => {
+            Some("Couldn't load GLB model data; try opening externally.".to_string())
+        }
+        _ => None,
     };
     if matches!(viewer.state(), ModelViewerState::Loading) {
         if has_valid_glb {
@@ -106,12 +144,63 @@ pub fn DeferredModelViewer(
         }
     }
     let open_src = src.clone();
+    let viewer_state_attr = if has_valid_glb {
+        "ready"
+    } else if still_fetching {
+        "loading"
+    } else {
+        "failed"
+    };
     rsx! {
         div {
             class: "collectable-model-viewer",
             "data-aeon-scope": "model-viewer",
-            "data-aeon-state": "ready",
-            if let Some(Ok((summary, preview_svg))) = decoded {
+            "data-aeon-state": "{viewer_state_attr}",
+            if let Some(png_uri) = shaded_uri {
+                div { class: "collectable-model-preview",
+                    img {
+                        src: "{png_uri}",
+                        alt: "{alt}",
+                        style: "width:100%;height:100%;object-fit:contain;border-radius:12px;",
+                    }
+                }
+                div { class: "collectable-model-fallback", role: "status",
+                    div { class: "actions",
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            onclick: move |_| {
+                                let cur = *yaw_deg.read();
+                                yaw_deg.set((cur - 35.0) % 360.0);
+                            },
+                            button::Label { "Rotate left" }
+                        }
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            onclick: move |_| yaw_deg.set(25.0),
+                            button::Label { "Reset" }
+                        }
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            onclick: move |_| {
+                                let cur = *yaw_deg.read();
+                                yaw_deg.set((cur + 35.0) % 360.0);
+                            },
+                            button::Label { "Rotate right" }
+                        }
+                        if let Some(cb) = on_open_external {
+                            button::Root {
+                                variant: button::ButtonVariant::Ghost,
+                                class: "btn btn-ghost",
+                                onclick: move |_| cb.call(open_src.clone()),
+                                button::Label { "Open externally" }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(Ok((summary, preview_svg))) = wireframe {
                 div { class: "collectable-model-preview", dangerous_inner_html: "{preview_svg}" }
                 div { class: "collectable-model-fallback", role: "status",
                     strong { "{alt}" }
@@ -124,6 +213,11 @@ pub fn DeferredModelViewer(
                             button::Label { "Open externally" }
                         }
                     }
+                }
+            } else if still_fetching {
+                div { class: "collectable-model-fallback", role: "status",
+                    LoadingSpinner { size: 22 }
+                    span { "Loading 3D model…" }
                 }
             } else {
                 div { class: "collectable-model-fallback", role: "alert",
