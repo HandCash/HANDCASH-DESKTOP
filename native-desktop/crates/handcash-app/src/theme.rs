@@ -2408,12 +2408,10 @@ textarea,
   background-color: transparent;
   padding: 10px 12px;
 }}
-.history-row,
-button.history-row.history-row-btn {{
+.history-row {{
   display: flex;
   flex-direction: row;
   align-items: center;
-  justify-content: space-between;
   gap: var(--hc-space-3);
   width: 100%;
   min-width: 0;
@@ -2427,11 +2425,9 @@ button.history-row.history-row-btn {{
 .history-row > .history-body {{
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   gap: 2px;
-  text-align: left;
 }}
 .history-row .history-progress-block {{
   width: 100%;
@@ -2441,12 +2437,8 @@ button.history-row.history-row-btn {{
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  justify-content: center;
-  flex: 0 0 auto;
   flex-shrink: 0;
-  margin-left: auto;
   gap: 2px;
-  text-align: right;
 }}
 .history-row .history-title,
 .history-row .history-body > .history-when {{
@@ -2467,7 +2459,6 @@ button.history-row.history-row-btn {{
   display: flex;
   flex-direction: row;
   align-items: center;
-  justify-content: space-between;
   gap: 10px;
   width: 100%;
   min-width: 0;
@@ -2481,22 +2472,16 @@ button.history-row.history-row-btn {{
 .dashboard-side > .history-panel .history-row > .history-body {{
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   gap: 2px;
-  text-align: left;
 }}
 .dashboard-side > .history-panel .history-row > .history-amount-block {{
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  justify-content: center;
-  flex: 0 0 auto;
   flex-shrink: 0;
-  margin-left: auto;
   gap: 2px;
-  text-align: right;
 }}
 .dashboard-side > .history-panel .history-row .history-title {{
   color: var(--hc-text);
