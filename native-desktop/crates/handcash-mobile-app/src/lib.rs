@@ -8,7 +8,10 @@
 //! - `brc39_archive_dir` = `Context.getNoBackupFilesDir()/brc39-archive` (exact `Brc39ArchivePlugin.java` layout)
 //! Existing wallet vaults and durable records are read in place and never moved, merged, or deleted.
 
-use handcash_platform::{AppPaths, PlatformHost};
+pub mod android_adapters;
+
+use android_adapters::{AndroidDeviceAuth, AndroidKeychainSealer};
+use handcash_platform::{AppPaths, DeviceAuth, KeychainSealer, PlatformHost};
 use handcash_shell::paths::{set_mobile_paths, MobilePathOverrides};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -107,6 +110,23 @@ pub fn install_android_app_paths(paths: AndroidAppPaths) -> PlatformHost {
     host
 }
 
+/// Inject `AndroidAppPaths` plus concrete Android `KeychainSealer` and `DeviceAuth` adapters
+/// into [`PlatformHost`] (and register the Keystore seal key provider with `handcash_shell::seal`).
+pub fn install_android_host(
+    paths: AndroidAppPaths,
+    sealer: Arc<AndroidKeychainSealer>,
+    device_auth: Arc<AndroidDeviceAuth>,
+) -> PlatformHost {
+    sealer.register_with_shell_seal();
+    let mut host = install_android_app_paths(paths);
+    host.sealer = sealer as Arc<dyn KeychainSealer>;
+    host.device_auth = device_auth as Arc<dyn DeviceAuth>;
+    if let Ok(mut guard) = platform_host_slot().write() {
+        *guard = Some(host.clone());
+    }
+    host
+}
+
 /// Return the installed mobile [`PlatformHost`], if initialized.
 pub fn installed_platform_host() -> Option<PlatformHost> {
     platform_host_slot().read().ok().and_then(|g| g.clone())
@@ -161,6 +181,33 @@ mod android_entry {
         if let Ok(paths) = AndroidAppPaths::new(PathBuf::from(files), no_backup) {
             store_injected_android_paths(paths.clone());
             let _ = install_android_app_paths(paths);
+        }
+    }
+
+    /// Called by `io.handcash.mobile.HandCashActivity.onCreate()` to wire the Android Keystore
+    /// vault sealer (`handcash_vault_seal_v1`) and `DeviceAuth` (`handcash_device_unlock_v3/v2/v1`)
+    /// JNI adapters onto the installed [`PlatformHost`] and `handcash_shell::seal`.
+    #[no_mangle]
+    pub extern "system" fn Java_io_handcash_mobile_HandCashActivity_nativeRegisterAdapters(
+        env: JNIEnv,
+        _class: JClass,
+        host_obj: jni::objects::JObject,
+    ) {
+        let Ok(seal_vm) = env.get_java_vm() else { return };
+        let Ok(auth_vm) = env.get_java_vm() else { return };
+        let Ok(seal_ref) = env.new_global_ref(&host_obj) else { return };
+        let Ok(auth_ref) = env.new_global_ref(&host_obj) else { return };
+
+        let sealer = Arc::new(AndroidKeychainSealer::new(Arc::new(
+            android_adapters::jni_bridge::JniSealKeyProvider::new(seal_vm, seal_ref),
+        )));
+        let device_auth = Arc::new(AndroidDeviceAuth::new(Arc::new(
+            android_adapters::jni_bridge::JniDeviceAuthBackend::new(auth_vm, auth_ref),
+        )));
+        sealer.register_with_shell_seal();
+
+        if let Some(paths) = injected_android_paths() {
+            let _ = install_android_host(paths, sealer, device_auth);
         }
     }
 
