@@ -2126,22 +2126,36 @@ textarea,
 }}
 [data-aeon-scope="ticker-coins"] {{
   width: 100%;
-  display: grid;
-  justify-items: stretch;
+  height: 100%;
+  max-height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
   text-align: left;
   background-color: {dropdown_bg};
   padding: 6px;
   box-sizing: border-box;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }}
 [data-aeon-mode="light"] [data-aeon-scope="ticker-coins"] {{
   background-color: {light_dropdown_bg};
 }}
 [data-aeon-scope="ticker-coins"] [data-aeon-part="list"] {{
   width: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
   justify-items: stretch;
 }}
 [data-aeon-scope="ticker-coins"] [data-aeon-part="list"] > li {{
   width: 100%;
+  flex-shrink: 0;
 }}
 [data-aeon-scope="ticker-coins"] [data-aeon-part="coin"] {{
   width: 100%;
@@ -2149,6 +2163,7 @@ textarea,
   align-items: center;
   justify-content: flex-start;
   text-align: left;
+  gap: 10px;
   min-height: 44px;
   padding: 8px 12px;
   box-sizing: border-box;
@@ -2159,6 +2174,12 @@ textarea,
   display: grid;
   justify-items: start;
   text-align: left;
+  flex: 1 1 auto;
+  min-width: 0;
+}}
+[data-aeon-scope="ticker-coins"] .wallet-account-option-check {{
+  margin-left: auto;
+  flex-shrink: 0;
 }}
 .wallet-nav-shell,
 .wallet-nav,
